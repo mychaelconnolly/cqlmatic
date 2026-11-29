@@ -2890,6 +2890,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
             for informational_only in [
                 "#type=synthetic | head(5)",
                 "#type=synthetic | groupBy([alpha_field])",
+                "#type=synthetic | x := \"v\" | series(x, memlimit=\"1kb\") | count()",
             ] {
                 assert_eq!(
                     dir.ask(client, gateway, "third-party", informational_only),
@@ -2936,12 +2937,12 @@ fn guard_never_blocks_and_lists_errors_first() {
         "claude-code",
         false,
         "third-party",
-        "#type=synthetic | x := \"v\" | series(x, memlimit=\"1kb\") | count()",
+        "#type=synthetic | x := \"v\" | series(x, memlimit=\"2KiB\") | count()",
     ));
     let lines: Vec<_> = context.lines().collect();
     assert_eq!(lines[0], REJECT_HEADING, "{context}");
     assert!(lines[1].starts_with("- CQL_ARGUMENT_RANGE "), "{context}");
-    assert!(lines[2].starts_with("- CQL_TEMPORAL_STREAM "), "{context}");
+    assert!(!context.contains("CQL_TEMPORAL_STREAM"), "{context}");
     let context = note(dir.ask(
         "codex",
         true,

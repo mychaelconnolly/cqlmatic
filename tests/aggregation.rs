@@ -18,6 +18,18 @@ fn check(query: &str, strict: bool) -> Analysis {
     )
 }
 
+fn check_without_pack(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
 #[test]
 fn aggregate_fields_are_shared_by_grounding_and_projection() {
     for query in [
@@ -169,20 +181,93 @@ fn group_by_limit_is_informational_for_every_limit() {
 fn approximate_and_bounded_results_keep_their_diagnostics() {
     for (query, code) in [
         ("top(user)", "CQL_APPROXIMATE_TOP"),
+        ("top(user, limit=7)", "CQL_APPROXIMATE_TOP"),
         ("collect([user])", "CQL_COLLECT_LIMIT"),
         ("selectFromMin(user,include=user)", "CQL_SELECTOR_TIES"),
+        ("selectFromMax(user,include=user)", "CQL_SELECTOR_TIES"),
         ("selectLast([user])", "CQL_LAST_EVENT_ORDER"),
     ] {
-        let r = check(query, false);
-        assert_eq!(r.outcome, Outcome::Ready);
-        assert!(r.diagnostics.iter().any(|d| d.code == code), "{query}");
+        let r = check_without_pack(query);
+        assert_eq!(r.outcome, Outcome::Ready, "{query}: {:?}", r.diagnostics);
+        let severities: Vec<_> = r
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.severity.clone())
+            .collect();
+        assert_eq!(severities, [Severity::Info], "{query}");
+        assert_eq!(r.exit_code(true), 0, "{query}: {:?}", r.diagnostics);
     }
+    let fractional = check_without_pack("top(user,error=0.01)");
+    assert_eq!(fractional.outcome, Outcome::Ready);
+    assert!(
+        fractional
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TOP_ERROR_CONTRACT" && d.severity == Severity::Warning),
+        "{:?}",
+        fractional.diagnostics
+    );
+    assert_eq!(fractional.exit_code(true), 1);
     assert!(
         check("groupBy(user,limit=max)", false)
             .diagnostics
             .iter()
             .any(|d| d.code == "CQL_GROUPBY_LIMIT")
     );
+}
+
+#[test]
+fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
+    for (query, field) in [
+        ("stats([n:=count(), n:=sum(points)])", "n"),
+        ("stats([count(as=n), sum(points,as=n)])", "n"),
+        ("[n:=count(), n:=sum(points)]", "n"),
+        ("stats([count(), count(as=_count)])", "_count"),
+        ("groupBy([k], function=[k:=count()], limit=2)", "k"),
+        (
+            "groupBy([k], function={k:=1 | selectLast(k)}, limit=2)",
+            "k",
+        ),
+        ("stats([selectLast(b), selectFromMax(x, include=[b])])", "b"),
+        ("groupBy(_count)", "_count"),
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let collisions: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_ALIAS_COLLISION")
+            .collect();
+        assert_eq!(collisions.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert_eq!(collisions[0].severity, Severity::Warning, "{query}");
+        assert!(
+            collisions[0].message.contains(&format!("'{field}'")),
+            "{query}: {}",
+            collisions[0].message
+        );
+        assert_eq!(result.exit_code(true), 1, "{query}");
+    }
+    for query in [
+        "stats([n:=count(), total:=sum(points)])",
+        "stats([n:=count(), N:=sum(points)])",
+        "stats([n:=count()]) | stats([n:=sum(n)])",
+        "groupBy([k], function=[n:=count()], limit=2)",
+        "groupBy([k], limit=2)",
+        "groupBy([k], function=[selectLast(k), selectFromMax(x, include=[k])], limit=2)",
+        "groupBy(k, function={selectLast(k)}, limit=2)",
+        "groupBy(k, function=[{status=200 | selectLast(k)}, {selectFromMax(x, include=[k])}], limit=2)",
+    ] {
+        let result = check_without_pack(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ALIAS_COLLISION"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }
 
 #[test]

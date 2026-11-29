@@ -401,6 +401,13 @@ impl Checker<'_> {
             self.reads.insert(f.into());
         }
     }
+    /// Whether an earlier step of this pipeline removed `field` or left it out of a closed projection.
+    fn known_absent(&self, field: &str) -> bool {
+        self.removed_input.contains(field)
+            || self.projected_input.as_ref().is_some_and(|available| {
+                !available.contains(field) && !available.iter().any(|f| f.contains('*'))
+            })
+    }
     fn local_binding(&self, field: &str) -> Option<&(String, bool)> {
         let contains = |binding: &str, structured: bool, field: &str| {
             field == binding
@@ -735,7 +742,7 @@ impl Checker<'_> {
                         }
                     }
                     if let Some(call) = catalog::aliased_call(field, value) {
-                        let args = self.function(&call, tables, false, false, false);
+                        let args = self.function(&call, tables, false, false, false, None);
                         self.projected_reads(
                             previous,
                             projected.as_ref(),
@@ -765,7 +772,7 @@ impl Checker<'_> {
                             rename_present(&args, &mut present);
                         }
                     } else if let Some(call) = catalog::assigned_aggregate(value) {
-                        self.function(call, tables, false, false, false);
+                        self.function(call, tables, false, false, false, None);
                         self.projected_reads(
                             previous,
                             projected.as_ref(),
@@ -957,7 +964,14 @@ impl Checker<'_> {
                     {
                         self.emit("CQL_TAIL_WITHOUT_TIMESTAMP", "tail requires @timestamp; the preceding steps removed it, so tail returns no events.", Some(c), true);
                     }
-                    let args = self.function(c, tables, false, false, preamble);
+                    let args = self.function(
+                        c,
+                        tables,
+                        false,
+                        false,
+                        preamble,
+                        index.checked_sub(1).map(|previous| &p.steps[previous]),
+                    );
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -1027,9 +1041,9 @@ impl Checker<'_> {
                     let name = c.name.to_ascii_lowercase();
                     match name.as_str() {
                         "select" => {
-                            let selected = arg_fields(args.get("fields").copied());
-                            present.retain(|f| selected.contains(f));
-                            projected = Some(selected);
+                            let selected = literal_selection(c);
+                            present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
+                            projected = selected;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
                         }
@@ -1507,7 +1521,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-                self.function(c, tables, false, negated, false);
+                self.function(c, tables, false, negated, false, None);
             }
             Filter::Text(p) => {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
@@ -1527,7 +1541,7 @@ impl Checker<'_> {
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
             Value::Call(c) => {
-                self.function(c, tables, false, false, false);
+                self.function(c, tables, false, false, false, None);
             }
             Value::Array(xs) => {
                 for x in xs {
@@ -1615,7 +1629,7 @@ impl Checker<'_> {
                 if catalog::function(&c.name).is_some_and(|f| !f.scalar_computation()) {
                     self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", "This function is not qualified as a scalar computation in the current profile.", Some(c), false);
                 }
-                self.function(c, tables, true, false, false);
+                self.function(c, tables, true, false, false, None);
             }
             Value::Binary { left, right, .. } => {
                 self.scalar_value(left, tables);
@@ -1638,6 +1652,7 @@ impl Checker<'_> {
         scalar: bool,
         negated: bool,
         preamble: bool,
+        previous: Option<&Step>,
     ) -> BTreeMap<String, &'a Value> {
         let Some(resolved) = catalog::resolve(c) else {
             self.unsupported(
@@ -1867,6 +1882,23 @@ impl Checker<'_> {
             }) {
                 self.emit("CQL_SEQUENCE_STATS", "A sequence function cannot share stats with another function that can output multiple events.", Some(c), false);
             }
+        }
+        let duplicates = catalog::duplicate_aggregate_outputs(c);
+        if !duplicates.is_empty() {
+            let names = duplicates
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.emit(
+                "CQL_ALIAS_COLLISION",
+                format!(
+                    "More than one grouping key or aggregate of {}() writes {names}, so a value under that name can come from any of them. Give each output a distinct name.",
+                    spec.name
+                ),
+                Some(c),
+                true,
+            );
         }
         if spec.name == "setField" && !args.get("target").is_some_and(|v| has_parameter(v)) {
             match args.get("target") {
@@ -2108,7 +2140,7 @@ impl Checker<'_> {
                 );
             }
             if matches!(spec.name, "asn" | "ipLocation" | "ioc:lookup") {
-                self.emit("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c), true);
+                self.info("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c));
             }
         }
         if matches!(spec.name, "join" | "match") && !(spec.name == "match" && negated) {
@@ -2200,27 +2232,13 @@ impl Checker<'_> {
             self.emit("CQL_TIMESTAMP_DETECTION", "Timestamp detection is bounded and nullable; missing date/year can use the current date/year and timezone/DST can change interpretation. Use fully dated fixtures and verify the resulting epoch value.", Some(c), true);
         }
         if matches!(spec.name, "session" | "series") {
-            self.emit("CQL_TEMPORAL_STREAM", "Transactions depend on event timestamps, stream order, key scope and memory limits; partial end sequences can survive. A single synthetic batch does not prove production gap or ordering behavior.", Some(c), true);
+            self.info("CQL_TEMPORAL_STREAM", "Transactions depend on event timestamps, stream order, key scope and memory limits; partial end sequences can survive. A single synthetic batch does not prove production gap or ordering behavior.", Some(c));
         }
         if spec.name == "series"
             && let Some(value) = known_args.get("memlimit").and_then(|v| v.text())
+            && !series_memlimit_in_range(value)
         {
-            let boundary = value
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(value.len());
-            let multiplier = match value[boundary..].trim() {
-                "" | "B" => Some(1u64),
-                "KB" => Some(1000),
-                "KiB" => Some(1024),
-                _ => None,
-            };
-            let bytes = value[..boundary]
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| multiplier.and_then(|m| n.checked_mul(m)));
-            if bytes.is_none_or(|n| n == 0 || n > 1024) {
-                self.emit("CQL_ARGUMENT_RANGE", "series memlimit must be between 1 byte and 1KiB using a qualified B/KB/KiB spelling.", Some(c), false);
-            }
+            self.emit("CQL_ARGUMENT_RANGE", "series memlimit must be from 1 byte through 1KiB: a decimal number of bytes, optionally followed by a B, KB or KiB unit in any letter case.", Some(c), false);
         }
         if matches!(spec.name, "math:mod" | "math:pow") {
             let name = if spec.name == "math:mod" {
@@ -2309,10 +2327,10 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.emit("CQL_APPROXIMATE_TOP", "top uses an approximate sketch; verify precision, caps and completeness. It is not an exact-ranking substitute.", Some(c), true),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses an approximate sketch; verify precision, caps and completeness. It is not an exact-ranking substitute.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
-            "selectFromMax" | "selectFromMin" => self.emit("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c), true),
-            "selectLast" => self.emit("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c), true),
+            "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
+            "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
             _ => {}
         }
         if spec.name == "top" && args.get("error").is_some_and(|v| !argument_type(v, "i")) {
@@ -2338,8 +2356,25 @@ impl Checker<'_> {
             let fills_missing_only = args
                 .get("replaceEmpty")
                 .is_none_or(|value| !has_parameter(value) && value.boolean() == Some(false));
-            for field in catalog::fields(fields) {
-                if field.starts_with('#') && fills_missing_only {
+            let fields = catalog::fields(fields);
+            // A tag can take a replacement only where the step before proves it is absent.
+            let replaces_tag = args.get("replaceEmpty").and_then(|v| v.boolean()) == Some(true)
+                && fields.iter().any(|field| field.starts_with('#'));
+            let selection = match previous {
+                Some(Step::Call(select)) if replaces_tag => literal_selection(select),
+                _ => None,
+            }
+            .filter(|selected| {
+                selected
+                    .iter()
+                    .all(|field| !field.contains('*') && !field.contains("[]"))
+            });
+            for field in fields {
+                let absent = selection
+                    .as_ref()
+                    .is_some_and(|selected| !selected.contains(&field))
+                    && super::plan::checked_field(&field).is_ok();
+                if field.starts_with('#') && (fills_missing_only || absent) {
                     self.mutation(&field, Some(c));
                 } else {
                     self.output_field(&field, Some(c));
@@ -2445,7 +2480,9 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    self.field(&f);
+                    if !(spec.name == "default" && name == "field" && self.known_absent(&f)) {
+                        self.field(&f);
+                    }
                 }
             }
             if matches!(name.as_str(), "as" | "timezoneAs")
@@ -3266,10 +3303,10 @@ impl Checker<'_> {
             Value::Call(f)
                 if catalog::function(&f.name).is_some_and(|s| s.effect == Effect::Aggregate) =>
             {
-                self.function(f, tables, false, false, false);
+                self.function(f, tables, false, false, false, None);
             }
             Value::Call(f) if catalog::function(&f.name).is_none() => {
-                self.function(f, tables, false, false, false);
+                self.function(f, tables, false, false, false, None);
             }
             Value::Query {
                 label: None,
@@ -3751,7 +3788,7 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
     single
 }
 
-fn has_parameter(value: &Value) -> bool {
+pub(crate) fn has_parameter(value: &Value) -> bool {
     match value {
         Value::Parameter(_) => true,
         Value::Array(values) => values.iter().any(has_parameter),
@@ -4013,6 +4050,52 @@ fn argument_type(v: &Value, kind: &str) -> bool {
 }
 fn arg_fields(v: Option<&Value>) -> BTreeSet<String> {
     v.map(catalog::fields).unwrap_or_default()
+}
+/// The fields a resolved `select` call names with literal field names, or `None`.
+fn literal_selection(call: &Call) -> Option<BTreeSet<String>> {
+    let resolved = catalog::resolve(call)
+        .filter(|resolved| resolved.function.name == "select" && resolved.diagnostics.is_empty())?;
+    let fields = resolved.arguments.get("fields").copied()?;
+    let literal = |value: &Value| matches!(value, Value::String(_) | Value::Word(_));
+    let literal = match fields {
+        Value::Array(values) => values.iter().all(literal),
+        value => literal(value),
+    };
+    (literal && argument_type(fields, "F")).then(|| catalog::fields(fields))
+}
+/// Exact decimal comparison, without floating point, of `[0-9]+(\.[0-9]+)?` and an optional
+/// B, KB or KiB unit against 1 byte through 1 KiB.
+fn series_memlimit_in_range(value: &str) -> bool {
+    let end = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(end);
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1000,
+        "kib" => 1024,
+        _ => return false,
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    if whole.is_empty() || fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Multiply the fraction by the unit right to left; the carry stays below the multiplier.
+    let (mut carry, mut remainder) = (0, false);
+    for digit in fraction.bytes().rev() {
+        let product = u64::from(digit - b'0') * multiplier + carry;
+        remainder |= !product.is_multiple_of(10);
+        carry = product / 10;
+    }
+    let Some(bytes) = whole
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .and_then(|n| n.checked_add(carry))
+    else {
+        return false;
+    };
+    (1..=if remainder { 1023 } else { 1024 }).contains(&bytes)
 }
 fn costly_raw_pattern(pattern: &Pattern) -> bool {
     matches!(pattern, Pattern::Regex { .. })

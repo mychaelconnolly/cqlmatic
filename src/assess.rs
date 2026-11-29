@@ -1496,6 +1496,19 @@ fn inspect_call(
         state.outputs.clear();
         state.counts.clear();
     }
+    let duplicates = catalog::duplicate_aggregate_outputs(call);
+    if !duplicates.is_empty() {
+        state.counts.retain(|field| !duplicates.contains(field));
+        let names = duplicates
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        state.issues.insert(format!(
+            "{}() has more than one producer for output {names}; count attribution for that output is ambiguous.",
+            spec.name
+        ));
+    }
     if let Some(writes) = catalog::output_writes(call) {
         for field in writes.fields {
             let required = writes.required.contains(&field);
