@@ -1,0 +1,4 @@
+- `series(memlimit=...)` accepts a decimal number with an optional B, KB or KiB unit in any letter case, such as `1kb` or `0.5KiB`, and compares the exact amount with 1 byte through 1 KiB.
+- `check` warns with `CQL_ALIAS_COLLISION` when more than one grouping key or aggregate of one `stats()` or `groupBy()` call writes the same output name, as in `[n:=count(), n:=sum(points)]`. Saved-result assessment does not read a zero under that name as a zero count and reports `RESULT_QUERY_COVERAGE` instead.
+- `default(field=...)` no longer reports `CQL_DROPPED_FIELD` for a field an earlier `select([...])` left out or a `drop` removed. A tag can take `replaceEmpty=true` when the step directly before `default` is a `select` with literal field names that leaves it out.
+- `CQL_APPROXIMATE_TOP`, `CQL_SELECTOR_TIES`, `CQL_LAST_EVENT_ORDER`, `CQL_TEMPORAL_STREAM` and `CQL_ENRICHMENT_CAPABILITY` are informational, so `--fail-on-warning` no longer fails on them.
