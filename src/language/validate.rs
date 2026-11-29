@@ -2137,7 +2137,7 @@ impl Checker<'_> {
                 );
             }
             if matches!(spec.name, "asn" | "ipLocation" | "ioc:lookup") {
-                self.emit("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c), true);
+                self.info("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c));
             }
         }
         if matches!(spec.name, "join" | "match") && !(spec.name == "match" && negated) {
@@ -2229,7 +2229,7 @@ impl Checker<'_> {
             self.emit("CQL_TIMESTAMP_DETECTION", "Timestamp detection is bounded and nullable; missing date/year can use the current date/year and timezone/DST can change interpretation. Use fully dated fixtures and verify the resulting epoch value.", Some(c), true);
         }
         if matches!(spec.name, "session" | "series") {
-            self.emit("CQL_TEMPORAL_STREAM", "Transactions depend on event timestamps, stream order, key scope and memory limits; partial end sequences can survive. A single synthetic batch does not prove production gap or ordering behavior.", Some(c), true);
+            self.info("CQL_TEMPORAL_STREAM", "Transactions depend on event timestamps, stream order, key scope and memory limits; partial end sequences can survive. A single synthetic batch does not prove production gap or ordering behavior.", Some(c));
         }
         if spec.name == "series"
             && let Some(value) = known_args.get("memlimit").and_then(|v| v.text())
@@ -2324,10 +2324,10 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.emit("CQL_APPROXIMATE_TOP", "top uses an approximate sketch; verify precision, caps and completeness. It is not an exact-ranking substitute.", Some(c), true),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses an approximate sketch; verify precision, caps and completeness. It is not an exact-ranking substitute.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
-            "selectFromMax" | "selectFromMin" => self.emit("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c), true),
-            "selectLast" => self.emit("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c), true),
+            "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
+            "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
             _ => {}
         }
         if spec.name == "top" && args.get("error").is_some_and(|v| !argument_type(v, "i")) {

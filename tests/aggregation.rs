@@ -181,14 +181,34 @@ fn group_by_limit_is_informational_for_every_limit() {
 fn approximate_and_bounded_results_keep_their_diagnostics() {
     for (query, code) in [
         ("top(user)", "CQL_APPROXIMATE_TOP"),
+        ("top(user, limit=7)", "CQL_APPROXIMATE_TOP"),
         ("collect([user])", "CQL_COLLECT_LIMIT"),
         ("selectFromMin(user,include=user)", "CQL_SELECTOR_TIES"),
+        ("selectFromMax(user,include=user)", "CQL_SELECTOR_TIES"),
         ("selectLast([user])", "CQL_LAST_EVENT_ORDER"),
     ] {
-        let r = check(query, false);
-        assert_eq!(r.outcome, Outcome::Ready);
-        assert!(r.diagnostics.iter().any(|d| d.code == code), "{query}");
+        let r = check_without_pack(query);
+        assert_eq!(r.outcome, Outcome::Ready, "{query}: {:?}", r.diagnostics);
+        let severities: Vec<_> = r
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.severity.clone())
+            .collect();
+        assert_eq!(severities, [Severity::Info], "{query}");
+        assert_eq!(r.exit_code(true), 0, "{query}: {:?}", r.diagnostics);
     }
+    let fractional = check_without_pack("top(user,error=0.01)");
+    assert_eq!(fractional.outcome, Outcome::Ready);
+    assert!(
+        fractional
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TOP_ERROR_CONTRACT" && d.severity == Severity::Warning),
+        "{:?}",
+        fractional.diagnostics
+    );
+    assert_eq!(fractional.exit_code(true), 1);
     assert!(
         check("groupBy(user,limit=max)", false)
             .diagnostics

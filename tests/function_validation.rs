@@ -1411,3 +1411,64 @@ fn default_fills_fields_an_earlier_projection_left_out() {
         unresolved.diagnostics
     );
 }
+
+#[test]
+fn unconditional_function_notes_keep_their_severity() {
+    for (query, code, severity, exit) in [
+        (
+            r#"series(user,memlimit="1KiB")"#,
+            "CQL_TEMPORAL_STREAM",
+            Severity::Info,
+            0,
+        ),
+        (
+            "session(maxpause=5min)",
+            "CQL_TEMPORAL_STREAM",
+            Severity::Info,
+            0,
+        ),
+        ("asn(ip)", "CQL_ENRICHMENT_CAPABILITY", Severity::Info, 0),
+        (
+            "ipLocation(ip)",
+            "CQL_ENRICHMENT_CAPABILITY",
+            Severity::Info,
+            0,
+        ),
+        (
+            "ioc:lookup(field=ip,type=ip_address)",
+            "CQL_ENRICHMENT_CAPABILITY",
+            Severity::Info,
+            0,
+        ),
+        (
+            "percentile(points)",
+            "CQL_APPROXIMATE_PERCENTILE",
+            Severity::Warning,
+            1,
+        ),
+        (
+            "findTimestamp(field=raw)",
+            "CQL_TIMESTAMP_DETECTION",
+            Severity::Warning,
+            1,
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let severities: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.severity.clone())
+            .collect();
+        assert_eq!(severities, [severity], "{query}: {:?}", result.diagnostics);
+        assert_eq!(
+            result.exit_code(true),
+            exit,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    invalid(r#"series(user,memlimit="2KiB")"#, "CQL_ARGUMENT_RANGE");
+    invalid("percentile(points, accuracy=2)", "CQL_ARGUMENT_RANGE");
+}

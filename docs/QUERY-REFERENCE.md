@@ -124,7 +124,7 @@ Recipe parameters are strict objects. In the first eight recipes, `source` is re
 | `join-pivot` | required `query: PLAN`, `field`, `key`, `include`, positive `max_matches`; `left: false`, positive `limit: 200` | One typed join stage with explicit inner/left, cap and match maximum |
 | `sequence` | required nonempty `queries`, `links`, positive duration `within` | Empty outer scope/filters; one typed correlate stage with `sequence: true` |
 
-`top-values` is groupBy plus sort, not native `top()`. Native `top` uses an approximate sketch and warns. Grouping plus sort has grouping/memory ceilings of its own; do not promote it to an unconditional complete ranking guarantee. Ties and missing-key behavior require review on the execution target. `events` and `pivot` never imply “latest”; use an explicit timestamp sort when that is the requirement.
+`top-values` is groupBy plus sort, not native `top()`. Native `top` uses an approximate sketch and adds the informational note `CQL_APPROXIMATE_TOP`. Grouping plus sort has grouping/memory ceilings of its own; do not promote it to an unconditional complete ranking guarantee. Ties and missing-key behavior require review on the execution target. `events` and `pivot` never imply “latest”; use an explicit timestamp sort when that is the requirement.
 
 ## Bounded English
 
