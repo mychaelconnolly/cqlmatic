@@ -560,6 +560,9 @@ fn an_undated_negative_tag_completes_activation_with_a_warning() {
     }
 }
 
+const V0113_KNOWLEDGE_REVISION: &str =
+    "b71fce37fea7286d253252ca224899b70ad35ba0ed84e8a2b2d986a0ad46284a";
+
 #[test]
 fn legacy_history_stages_the_same_predecessor_and_replays_without_replacing_it() {
     let workflow = Workflow::new();
@@ -573,6 +576,7 @@ fn legacy_history_stages_the_same_predecessor_and_replays_without_replacing_it()
     );
     for pack in [&mut first, &mut second] {
         pack.producer_version = "0.1.13".into();
+        pack.knowledge_revision = V0113_KNOWLEDGE_REVISION.into();
         seal(pack);
     }
     let state_path = workflow.state();
@@ -611,6 +615,7 @@ fn legacy_history_stages_the_same_predecessor_and_replays_without_replacing_it()
     let mut predecessor = storage::read_pack(staged).unwrap();
     assert_eq!(predecessor.data.fields.len(), 2);
     predecessor.producer_version = "0.1.13".into();
+    predecessor.knowledge_revision = V0113_KNOWLEDGE_REVISION.into();
     seal(&mut predecessor);
     let expected = [
         serde_json::to_vec_pretty(&predecessor).unwrap(),
@@ -647,6 +652,7 @@ fn existing_tag_spellings_still_validate_with_their_original_digests() {
     ] {
         let mut fixture = pack(2, 2, fields, vec![]);
         fixture.producer_version = "0.1.13".into();
+        fixture.knowledge_revision = V0113_KNOWLEDGE_REVISION.into();
         fixture.content_digest = digest.into();
         fixture
             .validate()

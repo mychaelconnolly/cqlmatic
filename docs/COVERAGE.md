@@ -104,7 +104,7 @@ Diagnostic spans use zero-based UTF-8 byte offsets, end exclusive, with one-base
 
 ## Compatibility and exclusions
 
-Pack acceptance checks the schema/profile/knowledge-revision binding advertised by the runtime. Accepted legacy core-v1/core-v2 packs and core-v3 packs from 0.1.7 retain their original pins and digests when read. Refresh creates a current snapshot while retaining the original parent bindings, evidence and untargeted records; it does not upgrade historical evidence. Inspect `catalog --profile` and the pack metadata when moving between builds, and preserve originals instead of editing a revision to bypass validation. Strict grounding still requires applicable observations; unknown or stale coverage cannot be upgraded by a version change.
+Pack acceptance checks the schema/profile/knowledge-revision binding advertised by the runtime. Accepted legacy core-v1/core-v2 packs and core-v3 packs using the 0.1.7 or 0.1.14 revision retain their original pins and digests when read. Refresh creates a current snapshot while retaining the original parent bindings, evidence and untargeted records; it does not upgrade historical evidence. Inspect `catalog --profile` and the pack metadata when moving between builds, and preserve originals instead of editing a revision to bypass validation. Strict grounding still requires applicable observations; unknown or stale coverage cannot be upgraded by a version change.
 
 No unrestricted language model, automatic deployment mapping, full vendor compiler, pack-supplied executable rules, automatic time sharding, production execution service, ingestion, alert/rule lifecycle or autonomous query repair is included.
 

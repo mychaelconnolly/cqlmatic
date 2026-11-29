@@ -11639,11 +11639,11 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "time:dayOfWeek([as], field, [timezone], [timezoneField])",
+          "signature": "time:dayOfWeek([as], [field], [timezone], [timezoneField])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied. The displayed signature includes CQLmatic's optional field argument. The reference lists field as required and supplies a default.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -13237,11 +13237,11 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "xml:prettyPrint([as], field, [step], [strict], [width])",
+          "signature": "xml:prettyPrint([as], [field], [step], [strict], [width])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied. The displayed signature includes CQLmatic's optional field argument. The reference lists field as required and supplies a default.",
           "assessment_evidence": [
             {
               "kind": "fixture",
