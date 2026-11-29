@@ -2936,7 +2936,7 @@ fn guard_never_blocks_and_lists_errors_first() {
         "claude-code",
         false,
         "third-party",
-        "#type=synthetic | x := \"v\" | series(x, memlimit=\"1kb\") | count()",
+        "#type=synthetic | x := \"v\" | series(x, memlimit=\"2KiB\") | count()",
     ));
     let lines: Vec<_> = context.lines().collect();
     assert_eq!(lines[0], REJECT_HEADING, "{context}");

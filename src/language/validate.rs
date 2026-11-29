@@ -2201,23 +2201,9 @@ impl Checker<'_> {
         }
         if spec.name == "series"
             && let Some(value) = known_args.get("memlimit").and_then(|v| v.text())
+            && !series_memlimit_in_range(value)
         {
-            let boundary = value
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(value.len());
-            let multiplier = match value[boundary..].trim() {
-                "" | "B" => Some(1u64),
-                "KB" => Some(1000),
-                "KiB" => Some(1024),
-                _ => None,
-            };
-            let bytes = value[..boundary]
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| multiplier.and_then(|m| n.checked_mul(m)));
-            if bytes.is_none_or(|n| n == 0 || n > 1024) {
-                self.emit("CQL_ARGUMENT_RANGE", "series memlimit must be between 1 byte and 1KiB using a qualified B/KB/KiB spelling.", Some(c), false);
-            }
+            self.emit("CQL_ARGUMENT_RANGE", "series memlimit must be from 1 byte through 1KiB: a decimal number of bytes, optionally followed by a B, KB or KiB unit in any letter case.", Some(c), false);
         }
         if matches!(spec.name, "math:mod" | "math:pow") {
             let name = if spec.name == "math:mod" {
@@ -4010,6 +3996,40 @@ fn argument_type(v: &Value, kind: &str) -> bool {
 }
 fn arg_fields(v: Option<&Value>) -> BTreeSet<String> {
     v.map(catalog::fields).unwrap_or_default()
+}
+/// Exact decimal comparison, without floating point, of `[0-9]+(\.[0-9]+)?` and an optional
+/// B, KB or KiB unit against 1 byte through 1 KiB.
+fn series_memlimit_in_range(value: &str) -> bool {
+    let end = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(end);
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1000,
+        "kib" => 1024,
+        _ => return false,
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    if whole.is_empty() || fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Multiply the fraction by the unit right to left; the carry stays below the multiplier.
+    let (mut carry, mut remainder) = (0, false);
+    for digit in fraction.bytes().rev() {
+        let product = u64::from(digit - b'0') * multiplier + carry;
+        remainder |= !product.is_multiple_of(10);
+        carry = product / 10;
+    }
+    let Some(bytes) = whole
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .and_then(|n| n.checked_add(carry))
+    else {
+        return false;
+    };
+    (1..=if remainder { 1023 } else { 1024 }).contains(&bytes)
 }
 fn costly_raw_pattern(pattern: &Pattern) -> bool {
     matches!(pattern, Pattern::Regex { .. })

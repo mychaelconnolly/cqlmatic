@@ -1304,3 +1304,51 @@ fn set_time_interval_requires_named_start() {
         );
     }
 }
+
+#[test]
+fn series_memlimit_compares_the_exact_decimal_byte_quantity() {
+    let range = |memlimit: &str| {
+        let query = format!(r#"series(x, memlimit="{memlimit}")"#);
+        let result = check(&query);
+        let range = result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ARGUMENT_RANGE");
+        (query, result, range)
+    };
+    for memlimit in [
+        "1kb",
+        "0.5KiB",
+        "1",
+        "1 B",
+        "1024b",
+        "1.024 kB",
+        "0.001KB",
+        "0.0009765625KiB",
+        "1.000000000000000000000KiB",
+    ] {
+        let (query, result, range) = range(memlimit);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(!range, "{query}: {result:?}");
+    }
+    ready("series(x)");
+    for memlimit in [
+        "0",
+        "0.999999999999999999999B",
+        "1.000000000000000000001KiB",
+        "1025",
+        "1.025KB",
+        "18446744073709551616B",
+        "1.B",
+        "1..0B",
+        "NaN",
+        "-1B",
+        "1e0B",
+        "1MB",
+    ] {
+        let (query, result, range) = range(memlimit);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(range, "{query}: {result:?}");
+    }
+    invalid(r#"series(x, memlimit=["1KiB"])"#, "CQL_ARGUMENT_TYPE");
+}
