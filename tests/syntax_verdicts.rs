@@ -1,4 +1,183 @@
 use cqlmatic::{app, contracts::*};
+
+fn assert_check_warnings(test: &str, cases: &[(&str, &[&str])]) {
+    let data = std::env::temp_dir().join(format!("cqlmatic-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&data).unwrap();
+    let mut failures = Vec::new();
+    for (query, expected) in cases {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .env("LOCALAPPDATA", &data)
+            .env("XDG_DATA_HOME", &data)
+            .args(["check", query, "--json", "--fail-on-warning"])
+            .output()
+            .unwrap();
+        let result: Analysis = serde_json::from_slice(&output.stdout).unwrap();
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .map(|d| d.code.as_str())
+            .collect();
+        let exit = i32::from(!expected.is_empty());
+        if result.outcome != Outcome::Ready
+            || warnings != *expected
+            || output.status.code() != Some(exit)
+        {
+            failures.push(format!(
+                "{query:?} expected Ready / {expected:?} / exit {exit}, got {:?} / {warnings:?} / exit {:?}",
+                result.outcome,
+                output.status.code(),
+            ));
+        }
+    }
+    std::fs::remove_dir_all(&data).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn sql_statement_warning() {
+    let sql = &["CQL_SQL_STATEMENT"];
+    let bare = &["CQL_BARE_FUNCTION_NAME"];
+    assert_check_warnings(
+        "sql-statement",
+        &[
+            (
+                r#"SELECT * FROM idp_auth WHERE source.ip = "203.0.113.7""#,
+                sql,
+            ),
+            ("select * from demo", sql),
+            ("SELECT user FROM demo", sql),
+            ("select user from demo where status=200", sql),
+            (
+                "SeLeCt _user.name FrOm app.events /* comment */ | count()",
+                bare,
+            ),
+            (
+                "SELECT _user.name FROM app.events /* comment */ | count()",
+                sql,
+            ),
+            ("select([source.ip])", &[]),
+            (r#""SELECT" * FROM demo"#, &[]),
+            (r#""SELECT * FROM demo""#, &[]),
+            ("select=demo", &[]),
+            (r#""message contains SELECT" FROM demo"#, &[]),
+            ("foo=select", &[]),
+            ("select one from several", bare),
+            ("SELECT * AND FROM demo", bare),
+            ("SELECT * FROM demo AND where x=1", bare),
+            ("SELECT * FROM demo WHERE AND x=1", bare),
+            ("SELECT * FROM demo \"where\" x=1", bare),
+            ("SELECT * FROM demo WHERE other", bare),
+            ("SELECT /* comment */ * FROM demo", bare),
+        ],
+    );
+}
+
+#[test]
+fn attached_filter_text_warnings() {
+    let glued = &["CQL_FILTER_GLUED_TEXT"];
+    let tail = &["CQL_REGEX_TAIL"];
+    assert_check_warnings(
+        "attached-filter-text",
+        &[
+            (r#"UserName="admin"i"#, glued),
+            (r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#, tail),
+            ("file=/alpha/i9", glued),
+            (r#"x=/a/[b\/c]\/i"#, &[]),
+            (r#"x=/a/[b\\/c]\\\\/i"#, tail),
+            (r#"x=/a/[b\]/i"#, &[]),
+            ("x=/a/[b]/z", &[]),
+            ("x=/a/[b]/z/i", &[]),
+            ("x=/a/[b]/i (id=*)", &[]),
+            (r#"UserName="admin" i"#, &[]),
+            (r#"x="a"AND id=*"#, &[]),
+            (r#"x="a"AND-ready"#, &[]),
+            (r#"x="a"id = "b""#, &[]),
+            (r#"x="a"id /* comment */ like "b""#, &[]),
+            ("x=/a/i id=*", &[]),
+            (r#"x=/a\/b/gmidF"#, &[]),
+            ("x=/a/mii", &[]),
+            ("(x=/a/i)", &[]),
+            ("x=/a/i/* comment */ AND id=*", &[]),
+            (
+                r#"#repo="edr" | ImageFileName=/powershell\.exe/i extra"#,
+                &[],
+            ),
+        ],
+    );
+    for query in ["x=/a/z", "x=/a/z9", "x=/a/z[b]/i"] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_REGEX_FLAGS"),
+            "{query}: {result:?}"
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.code.as_str(), "CQL_FILTER_GLUED_TEXT" | "CQL_REGEX_TAIL")),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn qualified_field_exists_text_warning() {
+    let query = "source=demo | user.name exists";
+    let exists = &["CQL_FIELD_EXISTS_TEXT"];
+    assert_check_warnings(
+        "field-exists-text",
+        &[
+            (query, exists),
+            (
+                "| user.name exists",
+                &["CQL_EMPTY_STAGE", "CQL_FIELD_EXISTS_TEXT"],
+            ),
+            (
+                "source=demo | _user.account.name ExIsTs /* comment */",
+                exists,
+            ),
+            ("source=demo | user.name=*", &[]),
+            ("file exists", &[]),
+            (r#""user.name" exists"#, &[]),
+            (r#"user.name "exists""#, &[]),
+            ("user.name AND exists", &[]),
+            ("user.name exists ok", &[]),
+            ("user.name=exists", &[]),
+            ("exists", &[]),
+            ("(user.name) exists", &[]),
+            ("?{field=user.name} exists", &[]),
+            ("user..name exists", &[]),
+        ],
+    );
+    let result = check(query);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_FIELD_EXISTS_TEXT" && d.message.contains("user.name=*")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn post_aggregate_text_keeps_the_free_text_error() {
+    for query in ["count() | SELECT * FROM demo", "count() | user.name exists"] {
+        let result = check(query);
+        assert!(result.diagnostics.iter().any(|d| d.code == "CQL_FREE_TEXT_AFTER_AGGREGATE" && d.severity == Severity::Error), "{query}: {result:?}");
+        assert!(
+            !result.diagnostics.iter().any(|d| matches!(
+                d.code.as_str(),
+                "CQL_BARE_FUNCTION_NAME" | "CQL_SQL_STATEMENT" | "CQL_FIELD_EXISTS_TEXT"
+            )),
+            "{query}: {result:?}"
+        );
+    }
+}
+
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {

@@ -1,0 +1,1 @@
+- `check` warns about SQL-shaped filters, text attached to quoted or regex comparison values, and `user.name exists` written as a text search.
