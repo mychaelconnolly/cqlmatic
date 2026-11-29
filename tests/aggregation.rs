@@ -18,6 +18,18 @@ fn check(query: &str, strict: bool) -> Analysis {
     )
 }
 
+fn check_without_pack(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
 #[test]
 fn aggregate_fields_are_shared_by_grounding_and_projection() {
     for query in [
@@ -183,6 +195,53 @@ fn approximate_and_bounded_results_keep_their_diagnostics() {
             .iter()
             .any(|d| d.code == "CQL_GROUPBY_LIMIT")
     );
+}
+
+#[test]
+fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
+    for (query, field) in [
+        ("stats([n:=count(), n:=sum(points)])", "n"),
+        ("stats([count(as=n), sum(points,as=n)])", "n"),
+        ("[n:=count(), n:=sum(points)]", "n"),
+        ("stats([count(), count(as=_count)])", "_count"),
+        ("groupBy([k], function=[k:=count()], limit=2)", "k"),
+        ("stats([selectLast(b), selectFromMax(x, include=[b])])", "b"),
+        ("groupBy(_count)", "_count"),
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let collisions: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_ALIAS_COLLISION")
+            .collect();
+        assert_eq!(collisions.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert_eq!(collisions[0].severity, Severity::Warning, "{query}");
+        assert!(
+            collisions[0].message.contains(&format!("'{field}'")),
+            "{query}: {}",
+            collisions[0].message
+        );
+        assert_eq!(result.exit_code(true), 1, "{query}");
+    }
+    for query in [
+        "stats([n:=count(), total:=sum(points)])",
+        "stats([n:=count(), N:=sum(points)])",
+        "stats([n:=count()]) | stats([n:=sum(n)])",
+        "groupBy([k], function=[n:=count()], limit=2)",
+        "groupBy([k], limit=2)",
+        "groupBy([k], function=[selectLast(k), selectFromMax(x, include=[k])], limit=2)",
+    ] {
+        let result = check_without_pack(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ALIAS_COLLISION"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }
 
 #[test]

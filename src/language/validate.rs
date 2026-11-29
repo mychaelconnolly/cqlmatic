@@ -1865,6 +1865,23 @@ impl Checker<'_> {
                 self.emit("CQL_SEQUENCE_STATS", "A sequence function cannot share stats with another function that can output multiple events.", Some(c), false);
             }
         }
+        let duplicates = catalog::duplicate_aggregate_outputs(c);
+        if !duplicates.is_empty() {
+            let names = duplicates
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.emit(
+                "CQL_ALIAS_COLLISION",
+                format!(
+                    "More than one grouping key or aggregate of {}() writes {names}, so a value under that name can come from any of them. Give each output a distinct name.",
+                    spec.name
+                ),
+                Some(c),
+                true,
+            );
+        }
         if spec.name == "setField" && !args.get("target").is_some_and(|v| has_parameter(v)) {
             match args.get("target") {
                 Some(Value::String(field)) => self.output_field(field, Some(c)),
@@ -3734,7 +3751,7 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
     single
 }
 
-fn has_parameter(value: &Value) -> bool {
+pub(crate) fn has_parameter(value: &Value) -> bool {
     match value {
         Value::Parameter(_) => true,
         Value::Array(values) => values.iter().any(has_parameter),
