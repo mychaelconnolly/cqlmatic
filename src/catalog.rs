@@ -1372,16 +1372,36 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
         Some(keys) if resolved.function.name == "groupBy" => fields(keys),
         _ => BTreeSet::new(),
     };
+    let selector_copies = |call: &Call, name: &String| {
+        resolve(call).is_some_and(|selector| {
+            match selector.function.name {
+                "selectLast" | "table" => selector.arguments.get("fields"),
+                "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
+                _ => None,
+            }
+            .is_some_and(|copied| fields(copied).contains(name))
+        })
+    };
     let copies_key = |function: &Value, name: &String| {
         keys.contains(name)
-            && matches!(function, Value::Call(call) if resolve(call).is_some_and(|selector| {
-                match selector.function.name {
-                    "selectLast" | "table" => selector.arguments.get("fields"),
-                    "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
-                    _ => None,
+            && match function {
+                Value::Call(call) => selector_copies(call, name),
+                Value::Query { pipeline, .. } => {
+                    let steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
+                    matches!(
+                        steps.split_last(),
+                        Some((last, prefix))
+                            if prefix
+                                .iter()
+                                .all(|step| matches!(step.as_ref(), Step::Filter(_)))
+                                && matches!(
+                                    last.as_ref(),
+                                    Step::Call(call) if selector_copies(call, name)
+                                )
+                    )
                 }
-                .is_some_and(|copied| fields(copied).contains(name))
-            }))
+                _ => false,
+            }
     };
     let functions = match resolved.arguments.get("function") {
         Some(Value::Array(functions)) => functions.iter().collect(),

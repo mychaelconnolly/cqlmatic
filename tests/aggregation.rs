@@ -225,6 +225,10 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
         ("[n:=count(), n:=sum(points)]", "n"),
         ("stats([count(), count(as=_count)])", "_count"),
         ("groupBy([k], function=[k:=count()], limit=2)", "k"),
+        (
+            "groupBy([k], function={k:=1 | selectLast(k)}, limit=2)",
+            "k",
+        ),
         ("stats([selectLast(b), selectFromMax(x, include=[b])])", "b"),
         ("groupBy(_count)", "_count"),
     ] {
@@ -251,6 +255,8 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
         "groupBy([k], function=[n:=count()], limit=2)",
         "groupBy([k], limit=2)",
         "groupBy([k], function=[selectLast(k), selectFromMax(x, include=[k])], limit=2)",
+        "groupBy(k, function={selectLast(k)}, limit=2)",
+        "groupBy(k, function=[{status=200 | selectLast(k)}, {selectFromMax(x, include=[k])}], limit=2)",
     ] {
         let result = check_without_pack(query);
         assert!(

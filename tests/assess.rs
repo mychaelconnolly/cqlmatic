@@ -3701,4 +3701,15 @@ fn aggregate_outputs_written_twice_lose_count_attribution_only_for_that_name() {
     assert!(coverage(&zero_m, "n"), "{:?}", zero_m.findings);
     let zero_n = assess(mixed, json!({"result": [{"n": 0, "m": 1}]}));
     assert!(!zero(&zero_n), "{:?}", zero_n.findings);
+    let braced = assess(
+        "groupBy(k, function={selectLast(k)}, limit=2)",
+        json!({"result": [{"k": "v"}]}),
+    );
+    assert_eq!(
+        braced.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        braced.findings
+    );
+    assert!(!coverage(&braced, "k"), "{:?}", braced.findings);
 }
