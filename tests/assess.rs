@@ -3524,33 +3524,88 @@ fn grouping_keys_and_selector_children_carry_separate_collected_fields() {
 
 #[test]
 fn hosted_result_errors_are_inconclusive_without_rows() {
-    for (raw, code) in [
+    let cases = [
         (
             include_str!("fixtures/mcp/hosted-timeout.json"),
             "RESULT_TIMEOUT",
+            "The MCP search tool timed out.",
         ),
         (
             include_str!("fixtures/mcp/hosted-rejected.json"),
             "RESULT_ERROR",
+            "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting.",
         ),
         (
             include_str!("fixtures/mcp/hosted-poll-failed.json"),
             "RESULT_ERROR",
+            "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target.",
         ),
-    ] {
+    ];
+    let messages = cases.map(|(raw, code, _)| {
         let body: Value = serde_json::from_str(raw).unwrap();
-        for value in [
+        [
             body,
             json!({"content":[{"type":"text","text":raw}]}),
             json!({"content":[{"type":"text","text":raw}],"isError":true}),
             json!({"content":[{"type":"text","text":raw}],"isError":false}),
-        ] {
+        ]
+        .map(|value| {
             let result = assess("count()", value);
             assert_eq!(result.outcome, AssessOutcome::Inconclusive);
             assert_eq!(result.rows, 0);
-            finding(&result, code, Severity::Warning);
-        }
-    }
+            let diagnostic = result
+                .findings
+                .into_iter()
+                .find(|diagnostic| diagnostic.code == code)
+                .unwrap_or_else(|| panic!("missing {code}"));
+            assert_eq!(diagnostic.severity, Severity::Warning);
+            diagnostic.message
+        })
+    });
+    assert_eq!(messages, cases.map(|(_, _, message)| [message; 4]));
+}
+
+#[test]
+fn hosted_result_unrecognized_error_uses_generic_message() {
+    let result = assess(
+        "count()",
+        json!({
+            "result": {
+                "error": "synthetic error marker",
+                "details": {"body": {}, "status_code": 400}
+            }
+        }),
+    );
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert_eq!(result.rows, 0);
+    let diagnostic = result
+        .findings
+        .iter()
+        .find(|diagnostic| diagnostic.code == "RESULT_ERROR")
+        .unwrap();
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.message, "The MCP search tool reported an error.");
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("synthetic error marker")
+    );
+}
+
+#[test]
+fn hosted_result_mismatched_structured_content_is_a_shape_error() {
+    let raw = include_str!("fixtures/mcp/hosted-rejected.json");
+    let result = assess(
+        "count()",
+        json!({
+            "content": [{"type": "text", "text": raw}],
+            "isError": true,
+            "structuredContent": {"result": []}
+        }),
+    );
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert_eq!(result.rows, 0);
+    finding(&result, "RESULT_SHAPE", Severity::Warning);
 }
 
 #[test]

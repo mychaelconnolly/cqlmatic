@@ -310,7 +310,18 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         Err(diagnostic) => {
             let (code, message) = match diagnostic.code.as_str() {
                 "MCP_DEADLINE" => ("RESULT_TIMEOUT", "The MCP search tool timed out."),
-                "MCP_TOOL_ERROR" => ("RESULT_ERROR", "The MCP search tool reported an error."),
+                "MCP_TOOL_ERROR" => (
+                    "RESULT_ERROR",
+                    match mcp::hosted_attempt_ending(&raw) {
+                        Some("not-started") => {
+                            "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting."
+                        }
+                        Some("failed-after-start") => {
+                            "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target."
+                        }
+                        _ => "The MCP search tool reported an error.",
+                    },
+                ),
                 "MCP_INCOMPLETE" => (
                     "RESULT_INCOMPLETE",
                     "The MCP search tool reported incomplete results.",

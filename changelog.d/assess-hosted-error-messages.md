@@ -1,0 +1,1 @@
+- `assess` distinguishes a hosted search rejected at start from a polling failure after the search started.
