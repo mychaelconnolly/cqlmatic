@@ -310,7 +310,18 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         Err(diagnostic) => {
             let (code, message) = match diagnostic.code.as_str() {
                 "MCP_DEADLINE" => ("RESULT_TIMEOUT", "The MCP search tool timed out."),
-                "MCP_TOOL_ERROR" => ("RESULT_ERROR", "The MCP search tool reported an error."),
+                "MCP_TOOL_ERROR" => (
+                    "RESULT_ERROR",
+                    match mcp::hosted_attempt_ending(&raw) {
+                        Some("not-started") => {
+                            "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting."
+                        }
+                        Some("failed-after-start") => {
+                            "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target."
+                        }
+                        _ => "The MCP search tool reported an error.",
+                    },
+                ),
                 "MCP_INCOMPLETE" => (
                     "RESULT_INCOMPLETE",
                     "The MCP search tool reported incomplete results.",
@@ -1484,6 +1495,19 @@ fn inspect_call(
         state.issues.insert(format!("{}() has no complete static output model; output and count checks for that stage are incomplete.", spec.name));
         state.outputs.clear();
         state.counts.clear();
+    }
+    let duplicates = catalog::duplicate_aggregate_outputs(call);
+    if !duplicates.is_empty() {
+        state.counts.retain(|field| !duplicates.contains(field));
+        let names = duplicates
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        state.issues.insert(format!(
+            "{}() has more than one producer for output {names}; count attribution for that output is ambiguous.",
+            spec.name
+        ));
     }
     if let Some(writes) = catalog::output_writes(call) {
         for field in writes.fields {

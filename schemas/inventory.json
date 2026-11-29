@@ -3,6 +3,18 @@
   "title": "InventoryContract",
   "type": "object",
   "properties": {
+    "delegated_cancellation": {
+      "description": "The cancellation report that `settle-cancelled-discovery` and `env discover --mcp --settle-cancelled` read.",
+      "$ref": "#/$defs/DelegatedCancellation"
+    },
+    "refresh_host_evidence": {
+      "description": "The protected host evidence that `prepare-refresh` and `prepare-capabilities` read from `host_evidence_file`.",
+      "$ref": "#/$defs/RefreshHostEvidence"
+    },
+    "refresh_settlement": {
+      "description": "The settlement report that `settle-refresh` reads from `evidence_file` and `submit-capability` from `settlement_file`.",
+      "$ref": "#/$defs/RefreshSettlement"
+    },
     "request": {
       "$ref": "#/$defs/InventoryRequest"
     },
@@ -12,7 +24,10 @@
   },
   "required": [
     "request",
-    "state"
+    "state",
+    "refresh_host_evidence",
+    "refresh_settlement",
+    "delegated_cancellation"
   ],
   "$defs": {
     "ActivePeriod": {
@@ -409,6 +424,63 @@
         "scope",
         "context",
         "confirmed_at"
+      ]
+    },
+    "DelegatedCancellation": {
+      "type": "object",
+      "properties": {
+        "caller_assertion": {
+          "type": "string",
+          "const": "exact-host-attempt-terminal-cleanup"
+        },
+        "cleanup": {
+          "type": "string",
+          "const": "confirmed"
+        },
+        "dispatched_at": {
+          "type": "string"
+        },
+        "end": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "const": "cancelled"
+        },
+        "probe_id": {
+          "type": "string"
+        },
+        "query_sha256": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "request_sha256": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_sha256",
+        "probe_id",
+        "repository",
+        "query_sha256",
+        "start",
+        "end",
+        "dispatched_at",
+        "outcome",
+        "cleanup",
+        "caller_assertion"
       ]
     },
     "Diagnostic": {
@@ -1010,7 +1082,15 @@
           "type": "object",
           "properties": {
             "arguments": {
-              "$ref": "#/$defs/SearchArguments"
+              "description": "The saved call's arguments; omitted, the prepared scout's exact arguments.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SearchArguments"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "kind": {
               "type": "string",
@@ -1027,7 +1107,6 @@
           "required": [
             "kind",
             "result_file",
-            "arguments",
             "retrieved_at"
           ]
         },
@@ -1438,6 +1517,35 @@
           "additionalProperties": false,
           "required": [
             "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evidence_file": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "settle-cancelled-discovery"
+            },
+            "probe_id": {
+              "type": "string"
+            },
+            "run_index": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "probe_id",
+            "evidence_file"
           ]
         },
         {
@@ -3488,6 +3596,58 @@
         "phase"
       ]
     },
+    "RefreshHostEvidence": {
+      "description": "Caller-supplied capability evidence; a client wait timeout is not a search lifetime.",
+      "type": "object",
+      "properties": {
+        "capability_reference": {
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/EnvironmentId"
+        },
+        "max_search_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 600,
+          "minimum": 1
+        },
+        "mechanism": {
+          "$ref": "#/$defs/RefreshLifetimeMechanism"
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "verification_evidence": {
+          "type": "string"
+        },
+        "verified_at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "environment",
+        "session_id",
+        "verified_at",
+        "mechanism",
+        "max_search_seconds",
+        "capability_reference",
+        "verification_evidence"
+      ]
+    },
+    "RefreshLifetimeMechanism": {
+      "type": "string",
+      "enum": [
+        "provider-enforced-search-lifetime"
+      ]
+    },
     "RefreshLookback": {
       "type": "string",
       "enum": [
@@ -3549,6 +3709,73 @@
       "required": [
         "automatic",
         "lookback"
+      ]
+    },
+    "RefreshSettlement": {
+      "type": "object",
+      "properties": {
+        "arguments": {
+          "$ref": "#/$defs/SearchArguments"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/EnvironmentId"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "recorded_at": {
+          "type": "string"
+        },
+        "result_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "search_started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "termination": {
+          "$ref": "#/$defs/RefreshTermination"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "attempt_id",
+        "environment",
+        "session_id",
+        "arguments",
+        "termination",
+        "recorded_at",
+        "evidence"
+      ]
+    },
+    "RefreshTermination": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "cancelled",
+        "timed-out",
+        "not-started",
+        "lifetime-expired",
+        "unresolved"
       ]
     },
     "ResourceBindings": {

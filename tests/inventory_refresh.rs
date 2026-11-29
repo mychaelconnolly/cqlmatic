@@ -596,6 +596,67 @@ fn new_metadata_reopens_deferred_work_without_binding_inheritance() {
     assert!(state.acknowledge_inventory_work(&[work], true).is_err());
 }
 
+/// Imports a census for `source()` over the day ending `end`, then a first refresh of `label`.
+fn first_refresh_after_census(census: &str, end: &str, label: &str) -> (InventoryState, usize) {
+    let mut state = self::state();
+    let start = (cqlmatic::environment::parse_time(end).unwrap() - time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let plan = state
+        .prepare_scout(environment(), start, end.into())
+        .unwrap();
+    state
+        .import_scout(
+            plan.arguments,
+            format!(r#"{{"result":[{census}]}}"#).as_bytes(),
+            end,
+        )
+        .unwrap();
+    let raw = format!(
+        r##"{{"result":[{{"#repo":"synthetic","#type":"known","@sourcetype":"{label}","events":2}}]}}"##
+    );
+    let id = completed(&mut state, raw.as_bytes());
+    let changed = state.import_refresh(&id, raw.as_bytes(), LATER).unwrap();
+    (state, changed)
+}
+
+#[test]
+fn first_refresh_compares_source_type_labels_with_the_saved_census() {
+    let labelled =
+        r##"{"#repo":"synthetic","#type":"known","@sourcetype":"synthetic","events":4}"##;
+    let (state, changed) = first_refresh_after_census(labelled, NOW, "replacement-parser-label");
+    assert_eq!(changed, 1);
+    assert_eq!(state.pending_inventory.len(), 1);
+    assert_eq!(
+        state.pending_inventory[0].source_types,
+        ["replacement-parser-label"]
+    );
+    assert!(!state.pending_inventory[0].new_source);
+    assert_eq!(state.source_metadata.len(), 1);
+    assert_eq!(
+        state.source_metadata[0].source_types,
+        ["replacement-parser-label", "synthetic"]
+    );
+    assert!(state.sources[0].binding.is_none());
+
+    let (state, changed) = first_refresh_after_census(labelled, NOW, "synthetic");
+    assert_eq!(changed, 0);
+    assert!(state.pending_inventory.is_empty());
+
+    // Without census labels the first refresh stays the baseline.
+    let unlabelled = r##"{"#repo":"synthetic","#type":"known","events":4}"##;
+    let (state, changed) = first_refresh_after_census(unlabelled, NOW, "baseline");
+    assert_eq!(changed, 0);
+    assert!(state.pending_inventory.is_empty());
+    assert_eq!(state.source_metadata[0].source_types, ["baseline"]);
+
+    // A census whose window ends after the refresh window is not an earlier label.
+    let (state, changed) =
+        first_refresh_after_census(labelled, "2026-01-03T00:00:00Z", "replacement-parser-label");
+    assert_eq!(changed, 0);
+    assert!(state.pending_inventory.is_empty());
+}
+
 #[test]
 fn empty_partial_failed_and_capped_refreshes_cannot_remove_or_promote_sources() {
     let mut state = self::state();

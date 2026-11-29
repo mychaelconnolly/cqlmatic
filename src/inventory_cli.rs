@@ -178,6 +178,8 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
             "MCP_STATE_PRODUCER",
             "Discovery checkpoint requires its producing version. Preserve the files. Settle all outstanding inventory searches before any new search dispatch, and prevent concurrent inventory execution throughout standalone recovery. For unowned runs, use standalone recovery with that release and the checkpoint. Runs bound to inventory require compatible inventory or a tested recovery build. Inspect protected full-mode output locally.",
         )
+    } else if diagnostic.code == "INVENTORY_BRIEF_DISPATCH" {
+        diagnostic.clone()
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -282,10 +284,9 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ("INVENTORY_EVIDENCE", "Unknown exact refresh attempt.") => {
             "The refresh attempt was not found."
         }
-        (
-            "INVENTORY_EVIDENCE",
-            "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient.",
-        ) => "The host evidence is invalid.",
+        ("INVENTORY_EVIDENCE", inventory::REFRESH_HOST_EVIDENCE_INVALID) => {
+            "The host evidence is invalid."
+        }
         ("INVENTORY_EVIDENCE", message) if message.starts_with("Refresh host evidence ") => {
             "The host evidence did not pass refresh validation."
         }
@@ -417,6 +418,9 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             "No new probe can start; settle the outstanding attempt or resume the paused run first.",
         ) => "Discovery cannot start another probe.",
         ("DISCOVERY_CLEANUP_PENDING", _) => "Discovery cleanup is pending.",
+        ("MCP_CLEANUP_EVIDENCE", _) => {
+            "The cancellation report is invalid or does not match the outstanding attempt."
+        }
         _ if code != "INVENTORY_INPUT" => return answer_reason(code),
         _ => return None,
     })
@@ -694,26 +698,81 @@ fn snapshot_directory(
     }
     Err(fail("Cannot allocate a new inventory snapshot directory."))
 }
-fn cumulative_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> {
-    let loaded = packs(state)?;
-    inventory::assess(state, &loaded)?;
-    if let Some(active) = &state.active_pack {
-        return Ok(loaded
-            .into_iter()
-            .find(|p| p.content_digest == active.content_digest));
+/// The selected pack and, only for a pointerless merged history, its ordered inputs.
+struct CumulativePack {
+    current: Option<Pack>,
+    inputs: Vec<Pack>,
+    staged_digests: BTreeMap<(String, &'static str), String>,
+}
+
+fn cumulative_pack(state: &InventoryState) -> Result<CumulativePack, Diagnostic> {
+    let mut inputs = packs(state)?;
+    inventory::assess(state, &inputs)?;
+    let current = if let Some(active) = &state.active_pack {
+        inputs
+            .drain(..)
+            .find(|p| p.content_digest == active.content_digest)
+    } else if inputs.len() < 2 {
+        inputs.pop()
+    } else {
+        inputs.sort_by_key(|p| environment::parse_time(&p.created_at).ok());
+        Some(fold_snapshots(
+            &inputs,
+            env!("CARGO_PKG_VERSION"),
+            environment::KNOWLEDGE_REVISION,
+        )?)
+    };
+    Ok(CumulativePack {
+        current,
+        inputs,
+        staged_digests: BTreeMap::new(),
+    })
+}
+
+fn fold_snapshots(inputs: &[Pack], producer: &str, revision: &str) -> Result<Pack, Diagnostic> {
+    let ([first, second], rest) = inputs
+        .split_first_chunk()
+        .expect("multiple retained snapshots");
+    let merged = environment::merge_historical_with_writer(first, second, producer, revision)?;
+    rest.iter().try_fold(merged, |previous, next| {
+        environment::merge_historical_with_writer(&previous, next, producer, revision)
+    })
+}
+
+impl CumulativePack {
+    fn matches_predecessor(
+        &mut self,
+        producer: &str,
+        expected: Option<&str>,
+    ) -> Result<bool, Diagnostic> {
+        let (Some(current), Some(expected)) = (&self.current, expected) else {
+            return Ok(self.current.is_none() && expected.is_none());
+        };
+        let current_writer = (env!("CARGO_PKG_VERSION"), environment::KNOWLEDGE_REVISION);
+        let historical_writers = environment::compatible_knowledge_revisions()
+            .filter(|_| !self.inputs.is_empty())
+            .map(|revision| (producer, revision))
+            .filter(|writer| *writer != current_writer);
+        for writer in std::iter::once(current_writer).chain(historical_writers) {
+            use std::collections::btree_map::Entry;
+            let digest = match self.staged_digests.entry((writer.0.to_owned(), writer.1)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let digest = if writer == current_writer {
+                        staged_predecessor_digest(current)?
+                    } else {
+                        let rebuilt = fold_snapshots(&self.inputs, writer.0, writer.1)?;
+                        staged_predecessor_digest(&rebuilt)?
+                    };
+                    entry.insert(digest)
+                }
+            };
+            if digest == expected {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
-    // Older workflow states may contain separate source snapshots. Merge them once
-    // before the next run so its activated pack remains directly usable by writing.
-    let mut loaded = loaded;
-    loaded.sort_by_key(|p| cqlmatic::environment::parse_time(&p.created_at).ok());
-    let mut cumulative = None;
-    for pack in loaded {
-        cumulative = Some(match cumulative {
-            Some(previous) => cqlmatic::environment::merge_historical(&previous, &pack)?,
-            None => pack,
-        });
-    }
-    Ok(cumulative)
 }
 
 fn cumulative_pack_bytes(pack: &Pack) -> Result<Vec<u8>, Diagnostic> {
@@ -721,19 +780,11 @@ fn cumulative_pack_bytes(pack: &Pack) -> Result<Vec<u8>, Diagnostic> {
         .map_err(|_| fail("Cannot serialize the cumulative environment pack."))
 }
 
-fn cumulative_predecessor(state: &InventoryState) -> Result<Option<String>, Diagnostic> {
-    staged_predecessor_digest(cumulative_pack(state)?.as_ref())
-}
-
-fn staged_predecessor_digest(pack: Option<&Pack>) -> Result<Option<String>, Diagnostic> {
-    Ok(pack
-        .map(cumulative_pack_bytes)
-        .transpose()?
-        .map(|mut bytes| {
-            // create_new_bytes adds this newline when staging the predecessor.
-            bytes.push(b'\n');
-            cqlmatic::sha256_hex(&bytes)
-        }))
+fn staged_predecessor_digest(pack: &Pack) -> Result<String, Diagnostic> {
+    let mut bytes = cumulative_pack_bytes(pack)?;
+    // create_new_bytes adds this newline when staging the predecessor.
+    bytes.push(b'\n');
+    Ok(cqlmatic::sha256_hex(&bytes))
 }
 
 fn promote_discovery(
@@ -783,8 +834,11 @@ fn promote_discovery(
         }
         return Ok(None);
     }
-    let predecessor = cumulative_predecessor(state)?;
-    if run.status == "superseded" || predecessor != completion.predecessor_pack_sha256 {
+    let matches_predecessor = cumulative_pack(state)?.matches_predecessor(
+        env!("CARGO_PKG_VERSION"),
+        completion.predecessor_pack_sha256.as_deref(),
+    )?;
+    if run.status == "superseded" || !matches_predecessor {
         let mut diagnostic = discovery_run_failure(
             run_index,
             "Discovery completed against an earlier inventory. Prepare discovery again from the current inventory. The completed run's pack and receipt are retained.",
@@ -1187,6 +1241,17 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         output(&json!({"schema_version":1,"action":action}))?;
         return Ok(0);
     }
+    if args.brief
+        && matches!(
+            request.action,
+            InventoryAction::DispatchRefresh { .. } | InventoryAction::DispatchCapability { .. }
+        )
+    {
+        return Err(Diagnostic::error(
+            "INVENTORY_BRIEF_DISPATCH",
+            DISPATCH_BRIEF_REFUSED,
+        ));
+    }
     let session_id = match &request.action {
         InventoryAction::PrepareRefresh { session_id, .. }
         | InventoryAction::DispatchRefresh { session_id, .. } => Some(session_id.clone()),
@@ -1313,7 +1378,7 @@ fn inspect_next_probe_run(
         if !mcp::has_discovery_work_after_resume(&relay) {
             query_budget_action(false, relay.request.max_queries).to_owned()
         } else {
-            format!("Submit resume-discovery with run_index={index} to continue this run.")
+            DiscoveryStepAdvice::Resume.message(index)
         }
     });
     Ok(NextProbeRun {
@@ -1338,6 +1403,10 @@ const ROW_LIMIT_DEADLINE_ACTION: &str =
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
+const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
+const DISPATCH_BRIEF_REFUSED: &str = "Dispatch returns the exact search arguments only in full output, so nothing was reserved. Send it again with --json and without --brief.";
+const PREPARE_REFRESH_NEXT: &str = "Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime.";
+const PREPARE_CAPABILITIES_NEXT: &str = "Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack.";
 
 fn row_limit_action(legacy: bool, expired: bool) -> &'static str {
     if legacy {
@@ -1485,6 +1554,10 @@ fn next_probe(
     }
     let mut expired = mcp::time_limit_passed(&run.relay, &discovery::timestamp());
     let mut relay_quiet = mcp::quiet_source_ids(&run.relay).ok().flatten();
+    // Brief output omits it: it holds the view name and hashes.
+    let cancellation_report = (!brief)
+        .then(|| mcp::cancellation_report_fields(&run.relay))
+        .flatten();
     drop(run);
 
     let mut dispatched = false;
@@ -1613,6 +1686,9 @@ fn next_probe(
     }
     if let Some(id) = outstanding {
         action["outstanding_probe_id"] = json!(id);
+        if let Some(report) = cancellation_report {
+            action["cancellation_report"] = report;
+        }
     }
     if let Some(id) = source_id {
         action["source_id"] = json!(id);
@@ -3035,6 +3111,10 @@ fn cleanup_prune_file(
         return Ok(());
     };
     let remove = |path: &Path| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Inventory pruning verified these snapshot files and sidecars belong to a durably retired snapshot."
+        )]
         std::fs::remove_file(path)
             .map_err(|error| storage::access_error("LOCAL_IO", "cannot be removed", path, &error))
     };
@@ -3051,6 +3131,10 @@ fn cleanup_prune_file(
     {
         let detached = detached_path(logical);
         if size.is_some() && file == logical {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Inventory pruning moves the verified retired snapshot to its same-directory cleanup path while holding its writer lock."
+            )]
             std::fs::rename(file, &detached).map_err(|error| {
                 storage::access_error("LOCAL_IO", "cannot be detached", file, &error)
             })?;
@@ -3091,6 +3175,10 @@ fn cleanup_prune_unit(
         }
         cleanup_prune_file(&logical, &file, size, guard, reclaimed)?;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Inventory pruning owns this retired snapshot directory and removes it only when it is empty."
+    )]
     match std::fs::remove_dir(&unit.directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3359,7 +3447,8 @@ fn apply_locked_options(
         InventoryAction::DiscoveryStep { run_index, .. }
         | InventoryAction::DispatchDiscovery { run_index, .. }
         | InventoryAction::PauseDiscovery { run_index }
-        | InventoryAction::ResumeDiscovery { run_index } => {
+        | InventoryAction::ResumeDiscovery { run_index }
+        | InventoryAction::SettleCancelledDiscovery { run_index, .. } => {
             Some(discovery_run_index(&state, *run_index)?)
         }
         _ => None,
@@ -3518,6 +3607,7 @@ fn apply_locked_options(
             }
         }
         let mut ended_runs = Vec::new();
+        let mut prior = None;
         if !relay_guards.is_empty() {
             // Validate every reference before durably associating pre-owner resumable checkpoints.
             for (index, run) in state.discovery_runs.iter().enumerate() {
@@ -3537,7 +3627,7 @@ fn apply_locked_options(
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
                 verify_run_reference(&state, run, &relay)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
-                if preflight_foreign_run(&state, &action, index, &relay, writer, &now)
+                if preflight_foreign_run(&state, &action, index, &relay, writer, &now, &mut prior)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 {
                     ended_runs.push(index);
@@ -3552,7 +3642,7 @@ fn apply_locked_options(
                 ));
             }
         }
-        let prepared = preflight_prepare_discovery(&state, &action, &now)?;
+        let prepared = preflight_prepare_discovery(&state, &action, &now, prior)?;
         for (index, relay) in relay_guards.iter().enumerate() {
             if let Some(relay) = relay {
                 mcp::bind_inventory_owner(relay, writer)
@@ -3975,23 +4065,27 @@ enum DiscoveryStepAdvice {
     Recover,
     LegacyFrontier,
     Reserve,
+    Resume,
 }
 
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
         Self::Reserve,
+        Self::Resume,
     ];
 
     fn message(self, index: usize) -> String {
         match self {
             Self::Settle => format!(
-                "Submit the saved original result for the outstanding probe as a discovery-step answer with run_index={index}. Confirm settlement before starting another search."
+                "Submit the saved original result for the outstanding probe as a discovery-step answer with run_index={index}. Confirm settlement before starting another search.{}",
+                cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search."
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search.{}",
+                cancellation_advice(index)
             ),
             Self::LegacyFrontier => format!(
                 "Read the full discovery-step output for run_index={index} for the exact arguments of the listed probes. Submit their saved results as discovery-step answers."
@@ -3999,8 +4093,17 @@ impl DiscoveryStepAdvice {
             Self::Reserve => format!(
                 "Submit next-probe with run_index={index} to reserve the next probe, or use dispatch-discovery with a probe_id from the full step output."
             ),
+            Self::Resume => {
+                format!("Submit resume-discovery with run_index={index} to continue this run.")
+            }
         }
     }
+}
+
+fn cancellation_advice(index: usize) -> String {
+    format!(
+        " If the host confirms this exact attempt was cancelled and cleaned up, save next-probe's cancellation_report with outcome \"cancelled\", cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", then submit settle-cancelled-discovery with run_index={index}."
+    )
 }
 
 fn discovery_step_advice(
@@ -4185,6 +4288,15 @@ fn action_brief(action: &Value) -> Value {
     {
         compact["next_action"] = json!(next);
     }
+    // An execution descriptor never enters a brief; say where the full one is.
+    if action.get("arguments").is_some() && action.get("search_budget").is_some() {
+        compact["next_action"] = json!(SCOUT_BRIEF_POINTER);
+    }
+    if let Some(next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT)) =
+        action["next_action"].as_str()
+    {
+        compact["next_action"] = json!(next);
+    }
     if action["run"]["failure"].is_object() {
         compact["outcome"] = json!("incomplete");
         compact["next_action"] =
@@ -4244,10 +4356,13 @@ fn action_brief(action: &Value) -> Value {
     if let Some(probes) = action["relay"]["probes"].as_array() {
         compact["pending_probe_count"] = json!(probes.len());
     }
-    if matches!(
-        action["relay"]["status"].as_str(),
-        Some("needs-probes" | "cleanup-pending" | "cancel-requested")
-    ) || (action.get("relay").is_none() && action["run_index"].is_u64())
+    let paused = action["relay"]["status"] == "paused";
+    if paused
+        || matches!(
+            action["relay"]["status"].as_str(),
+            Some("needs-probes" | "cleanup-pending" | "cancel-requested")
+        )
+        || (action.get("relay").is_none() && action["run_index"].is_u64())
     {
         // Only project fixed instructions parameterized by the selected run's numeric index.
         if let Some(next) = action["next_action"].as_str()
@@ -4261,7 +4376,12 @@ fn action_brief(action: &Value) -> Value {
                         .into_iter()
                         .any(|advice| advice.message(index) == next)
                 });
-            compact["next_action"] = json!(if approved { next } else { FULL_STEP });
+            // A paused run keeps any fixed step projected above.
+            if approved {
+                compact["next_action"] = json!(next);
+            } else if !paused {
+                compact["next_action"] = json!(FULL_STEP);
+            }
         }
     }
     // The cost figures are counts, so they fit the brief budget whatever else the action holds.
@@ -4953,10 +5073,10 @@ fn check_discovery_predecessor_for(
 ) -> Result<(), Diagnostic> {
     if let Some(session) = &relay.session
         && !matches!(relay.status.as_str(), "activating" | "activated")
-        && session
+        && let expected = session
             .verified_predecessor(&relay.pack)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
-            != cumulative_predecessor(state)?.as_deref()
+        && !cumulative_pack(state)?.matches_predecessor(&relay.producer_version, expected)?
     {
         return Err(discovery_run_failure(index, STALE_DISCOVERY_PREDECESSOR));
     }
@@ -4993,6 +5113,7 @@ fn preflight_foreign_run(
     relay: &mcp::State,
     owner: &storage::Writer,
     now: &str,
+    prior: &mut Option<CumulativePack>,
 ) -> Result<bool, Diagnostic> {
     let owned = mcp::inspect_inventory_owner(relay, owner)?;
     let Err(version) = mcp::require_current_producer(relay) else {
@@ -5034,12 +5155,13 @@ fn preflight_foreign_run(
             *max_seconds,
         )?;
         if matches_discovery_request(relay, &request)?
-            && relay
+            && let expected = relay
                 .session
                 .as_ref()
                 .expect("paused resumable checked")
                 .verified_predecessor(&relay.pack)?
-                == cumulative_predecessor(state)?.as_deref()
+            && retained_predecessors(state, prior)?
+                .matches_predecessor(&relay.producer_version, expected)?
         {
             return Err(discovery_run_failure(
                 index,
@@ -5144,6 +5266,7 @@ fn preflight_prepare_discovery(
     state: &InventoryState,
     action: &InventoryAction,
     now: &str,
+    mut prior: Option<CumulativePack>,
 ) -> Result<Option<PreparedDiscovery>, Diagnostic> {
     let InventoryAction::PrepareDiscovery {
         start,
@@ -5174,8 +5297,8 @@ fn preflight_prepare_discovery(
         *max_seconds,
     )?;
     discovery::check_source_count(&request)?;
-    check_retained_searches(state, Some(&request), None, now)?;
-    let prior = cumulative_pack(state)?;
+    check_retained_searches_with_prior(state, Some(&request), None, now, &mut prior)?;
+    let prior = retained_predecessors(state, &mut prior)?.current.take();
     discovery::admit(
         &request,
         prior.as_ref().map(|pack| pack.created_at.as_str()),
@@ -5315,6 +5438,26 @@ fn check_retained_searches(
     selected_run: Option<usize>,
     now: &str,
 ) -> Result<(), Diagnostic> {
+    check_retained_searches_with_prior(state, request, selected_run, now, &mut None)
+}
+
+fn retained_predecessors<'a>(
+    state: &InventoryState,
+    prior: &'a mut Option<CumulativePack>,
+) -> Result<&'a mut CumulativePack, Diagnostic> {
+    match prior {
+        Some(loaded) => Ok(loaded),
+        None => Ok(prior.insert(cumulative_pack(state)?)),
+    }
+}
+
+fn check_retained_searches_with_prior(
+    state: &InventoryState,
+    request: Option<&discovery::DiscoverRequest>,
+    selected_run: Option<usize>,
+    now: &str,
+    prior: &mut Option<CumulativePack>,
+) -> Result<(), Diagnostic> {
     check_capability_attempts_settled(state)?;
     let environment = state.target.as_ref().map(|t| &t.environment);
     if request.is_some_and(|r| environment != Some(&r.environment)) {
@@ -5362,17 +5505,15 @@ fn check_retained_searches(
                 .verified_predecessor(&relay.pack)
                 .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 .map(str::to_owned);
-            identical_paused.push((index, predecessor));
+            identical_paused.push((index, relay.producer_version, predecessor));
         }
     }
-    if !identical_paused.is_empty() {
-        let predecessor = cumulative_predecessor(state)?;
-        if let Some((index, _)) = identical_paused
-            .iter()
-            .find(|(_, previous)| previous == &predecessor)
+    for (index, producer, expected) in identical_paused {
+        if retained_predecessors(state, prior)?
+            .matches_predecessor(&producer, expected.as_deref())?
         {
             return Err(discovery_run_failure(
-                *index,
+                index,
                 &format!(
                     "An identical discovery request is safely paused. Submit resume-discovery with run_index {index} to retain its accepted captures and remaining budget."
                 ),
@@ -5498,7 +5639,7 @@ fn apply(
             let status = run.status();
             state.capability_runs.push(run);
             Ok(json!({"capability":status,"executes_searches":false,
-                "next_action":"Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack."}))
+                "next_action":PREPARE_CAPABILITIES_NEXT}))
         }
         InventoryAction::DispatchCapability {
             run_id,
@@ -5705,7 +5846,7 @@ fn apply(
             Ok(
                 json!({"attempt_id":id,"phase":"prepared","executes_searches":false,
                 "evidence_basis":"caller-attested protected host capability evidence; not independent provider verification",
-                "next_action":"Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime."}),
+                "next_action":PREPARE_REFRESH_NEXT}),
             )
         }
         InventoryAction::DispatchRefresh {
@@ -5815,7 +5956,7 @@ fn apply(
             }
             let plan = state.prepare_scout_with_budget(environment, start, end, max_seconds)?;
             Ok(
-                json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path and exact arguments."}),
+                json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."}),
             )
         }
         InventoryAction::ImportScout {
@@ -5825,6 +5966,19 @@ fn apply(
         } => {
             distinct_from_state(path, Path::new(&result_file))?;
             let raw = storage::read_bytes(Path::new(&result_file), mcp::MAX_RESULT_BYTES as u64)?;
+            let arguments = match arguments {
+                Some(arguments) => arguments,
+                None => state
+                    .scout_plan
+                    .as_ref()
+                    .map(|plan| plan.arguments.clone())
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "INVENTORY_EVIDENCE",
+                            "Prepare scouting before importing its saved response.",
+                        )
+                    })?,
+            };
             state.import_scout(arguments, &raw, &retrieved_at)?;
             Ok(Value::Null)
         }
@@ -6000,8 +6154,12 @@ fn apply(
                 distinct_from_state(path, input)?;
             }
             let relay_path = Path::new(&run.state_path);
-            let resumable =
-                read_json::<mcp::State>(relay_path).is_ok_and(|s| mcp::is_resumable(&s));
+            let checkpoint = read_json_bytes(relay_path).ok();
+            let resumable = checkpoint
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<mcp::State>(bytes).ok())
+                .is_some_and(|s| mcp::is_resumable(&s));
+            let checkpoint_sha256 = checkpoint.map(|bytes| cqlmatic::sha256_hex(&bytes));
             let result = if resumable {
                 mcp::step_resumable(relay_path, &answers)
             } else {
@@ -6097,9 +6255,16 @@ fn apply(
                         }
                         None => {
                             if output.status == "cleanup-pending" {
+                                // The same refused file again leaves the checkpoint unchanged and is recorded once.
                                 if !answers.is_empty()
                                     && let Some(diagnostic) = output.diagnostics.first()
                                     && diagnostic.code != "DISCOVERY_CLEANUP_PENDING"
+                                    && checkpoint_sha256
+                                        != read_json_bytes(Path::new(
+                                            &state.discovery_runs[run_index].state_path,
+                                        ))
+                                        .ok()
+                                        .map(|bytes| cqlmatic::sha256_hex(&bytes))
                                 {
                                     state.failures.push(InventoryFailure {
                                         stage: format!(
@@ -6249,6 +6414,31 @@ fn apply(
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             Ok(json!({"relay":output,"executes_searches":false}))
+        }
+        InventoryAction::SettleCancelledDiscovery {
+            run_index,
+            probe_id,
+            evidence_file,
+        } => {
+            let run_index = discovery_run_index(state, run_index)?;
+            distinct_from_state(path, Path::new(&evidence_file))?;
+            let run = state
+                .discovery_runs
+                .get_mut(run_index)
+                .ok_or_else(|| fail("No prepared discovery to settle."))?;
+            let output = mcp::settle_cancelled(
+                Path::new(&run.state_path),
+                &probe_id,
+                Path::new(&evidence_file),
+            )
+            .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            run.status = output.status.into();
+            run.answered = output.answered;
+            sync_quiet_sources(run, &output);
+            run.elapsed_seconds = resumable_elapsed(&run.state_path)
+                .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            Ok(json!({"relay":output,
+                "next_action":DiscoveryStepAdvice::Resume.message(run_index),"executes_searches":false}))
         }
         InventoryAction::ResumeDiscovery { run_index } => {
             let run_index = discovery_run_index(state, run_index)?;
@@ -6415,14 +6605,13 @@ fn import_run_advice(
 fn guard_import_runs(
     state: &InventoryState,
     inventory_writer: &storage::Writer,
-    previous: Option<&Pack>,
+    previous: &mut CumulativePack,
     now: &str,
     supersede_runs: bool,
 ) -> Result<(Vec<usize>, Vec<storage::Writer>), Diagnostic> {
     if state.discovery_runs.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let current_pred = staged_predecessor_digest(previous)?;
     let mut guards = Vec::new();
     let mut blockers = Vec::new();
     let mut details = vec![IMPORT_DISPLACES_DISCOVERY.to_owned()];
@@ -6470,23 +6659,26 @@ fn guard_import_runs(
         ) {
             mcp::inspect_activation_artifacts(&relay).map_err(invalid)?;
         }
-        let matches_predecessor = if matches!(relay.status.as_str(), "activating" | "activated")
+        let file_digest;
+        let expected = if matches!(relay.status.as_str(), "activating" | "activated")
             || (relay.status == "activation-blocked"
                 && mcp::activation_predecessor(&relay).is_some())
         {
-            mcp::activation_predecessor(&relay) == Some(current_pred.as_deref())
+            mcp::activation_predecessor(&relay)
         } else if let Some(session) = &relay.session {
-            session.verified_predecessor(&relay.pack).map_err(invalid)? == current_pred.as_deref()
+            Some(session.verified_predecessor(&relay.pack).map_err(invalid)?)
         } else {
             let present = crate::setup_cli::private_input_exists(&relay.pack).map_err(invalid)?;
-            let predecessor = present
+            file_digest = present
                 .then(|| storage::read_bytes(&relay.pack, environment::MAX_PACK_BYTES))
                 .transpose()
                 .map_err(invalid)?
                 .map(|bytes| cqlmatic::sha256_hex(&bytes));
-            predecessor == current_pred
+            Some(file_digest.as_deref())
         };
-        if matches_predecessor {
+        if let Some(expected) = expected
+            && previous.matches_predecessor(&relay.producer_version, expected)?
+        {
             blockers.push(index);
             if !supersede_runs {
                 let advice = import_run_advice(state, &relay, index, inventory_writer, now)
@@ -6553,8 +6745,9 @@ fn import_pack(
             pack.created_at
         )));
     }
-    let previous = cumulative_pack(state)?;
-    let result = match (&previous, mode) {
+    let mut history = cumulative_pack(state)?;
+    let previous = &history.current;
+    let result = match (previous, mode) {
         (Some(previous), ImportPackMode::Update) => {
             let promoted: BTreeSet<_> = state
                 .packs
@@ -6603,13 +6796,8 @@ fn import_pack(
         return Ok(reply);
     }
 
-    let (superseded, guards) = guard_import_runs(
-        state,
-        inventory_writer,
-        previous.as_ref(),
-        now,
-        supersede_runs,
-    )?;
+    let (superseded, guards) =
+        guard_import_runs(state, inventory_writer, &mut history, now, supersede_runs)?;
     let directory = snapshot_directory(path, state, "import", state.packs.len() + 1)?;
     let destination = directory.join("pack.json");
     let bytes = cumulative_pack_bytes(&cumulative)?;
@@ -7672,6 +7860,252 @@ mod tests {
             .unwrap()
     }
 
+    fn fixture_write(path: &Path, value: &impl Serialize) {
+        storage::Writer::acquire(path)
+            .unwrap()
+            .commit_bytes(&serde_json::to_vec_pretty(value).unwrap(), MAX_STATE_BYTES)
+            .unwrap();
+    }
+
+    fn retain_snapshot(path: &Path, pack: &Pack) -> PackReference {
+        fixture_write(path, pack);
+        PackReference {
+            path: absolute_path(path).unwrap(),
+            content_digest: pack.content_digest.clone(),
+            imported_at: pack.created_at.clone(),
+            pruned_at: None,
+            cleanup_pending: false,
+            input_content_digest: None,
+            discovery_run: None,
+        }
+    }
+
+    fn prepare_two_sources() -> Value {
+        json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z",
+            "end":"2026-01-02T00:00:00Z","max_queries":2,"max_seconds":3600})
+    }
+
+    struct RevisionRun {
+        path: PathBuf,
+        retained: Vec<PackReference>,
+        pending: Value,
+    }
+
+    impl Drop for RevisionRun {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
+        }
+    }
+
+    impl RevisionRun {
+        fn new(input_count: usize) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "cqlmatic-revision-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let mut run = Self {
+                path: root.join("inventory.json"),
+                retained: vec![],
+                pending: Value::Null,
+            };
+            let environment: cqlmatic::contracts::EnvironmentId =
+                serde_json::from_str(include_str!("../examples/environment.json")).unwrap();
+            run.action(
+                json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
+            );
+            run.action(json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+                "context":"Synthetic snapshot history","expected_sources":[{"type":"first"},{"type":"second"}]}));
+            let mut inputs = Vec::new();
+            for day in 1..=input_count {
+                let pack = Pack::new(
+                    environment.clone(),
+                    format!("2025-12-{day:02}T00:00:00Z"),
+                    environment::PackData::default(),
+                )
+                .unwrap();
+                run.retained.push(retain_snapshot(
+                    &root.join(format!("input-{day}.json")),
+                    &pack,
+                ));
+                inputs.push(pack);
+            }
+            let mut state = load(&run.path).unwrap();
+            // Store newest first so replay also checks the original chronological fold.
+            run.retained.reverse();
+            state.packs = run.retained.clone();
+            fixture_write(&run.path, &state);
+            let mut current = inputs[0].clone();
+            let mut historical = inputs[0].clone();
+            for input in &inputs[1..] {
+                current = environment::merge_historical(&current, input).unwrap();
+                historical = environment::merge_historical(&historical, input).unwrap();
+                historical.knowledge_revision =
+                    "29db942fa5364af3a454e8e6525d20b7d9337075958807280f3d998dc8504357".into();
+                historical.content_digest = historical.digest().unwrap();
+                historical.validate().unwrap();
+            }
+            let staged = |pack: &Pack| format!("{}\n", serde_json::to_string_pretty(pack).unwrap());
+            let historical_bytes = staged(&historical);
+            assert_ne!(staged(&current), historical_bytes);
+            let reference = retain_snapshot(&root.join("historical.json"), &historical);
+            state.packs.push(reference.clone());
+            state.active_pack = Some(reference);
+            fixture_write(&run.path, &state);
+            let prepared = run.action(prepare_two_sources());
+            let checkpoint = &load(&run.path).unwrap().discovery_runs[0];
+            assert_eq!(
+                std::fs::read(&checkpoint.pack_path).unwrap(),
+                historical_bytes.as_bytes()
+            );
+            let first = &prepared["relay"]["probes"][0]["probe_id"];
+            run.dispatch(first);
+            let progress = run.answer(first);
+            assert_eq!(progress["relay"]["answered"], 1);
+            run.pending = progress["relay"]["probes"].clone();
+            assert_eq!(run.pending.as_array().unwrap().len(), 1);
+            assert_ne!(run.pending[0]["probe_id"], *first);
+            run
+        }
+
+        fn action(&self, value: Value) -> Value {
+            apply_and_store(&self.path, serde_json::from_value(value).unwrap())
+                .unwrap()
+                .1
+        }
+
+        fn dispatch(&self, probe: &Value) {
+            self.action(json!({"kind":"dispatch-discovery","probe_id":probe}));
+        }
+
+        fn answer(&self, probe: &Value) -> Value {
+            let file = self.path.with_file_name("answer.json");
+            fixture_write(&file, &json!({"result":[{"events":10}]}));
+            self.action(
+                json!({"kind":"discovery-step","answers":[{"probe_id":probe,"result_file":file}]}),
+            )
+        }
+
+        fn restore_inputs(&self, mut state: InventoryState) {
+            state.active_pack = None;
+            state.packs = self.retained.clone();
+            state.validate().unwrap();
+            fixture_write(&self.path, &state);
+        }
+
+        fn pause(&self) {
+            self.action(json!({"kind":"pause-discovery"}));
+            self.restore_inputs(load(&self.path).unwrap());
+        }
+
+        fn refused(&self, action: Value, message: &str) {
+            let before = std::fs::read(&self.path).unwrap();
+            let checkpoint = load(&self.path).unwrap().discovery_runs[0]
+                .state_path
+                .clone();
+            let relay = std::fs::read(&checkpoint).unwrap();
+            let result = apply_and_store(&self.path, serde_json::from_value(action).unwrap());
+            let error = result.expect_err("action should have been refused");
+            assert_eq!(error.pointer.as_deref(), Some("/discovery_runs/0"));
+            assert!(error.message.contains(message), "{error:?}");
+            assert_eq!(std::fs::read(&self.path).unwrap(), before);
+            assert_eq!(std::fs::read(checkpoint).unwrap(), relay);
+        }
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_duplicate_prepare() {
+        let run = RevisionRun::new(2);
+        run.pause();
+        run.refused(prepare_two_sources(), "resume-discovery with run_index 0");
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_resume() {
+        let run = RevisionRun::new(2);
+        run.pause();
+        let resumed = run.action(json!({"kind":"resume-discovery"}));
+        assert_eq!(resumed["relay"]["answered"], 1);
+        assert_eq!(resumed["relay"]["probes"], run.pending);
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_three_inputs() {
+        let run = RevisionRun::new(3);
+        run.pause();
+        assert_eq!(
+            run.action(json!({"kind":"resume-discovery"}))["relay"]["probes"],
+            run.pending
+        );
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_changed_input() {
+        let run = RevisionRun::new(2);
+        run.pause();
+        let mut state = load(&run.path).unwrap();
+        let previous = storage::read_pack(Path::new(&state.packs[0].path)).unwrap();
+        let replacement = Pack::new(
+            previous.environment,
+            "2025-12-15T00:00:00Z".into(),
+            previous.data,
+        )
+        .unwrap();
+        state.packs[0] =
+            retain_snapshot(&run.path.with_file_name("replacement.json"), &replacement);
+        fixture_write(&run.path, &state);
+        run.refused(
+            json!({"kind":"resume-discovery"}),
+            STALE_DISCOVERY_PREDECESSOR,
+        );
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_import_guard() {
+        let run = RevisionRun::new(2);
+        run.pause();
+        let state = load(&run.path).unwrap();
+        let pack = Pack::new(state.target.unwrap().environment, "2025-12-21T00:00:00Z".into(),
+            environment::PackData { provenance: vec![json!({"id":"prov:extra","source_type":"manual-curation",
+                "canonical_source":"Additional snapshot","retrieved_at":"2025-12-21","coverage_status":"declared-only",
+                "redaction_status":"none"})], ..Default::default() }).unwrap();
+        let path = run.path.with_file_name("incoming.json");
+        fixture_write(&path, &pack);
+        run.refused(
+            json!({"kind":"import-pack","pack_file":path}),
+            IMPORT_DISPLACES_DISCOVERY,
+        );
+    }
+
+    #[test]
+    fn legacy_revision_predecessor_activation_recovery() {
+        let run = RevisionRun::new(2);
+        let probe = &run.pending[0]["probe_id"];
+        run.dispatch(probe);
+        let before = load(&run.path).unwrap();
+        assert_eq!(run.answer(probe)["relay"]["status"], "complete");
+        let completed = &before.discovery_runs[0];
+        let frozen = std::fs::read(&completed.pack_path).unwrap();
+        let receipt = std::fs::read(&completed.receipt_path).unwrap();
+        let expected = storage::decode_pack(&frozen).unwrap().content_digest;
+        let active_path = completed.pack_path.clone();
+        let receipt_path = completed.receipt_path.clone();
+        run.restore_inputs(before);
+        for _ in 0..2 {
+            let reply = run.action(json!({"kind":"discovery-step","answers":[]}));
+            let recovered = load(&run.path).unwrap();
+            assert_eq!(recovered.discovery_runs[0].status, "complete", "{reply}");
+            let active = recovered.active_pack.unwrap();
+            assert_eq!(active.path, active_path);
+            assert_eq!(active.content_digest, expected);
+            assert_eq!(std::fs::read(&active_path).unwrap(), frozen);
+            assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
+        }
+    }
+
     fn source_work_run(
         path: &Path,
         source: &str,
@@ -8191,6 +8625,45 @@ mod tests {
         let error = brief_bytes(json!({"references":[],"unbounded":raw})).unwrap_err();
         assert_eq!(error.code, "INVENTORY_BRIEF_FAILED");
         assert!(!error.message.contains(&raw));
+    }
+
+    #[test]
+    fn brief_prepare_replies_say_what_to_do_next_without_search_arguments() {
+        let directory =
+            std::env::temp_dir().join(format!("cqlmatic-brief-prepare-{}", std::process::id()));
+        crate::setup_cli::protect_directory(&directory).unwrap();
+        let path = directory.join("state.json");
+        let (_, scout) = work_action(
+            &path,
+            json!({"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"0".repeat(32),
+                "view":"synthetic_view"},"start":"2026-01-01T00:00:00Z",
+                "end":"2026-01-02T00:00:00Z","max_seconds":60}),
+            MAX_STATE_BYTES,
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(scout["arguments"].is_object(), "{scout}");
+        assert!(scout["search_budget"].is_object(), "{scout}");
+        let brief = action_brief(&scout);
+        assert_eq!(brief["next_action"], SCOUT_BRIEF_POINTER);
+        let text = brief.to_string();
+        for withheld in [
+            "\"arguments\"",
+            "\"search_budget\"",
+            "\"query_string\"",
+            "\"repository\"",
+            scout["arguments"]["query_string"].as_str().unwrap(),
+            scout["arguments"]["repository"].as_str().unwrap(),
+        ] {
+            assert!(!text.contains(withheld), "{withheld}: {text}");
+        }
+        for reply in [
+            json!({"attempt_id":"refresh-1","phase":"prepared","executes_searches":false,
+                "evidence_basis":"caller-attested","next_action":PREPARE_REFRESH_NEXT}),
+            json!({"capability":{"run_id":"cap-1"},"executes_searches":false,
+                "next_action":PREPARE_CAPABILITIES_NEXT}),
+        ] {
+            assert_eq!(action_brief(&reply)["next_action"], reply["next_action"]);
+        }
     }
 
     #[test]

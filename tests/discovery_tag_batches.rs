@@ -691,12 +691,13 @@ fn tag_stage_order() {
 
 #[test]
 fn cap_and_tags() {
-    // Twenty plain fields and a plain Vendor in the recent listing, the nine tag candidates, an
-    // unlisted requested tagged kind with events and an unlisted one without.
-    let mut sample = (0..20)
+    // Seventeen lowercase fields, plain Vendor, and three lower-priority overflow fields in the
+    // recent listing, the nine tag candidates, an unlisted requested tagged kind with events and
+    // an unlisted one without.
+    let mut sample = (0..17)
         .map(|index| format!("f{index:02}"))
         .collect::<Vec<_>>();
-    sample.push("Vendor".into());
+    sample.extend(["Vendor", "Vendor.extra.a", "Vendor.extra.b", "@extra"].map(String::from));
     let mut world = World {
         sample,
         total_a: 100,
@@ -707,7 +708,7 @@ fn cap_and_tags() {
     .w(&[("#requested.kind", 120), ("rare.one", 4)])
     .facet("#requested.kind", &[("alpha", 5), ("beta", 7)]);
     world.rare = strings(&["rare.one"]);
-    for index in 0..20 {
+    for index in 0..17 {
         world.a.insert(format!("f{index:02}"), 40);
     }
     let r = quick(json!({
@@ -780,7 +781,7 @@ fn cap_and_tags() {
     assert_eq!(requested["coverage"]["rate"], 0.12);
     assert_eq!(requested["observation_window"], format!("{START}/{END}"));
     assert_genuine(&report, &pack, "#requested.kind");
-    for name in ["f17", "f18", "f19"] {
+    for name in ["Vendor.extra.a", "Vendor.extra.b", "@extra"] {
         assert!(
             field(&pack, name)["coverage"]["observed"].is_null(),
             "{name}"

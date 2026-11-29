@@ -1197,6 +1197,10 @@ fn write_new_copilot_config(
             }
         })?;
         drop(file);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Setup owns the temporary name and the hard link now holds the published configuration."
+        )]
         fs::remove_file(&temp).map_err(|_| err("SETUP_DURABILITY", "Copilot configuration is visible, but candidate cleanup failed. Inspect it before retrying."))?;
         sync_directory(private_dir)?;
         sync_directory(parent)?;
@@ -1210,6 +1214,10 @@ fn write_new_copilot_config(
         Ok(())
     })();
     if temp.exists() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Setup exclusively created this configuration candidate for the current write."
+        )]
         let _ = fs::remove_file(&temp);
     }
     result

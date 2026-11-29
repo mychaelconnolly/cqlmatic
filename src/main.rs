@@ -252,7 +252,17 @@ enum EnvCommand {
     },
     /// Read a snapshot, never credentials or the network.
     Inspect {
-        file: PathBuf,
+        #[arg(
+            conflicts_with = "state",
+            help = "Pack snapshot; without it, the active pack of the saved inventory"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Inventory state whose active pack to read; defaults to the local inventory state"
+        )]
+        state: Option<PathBuf>,
         #[arg(
             long,
             help = "Emit compact source and count overview; use detail flags to narrow"
@@ -446,6 +456,10 @@ fn reserved_preflight<T>(
         Ok(value) => Ok((file, value)),
         Err(d) => {
             drop(file);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Discovery reserved this empty receipt and preflight failed before any run began."
+            )]
             std::fs::remove_file(path).map_err(|_| {
                 Diagnostic::error(
                     "LOCAL_IO",
@@ -692,6 +706,25 @@ fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> 
             Ok(pack)
         })
         .transpose()
+}
+
+fn inventory_active_pack(selected: Option<PathBuf>) -> Result<Pack, Diagnostic> {
+    let explicit = selected.is_some();
+    let path = inventory_cli::state_path(selected)?;
+    if !setup_cli::private_input_exists(&path)? {
+        return Err(input_error(if explicit {
+            "Selected inventory state does not exist."
+        } else {
+            "No saved inventory. Pass a pack FILE or --state FILE."
+        }));
+    }
+    let (_, pack) =
+        inventory_cli::read_with_pack_reload(&path, parse_inventory_state, load_active_pack)?;
+    pack.ok_or_else(|| {
+        input_error(
+            "The inventory has no active pack yet. Run `cqlmatic status --json --summary` for the next inventory step, or pass a pack FILE.",
+        )
+    })
 }
 
 fn save_inventory_hints(
@@ -1602,13 +1635,17 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
         }
         EnvCommand::Inspect {
             file,
+            state,
             summary,
             full,
             field,
             source,
             limit,
         } => {
-            let mut p = storage::read_pack(&file)?;
+            let mut p = match file {
+                Some(file) => storage::read_pack(&file)?,
+                None => inventory_active_pack(state)?,
+            };
             let source_matches = |row: &Value| {
                 source.as_deref().is_none_or(|q| {
                     row["id"].as_str() == Some(q)
@@ -2028,6 +2065,10 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 && std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&receipt).ok()
             {
                 drop(receipt_file);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Discovery exclusively created this empty receipt and rejected the paths before running."
+                )]
                 let _ = std::fs::remove_file(&receipt);
                 return Err(input_error("Pack and receipt resolve to the same file."));
             }

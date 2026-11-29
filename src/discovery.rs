@@ -1374,16 +1374,36 @@ fn stratified_source(
             .map(|(field, _)| field.clone()),
     );
     let mandatory = validate_mandatory_population(r, s, &observed)?;
-    let newly_seen = rare_fields.difference(&sampled).cloned().collect();
-    let mut selected = BTreeSet::new();
     measured.fields = match field_selection(r, s) {
         Some(fields) => fields.to_vec(),
-        None => [mandatory, newly_seen, sampled.clone()]
-            .into_iter()
-            .flatten()
-            .filter(|field| selected.insert(field.clone()))
-            .take(limit)
-            .collect(),
+        None => {
+            let mut newly_seen = rare_fields
+                .difference(&sampled)
+                .filter(|field| !mandatory.contains(*field))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut listed = sampled.difference(&mandatory).cloned().collect::<Vec<_>>();
+            // When all candidates fit, keep the original query bytes for checkpoint replay.
+            if mandatory.len() + newly_seen.len() + listed.len() > limit {
+                let priority = |field: &str, concrete: &Window| match field.as_bytes().first() {
+                    Some(b'#') if reused_count(&measured, field, concrete).is_some() => 3,
+                    Some(b'#' | b'@') => 2,
+                    _ if field == "Cps.version" => 2,
+                    Some(b'a'..=b'z' | b'_') => 0,
+                    _ => 1,
+                };
+                let (sample, full) = (window(r, true)?, window(r, false)?);
+                // Stable sorts keep lexical order within each priority.
+                newly_seen.sort_by_key(|field| priority(field, &full));
+                listed.sort_by_key(|field| priority(field, &sample));
+            }
+            mandatory
+                .into_iter()
+                .chain(newly_seen)
+                .chain(listed)
+                .take(limit)
+                .collect()
+        }
     };
     measured.fieldset_seen = sampled.union(&rare_fields).cloned().collect();
     measured.full_fieldset_seen = rare_fields.difference(&sampled).cloned().collect();
