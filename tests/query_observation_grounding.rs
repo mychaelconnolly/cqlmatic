@@ -863,3 +863,119 @@ fn a_captured_search_grounds_a_field_under_its_own_basis_and_warning() {
     assert!(codes.contains(&"CQL_CAPTURED_OBSERVATION"), "{codes:?}");
     assert!(!codes.contains(&"CQL_QUERY_OBSERVATION"), "{codes:?}");
 }
+
+fn observed(query: &str, rows: Value) -> Result<Vec<(String, u64)>, Diagnostic> {
+    let observation = QueryObservation::from_result(
+        query.as_bytes(),
+        &serde_json::to_vec(&json!({ "result": rows })).unwrap(),
+        environment(),
+        source(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+        std::env::temp_dir()
+            .join("synthetic-filter-audit.json")
+            .to_string_lossy()
+            .into_owned(),
+    )?;
+    Ok(observation
+        .fields
+        .into_iter()
+        .map(|field| (field.field, field.positive_rows))
+        .collect())
+}
+
+#[test]
+fn pure_filters_and_table_projections_record_exactly_the_projected_fields() {
+    let rows = json!([
+        {"aid": "a1", "ComputerName": "h1", "SrcIP": "10.0.0.1"},
+        {"aid": "a2", "ComputerName": "h2", "SrcIP": ""}
+    ]);
+    let all = [("ComputerName", 2), ("SrcIP", 1), ("aid", 2)];
+    for query in [
+        r#"#repo="synthetic" | table([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | in(field=ComputerName, values=["h1", "h2"]) | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | !in(field=ComputerName, values=["h3"]) | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | cidr(SrcIP, subnet=["10.0.0.0/8"]) | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | !cidr(SrcIP, subnet=["192.168.0.0/16"]) | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | wildcard(field=ComputerName, pattern="h*") | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | text:contains(string=ComputerName, substring="h") | select([aid, ComputerName, SrcIP])"#,
+        r#"#repo="synthetic" | regex("h[0-9]+", field=ComputerName) | select([aid, ComputerName, SrcIP])"#,
+    ] {
+        let fields = observed(query, rows.clone()).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        assert_eq!(
+            fields,
+            all.map(|(field, rows)| (field.to_string(), rows)),
+            "{query}"
+        );
+    }
+    let fields = observed(
+        r#"#repo="synthetic" | table([aid], limit=10, sortby=aid, order=asc)"#,
+        json!([{"aid": "a1"}, {"aid": "a2"}]),
+    )
+    .unwrap();
+    assert_eq!(fields, [("aid".to_string(), 2)]);
+    // Host metadata returned beside a projection is ignored, never recorded.
+    let fields = observed(
+        r#"#repo="synthetic" | select([aid])"#,
+        json!([{"aid": "a1", "@timestamp": 1, "@id": "x", "#repo": "synthetic"}]),
+    )
+    .unwrap();
+    assert_eq!(fields, [("aid".to_string(), 1)]);
+}
+
+#[test]
+fn captures_assignments_aggregates_selectors_and_extra_fields_stay_refused() {
+    let derived = "Derived, aliased, aggregate, join and synthetic result pipelines cannot establish direct field observations.";
+    let profile = "Query observations require a query accepted by the bundled language profile.";
+    let unchanged = "Observation projections must preserve direct unchanged fields.";
+    let rows = json!([{"aid": "a1", "ComputerName": "h1"}]);
+    for (query, message) in [
+        (
+            r#"#repo="synthetic" | regex("(?<n>h)", field=ComputerName) | select([aid])"#,
+            derived,
+        ),
+        (
+            r#"#repo="synthetic" | regex("h", field=ComputerName, strict=false) | select([aid])"#,
+            derived,
+        ),
+        (
+            r##"#repo="synthetic" | in(field="#type", values=[a, b]) | select([aid])"##,
+            "Query source selectors must exactly match one attested source.",
+        ),
+        (
+            r##"#repo="synthetic" | !in(field="#type", values=[a, b]) | select([aid])"##,
+            "Computed filter calls cannot establish direct query observations.",
+        ),
+        (
+            r#"#repo="synthetic" | table([aid, ComputerName], limit=x+1)"#,
+            profile,
+        ),
+        (
+            r#"#repo="synthetic" | table([*])"#,
+            "Expected an identifier.",
+        ),
+        (r#"#repo="synthetic" | table(["a*"])"#, unchanged),
+        (
+            r#"#repo="synthetic" | select([aid]) | table([aid, ComputerName])"#,
+            unchanged,
+        ),
+        (r#"#repo="synthetic" | eval(n=1) | select([aid])"#, derived),
+        (r#"#repo="synthetic" | groupBy([aid])"#, derived),
+    ] {
+        let error = observed(query, rows.clone()).unwrap_err();
+        assert_eq!(error.message, message, "{query}");
+    }
+    for extra in ["ComputerName", "@rawstring"] {
+        let error = observed(
+            r#"#repo="synthetic" | select([aid])"#,
+            json!([{"aid": "a1", (extra): "x"}]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message, "Result contains a field outside its unchanged projection.",
+            "{extra}"
+        );
+    }
+}
