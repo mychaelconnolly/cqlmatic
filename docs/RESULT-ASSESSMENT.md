@@ -83,7 +83,7 @@ When multiple findings apply, severity of the **outcome** is `error` > `inconclu
 | `RESULT_ROW_LIMIT` | At least 10,000 rows; the MCP path may not contain every row. |
 | `RESULT_COLUMN_REPORT_LIMIT` | More than 1,000 columns were inspected. Informational: `columns` and `RESULT_NULL_FIELDS` list only the first 1,000 by name, and the outcome still reflects every column. |
 | `RESULT_TIMEOUT` | Inconclusive. The hosted cutoff means accepted but cut off without rows; narrow the query or window and run again. The job cannot be checked later. |
-| `RESULT_ERROR` | Inconclusive. Rejected at start means it never ran: fix the query. A polling failure means it started then failed: check lookup files and resources. |
+| `RESULT_ERROR` | Inconclusive. For recognized hosted responses, assessment distinguishes rejection before the search ran from a polling failure after it started. For a rejection, check the CQL and search target. For a polling failure, check required lookup files, resources, and permissions. |
 | `RESULT_INCOMPLETE`, `RESULT_SHAPE` | Completeness or shape failed normalization; inconclusive. Repair the authorized workflow and retain the capture. |
 | `RESULT_JSON`, `RESULT_QUERY_PARSE`, `REQUEST_VERSION`, pack errors | Invalid saved JSON, unsupported parser input, wrong version, or incompatible snapshot; fix the specific error. |
 
