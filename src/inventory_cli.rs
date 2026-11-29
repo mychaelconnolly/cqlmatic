@@ -4517,10 +4517,26 @@ struct ObservationAudit {
     observation: QueryObservation,
 }
 
-fn observation_audit_path(directory: &Path, key: &Value) -> Result<PathBuf, Diagnostic> {
-    let key =
-        serde_json::to_vec(key).map_err(|_| fail("Cannot identify query observation audit."))?;
-    Ok(directory.join(format!("{}.json", cqlmatic::sha256_hex(&key))))
+#[derive(Serialize, Clone)]
+struct ObservationKey<'a> {
+    query_sha256: String,
+    result_sha256: String,
+    environment: &'a cqlmatic::contracts::EnvironmentId,
+    source: &'a cqlmatic::contracts::Scope,
+    start: &'a str,
+    end: &'a str,
+    retrieved_at: &'a str,
+    caller_assertion: QueryResultAssertion,
+}
+
+impl ObservationKey<'_> {
+    fn audit_path(&self, directory: &Path) -> Result<PathBuf, Diagnostic> {
+        // Preserve the sorted JSON object used to name existing audits.
+        let bytes = serde_json::to_value(self)
+            .and_then(|value| serde_json::to_vec(&value))
+            .map_err(|_| fail("Cannot identify query observation audit."))?;
+        Ok(directory.join(format!("{}.json", cqlmatic::sha256_hex(&bytes))))
+    }
 }
 
 fn read_observation_audit(
@@ -4535,37 +4551,36 @@ fn read_observation_audit(
 fn observation_replay<'a>(
     observations: &'a [QueryObservation],
     directory: &Path,
-    mut key: Value,
-    audit: &ObservationAudit,
+    key: &ObservationKey<'_>,
+    source_id: &str,
+    query_file: &str,
+    result_file: &str,
     remaining: &mut u64,
 ) -> Result<Option<&'a QueryObservation>, Diagnostic> {
     use cqlmatic::environment::exact_time_key;
-
-    let imported = &audit.observation;
-    if observations.iter().any(|saved| saved.id == imported.id) {
-        // The exact replay path also restores a missing audit.
-        return Ok(None);
-    }
     let (start, end, retrieved_at) = (
-        exact_time_key(&imported.start)?,
-        exact_time_key(&imported.end)?,
-        exact_time_key(&imported.retrieved_at)?,
+        exact_time_key(key.start)?,
+        exact_time_key(key.end)?,
+        exact_time_key(key.retrieved_at)?,
     );
     let mut conflicting_time = false;
     for saved in observations.iter().filter(|saved| {
-        saved.environment == imported.environment
-            && saved.source_id == imported.source_id
-            && saved.query_sha256 == imported.query_sha256
-            && saved.result_sha256 == imported.result_sha256
-            && saved.caller_assertion == imported.caller_assertion
+        saved.environment == *key.environment
+            && saved.source_id == source_id
+            && saved.query_sha256 == key.query_sha256
+            && saved.result_sha256 == key.result_sha256
+            && saved.caller_assertion == key.caller_assertion
     }) {
         if exact_time_key(&saved.start)? != start || exact_time_key(&saved.end)? != end {
             continue;
         }
-        key["start"] = json!(saved.start);
-        key["end"] = json!(saved.end);
-        key["retrieved_at"] = json!(saved.retrieved_at);
-        let path = observation_audit_path(directory, &key)?;
+        let path = ObservationKey {
+            start: &saved.start,
+            end: &saved.end,
+            retrieved_at: &saved.retrieved_at,
+            ..key.clone()
+        }
+        .audit_path(directory)?;
         if absolute_path(&path)? != saved.audit_path
             && !canonical(&path).is_ok_and(|expected| {
                 canonical(Path::new(&saved.audit_path)).is_ok_and(|recorded| expected == recorded)
@@ -4589,7 +4604,7 @@ fn observation_replay<'a>(
                 "Retained query observation audit differs from the saved observation.",
             ));
         }
-        if previous.query_file == audit.query_file && previous.result_file == audit.result_file {
+        if previous.query_file == query_file && previous.result_file == result_file {
             if exact_time_key(&saved.retrieved_at)? == retrieved_at {
                 return Ok(Some(saved));
             }
@@ -4657,12 +4672,16 @@ fn import_query_observations(
     } else {
         &state.query_observations
     };
-    let mut key = json!({
-        "query_sha256":cqlmatic::sha256_hex(&query),"result_sha256":cqlmatic::sha256_hex(&result),
-        "environment":environment,"source":source,"start":canonical_start,"end":canonical_end,
-        "retrieved_at":canonical_retrieved_at,
-        "caller_assertion":caller_assertion
-    });
+    let key = ObservationKey {
+        query_sha256: cqlmatic::sha256_hex(&query),
+        result_sha256: cqlmatic::sha256_hex(&result),
+        environment: &environment,
+        source: &source,
+        start: &canonical_start,
+        end: &canonical_end,
+        retrieved_at: &canonical_retrieved_at,
+        caller_assertion,
+    };
     // An exact retry can restore a missing legacy audit at its original path.
     let legacy_start = if start.ends_with('Z') {
         &start
@@ -4674,23 +4693,87 @@ fn import_query_observations(
     } else {
         &canonical_end
     };
-    let mut retained = None;
+    let mut audit_path = key.audit_path(&directory)?;
     if *legacy_start != canonical_start
         || *legacy_end != canonical_end
         || retrieved_at != canonical_retrieved_at
     {
-        let mut legacy_key = key.clone();
-        legacy_key["start"] = json!(legacy_start);
-        legacy_key["end"] = json!(legacy_end);
-        legacy_key["retrieved_at"] = json!(retrieved_at);
-        let legacy_path = absolute_path(&observation_audit_path(&directory, &legacy_key)?)?;
-        retained = ledger.iter().find(|saved| saved.audit_path == legacy_path);
-        if retained.is_some() {
-            key = legacy_key;
+        let legacy_path = ObservationKey {
+            start: legacy_start,
+            end: legacy_end,
+            retrieved_at: &retrieved_at,
+            ..key.clone()
+        }
+        .audit_path(&directory)?;
+        let absolute = absolute_path(&legacy_path)?;
+        if ledger.iter().any(|saved| saved.audit_path == absolute)
+            || crate::setup_cli::private_input_exists(&legacy_path)?
+        {
+            audit_path = legacy_path;
         }
     }
-    let audit_path = observation_audit_path(&directory, &key)?;
-    let mut observation = QueryObservation::from_result(
+    let query_file = canonical(query_file)?.to_string_lossy().into_owned();
+    let result_file = canonical(result_file)?.to_string_lossy().into_owned();
+    let mut remaining = MAX_STATE_BYTES;
+    let absolute = absolute_path(&audit_path)?;
+    let on_disk = if crate::setup_cli::private_input_exists(&audit_path)? {
+        Some(read_observation_audit(&audit_path, &mut remaining)?)
+    } else {
+        None
+    };
+    let original = on_disk.as_ref().map(|audit| &audit.observation);
+    let saved = ledger.iter().find(|saved| {
+        saved.audit_path == absolute
+            || original.is_some_and(|obs| obs.audit_path == saved.audit_path)
+    });
+    if let Some(audit) = &on_disk
+        && (audit.schema_version != 1
+            || audit.query_file != query_file
+            || audit.result_file != result_file
+            || saved.is_some_and(|saved| saved != &audit.observation))
+    {
+        return Err(fail(
+            "Saved query observation audit differs from this exact import.",
+        ));
+    }
+    if let Some(original) = saved.or(original) {
+        let original_key = ObservationKey {
+            start: &original.start,
+            end: &original.end,
+            retrieved_at: &original.retrieved_at,
+            ..key.clone()
+        };
+        if original_key.audit_path(&directory)? != audit_path
+            || (absolute != original.audit_path
+                && canonical(&audit_path)? != canonical(Path::new(&original.audit_path))?)
+        {
+            return Err(fail(
+                "Retained query observation audit path differs from its attestation.",
+            ));
+        }
+    }
+    let equivalent = if saved.is_none() {
+        observation_replay(
+            ledger,
+            &directory,
+            &key,
+            &source_id,
+            &query_file,
+            &result_file,
+            &mut remaining,
+        )?
+    } else {
+        None
+    };
+    if let (Some(other), Some(original)) = (equivalent, original)
+        && other != original
+    {
+        return Err(fail(
+            "Saved query observation audit differs from this exact import.",
+        ));
+    }
+    let retained = saved.or(equivalent).or(original);
+    let observation = QueryObservation::from_result_or_replay(
         &query,
         &result,
         environment,
@@ -4699,49 +4782,29 @@ fn import_query_observations(
         canonical_end,
         canonical_retrieved_at,
         caller_assertion,
-        absolute_path(&audit_path)?,
+        retained
+            .map(|saved| saved.audit_path.clone())
+            .unwrap_or(absolute),
+        retained,
     )?;
-    if let Some(saved) = retained {
-        observation.start.clone_from(&saved.start);
-        observation.end.clone_from(&saved.end);
-        observation.retrieved_at.clone_from(&saved.retrieved_at);
-        observation.id.clone_from(&saved.id);
-        if observation != *saved {
-            return Err(fail(
-                "Retained query observation differs from this exact import.",
-            ));
-        }
-    }
     let query_text = std::str::from_utf8(&query).expect("Observation query was validated as UTF-8");
     let uncredited_fields =
         cqlmatic::app::uncredited_observation_fields(query_text, &observation.fields)?;
-    let audit = ObservationAudit {
-        schema_version: 1,
-        query_file: canonical(query_file)?.to_string_lossy().into_owned(),
-        result_file: canonical(result_file)?.to_string_lossy().into_owned(),
-        observation,
-    };
-    let mut remaining = MAX_STATE_BYTES;
-    let observation =
-        if let Some(saved) = observation_replay(ledger, &directory, key, &audit, &mut remaining)? {
-            saved.clone()
-        } else {
-            state.record_query_observation(audit.observation.clone())?;
-            crate::setup_cli::protect_directory(&directory)?;
-            if audit_path.exists() {
-                if read_observation_audit(&audit_path, &mut remaining)? != audit {
-                    return Err(fail(
-                        "Saved query observation audit differs from this exact import.",
-                    ));
-                }
-            } else {
-                let bytes = serde_json::to_value(&audit)
-                    .and_then(|audit| serde_json::to_vec_pretty(&audit))
-                    .map_err(|_| fail("Cannot serialize query observation audit."))?;
-                storage::Writer::acquire(&audit_path)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
-            }
-            audit.observation
+    let restore_audit = on_disk.is_none() && equivalent.is_none();
+    state.record_query_observation(observation.clone())?;
+    if restore_audit {
+        crate::setup_cli::protect_directory(&directory)?;
+        let audit = ObservationAudit {
+            schema_version: 1,
+            query_file,
+            result_file,
+            observation: observation.clone(),
         };
+        let bytes = serde_json::to_value(&audit)
+            .and_then(|audit| serde_json::to_vec_pretty(&audit))
+            .map_err(|_| fail("Cannot serialize query observation audit."))?;
+        storage::Writer::acquire(&audit_path)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
+    }
     let mut action = json!({
         "query_observation_id":observation.id,"audit_path":observation.audit_path,
         "query_sha256":observation.query_sha256,"result_sha256":observation.result_sha256,

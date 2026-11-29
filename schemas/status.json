@@ -1239,6 +1239,12 @@
         "environment": {
           "$ref": "#/$defs/EnvironmentId"
         },
+        "event_family": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "fields": {
           "type": "array",
           "items": {

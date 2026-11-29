@@ -864,6 +864,205 @@ fn a_captured_search_grounds_a_field_under_its_own_basis_and_warning() {
     assert!(!codes.contains(&"CQL_QUERY_OBSERVATION"), "{codes:?}");
 }
 
+fn family_observation(
+    suffix: &str,
+    row: Value,
+    assertion: QueryResultAssertion,
+) -> Result<QueryObservation, Diagnostic> {
+    QueryObservation::from_result(
+        format!("#repo=synthetic | {suffix}").as_bytes(),
+        &serde_json::to_vec(&json!({"result":[row]})).unwrap(),
+        environment(),
+        source(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        assertion,
+        std::env::temp_dir()
+            .join("event-observation.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[test]
+fn exact_event_filters_select_saved_field_evidence() {
+    let env = environment();
+    let mut d = data();
+    d.sources[0]["selectors"]["event_family"] = json!("File");
+    let mut tag = d.fields[0].clone();
+    tag["id"] = json!("env:field:synthetic:event");
+    tag["path"] = json!("event_simpleName");
+    tag["is_tag"] = json!(true);
+    d.fields.push(tag);
+    let file_pack = pack(d, "2026-01-10T00:00:00Z");
+    for assertion in [
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+        QueryResultAssertion::ClientHookCapture,
+    ] {
+        for (filter, bound) in [("#event_simpleName=Process", true), ("user=*", false)] {
+            let saved = [family_observation(
+                filter,
+                json!({"user":"alice","#event_simpleName":"Process"}),
+                assertion,
+            )
+            .unwrap()];
+            let mut evidence = GroundingEvidence {
+                environment: &env,
+                active_pack: None,
+                query_observations: &[],
+                captured_observations: &[],
+                capabilities: None,
+            };
+            if assertion == QueryResultAssertion::ClientHookCapture {
+                evidence.captured_observations = &saved;
+            } else {
+                evidence.query_observations = &saved;
+            }
+            for (event, pack, expected) in [
+                ("File", None, Outcome::NeedsContext),
+                (
+                    "Process",
+                    None,
+                    if bound {
+                        Outcome::Ready
+                    } else {
+                        Outcome::NeedsContext
+                    },
+                ),
+                ("File", Some(&file_pack), Outcome::Ready),
+            ] {
+                let context = Context {
+                    require_observed: true,
+                    ..Context::default()
+                };
+                let check = app::check_with_evidence(
+                    CheckRequest {
+                        schema_version: 1,
+                        id: None,
+                        query: format!("#repo=synthetic | #event_simpleName={event} | user=*"),
+                        context: context.clone(),
+                    },
+                    pack,
+                    Some(evidence),
+                );
+                let request = GenerateRequest {
+                    schema_version: 1,
+                    id: None,
+                    context,
+                    input: GenerateInput::Recipe {
+                        request: Recipe::CountEvents {
+                            source: Scope {
+                                event: Some(event.into()),
+                                ..source()
+                            },
+                            filters: vec![Predicate::Exists {
+                                field: "user".into(),
+                                present: true,
+                            }],
+                        },
+                    },
+                };
+                let generated = app::generate_with_evidence(request, pack, Some(evidence));
+                for result in [&check, &generated] {
+                    assert_eq!(
+                        result.outcome, expected,
+                        "{filter} {event}: {:?}",
+                        result.grounding
+                    );
+                    if pack.is_some() {
+                        assert_eq!(
+                            result.grounding.basis["synthetic:*:user"],
+                            "observed in a bounded sample"
+                        );
+                    }
+                }
+                assert_eq!(generated.query.is_some(), expected == Outcome::Ready);
+            }
+            for (query, strict) in [
+                ("#repo=synthetic | user=*", true),
+                ("#repo=synthetic | #event_simpleName=File | user=*", false),
+                (
+                    "#repo=synthetic | in(#event_simpleName,values=[File]) | user=*",
+                    false,
+                ),
+            ] {
+                let result = app::check_with_evidence(
+                    CheckRequest {
+                        schema_version: 1,
+                        id: None,
+                        query: query.into(),
+                        context: Context {
+                            require_observed: strict,
+                            ..Context::default()
+                        },
+                    },
+                    None,
+                    Some(evidence),
+                );
+                assert_eq!(
+                    result.outcome,
+                    Outcome::Ready,
+                    "{query}: {:?}",
+                    result.grounding
+                );
+                assert!(result.grounding.basis["synthetic:*:user"].contains(&saved[0].id));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_literal_event_filter_binds_an_observation() {
+    let observe = |filter, row| {
+        family_observation(
+            filter,
+            row,
+            QueryResultAssertion::ExactQueryResultTargetWindow,
+        )
+    };
+    for (filter, expected) in [
+        (
+            "#event_simpleName=Process | select([user])",
+            Some("Process"),
+        ),
+        (
+            "#event_simpleName=Process (#event_simpleName=File OR user=*)",
+            Some("Process"),
+        ),
+        ("#event_simpleName=Process #event_simpleName=File", None),
+        ("event_simpleName=Process", None),
+        ("#event_simpleName=Proc*", None),
+        ("#event_simpleName=/^Process$/", None),
+        ("!(#event_simpleName=File)", None),
+        (
+            "(#event_simpleName=Process OR #event_simpleName=File)",
+            None,
+        ),
+        ("#event_simpleName=?{name=Process}", None),
+        ("#event_simpleName=Process | user=\"what?\"", None),
+    ] {
+        let obs = observe(filter, json!({"user":"alice"})).unwrap();
+        assert_eq!(obs.event_family.as_deref(), expected, "{filter}");
+    }
+    for tag in [json!("File"), json!(false), Value::Null] {
+        assert!(
+            observe(
+                "#event_simpleName=Process",
+                json!({"user":"alice","#event_simpleName":tag})
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        observe(
+            "#event_simpleName=Process",
+            json!({"event_simpleName":"File"})
+        )
+        .is_ok()
+    );
+}
+
 fn observed(query: &str, rows: Value) -> Result<Vec<(String, u64)>, Diagnostic> {
     let observation = QueryObservation::from_result(
         query.as_bytes(),

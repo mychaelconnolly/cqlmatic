@@ -4388,3 +4388,31 @@ fn hook_ownership_removes_stale_marker_after_a_hand_renamed_registration() {
         assert!(!marker.exists(), "{client}");
     }
 }
+
+#[test]
+fn capture_retains_each_event_family_with_identical_fields() {
+    let dir = Temp::new();
+    dir.confirm();
+    for (family, start, value) in [
+        ("Process", 8, 1),
+        ("File", 10, 2),
+        ("Process", 6, 3),
+        ("File", 12, 4),
+    ] {
+        let query = format!("#type=synthetic | #event_simpleName={family}");
+        let mut payload = search(&query, json!(body(json!([{"item":value}]))));
+        payload["tool_input"]["arguments"]["start"] = json!(hours_ago(start));
+        payload["tool_input"]["arguments"]["end"] = json!(hours_ago(1));
+        dir.capture(payload);
+    }
+    let state = dir.saved();
+    let mut families: Vec<_> = state["captured_observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|obs| obs["event_family"].as_str())
+        .collect();
+    families.sort();
+    assert_eq!(families, [Some("File"), Some("Process")]);
+    assert_eq!(dir.tally(), json!({"recorded":3,"already-covered":1}));
+}

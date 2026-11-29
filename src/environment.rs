@@ -270,6 +270,13 @@ pub fn compatible_selector_restrictions(retained: &Selectors, incoming: &Selecto
     effective_restrictions(retained) == effective_restrictions(incoming)
 }
 
+pub(crate) fn plain_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
