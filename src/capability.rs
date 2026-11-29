@@ -515,8 +515,11 @@ impl CapabilityRun {
                 "This inventory already retains {MAX_RUNS} capability checkpoints, its limit, and keeps their history. Use a separately initialized inventory (another --state path) for further capability checks."
             )));
         }
-        let host: RefreshHostEvidence = serde_json::from_slice(host_raw)
-            .map_err(|_| fail("Expected strict protected provider-lifetime evidence."))?;
+        let host: RefreshHostEvidence = serde_json::from_slice(host_raw).map_err(|_| {
+            fail(
+                "Expected strict protected provider-lifetime evidence. See `refresh_host_evidence` in `cqlmatic --schema inventory`.",
+            )
+        })?;
         inventory::validate_refresh_host(&host, &environment, &session_id, false, now)?;
         // Dispatch needs remaining >= lifetime, and any later dispatch sees less than max_seconds.
         if max_seconds <= host.max_search_seconds {
@@ -932,8 +935,11 @@ impl CapabilityRun {
             .position(|attempt| attempt.reservation.id == attempt_id)
             .ok_or_else(|| fail("Unknown capability attempt."))?;
         let attempt = &mut candidate.attempts[index];
-        let report: RefreshSettlement = serde_json::from_slice(settlement_raw)
-            .map_err(|_| fail("Expected strict exact-attempt settlement evidence."))?;
+        let report: RefreshSettlement = serde_json::from_slice(settlement_raw).map_err(|_| {
+            fail(
+                "Expected strict exact-attempt settlement evidence. See `refresh_settlement` in `cqlmatic --schema inventory`.",
+            )
+        })?;
         inventory::validate_refresh_settlement(&attempt.reservation, &report, now)?;
         if attempt
             .reservation

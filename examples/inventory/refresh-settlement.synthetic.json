@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "attempt_id": "r-0000000000000000",
+  "environment": {
+    "cloud": "us1",
+    "tenant": "00000000000000000000000000000000",
+    "view": "synthetic-view"
+  },
+  "session_id": "synthetic-session",
+  "arguments": {
+    "repository": "synthetic-view",
+    "query_string": "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)",
+    "start": "2026-01-01T00:00:00Z",
+    "end": "2026-01-02T00:00:00Z"
+  },
+  "termination": "completed",
+  "recorded_at": "2026-01-02T00:01:00Z",
+  "result_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "evidence": "Synthetic completed refresh settlement"
+}

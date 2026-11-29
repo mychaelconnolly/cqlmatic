@@ -18,6 +18,7 @@ pub const STATE_VERSION: u32 = 4;
 pub const REFRESH_OFF_WARNING: &str = "Turning off automatic inventory refresh can leave new repositories, sources, and types undiscovered. Manual refresh remains available.";
 pub const REFRESH_SECONDS: u64 = 300;
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
+pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
 
 pub fn source_selection_count(count: usize) -> String {
     if count == 1 {
@@ -138,7 +139,9 @@ pub enum InventoryAction {
     },
     ImportScout {
         result_file: String,
-        arguments: SearchArguments,
+        /// The saved call's arguments; omitted, the prepared scout's exact arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<SearchArguments>,
         retrieved_at: String,
     },
     ConfirmTarget {
@@ -228,6 +231,12 @@ pub enum InventoryAction {
     ResumeDiscovery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_index: Option<usize>,
+    },
+    SettleCancelledDiscovery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_index: Option<usize>,
+        probe_id: String,
+        evidence_file: String,
     },
     PrepareCapabilities {
         execution_context_id: String,
@@ -3161,7 +3170,8 @@ impl InventoryState {
             .target
             .as_ref()
             .ok_or_else(|| fail("Confirm an exact target before inventory refresh."))?;
-        let host: RefreshHostEvidence = serde_json::from_slice(host_raw).map_err(|_| fail("Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient."))?;
+        let host: RefreshHostEvidence =
+            serde_json::from_slice(host_raw).map_err(|_| fail(REFRESH_HOST_EVIDENCE_INVALID))?;
         validate_refresh_host(&host, &target.environment, &session_id, automatic, now)?;
         let end = environment::parse_time(now)?;
         let start = (end - time::Duration::days(self.refresh_settings.lookback.days()))
@@ -3261,7 +3271,9 @@ impl InventoryState {
         now: &str,
     ) -> Result<(), Diagnostic> {
         let report: RefreshSettlement = serde_json::from_slice(raw)
-            .map_err(|_| fail("Expected strict exact-attempt host settlement evidence."))?;
+            .map_err(|_| {
+                fail("Expected strict exact-attempt host settlement evidence. See `refresh_settlement` in `cqlmatic --schema inventory`.")
+            })?;
         let mut candidate = self.clone();
         let attempt = candidate
             .refresh_attempts

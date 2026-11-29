@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "request_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "probe_id": "p-0000000000000000",
+  "repository": "synthetic-view",
+  "query_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-02T00:00:00Z",
+  "dispatched_at": "2026-01-02T00:00:10Z",
+  "outcome": "cancelled",
+  "cleanup": "confirmed",
+  "caller_assertion": "exact-host-attempt-terminal-cleanup"
+}

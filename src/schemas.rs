@@ -23,6 +23,12 @@ struct SetupContract {
 struct InventoryContract {
     request: crate::inventory::InventoryRequest,
     state: crate::inventory::InventoryState,
+    /// The protected host evidence that `prepare-refresh` and `prepare-capabilities` read from `host_evidence_file`.
+    refresh_host_evidence: crate::inventory::RefreshHostEvidence,
+    /// The settlement report that `settle-refresh` reads from `evidence_file` and `submit-capability` from `settlement_file`.
+    refresh_settlement: crate::inventory::RefreshSettlement,
+    /// The cancellation report that `settle-cancelled-discovery` and `env discover --mcp --settle-cancelled` read.
+    delegated_cancellation: crate::mcp::DelegatedCancellation,
 }
 
 #[derive(JsonSchema)]
@@ -58,4 +64,33 @@ fn contracts_match_bundled_schemas() {
     schema::<SetupContract>("setup");
     schema::<InventoryContract>("inventory");
     schema::<StatusContract>("status");
+}
+
+#[test]
+fn inventory_contract_exposes_evidence_file_schemas() {
+    let schema = serde_json::to_value(schemars::schema_for!(InventoryContract)).unwrap();
+    assert_eq!(
+        schema["properties"]["refresh_host_evidence"]["$ref"],
+        "#/$defs/RefreshHostEvidence"
+    );
+    assert_eq!(
+        schema["properties"]["refresh_settlement"]["$ref"],
+        "#/$defs/RefreshSettlement"
+    );
+    assert_eq!(
+        schema["properties"]["delegated_cancellation"]["$ref"],
+        "#/$defs/DelegatedCancellation"
+    );
+    let cancellation = &schema["$defs"]["DelegatedCancellation"];
+    assert_eq!(cancellation["additionalProperties"], false);
+    assert_eq!(cancellation["properties"]["outcome"]["const"], "cancelled");
+    assert_eq!(cancellation["properties"]["cleanup"]["const"], "confirmed");
+    assert_eq!(
+        cancellation["properties"]["caller_assertion"]["const"],
+        "exact-host-attempt-terminal-cleanup"
+    );
+    assert_eq!(
+        schema["$defs"]["RefreshHostEvidence"]["properties"]["max_search_seconds"]["maximum"],
+        600
+    );
 }
