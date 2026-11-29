@@ -1352,3 +1352,62 @@ fn series_memlimit_compares_the_exact_decimal_byte_quantity() {
     }
     invalid(r#"series(x, memlimit=["1KiB"])"#, "CQL_ARGUMENT_TYPE");
 }
+
+#[test]
+fn default_fills_fields_an_earlier_projection_left_out() {
+    fn codes<'a>(result: &'a Analysis, code: &str) -> Vec<&'a Diagnostic> {
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .collect()
+    }
+    for replace in ["false", "true"] {
+        for query in [
+            format!(
+                r##"createEvents(["x"]) | keep:=1 | select([keep]) | default(field="#category",value="unknown",replaceEmpty={replace}) | select("#category")"##
+            ),
+            format!(
+                r##"select([keep]) | default(field=[other,"#category"],value="unknown",replaceEmpty={replace}) | select([other,"#category"])"##
+            ),
+            format!(
+                r#"select([keep]) | default(field=other,value="unknown",replaceEmpty={replace}) | select(other)"#
+            ),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(
+                codes(&result, "CQL_DROPPED_FIELD").is_empty()
+                    && codes(&result, "CQL_OUTPUT_FIELD").is_empty(),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.exit_code(true), 0, "{query}: {result:?}");
+        }
+    }
+    let typo = check(r#"select([keep]) | default(field=other,value="unknown") | select(typo)"#);
+    let dropped = codes(&typo, "CQL_DROPPED_FIELD");
+    assert_eq!(dropped.len(), 1, "{:?}", typo.diagnostics);
+    assert!(dropped[0].message.contains("'typo'"), "{dropped:?}");
+    for query in [
+        r##"select([keep,"#category"]) | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select(?fields) | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select([keep]) | keep:=2 | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select([keep,"#a"]) | default(field=["#a","#b"],value="unknown",replaceEmpty=true)"##,
+    ] {
+        let result = check(query);
+        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            codes(&result, "CQL_OUTPUT_FIELD").len(),
+            1,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let unresolved = check("select(?fields) | x:=y");
+    assert!(
+        codes(&unresolved, "CQL_DROPPED_FIELD").is_empty(),
+        "{:?}",
+        unresolved.diagnostics
+    );
+}
