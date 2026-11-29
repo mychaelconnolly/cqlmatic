@@ -1269,6 +1269,67 @@ fn inspect_distinguishes_filtered_views_misses_and_truncation() {
 }
 
 #[test]
+fn inspect_reads_the_saved_inventory_active_pack() {
+    let temp = Temp::new();
+    let pack_path = temp.0.join("snapshot/pack.json");
+    let pack = pack(true, "2026-01-02T00:00:00Z");
+    save_pack(&pack_path, &pack);
+    let mut active = state(DiscoveryMode::Quick);
+    attach(&mut active, &pack_path, pack.content_digest.clone());
+    let chosen = temp.0.join("chosen/state.json");
+    for path in [temp.default_state(), chosen.clone()] {
+        save_state(&path, &active);
+    }
+    let file = pack_path.to_str().unwrap();
+    let chosen = chosen.to_str().unwrap();
+    for flags in [
+        &["--summary"][..],
+        &["--full"],
+        &["--source", "sample"],
+        &["--field", "user"],
+    ] {
+        let (code, expected) = temp.document(&[&["env", "inspect", file], flags].concat());
+        assert_eq!(code, 0, "{expected}");
+        for selection in [&[][..], &["--state", chosen]] {
+            let args = [&["env", "inspect"], selection, flags].concat();
+            assert_eq!(temp.document(&args), (0, expected.clone()), "{args:?}");
+        }
+    }
+
+    let failure = |args: &[&str], message: Option<&str>| {
+        let before = [temp.default_state(), PathBuf::from(chosen)].map(|path| fs::read(path).ok());
+        let output = temp.binary().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        if let Some(message) = message {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["code"], "CLI_INPUT", "{error}");
+            assert!(
+                error["message"].as_str().unwrap().starts_with(message),
+                "{error}"
+            );
+        }
+        let after = [temp.default_state(), PathBuf::from(chosen)].map(|path| fs::read(path).ok());
+        assert_eq!(before, after, "{args:?}");
+    };
+    failure(&["env", "inspect", file, "--state", chosen], None);
+    let missing = temp.0.join("missing/state.json");
+    failure(
+        &["env", "inspect", "--state", missing.to_str().unwrap()],
+        Some("Selected inventory state does not exist."),
+    );
+    save_state(Path::new(chosen), &state(DiscoveryMode::Quick));
+    failure(
+        &["env", "inspect", "--state", chosen, "--summary"],
+        Some("The inventory has no active pack yet."),
+    );
+    fs::remove_file(temp.default_state()).unwrap();
+    failure(
+        &["env", "inspect", "--summary"],
+        Some("No saved inventory."),
+    );
+}
+
+#[test]
 fn import_replace_rejects_input_aliases_and_keeps_real_output_replacement() {
     let temp = Temp::new();
     let descriptor = temp.0.join("environment.json");

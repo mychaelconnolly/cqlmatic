@@ -16,9 +16,11 @@ Here, current means observed in the selected snapshot rather than marked histori
 
 An environment pack is a local JSON snapshot that analysts and agents can inspect independently of `generate` or `check`. It can supply context for choosing datasets, finding candidate correlation fields, or reviewing coverage gaps throughout an investigation.
 
-The agent needs the pack's location and permission to run the CLI or read the file. Start with `cqlmatic status --json --summary` to find the active path and relevant gaps. Replace `PACK_PATH` below with that path and `SOURCE_ID` with a source ID from the overview:
+The agent needs the pack's location and permission to run the CLI or read the file. Start with `cqlmatic status --json --summary` to find the active path and relevant gaps. Without a pack path, `env inspect` reads the active pack of the saved inventory, or of the inventory named by `--state`. For a user's own pack, replace `PACK_PATH` below with its path and `SOURCE_ID` with a source ID from the overview:
 
 ```sh
+cqlmatic env inspect --summary
+cqlmatic env inspect --state PATH_TO_PRIVATE_STATE/state.json --summary
 cqlmatic env inspect PACK_PATH --summary
 cqlmatic env inspect PACK_PATH --source SOURCE_ID
 cqlmatic env inspect PACK_PATH --full
