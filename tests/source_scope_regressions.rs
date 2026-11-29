@@ -446,6 +446,16 @@ fn mixed_record_kind_policy_still_applies_to_anchored_discriminator_filters() {
         &pack,
     ));
 }
+fn pack_evidence<'a>(primary: &'a Pack, active: Option<&'a Pack>) -> app::GroundingEvidence<'a> {
+    app::GroundingEvidence {
+        environment: &primary.environment,
+        active_pack: active,
+        query_observations: &[],
+        captured_observations: &[],
+        capabilities: None,
+    }
+}
+
 fn check_with_packs(query: &str, primary: &Pack, active: Option<&Pack>) -> Analysis {
     app::check_with_evidence(
         CheckRequest {
@@ -455,13 +465,7 @@ fn check_with_packs(query: &str, primary: &Pack, active: Option<&Pack>) -> Analy
             context: context(),
         },
         Some(primary),
-        Some(app::GroundingEvidence {
-            environment: &primary.environment,
-            active_pack: active,
-            query_observations: &[],
-            captured_observations: &[],
-            capabilities: None,
-        }),
+        Some(pack_evidence(primary, active)),
     )
 }
 
@@ -834,27 +838,9 @@ fn contradictory_literal_event_family_does_not_supply_grounding() {
 
 #[test]
 fn nonliteral_and_unrestricted_event_queries_keep_their_basis() {
-    let mut data = data();
-    data.sources[0]["selectors"]["event_family"] = json!("ProcessEvent");
-    let pack = pack(data);
-    // These outcomes and basis strings are from the released checker.
+    let pack = pack(family_data("ProcessEvent"));
     for (filter, outcome, basis) in [
         ("", Outcome::Ready, OBSERVED),
-        (
-            r##"in(field="#event_simpleName", values=["FileEvent"]) | "##,
-            Outcome::Ready,
-            OBSERVED,
-        ),
-        (
-            r##"in(field="#event_simpleName", values=["FileEvent","NetworkEvent"]) | "##,
-            Outcome::Ready,
-            OBSERVED,
-        ),
-        (
-            r##"in(field="#event_simpleName", values=["fileevent"], ignoreCase=true) | "##,
-            Outcome::Ready,
-            OBSERVED,
-        ),
         (
             r##"case { in(#event_simpleName, values=["FileEvent"]); in(#event_simpleName, values=["NetworkEvent"]) } | "##,
             Outcome::Ready,
@@ -876,13 +862,555 @@ fn nonliteral_and_unrestricted_event_queries_keep_their_basis() {
             "source or field selection unresolved; unverified",
         ),
     ] {
-        let query = format!("#repo=scope_example | {filter}aid=* | count()");
+        let query = format!("#repo=scope_example | {filter}item=* | count()");
         for result in check_both(&query, &pack) {
             assert_eq!(result.outcome, outcome, "{query}: {result:?}");
             assert_eq!(
-                result.grounding.basis["scope_example:*:aid"], basis,
+                result.grounding.basis["scope_example:*:item"], basis,
                 "{query}"
             );
+        }
+    }
+}
+
+fn measured_array_field(path: &str) -> Value {
+    let mut row = observation(SOURCE, path);
+    row["data_type"] = json!("unknown");
+    row["is_array"] = Value::Null;
+    row["provenance_ids"] = json!(["prov:population"]);
+    row
+}
+
+fn population_data() -> PackData {
+    let mut data = data();
+    let mut population = data.provenance[0].clone();
+    population["id"] = json!("prov:population");
+    data.provenance.push(population);
+    data
+}
+
+#[test]
+fn measured_array_members_ground_strict_reads() {
+    let mut data = population_data();
+    data.fields
+        .extend(["tags[]", "items[2]", "items[0]"].map(measured_array_field));
+    for reverse in [false, true] {
+        if reverse {
+            data.fields.reverse();
+        }
+        let pack = pack(data.clone());
+        for (call, field) in [
+            (r#"array:contains(array="tags[]", value="x")"#, "tags[]"),
+            (r#"split(field="items")"#, "items[]"),
+        ] {
+            for result in check_both(&format!("#repo=scope_example | {call}"), &pack) {
+                assert_ready(&result);
+                assert_eq!(
+                    result.grounding.basis[&format!("scope_example:*:{field}")],
+                    OBSERVED
+                );
+            }
+        }
+    }
+}
+
+fn family_data(family: &str) -> PackData {
+    let mut data = data();
+    add_scoped_field(&mut data, "logs", "item");
+    data.sources[1]["selectors"]["event_family"] = json!(family);
+    data
+}
+
+#[test]
+fn literal_event_membership_constrains_every_read_in_its_filter_block() {
+    let pack = pack(family_data("Process"));
+    for (filter, allowed) in [
+        (r#"in(#event_simpleName,values=["File"])"#, false),
+        (r#"in(#event_simpleName,values=["File","Network"])"#, false),
+        (r#"in(#event_simpleName,values=["File","Process"])"#, true),
+        (
+            r#"in(#event_simpleName,values=["process"],ignoreCase=false)"#,
+            false,
+        ),
+        (
+            r#"in(#event_simpleName,values=["prOcess"],ignoreCase=true)"#,
+            true,
+        ),
+        (
+            r#"in(#event_simpleName,values=["file"],ignoreCase="true")"#,
+            false,
+        ),
+        (
+            r#"in(#event_simpleName,values=["File","Process"]) | in(#event_simpleName,values=["File"])"#,
+            false,
+        ),
+        (
+            r#"in(#event_simpleName,values=["File","Process"]) | #event_simpleName=File"#,
+            false,
+        ),
+        (
+            r#"in(#event_simpleName,values=["File","Process"]) | #event_simpleName="Nétwork""#,
+            false,
+        ),
+    ] {
+        for block in [format!("item=* | {filter}"), format!("{filter} | item=*")] {
+            for result in check_both(&format!("#repo=scope_example | {block} | count()"), &pack) {
+                assert_eq!(
+                    result.outcome,
+                    if allowed {
+                        Outcome::Ready
+                    } else {
+                        Outcome::NeedsContext
+                    },
+                    "{block}: {result:?}"
+                );
+                assert_eq!(
+                    result.grounding.basis["scope_example:*:item"] == OBSERVED,
+                    allowed
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_array_paths_require_a_current_positive_in_the_same_namespace() {
+    for (path, call, condition) in [
+        ("items", "split(items)", "scalar"),
+        ("items[0].k", "split(items)", "observed"),
+        (
+            "batch[0].items[0]",
+            r#"array:length("batch[1].items[]")"#,
+            "observed",
+        ),
+        ("items[0]", r#""items[7]"=*"#, "observed"),
+        ("items[0]", "split(items)", "listed"),
+        ("items[]", "split(items)", "nonobserved"),
+        ("items[0]", "split(items)", "stale"),
+        ("items[0]", "split(items)", "tag"),
+        ("items[0]", "split(items)", "source-unmeasured"),
+    ] {
+        let mut data = population_data();
+        let mut f = measured_array_field(path);
+        match condition {
+            "scalar" => {
+                f["data_type"] = json!("string");
+                f["is_array"] = json!(false);
+            }
+            "listed" => {
+                f["evidence_kind"] = json!("documented");
+                f["coverage"]["observed"] = Value::Null;
+            }
+            "nonobserved" => f["coverage"]["observed"] = json!(false),
+            "stale" => data.provenance[1]["coverage_status"] = json!("stale"),
+            "tag" => f["is_tag"] = json!(true),
+            "source-unmeasured" => data.provenance[0]["source_type"] = json!("manual-curation"),
+            "observed" => {}
+            _ => unreachable!(),
+        }
+        data.fields.push(f);
+        let pack = pack(data);
+        for result in check_both(&format!("#repo=scope_example | {call}"), &pack) {
+            assert_eq!(
+                result.validation.status,
+                Acceptance::Accepted,
+                "{path} {condition}: {result:?}"
+            );
+            assert_eq!(
+                result.outcome,
+                Outcome::NeedsContext,
+                "{path} {condition}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_array_contradictions_and_independent_positive_indices() {
+    let query = "#repo=scope_example | split(items)";
+    for condition in ["scalar", "nonobserved", "stale", "other-index"] {
+        let mut data = population_data();
+        let mut other = measured_array_field(if condition == "other-index" {
+            "items[1]"
+        } else {
+            "items[]"
+        });
+        match condition {
+            "scalar" => other["is_array"] = json!(false),
+            "nonobserved" | "other-index" => other["coverage"]["observed"] = json!(false),
+            "stale" => {
+                let mut stale = data.provenance[1].clone();
+                stale["id"] = json!("prov:old");
+                stale["coverage_status"] = json!("stale");
+                data.provenance.push(stale);
+                other["provenance_ids"] = json!(["prov:old"]);
+            }
+            _ => unreachable!(),
+        }
+        data.fields
+            .extend([other, measured_array_field("items[0]")]);
+        for reverse in [false, true] {
+            if reverse {
+                data.fields.reverse();
+            }
+            let pack = pack(data.clone());
+            for result in check_both(query, &pack) {
+                if condition == "other-index" {
+                    assert_ready(&result);
+                } else {
+                    assert_eq!(
+                        result.outcome,
+                        Outcome::NeedsContext,
+                        "{condition}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_index_keeps_active_namespace_and_negative_evidence() {
+    let query = "#repo=scope_example | split(items)";
+    let mut data = population_data();
+    data.fields.push(measured_array_field("items[1]"));
+    let active = pack(data.clone());
+    data.sources[0]["selectors"]["type"] = json!("logs");
+    let narrow = pack(data);
+    assert_ready(&check(query, &narrow));
+    let result = check_with_packs(query, &narrow, Some(&active));
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert!(result.grounding.basis["scope_example:*:items[]"].contains("inventory's active pack"));
+
+    let mut absent = population_data();
+    absent.sources[0]["evidence"]["measured_fields"] = json!(["items[0]"]);
+    let window = json!("2025-12-31T00:00:00Z/2026-01-01T00:00:00Z");
+    absent.sources[0]["evidence"]["observation_window"] = window.clone();
+    absent.provenance[0]["observation_window"] = window;
+    let result = check_with_packs(query, &narrow, Some(&pack(absent.clone())));
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert!(result.grounding.basis["scope_example:*:items[]"].contains("authoritative"));
+    absent.sources[0]["evidence"]["measured_fields"] = json!(["items[]"]);
+    absent.fields.push(measured_array_field("items[2]"));
+    let absent = pack(absent);
+    assert_eq!(check(query, &absent).outcome, Outcome::NeedsContext);
+    let result = check_with_packs(query, &active, Some(&absent));
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert!(result.grounding.basis["scope_example:*:items[]"].contains("authoritative"));
+}
+
+#[test]
+fn partial_array_measurement_requires_opt_in() {
+    for provenance in [0, 1] {
+        let mut data = population_data();
+        data.provenance[provenance]["coverage_status"] = json!("partial");
+        data.fields.push(measured_array_field("items[0]"));
+        let pack = pack(data);
+        for accept_partial_coverage in [false, true] {
+            let request = CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: "#repo=scope_example | split(items)".into(),
+                context: Context {
+                    accept_partial_coverage,
+                    ..context()
+                },
+            };
+            for evidence in [None, Some(pack_evidence(&pack, Some(&pack)))] {
+                let result = app::check_with_evidence(request.clone(), Some(&pack), evidence);
+                assert_eq!(
+                    result.outcome,
+                    if accept_partial_coverage {
+                        Outcome::Ready
+                    } else {
+                        Outcome::NeedsContext
+                    },
+                    "{result:?}"
+                );
+                assert_eq!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "CQL_PARTIAL_COVERAGE"),
+                    accept_partial_coverage
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn event_membership_in_count_events_respects_filter_order() {
+    let pack = pack(family_data("Process"));
+    let item = Predicate::Exists {
+        field: "item".into(),
+        present: true,
+    };
+    for (name, outcome) in [("File", Outcome::NeedsContext), ("Process", Outcome::Ready)] {
+        let membership: Predicate = serde_json::from_value(json!({
+            "op":"call", "function":"in","args":[
+                {"value":{"kind":"literal","value":"#event_simpleName"}},
+                {"name":"values","value":{"kind":"array","items":[{"kind":"literal","value":name},{"kind":"literal","value":"Network"}]}}
+            ]
+        })).unwrap();
+        for filters in [
+            vec![item.clone(), membership.clone()],
+            vec![membership, item.clone()],
+        ] {
+            let request = GenerateRequest {
+                schema_version: 1,
+                id: None,
+                input: GenerateInput::Recipe {
+                    request: Recipe::CountEvents {
+                        source: Scope {
+                            repo: Some(REPO.into()),
+                            ..Scope::default()
+                        },
+                        filters,
+                    },
+                },
+                context: context(),
+            };
+            for evidence in [None, Some(pack_evidence(&pack, Some(&pack)))] {
+                let result = app::generate_with_evidence(request.clone(), Some(&pack), evidence);
+                assert_eq!(result.outcome, outcome, "{result:?}");
+                assert_eq!(result.query.is_some(), outcome == Outcome::Ready);
+                assert_eq!(
+                    result.grounding.basis["scope_example:*:item"] == OBSERVED,
+                    outcome == Outcome::Ready
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn event_membership_literal_proof_and_lineage_boundaries() {
+    let pack = pack(family_data("Process"));
+    for filter in [
+        r##"in(?{field="#event_simpleName"},values=["File"])"##,
+        r#"in(#event_simpleName,values=?{names=["File"]})"#,
+        r#"in(#event_simpleName,values=["File"],ignoreCase=?{flag=true})"#,
+        r#"in(#event_simpleName,values=["Fi*"])"#,
+        r#"!in(#event_simpleName,values=["Process"])"#,
+        r#"case { in(#event_simpleName,values=["File"]); * }"#,
+    ] {
+        for result in check_both(&format!("#repo=scope_example | {filter} | item=*"), &pack) {
+            assert_ready(&result);
+            assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+        }
+    }
+    // Validation reports Boolean function composition separately from field grounding.
+    for (operator, observes_item) in [("AND", false), ("OR", true)] {
+        let query = format!(
+            r#"#repo=scope_example | item=* | in(#event_simpleName,values=["File"]) {operator} aid=*"#
+        );
+        let result = check(&query, &pack);
+        assert_eq!(result.outcome, Outcome::Invalid);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
+        );
+        assert_eq!(
+            result.grounding.basis["scope_example:*:item"] == OBSERVED,
+            observes_item
+        );
+    }
+    let defaulted_equality = r#"#repo=scope_example | item=* | in(#event_simpleName,values=["File","Process"]) | #event_simpleName=?{name=File}"#;
+    for result in check_both(defaulted_equality, &pack) {
+        assert_ready(&result);
+        assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+    }
+    let membership = r#"in(#event_simpleName,values=["File"])"#;
+    for boundary in [
+        r##"select([item,"#event_simpleName"])"##,
+        "x:=1",
+        r#"aid=/(?<capture>.*)/"#,
+        "case { aid=*; * }",
+    ] {
+        for result in check_both(
+            &format!("#repo=scope_example | item=* | {boundary} | {membership}"),
+            &pack,
+        ) {
+            assert_ready(&result);
+            assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+        }
+    }
+    for result in check_both(
+        &format!("#repo=scope_example | {membership} | x:=1 | item=*"),
+        &pack,
+    ) {
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+    }
+    for result in check_both(
+        &format!(
+            r#"defineTable(name="t",query={{#repo=scope_example}},include=*) | #repo=scope_example | {membership} | readFile("t") | item=*"#
+        ),
+        &pack,
+    ) {
+        assert_ready(&result);
+    }
+    let unbound = check(
+        "#repo=scope_example | in(#event_simpleName,values=[?family]) | item=*",
+        &pack,
+    );
+    assert_eq!(unbound.outcome, Outcome::Unsupported, "{unbound:?}");
+}
+
+#[test]
+fn disjoint_membership_keeps_lenient_basis_and_warning_exit() {
+    let pack = pack(family_data("Process"));
+    for (extra, unmapped) in [("", false), (" | absent=*", true)] {
+        let req = CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: format!(
+                r#"#repo=scope_example | in(#event_simpleName,values=["File","Network"]) | item=*{extra}"#
+            ),
+            context: Context::default(),
+        };
+        for evidence in [None, Some(pack_evidence(&pack, Some(&pack)))] {
+            let result = app::check_with_evidence(req.clone(), Some(&pack), evidence);
+            assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+            assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+            assert_eq!(
+                result.grounding.basis["scope_example:*:#event_simpleName"],
+                OBSERVED
+            );
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.code.as_str())
+                    .collect::<Vec<_>>(),
+                if unmapped {
+                    vec!["CQL_UNMAPPED_FIELD"]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(result.exit_code(false), 0);
+            assert_eq!(result.exit_code(true), i32::from(unmapped));
+        }
+    }
+}
+
+#[test]
+fn membership_excludes_a_disjoint_active_namespace_before_resolving_ambiguity() {
+    let primary = pack(family_data("Process"));
+    let active = pack(family_data("File"));
+    let query = r#"#repo=scope_example | in(#event_simpleName,values=["Process"]) | item=*"#;
+    let result = check_with_packs(query, &primary, Some(&active));
+    assert_ready(&result);
+    assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+}
+
+#[test]
+fn membership_checks_its_own_tag_and_ascii_case_folding() {
+    let mut only_family = data();
+    only_family.sources[0]["selectors"]["event_family"] = json!("File");
+    let only_family = pack(only_family);
+    for result in check_both(
+        r#"#repo=scope_example | in(#event_simpleName,values=["Process"])"#,
+        &only_family,
+    ) {
+        assert_eq!(result.outcome, Outcome::NeedsContext);
+        assert!(
+            result
+                .grounding
+                .missing
+                .contains(&"scope_example:*:#event_simpleName".into())
+        );
+    }
+    let pack = pack(family_data("Kind"));
+    for result in check_both(
+        r#"#repo=scope_example | in(#event_simpleName,values=["kind"],ignoreCase=true) | item=*"#,
+        &pack,
+    ) {
+        assert_eq!(result.outcome, Outcome::NeedsContext);
+        assert!(
+            result
+                .grounding
+                .missing
+                .contains(&"scope_example:*:item".into())
+        );
+    }
+}
+
+#[test]
+fn membership_selects_only_saved_rows_from_an_admitted_event_family() {
+    use cqlmatic::inventory::{QueryObservation, QueryResultAssertion};
+    let pack = pack(data());
+    for (filter, bound) in [("#event_simpleName=Process", true), ("item=*", false)] {
+        let saved = QueryObservation::from_result(
+            format!("#repo={REPO} | {filter}").as_bytes(),
+            br#"{"result":[{"item":"x"}]}"#,
+            pack.environment.clone(),
+            Scope {
+                repo: Some(REPO.into()),
+                ..Scope::default()
+            },
+            "2026-01-01T00:00:00Z".into(),
+            "2026-01-02T00:00:00Z".into(),
+            "2026-01-03T00:00:00Z".into(),
+            QueryResultAssertion::ExactQueryResultTargetWindow,
+            std::env::temp_dir()
+                .join("membership.json")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .unwrap();
+        for (membership, allowed) in [
+            ("in(#event_simpleName,values=[File,Network])", false),
+            ("in(#event_simpleName,values=[Process,File])", bound),
+            (
+                "in(#event_simpleName,values=[File,Process]) | #event_simpleName=File",
+                false,
+            ),
+            (
+                "in(#event_simpleName,values=[process],ignoreCase=true)",
+                bound,
+            ),
+            ("in(#event_simpleName,values=[?{family=Process}])", false),
+            (
+                r##"in(?{field="#event_simpleName"},values=[Process])"##,
+                false,
+            ),
+            (
+                "in(#event_simpleName,values=[Process],ignoreCase=?{flag=true})",
+                false,
+            ),
+        ] {
+            for tail in [
+                format!("item=* | {membership}"),
+                format!("{membership} | item=*"),
+            ] {
+                let result = app::check_with_evidence(
+                    CheckRequest {
+                        schema_version: 1,
+                        id: None,
+                        query: format!("#repo={REPO} | {tail}"),
+                        context: context(),
+                    },
+                    Some(&pack),
+                    Some(app::GroundingEvidence {
+                        query_observations: std::slice::from_ref(&saved),
+                        ..pack_evidence(&pack, None)
+                    }),
+                );
+                assert_eq!(
+                    result.outcome,
+                    if allowed {
+                        Outcome::Ready
+                    } else {
+                        Outcome::NeedsContext
+                    },
+                    "{tail}: {:?}",
+                    result.grounding
+                );
+            }
         }
     }
 }

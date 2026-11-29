@@ -653,6 +653,45 @@ fn arrays_the_query_creates_are_not_reported() {
 }
 
 #[test]
+fn flat_bindings_use_direct_indexed_writes() {
+    let pack = pack();
+    for call in [
+        r#"array:exists("picked[]", condition=test(x>1), var=x)"#,
+        r#"array:filter("picked[]", function=test(x>1), var=x)"#,
+        r#"array:reduceAll("picked[]", function=sum(x), var=x)"#,
+    ] {
+        let query = format!(r#"#repo=alpha_repo | "picked[0]" := "a" | {call}"#);
+        for strict in [false, true] {
+            let result = check(&query, Some(&pack), strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            no_warning(&result, "CQL_UNMAPPED_FIELD");
+            assert_eq!(
+                result.grounding.basis["alpha_repo:*:picked[]"],
+                "query-produced"
+            );
+        }
+    }
+    for (setup, array) in [
+        ("", "picked[]"),
+        (r#""picked[0]" := src.ip | "#, "picked[]"),
+        (r#""batch[0].picked[0]" := 1 | "#, "batch[1].picked[]"),
+        (r#""picked[0].name" := "a" | "#, "picked[]"),
+    ] {
+        let query = format!(
+            r#"#repo=alpha_repo | {setup}array:exists("{array}", condition=test(x>1), var=x)"#
+        );
+        let result = check(&query, Some(&pack), true);
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{query}: {result:?}");
+        assert!(
+            result
+                .grounding
+                .missing
+                .contains(&format!("alpha_repo:*:{array}"))
+        );
+    }
+}
+
+#[test]
 fn a_source_without_selectors_is_compared_when_the_query_selects_none() {
     let mut sources = sources();
     sources[1].as_object_mut().unwrap().remove("selectors");

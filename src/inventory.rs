@@ -782,6 +782,8 @@ pub struct FieldObservation {
 pub struct QueryObservation {
     pub id: String,
     pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_family: Option<String>,
     pub environment: EnvironmentId,
     pub query_sha256: String,
     pub result_sha256: String,
@@ -1488,6 +1490,13 @@ impl QueryObservation {
     }
     pub fn validate(&self) -> Result<(), Diagnostic> {
         environment::validate_identity(&self.environment)?;
+        if self
+            .event_family
+            .as_deref()
+            .is_some_and(|name| !environment::plain_event_name(name))
+        {
+            return Err(fail("Invalid query observation event family."));
+        }
         if self.caller_assertion == QueryResultAssertion::ClientHookCapture {
             // The agent chose this window for its own search, so its length is not limited.
             if !self.start.ends_with('Z')
@@ -1549,6 +1558,32 @@ impl QueryObservation {
         retrieved_at: String,
         caller_assertion: QueryResultAssertion,
         audit_path: String,
+    ) -> Result<Self, Diagnostic> {
+        Self::from_result_or_replay(
+            query,
+            result,
+            environment,
+            source,
+            start,
+            end,
+            retrieved_at,
+            caller_assertion,
+            audit_path,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_result_or_replay(
+        query: &[u8],
+        result: &[u8],
+        environment: EnvironmentId,
+        source: Scope,
+        start: String,
+        end: String,
+        retrieved_at: String,
+        caller_assertion: QueryResultAssertion,
+        audit_path: String,
+        retained: Option<&Self>,
     ) -> Result<Self, Diagnostic> {
         use crate::language::ast::{Filter, Pattern, Step, Value as AstValue};
         let start = environment::normalize_request_time(&start)?;
@@ -1646,6 +1681,9 @@ impl QueryObservation {
                 }
             }
         }
+        let mut families = BTreeSet::new();
+        let bind_family =
+            !query.contains(&b'?') && retained.is_none_or(|saved| saved.event_family.is_some());
         let mut seen_selectors = BTreeSet::new();
         let mut selected: Option<BTreeSet<String>> = None;
         let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
@@ -1656,6 +1694,17 @@ impl QueryObservation {
                     let mut found = vec![];
                     comparisons(filter, &mut found)?;
                     for (field, op, pattern) in found {
+                        if bind_family
+                            && field == "#event_simpleName"
+                            && op == "="
+                            && let Pattern::Text(name) = pattern
+                            && selected
+                                .as_ref()
+                                .is_none_or(|fields| fields.contains(field))
+                            && !name.contains('*')
+                        {
+                            families.insert(name);
+                        }
                         if !matches!(field, "#repo" | "#type") {
                             continue;
                         }
@@ -1746,6 +1795,14 @@ impl QueryObservation {
                 "Query must explicitly constrain every attested source selector.",
             ));
         }
+        let event_family = if families.len() == 1 {
+            families
+                .pop_first()
+                .filter(|name| environment::plain_event_name(name))
+                .cloned()
+        } else {
+            None
+        };
         let normalized = mcp::normalize(result)?;
         if normalized.rows.is_empty() || normalized.rows.len() >= 10_000 {
             return Err(fail(
@@ -1754,6 +1811,13 @@ impl QueryObservation {
         }
         let mut fields = BTreeMap::<String, u64>::new();
         for row in normalized.rows {
+            if let (Some(family), Some(value)) = (&event_family, row.get("#event_simpleName"))
+                && value.as_str() != Some(family)
+            {
+                return Err(fail(
+                    "Result event tag differs from the query's exact event filter.",
+                ));
+            }
             for (selector, expected) in [("#repo", &source.repo), ("#type", &source.type_)] {
                 if let Some(value) = row.get(selector)
                     && expected
@@ -1790,6 +1854,7 @@ impl QueryObservation {
         let mut observation = Self {
             id: String::new(),
             source_id: discovery::source_id(&source),
+            event_family,
             environment,
             query_sha256: sha256_hex(query),
             result_sha256: sha256_hex(result),
@@ -1806,8 +1871,25 @@ impl QueryObservation {
                 })
                 .collect(),
         };
+        if let Some(saved) = retained {
+            for (time, original) in [
+                (&mut observation.start, &saved.start),
+                (&mut observation.end, &saved.end),
+                (&mut observation.retrieved_at, &saved.retrieved_at),
+            ] {
+                if environment::exact_time_key(time)? != environment::exact_time_key(original)? {
+                    return Err(fail("Retained observation time differs from this import."));
+                }
+                time.clone_from(original);
+            }
+        }
         observation.id = observation.digest()?;
         observation.validate()?;
+        if retained.is_some_and(|saved| saved != &observation) {
+            return Err(fail(
+                "Retained query observation differs from this exact import.",
+            ));
+        }
         Ok(observation)
     }
 }
@@ -4204,13 +4286,15 @@ impl InventoryState {
         *self = candidate;
         Ok(())
     }
-    /// Whether captures of the same source that rank after `candidate` already show every field
-    /// it shows.
+    /// Whether later-ranked captures from the same source and family already show every field.
     pub fn capture_is_covered(&self, candidate: &QueryObservation) -> Result<bool, Diagnostic> {
         let rank = candidate.capture_rank()?;
         let mut shown = BTreeSet::new();
         for capture in &self.captured_observations {
-            if capture.source_id == candidate.source_id && capture.capture_rank()? > rank {
+            if capture.source_id == candidate.source_id
+                && capture.event_family == candidate.event_family
+                && capture.capture_rank()? > rank
+            {
                 shown.extend(capture.fields.iter().map(|field| &field.field));
             }
         }
@@ -4219,7 +4303,7 @@ impl InventoryState {
             .iter()
             .all(|field| shown.contains(&field.field)))
     }
-    /// Drops every capture whose fields later-ranked captures of its source all show, and
+    /// Drops captures whose fields later-ranked captures of their source and family all show, and
     /// returns how many were dropped.
     pub fn drop_covered_captures(&mut self) -> Result<usize, Diagnostic> {
         let mut captures = vec![];
@@ -4227,11 +4311,13 @@ impl InventoryState {
             captures.push((capture.capture_rank()?, index));
         }
         captures.sort();
-        let mut shown = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut shown = BTreeMap::<_, BTreeSet<&str>>::new();
         let mut covered = BTreeSet::new();
         for (_, index) in captures.into_iter().rev() {
             let capture = &self.captured_observations[index];
-            let fields = shown.entry(&capture.source_id).or_default();
+            let fields = shown
+                .entry((&capture.source_id, &capture.event_family))
+                .or_default();
             if capture
                 .fields
                 .iter()
