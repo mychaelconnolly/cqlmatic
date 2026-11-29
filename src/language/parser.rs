@@ -8,6 +8,7 @@ pub struct Failure {
     pub unsupported: bool,
 }
 type Result<T> = std::result::Result<T, Failure>;
+const FILTER_END: [char; 5] = ['|', '}', ')', ';', ','];
 
 fn bare_command_word_hint(word: &str) -> Option<&'static str> {
     match word.to_ascii_lowercase().as_str() {
@@ -38,6 +39,37 @@ fn bare_command_word_hint(word: &str) -> Option<&'static str> {
         "tstats" => Some(" Quote it if you meant to search for the text."),
         _ => None,
     }
+}
+
+fn simple_identifier(text: &str) -> bool {
+    text.split('.').all(|segment| {
+        let mut bytes = segment.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn bare_pattern_delimiter(c: char) -> bool {
+    c.is_whitespace() || "|(){},;<>!=\"".contains(c)
+}
+
+pub(super) fn valid_literal_regex_flags(flags: &str) -> bool {
+    flags.bytes().all(|flag| b"gmidF".contains(&flag))
+}
+
+fn regex_class_tail(token: &str) -> bool {
+    let mut closed = false;
+    let mut escaped = false;
+    for (offset, c) in token.char_indices() {
+        if c == '/' && closed && !escaped {
+            return valid_literal_regex_flags(&token[offset + 1..]);
+        }
+        closed |= c == ']' && !escaped;
+        escaped = c == '\\' && !escaped;
+    }
+    false
 }
 
 pub fn parse(input: &str) -> Result<Pipeline> {
@@ -203,7 +235,7 @@ impl Parser<'_> {
     }
     fn ending(&mut self) -> bool {
         self.space();
-        self.pos == self.input.len() || self.rest().starts_with(['|', '}', ')', ';', ','])
+        self.rest().is_empty() || self.rest().starts_with(FILTER_END)
     }
     fn string(&mut self) -> Result<String> {
         self.space();
@@ -438,7 +470,29 @@ impl Parser<'_> {
         self.space();
         let first = self.pos;
         let filter = self.and()?;
-        if matches!(&filter, Filter::Text(_) | Filter::And(_) | Filter::Or(_)) {
+        if self.looks_like_sql(first, &filter) {
+            self.advise(
+                "CQL_SQL_STATEMENT",
+                "This stage looks like SQL SELECT ... FROM. CQL searches those words as text. Choose the source in the search target or with a CQL source filter, write field comparisons directly, and use select(...) to project fields.",
+                false,
+            );
+        } else if let Filter::And(terms) = &filter
+            && let [
+                Filter::Text(Pattern::Text(field)),
+                Filter::Text(Pattern::Text(exists)),
+            ] = terms.as_slice()
+            && field.contains('.')
+            && simple_identifier(field)
+            && exists.eq_ignore_ascii_case("exists")
+            && let Some(end) = self.bare_prefix_end(first, &[field, exists])
+            && self.trivia_ends_stage(end)
+        {
+            self.advise(
+                "CQL_FIELD_EXISTS_TEXT",
+                format!("This searches two text terms. To require the field, write {field}=*."),
+                false,
+            );
+        } else if matches!(&filter, Filter::Text(_) | Filter::And(_) | Filter::Or(_)) {
             let mut head = &filter;
             while let Filter::And(xs) | Filter::Or(xs) = head {
                 head = &xs[0];
@@ -464,6 +518,78 @@ impl Parser<'_> {
             }
         }
         Ok(Step::Filter(filter))
+    }
+    fn looks_like_sql(&mut self, start: usize, filter: &Filter) -> bool {
+        let Filter::And(terms) = filter else {
+            return false;
+        };
+        let [
+            Filter::Text(Pattern::Text(select)),
+            Filter::Text(projection),
+            Filter::Text(Pattern::Text(from)),
+            Filter::Text(Pattern::Text(source)),
+            rest @ ..,
+        ] = terms.as_slice()
+        else {
+            return false;
+        };
+        let projection = match projection {
+            Pattern::Any => "*",
+            Pattern::Text(text) if simple_identifier(text) => text,
+            _ => return false,
+        };
+        if !select.eq_ignore_ascii_case("select")
+            || !from.eq_ignore_ascii_case("from")
+            || !simple_identifier(source)
+        {
+            return false;
+        }
+        let Some(end) = self.bare_prefix_end(start, &[select, projection, from, source]) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return (projection == "*" || (select == "SELECT" && from == "FROM"))
+                && self.trivia_ends_stage(end);
+        }
+        let [
+            Filter::Text(Pattern::Text(clause)),
+            Filter::Compare { .. },
+            ..,
+        ] = rest
+        else {
+            return false;
+        };
+        if !clause.eq_ignore_ascii_case("where") {
+            return false;
+        }
+        let Some(after_where) = self.input[end..self.pos]
+            .strip_prefix(char::is_whitespace)
+            .and_then(|rest| rest.trim_start().strip_prefix(clause))
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+        else {
+            return false;
+        };
+        let stage_end = self.pos;
+        self.pos -= after_where.len();
+        let explicit_and = self.keyword("AND");
+        self.pos = stage_end;
+        !explicit_and
+    }
+    fn bare_prefix_end(&self, start: usize, terms: &[&str]) -> Option<usize> {
+        let (first, others) = terms.split_first()?;
+        let mut rest = self.input[start..self.pos].strip_prefix(first)?;
+        for term in others {
+            rest = rest
+                .strip_prefix(char::is_whitespace)?
+                .trim_start()
+                .strip_prefix(term)?;
+        }
+        Some(self.pos - rest.len())
+    }
+    fn trivia_ends_stage(&mut self, offset: usize) -> bool {
+        let end = std::mem::replace(&mut self.pos, offset);
+        self.space();
+        std::mem::replace(&mut self.pos, end) == end
     }
     fn advise(&mut self, code: &'static str, message: impl Into<String>, informational: bool) {
         self.advisories.push(Advisory {
@@ -588,6 +714,12 @@ impl Parser<'_> {
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
         let pattern = self.pattern()?;
+        if quoted
+            || (regex
+                && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
+        {
+            self.advise_literal_tail(regex);
+        }
         if !quoted && !regex && matches!(&pattern, Pattern::Text(_)) && self.rest().starts_with('(')
         {
             self.advise(
@@ -604,6 +736,56 @@ impl Parser<'_> {
             self.advise("CQL_NULL_TEXT", format!("The value is the text \"null\"; use {}=* for has the field and not {}=* for does not have the field.", field, field), false);
         }
         Ok(pattern)
+    }
+    fn advise_literal_tail(&mut self, regex: bool) {
+        let (token, code, message) = if regex && self.rest().starts_with('[') {
+            let token = self
+                .rest()
+                .split(bare_pattern_delimiter)
+                .next()
+                .unwrap_or_default();
+            if !regex_class_tail(token) {
+                return;
+            }
+            (
+                token,
+                "CQL_REGEX_TAIL",
+                r"An unescaped slash ended this regex. The following text is a separate filter. Escape a slash inside the pattern as `\/`.",
+            )
+        } else {
+            let token = self
+                .rest()
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c))
+                .next()
+                .unwrap_or_default();
+            let after = &self.rest()[token.len()..];
+            let head = token.split('-').next().unwrap_or_default();
+            if !token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                || !(after.is_empty()
+                    || after.starts_with(char::is_whitespace)
+                    || after.starts_with(FILTER_END))
+                || ["and", "or", "not", "true", "false"]
+                    .iter()
+                    .any(|keyword| head.eq_ignore_ascii_case(keyword))
+            {
+                return;
+            }
+            (
+                token,
+                "CQL_FILTER_GLUED_TEXT",
+                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
+            )
+        };
+        let end = self.pos;
+        self.pos += token.len();
+        self.space();
+        let operator_or_call = self.rest().starts_with(['=', '<', '>', '('])
+            || self.rest().starts_with("!=")
+            || self.keyword("like");
+        self.pos = end;
+        if !operator_or_call {
+            self.advise(code, message, false);
+        }
     }
     fn pattern(&mut self) -> Result<Pattern> {
         self.space();
@@ -675,7 +857,7 @@ impl Parser<'_> {
                 }
                 return Ok(Pattern::Parameter(self.input[start..self.pos].into()));
             }
-            if c.is_whitespace() || "|(){},;<>!=\"".contains(c) {
+            if bare_pattern_delimiter(c) {
                 break;
             }
             if "'`".contains(c) || (text.is_empty() && "‘’“”".contains(c)) {

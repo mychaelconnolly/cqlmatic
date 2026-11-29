@@ -580,7 +580,10 @@ impl Checker<'_> {
                 if after_aggregate
                     && matches!(
                         advice.code,
-                        "CQL_BARE_FUNCTION_NAME" | "CQL_BARE_COMMAND_WORD"
+                        "CQL_BARE_FUNCTION_NAME"
+                            | "CQL_BARE_COMMAND_WORD"
+                            | "CQL_SQL_STATEMENT"
+                            | "CQL_FIELD_EXISTS_TEXT"
                     )
                 {
                     continue;
@@ -3312,7 +3315,7 @@ impl Checker<'_> {
     }
     fn regex(&mut self, pattern: &str, flags: &str, c: Option<&Call>) {
         if c.is_none() {
-            if flags.chars().any(|flag| !"gmidF".contains(flag)) {
+            if !super::parser::valid_literal_regex_flags(flags) {
                 self.emit(
                     "CQL_REGEX_FLAGS",
                     "Regex literal flags must be g, m, i, d or F.",
