@@ -22,6 +22,16 @@ const COMPATIBLE_PACKS: &[(u32, &str, &str)] = &[
     ),
     (1, PROFILE, KNOWLEDGE_REVISION),
 ];
+
+/// Knowledge revisions admitted for newly synthesized format-1, current-profile snapshots.
+pub fn compatible_knowledge_revisions() -> impl Iterator<Item = &'static str> {
+    COMPATIBLE_PACKS
+        .iter()
+        .filter_map(|&(format, profile, revision)| {
+            (format == 1 && profile == PROFILE).then_some(revision)
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -57,12 +67,28 @@ impl Pack {
         created_at: String,
         data: PackData,
     ) -> Result<Self, Diagnostic> {
+        Self::with_writer(
+            environment,
+            created_at,
+            data,
+            env!("CARGO_PKG_VERSION"),
+            KNOWLEDGE_REVISION,
+        )
+    }
+
+    fn with_writer(
+        environment: EnvironmentId,
+        created_at: String,
+        data: PackData,
+        producer: &str,
+        revision: &str,
+    ) -> Result<Self, Diagnostic> {
         let mut p = Self {
             format_version: 1,
             environment,
-            producer_version: env!("CARGO_PKG_VERSION").into(),
+            producer_version: producer.into(),
             profile_id: PROFILE.into(),
-            knowledge_revision: KNOWLEDGE_REVISION.into(),
+            knowledge_revision: revision.into(),
             created_at,
             content_digest: String::new(),
             data,
@@ -2488,18 +2514,41 @@ pub fn merge_with_notices(
     old: &Pack,
     candidate: &Pack,
 ) -> Result<(Pack, Vec<Diagnostic>), Diagnostic> {
-    merge_fields(old, candidate, FieldMerge::Canonical)
+    merge_fields(
+        old,
+        candidate,
+        FieldMerge::Canonical,
+        env!("CARGO_PKG_VERSION"),
+        KNOWLEDGE_REVISION,
+    )
 }
 
 /// Reconstruct saved snapshots with their original field identity and ordering rules.
 pub fn merge_historical(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> {
-    merge_fields(old, candidate, FieldMerge::Historical).map(|(pack, _)| pack)
+    merge_historical_with_writer(
+        old,
+        candidate,
+        env!("CARGO_PKG_VERSION"),
+        KNOWLEDGE_REVISION,
+    )
+}
+
+/// Reproduce a cumulative snapshot using the writer bound to its checkpoint.
+pub fn merge_historical_with_writer(
+    old: &Pack,
+    candidate: &Pack,
+    producer: &str,
+    revision: &str,
+) -> Result<Pack, Diagnostic> {
+    merge_fields(old, candidate, FieldMerge::Historical, producer, revision).map(|(pack, _)| pack)
 }
 
 fn merge_fields(
     old: &Pack,
     candidate: &Pack,
     field_merge: FieldMerge,
+    producer: &str,
+    revision: &str,
 ) -> Result<(Pack, Vec<Diagnostic>), Diagnostic> {
     old.validate()?;
     candidate.validate()?;
@@ -3066,6 +3115,12 @@ fn merge_fields(
             data.provenance.push(lineage);
         }
     }
-    let pack = Pack::new(old.environment.clone(), candidate.created_at.clone(), data)?;
+    let pack = Pack::with_writer(
+        old.environment.clone(),
+        candidate.created_at.clone(),
+        data,
+        producer,
+        revision,
+    )?;
     Ok((pack, notices))
 }
