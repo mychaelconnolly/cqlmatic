@@ -1,0 +1,2 @@
+- Discovery can resume or recover after a knowledge revision change when the same retained snapshots still reproduce its starting pack. A paused request keeps its original allowance.
+- The catalog shows the default input fields for `time:dayOfWeek()` and `xml:prettyPrint()`, describes custom remainder labels for `top()`, and clarifies aggregate accuracy diagnostics. Existing core-v3 packs from 0.1.14 remain readable.
