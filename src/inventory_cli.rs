@@ -3035,6 +3035,10 @@ fn cleanup_prune_file(
         return Ok(());
     };
     let remove = |path: &Path| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Inventory pruning verified these snapshot files and sidecars belong to a durably retired snapshot."
+        )]
         std::fs::remove_file(path)
             .map_err(|error| storage::access_error("LOCAL_IO", "cannot be removed", path, &error))
     };
@@ -3051,6 +3055,10 @@ fn cleanup_prune_file(
     {
         let detached = detached_path(logical);
         if size.is_some() && file == logical {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Inventory pruning moves the verified retired snapshot to its same-directory cleanup path while holding its writer lock."
+            )]
             std::fs::rename(file, &detached).map_err(|error| {
                 storage::access_error("LOCAL_IO", "cannot be detached", file, &error)
             })?;
@@ -3091,6 +3099,10 @@ fn cleanup_prune_unit(
         }
         cleanup_prune_file(&logical, &file, size, guard, reclaimed)?;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Inventory pruning owns this retired snapshot directory and removes it only when it is empty."
+    )]
     match std::fs::remove_dir(&unit.directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

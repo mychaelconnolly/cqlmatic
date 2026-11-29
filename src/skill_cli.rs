@@ -182,6 +182,10 @@ fn write(path: &Path, text: &str, written: &mut Written) -> Result<(), Diagnosti
     let failed = || err("SKILL_WRITE", format!("Cannot write {}.", path.display()));
     // A complete file replaces the old one in a single step.
     let temporary = path.with_extension(format!("md.tmp-{}", std::process::id()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The skill installer replaces its managed skill file with the fully written and synced candidate."
+    )]
     let result = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -192,6 +196,10 @@ fn write(path: &Path, text: &str, written: &mut Written) -> Result<(), Diagnosti
         })
         .and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The skill installer cleans up its process-specific candidate path after a failed write."
+        )]
         let _ = fs::remove_file(&temporary);
         return Err(failed());
     }
