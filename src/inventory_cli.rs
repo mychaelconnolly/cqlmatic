@@ -178,6 +178,8 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
             "MCP_STATE_PRODUCER",
             "Discovery checkpoint requires its producing version. Preserve the files. Settle all outstanding inventory searches before any new search dispatch, and prevent concurrent inventory execution throughout standalone recovery. For unowned runs, use standalone recovery with that release and the checkpoint. Runs bound to inventory require compatible inventory or a tested recovery build. Inspect protected full-mode output locally.",
         )
+    } else if diagnostic.code == "INVENTORY_BRIEF_DISPATCH" {
+        diagnostic.clone()
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -282,10 +284,9 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ("INVENTORY_EVIDENCE", "Unknown exact refresh attempt.") => {
             "The refresh attempt was not found."
         }
-        (
-            "INVENTORY_EVIDENCE",
-            "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient.",
-        ) => "The host evidence is invalid.",
+        ("INVENTORY_EVIDENCE", inventory::REFRESH_HOST_EVIDENCE_INVALID) => {
+            "The host evidence is invalid."
+        }
         ("INVENTORY_EVIDENCE", message) if message.starts_with("Refresh host evidence ") => {
             "The host evidence did not pass refresh validation."
         }
@@ -417,6 +418,9 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             "No new probe can start; settle the outstanding attempt or resume the paused run first.",
         ) => "Discovery cannot start another probe.",
         ("DISCOVERY_CLEANUP_PENDING", _) => "Discovery cleanup is pending.",
+        ("MCP_CLEANUP_EVIDENCE", _) => {
+            "The cancellation report is invalid or does not match the outstanding attempt."
+        }
         _ if code != "INVENTORY_INPUT" => return answer_reason(code),
         _ => return None,
     })
@@ -1237,6 +1241,17 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         output(&json!({"schema_version":1,"action":action}))?;
         return Ok(0);
     }
+    if args.brief
+        && matches!(
+            request.action,
+            InventoryAction::DispatchRefresh { .. } | InventoryAction::DispatchCapability { .. }
+        )
+    {
+        return Err(Diagnostic::error(
+            "INVENTORY_BRIEF_DISPATCH",
+            DISPATCH_BRIEF_REFUSED,
+        ));
+    }
     let session_id = match &request.action {
         InventoryAction::PrepareRefresh { session_id, .. }
         | InventoryAction::DispatchRefresh { session_id, .. } => Some(session_id.clone()),
@@ -1363,7 +1378,7 @@ fn inspect_next_probe_run(
         if !mcp::has_discovery_work_after_resume(&relay) {
             query_budget_action(false, relay.request.max_queries).to_owned()
         } else {
-            format!("Submit resume-discovery with run_index={index} to continue this run.")
+            DiscoveryStepAdvice::Resume.message(index)
         }
     });
     Ok(NextProbeRun {
@@ -1388,6 +1403,10 @@ const ROW_LIMIT_DEADLINE_ACTION: &str =
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
+const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
+const DISPATCH_BRIEF_REFUSED: &str = "Dispatch returns the exact search arguments only in full output, so nothing was reserved. Send it again with --json and without --brief.";
+const PREPARE_REFRESH_NEXT: &str = "Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime.";
+const PREPARE_CAPABILITIES_NEXT: &str = "Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack.";
 
 fn row_limit_action(legacy: bool, expired: bool) -> &'static str {
     if legacy {
@@ -1535,6 +1554,10 @@ fn next_probe(
     }
     let mut expired = mcp::time_limit_passed(&run.relay, &discovery::timestamp());
     let mut relay_quiet = mcp::quiet_source_ids(&run.relay).ok().flatten();
+    // Brief output omits it: it holds the view name and hashes.
+    let cancellation_report = (!brief)
+        .then(|| mcp::cancellation_report_fields(&run.relay))
+        .flatten();
     drop(run);
 
     let mut dispatched = false;
@@ -1663,6 +1686,9 @@ fn next_probe(
     }
     if let Some(id) = outstanding {
         action["outstanding_probe_id"] = json!(id);
+        if let Some(report) = cancellation_report {
+            action["cancellation_report"] = report;
+        }
     }
     if let Some(id) = source_id {
         action["source_id"] = json!(id);
@@ -3421,7 +3447,8 @@ fn apply_locked_options(
         InventoryAction::DiscoveryStep { run_index, .. }
         | InventoryAction::DispatchDiscovery { run_index, .. }
         | InventoryAction::PauseDiscovery { run_index }
-        | InventoryAction::ResumeDiscovery { run_index } => {
+        | InventoryAction::ResumeDiscovery { run_index }
+        | InventoryAction::SettleCancelledDiscovery { run_index, .. } => {
             Some(discovery_run_index(&state, *run_index)?)
         }
         _ => None,
@@ -4038,23 +4065,27 @@ enum DiscoveryStepAdvice {
     Recover,
     LegacyFrontier,
     Reserve,
+    Resume,
 }
 
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
         Self::Reserve,
+        Self::Resume,
     ];
 
     fn message(self, index: usize) -> String {
         match self {
             Self::Settle => format!(
-                "Submit the saved original result for the outstanding probe as a discovery-step answer with run_index={index}. Confirm settlement before starting another search."
+                "Submit the saved original result for the outstanding probe as a discovery-step answer with run_index={index}. Confirm settlement before starting another search.{}",
+                cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search."
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search.{}",
+                cancellation_advice(index)
             ),
             Self::LegacyFrontier => format!(
                 "Read the full discovery-step output for run_index={index} for the exact arguments of the listed probes. Submit their saved results as discovery-step answers."
@@ -4062,8 +4093,17 @@ impl DiscoveryStepAdvice {
             Self::Reserve => format!(
                 "Submit next-probe with run_index={index} to reserve the next probe, or use dispatch-discovery with a probe_id from the full step output."
             ),
+            Self::Resume => {
+                format!("Submit resume-discovery with run_index={index} to continue this run.")
+            }
         }
     }
+}
+
+fn cancellation_advice(index: usize) -> String {
+    format!(
+        " If the host confirms this exact attempt was cancelled and cleaned up, save next-probe's cancellation_report with outcome \"cancelled\", cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", then submit settle-cancelled-discovery with run_index={index}."
+    )
 }
 
 fn discovery_step_advice(
@@ -4248,6 +4288,15 @@ fn action_brief(action: &Value) -> Value {
     {
         compact["next_action"] = json!(next);
     }
+    // An execution descriptor never enters a brief; say where the full one is.
+    if action.get("arguments").is_some() && action.get("search_budget").is_some() {
+        compact["next_action"] = json!(SCOUT_BRIEF_POINTER);
+    }
+    if let Some(next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT)) =
+        action["next_action"].as_str()
+    {
+        compact["next_action"] = json!(next);
+    }
     if action["run"]["failure"].is_object() {
         compact["outcome"] = json!("incomplete");
         compact["next_action"] =
@@ -4307,10 +4356,13 @@ fn action_brief(action: &Value) -> Value {
     if let Some(probes) = action["relay"]["probes"].as_array() {
         compact["pending_probe_count"] = json!(probes.len());
     }
-    if matches!(
-        action["relay"]["status"].as_str(),
-        Some("needs-probes" | "cleanup-pending" | "cancel-requested")
-    ) || (action.get("relay").is_none() && action["run_index"].is_u64())
+    let paused = action["relay"]["status"] == "paused";
+    if paused
+        || matches!(
+            action["relay"]["status"].as_str(),
+            Some("needs-probes" | "cleanup-pending" | "cancel-requested")
+        )
+        || (action.get("relay").is_none() && action["run_index"].is_u64())
     {
         // Only project fixed instructions parameterized by the selected run's numeric index.
         if let Some(next) = action["next_action"].as_str()
@@ -4324,7 +4376,12 @@ fn action_brief(action: &Value) -> Value {
                         .into_iter()
                         .any(|advice| advice.message(index) == next)
                 });
-            compact["next_action"] = json!(if approved { next } else { FULL_STEP });
+            // A paused run keeps any fixed step projected above.
+            if approved {
+                compact["next_action"] = json!(next);
+            } else if !paused {
+                compact["next_action"] = json!(FULL_STEP);
+            }
         }
     }
     // The cost figures are counts, so they fit the brief budget whatever else the action holds.
@@ -5519,7 +5576,7 @@ fn apply(
             let status = run.status();
             state.capability_runs.push(run);
             Ok(json!({"capability":status,"executes_searches":false,
-                "next_action":"Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack."}))
+                "next_action":PREPARE_CAPABILITIES_NEXT}))
         }
         InventoryAction::DispatchCapability {
             run_id,
@@ -5726,7 +5783,7 @@ fn apply(
             Ok(
                 json!({"attempt_id":id,"phase":"prepared","executes_searches":false,
                 "evidence_basis":"caller-attested protected host capability evidence; not independent provider verification",
-                "next_action":"Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime."}),
+                "next_action":PREPARE_REFRESH_NEXT}),
             )
         }
         InventoryAction::DispatchRefresh {
@@ -5836,7 +5893,7 @@ fn apply(
             }
             let plan = state.prepare_scout_with_budget(environment, start, end, max_seconds)?;
             Ok(
-                json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path and exact arguments."}),
+                json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."}),
             )
         }
         InventoryAction::ImportScout {
@@ -5846,6 +5903,19 @@ fn apply(
         } => {
             distinct_from_state(path, Path::new(&result_file))?;
             let raw = storage::read_bytes(Path::new(&result_file), mcp::MAX_RESULT_BYTES as u64)?;
+            let arguments = match arguments {
+                Some(arguments) => arguments,
+                None => state
+                    .scout_plan
+                    .as_ref()
+                    .map(|plan| plan.arguments.clone())
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "INVENTORY_EVIDENCE",
+                            "Prepare scouting before importing its saved response.",
+                        )
+                    })?,
+            };
             state.import_scout(arguments, &raw, &retrieved_at)?;
             Ok(Value::Null)
         }
@@ -6021,8 +6091,12 @@ fn apply(
                 distinct_from_state(path, input)?;
             }
             let relay_path = Path::new(&run.state_path);
-            let resumable =
-                read_json::<mcp::State>(relay_path).is_ok_and(|s| mcp::is_resumable(&s));
+            let checkpoint = read_json_bytes(relay_path).ok();
+            let resumable = checkpoint
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<mcp::State>(bytes).ok())
+                .is_some_and(|s| mcp::is_resumable(&s));
+            let checkpoint_sha256 = checkpoint.map(|bytes| cqlmatic::sha256_hex(&bytes));
             let result = if resumable {
                 mcp::step_resumable(relay_path, &answers)
             } else {
@@ -6118,9 +6192,16 @@ fn apply(
                         }
                         None => {
                             if output.status == "cleanup-pending" {
+                                // The same refused file again leaves the checkpoint unchanged and is recorded once.
                                 if !answers.is_empty()
                                     && let Some(diagnostic) = output.diagnostics.first()
                                     && diagnostic.code != "DISCOVERY_CLEANUP_PENDING"
+                                    && checkpoint_sha256
+                                        != read_json_bytes(Path::new(
+                                            &state.discovery_runs[run_index].state_path,
+                                        ))
+                                        .ok()
+                                        .map(|bytes| cqlmatic::sha256_hex(&bytes))
                                 {
                                     state.failures.push(InventoryFailure {
                                         stage: format!(
@@ -6270,6 +6351,31 @@ fn apply(
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             Ok(json!({"relay":output,"executes_searches":false}))
+        }
+        InventoryAction::SettleCancelledDiscovery {
+            run_index,
+            probe_id,
+            evidence_file,
+        } => {
+            let run_index = discovery_run_index(state, run_index)?;
+            distinct_from_state(path, Path::new(&evidence_file))?;
+            let run = state
+                .discovery_runs
+                .get_mut(run_index)
+                .ok_or_else(|| fail("No prepared discovery to settle."))?;
+            let output = mcp::settle_cancelled(
+                Path::new(&run.state_path),
+                &probe_id,
+                Path::new(&evidence_file),
+            )
+            .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            run.status = output.status.into();
+            run.answered = output.answered;
+            sync_quiet_sources(run, &output);
+            run.elapsed_seconds = resumable_elapsed(&run.state_path)
+                .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            Ok(json!({"relay":output,
+                "next_action":DiscoveryStepAdvice::Resume.message(run_index),"executes_searches":false}))
         }
         InventoryAction::ResumeDiscovery { run_index } => {
             let run_index = discovery_run_index(state, run_index)?;
@@ -8456,6 +8562,45 @@ mod tests {
         let error = brief_bytes(json!({"references":[],"unbounded":raw})).unwrap_err();
         assert_eq!(error.code, "INVENTORY_BRIEF_FAILED");
         assert!(!error.message.contains(&raw));
+    }
+
+    #[test]
+    fn brief_prepare_replies_say_what_to_do_next_without_search_arguments() {
+        let directory =
+            std::env::temp_dir().join(format!("cqlmatic-brief-prepare-{}", std::process::id()));
+        crate::setup_cli::protect_directory(&directory).unwrap();
+        let path = directory.join("state.json");
+        let (_, scout) = work_action(
+            &path,
+            json!({"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"0".repeat(32),
+                "view":"synthetic_view"},"start":"2026-01-01T00:00:00Z",
+                "end":"2026-01-02T00:00:00Z","max_seconds":60}),
+            MAX_STATE_BYTES,
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(scout["arguments"].is_object(), "{scout}");
+        assert!(scout["search_budget"].is_object(), "{scout}");
+        let brief = action_brief(&scout);
+        assert_eq!(brief["next_action"], SCOUT_BRIEF_POINTER);
+        let text = brief.to_string();
+        for withheld in [
+            "\"arguments\"",
+            "\"search_budget\"",
+            "\"query_string\"",
+            "\"repository\"",
+            scout["arguments"]["query_string"].as_str().unwrap(),
+            scout["arguments"]["repository"].as_str().unwrap(),
+        ] {
+            assert!(!text.contains(withheld), "{withheld}: {text}");
+        }
+        for reply in [
+            json!({"attempt_id":"refresh-1","phase":"prepared","executes_searches":false,
+                "evidence_basis":"caller-attested","next_action":PREPARE_REFRESH_NEXT}),
+            json!({"capability":{"run_id":"cap-1"},"executes_searches":false,
+                "next_action":PREPARE_CAPABILITIES_NEXT}),
+        ] {
+            assert_eq!(action_brief(&reply)["next_action"], reply["next_action"]);
+        }
     }
 
     #[test]

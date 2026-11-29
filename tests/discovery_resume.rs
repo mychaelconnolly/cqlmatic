@@ -2551,3 +2551,169 @@ fn cutoff_job_identifier_prevents_reusing_an_untraced_answer() {
     assert_eq!(before, fs::read(&run.state).unwrap());
     mcp::inspect_state(&run.state).unwrap();
 }
+
+#[test]
+fn a_repeated_refused_file_is_kept_once_and_leaves_room_for_other_results() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Mcp, 4);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+
+    let mut after_first = Vec::new();
+    let mut after_second = Vec::new();
+    for delivery in 1..=20 {
+        let file = run.directory.join(format!("repeat-{delivery}.json"));
+        fs::write(&file, br#"{"unexpected":"synthetic"}"#).unwrap();
+        let output = mcp::step_resumable(&run.state, &[(id.clone(), file)]).unwrap();
+        assert_eq!(output.status, "cleanup-pending");
+        assert_eq!(output.exit_code(), 3);
+        assert_eq!(output.diagnostics[0].code, "MCP_SHAPE");
+        assert_eq!(
+            run.saved()["session"]["attempts"][0]["rejected_results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        if delivery == 1 {
+            after_first = fs::read(&run.state).unwrap();
+        } else if delivery == 2 {
+            after_second = fs::read(&run.state).unwrap();
+            assert_eq!(after_second, after_first);
+        }
+    }
+    assert_eq!(fs::read(&run.state).unwrap(), after_second);
+
+    for n in 1..=15 {
+        let file = run.directory.join(format!("distinct-{n}.json"));
+        fs::write(&file, format!(r#"{{"unexpected":{n}}}"#)).unwrap();
+        let output = mcp::step_resumable(&run.state, &[(id.clone(), file)]).unwrap();
+        assert_eq!(output.status, "cleanup-pending");
+        assert_eq!(output.exit_code(), 3);
+        assert_eq!(output.diagnostics[0].code, "MCP_SHAPE");
+    }
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["rejected_results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+
+    let full_checkpoint = fs::read(&run.state).unwrap();
+    let seventeenth = run.directory.join("distinct-16.json");
+    fs::write(&seventeenth, br#"{"unexpected":16}"#).unwrap();
+    assert_eq!(
+        mcp::step_resumable(&run.state, &[(id.clone(), seventeenth)])
+            .unwrap_err()
+            .code,
+        "MCP_REJECTION_LIMIT"
+    );
+    assert_eq!(fs::read(&run.state).unwrap(), full_checkpoint);
+
+    let third_again = run.directory.join("distinct-3-again.json");
+    fs::write(&third_again, br#"{"unexpected":3}"#).unwrap();
+    let repeated = mcp::step_resumable(&run.state, &[(id.clone(), third_again)]).unwrap();
+    assert_eq!(repeated.status, "cleanup-pending");
+    assert_eq!(repeated.exit_code(), 3);
+    assert_eq!(repeated.diagnostics[0].code, "MCP_SHAPE");
+    assert_eq!(fs::read(&run.state).unwrap(), full_checkpoint);
+
+    let settled = run.answer(&id);
+    assert_eq!(settled.status, "paused");
+    assert_eq!(settled.answered, 1);
+    mcp::inspect_state(&run.state).unwrap();
+}
+
+#[test]
+fn repeated_refused_file_during_cancel_requested_preserves_status_and_bytes() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Mcp, 4);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+
+    let first = run.directory.join("bad-1.json");
+    fs::write(&first, br#"{"unexpected":"paused"}"#).unwrap();
+    let refused = mcp::step_resumable(&run.state, &[(id.clone(), first)]).unwrap();
+    assert_eq!(refused.status, "cleanup-pending");
+
+    let cancelling = mcp::pause(&run.state).unwrap();
+    assert_eq!(cancelling.status, "cancel-requested");
+    let before = fs::read(&run.state).unwrap();
+
+    let second = run.directory.join("bad-2.json");
+    fs::write(&second, br#"{"unexpected":"paused"}"#).unwrap();
+    let again = mcp::step_resumable(&run.state, &[(id, second)]).unwrap();
+    assert_eq!(again.status, "cancel-requested");
+    assert_eq!(again.exit_code(), 3);
+    assert_eq!(again.diagnostics[0].code, "MCP_SHAPE");
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["rejected_results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cancellation_report_fields_exposes_held_fields_without_host_attestation() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Mcp, 4);
+    assert!(mcp::cancellation_report_fields(&mcp::inspect_state(&run.state).unwrap()).is_none());
+
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    let mut fields = mcp::cancellation_report_fields(&mcp::inspect_state(&run.state).unwrap())
+        .expect("dispatched attempt exposes held fields");
+    let saved = run.saved();
+    let attempt = &saved["session"]["attempts"][0];
+    assert_eq!(fields["schema_version"], 1);
+    assert_eq!(fields["request_sha256"], saved["request_sha256"]);
+    assert_eq!(fields["probe_id"], id);
+    assert_eq!(fields["repository"], "synthetic_view");
+    assert_eq!(
+        fields["query_sha256"],
+        sha256_hex(attempt["probe"]["query"].as_str().unwrap().as_bytes())
+    );
+    assert_eq!(fields["start"], attempt["probe"]["start"]);
+    assert_eq!(fields["end"], attempt["probe"]["end"]);
+    assert_eq!(fields["dispatched_at"], attempt["dispatched_at"]);
+    for host_field in ["outcome", "cleanup", "caller_assertion"] {
+        assert!(fields.get(host_field).is_none(), "{host_field}");
+    }
+
+    let bad = run.directory.join("bad.json");
+    fs::write(&bad, br#"{"unexpected":true}"#).unwrap();
+    mcp::step_resumable(&run.state, &[(id.clone(), bad)]).unwrap();
+    assert_eq!(
+        mcp::cancellation_report_fields(&mcp::inspect_state(&run.state).unwrap()),
+        Some(fields.clone())
+    );
+
+    let incomplete = run.directory.join("incomplete-cancel.json");
+    fs::write(&incomplete, serde_json::to_vec(&fields).unwrap()).unwrap();
+    let err = mcp::settle_cancelled(&run.state, &id, &incomplete).unwrap_err();
+    assert_eq!(err.code, "MCP_CLEANUP_EVIDENCE");
+    assert!(err.message.contains("cqlmatic --schema inventory"));
+
+    let object = fields.as_object_mut().unwrap();
+    object.insert("outcome".into(), json!("cancelled"));
+    object.insert("cleanup".into(), json!("confirmed"));
+    object.insert(
+        "caller_assertion".into(),
+        json!("exact-host-attempt-terminal-cleanup"),
+    );
+    let complete = run.directory.join("complete-cancel.json");
+    fs::write(&complete, serde_json::to_vec(&fields).unwrap()).unwrap();
+    let settled = mcp::settle_cancelled(&run.state, &id, &complete).unwrap();
+    assert_eq!(settled.status, "paused");
+    assert!(mcp::cancellation_report_fields(&mcp::inspect_state(&run.state).unwrap()).is_none());
+
+    let native = Run::new(Transport::Native, 2);
+    assert!(mcp::cancellation_report_fields(&mcp::inspect_state(&native.state).unwrap()).is_none());
+}

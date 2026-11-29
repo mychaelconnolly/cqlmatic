@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "cloud": "us1",
+    "tenant": "00000000000000000000000000000000",
+    "view": "synthetic-view"
+  },
+  "session_id": "synthetic-session",
+  "verified_at": "2026-01-02T00:00:00Z",
+  "mechanism": "provider-enforced-search-lifetime",
+  "max_search_seconds": 60,
+  "capability_reference": "Provider capability reference",
+  "verification_evidence": "How this host session verified the provider search lifetime"
+}

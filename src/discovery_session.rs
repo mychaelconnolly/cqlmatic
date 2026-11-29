@@ -1290,6 +1290,18 @@ pub fn step_resumable(
                     .attempts
                     .last_mut()
                     .expect("attempt checked");
+                let hash = sha256_hex(&raw);
+                if let Some(previous) = a
+                    .rejected_results
+                    .iter()
+                    .find(|r| r.evidence.raw_sha256 == hash && r.diagnostic.code == d.code)
+                {
+                    // The same refused file again: report its recorded cause and keep the history for other files.
+                    let diagnostic = previous.diagnostic.clone();
+                    let mut output = current_output(&state)?;
+                    output.diagnostics.insert(0, diagnostic);
+                    return Ok(output);
+                }
                 if a.rejected_results.len() >= 16 {
                     return Err(error(
                         "MCP_REJECTION_LIMIT",
@@ -1301,7 +1313,7 @@ pub fn step_resumable(
                     evidence: TerminalEvidence {
                         file: path_identity(file)?,
                         raw_hex: raw_hex(&raw),
-                        raw_sha256: sha256_hex(&raw),
+                        raw_sha256: hash,
                         extended_result_framing: extended,
                         exact_result_framing: true,
                     },
@@ -1390,8 +1402,9 @@ pub fn step_resumable(
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-struct DelegatedCancellation {
+pub struct DelegatedCancellation {
     schema_version: u32,
     request_sha256: String,
     probe_id: String,
@@ -1400,9 +1413,35 @@ struct DelegatedCancellation {
     start: String,
     end: String,
     dispatched_at: String,
+    #[cfg_attr(test, schemars(extend("const" = "cancelled")))]
     outcome: String,
+    #[cfg_attr(test, schemars(extend("const" = "confirmed")))]
     cleanup: String,
+    #[cfg_attr(test, schemars(extend("const" = "exact-host-attempt-terminal-cleanup")))]
     caller_assertion: String,
+}
+
+/// The cancellation report fields CQLmatic holds for the outstanding hosted attempt. The host's
+/// `outcome`, `cleanup` and `caller_assertion` are deliberately absent.
+pub fn cancellation_report_fields(state: &State) -> Option<Value> {
+    let session = state
+        .session
+        .as_ref()
+        .filter(|s| s.transport == Transport::Mcp)?;
+    let attempt = session
+        .attempts
+        .last()
+        .filter(|a| matches!(a.outcome.as_str(), "dispatched" | "cleanup-pending"))?;
+    Some(json!({
+        "schema_version": 1,
+        "request_sha256": state.request_sha256,
+        "probe_id": discovery::probe_id(&state.request.environment.view, &attempt.probe),
+        "repository": state.request.environment.view,
+        "query_sha256": sha256_hex(attempt.probe.query.as_bytes()),
+        "start": attempt.probe.start,
+        "end": attempt.probe.end,
+        "dispatched_at": attempt.dispatched_at,
+    }))
 }
 
 fn validate_cancellation(
@@ -1414,7 +1453,7 @@ fn validate_cancellation(
     let evidence: DelegatedCancellation = serde_json::from_slice(raw).map_err(|_| {
         error(
             "MCP_CLEANUP_EVIDENCE",
-            "Invalid delegated cancellation report.",
+            "Invalid delegated cancellation report. See `delegated_cancellation` in `cqlmatic --schema inventory`.",
         )
     })?;
     for (valid, field) in [

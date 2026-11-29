@@ -616,17 +616,17 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     assert_eq!(prepared["status"]["refresh"]["recorded_phase"], "prepared");
     assert_eq!(prepared["status"]["refresh"]["current_session_match"], true);
     assert_eq!(prepared["action"]["phase"], "prepared");
-    let dispatched = brief_call(
-        &dir.0,
-        json!({"kind":"dispatch-refresh","attempt_id":id,"session_id":"synthetic-session"}),
-    );
     assert_eq!(
-        dispatched["status"]["refresh"]["recorded_phase"],
-        "dispatched"
+        prepared["action"]["next_action"],
+        "Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime."
     );
-    assert_eq!(dispatched["status"]["refresh_blocked"], true);
-    assert!(dispatched["action"].get("arguments").is_none());
-    assert!(dispatched["action"].get("tool").is_none());
+    let dispatch =
+        json!({"kind":"dispatch-refresh","attempt_id":id,"session_id":"synthetic-session"});
+    assert_brief_dispatch_refused(&dir.0, dispatch.clone());
+    let dispatched = call(&dir.0, dispatch);
+    assert_eq!(dispatched["action"]["phase"], "dispatched");
+    assert!(dispatched["action"]["arguments"].is_object());
+    assert!(dispatched["action"]["search_budget"].is_object());
     let path = dir.0.join("workflow/state.json");
     let status_request = fixture(
         &dir.0,
@@ -641,6 +641,8 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
             .unwrap(),
     );
     assert_eq!(status["refresh"]["current_session_match"], true);
+    assert_eq!(status["refresh"]["recorded_phase"], "dispatched");
+    assert_eq!(status["refresh_blocked"], true);
     assert_eq!(fs::read(&path).unwrap(), before);
     let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let result = protected_fixture(
@@ -681,6 +683,45 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
             .unwrap()
             .contains("Recorded inventory refresh phase: imported")
     );
+}
+
+fn assert_brief_dispatch_refused(dir: &Path, action: Value) {
+    let state = dir.join("workflow/state.json");
+    let before = fs::read(&state).unwrap();
+    let output = inventory_command(dir, action)
+        .arg("--brief")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "INVENTORY_BRIEF_DISPATCH");
+    assert_eq!(
+        diagnostic["message"],
+        "Dispatch returns the exact search arguments only in full output, so nothing was reserved. Send it again with --json and without --brief."
+    );
+    assert_eq!(fs::read(&state).unwrap(), before);
+}
+
+#[test]
+fn brief_dispatch_capability_reserves_nothing_and_full_dispatch_returns_arguments() {
+    let dir = Temp::new();
+    confirm_quick_source(&dir.0, "synthetic");
+    relay(&dir.0, prepare_source_run(&dir.0), &[], &[], None);
+    let prepared = brief_call(&dir.0, capability_request(&dir.0));
+    assert_eq!(
+        prepared["action"]["next_action"],
+        "Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack."
+    );
+    let state: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("workflow/state.json")).unwrap()).unwrap();
+    let dispatch = json!({"kind":"dispatch-capability","run_id":state["capability_runs"][0]["id"],
+        "case_id":"array-union","execution_context_id":"synthetic-auth","session_id":"synthetic-session"});
+    assert_brief_dispatch_refused(&dir.0, dispatch.clone());
+    let dispatched = call(&dir.0, dispatch);
+    assert_eq!(dispatched["action"]["phase"], "dispatched");
+    assert!(dispatched["action"]["arguments"].is_object());
+    assert!(dispatched["action"]["search_budget"].is_object());
 }
 
 #[test]
@@ -1439,7 +1480,7 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
     confirm_quick_source(&dir.0, "synthetic");
     let mut request = source_run_request(4);
     request["max_seconds"] = json!(1);
-    let prepared = call(&dir.0, request.clone());
+    call(&dir.0, request.clone());
     let reserved = call(&dir.0, json!({"kind":"next-probe"}));
     std::thread::sleep(std::time::Duration::from_secs(2));
     call(&dir.0, json!({"kind":"next-probe"}));
@@ -1456,25 +1497,16 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
     );
 
     let probe = &reserved["action"]["probe"]["probe_id"];
-    let relay = Path::new(
-        prepared["status"]["discovery_runs"][0]["state_path"]
-            .as_str()
-            .unwrap(),
-    );
-    let checkpoint: Value = serde_json::from_slice(&fs::read(relay).unwrap()).unwrap();
-    let attempt = &checkpoint["session"]["attempts"][0];
     let proof = protected_fixture(
         &dir.0,
         "cancelled.json",
-        json!({
-            "schema_version":1,"request_sha256":checkpoint["request_sha256"],"probe_id":probe,
-            "repository":environment()["view"],
-            "query_sha256":cqlmatic::sha256_hex(attempt["probe"]["query"].as_str().unwrap().as_bytes()),
-            "start":attempt["probe"]["start"],"end":attempt["probe"]["end"],
-            "dispatched_at":attempt["dispatched_at"],"outcome":"cancelled","cleanup":"confirmed",
-            "caller_assertion":"exact-host-attempt-terminal-cleanup"}),
+        attested_cancellation(&canceled["action"]["cancellation_report"]),
     );
-    cqlmatic::mcp::settle_cancelled(relay, probe.as_str().unwrap(), Path::new(&proof)).unwrap();
+    let settled = call(
+        &dir.0,
+        json!({"kind":"settle-cancelled-discovery","run_index":0,"probe_id":probe,"evidence_file":proof}),
+    );
+    assert_eq!(settled["action"]["relay"]["status"], "paused");
     let poll = brief_call(&dir.0, json!({"kind":"next-probe","run_index":0}));
     assert_eq!(poll["action"]["state"], "paused");
     assert_eq!(poll["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
@@ -1722,6 +1754,164 @@ fn next_probe_guides_paused_and_cancel_requested_runs() {
         canceled["action"]["next_action"],
         "Read the full step output for this run."
     );
+}
+
+/// The report fields `next-probe` shows plus the host's three attestation fields.
+fn attested_cancellation(report: &Value) -> Value {
+    let mut report = report.clone();
+    report["outcome"] = json!("cancelled");
+    report["cleanup"] = json!("confirmed");
+    report["caller_assertion"] = json!("exact-host-attempt-terminal-cleanup");
+    report
+}
+
+/// A reserved probe whose saved answer was refused, so the run waits for settlement.
+fn cleanup_pending_run(dir: &Path) -> (PathBuf, Value, Value) {
+    confirm_quick_source(dir, "synthetic");
+    let prepared = prepare_source_run(dir);
+    let relay = PathBuf::from(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let probe = call(dir, json!({"kind":"next-probe"}))["action"]["probe"]["probe_id"].clone();
+    let unreadable = fixture(dir, "unreadable.json", json!({"unexpected":"synthetic"}));
+    let refused = call(
+        dir,
+        json!({"kind":"discovery-step","run_index":0,"answers":[{"probe_id":probe,"result_file":unreadable}]}),
+    );
+    assert_eq!(
+        refused["action"]["relay"]["status"], "cleanup-pending",
+        "{refused}"
+    );
+    (relay, probe, refused)
+}
+
+#[test]
+fn settle_cancelled_discovery_settles_a_host_confirmed_cancellation_inside_inventory() {
+    let dir = Temp::new();
+    let (relay, probe, _) = cleanup_pending_run(&dir.0);
+    let state = dir.0.join("workflow/state.json");
+    let full = call(&dir.0, json!({"kind":"next-probe","run_index":0}));
+    let checkpoint: Value = serde_json::from_slice(&fs::read(&relay).unwrap()).unwrap();
+    let attempt = &checkpoint["session"]["attempts"][0];
+    assert_eq!(
+        full["action"]["cancellation_report"],
+        json!({"schema_version":1,"request_sha256":checkpoint["request_sha256"],"probe_id":probe,
+            "repository":environment()["view"],
+            "query_sha256":cqlmatic::sha256_hex(attempt["probe"]["query"].as_str().unwrap().as_bytes()),
+            "start":attempt["probe"]["start"],"end":attempt["probe"]["end"],
+            "dispatched_at":attempt["dispatched_at"]})
+    );
+    assert!(
+        full["action"]["next_action"]
+            .as_str()
+            .unwrap()
+            .ends_with("then submit settle-cancelled-discovery with run_index=0."),
+        "{full}"
+    );
+    let brief = brief_call(&dir.0, json!({"kind":"next-probe","run_index":0}));
+    assert!(
+        brief["action"].get("cancellation_report").is_none(),
+        "{brief}"
+    );
+    let report = attested_cancellation(&full["action"]["cancellation_report"]);
+    let settle = |file: &str| json!({"kind":"settle-cancelled-discovery","run_index":0,"probe_id":probe,"evidence_file":file});
+
+    let inventory_before = fs::read(&state).unwrap();
+    let relay_before = fs::read(&relay).unwrap();
+    assert_rejected(
+        &dir.0,
+        settle(state.to_str().unwrap()),
+        "Evidence input must differ from inventory state.",
+    );
+    let mut wrong = report.clone();
+    wrong["dispatched_at"] = json!("2026-01-01T00:00:00Z");
+    let wrong = protected_fixture(&dir.0, "wrong-cancellation.json", wrong);
+    for brief in [false, true] {
+        let mut command = inventory_command(&dir.0, settle(&wrong));
+        if brief {
+            command.arg("--brief");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "MCP_CLEANUP_EVIDENCE");
+        assert_eq!(diagnostic["pointer"], "/discovery_runs/0");
+        assert_eq!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("dispatched_at"),
+            !brief,
+            "{diagnostic}"
+        );
+    }
+    assert_eq!(fs::read(&state).unwrap(), inventory_before);
+    assert_eq!(fs::read(&relay).unwrap(), relay_before);
+
+    let proof = protected_fixture(&dir.0, "cancellation.json", report);
+    let settled = brief_call(&dir.0, settle(&proof));
+    assert_eq!(settled["action"]["outcome"], "paused");
+    assert_eq!(
+        settled["action"]["next_action"],
+        "Submit resume-discovery with run_index=0 to continue this run."
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(stored["discovery_runs"][0]["status"], "paused");
+    let checkpoint: Value = serde_json::from_slice(&fs::read(&relay).unwrap()).unwrap();
+    assert_eq!(checkpoint["status"], "paused");
+    assert_eq!(checkpoint["session"]["attempts"][0]["outcome"], "cancelled");
+
+    let resumed = call(&dir.0, json!({"kind":"resume-discovery","run_index":0}));
+    assert_eq!(resumed["action"]["relay"]["status"], "needs-probes");
+    assert_eq!(resumed["action"]["relay"]["cost"]["searches"]["used"], 1);
+    for brief in [false, true] {
+        let mut command = inventory_command(&dir.0, settle(&proof));
+        if brief {
+            command.arg("--brief");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "DISCOVERY_PHASE", "{diagnostic}");
+    }
+}
+
+#[test]
+fn a_repeated_refused_discovery_answer_is_recorded_once() {
+    let dir = Temp::new();
+    let (relay, probe, refused) = cleanup_pending_run(&dir.0);
+    let state = dir.0.join("workflow/state.json");
+    let failures = |state: &Path| {
+        serde_json::from_slice::<Value>(&fs::read(state).unwrap()).unwrap()["failures"].clone()
+    };
+    let failures_before = failures(&state);
+    let relay_before = fs::read(&relay).unwrap();
+    let again = fixture(
+        &dir.0,
+        "unreadable-again.json",
+        json!({"unexpected":"synthetic"}),
+    );
+    let repeated = call(
+        &dir.0,
+        json!({"kind":"discovery-step","run_index":0,"answers":[{"probe_id":probe,"result_file":again}]}),
+    );
+    assert_eq!(repeated["action"]["relay"]["status"], "cleanup-pending");
+    assert_eq!(
+        repeated["action"]["relay"]["diagnostics"][0],
+        refused["action"]["relay"]["diagnostics"][0]
+    );
+    assert_eq!(fs::read(&relay).unwrap(), relay_before);
+    let checkpoint: Value = serde_json::from_slice(&relay_before).unwrap();
+    assert_eq!(
+        checkpoint["session"]["attempts"][0]["rejected_results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(failures(&state), failures_before);
 }
 
 #[test]
@@ -4880,6 +5070,52 @@ fn text_status_escapes_source_selectors_without_changing_json() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(&format!("[#repo={repo:?} #type={type_:?}]")));
     assert!(!text.lines().any(|line| line.starts_with("FORGED")));
+}
+
+#[test]
+fn import_scout_uses_the_prepared_arguments_when_they_are_omitted() {
+    let dir = Temp::new();
+    call(&dir.0, json!({"kind":"init"}));
+    let result = fixture(
+        &dir.0,
+        "scout.json",
+        json!({"result":[{"#repo":"synthetic","events":10}]}),
+    );
+    let import =
+        json!({"kind":"import-scout","result_file":result,"retrieved_at":"2026-01-02T00:00:00Z"});
+    assert_rejected(
+        &dir.0,
+        import.clone(),
+        "Prepare scouting before importing its saved response.",
+    );
+    let plan = call(
+        &dir.0,
+        json!({"kind":"prepare-scout","environment":environment(),"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"}),
+    );
+    assert!(
+        plan["action"]["next_action"]
+            .as_str()
+            .unwrap()
+            .ends_with("`arguments` may be omitted, and when given must equal these.")
+    );
+    let mut wrong = import.clone();
+    wrong["arguments"] = plan["action"]["arguments"].clone();
+    wrong["arguments"]["end"] = json!("2026-01-01T12:00:00Z");
+    assert_rejected(
+        &dir.0,
+        wrong,
+        "Saved tool arguments differ from the exact prepared census query/window.",
+    );
+    call(&dir.0, import);
+    let stored: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("workflow/state.json")).unwrap()).unwrap();
+    let scouting = stored["scouting"].as_array().unwrap();
+    assert_eq!(scouting.len(), 1);
+    assert_eq!(scouting[0]["plan"], stored["scout_plan"]);
+    assert_eq!(
+        scouting[0]["plan"]["arguments"],
+        plan["action"]["arguments"]
+    );
 }
 
 #[test]

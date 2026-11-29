@@ -48,6 +48,15 @@ fn check(relative: &str, text: &str) -> Result<(), String> {
         "inventory/parser.synthetic.json" => parse_parser("synthetic-parser-id", snapshot(text)?)
             .map(drop)
             .map_err(|d| d.message),
+        "inventory/refresh-host.synthetic.json" => {
+            strict::<cqlmatic::inventory::RefreshHostEvidence>(text)
+        }
+        "inventory/refresh-settlement.synthetic.json" => {
+            strict::<cqlmatic::inventory::RefreshSettlement>(text)
+        }
+        "inventory/delegated-cancellation.synthetic.json" => {
+            strict::<cqlmatic::mcp::DelegatedCancellation>(text)
+        }
         "discover.request.json" | "mcp/discover.request.json" => strict::<DiscoverRequest>(text),
         _ if relative == "inventory/scout.synthetic.json" || relative.starts_with("mcp/") => {
             mcp::normalize(text.as_bytes())
