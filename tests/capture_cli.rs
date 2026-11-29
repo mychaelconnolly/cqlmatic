@@ -7,7 +7,7 @@ use cqlmatic::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -892,6 +892,57 @@ fn capture_install_edits_a_linked_settings_file_where_it_really_is() {
     assert_eq!(fs::read(&target).unwrap(), b"{}");
 }
 
+/// Holds the lock on `CQLMATIC_TEST_HOLD_FILE_LOCK` for `HeldLock`; otherwise does nothing.
+#[test]
+fn lock_holder_process() {
+    let Some(path) = std::env::var_os("CQLMATIC_TEST_HOLD_FILE_LOCK") else {
+        return;
+    };
+    let file = fs::File::open(path).unwrap();
+    file.lock().unwrap();
+    println!("LOCKED");
+    std::io::stdout().flush().unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+/// A lock held by another process, as a competing installer holds it. A lock taken in this
+/// process would stay held after release by any child a parallel test was starting.
+struct HeldLock(std::process::Child);
+impl HeldLock {
+    fn new(path: &Path) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lock_holder_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CQLMATIC_TEST_HOLD_FILE_LOCK", path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("LOCKED") {
+            line.clear();
+            assert!(
+                output.read_line(&mut line).unwrap() > 0,
+                "lock holder exited"
+            );
+        }
+        Self(child)
+    }
+}
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        // The holder has exited once `wait` returns, and its lock went with it.
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn capture_installs_through_different_links_to_one_file_take_turns() {
@@ -913,8 +964,7 @@ fn capture_installs_through_different_links_to_one_file_take_turns() {
     };
 
     // Another installation is in the middle of editing the real file.
-    let held = fs::File::open(&target).unwrap();
-    held.lock().unwrap();
+    let held = HeldLock::new(&target);
     let busy = install_in(&profiles[0], "one").output().unwrap();
     assert_eq!(
         install_error(&busy)["message"],
@@ -941,8 +991,7 @@ fn capture_installs_through_different_links_to_one_file_take_turns() {
     fs::create_dir(&direct).unwrap();
     let own = direct.join("settings.json");
     fs::write(&own, "{}").unwrap();
-    let held = fs::File::open(&own).unwrap();
-    held.lock().unwrap();
+    let held = HeldLock::new(&own);
     let busy = install_in(&direct, "three").output().unwrap();
     assert_eq!(
         install_error(&busy)["message"],
@@ -1548,6 +1597,24 @@ fn capture_credits_a_plain_search_in_every_claude_code_result_form() {
             "{path:?}"
         );
     }
+}
+
+#[test]
+fn capture_credits_pure_filters_and_table_projections() {
+    let dir = Temp::new();
+    dir.confirm();
+    dir.capture(search(
+        "#type=synthetic | table([user, host])",
+        json!(body(json!([{"user": "ann", "host": "h1"}]))),
+    ));
+    dir.capture(search(
+        r#"#type=synthetic | in(field=user, values=["ann", "bob"]) | select([user, bytes])"#,
+        json!(body(json!([{"user": "bob", "bytes": "10"}]))),
+    ));
+    let state = dir.saved();
+    let observations = state["captured_observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 2, "{state}");
+    assert_eq!(dir.tally(), json!({"recorded": 2}));
 }
 
 #[test]
@@ -2435,9 +2502,8 @@ fn capture_install_refuses_a_held_lock_and_succeeds_after_release() {
     fs::write(&file, original).unwrap();
     // The lock stays beside the settings it guards.
     let lock_path = root.join(".hooks.json.cqlmatic.lock");
-    let held = fs::File::create(&lock_path).unwrap();
-
-    held.lock().unwrap();
+    fs::File::create(&lock_path).unwrap();
+    let held = HeldLock::new(&lock_path);
     let busy = install(&home.0, "codex").output().unwrap();
     assert_eq!(
         install_error(&busy)["message"],

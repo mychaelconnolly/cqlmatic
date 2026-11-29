@@ -2695,6 +2695,21 @@ fn call_assigns_fields(call: &Call) -> bool {
         })
 }
 
+/// A filter function that only keeps or drops events: it writes, renames and creates no field.
+pub(crate) fn pure_filter_call(call: &Call) -> bool {
+    crate::catalog::resolve(call).is_some_and(|resolved| {
+        matches!(
+            resolved.function.name,
+            "in" | "regex"
+                | "wildcard"
+                | "cidr"
+                | "text:contains"
+                | "text:startsWith"
+                | "text:endsWith"
+        )
+    }) && !call_assigns_fields(call)
+}
+
 fn transparent_kind_call(call: &Call) -> bool {
     crate::catalog::resolve(call).is_some_and(|resolved| {
         matches!(resolved.function.name, "in" | "regex" | "wildcard") && !call_assigns_fields(call)
