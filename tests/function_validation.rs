@@ -1304,3 +1304,171 @@ fn set_time_interval_requires_named_start() {
         );
     }
 }
+
+#[test]
+fn series_memlimit_compares_the_exact_decimal_byte_quantity() {
+    let range = |memlimit: &str| {
+        let query = format!(r#"series(x, memlimit="{memlimit}")"#);
+        let result = check(&query);
+        let range = result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ARGUMENT_RANGE");
+        (query, result, range)
+    };
+    for memlimit in [
+        "1kb",
+        "0.5KiB",
+        "1",
+        "1 B",
+        "1024b",
+        "1.024 kB",
+        "0.001KB",
+        "0.0009765625KiB",
+        "1.000000000000000000000KiB",
+    ] {
+        let (query, result, range) = range(memlimit);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(!range, "{query}: {result:?}");
+    }
+    ready("series(x)");
+    for memlimit in [
+        "0",
+        "0.999999999999999999999B",
+        "1.000000000000000000001KiB",
+        "1025",
+        "1.025KB",
+        "18446744073709551616B",
+        "1.B",
+        "1..0B",
+        "NaN",
+        "-1B",
+        "1e0B",
+        "1MB",
+    ] {
+        let (query, result, range) = range(memlimit);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(range, "{query}: {result:?}");
+    }
+    invalid(r#"series(x, memlimit=["1KiB"])"#, "CQL_ARGUMENT_TYPE");
+}
+
+#[test]
+fn default_fills_fields_an_earlier_projection_left_out() {
+    fn codes<'a>(result: &'a Analysis, code: &str) -> Vec<&'a Diagnostic> {
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .collect()
+    }
+    for replace in ["false", "true"] {
+        for query in [
+            format!(
+                r##"createEvents(["x"]) | keep:=1 | select([keep]) | default(field="#category",value="unknown",replaceEmpty={replace}) | select("#category")"##
+            ),
+            format!(
+                r##"select([keep]) | default(field=[other,"#category"],value="unknown",replaceEmpty={replace}) | select([other,"#category"])"##
+            ),
+            format!(
+                r#"select([keep]) | default(field=other,value="unknown",replaceEmpty={replace}) | select(other)"#
+            ),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(
+                codes(&result, "CQL_DROPPED_FIELD").is_empty()
+                    && codes(&result, "CQL_OUTPUT_FIELD").is_empty(),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.exit_code(true), 0, "{query}: {result:?}");
+        }
+    }
+    let typo = check(r#"select([keep]) | default(field=other,value="unknown") | select(typo)"#);
+    let dropped = codes(&typo, "CQL_DROPPED_FIELD");
+    assert_eq!(dropped.len(), 1, "{:?}", typo.diagnostics);
+    assert!(dropped[0].message.contains("'typo'"), "{dropped:?}");
+    for query in [
+        r##"select([keep,"#category"]) | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select(?fields) | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select([keep]) | keep:=2 | default(field="#category",value="unknown",replaceEmpty=true)"##,
+        r##"select([keep,"#a"]) | default(field=["#a","#b"],value="unknown",replaceEmpty=true)"##,
+    ] {
+        let result = check(query);
+        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            codes(&result, "CQL_OUTPUT_FIELD").len(),
+            1,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let unresolved = check("select(?fields) | x:=y");
+    assert!(
+        codes(&unresolved, "CQL_DROPPED_FIELD").is_empty(),
+        "{:?}",
+        unresolved.diagnostics
+    );
+}
+
+#[test]
+fn unconditional_function_notes_keep_their_severity() {
+    for (query, code, severity, exit) in [
+        (
+            r#"series(user,memlimit="1KiB")"#,
+            "CQL_TEMPORAL_STREAM",
+            Severity::Info,
+            0,
+        ),
+        (
+            "session(maxpause=5min)",
+            "CQL_TEMPORAL_STREAM",
+            Severity::Info,
+            0,
+        ),
+        ("asn(ip)", "CQL_ENRICHMENT_CAPABILITY", Severity::Info, 0),
+        (
+            "ipLocation(ip)",
+            "CQL_ENRICHMENT_CAPABILITY",
+            Severity::Info,
+            0,
+        ),
+        (
+            "ioc:lookup(field=ip,type=ip_address)",
+            "CQL_ENRICHMENT_CAPABILITY",
+            Severity::Info,
+            0,
+        ),
+        (
+            "percentile(points)",
+            "CQL_APPROXIMATE_PERCENTILE",
+            Severity::Warning,
+            1,
+        ),
+        (
+            "findTimestamp(field=raw)",
+            "CQL_TIMESTAMP_DETECTION",
+            Severity::Warning,
+            1,
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let severities: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.severity.clone())
+            .collect();
+        assert_eq!(severities, [severity], "{query}: {:?}", result.diagnostics);
+        assert_eq!(
+            result.exit_code(true),
+            exit,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    invalid(r#"series(user,memlimit="2KiB")"#, "CQL_ARGUMENT_RANGE");
+    invalid("percentile(points, accuracy=2)", "CQL_ARGUMENT_RANGE");
+}

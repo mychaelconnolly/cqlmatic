@@ -1,0 +1,1 @@
+- `env inspect` reads the saved inventory's active pack when no file is given, or the active pack of the inventory named by `--state FILE`. It reports when the inventory has no active pack.

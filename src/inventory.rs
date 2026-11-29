@@ -1559,7 +1559,7 @@ impl QueryObservation {
         caller_assertion: QueryResultAssertion,
         audit_path: String,
     ) -> Result<Self, Diagnostic> {
-        use crate::language::ast::{Filter, Pattern, Step, Value as AstValue};
+        use crate::language::ast::{Call, Filter, Pattern, Step, Value as AstValue};
         let start = environment::normalize_request_time(&start)?;
         let end = environment::normalize_request_time(&end)?;
         scope_ok(&source)?;
@@ -1582,6 +1582,60 @@ impl QueryObservation {
         .render();
         let expected = crate::language::parser::parse(&expected_query).map_err(|e| e.diagnostic)?;
         let mut expected_patterns = BTreeMap::new();
+        // Source selectors must stay explicit `=` comparisons, never filter-call arguments.
+        fn names_selector(call: &Call) -> bool {
+            call.args.iter().any(|arg| {
+                let values = match &arg.value {
+                    AstValue::Array(values) => values.as_slice(),
+                    value => std::slice::from_ref(value),
+                };
+                values.iter().any(|value| match value {
+                    AstValue::Word(text) | AstValue::String(text) => {
+                        matches!(text.as_str(), "#repo" | "#type")
+                    }
+                    _ => false,
+                })
+            })
+        }
+        fn direct(value: &AstValue) -> bool {
+            match value {
+                AstValue::Word(_)
+                | AstValue::String(_)
+                | AstValue::Number(_)
+                | AstValue::Bool(_) => true,
+                AstValue::Array(values) => values.iter().all(direct),
+                _ => false,
+            }
+        }
+        fn projection(
+            values: &AstValue,
+            selected: Option<&BTreeSet<String>>,
+        ) -> Result<BTreeSet<String>, Diagnostic> {
+            let values = match values {
+                AstValue::Array(values) => values.as_slice(),
+                value => std::slice::from_ref(value),
+            };
+            let mut fields = BTreeSet::new();
+            for value in values {
+                let field = match value {
+                    AstValue::Word(field) | AstValue::String(field) => field,
+                    _ => {
+                        return Err(fail(
+                            "Derived or aliased observation projections are unsupported.",
+                        ));
+                    }
+                };
+                crate::language::plan::checked_field(field)?;
+                if field.contains('*') || selected.is_some_and(|previous| !previous.contains(field))
+                {
+                    return Err(fail(
+                        "Observation projections must preserve direct unchanged fields.",
+                    ));
+                }
+                fields.insert(field.clone());
+            }
+            Ok(fields)
+        }
         fn comparisons<'a>(
             filter: &'a Filter,
             out: &mut Vec<(&'a str, &'a str, &'a Pattern)>,
@@ -1628,6 +1682,8 @@ impl QueryObservation {
                         ));
                     }
                 }
+                Filter::Call(call)
+                    if crate::app::pure_filter_call(call) && !names_selector(call) => {}
                 Filter::Call(_) => {
                     return Err(fail(
                         "Computed filter calls cannot establish direct query observations.",
@@ -1685,55 +1741,35 @@ impl QueryObservation {
                         seen_selectors.insert(field);
                     }
                 }
-                Step::Call(call) if call.name == "select" => {
-                    let values = call
-                        .args
-                        .first()
-                        .filter(|_| call.args.len() == 1)
-                        .filter(|arg| arg.name.as_deref().is_none_or(|name| name == "fields"))
-                        .map(|arg| &arg.value)
-                        .ok_or_else(|| {
-                            fail("Observation select requires one direct field list.")
-                        })?;
-                    let values = match values {
-                        AstValue::Array(values) => values.as_slice(),
-                        value => std::slice::from_ref(value),
-                    };
-                    let mut fields = BTreeSet::new();
-                    for value in values {
-                        let field = match value {
-                            AstValue::Word(field) | AstValue::String(field) => field,
-                            _ => {
-                                return Err(fail(
-                                    "Derived or aliased observation projections are unsupported.",
-                                ));
-                            }
-                        };
-                        crate::language::plan::checked_field(field)?;
-                        if field.contains('*')
-                            || selected
-                                .as_ref()
-                                .is_some_and(|previous| !previous.contains(field))
-                        {
-                            return Err(fail(
-                                "Observation projections must preserve direct unchanged fields.",
-                            ));
-                        }
-                        fields.insert(field.clone());
+                Step::Call(call) if crate::app::pure_filter_call(call) => {
+                    if names_selector(call) {
+                        return Err(fail(
+                            "Query source selectors must exactly match one attested source.",
+                        ));
                     }
-                    selected = Some(fields);
+                }
+                Step::Call(call) if matches!(call.name.as_str(), "select" | "table") => {
+                    let list = call
+                        .args
+                        .iter()
+                        .position(|arg| arg.name.as_deref().is_none_or(|name| name == "fields"))
+                        .filter(|_| call.name == "table" || call.args.len() == 1);
+                    let Some(list) = list else {
+                        return Err(fail("Observation select requires one direct field list."));
+                    };
+                    if call
+                        .args
+                        .iter()
+                        .enumerate()
+                        .any(|(index, arg)| index != list && !direct(&arg.value))
+                    {
+                        return Err(fail(
+                            "Observation row selection cannot compute or import fields.",
+                        ));
+                    }
+                    selected = Some(projection(&call.args[list].value, selected.as_ref())?);
                 }
                 Step::Call(call) if matches!(call.name.as_str(), "head" | "tail" | "sort") => {
-                    fn direct(value: &AstValue) -> bool {
-                        match value {
-                            AstValue::Word(_)
-                            | AstValue::String(_)
-                            | AstValue::Number(_)
-                            | AstValue::Bool(_) => true,
-                            AstValue::Array(values) => values.iter().all(direct),
-                            _ => false,
-                        }
-                    }
                     if call.args.iter().any(|arg| !direct(&arg.value)) {
                         return Err(fail(
                             "Observation row selection cannot compute or import fields.",
@@ -1761,6 +1797,15 @@ impl QueryObservation {
                 "Empty or cap-sized results cannot establish field observations.",
             ));
         }
+        const HOST_METADATA: [&str; 7] = [
+            "@timestamp",
+            "@timestamp.nanos",
+            "@id",
+            "@ingesttimestamp",
+            "@timezone",
+            "#repo",
+            "#type",
+        ];
         let mut fields = BTreeMap::<String, u64>::new();
         for row in normalized.rows {
             for (selector, expected) in [("#repo", &source.repo), ("#type", &source.type_)] {
@@ -1779,6 +1824,10 @@ impl QueryObservation {
                     .as_ref()
                     .is_some_and(|selected| !selected.contains(&field))
                 {
+                    // Hosts may return event metadata beside a projection; it is never recorded.
+                    if HOST_METADATA.contains(&field.as_str()) {
+                        continue;
+                    }
                     return Err(fail(
                         "Result contains a field outside its unchanged projection.",
                     ));
@@ -3358,6 +3407,8 @@ impl InventoryState {
                 "Only an exactly completed, settled refresh can contribute metadata.",
             ));
         }
+        let census_end = environment::parse_time(&attempt.arguments.end)?;
+        let mut census = None;
         let mut changed = 0;
         for (source, source_types, events) in rows {
             let id = discovery::source_id(&source);
@@ -3385,12 +3436,34 @@ impl InventoryState {
                 existing.source_types.extend(novel.clone());
                 existing.source_types.sort();
                 novel
-            } else {
+            } else if new_source {
                 candidate.source_metadata.push(SourceMetadata {
                     source: source.clone(),
                     source_types: source_types.clone(),
                 });
-                if new_source { source_types } else { vec![] }
+                source_types
+            } else {
+                // A first refresh compares with the labels a saved census recorded for the source.
+                let mut known = census
+                    .get_or_insert_with(|| census_source_types(&candidate.scouting, census_end))
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                let novel = if known.is_empty() {
+                    vec![]
+                } else {
+                    source_types
+                        .iter()
+                        .filter(|s| !known.contains(*s))
+                        .cloned()
+                        .collect()
+                };
+                known.extend(source_types);
+                candidate.source_metadata.push(SourceMetadata {
+                    source: source.clone(),
+                    source_types: known.into_iter().collect(),
+                });
+                novel
             };
             changed +=
                 usize::from(candidate.queue_inventory_work(source, vec![], novel, new_source)?);
@@ -4027,18 +4100,28 @@ impl InventoryState {
             self.scout_plan_pending = false;
             return Ok(());
         }
+        // Counts come from the newest retained window; on equal ends the latest import wins.
+        let end = environment::parse_time(&plan.arguments.end)?;
+        let newest = self.scouting.iter().all(|scout| {
+            environment::parse_time(&scout.plan.arguments.end).is_ok_and(|t| t <= end)
+        });
         let mut candidate = self.clone();
-        for source in &mut candidate.sources {
-            source.scouted_events = None;
+        if newest {
+            for source in &mut candidate.sources {
+                source.scouted_events = None;
+            }
         }
         for (id, (selectors, events)) in observations {
+            let events = newest.then_some(events);
             if let Some(source) = candidate.sources.iter_mut().find(|s| s.id == id) {
-                source.scouted_events = Some(events);
+                if newest {
+                    source.scouted_events = events;
+                }
             } else {
                 candidate.sources.push(InventorySource {
                     id,
                     selectors: selectors.clone(),
-                    scouted_events: Some(events),
+                    scouted_events: events,
                     expected: self
                         .target
                         .as_ref()
@@ -4874,6 +4957,35 @@ pub(crate) fn validate_refresh_settlement(
         }
     }
     Ok(())
+}
+
+/// `@sourcetype` labels by source ID in retained censuses whose window ended by `end`. A capture
+/// that no longer parses as a complete census contributes nothing.
+fn census_source_types(
+    scouting: &[ScoutEvidence],
+    end: time::OffsetDateTime,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut labels = BTreeMap::<String, BTreeSet<String>>::new();
+    for scout in scouting
+        .iter()
+        .filter(|scout| environment::parse_time(&scout.plan.arguments.end).is_ok_and(|t| t <= end))
+    {
+        let Some(rows) = scout
+            .snapshot
+            .bytes()
+            .ok()
+            .and_then(|raw| refresh_rows(&raw, true).ok())
+        else {
+            continue;
+        };
+        for (source, types, _) in rows {
+            labels
+                .entry(discovery::source_id(&source))
+                .or_default()
+                .extend(types);
+        }
+    }
+    labels
 }
 
 type RefreshRows = Vec<(Scope, Vec<String>, u64)>;

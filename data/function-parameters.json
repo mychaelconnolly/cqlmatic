@@ -6218,10 +6218,7 @@
         },
         {
           "name": "rest",
-          "choices": [
-            "false",
-            "true"
-          ],
+          "choices": [],
           "minimum": null,
           "maximum": null,
           "default": "false",

@@ -1,0 +1,3 @@
+- Saved-query observations and capture hooks accept searches that only filter events with `in`, `cidr`, `wildcard`, `text:contains`, `text:startsWith`, `text:endsWith` or a `regex` without captures, and that project with `table([...])`. Host metadata such as `@timestamp` returned beside a projection is ignored rather than refused. Assignments, captures, aggregates and joins are still refused.
+- The first refresh of a source compares its `@sourcetype` labels with those in the saved census and queues review for a new label, instead of taking the refresh as the baseline.
+- Importing a census from an earlier window keeps the counts from the latest window; sources seen only in the earlier census are added without a current count.

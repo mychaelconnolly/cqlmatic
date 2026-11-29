@@ -1351,6 +1351,80 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     Some((outputs, retains))
 }
 
+/// Exact output names that more than one grouping key or direct aggregate of a `stats` or
+/// `groupBy` call writes. A value selector's copy of a grouping key equals the key, so it does not
+/// count. A call with unresolved or parameterized arguments reports none.
+pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
+    let mut duplicates = BTreeSet::new();
+    let Some(resolved) = resolve(call) else {
+        return duplicates;
+    };
+    if !matches!(resolved.function.name, "stats" | "groupBy")
+        || !resolved.diagnostics.is_empty()
+        || call
+            .args
+            .iter()
+            .any(|arg| crate::language::validate::has_parameter(&arg.value))
+    {
+        return duplicates;
+    }
+    let keys = match resolved.arguments.get("field") {
+        Some(keys) if resolved.function.name == "groupBy" => fields(keys),
+        _ => BTreeSet::new(),
+    };
+    let selector_copies = |call: &Call, name: &String| {
+        resolve(call).is_some_and(|selector| {
+            match selector.function.name {
+                "selectLast" | "table" => selector.arguments.get("fields"),
+                "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
+                _ => None,
+            }
+            .is_some_and(|copied| fields(copied).contains(name))
+        })
+    };
+    let copies_key = |function: &Value, name: &String| {
+        keys.contains(name)
+            && match function {
+                Value::Call(call) => selector_copies(call, name),
+                Value::Query { pipeline, .. } => {
+                    let steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
+                    matches!(
+                        steps.split_last(),
+                        Some((last, prefix))
+                            if prefix
+                                .iter()
+                                .all(|step| matches!(step.as_ref(), Step::Filter(_)))
+                                && matches!(
+                                    last.as_ref(),
+                                    Step::Call(call) if selector_copies(call, name)
+                                )
+                    )
+                }
+                _ => false,
+            }
+    };
+    let functions = match resolved.arguments.get("function") {
+        Some(Value::Array(functions)) => functions.iter().collect(),
+        Some(function) => vec![*function],
+        None => vec![],
+    };
+    let mut seen = keys.clone();
+    if !resolved.arguments.contains_key("function") && !seen.insert("_count".into()) {
+        duplicates.insert("_count".into());
+    }
+    for function in functions {
+        let Some((names, _)) = aggregate_value_outputs(function) else {
+            continue;
+        };
+        for name in names {
+            if !copies_key(function, &name) && !seen.insert(name.clone()) {
+                duplicates.insert(name);
+            }
+        }
+    }
+    duplicates
+}
+
 /// Direct assignment supplies these transformations' documented output alias.
 pub fn aliased_call(field: &str, value: &Value) -> Option<Call> {
     let Value::Call(call) = value else {

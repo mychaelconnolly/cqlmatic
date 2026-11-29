@@ -172,6 +172,67 @@ fn scout_replay_preserves_current_counts_and_distinct_captures() {
 }
 
 #[test]
+fn an_older_census_adds_sources_without_replacing_newer_counts() {
+    let mut state = InventoryState::new(NOW).unwrap();
+    let census = |state: &mut InventoryState, start: &str, end: &str, rows: &str, at: &str| {
+        let plan = state
+            .prepare_scout(environment(), start.into(), end.into())
+            .unwrap();
+        let raw = format!(r#"{{"result":[{rows}]}}"#);
+        state
+            .import_scout(plan.arguments, raw.as_bytes(), at)
+            .unwrap();
+    };
+    let counts = |state: &InventoryState| {
+        let mut counts: Vec<_> = state
+            .sources
+            .iter()
+            .map(|s| (s.selectors.type_.clone().unwrap(), s.scouted_events))
+            .collect();
+        counts.sort();
+        counts
+    };
+    let row = |name: &str, events: u64| {
+        format!(r##"{{"#repo":"synthetic","#type":"{name}","events":{events}}}"##)
+    };
+    let (jan1, jan2, jan3, jan4) = (START, NOW, "2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z");
+    census(&mut state, jan2, jan3, &row("new-name", 72), jan3);
+    state
+        .confirm(
+            environment(),
+            TargetScope::FullEnvironment,
+            "Synthetic census order".into(),
+            vec![],
+            jan3,
+        )
+        .unwrap();
+    census(&mut state, jan1, jan2, &row("old-name", 5), jan3);
+    assert_eq!(
+        counts(&state),
+        [("new-name".into(), Some(72)), ("old-name".into(), None)]
+    );
+    assert_eq!(state.scouting.len(), 2);
+    let pending: Vec<_> = state
+        .pending_inventory
+        .iter()
+        .map(|work| (work.source.type_.as_deref(), work.new_source))
+        .collect();
+    assert_eq!(pending, [(Some("old-name"), true)]);
+
+    census(&mut state, jan3, jan4, &row("old-name", 6), jan4);
+    assert_eq!(
+        counts(&state),
+        [("new-name".into(), None), ("old-name".into(), Some(6))]
+    );
+    // On equal window ends the latest import wins.
+    census(&mut state, jan3, jan4, &row("new-name", 9), jan4);
+    assert_eq!(
+        counts(&state),
+        [("new-name".into(), Some(9)), ("old-name".into(), None)]
+    );
+}
+
+#[test]
 fn captured_scout_binds_the_environment_before_confirmation() {
     let mut state = InventoryState::new(NOW).unwrap();
     let first = state

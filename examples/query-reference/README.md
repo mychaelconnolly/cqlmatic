@@ -2,6 +2,16 @@
 
 Run from the repository root with a built `cqlmatic` on PATH. These contain invented repository/field names and no environment pack. They verify generation and offline checking; they execute no query and establish no deployment observations. See the [full reference](../../docs/QUERY-REFERENCE.md) for contracts and [coverage](../../docs/COVERAGE.md) for assurance boundaries.
 
+`generate` and `check` read a saved inventory and can queue its pending work for these invented sources. To keep yours unchanged, run these commands in a terminal whose data folder is empty; the check script below does this for itself.
+
+```sh
+export LOCALAPPDATA="$(mktemp -d)"
+```
+
+```powershell
+$env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
+```
+
 Each request is a complete schema-v1 `GenerateRequest`. Its matching `.cql` file is the actual canonical renderer output. Default generation and checking return `outcome: ready`, `validation.status: accepted`, `validation.execution: not-run`, and exit **0** for every row below. With no pack and no saved inventory these rows carry no grounding warning; `grounding.basis` records the evidence for each field. In that setting the array-map and temporal-correlation rows each carry a warning, so those two exit **1** with `--fail-on-warning`; the other four carry informational diagnostics only and exit **0**.
 
 | Request / rendered query | Purpose | Expected diagnostics |
@@ -23,8 +33,10 @@ The last command exits 1 because of its advisory warning. No query is withheld f
 
 ```sh
 python3 - <<'PY'
-import json, pathlib, subprocess
+import json, os, pathlib, subprocess, tempfile
 folder = pathlib.Path('examples/query-reference')
+empty = tempfile.TemporaryDirectory()
+isolated = dict(os.environ, LOCALAPPDATA=empty.name)
 expected = {
     'aggregation-rate': [('CQL_GROUPBY_LIMIT', 'info'),
                          ('CQL_TARGET_REQUIREMENT', 'info')],
@@ -49,7 +61,7 @@ for name, diagnostics in expected.items():
             command = ['cqlmatic', mode, option, str(path), '--json']
             if strict:
                 command.append('--fail-on-warning')
-            run = subprocess.run(command, capture_output=True, text=True)
+            run = subprocess.run(command, capture_output=True, text=True, env=isolated)
             result = json.loads(run.stdout)
             assert result['outcome'] == 'ready', result
             assert result['validation']['status'] == 'accepted', result

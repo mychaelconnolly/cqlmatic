@@ -359,7 +359,7 @@ fn answer_probe(
     let mut save = || {
         matched = true;
         if !saved {
-            private_file(&file, body)?;
+            private_file(directory, &file, body)?;
             saved = true;
         }
         Ok(file.to_string_lossy().into_owned())
@@ -368,7 +368,7 @@ fn answer_probe(
         patiently(|| inventory_cli::answer_outstanding_probe(path, index, arguments, &mut save));
     if saved {
         // The checkpoint keeps its own copy of an answer it was given.
-        let _ = fs::remove_file(&file);
+        let _ = storage::remove_in(directory, &file);
     }
     match settled {
         Ok(Some(true)) => Some("probe-answered"),
@@ -472,9 +472,9 @@ fn observe(
     let query_file = directory.join(format!("{name}.cql"));
     let result_file = directory.join(format!("{name}.json"));
     let mut created = Vec::new();
-    if private_file(&query_file, search.query.as_bytes()).is_ok() {
+    if private_file(directory, &query_file, search.query.as_bytes()).is_ok() {
         created.push(query_file.as_path());
-        if private_file(&result_file, &body).is_ok() {
+        if private_file(directory, &result_file, &body).is_ok() {
             created.push(result_file.as_path());
         }
     }
@@ -496,7 +496,7 @@ fn observe(
     if imported {
         return "recorded";
     }
-    after_failed_import(path, &retrieved_at, &digest, &created)
+    after_failed_import(path, directory, &retrieved_at, &digest, &created)
 }
 
 /// The name shared by a captured search's query and result copies.
@@ -560,10 +560,8 @@ fn tidy(path: &Path, directory: &Path) {
                 .any(|capture| copy_name(&capture.retrieved_at, &capture.result_sha256) == stem)
         })
         .collect::<Vec<_>>();
-    let audits = path
-        .parent()
-        .map(|parent| files(&parent.join("query-observations"), &["json"]))
-        .unwrap_or_default();
+    let audit_directory = path.with_file_name("query-observations");
+    let audits = files(&audit_directory, &["json"]);
     if copies.is_empty() && audits.is_empty() {
         return;
     }
@@ -594,7 +592,7 @@ fn tidy(path: &Path, directory: &Path) {
     }
     for copy in copies {
         if fs::canonicalize(&copy).is_ok_and(|path| !retained_copies.contains(&path)) {
-            let _ = fs::remove_file(copy);
+            let _ = storage::remove_in(&directory, &copy);
         }
     }
 
@@ -611,11 +609,11 @@ fn tidy(path: &Path, directory: &Path) {
             })
     });
     for audit in audits {
-        let _ = fs::remove_file(&audit);
+        let _ = storage::remove_in(&audit_directory, &audit);
         // The writer that created the record left its lock file beside it.
         if let Some(name) = audit.file_name() {
             let lock = format!(".{}.lock", name.to_string_lossy());
-            let _ = fs::remove_file(audit.with_file_name(lock));
+            let _ = storage::remove_in(&audit_directory, &audit.with_file_name(lock));
         }
     }
 }
@@ -624,6 +622,7 @@ fn tidy(path: &Path, directory: &Path) {
 /// created are removed only when the saved state holds no observation of them.
 fn after_failed_import(
     path: &Path,
+    directory: &Path,
     retrieved_at: &str,
     digest: &str,
     created: &[&Path],
@@ -639,7 +638,7 @@ fn after_failed_import(
         Ok(true) => "recorded",
         Ok(false) => {
             for file in created {
-                let _ = fs::remove_file(file);
+                let _ = storage::remove_in(directory, file);
             }
             "not-recorded"
         }
@@ -752,7 +751,7 @@ fn apply(path: &Path, action: InventoryAction) -> Result<Value, Diagnostic> {
 }
 
 /// Creates a new owner-only file, leaving nothing behind when it cannot be written in full.
-fn private_file(path: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
+fn private_file(directory: &Path, path: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -765,7 +764,7 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|_| {
-            let _ = fs::remove_file(path);
+            let _ = storage::remove_in(directory, path);
             failed()
         })
 }
@@ -1128,7 +1127,13 @@ mod tests {
         let copies = copies.iter().map(PathBuf::as_path).collect::<Vec<_>>();
         assert_eq!(copies.len(), 2);
         let settle = |retrieved_at: &str| {
-            after_failed_import(&path, retrieved_at, &saved.result_sha256, &copies)
+            after_failed_import(
+                &path,
+                &directory,
+                retrieved_at,
+                &saved.result_sha256,
+                &copies,
+            )
         };
 
         // The import reported an error after the state had been replaced.

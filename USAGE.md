@@ -221,7 +221,7 @@ cqlmatic env inspect .local/pack.json --source SOURCE_ID --field user --limit 20
 cqlmatic env inspect .local/pack.json --full
 ```
 
-`FILE` is required. `--source TEXT` matches an exact source ID, display name, or repository selector; it does not directly match a type selector. Prefer a source ID. `--field TEXT` is a case-sensitive path substring. `--limit N` defaults to `20` (range 1–100), independently bounding field and value records in compact filtered output.
+`FILE` names a pack snapshot. Without it, inspection reads the active pack of the inventory named by `--state FILE`, or of the default local inventory state; it reports an error when that inventory has no active pack. `--source TEXT` matches an exact source ID, display name, or repository selector; it does not directly match a type selector. Prefer a source ID. `--field TEXT` is a case-sensitive path substring. `--limit N` defaults to `20` (range 1–100), independently bounding field and value records in compact filtered output.
 
 Without filters the default view includes all source records, field/value counts, annotations, identity, digest, and date. `--summary` returns a smaller source-selector/count overview. Both views include `inventory_source_id` for sources that map directly to an inventory selector. Use that ID in inventory actions and the original `id` for pack inspection. `--summary` cannot be combined with `--full`, `--source`, or `--field`.
 
