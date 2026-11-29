@@ -123,8 +123,10 @@ Each rule below is paired with what enforces it. On macOS and Linux, `python3 to
 | Run the check command on the commit you push. | `python3 tools/local_checks.py`; the Ubuntu job runs it and fails on any gate. Site checks run in the Site job. |
 | Code behind `cfg(windows)`, and any change to a `cfg` attribute, compiles and passes Clippy for Windows before it is pushed. | Gates `clippy-windows` and `clippy-windows-shipped` on macOS and Linux; the hosted Windows job. From macOS and Linux this compiles and lints only; Windows tests run on Windows, in the hosted job. |
 | Shipped code does not call the reads listed in `clippy.toml`, which have no size limit of their own. Use `storage::read_bytes(path, limit)` for a file, `terminal::read_line` for a prompt, and `Read::take(limit + 1)` before `read_to_end` for another stream. | Gates `clippy-shipped` and `clippy-windows-shipped`; the error names the replacement. A `read_to_end` without `take` is not detected. |
+| Shipped code deletes or replaces files only at reviewed, marked sites. | Gates `clippy-shipped` and `clippy-windows-shipped`. |
 | An unreleased changelog entry is its own file, `changelog.d/NAME.md`. `CHANGELOG.md` changes only through `python3 tools/changelog.py release`. | Gate `changelog`. |
 | The bundled JSON schemas match the Rust request and result types. | Schema drift test in gate `test`. |
 | Tracked images and binary files carry no embedded metadata. | Gate `assets`. |
 
 A listed read that `take` already limits is marked at the call with `#[expect(clippy::disallowed_methods, reason = "...")]`.
+For a listed filesystem deletion or rename, use the same attribute and name what owns the file or directory and why the operation is safe.

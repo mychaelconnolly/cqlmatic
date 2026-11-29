@@ -30,6 +30,21 @@ pub fn sync_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Removes a file only if its path names a direct child of `directory`.
+pub fn remove_in(directory: &Path, file: &Path) -> std::io::Result<()> {
+    if file.parent() != Some(directory) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "File must be directly inside the owning directory",
+        ));
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The caller supplies the owning directory and the file must be its direct child."
+    )]
+    fs::remove_file(file)
+}
+
 fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
 }
@@ -283,6 +298,10 @@ impl Writer {
     #[cfg(unix)]
     pub fn unlink_lock(&self) -> Result<(), Diagnostic> {
         let path = writer_lock_path(&self.path)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The snapshot writer holds this Unix sidecar lock and competing writers recheck its inode."
+        )]
         fs::remove_file(path).map_err(|error| io("Cannot retire snapshot lock", error))
     }
     pub fn existing(&self) -> Result<Option<Pack>, Diagnostic> {
@@ -343,6 +362,10 @@ impl Writer {
             .map_err(|e| io("Cannot durably initialize state", e));
         if result.is_err() {
             drop(file);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The snapshot writer created this file exclusively and its initialization failed."
+            )]
             let _ = fs::remove_file(&self.path);
         }
         result
@@ -409,6 +432,10 @@ impl Writer {
                 .map_err(|e| io("Cannot sync candidate snapshot", e))?;
             stage("before-rename")?;
             snapshot_fault(&self.path, "before-rename")?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
+            )]
             fs::rename(&temp, &self.path).map_err(|e| io("Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
@@ -423,6 +450,10 @@ impl Writer {
             Ok(())
         })();
         if temp.exists() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The snapshot writer created this temporary file for this commit."
+            )]
             let _ = fs::remove_file(temp);
         }
         result
@@ -571,6 +602,26 @@ mod tests {
             PackData::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn remove_in_only_deletes_direct_children() {
+        let root = temp();
+        let directory = root.join("owned");
+        fs::create_dir(&directory).unwrap();
+        let inside = directory.join("inside");
+        let outside = root.join("outside");
+        fs::write(&inside, b"inside").unwrap();
+        fs::write(&outside, b"outside").unwrap();
+
+        remove_in(&directory, &inside).unwrap();
+        assert!(!inside.exists());
+        assert_eq!(
+            remove_in(&directory, &outside).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

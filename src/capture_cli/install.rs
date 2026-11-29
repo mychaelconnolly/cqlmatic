@@ -440,6 +440,10 @@ fn mark(
                 })
         });
     if named {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Capture owns this hook note and verified its binding to the client settings under the writer lock."
+        )]
         fs::remove_file(&marker)
             .map_err(|e| io_error(&marker, "Cannot remove the hook note", e))?;
     }
@@ -1905,6 +1909,10 @@ fn replace(
             }
             drop(current);
             drop(original);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The hook installer synced the candidate and rechecked that the client settings still match their original snapshot."
+            )]
             fs::rename(&temporary, path)
                 .map_err(|e| io_error(path, "Cannot replace settings", e))?;
             Ok(None)
@@ -1920,6 +1928,10 @@ fn replace(
                     io_error(path, "Cannot publish new settings", e)
                 }
             })?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The hook installer owns the temporary name and the hard link now holds the installed settings."
+            )]
             Ok(fs::remove_file(&temporary).err().map(|e| {
                 format!("Warning. The hook was installed, but the temporary file could not be removed ({}). {e}", temporary.display())
             }))
@@ -2002,6 +2014,10 @@ fn write_candidate(
 }
 
 fn cleanup_failed_install(temporary: &Path, mut error: Diagnostic) -> Diagnostic {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The hook installer created this candidate for the failed installation."
+    )]
     if let Err(cleanup) = fs::remove_file(temporary) {
         error.message.push_str(&format!(
             " Cannot remove the temporary file ({}). {cleanup}",

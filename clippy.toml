@@ -1,5 +1,5 @@
-# Production code reads files and streams through a size limit. The check command
-# (tools/local_checks.py) denies these in the library and executable; tests may use them.
+# Shipped code bounds reads and marks reviewed file deletions and replacements.
+# The check command (tools/local_checks.py) enforces these rules for the library and executable.
 disallowed-methods = [
     { path = "std::fs::read", reason = "it reads a whole file with no size limit; use storage::read_bytes(path, limit)" },
     { path = "std::fs::read_to_string", reason = "it reads a whole file with no size limit; use storage::read_bytes(path, limit)" },
@@ -9,4 +9,8 @@ disallowed-methods = [
     { path = "std::io::BufRead::lines", reason = "it buffers each whole line with no size limit; read through Read::take(limit) and check the length" },
     { path = "std::io::Stdin::read_line", reason = "it buffers a whole line with no size limit; read through Read::take(limit) and check the length" },
     { path = "std::io::Stdin::lines", reason = "it buffers each whole line with no size limit; read through Read::take(limit) and check the length" },
+    { path = "std::fs::remove_file", reason = "it deletes or replaces a file directly; name what owns the file and why deleting it is safe, or use the storage helper" },
+    { path = "std::fs::remove_dir", reason = "it deletes or replaces a file directly; name what owns the file and why deleting it is safe, or use the storage helper" },
+    { path = "std::fs::remove_dir_all", reason = "it deletes or replaces a file directly; name what owns the file and why deleting it is safe, or use the storage helper" },
+    { path = "std::fs::rename", reason = "it deletes or replaces a file directly; name what owns the file and why deleting it is safe, or use the storage helper" },
 ]

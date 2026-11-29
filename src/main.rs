@@ -446,6 +446,10 @@ fn reserved_preflight<T>(
         Ok(value) => Ok((file, value)),
         Err(d) => {
             drop(file);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Discovery reserved this empty receipt and preflight failed before any run began."
+            )]
             std::fs::remove_file(path).map_err(|_| {
                 Diagnostic::error(
                     "LOCAL_IO",
@@ -2028,6 +2032,10 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 && std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&receipt).ok()
             {
                 drop(receipt_file);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Discovery exclusively created this empty receipt and rejected the paths before running."
+                )]
                 let _ = std::fs::remove_file(&receipt);
                 return Err(input_error("Pack and receipt resolve to the same file."));
             }
