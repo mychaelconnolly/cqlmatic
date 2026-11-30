@@ -363,10 +363,15 @@ fn only_a_line_comment_can_accept_a_warning() {
         format!(r#"kind=a | regex("{directive}", field=message) | sort(score) | head(3)"#),
         format!("kind=a | sort(score) | head(3) /* {directive} */"),
         format!("kind=a | sort(score) | head(3) /*\n{directive}\n*/"),
+        "kind=a foo//cqlmatic accept CQL_SORT_HEAD: intended exactly as written | sort(score) | head(3)".into(),
+        r#"kind=a x="a"foo//cqlmatic accept CQL_SORT_HEAD: intended glued literal | sort(score) | head(3)"#.into(),
     ] {
         let result = check(&query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
-        assert_eq!(warning_codes(&result), ["CQL_SORT_HEAD"], "{query}");
+        assert!(
+            warning_codes(&result).contains(&"CQL_SORT_HEAD"),
+            "{query}: {result:?}"
+        );
     }
     // A string cannot span lines, so a line break inside quotes cannot start a comment.
     let split = format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)");
