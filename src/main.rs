@@ -746,7 +746,10 @@ fn derived_value_shapes(
         value_shapes::union(shapes.entry(field.id).or_default(), &field.value_shapes);
     }
     for value in &pack.data.values {
-        if let (Some(id), Some(tag)) = (
+        if !matches!(
+            value["value_kind"].as_str(),
+            Some("missing" | "null" | "empty")
+        ) && let (Some(id), Some(tag)) = (
             value["field_id"].as_str(),
             value.get("value").and_then(value_shapes::classify),
         ) && let Some(entry) = shapes.get_mut(id)

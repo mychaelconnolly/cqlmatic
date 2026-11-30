@@ -448,8 +448,9 @@ fn the_pack_keeps_no_sampled_value() {
     let receipt = serde_json::to_string(&report.captures).unwrap();
     assert!(receipt.contains("canary-value-44c1"));
 
-    // A requested value facet keeps only its own literal; its positive rows add their shapes.
-    let mut requested = canary;
+    // A requested value facet keeps only its positive literals; zero-count rows neither enter
+    // `data.values` nor leak shapes back during `env inspect`.
+    let mut requested = canary.clone();
     requested.facet = vec![
         json!({"user.name":"requested-literal-5e21","events":3}),
         json!({"user.name":"192.0.2.44","events":0}),
@@ -463,11 +464,56 @@ fn the_pack_keeps_no_sampled_value() {
     let pack = pack.unwrap_or_else(|| panic!("{:?}", report.diagnostics));
     let bytes = serde_json::to_string(&pack).unwrap();
     assert!(bytes.contains("requested-literal-5e21"));
+    assert!(!bytes.contains("192.0.2.44"), "{bytes}");
     assert!(!bytes.contains("canary-user-0d9e"));
+    assert_eq!(pack.data.values.len(), 1);
     assert_eq!(
         shapes(&pack, "synthetic-privacy", "user.name"),
         Some(json!(["text"]))
     );
+    let dir = Dir::new();
+    let pack_path = dir.0.join("requested-pack.json");
+    fs::write(&pack_path, serde_json::to_vec(&pack).unwrap()).unwrap();
+    let run_inspect = |args: &[&str]| -> Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .arg("env")
+            .arg("inspect")
+            .arg(&pack_path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let field_view = run_inspect(&["--field", "user.name"]);
+    assert_eq!(field_view["fields"][0]["value_shapes"], json!(["text"]));
+    let full_view = run_inspect(&["--full"]);
+    assert!(full_view.get("enriched").is_none(), "{full_view}");
+    assert_eq!(full_view["content_digest"], pack.content_digest);
+    let inspected_user = full_view["data"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "user.name")
+        .unwrap();
+    assert_eq!(inspected_user["value_shapes"], json!(["text"]));
+
+    // A value facet whose rows all have zero count stores no value sample and no extra shape.
+    let mut zero_only = canary;
+    zero_only.facet = vec![json!({"user.name":"192.0.2.44","events":0})];
+    let world = World::of(&[("synthetic-privacy", zero_only)]);
+    let (_, pack, report) = run(&r, &world);
+    let pack = pack.unwrap_or_else(|| panic!("{:?}", report.diagnostics));
+    assert!(pack.data.values.is_empty());
+    assert_eq!(
+        shapes(&pack, "synthetic-privacy", "user.name"),
+        Some(json!(["text"]))
+    );
+    pack.validate().unwrap();
 }
 
 #[test]

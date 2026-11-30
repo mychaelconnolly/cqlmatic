@@ -2527,20 +2527,25 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 let proof = self.provenance(self.report.captures.len() - 1);
                 let pid = proof["id"].clone();
-                data.provenance.push(proof);
                 let mut tags = vec![];
+                let mut recorded = false;
                 for row in rows {
                     let value = row
                         .get(&f)
                         .filter(|v| !v.is_array() && !v.is_object())
                         .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
-                    if number(row.get("events"))? > 0
-                        && let Some(tag) = crate::value_shapes::classify(value)
-                    {
+                    if number(row.get("events"))? == 0 {
+                        continue;
+                    }
+                    if let Some(tag) = crate::value_shapes::classify(value) {
                         crate::value_shapes::insert(&mut tags, tag);
                     }
                     let value_hash = sha256_hex(&serde_json::to_vec(&(&f, value)).unwrap());
                     data.values.push(json!({"id":format!("env:value:{}:{}",sid.trim_start_matches("env:repo:"),&value_hash[..16]),"field_id":fid,"value_kind":"sample","value":value,"vocabulary":"sampled","evidence_kind":"observed","provenance_ids":[pid]}));
+                    recorded = true;
+                }
+                if recorded {
+                    data.provenance.push(proof);
                 }
                 if let Some(record) = data.fields.iter_mut().find(|v| v["id"] == fid) {
                     add_value_shapes(record, &tags);
