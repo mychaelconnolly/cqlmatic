@@ -665,7 +665,10 @@ fn observe(
         END.into(),
         "2026-01-01T01:05:00Z".into(),
         cqlmatic::inventory::QueryResultAssertion::ExactQueryResultTargetWindow,
-        "/synthetic/audit.json".into(),
+        std::env::temp_dir()
+            .join("synthetic-value-shapes-audit.json")
+            .to_string_lossy()
+            .into_owned(),
         retained,
     )
 }
