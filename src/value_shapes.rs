@@ -162,12 +162,16 @@ fn classify_text(text: &str) -> &'static str {
 }
 
 fn url(text: &str) -> bool {
-    let lower = |n: usize| text.get(..n).map(str::to_ascii_lowercase);
-    let rest = if lower(7).as_deref() == Some("http://") {
-        &text[7..]
-    } else if lower(8).as_deref() == Some("https://") {
-        &text[8..]
-    } else {
+    let Some((scheme, after_colon)) = text.split_once(':') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some(rest) = after_colon
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
         return false;
     };
     !rest.starts_with(['/', '?', '#'])
@@ -398,6 +402,8 @@ mod tests {
             (json!("analyst"), "text"),
             (json!("https://www.example.com/a?b=c"), "url"),
             (json!("HTTP://192.0.2.1:8080/"), "url"),
+            (json!("Http://example.com:8080/a:b"), "url"),
+            (json!("Https://example.com/path"), "url"),
             (
                 json!(["0123abcd", "ef01", "2345", "6789", "abcdef012345"].join("-")),
                 "uuid",
@@ -439,6 +445,8 @@ mod tests {
             "2026-01-01T00:00Z",
             "https://",
             "https:///path",
+            "http:/only-one-slash",
+            "a:http://example.com",
             "https://exa mple.com",
             "https://example.com\\x",
             "ftp://example.com",
