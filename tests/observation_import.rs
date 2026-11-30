@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
@@ -70,10 +70,10 @@ fn checked_in_observation_imports_inspects_and_grounds_without_changing_inputs()
     assert!(inspected.status.success(), "{:?}", inspected);
     let result: Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(result["fields"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        result["fields"][0],
-        serde_json::from_slice::<Value>(&original[1]).unwrap()
-    );
+    // The compact row is the stored record with its known value shapes, none here.
+    let mut expected = serde_json::from_slice::<Value>(&original[1]).unwrap();
+    expected["value_shapes"] = json!([]);
+    assert_eq!(result["fields"][0], expected);
 
     let checked = cli()
         .args(["check", "#repo=example_repo | user=* | count()", "--pack"])
@@ -231,6 +231,14 @@ fn replay_keeps_the_original_saved_row_and_recovers_its_audit() {
             let current: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             assert_eq!(current["query_observations"][0]["event_family"], "Process");
             assert_ne!(current["query_observations"][0]["id"], id);
+            // A fresh import records the shapes of its positive values.
+            assert_eq!(
+                current["query_observations"][0]["fields"],
+                json!([
+                    {"field":"#event_simpleName","positive_rows":1,"value_shapes":["text"]},
+                    {"field":"user","positive_rows":1,"value_shapes":["text"]}
+                ])
+            );
         }
     }
 }

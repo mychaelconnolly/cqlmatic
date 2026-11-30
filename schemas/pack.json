@@ -212,6 +212,38 @@
         },
         "source_id": {
           "type": "string"
+        },
+        "value_shapes": {
+          "description": "Structural hints of sampled values, sorted, at most eight. Absent when none were seen.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "array",
+              "bare_ip",
+              "boolean",
+              "cidr",
+              "decimal",
+              "domain_user",
+              "email",
+              "epoch_ms",
+              "epoch_s",
+              "hex_hash",
+              "hostname",
+              "integer",
+              "ip_with_port",
+              "iso8601",
+              "mac_address",
+              "object",
+              "posix_path",
+              "text",
+              "url",
+              "uuid",
+              "windows_path"
+            ]
+          },
+          "maxItems": 8,
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,

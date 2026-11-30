@@ -124,6 +124,7 @@ impl Inventory {
                     json!([row])
                 }
                 "value-facet" => json!([{"user":"synthetic","events":10}]),
+                "value-sample" => json!([{"user":"synthetic-sampled"}]),
                 kind => panic!("unexpected probe {kind}"),
             };
             let file = self.0.join("answer.json");
@@ -255,6 +256,9 @@ fn make_unowned(result: &Value) -> PathBuf {
     .unwrap();
     if state["session"]["sparse_fieldset_fallback"] == true {
         binding.extend_from_slice(b"\0sparse-fieldset-fallback-v1");
+    }
+    if state["discovery_algorithm"] == "bounded-discovery-v4" {
+        binding.extend_from_slice(b"\0bounded-discovery-v4");
     }
     if state["discovery_algorithm"] == "bounded-discovery-v3" {
         binding.extend_from_slice(b"\0bounded-discovery-v3");

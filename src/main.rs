@@ -14,11 +14,11 @@ use cqlmatic::{
     discovery,
     environment::{self, Pack},
     inventory::{self, DiscoveryMode, InventoryHint, InventoryState, UnverifiedFieldLead},
-    mcp, network, sha256_hex, storage,
+    mcp, network, sha256_hex, storage, value_shapes,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Read, Write},
     path::{Component, Path, PathBuf},
     process::ExitCode,
@@ -708,7 +708,8 @@ fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> 
         .transpose()
 }
 
-fn inventory_active_pack(selected: Option<PathBuf>) -> Result<Pack, Diagnostic> {
+/// The saved inventory and its active pack, from one consistent read.
+fn inventory_active_pack(selected: Option<PathBuf>) -> Result<(InventoryState, Pack), Diagnostic> {
     let explicit = selected.is_some();
     let path = inventory_cli::state_path(selected)?;
     if !setup_cli::private_input_exists(&path)? {
@@ -718,13 +719,107 @@ fn inventory_active_pack(selected: Option<PathBuf>) -> Result<Pack, Diagnostic> 
             "No saved inventory. Pass a pack FILE or --state FILE."
         }));
     }
-    let (_, pack) =
+    let (state, pack) =
         inventory_cli::read_with_pack_reload(&path, parse_inventory_state, load_active_pack)?;
-    pack.ok_or_else(|| {
+    let pack = pack.ok_or_else(|| {
         input_error(
             "The inventory has no active pack yet. Run `cqlmatic status --json --summary` for the next inventory step, or pass a pack FILE.",
         )
-    })
+    })?;
+    Ok((state, pack))
+}
+
+/// Each pack field's value shapes for display: its stored hints, the shapes of its stored
+/// values and, with an inventory, the shapes its saved search observations saw on the same
+/// field of the same whole source. Hints never change the pack.
+fn derived_value_shapes(
+    pack: &Pack,
+    state: Option<&InventoryState>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut shapes = BTreeMap::<String, Vec<String>>::new();
+    for field in pack
+        .data
+        .fields
+        .iter()
+        .filter_map(|record| environment::field(record).ok())
+    {
+        value_shapes::union(shapes.entry(field.id).or_default(), &field.value_shapes);
+    }
+    for value in &pack.data.values {
+        if let (Some(id), Some(tag)) = (
+            value["field_id"].as_str(),
+            value.get("value").and_then(value_shapes::classify),
+        ) && let Some(entry) = shapes.get_mut(id)
+        {
+            value_shapes::insert(entry, tag);
+        }
+    }
+    let Some(state) = state else {
+        return shapes;
+    };
+    let mut seen = BTreeMap::<(&str, &str, bool), Vec<String>>::new();
+    for observation in state
+        .query_observations
+        .iter()
+        .chain(&state.captured_observations)
+        .filter(|observation| observation.environment == pack.environment)
+    {
+        for field in &observation.fields {
+            let (path, is_tag) = environment::measured_field_identity(&field.field);
+            let key = environment::field_identity(&observation.source_id, path, is_tag);
+            value_shapes::union(seen.entry(key).or_default(), &field.value_shapes);
+        }
+    }
+    // A pack source takes the hints of the inventory source it alone stands for.
+    let mut sources = BTreeMap::<String, Vec<&str>>::new();
+    for source in &pack.data.sources {
+        if let (Some(id), Some(inventory)) = (
+            source["id"].as_str(),
+            inventory_source_id(&source["selectors"]),
+        ) {
+            sources.entry(inventory).or_default().push(id);
+        }
+    }
+    let bridge = sources
+        .iter()
+        .filter(|(_, ids)| ids.len() == 1)
+        .map(|(inventory, ids)| (ids[0], inventory.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    for field in pack
+        .data
+        .fields
+        .iter()
+        .filter_map(|record| environment::field(record).ok())
+    {
+        if let Some(inventory) = bridge.get(field.source_id.as_str())
+            && let Some(tags) = seen.get(&environment::field_identity(
+                inventory,
+                &field.path,
+                field.is_tag.unwrap_or(false),
+            ))
+            && let Some(entry) = shapes.get_mut(&field.id)
+        {
+            value_shapes::union(entry, tags);
+        }
+    }
+    shapes
+}
+
+/// Set each field row's derived hints where they add to its stored ones. Returns whether any did.
+fn enrich_fields(fields: &mut [Value], shapes: &BTreeMap<String, Vec<String>>) -> bool {
+    let mut enriched = false;
+    for record in fields {
+        let stored = environment::field(record)
+            .map(|field| field.value_shapes)
+            .unwrap_or_default();
+        if let Some(derived) = record["id"].as_str().and_then(|id| shapes.get(id))
+            && *derived != stored
+        {
+            record["value_shapes"] = json!(derived);
+            enriched = true;
+        }
+    }
+    enriched
 }
 
 fn save_inventory_hints(
@@ -1519,24 +1614,30 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
     Ok(0)
 }
 fn add_inventory_source_id(row: &mut Value) {
-    let selectors = &row["selectors"];
+    if let Some(id) = inventory_source_id(&row["selectors"]) {
+        row["inventory_source_id"] = json!(id);
+    }
+}
+/// The inventory source a pack source's selectors stand for: exact repository and type, with no
+/// narrower event family or differing source type.
+fn inventory_source_id(selectors: &Value) -> Option<String> {
     let repo = selectors["repo"].as_str();
     let type_ = selectors["type"].as_str();
-    if (repo.is_some() || type_.is_some())
+    ((repo.is_some() || type_.is_some())
         && selectors["event_family"].is_null()
         && selectors["sourcetype"]
             .as_str()
             .is_none_or(|value| Some(value) == type_)
         && repo.into_iter().chain(type_).all(|value| {
             !value.trim().is_empty() && cqlmatic::language::plan::checked_text(value).is_ok()
-        })
-    {
-        row["inventory_source_id"] = json!(discovery::source_id(&Scope {
+        }))
+    .then(|| {
+        discovery::source_id(&Scope {
             repo: repo.map(str::to_owned),
             type_: type_.map(str::to_owned),
             event: None,
-        }));
-    }
+        })
+    })
 }
 
 fn prospective_path(path: &Path) -> io::Result<PathBuf> {
@@ -1642,10 +1743,16 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             source,
             limit,
         } => {
-            let mut p = match file {
-                Some(file) => storage::read_pack(&file)?,
-                None => inventory_active_pack(state)?,
+            // An explicit pack is read alone; otherwise the inventory's saved observations
+            // add the value shapes they saw.
+            let (state, mut p) = match file {
+                Some(file) => (None, storage::read_pack(&file)?),
+                None => {
+                    let (state, pack) = inventory_active_pack(state)?;
+                    (Some(state), pack)
+                }
             };
+            let shapes = || derived_value_shapes(&p, state.as_ref());
             let source_matches = |row: &Value| {
                 source.as_deref().is_none_or(|q| {
                     row["id"].as_str() == Some(q)
@@ -1686,6 +1793,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     true,
                 )?;
             } else if full {
+                let shapes = shapes();
                 if source.is_some() || field.is_some() {
                     p.data.sources.retain(source_matches);
                     let source_hits = p.data.sources.len();
@@ -1749,6 +1857,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         p.data.sources.len()
                     };
                     let matched_fields = p.data.fields.len();
+                    let enriched = enrich_fields(&mut p.data.fields, &shapes);
                     let mut view = serde_json::to_value(&p).expect("pack serializes");
                     let object = view.as_object_mut().expect("pack serializes as an object");
                     object.remove("content_digest");
@@ -1758,6 +1867,22 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         ("filter".into(), json!({"source":source,"field":field})),
                         ("matched_sources".into(), json!(matched_sources)),
                         ("matched_fields".into(), json!(matched_fields)),
+                    ]);
+                    if enriched {
+                        object.insert("enriched".into(), json!(true));
+                    }
+                    output(&view, true)?;
+                    return Ok(0);
+                }
+                // The stored snapshot, unless derived hints add to it: then a view that names the
+                // snapshot it came from and carries no digest of its own.
+                if enrich_fields(&mut p.data.fields, &shapes) {
+                    let mut view = serde_json::to_value(&p).expect("pack serializes");
+                    let object = view.as_object_mut().expect("pack serializes as an object");
+                    object.remove("content_digest");
+                    object.extend([
+                        ("source_pack_digest".into(), json!(p.content_digest)),
+                        ("enriched".into(), json!(true)),
                     ]);
                     output(&view, true)?;
                     return Ok(0);
@@ -1790,6 +1915,21 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         .len()
                 };
                 let fields = &matched[..matched.len().min(limit as usize)];
+                let shapes = shapes();
+                let shaped = fields
+                    .iter()
+                    .map(|row| {
+                        let mut row = (*row).clone();
+                        row["value_shapes"] = json!(
+                            row["id"]
+                                .as_str()
+                                .and_then(|id| shapes.get(id))
+                                .cloned()
+                                .unwrap_or_default()
+                        );
+                        row
+                    })
+                    .collect::<Vec<_>>();
                 let field_ids = |rows: &[&Value]| {
                     rows.iter()
                         .filter_map(|row| row["id"].as_str().map(str::to_owned))
@@ -1810,7 +1950,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     }
                 }
                 output(
-                    &json!({"environment":p.environment,"pack_id":p.content_digest,"fields":fields,"values":values,
+                    &json!({"environment":p.environment,"pack_id":p.content_digest,"fields":shaped,"values":values,
                         "matched_sources":matched_sources,"matched_fields":matched.len(),
                         "omitted_fields":matched.len() - fields.len(),"omitted_values":matched_values - values.len()}),
                     true,

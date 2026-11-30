@@ -223,6 +223,7 @@ impl Workflow {
                     json!([row])
                 }
                 "value-facet" => json!([{"user":"synthetic","events":10}]),
+                "value-sample" => json!([{"user":"synthetic-sampled"}]),
                 kind => panic!("Unexpected probe {kind}"),
             };
             let path = self.0.join("answer.json");

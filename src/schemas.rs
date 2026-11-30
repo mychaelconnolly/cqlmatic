@@ -94,3 +94,39 @@ fn inventory_contract_exposes_evidence_file_schemas() {
         600
     );
 }
+
+#[test]
+fn value_shapes_are_an_optional_bounded_set_of_known_tags() {
+    for (schema, definition) in [
+        (
+            serde_json::to_value(schemars::schema_for!(crate::environment::Pack)).unwrap(),
+            "LegacyField",
+        ),
+        (
+            serde_json::to_value(schemars::schema_for!(InventoryContract)).unwrap(),
+            "FieldObservation",
+        ),
+        (
+            serde_json::to_value(schemars::schema_for!(StatusContract)).unwrap(),
+            "FieldObservation",
+        ),
+    ] {
+        let record = &schema["$defs"][definition];
+        let shapes = &record["properties"]["value_shapes"];
+        assert_eq!(shapes["type"], "array", "{definition}");
+        assert_eq!(shapes["maxItems"], crate::value_shapes::MAX_VALUE_SHAPES);
+        assert_eq!(shapes["uniqueItems"], true);
+        assert_eq!(
+            shapes["items"]["enum"],
+            serde_json::json!(crate::value_shapes::VALUE_SHAPES)
+        );
+        assert!(
+            record["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|name| name != "value_shapes"),
+            "{definition}"
+        );
+    }
+}

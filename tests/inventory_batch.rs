@@ -237,6 +237,7 @@ fn measured_fixture() -> Fixture {
                     }
                     json!([row])
                 }
+                "value-sample" => json!([]),
                 kind => panic!("unexpected probe {kind}"),
             };
             answers += 1;

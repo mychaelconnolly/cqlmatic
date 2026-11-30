@@ -7204,7 +7204,7 @@ fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
                 "Quick sources-only checks source presence. It does not inventory fields or review parsers."
             }
             QuickDepth::SourcesAndFields => {
-                "Quick sources + fields samples up to 20 population fields per source. Other fields and parser reviews remain pending."
+                "Quick sources + fields samples up to 20 population fields per source and reads up to 10 events of those fields for value shapes. Other fields and parser reviews remain pending."
             }
         })?;
         for source in state.sources.iter().filter(|s| s.expected) {

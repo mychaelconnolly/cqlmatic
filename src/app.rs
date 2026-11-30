@@ -4508,10 +4508,12 @@ mod tests {
             FieldObservation {
                 field: "#action".into(),
                 positive_rows: 1,
+                value_shapes: vec![],
             },
             FieldObservation {
                 field: "user".into(),
                 positive_rows: 0,
+                value_shapes: vec![],
             },
         ];
         let query =

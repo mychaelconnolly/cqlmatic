@@ -183,6 +183,9 @@ impl World {
             counts(10)
         } else if query.contains("groupBy([") {
             json!([])
+        } else if query.contains("| head(10) | select([") {
+            // The value sample of a live source.
+            json!([{"user": format!("{source}-sampled-user")}])
         } else if query.ends_with("count(as=events)") {
             json!([{"events":self.0[source]}])
         } else {

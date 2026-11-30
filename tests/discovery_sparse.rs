@@ -96,6 +96,8 @@ impl Scenario {
                 vec![row]
             }
             "value-facet" => vec![json!({p.field.as_ref().unwrap():"sample","events":1})],
+            // One projected event over the sample's own window.
+            "value-sample" => vec![json!({p.fields[0].as_str():format!("sampled-{}", p.start)})],
             _ => panic!("Unexpected probe {p:?}"),
         }
     }
@@ -223,6 +225,9 @@ impl Saved {
             v["session"]["predecessor_sha256"]
         ]))
         .unwrap();
+        if v["discovery_algorithm"] == "bounded-discovery-v4" {
+            binding.extend_from_slice(b"\0bounded-discovery-v4");
+        }
         if v["discovery_algorithm"] == "bounded-discovery-v3" {
             binding.extend_from_slice(b"\0bounded-discovery-v3");
         }
@@ -303,6 +308,24 @@ fn sparse_fallback_matches_api_mcp_and_preserves_actual_windows_and_schema_hints
         let relayed_pack = storage::read_pack(&saved.pack).unwrap();
         let full = format!("{}/{}", r.start, r.end);
         let recent = format!("2026-01-01T00:45:00Z/{}", r.end);
+        // Each source takes one value sample: the sparse source over the whole window after
+        // its fallback listing, the other over the recent window.
+        let samples = probes
+            .iter()
+            .filter(|p| p.kind == "value-sample")
+            .map(|p| (p.source.repo.as_deref().unwrap(), p.start.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        assert!(
+            samples.contains(&("sparse", r.start.as_str())),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|(repo, start)| *repo != "sparse" && *start == "2026-01-01T00:45:00Z"),
+            "{samples:?}"
+        );
         for (index, window) in [(0, &full), (1, &recent)] {
             for (path, tag) in [
                 ("field.real", false),

@@ -181,6 +181,16 @@ impl World {
                     .map(|count| vec![json!({field:"synthetic","events":count})])
                     .unwrap_or_default()
             }
+            // One projected event with every positively counted field.
+            "value-sample" => {
+                let mut row = json!({});
+                for field in &p.fields {
+                    if counts.get(field).is_some_and(|count| *count > 0) {
+                        row[field] = json!("sampled");
+                    }
+                }
+                vec![row]
+            }
             other => panic!("unexpected probe {other}"),
         }
     }
@@ -482,7 +492,8 @@ fn assert_grounded(dir: &Temp, pack: &Path, query: &str) {
 #[test]
 fn tag_stage_order() {
     // Quick: base, then one tag batch, then the kind facets and rare listings it gates, then
-    // population. Relay and native execution issue the same searches in the same order.
+    // population and the value sample. Relay and native execution issue the same searches in
+    // the same order.
     let (r, world) = quick_rare_kinds();
     let (probes, _, _) = completed(&r, &world);
     assert_eq!(
@@ -500,7 +511,8 @@ fn tag_stage_order() {
             "kind-fieldset",
             "kind-fieldset",
             "population",
-            "population"
+            "population",
+            "value-sample"
         ]
     );
     assert_eq!(probes[3].fields, TAGS);
@@ -530,11 +542,12 @@ fn tag_stage_order() {
             "volume",
             "dataset-facet,fieldset",
             "tag-batch",
-            "population,record-kind-facet,record-kind-facet,record-kind-facet"
+            "population,record-kind-facet,record-kind-facet,record-kind-facet",
+            "value-sample"
         ]
     );
     let (probes, _, _) = completed(&r, &world);
-    assert_eq!(probes.len(), 8);
+    assert_eq!(probes.len(), 9);
     assert_no_repeated_columns(&probes);
     assert!(
         probes
@@ -825,11 +838,11 @@ fn cap_and_tags() {
 
 #[test]
 fn residual_windows() {
-    // The Quick run takes 13 searches, where separate tag checks took 21, with the same logical
-    // fields, counts and genuine proofs.
+    // The Quick run takes 13 searches and its value sample, where separate tag checks took 21,
+    // with the same logical fields, counts and genuine proofs.
     let (r, world) = quick_rare_kinds();
     let (probes, pack, report) = completed(&r, &world);
-    assert_eq!(probes.len(), 13);
+    assert_eq!(probes.len(), 14);
     let mut logical = strings(&[
         "#Cps.version",
         "#Vendor",
@@ -910,10 +923,13 @@ fn residual_windows() {
             "dataset-facet",
             "fieldset",
             "tag-batch",
-            "population"
+            "population",
+            "value-sample"
         ]
     );
     assert_eq!(probes[4].fields, strings(&["user", "extra"]));
+    // The sample follows the residual population and projects the ordinary selected fields.
+    assert_eq!(probes[5].fields, strings(&["user", "extra"]));
     assert_eq!(field(&pack, "#Vendor")["coverage"]["rate"], 0.3);
     assert_genuine(&report, &pack, "#Vendor");
     assert_eq!(
@@ -1150,17 +1166,24 @@ fn rate_and_work_boundary() {
 
             // Earlier-plan evidence: reopened work still resolves from the same capture, and the
             // cost keeps the earlier plan's separate tag searches without running its graph.
-            let v3 = mcp::cost(&inspected, 0).searches;
+            let v4 = mcp::cost(&inspected, 0).searches;
+            as_plan(&checkpoint, "bounded-discovery-v3");
+            let v3 = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             let mut reopened = saved.clone();
             reopened["pending_inventory"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove("resolution");
             write(&inventory.state(), &reopened);
-            as_earlier_plan(&checkpoint);
+            as_plan(&checkpoint, "bounded-discovery-v2");
             let checkpoint_bytes = fs::read(&checkpoint).unwrap();
             let earlier = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
-            // The literal type selector's volume answers its #type facet.
+            // The literal type selector's volume answers its #type facet; the current plan adds
+            // the value sample to the most, and the sampleless plan keeps its own figures.
+            assert_eq!(
+                (v4.expected_low, v4.minimum_all_live, v4.expected_high),
+                (Some(4), Some(4), Some(21))
+            );
             assert_eq!(
                 (v3.expected_low, v3.minimum_all_live, v3.expected_high),
                 (Some(4), Some(4), Some(20))
@@ -1254,11 +1277,11 @@ impl<'a> Inventory<'a> {
     }
 }
 
-/// Rewrite a completed checkpoint as an earlier build wrote it: the earlier plan label and the
+/// Rewrite a completed checkpoint as an earlier build wrote it: that plan's label and the
 /// binding a reader recomputes for it.
-fn as_earlier_plan(path: &Path) {
+fn as_plan(path: &Path, plan: &str) {
     let mut saved = read(path);
-    saved["discovery_algorithm"] = json!("bounded-discovery-v2");
+    saved["discovery_algorithm"] = json!(plan);
     let session = &saved["session"];
     let mut bytes = serde_json::to_vec(&(
         &saved["request_sha256"],
@@ -1275,6 +1298,10 @@ fn as_earlier_plan(path: &Path) {
     if let Some(owner) = session.get("inventory_owner") {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    // The earlier plan appends nothing.
+    if plan == "bounded-discovery-v3" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v3");
     }
     saved["session"]["binding_sha256"] = json!(sha256_hex(&bytes));
     write(path, &saved);

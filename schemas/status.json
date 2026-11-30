@@ -433,6 +433,38 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "value_shapes": {
+          "description": "Structural hints of the field's positive values, sorted, at most eight.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "array",
+              "bare_ip",
+              "boolean",
+              "cidr",
+              "decimal",
+              "domain_user",
+              "email",
+              "epoch_ms",
+              "epoch_s",
+              "hex_hash",
+              "hostname",
+              "integer",
+              "ip_with_port",
+              "iso8601",
+              "mac_address",
+              "object",
+              "posix_path",
+              "text",
+              "url",
+              "uuid",
+              "windows_path"
+            ]
+          },
+          "maxItems": 8,
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,

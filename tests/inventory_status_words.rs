@@ -220,6 +220,7 @@ fn complete_discovery(dir: &Path, mut progress: Value, values: Option<Value>) {
                     json!([row])
                 }
                 "value-facet" => values.clone().unwrap(),
+                "value-sample" => json!([{"user":"synthetic-sampled-user"}]),
                 kind => panic!("unexpected probe {kind}"),
             };
             let result = fixture(
