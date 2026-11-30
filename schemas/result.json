@@ -731,6 +731,7 @@
       "enum": [
         "ready",
         "needs-context",
+        "needs-fix",
         "unsupported",
         "invalid",
         "error"

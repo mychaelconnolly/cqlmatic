@@ -30,6 +30,15 @@ fn check_without_pack(query: &str) -> Analysis {
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 #[test]
 fn aggregate_fields_are_shared_by_grounding_and_projection() {
     for query in [
@@ -42,11 +51,12 @@ fn aggregate_fields_are_shared_by_grounding_and_projection() {
         "#repo=example | stats() | _count=*",
         "#repo=example | top(user,percent=true) | _count=* | percent=*",
     ] {
+        let r = check(query, true);
         assert_eq!(
-            check(query, true).outcome,
-            Outcome::Ready,
+            r.outcome,
+            accepted_outcome(&r),
             "{query}: {:?}",
-            check(query, true).grounding
+            r.grounding
         );
     }
     for query in [
@@ -73,11 +83,12 @@ fn argument_types_and_context_do_not_silently_widen() {
         "sort(user,limit=max,type=hex)",
         "table([user],type=hex)",
     ] {
+        let r = check(query, false);
         assert_eq!(
-            check(query, false).outcome,
-            Outcome::Ready,
+            r.outcome,
+            accepted_outcome(&r),
             "{query}: {:?}",
-            check(query, false).diagnostics
+            r.diagnostics
         );
     }
     for query in [
@@ -233,7 +244,7 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
         ("groupBy(_count)", "_count"),
     ] {
         let result = check_without_pack(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
         let collisions: Vec<_> = result
             .diagnostics
             .iter()
@@ -247,6 +258,7 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
             collisions[0].message
         );
         assert_eq!(result.exit_code(true), 1, "{query}");
+        assert_eq!(result.exit_code(false), 1, "{query}");
     }
     for query in [
         "stats([n:=count(), total:=sum(points)])",
@@ -349,7 +361,7 @@ fn nested_calls_keep_accuracy_requirements_and_ordering_expires() {
         r#"t:=formatTime("%F",field=epoch,unit=milliseconds)"#,
         false,
     );
-    assert_eq!(r.outcome, Outcome::Ready);
+    assert_eq!(r.outcome, accepted_outcome(&r));
     assert!(
         r.diagnostics
             .iter()

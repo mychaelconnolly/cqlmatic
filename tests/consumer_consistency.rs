@@ -43,7 +43,7 @@ fn equivalent(a: &str, b: &str) {
             .filter(|d| {
                 !matches!(
                     d.code.as_str(),
-                    "CQL_EMPTY_STAGE" | "CQL_NEGATION_NO_EFFECT"
+                    "CQL_EMPTY_STAGE" | "CQL_NEGATION_NO_EFFECT" | "CQL_ANSWER_REQUIRED"
                 )
             })
             .map(|d| (d.code, d.message))

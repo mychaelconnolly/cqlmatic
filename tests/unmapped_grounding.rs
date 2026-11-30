@@ -148,7 +148,13 @@ fn a_field_the_selected_source_lacks_warns_and_names_the_source() {
         Some(&pack()),
         false,
     );
-    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        result.diagnostics
+    );
+    assert_eq!(result.exit_code(false), 1);
     let found = warnings(&result, "CQL_UNMAPPED_FIELD");
     assert_eq!(found.len(), 1, "{:?}", result.diagnostics);
     assert!(found[0].contains("dest.made_up"), "{}", found[0]);
@@ -258,7 +264,12 @@ fn a_repository_no_mapped_source_has_warns_and_names_the_mapped_selectors() {
         Some(&pack()),
         false,
     );
-    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        result.diagnostics
+    );
     let found = warnings(&result, "CQL_UNMAPPED_SOURCE");
     assert_eq!(found.len(), 1, "{:?}", result.diagnostics);
     assert!(found[0].contains("#repo=gamma_repo"), "{}", found[0]);
@@ -402,7 +413,7 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
     ] {
         for pack in [Some(&mapped), None] {
             let result = check(query, pack, false);
-            assert_eq!(result.outcome, Outcome::Ready, "{query}");
+            assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
             let message = one_warning(&result, "CQL_DROPPED_FIELD");
             assert!(message.starts_with("'src.ip' "), "{message}");
             assert_eq!(result.exit_code(true), 1, "{query}");
@@ -777,7 +788,12 @@ fn a_field_measured_absent_warns_with_its_window_and_a_declared_field_is_quiet()
             Some(&pack),
             false,
         );
-        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{:?}",
+            result.diagnostics
+        );
         let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
         assert!(message.starts_with(&format!("{field} ")), "{message}");
         assert!(
@@ -851,7 +867,7 @@ fn strict_check_retains_the_literal_source_warning() {
     let typo = "#repo=alpah_repo | count()";
     let lenient = check(typo, Some(&pack), false);
     let strict = check(typo, Some(&pack), true);
-    assert_eq!(strict.outcome, Outcome::Ready);
+    assert_eq!(strict.outcome, Outcome::NeedsFix);
     assert_eq!(
         one_warning(&strict, "CQL_UNMAPPED_SOURCE"),
         one_warning(&lenient, "CQL_UNMAPPED_SOURCE")

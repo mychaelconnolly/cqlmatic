@@ -19,6 +19,15 @@ fn pack() -> Pack {
     }
     Pack::new(old.environment, "2030-01-01T00:00:00Z".into(), data).unwrap()
 }
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 fn check(query: &str, strict: bool) -> Analysis {
     app::check(
         CheckRequest {
@@ -42,7 +51,7 @@ fn inline_scopes_keep_source_members_shadowing_and_temporaries_distinct() {
         r#"#repo=example | array:filter("items[]",var=x,function={test(x>1)})"#,
     ] {
         let r = check(q, true);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.grounding);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.grounding);
     }
     for q in [
         r#"#repo=example | objectArray:exists("items[]",var=user,condition={user.unknown=*})"#,
@@ -69,12 +78,8 @@ fn element_contracts_reject_wrong_effects_bindings_and_missing_outputs() {
         r#"objectArray:eval("v[]",asArray="out[]",function={out:=true})"#,
         r#"!objectArray:exists("v[]",condition={v.k=*})"#,
     ] {
-        assert_eq!(
-            check(q, false).outcome,
-            Outcome::Ready,
-            "{q}: {:?}",
-            check(q, false).diagnostics
-        );
+        let r = check(q, false);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
     }
     for q in [
         r#"array:eval("v",function={v:=1})"#,
@@ -120,10 +125,8 @@ fn typed_inline_queries_and_record_aliases_are_public_and_bounded() {
         );
     }
     assert!(catalog::function("array.eval").is_none());
-    assert_eq!(
-        check(r#"array:length("v[]") | _length=*"#, false).outcome,
-        Outcome::Ready
-    );
+    let r = check(r#"array:length("v[]") | _length=*"#, false);
+    assert_eq!(r.outcome, accepted_outcome(&r));
 }
 
 #[test]
@@ -136,7 +139,8 @@ fn implicit_field_selection_cannot_be_qualified_by_a_placeholder_collision() {
         r#"#repo=example | "<runtime-field-name>":=1 | name:="user" | getField(name)"#,
     ] {
         assert_eq!(check(query, true).outcome, Outcome::NeedsContext, "{query}");
-        assert_eq!(check(query, false).outcome, Outcome::Ready, "{query}");
+        let r = check(query, false);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{query}");
     }
     assert_eq!(
         check(r#"#repo=example | wildcard("x",field=[user])"#, true).outcome,
@@ -162,12 +166,8 @@ fn logical_arrays_cannot_be_created_or_retained_by_literal_name_collisions() {
         );
     }
     let query = r#"#repo=example | select(["items[0]"]) | array:eval("items[]",asArray="out[]",var=x,function={out:=x}) | select(["out[0]"]) | array:length("out[]",as=n)"#;
-    assert_eq!(
-        check(query, true).outcome,
-        Outcome::Ready,
-        "{:?}",
-        check(query, true).grounding
-    );
+    let r = check(query, true);
+    assert_eq!(r.outcome, accepted_outcome(&r), "{:?}", r.grounding);
 }
 
 #[test]
@@ -204,12 +204,8 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
         r#"array:eval("v[]",asArray="out[]",var=x,function={out:=1 | splitString(x,by=",",as=out)})"#,
         r##"array:filter("#tag[]",asArray="out[]",var=x,function=test(x>0))"##,
     ] {
-        assert_eq!(
-            check(q, false).outcome,
-            Outcome::Ready,
-            "{q}: {:?}",
-            check(q, false).diagnostics
-        );
+        let r = check(q, false);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
     }
     let q = r#"#repo=example | x.k:=1 | objectArray:eval("items[]",asArray="out[]",var=x,function={out:=x.k})"#;
     assert_eq!(
@@ -251,16 +247,13 @@ fn split_uses_native_prefix_default_index_and_known_projection_lineage() {
         r#"#repo=example | select(user) | "items[0].k":=1 | split(items,strip=true) | k=* | _index=* | user=*"#,
         r#"#repo=example | select(user) | splitString(user,by=",",as=_events) | split() | _events=* | _index=*"#,
     ] {
-        assert_eq!(
-            check(q, true).outcome,
-            Outcome::Ready,
-            "{q}: {:?}",
-            check(q, true).grounding
-        );
+        let r = check(q, true);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.grounding);
     }
     let q =
         r#"#repo=example | select(user) | "items[0]":=1 | split(items,strip=true) | items[0]=*"#;
-    assert_eq!(check(q, true).outcome, Outcome::Ready);
+    let r = check(q, true);
+    assert_eq!(r.outcome, accepted_outcome(&r));
     let r = check("#repo=example | split()", true);
     assert_eq!(r.outcome, Outcome::NeedsContext);
     assert!(r.grounding.basis.keys().any(|k| k.ends_with("_events[]")));
@@ -291,7 +284,7 @@ fn array_paths_and_scope_resets_preserve_only_current_uncertainty() {
         r#"#repo=example | select(user) | "a[0].v[0].k":=1 | split("a[0].v",strip=true) | k=*"#,
     ] {
         let r = check(q, true);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.grounding);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.grounding);
     }
     for q in [
         r#"#repo=example | select(user) | "items[0].arr[1]":=1 | objectArray:exists("items[]",var=x,condition={x.arr[0]=*})"#,

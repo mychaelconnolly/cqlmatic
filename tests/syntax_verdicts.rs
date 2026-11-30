@@ -19,12 +19,18 @@ fn assert_check_warnings(test: &str, cases: &[(&str, &[&str])]) {
             .map(|d| d.code.as_str())
             .collect();
         let exit = i32::from(!expected.is_empty());
-        if result.outcome != Outcome::Ready
-            || warnings != *expected
-            || output.status.code() != Some(exit)
+        let outcome = if expected
+            .iter()
+            .any(|code| app::BLOCKING_DEFECT_CODES.contains(code))
+        {
+            Outcome::NeedsFix
+        } else {
+            Outcome::Ready
+        };
+        if result.outcome != outcome || warnings != *expected || output.status.code() != Some(exit)
         {
             failures.push(format!(
-                "{query:?} expected Ready / {expected:?} / exit {exit}, got {:?} / {warnings:?} / exit {:?}",
+                "{query:?} expected {outcome:?} / {expected:?} / exit {exit}, got {:?} / {warnings:?} / exit {:?}",
                 result.outcome,
                 output.status.code(),
             ));

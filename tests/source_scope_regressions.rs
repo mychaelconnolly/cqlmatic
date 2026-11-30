@@ -1250,7 +1250,17 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         ),
         &pack,
     ) {
-        assert_ready(&result);
+        // readFile discards the filtered stream, a blocking warning; grounding is unchanged.
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SOURCE_DISCARDS_INPUT"),
+            "{result:?}"
+        );
+        assert!(result.grounding.missing.is_empty());
+        assert!(result.grounding.stale.is_empty());
     }
     let unbound = check(
         "#repo=scope_example | in(#event_simpleName,values=[?family]) | item=*",
@@ -1273,7 +1283,15 @@ fn disjoint_membership_keeps_lenient_basis_and_warning_exit() {
         };
         for evidence in [None, Some(pack_evidence(&pack, Some(&pack)))] {
             let result = app::check_with_evidence(req.clone(), Some(&pack), evidence);
-            assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+            assert_eq!(
+                result.outcome,
+                if unmapped {
+                    Outcome::NeedsFix
+                } else {
+                    Outcome::Ready
+                },
+                "{result:?}"
+            );
             assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
             assert_eq!(
                 result.grounding.basis["scope_example:*:#event_simpleName"],
@@ -1286,12 +1304,12 @@ fn disjoint_membership_keeps_lenient_basis_and_warning_exit() {
                     .map(|d| d.code.as_str())
                     .collect::<Vec<_>>(),
                 if unmapped {
-                    vec!["CQL_UNMAPPED_FIELD"]
+                    vec!["CQL_UNMAPPED_FIELD", "CQL_ANSWER_REQUIRED"]
                 } else {
                     vec![]
                 }
             );
-            assert_eq!(result.exit_code(false), 0);
+            assert_eq!(result.exit_code(false), i32::from(unmapped));
             assert_eq!(result.exit_code(true), i32::from(unmapped));
         }
     }

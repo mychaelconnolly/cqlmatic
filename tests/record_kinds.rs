@@ -68,6 +68,15 @@ fn check(query: &str, pack: Option<&Pack>, accept_mixed_record_kinds: bool) -> A
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 fn ambiguity(result: &Analysis) -> &Diagnostic {
     result
         .diagnostics
@@ -181,7 +190,7 @@ fn single_kind_unscoped_and_unmatched_source_do_not_warn() {
         let result = check(query, Some(&mixed), false);
         assert_eq!(
             result.outcome,
-            Outcome::Ready,
+            accepted_outcome(&result),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -541,7 +550,7 @@ fn projection_or_rewrite_before_kind_grouping_cannot_clear_ambiguity() {
         let result = check(query, Some(&pack), false);
         assert_eq!(
             result.outcome,
-            Outcome::Ready,
+            accepted_outcome(&result),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -557,7 +566,12 @@ fn aggregation_before_kind_grouping_cannot_clear_ambiguity() {
         Some(&pack),
         false,
     );
-    assert_eq!(late.outcome, Outcome::Ready, "{:?}", late.diagnostics);
+    assert_eq!(
+        late.outcome,
+        accepted_outcome(&late),
+        "{:?}",
+        late.diagnostics
+    );
     assert_eq!(ambiguity(&late).severity, Severity::Info);
     assert!(late.grounding.basis["env:repo:fw_repo:@record-kind"].contains("#event.dataset"));
 
@@ -581,7 +595,7 @@ fn aggregation_before_kind_case_match_or_top_cannot_clear_ambiguity() {
         let result = check(query, Some(&pack), false);
         assert_eq!(
             result.outcome,
-            Outcome::Ready,
+            accepted_outcome(&result),
             "{query}: {:?}",
             result.diagnostics
         );

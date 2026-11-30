@@ -90,17 +90,31 @@ fn fail_on_warning_ignores_notes_and_still_fails_on_a_warning() {
         std::process::id()
     ));
     std::fs::create_dir_all(&data).unwrap();
-    for (query, flag, expected) in [
-        ("kind=a | join({kind=b}, field=k, key=k)", true, 0),
+    for (query, flag, expected, outcome) in [
+        (
+            "kind=a | join({kind=b}, field=k, key=k)",
+            true,
+            0,
+            Outcome::Ready,
+        ),
+        (
+            "kind=a | percentile(k, percentiles=[50])",
+            false,
+            0,
+            Outcome::Ready,
+        ),
+        (
+            "kind=a | percentile(k, percentiles=[50])",
+            true,
+            1,
+            Outcome::Ready,
+        ),
+        // A blocking warning fails the check without the flag.
         (
             "kind=a | groupBy([k], limit=max) | sort(_count) | head(3)",
             false,
-            0,
-        ),
-        (
-            "kind=a | groupBy([k], limit=max) | sort(_count) | head(3)",
-            true,
             1,
+            Outcome::NeedsFix,
         ),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
@@ -113,7 +127,7 @@ fn fail_on_warning_ignores_notes_and_still_fails_on_a_warning() {
         }
         let output = command.output().unwrap();
         let result: Analysis = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(result.outcome, outcome, "{query}");
         assert_eq!(
             output.status.code(),
             Some(expected),

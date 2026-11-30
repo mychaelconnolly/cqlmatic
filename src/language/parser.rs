@@ -1,6 +1,7 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
 use super::ast::*;
 use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub struct Failure {
@@ -73,6 +74,12 @@ fn regex_class_tail(token: &str) -> bool {
 }
 
 pub fn parse(input: &str) -> Result<Pipeline> {
+    parse_with_line_comments(input).map(|(pipeline, _)| pipeline)
+}
+
+/// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
+/// trivia, in order. Text inside a string or regex literal is never one of them.
+pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
     if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
         return Err(Failure {
             diagnostic: Diagnostic::error(
@@ -98,7 +105,10 @@ pub fn parse(input: &str) -> Result<Pipeline> {
     })
 }
 
-fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
+fn parse_pipeline(
+    input: &str,
+    function_composition: bool,
+) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
     let mut p = Parser {
         input,
         pos: 0,
@@ -107,6 +117,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
         function_composition,
         advisories: vec![],
         last_or: false,
+        line_comments: BTreeMap::new(),
     };
     let result = p.pipeline()?;
     if pipeline_depth(&result) > MAX_DEPTH {
@@ -116,7 +127,8 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
     if p.pos != input.len() {
         return p.fail("Unconsumed CQL syntax.", true);
     }
-    Ok(result)
+    let comments = p.line_comments.into_iter().map(|(s, e)| s..e).collect();
+    Ok((result, comments))
 }
 
 struct Parser<'a> {
@@ -127,6 +139,8 @@ struct Parser<'a> {
     function_composition: bool,
     advisories: Vec<Advisory>,
     last_or: bool,
+    /// Start and end offsets of skipped `//` comments; backtracking can skip one again.
+    line_comments: BTreeMap<usize, usize>,
 }
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
@@ -188,7 +202,9 @@ impl Parser<'_> {
                 self.pos += c.len_utf8();
             }
             if self.rest().starts_with("//") {
+                let start = self.pos;
                 self.pos += self.rest().find('\n').unwrap_or(self.rest().len());
+                self.line_comments.insert(start, self.pos);
             } else if self.rest().starts_with("/*") {
                 if let Some(n) = self.rest()[2..].find("*/") {
                     self.pos += n + 4;

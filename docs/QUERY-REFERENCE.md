@@ -187,6 +187,25 @@ Raw checking parses an existing query; it does not accept the typed JSON variant
 
 Regex syntax checks include literals, escaped metacharacters, character classes/ranges, alternation, capturing/noncapturing/named groups, repetition, anchors, common shorthand classes and word boundaries. Literal flags are `g`, `m`, `i`, `d`, `F` in any order, with repeats allowed; other flags report `CQL_REGEX_FLAGS`. Function flags remain distinct `i`, `m`, `d`, `F`; bounded inline `i/m/s` modifiers are checked. Lookarounds, backreferences, non-ASCII case folding, Unicode property/quoted escapes are outside the profile. Accepting `F` records the requested engine selection; it does not implement or verify that engine on the target. Function regex arguments are strings and have their own flags argument; omission uses the checked function default (`m` in regex validation). The checker parses syntax without executing a substitute regex engine.
 
+### Blocking warnings
+
+Some warnings name a specific mistake in the query, or a source or field the selected map has no evidence for. They block: while one remains, a result that would be `ready` is `needs-fix`. `check` and `generate` then exit `1` without `--fail-on-warning`, `generate` returns no query, the diagnostics end with the error `CQL_ANSWER_REQUIRED`, and the [search guard](SETUP.md#check-each-search-before-it-runs) denies the search. The blocking codes are:
+
+- Query mistakes: `CQL_DROPPED_FIELD`, `CQL_UNEXPORTED_FIELD`, `CQL_SORT_HEAD`, `CQL_TAIL_WITHOUT_TIMESTAMP`, `CQL_JOIN_MAX`, `CQL_MATCH_NROWS`, `CQL_CORRELATION_SEQUENCE_BY`, `CQL_TIME_BUCKET_SERIES_LIMIT`, `CQL_ALIAS_COLLISION`, `CQL_REGEX_PATH_ESCAPE`, `CQL_STRING_ESCAPE_CONTROL`, `CQL_NEGATION_NO_EFFECT`, `CQL_SOURCE_DISCARDS_INPUT`, `CQL_SYNTHETIC_FIELD_BEFORE_PARSE`, `CQL_SQL_STATEMENT`, `CQL_FIELD_EXISTS_TEXT`, `CQL_FILTER_GLUED_TEXT`, `CQL_REGEX_TAIL`, `CQL_BARE_FUNCTION_NAME`, `CQL_BARE_COMMAND_WORD` and `CQL_EMPTY_STAGE`.
+- Map mismatches: `CQL_UNMAPPED_FIELD` and `CQL_UNMAPPED_SOURCE`.
+- An accept comment that answers nothing: `CQL_UNUSED_ACCEPT`.
+
+Other warnings, such as `CQL_QUERY_OBSERVATION`, `CQL_PARTIAL_COVERAGE`, `CQL_FUNCTION_LIFECYCLE` or `CQL_TIME_WINDOW_RUNTIME`, are caveats about evidence or documented behavior. They leave a query `ready`; `--fail-on-warning` still returns `1` for them.
+
+Fix the query first. Only when the query is right as written, accept the warning with a `//` line comment in the checked query:
+
+```text
+kind=a | sort(score) | head(3)
+// cqlmatic accept CQL_SORT_HEAD: any three of the top rows will do
+```
+
+`CODE` is a blocking code other than `CQL_UNUSED_ACCEPT`, and the reason after the colon has at least 8 non-space characters. One accept covers every warning with that code in the query. An accepted warning becomes informational, with its message prefixed `Accepted in the query (REASON): `, so `--fail-on-warning` no longer counts it. Only a real line comment counts: the same text inside a string, a regex or a `/* */` comment is ignored. A malformed accept, a reason that is too short, a code that is not blocking, a second accept for the same code, or an accept with no warning to answer is reported as `CQL_UNUSED_ACCEPT`, which blocks until the comment is removed or fixed. An accept never changes `needs-context`, `invalid` or `unsupported`. Typed plans carry no comments, so a generated query cannot accept a warning: change the plan, or check the query you will run.
+
 ## Function contracts
 
 The executable catalog has bounded contracts for the 194 Query candidate names in [the function scope ledger](../data/function-scope.json). The official page enumeration reviewed on 2026-11-14 contains 196 names: 193 current Query candidates, deprecated Query use of `lowercase`, parser-only `copyEvent`, and unreleased `math:spherical2cartesian`. Deprecation is separate from availability: `lowercase` retains its own contract and is not an alias for `lower`.

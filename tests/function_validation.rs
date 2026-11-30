@@ -13,6 +13,15 @@ fn check(query: &str) -> Analysis {
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 fn invalid(query: &str, code: &str) {
     let result = check(query);
     assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
@@ -85,7 +94,11 @@ fn check_accepts_valid_shapes() {
         "[smallest := min(quantity), largest := max(quantity)] | select(smallest, typo)",
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         assert!(
             result
                 .diagnostics
@@ -1029,7 +1042,11 @@ fn assigned_calls_warn_for_reads_dropped_by_prior_projection() {
     );
     for query in queries {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         let warnings = result
             .diagnostics
             .iter()
@@ -1047,7 +1064,11 @@ fn assigned_calls_warn_for_reads_dropped_by_prior_projection() {
         "select(a)|x:=1",
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         assert!(
             !result
                 .diagnostics
@@ -1069,7 +1090,11 @@ fn composite_aggregate_reads_keep_local_fields_scoped() {
         "select(a)|stats({b:=a|b match {yes => true; * => true}|n:=count()})",
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         assert!(
             !result
                 .diagnostics
@@ -1096,7 +1121,11 @@ fn composite_aggregate_reads_keep_local_fields_scoped() {
         ),
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         let warnings = result
             .diagnostics
             .iter()
@@ -1117,7 +1146,11 @@ fn continuing_queries_and_element_aggregates_keep_read_scopes() {
         "select([a,@timestamp])|!selfJoinFilter(a,where=[{b=*},{a=*}])",
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         let warnings = result
             .diagnostics
             .iter()
@@ -1132,7 +1165,11 @@ fn continuing_queries_and_element_aggregates_keep_read_scopes() {
         r#"select(["values[]"])|array:reduceRow("values[]",function=stats({sum(item)}),var=item)"#,
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         assert!(
             !result
                 .diagnostics
@@ -1151,7 +1188,11 @@ fn element_aggregates_shadow_only_the_bound_variable() {
                 r#"select(["values[]"])|{function}("values[]",function={reducer},var=item)"#
             );
             let result = check(&query);
-            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert_eq!(
+                result.outcome,
+                accepted_outcome(&result),
+                "{query}: {result:?}"
+            );
             let warnings = result
                 .diagnostics
                 .iter()
@@ -1170,7 +1211,11 @@ fn element_aggregates_shadow_only_the_bound_variable() {
                 r#"select(["values[]"])|{function}("values[]",function={reducer},var=item)"#
             );
             let result = check(&query);
-            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert_eq!(
+                result.outcome,
+                accepted_outcome(&result),
+                "{query}: {result:?}"
+            );
             assert!(
                 !result
                     .diagnostics
@@ -1205,7 +1250,11 @@ fn flat_element_bindings_do_not_shadow_event_members() {
                 let query =
                     format!(r#"select(a)|{function}("values[]",function={reducer},var=item)"#);
                 let result = check(&query);
-                assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+                assert_eq!(
+                    result.outcome,
+                    accepted_outcome(&result),
+                    "{query}: {result:?}"
+                );
                 let warnings = result
                     .diagnostics
                     .iter()
@@ -1233,7 +1282,11 @@ fn flat_element_bindings_do_not_shadow_event_members() {
             r#"objectArray:eval("objects[]",asArray="out[]",var=item,function={{select(a)|array:reduceRow("values[]",function=sum({field}),var=item)|out:=1}})"#
         );
         let result = check(&query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         let warnings = result
             .diagnostics
             .iter()
@@ -1328,7 +1381,11 @@ fn series_memlimit_compares_the_exact_decimal_byte_quantity() {
         "1.000000000000000000000KiB",
     ] {
         let (query, result, range) = range(memlimit);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         assert!(!range, "{query}: {result:?}");
     }
     ready("series(x)");
@@ -1375,7 +1432,11 @@ fn default_fills_fields_an_earlier_projection_left_out() {
             ),
         ] {
             let result = check(&query);
-            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert_eq!(
+                result.outcome,
+                accepted_outcome(&result),
+                "{query}: {result:?}"
+            );
             assert!(
                 codes(&result, "CQL_DROPPED_FIELD").is_empty()
                     && codes(&result, "CQL_OUTPUT_FIELD").is_empty(),
@@ -1454,7 +1515,11 @@ fn unconditional_function_notes_keep_their_severity() {
         ),
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
         let severities: Vec<_> = result
             .diagnostics
             .iter()

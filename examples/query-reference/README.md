@@ -91,7 +91,7 @@ Both are ready with exit 0; classification is an ordered case with explicit fall
 cqlmatic generate --jsonl < examples/query-reference/recipes.jsonl
 ```
 
-Each ID is `recipe-` followed by the recipe name. Grouped recipes and exact distinct retain informational grouping ceilings; join-pivot and sequence add informational join and correlation notes. With no saved inventory, no recipe carries a warning, so `--fail-on-warning` also leaves the stream at exit 0; a saved inventory adds its own warnings about these invented sources. The requests are synthetic, with no pack or deployment observations. See [recipe parameters and lowering](../../docs/QUERY-REFERENCE.md#all-nine-recipes).
+Each ID is `recipe-` followed by the recipe name. Grouped recipes and exact distinct retain informational grouping ceilings; join-pivot and sequence add informational join and correlation notes. With no saved inventory, no recipe carries a warning, so `--fail-on-warning` also leaves the stream at exit 0; a saved inventory adds its own blocking warnings about these invented sources. The requests are synthetic, with no pack or deployment observations. See [recipe parameters and lowering](../../docs/QUERY-REFERENCE.md#all-nine-recipes).
 
 ## Negative boundaries
 
