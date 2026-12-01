@@ -16,6 +16,8 @@ use std::{
 const EARLIER_PLAN: &str = "bounded-discovery-v2";
 /// The plan of 0.1.14, before automatic value samples.
 const SAMPLELESS_PLAN: &str = "bounded-discovery-v3";
+/// The only release that wrote the sampleless plan.
+const SAMPLELESS_PRODUCER: &str = "0.1.14";
 const PLAN: &str = "bounded-discovery-v4";
 const EARLIER_PLANS: [&str; 2] = [EARLIER_PLAN, SAMPLELESS_PLAN];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
@@ -137,6 +139,20 @@ fn runs(dir: &Path) -> usize {
         .len()
 }
 
+/// What a lifecycle step answers for a checkpoint under an earlier `plan`. Only another release
+/// wrote the sampleless plan, so its refusal names that release; an earlier-plan checkpoint of
+/// this build names the plan.
+fn refusal(plan: &str) -> String {
+    if plan == SAMPLELESS_PLAN {
+        format!(
+            "Discovery checkpoint was written by CQLmatic {SAMPLELESS_PRODUCER}, but this build is {}.",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        EARLIER_PLAN_REFUSAL.into()
+    }
+}
+
 /// The session binding as a reader recomputes it for each plan.
 fn binding(checkpoint: &Value) -> String {
     let session = &checkpoint["session"];
@@ -178,6 +194,9 @@ fn as_plan(path: &Path, owned: bool, plan: &str) {
             .remove("inventory_owner");
     }
     saved["discovery_algorithm"] = json!(plan);
+    if plan == SAMPLELESS_PLAN {
+        saved["producer_version"] = json!(SAMPLELESS_PRODUCER);
+    }
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(path, &saved);
     mcp::inspect_state(path).unwrap();
@@ -281,11 +300,11 @@ fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
         as_plan(&path, true, plan);
         let before = snapshot(&dir.0);
         let inspected = mcp::inspect_state(&path).unwrap();
-        assert_eq!(
+        assert!(
             mcp::require_current_producer(&inspected)
                 .unwrap_err()
-                .message,
-            EARLIER_PLAN_REFUSAL
+                .message
+                .starts_with(&refusal(plan))
         );
         // Reading an earlier plan reports its own figures and lists no current search.
         let cost = mcp::cost(&inspected, 0).searches;
@@ -328,7 +347,7 @@ fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
                 diagnostic["message"]
                     .as_str()
                     .unwrap()
-                    .contains(EARLIER_PLAN_REFUSAL),
+                    .contains(&refusal(plan)),
                 "{plan} {phase} {action}: {diagnostic}"
             );
             unchanged(&before, &format!("{plan} {phase} {action}"));
@@ -445,8 +464,8 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
     for (producer, plan) in [
         ("0.1.12", SAMPLELESS_PLAN),
         ("0.1.13", SAMPLELESS_PLAN),
-        ("0.1.15", PLAN),
-        ("0.1.15", SAMPLELESS_PLAN),
+        (SAMPLELESS_PRODUCER, PLAN),
+        (env!("CARGO_PKG_VERSION"), SAMPLELESS_PLAN),
     ] {
         let mut claimed = saved.clone();
         claimed["producer_version"] = json!(producer);
@@ -603,7 +622,7 @@ fn standalone_earlier_plan_checkpoints_refuse_every_lifecycle_step() {
         for outcome in outcomes {
             let diagnostic = outcome.unwrap_err();
             assert_eq!(diagnostic.code, "MCP_STATE_PRODUCER", "{diagnostic:?}");
-            assert_eq!(diagnostic.message, EARLIER_PLAN_REFUSAL);
+            assert!(diagnostic.message.starts_with(&refusal(plan)));
         }
         assert_eq!(fs::read(&path).unwrap(), retained);
     }

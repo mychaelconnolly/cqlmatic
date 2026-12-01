@@ -1,1 +1,0 @@
-- Grounding recognizes direct writes to flat array elements and measured array members in saved packs. Strict event filters use saved observations only for a matching event family, and positive literal `in()` filters exclude evidence from disjoint families.

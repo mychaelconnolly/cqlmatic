@@ -2746,6 +2746,7 @@ mod recovery_tests {
             ("0.1.11", "0.1.12"),
             ("0.1.12", "0.1.13"),
             ("0.1.13", "0.1.14"),
+            ("0.1.14", "0.1.15"),
         ] {
             for resumable in [false, true] {
                 let run = ready_kind(false, resumable);
@@ -2830,7 +2831,7 @@ mod recovery_tests {
     #[test]
     fn released_ended_attempts_revalidate_retained_bytes_without_remeasuring_lists() {
         for writer_version in ["0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13"] {
-            assert_ended_attempt_history(writer_version, "0.1.14");
+            assert_ended_attempt_history(writer_version, "0.1.15");
         }
     }
 
@@ -3019,37 +3020,37 @@ mod recovery_tests {
     #[test]
     #[ignore = "Set CQLMATIC_V018_BINARY to the unmodified release executable"]
     fn genuine_version_018_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V018_BINARY", "0.1.8", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V018_BINARY", "0.1.8", "0.1.15");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V019_BINARY to the unmodified release executable"]
     fn genuine_version_019_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V019_BINARY", "0.1.9", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V019_BINARY", "0.1.9", "0.1.15");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0110_BINARY to the unmodified release executable"]
     fn genuine_version_0110_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0110_BINARY", "0.1.10", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0110_BINARY", "0.1.10", "0.1.15");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0111_BINARY to the unmodified release executable"]
     fn genuine_version_0111_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0111_BINARY", "0.1.11", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0111_BINARY", "0.1.11", "0.1.15");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0112_BINARY to the unmodified release executable"]
     fn genuine_version_0112_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0112_BINARY", "0.1.12", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0112_BINARY", "0.1.12", "0.1.15");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0113_BINARY to the unmodified release executable"]
     fn genuine_version_0113_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0113_BINARY", "0.1.13", "0.1.14");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0113_BINARY", "0.1.13", "0.1.15");
     }
 
     fn assert_genuine_ended_attempt_history(

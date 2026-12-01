@@ -1282,6 +1282,12 @@ impl<'a> Inventory<'a> {
 fn as_plan(path: &Path, plan: &str) {
     let mut saved = read(path);
     saved["discovery_algorithm"] = json!(plan);
+    // Only 0.1.14 wrote the sampleless plan; the earlier plan here is this build's own history.
+    saved["producer_version"] = json!(if plan == "bounded-discovery-v3" {
+        "0.1.14"
+    } else {
+        env!("CARGO_PKG_VERSION")
+    });
     let session = &saved["session"];
     let mut bytes = serde_json::to_vec(&(
         &saved["request_sha256"],

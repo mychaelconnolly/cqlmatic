@@ -1,1 +1,0 @@
-- Quick discovery gives normalized analyst fields such as `source.ip` and `user.name` priority over platform metadata when candidates exceed the 20-field population cap.

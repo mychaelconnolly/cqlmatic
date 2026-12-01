@@ -56,7 +56,9 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
     if phase == "failed" {
         confirm_release_target(writer, dir, true);
     }
-    let prepared = prepare(writer, dir, if phase == "failed" { 1 } else { 5 });
+    // The release refuses a limit below one search per source, so its failed history is a run
+    // in which every selected source had no events.
+    let prepared = prepare(writer, dir, if phase == "failed" { 2 } else { 5 });
     let index = read(&state(dir))["discovery_runs"]
         .as_array()
         .unwrap()
@@ -64,12 +66,21 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
         - 1;
     match phase {
         "activated" | "failed" | "cleanup-pending" => {
-            let response = if phase == "cleanup-pending" {
-                json!({"result":[],"error":"Synthetic timeout"})
-            } else {
-                json!({"result":[{"events":10}]})
+            let result = match phase {
+                "cleanup-pending" => release_answer(
+                    writer,
+                    dir,
+                    &prepared,
+                    json!({"result":[],"error":"Synthetic timeout"}),
+                ),
+                "failed" => {
+                    let quiet = json!({"result":[{"events":0}]});
+                    let first = release_answer(writer, dir, &prepared, quiet.clone());
+                    assert_eq!(first["action"]["relay"]["status"], "needs-probes");
+                    release_answer(writer, dir, &first, quiet)
+                }
+                _ => release_answer(writer, dir, &prepared, json!({"result":[{"events":10}]})),
             };
-            let result = release_answer(writer, dir, &prepared, response);
             assert_eq!(
                 result["action"]["relay"]["status"],
                 if phase == "activated" {
@@ -102,7 +113,7 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
     let retained = read(&checkpoint(dir, index));
     assert_eq!(retained["status"], phase);
     if phase == "failed" {
-        assert_eq!(retained["request"]["max_queries"], 1);
+        assert_eq!(retained["request"]["max_queries"], 2);
         assert_eq!(retained["request"]["sources"].as_array().unwrap().len(), 2);
         assert_eq!(retained["failure"]["code"], "DISCOVERY_EVIDENCE");
     }
@@ -124,8 +135,12 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
     match phase {
         "paused" => assert!(attempts.is_empty()),
         "activated" | "failed" => {
-            assert_eq!(attempts.len(), 1);
-            assert_eq!(attempts[0]["outcome"], "complete");
+            assert_eq!(attempts.len(), if phase == "failed" { 2 } else { 1 });
+            assert!(
+                attempts
+                    .iter()
+                    .all(|attempt| attempt["outcome"] == "complete")
+            );
         }
         "cancel-requested" => assert_eq!(attempts[0]["outcome"], "dispatched"),
         "cleanup-pending" => assert_eq!(attempts[0]["outcome"], "cleanup-pending"),

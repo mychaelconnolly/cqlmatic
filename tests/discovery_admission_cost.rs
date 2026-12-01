@@ -523,6 +523,12 @@ fn as_plan_request(dir: &Temp, index: usize, plan: &str, change: impl Fn(&mut Va
     saved["request_sha256"] = json!(sha256_hex(&serde_json::to_vec(&typed).unwrap()));
     saved["request"] = serde_json::to_value(&typed).unwrap();
     saved["discovery_algorithm"] = json!(plan);
+    // Only 0.1.14 wrote the sampleless plan; the earlier plan here is this build's own history.
+    saved["producer_version"] = json!(if plan == "bounded-discovery-v3" {
+        "0.1.14"
+    } else {
+        env!("CARGO_PKG_VERSION")
+    });
     save_checkpoint(&path, &mut saved);
     let mut state = read(&dir.state());
     let run = &mut state["discovery_runs"][index];

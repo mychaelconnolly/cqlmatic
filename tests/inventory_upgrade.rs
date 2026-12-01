@@ -15,7 +15,7 @@ use std::{
 #[path = "support/inventory_release.rs"]
 mod released;
 
-const PREVIOUS_PRODUCER: &str = "0.1.13";
+const PREVIOUS_PRODUCER: &str = "0.1.14";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -462,7 +462,7 @@ fn command_with_flag(binary: &Path, dir: &Path, action: Value, flag: Option<&str
 }
 
 /// The relabelled writer runs this checkout, which writes the current discovery plan, but the
-/// release it stands for wrote the earlier plan. Its checkpoints are kept on disk as that
+/// release it stands for wrote the sampleless plan. Its checkpoints are kept on disk as that
 /// release wrote them and carry the current plan only while the relabelled writer runs.
 fn as_writer_ran<T>(
     binary: &Path,
@@ -478,7 +478,7 @@ fn as_writer_ran<T>(
     if relabelled {
         relabel_plan(
             &checkpoints(),
-            "bounded-discovery-v2",
+            "bounded-discovery-v3",
             "bounded-discovery-v4",
         );
     }
@@ -487,7 +487,7 @@ fn as_writer_ran<T>(
         relabel_plan(
             &checkpoints(),
             "bounded-discovery-v4",
-            "bounded-discovery-v2",
+            "bounded-discovery-v3",
         );
     }
     result
@@ -802,6 +802,37 @@ fn genuine_version_0113_timed_out_attempt_allows_unrelated_scout() {
     let retained = fs::read(&path).unwrap();
     let saved: Value = serde_json::from_slice(&retained).unwrap();
     assert_eq!(saved["producer_version"], "0.1.13");
+    assert_eq!(saved["session"]["attempts"][0]["outcome"], "timed-out");
+
+    call(reader, &dir.0, scout());
+    assert_eq!(fs::read(path).unwrap(), retained);
+    reject(
+        reader,
+        &dir.0,
+        json!({"kind":"resume-discovery","run_index":0}),
+        "MCP_STATE_PRODUCER",
+    );
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0114_BINARY to the unmodified release executable and run with CQLmatic 0.1.15 or later"]
+fn genuine_version_0114_timed_out_attempt_allows_unrelated_scout() {
+    let writer = PathBuf::from(
+        std::env::var_os("CQLMATIC_V0114_BINARY")
+            .expect("Set CQLMATIC_V0114_BINARY to the unmodified CQLmatic 0.1.14 executable"),
+    );
+    verify_binary(&writer, "0.1.14");
+    let reader = current_binary();
+    let dir = Temp::new();
+    setup_with(&writer, &dir.0);
+    let prepared = prepare(&writer, &dir.0, 4);
+    let response = serde_json::from_str(include_str!("fixtures/mcp/hosted-timeout.json")).unwrap();
+    let paused = answer(&writer, &dir.0, &prepared, response);
+    assert_eq!(paused["action"]["relay"]["status"], "paused");
+    let path = checkpoint(&dir.0, 0);
+    let retained = fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(saved["producer_version"], "0.1.14");
     assert_eq!(saved["session"]["attempts"][0]["outcome"], "timed-out");
 
     call(reader, &dir.0, scout());
