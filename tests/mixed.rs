@@ -29,7 +29,17 @@ fn native_join_table_file_and_enrichment_contracts_are_public() {
         r#"!ioc:lookup(domain,type=domain,strict=true)"#,
     ] {
         let r = check(q, false);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        let blocking = r.diagnostics.iter().any(app::is_unanswered_blocking);
+        assert_eq!(
+            r.outcome,
+            if blocking {
+                Outcome::NeedsFix
+            } else {
+                Outcome::Ready
+            },
+            "{q}: {:?}",
+            r.diagnostics
+        );
     }
     let request: GenerateRequest = serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"steps":[{"op":"call","function":"join","args":[{"value":{"kind":"query","plan":{"source":{},"filters":[{"op":"exists","field":"user"}]}}},{"name":"field","value":{"kind":"array","items":[{"kind":"literal","value":"user"},{"kind":"literal","value":"host"}]}},{"name":"key","value":{"kind":"array","items":[{"kind":"literal","value":"name"},{"kind":"literal","value":"machine"}]}}]}]}}})).unwrap();
     let r = app::generate(request, None);

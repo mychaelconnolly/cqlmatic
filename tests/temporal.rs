@@ -18,6 +18,15 @@ fn check(query: &str, strict: bool) -> Analysis {
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 #[test]
 fn temporal_functions_keep_native_arguments_and_caps() {
     for q in [
@@ -29,7 +38,7 @@ fn temporal_functions_keep_native_arguments_and_caps() {
         r#"count() | neighbor(_count,direction=succeeding,distance=10000,prefix=next)"#,
     ] {
         let r = check(q, false);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
     }
     for q in [
         "bucket(buckets=0)",
@@ -103,7 +112,8 @@ fn named_queries_attributes_and_links_round_trip_through_public_generation() {
     assert!(query.contains("include: *"));
     assert!(query.contains("user <=> Login.user"));
     assert!(query.contains("after: \"Login +5s\""));
-    assert_eq!(check(&query, false).outcome, Outcome::Ready);
+    let r = check(&query, false);
+    assert_eq!(r.outcome, accepted_outcome(&r));
 }
 
 #[test]
@@ -117,7 +127,7 @@ fn correlation_contexts_and_temporal_references_are_checked() {
         "correlate(A:{true},B:{user <=> A.user},sequence=true,sequenceBy=@ingesttimestamp,jitterTolerance=1s,within=1m,root=A,iterationLimit=10)",
     ] {
         let r = check(q, false);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
     }
     for q in [
         "correlate(A:{true},A:{true})",
@@ -164,7 +174,7 @@ fn correlation_exports_preserve_each_source_and_unknown_shapes() {
         &format!("{prefix} | select([A.user,B.host,N._count,A.@timestamp,B.@id])"),
         false,
     );
-    assert_eq!(r.outcome, Outcome::Ready);
+    assert_eq!(r.outcome, accepted_outcome(&r));
     assert!(
         !r.diagnostics.iter().any(|d| d.code == "CQL_DROPPED_FIELD"),
         "{:?}",
@@ -323,7 +333,8 @@ fn correlation_placement_links_and_single_row_proof_follow_effects() {
     );
     for reducer in ["count()", "head(1)", "tail(1)"] {
         let q = format!("correlate(A:{{true}},aggregation=[N:{{{repeat} | {reducer}}}])");
-        assert_eq!(check(&q, false).outcome, Outcome::Ready, "{q}");
+        let r = check(&q, false);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}");
     }
     assert_eq!(
         check("correlate(A:{true},aggregation=[N:{stats()}])", false).outcome,
@@ -350,7 +361,8 @@ fn correlation_collection_requires_a_single_row_bound() {
         );
         for cap in ["head(1)", "tail(1)"] {
             let query = format!("correlate(A:{{true}},aggregation=[N:{{{aggregate} | {cap}}}])");
-            assert_eq!(check(&query, false).outcome, Outcome::Ready, "{query}");
+            let r = check(&query, false);
+            assert_eq!(r.outcome, accepted_outcome(&r), "{query}");
         }
     }
     for aggregate in [
@@ -392,7 +404,7 @@ fn ambiguous_time_contracts_retain_coverage_and_runtime_uncertainty() {
             "correlate(A:{{true}},B:{{true}},sequence=true,{options},aggregation=[N:{{count()}} after:\"B\" before:\"A\"])"
         );
         let r = check(&q, false);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
         assert!(
             r.diagnostics
                 .iter()

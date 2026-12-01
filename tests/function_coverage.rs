@@ -61,6 +61,15 @@ fn check(query: &str) -> Analysis {
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 fn generate(pipeline: &ast::Pipeline) -> Result<Analysis, String> {
     Ok(app::generate(
         GenerateRequest {
@@ -490,7 +499,7 @@ fn qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering(
     let mut failures = Vec::new();
     for case in fixtures().cases {
         let checked = check(&case.query);
-        if checked.outcome != Outcome::Ready {
+        if checked.outcome != accepted_outcome(&checked) {
             failures.push(format!(
                 "{} raw {:?}: {:?}",
                 case.id, checked.outcome, checked.diagnostics
@@ -504,15 +513,28 @@ fn qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering(
             }
         };
         match generate(&pipeline) {
-            Ok(generated) if generated.outcome == Outcome::Ready => {
-                if generated.query.as_deref() != Some(case.canonical.as_str()) {
+            Ok(generated) if generated.outcome == accepted_outcome(&generated) => {
+                // A needs-fix result withholds its query; its plan still renders the form.
+                let rendered = generated.query.clone().or_else(|| {
+                    generated
+                        .interpretation
+                        .plan
+                        .as_ref()
+                        .and_then(|plan| cqlmatic::language::plan::lower(plan).ok())
+                        .map(|pipeline| pipeline.render())
+                });
+                assert_eq!(
+                    generated.query.is_some(),
+                    generated.outcome == Outcome::Ready
+                );
+                if rendered.as_deref() != Some(case.canonical.as_str()) {
                     failures.push(format!(
                         "{} canonical: expected {:?}, got {:?}",
-                        case.id, case.canonical, generated.query
+                        case.id, case.canonical, rendered
                     ));
                 }
-                let rechecked = check(generated.query.as_deref().unwrap());
-                if rechecked.outcome != Outcome::Ready {
+                let rechecked = check(rendered.as_deref().unwrap_or_default());
+                if rechecked.outcome != accepted_outcome(&rechecked) {
                     failures.push(format!(
                         "{} generated recheck: {:?}",
                         case.id, rechecked.diagnostics

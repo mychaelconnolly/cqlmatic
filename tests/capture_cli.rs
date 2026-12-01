@@ -2905,6 +2905,9 @@ fn capture_answers_the_probe_of_a_resumed_earlier_run() {
 const INVALID: &str = "#type=synthetic | join(query={#type=other | head(1)}, key=user_id)";
 const REJECT_HEADING: &str = "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below.";
 const NOTE_HEADING: &str = "CQLmatic check found the issues below and did not block this search. Wait for the tool result.";
+const DENY_HEADING: &str = "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason to it, naming that warning's code and why.";
+const SORT_HEAD: &str =
+    "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count) | head(3)";
 
 /// A search as Claude Code or Codex reports it before the call, to the search tool directly or
 /// through the hosted server's gateway tool.
@@ -2969,6 +2972,27 @@ impl Temp {
     }
 }
 
+/// The reason a denial gives, after checking that it denies the search and adds nothing else.
+fn denial(answer: Option<Value>) -> String {
+    let answer = answer.expect("a denial");
+    let output = answer["hookSpecificOutput"].as_object().unwrap();
+    assert_eq!(
+        output.keys().collect::<Vec<_>>(),
+        [
+            "hookEventName",
+            "permissionDecision",
+            "permissionDecisionReason"
+        ],
+        "{answer}"
+    );
+    assert_eq!(output["hookEventName"], "PreToolUse");
+    assert_eq!(output["permissionDecision"], "deny");
+    output["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// The context a note adds, after checking that it makes no permission decision.
 fn note(answer: Option<Value>) -> String {
     let answer = answer.expect("a note");
@@ -2994,21 +3018,28 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
                 )
             );
             assert_eq!(
-                note(dir.ask(
-                    client,
-                    gateway,
-                    "third-party",
-                    "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count) | head(3)"
-                )),
+                denial(dir.ask(client, gateway, "third-party", SORT_HEAD)),
                 format!(
-                    "{NOTE_HEADING}\n- CQL_SORT_HEAD at line 1, column 70: head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
+                    "{DENY_HEADING}\n- CQL_SORT_HEAD at line 1, column 70: head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
                 )
             );
             assert_eq!(
-                note(dir.ask(client, gateway, "third-party", "#type=synthetic | limit 20")),
+                denial(dir.ask(client, gateway, "third-party", "#type=synthetic | limit 20")),
                 format!(
-                    "{NOTE_HEADING}\n- CQL_BARE_COMMAND_WORD: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
+                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
                 )
+            );
+            // A query that accepts its warning runs unremarked.
+            assert_eq!(
+                dir.ask(
+                    client,
+                    gateway,
+                    "third-party",
+                    &format!(
+                        "{SORT_HEAD}\n// cqlmatic accept CQL_SORT_HEAD: any three of the top groups will do"
+                    )
+                ),
+                None
             );
             for informational_only in [
                 "#type=synthetic | head(5)",
@@ -3027,7 +3058,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
 }
 
 #[test]
-fn guard_never_blocks_and_lists_errors_first() {
+fn guard_lets_rejected_queries_run_and_lists_errors_first() {
     let dir = Temp::new();
     // Check expects the platform to reject these queries; each still runs, with check's errors.
     for (code, query) in [
@@ -3076,7 +3107,7 @@ fn guard_never_blocks_and_lists_errors_first() {
         context.starts_with(&format!("{NOTE_HEADING}\n- CQL_UNSUPPORTED_SYNTAX ")),
         "{context}"
     );
-    // Queries the platform runs pass silently or with a note.
+    // Queries the platform runs pass silently or with a note, unless a blocking warning stops them.
     for (query, code) in [
         ("#type=synthetic | xml:prettyPrint()", None),
         ("#type=synthetic | time:dayOfWeek()", None),
@@ -3093,10 +3124,10 @@ fn guard_never_blocks_and_lists_errors_first() {
         match code {
             None => assert_eq!(answer, None, "{query}"),
             Some(code) => {
-                let context = note(answer);
+                let reason = denial(answer);
                 assert!(
-                    context.starts_with(&format!("{NOTE_HEADING}\n- {code} ")),
-                    "{context}"
+                    reason.starts_with(&format!("{DENY_HEADING}\n- {code} ")),
+                    "{reason}"
                 );
             }
         }
@@ -3213,8 +3244,8 @@ fn guard_uses_the_map_only_for_its_own_view_and_writes_nothing() {
     map_at(&dir.state());
     let before = snapshot(&dir.0);
     let unmapped = "#type=unmapped_type | count()";
-    let context = note(dir.ask("claude-code", false, "third-party", unmapped));
-    assert!(context.contains("- CQL_UNMAPPED_SOURCE: "), "{context}");
+    let reason = denial(dir.ask("claude-code", false, "third-party", unmapped));
+    assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
     // The map belongs to the view third-party; a search of another view, or of search-all when
     // the call names no repository, is checked without it.
     assert_eq!(dir.ask("codex", false, "other-view", unmapped), None);
@@ -3277,6 +3308,75 @@ fn guard_answers_in_ascii_within_the_client_limits() {
         .and_then(|rest| rest.strip_suffix(" more. Run cqlmatic check on the query to see all."))
         .unwrap();
     assert!(left_out.parse::<usize>().unwrap() > 0, "{context}");
+}
+
+/// The search a probe asks for, as Claude Code or Codex reports it before the call.
+fn pre_probe(client: &str, probe: &Value) -> Value {
+    let mut payload = pre_search(client, false, "", "");
+    let tool = payload["tool_name"]
+        .as_str()
+        .unwrap()
+        .replace("falcon_search_ngsiem", probe["tool"].as_str().unwrap());
+    payload["tool_name"] = json!(tool);
+    payload["tool_input"] = probe["arguments"].clone();
+    payload
+}
+
+#[test]
+fn guard_never_denies_an_outstanding_discovery_probe() {
+    let home = Temp::new();
+    let first = home.probing();
+    // An older active map lacks the sources the run is measuring.
+    map_at(&home.state());
+    let probe = &first["probe"];
+    let mut moved = probe.clone();
+    moved["arguments"]["start"] = json!("2026-01-01T00:00:01Z");
+    for client in ["claude-code", "codex"] {
+        let payload = pre_probe(client, probe);
+        assert_eq!(home.guard(client, payload.to_string().as_bytes()), None);
+        // The same query outside the probe's exact arguments is an ordinary search.
+        let reason = denial(home.guard(client, pre_probe(client, &moved).to_string().as_bytes()));
+        assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
+    }
+}
+
+#[test]
+fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
+    let dir = Temp::new();
+    let accept = "// cqlmatic accept CQL_SORT_HEAD: any three of the top groups will do";
+    for client in ["claude-code", "codex"] {
+        // Fixed, or accepted with a reason: the search runs unremarked.
+        for query in [
+            "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count, limit=3)"
+                .to_owned(),
+            format!("{SORT_HEAD} {accept}"),
+        ] {
+            assert_eq!(
+                dir.ask(client, false, "third-party", &query),
+                None,
+                "{query}"
+            );
+        }
+        // A rubber-stamp reason, or an accept quoted inside a string, answers nothing.
+        for (query, codes) in [
+            (
+                format!("{SORT_HEAD}\n// cqlmatic accept CQL_SORT_HEAD: ok"),
+                vec!["CQL_SORT_HEAD", "CQL_UNUSED_ACCEPT"],
+            ),
+            (
+                format!("#type=synthetic | x := \"{accept}\" | {}", &SORT_HEAD[18..]),
+                vec!["CQL_SORT_HEAD"],
+            ),
+        ] {
+            let reason = denial(dir.ask(client, false, "third-party", &query));
+            let listed: Vec<_> = reason
+                .lines()
+                .skip(1)
+                .map(|line| line[2..].split([' ', ':']).next().unwrap())
+                .collect();
+            assert_eq!(listed, codes, "{reason}");
+        }
+    }
 }
 
 fn settings_file(home: &Path, client: &str) -> PathBuf {

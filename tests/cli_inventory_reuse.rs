@@ -1146,7 +1146,7 @@ fn ordinary_family_mismatch_keeps_missing_field_warning_exit() {
         "#repo=sample #event_simpleName=FileEvent | never_seen=* | count()",
     ]);
     assert_eq!(exit, 1, "{result}");
-    assert_eq!(result["outcome"], "ready");
+    assert_eq!(result["outcome"], "needs-fix");
     assert!(diagnostic(&result, "CQL_UNMAPPED_FIELD", "warning"));
 }
 

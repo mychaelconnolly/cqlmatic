@@ -853,9 +853,14 @@ fn check_and_generate_change_only_a_matching_prerequisite_to_a_dated_notice() {
         "array:union(items,as=out)|join(query={array:union(items,as=out)},field=host,view=other)",
     ] {
         let mixed = checked_with_capability(query, &run, context.clone(), TWO);
+        let blocking = mixed.diagnostics.iter().any(app::is_unanswered_blocking);
         assert_eq!(
             mixed.outcome,
-            Outcome::Ready,
+            if blocking {
+                Outcome::NeedsFix
+            } else {
+                Outcome::Ready
+            },
             "{query}: {:?}",
             mixed.diagnostics
         );

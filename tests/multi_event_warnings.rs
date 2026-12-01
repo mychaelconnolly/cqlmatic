@@ -19,16 +19,25 @@ fn check(query: &str) -> Analysis {
     check_with(query, false)
 }
 
-/// The check result of a query that must be ready, so that a missing warning is not an invalid query.
+/// The check result of a query that must be accepted, so that a missing warning is not an
+/// invalid query. It needs a fix exactly while a blocking warning is unanswered.
 fn ready(query: &str) -> Analysis {
     let result = check(query);
     assert_eq!(
         result.outcome,
-        Outcome::Ready,
+        accepted_outcome(&result),
         "{query}: {:?}",
         result.diagnostics
     );
     result
+}
+
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
 }
 
 fn messages_with_severity<'a>(
@@ -286,7 +295,12 @@ fn generate(plan: serde_json::Value) -> Analysis {
         .unwrap(),
         None,
     );
-    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.outcome,
+        accepted_outcome(&result),
+        "{:?}",
+        result.diagnostics
+    );
     result
 }
 

@@ -12,6 +12,15 @@ fn check(query: &str) -> Analysis {
     )
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 const NOTES: [&str; 6] = [
     "CQL_TAG_FILTER_ORDER",
     "CQL_FILTER_AFTER_TRANSFORM",
@@ -24,7 +33,11 @@ const NOTES: [&str; 6] = [
 /// The performance notes a query receives, each of which must be informational.
 fn notes(query: &str) -> Vec<String> {
     let result = check(query);
-    assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    assert_eq!(
+        result.outcome,
+        accepted_outcome(&result),
+        "{query}: {result:?}"
+    );
     result
         .diagnostics
         .into_iter()

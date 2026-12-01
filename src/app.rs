@@ -96,15 +96,9 @@ pub fn generate_with_evidence(
             return result;
         }
     };
-    finish(
-        result,
-        &parsed,
-        &query,
-        &request.context,
-        pack,
-        evidence,
-        true,
-    )
+    let result = finish(result, &parsed, &query, &request.context, pack, evidence);
+    // A typed plan carries no comments, so nothing in a generated query accepts a warning.
+    settle(result, &query, &[], true)
 }
 pub fn check(request: CheckRequest, pack: Option<&Pack>) -> Analysis {
     check_with_evidence(request, pack, None)
@@ -129,14 +123,18 @@ pub fn check_with_evidence(
     }
     result.diagnostics.clear();
     result.interpretation.path = "check".into();
-    match language::parser::parse(&request.query) {
-        Ok(parsed) => finish(
-            result,
-            &parsed,
+    match language::parser::parse_with_line_comments(&request.query) {
+        Ok((parsed, line_comments)) => settle(
+            finish(
+                result,
+                &parsed,
+                &request.query,
+                &request.context,
+                pack,
+                evidence,
+            ),
             &request.query,
-            &request.context,
-            pack,
-            evidence,
+            &line_comments,
             false,
         ),
         Err(e) => {
@@ -507,6 +505,169 @@ fn is_builtin_field(field: &str) -> bool {
     )
 }
 
+/// Warnings that name a specific defect in the query, or a source or field the map has no
+/// evidence for. Each one leaves the outcome `needs-fix` until the query is fixed or a
+/// `// cqlmatic accept CODE: reason` comment in it accepts that code.
+pub const BLOCKING_DEFECT_CODES: &[&str] = &[
+    "CQL_DROPPED_FIELD",
+    "CQL_UNEXPORTED_FIELD",
+    "CQL_SORT_HEAD",
+    "CQL_TAIL_WITHOUT_TIMESTAMP",
+    "CQL_JOIN_MAX",
+    "CQL_MATCH_NROWS",
+    "CQL_CORRELATION_SEQUENCE_BY",
+    "CQL_TIME_BUCKET_SERIES_LIMIT",
+    "CQL_ALIAS_COLLISION",
+    "CQL_REGEX_PATH_ESCAPE",
+    "CQL_STRING_ESCAPE_CONTROL",
+    "CQL_NEGATION_NO_EFFECT",
+    "CQL_SOURCE_DISCARDS_INPUT",
+    "CQL_SYNTHETIC_FIELD_BEFORE_PARSE",
+    "CQL_SQL_STATEMENT",
+    "CQL_FIELD_EXISTS_TEXT",
+    "CQL_FILTER_GLUED_TEXT",
+    "CQL_REGEX_TAIL",
+    "CQL_BARE_FUNCTION_NAME",
+    "CQL_BARE_COMMAND_WORD",
+    "CQL_EMPTY_STAGE",
+    "CQL_UNMAPPED_FIELD",
+    "CQL_UNMAPPED_SOURCE",
+    UNUSED_ACCEPT,
+];
+const UNUSED_ACCEPT: &str = "CQL_UNUSED_ACCEPT";
+const MIN_ACCEPT_REASON: usize = 8;
+
+/// Whether `diagnostic` is a blocking warning that the query has neither fixed nor accepted.
+pub fn is_unanswered_blocking(diagnostic: &Diagnostic) -> bool {
+    diagnostic.severity == Severity::Warning
+        && BLOCKING_DEFECT_CODES.contains(&diagnostic.code.as_str())
+}
+
+/// Applies the query's `// cqlmatic accept CODE: reason` comments to its blocking warnings: an
+/// accepted warning becomes informational, and a comment that accepts nothing is reported.
+fn answer_blocking_warnings(
+    diagnostics: &mut Vec<Diagnostic>,
+    query: &str,
+    line_comments: &[std::ops::Range<usize>],
+) {
+    struct Accept<'a> {
+        code: &'a str,
+        reason: &'a str,
+        span: Span,
+        used: bool,
+    }
+    // The text after a leading `word`, in any case, when `word` ends at one of `ends`.
+    fn after<'a>(text: &'a str, word: &str, ends: &str) -> Option<&'a str> {
+        let head = text.get(..word.len())?;
+        let rest = &text[word.len()..];
+        (head.eq_ignore_ascii_case(word)
+            && rest
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ends.contains(c)))
+        .then_some(rest)
+    }
+    let mut accepts: Vec<Accept> = Vec::new();
+    let mut unused = Vec::new();
+    for range in line_comments {
+        let text = query[range.clone()].trim_start_matches('/').trim();
+        let Some(rest) = after(text, "cqlmatic", "")
+            .and_then(|rest| after(rest.trim_start(), "accept", ":"))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let span = language::ast::span(query, range.start, range.end);
+        let problem = match rest.split_once(':') {
+            Some((code, reason))
+                if !code.trim().is_empty()
+                    && code
+                        .trim()
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                let (code, reason) = (code.trim(), reason.trim());
+                if code == UNUSED_ACCEPT || !BLOCKING_DEFECT_CODES.contains(&code) {
+                    Some(format!(
+                        "{code} is not a blocking warning code, so it cannot be accepted."
+                    ))
+                } else if reason.chars().filter(|c| !c.is_whitespace()).count() < MIN_ACCEPT_REASON
+                {
+                    Some(format!(
+                        "The reason for accepting {code} is too short; say why the query is right as written, in at least {MIN_ACCEPT_REASON} non-space characters."
+                    ))
+                } else if accepts.iter().any(|a| a.code == code) {
+                    Some(format!("This repeats an earlier accept for {code}."))
+                } else {
+                    accepts.push(Accept {
+                        code,
+                        reason,
+                        span,
+                        used: false,
+                    });
+                    continue;
+                }
+            }
+            _ => Some("Write it as // cqlmatic accept CODE: reason.".into()),
+        };
+        if let Some(problem) = problem {
+            unused.push((span, problem));
+        }
+    }
+    for diagnostic in diagnostics.iter_mut() {
+        if !is_unanswered_blocking(diagnostic) {
+            continue;
+        }
+        if let Some(accept) = accepts.iter_mut().find(|a| a.code == diagnostic.code) {
+            accept.used = true;
+            diagnostic.severity = Severity::Info;
+            diagnostic.message = format!(
+                "Accepted in the query ({}): {}",
+                accept.reason, diagnostic.message
+            );
+        }
+    }
+    unused.extend(accepts.into_iter().filter(|a| !a.used).map(|a| {
+        (
+            a.span,
+            format!(
+                "No {} warning applies to this query, so there is nothing to accept.",
+                a.code
+            ),
+        )
+    }));
+    for (span, problem) in unused {
+        let mut diagnostic = Diagnostic::warning(
+            UNUSED_ACCEPT,
+            format!("{problem} Remove or fix this cqlmatic accept comment."),
+        );
+        diagnostic.span = Some(Box::new(span));
+        diagnostics.push(diagnostic);
+    }
+}
+
+/// Answers blocking warnings from the query's accept comments, turns a result that would be
+/// ready into `needs-fix` while one remains, and emits generated CQL only when ready.
+fn settle(
+    mut result: Analysis,
+    query: &str,
+    line_comments: &[std::ops::Range<usize>],
+    emit_query: bool,
+) -> Analysis {
+    answer_blocking_warnings(&mut result.diagnostics, query, line_comments);
+    if result.outcome == Outcome::Ready && result.diagnostics.iter().any(is_unanswered_blocking) {
+        result.outcome = Outcome::NeedsFix;
+        result.diagnostics.push(Diagnostic::error(
+            "CQL_ANSWER_REQUIRED",
+            "Fix each blocking warning above and check again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason naming that warning's code and why.",
+        ));
+    }
+    if result.outcome == Outcome::Ready && emit_query {
+        result.query = Some(query.into());
+    }
+    result
+}
+
 fn finish(
     mut result: Analysis,
     pipeline: &Pipeline,
@@ -514,7 +675,6 @@ fn finish(
     context: &Context,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    emit_query: bool,
 ) -> Analysis {
     let report = language::validate::validate(pipeline, query);
     result.validation.status = report.status.clone();
@@ -615,9 +775,6 @@ fn finish(
         }
     }
     result.diagnostics.extend(unmapped);
-    if result.outcome == Outcome::Ready && emit_query {
-        result.query = Some(query.into());
-    }
     result
 }
 
@@ -3498,8 +3655,13 @@ fn ground(
             let read = map_path(&r.field, r.field.starts_with('#'));
             let mut unlisted = Vec::new();
             let mut absent = BTreeMap::<Option<String>, Vec<_>>::new();
+            // A source the map lists no fields for, as in a sources-only map, has no field
+            // evidence to compare against.
             let has_field = selected.iter().any(|s| {
-                match map_gap(records.get(&s.id).into_iter().flatten(), &read) {
+                let Some(fields) = records.get(&s.id) else {
+                    return true;
+                };
+                match map_gap(fields.iter(), &read) {
                     Some(MapGap::Unlisted) => unlisted.push(*s),
                     Some(MapGap::NotObserved(window)) => absent.entry(window).or_default().push(*s),
                     None => return true,

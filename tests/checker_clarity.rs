@@ -13,9 +13,15 @@ fn check(query: &str) -> cqlmatic::contracts::Analysis {
         },
         None,
     );
+    // Accepted, and needs-fix exactly while a blocking warning is unanswered.
+    let blocking = result.diagnostics.iter().any(app::is_unanswered_blocking);
     assert_eq!(
         result.outcome,
-        Outcome::Ready,
+        if blocking {
+            Outcome::NeedsFix
+        } else {
+            Outcome::Ready
+        },
         "{query}: {:?}",
         result.diagnostics
     );

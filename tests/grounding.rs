@@ -391,9 +391,21 @@ fn source_selector_built_in_does_not_ground_unobserved_deployment_fields() {
         }
         let mut ordinary = request.clone();
         ordinary.context.require_observed = false;
-        let query = app::generate(ordinary, Some(&pack)).query.unwrap();
+        // The unmapped repository is a blocking warning, so ordinary generation withholds the
+        // query; its plan still renders the query to check strictly.
+        let ordinary = app::generate(ordinary, Some(&pack));
+        assert_eq!(
+            ordinary.outcome,
+            Outcome::NeedsFix,
+            "{:?}",
+            ordinary.diagnostics
+        );
+        assert_eq!(ordinary.query, None);
+        let query = cqlmatic::language::plan::lower(ordinary.interpretation.plan.as_ref().unwrap())
+            .unwrap()
+            .render();
         let generated = app::generate(request, Some(&pack));
-        assert_eq!(generated.query.is_none(), deployment_field);
+        assert_eq!(generated.query, None);
         let checked = app::check(
             CheckRequest {
                 schema_version: 1,
@@ -412,11 +424,12 @@ fn source_selector_built_in_does_not_ground_unobserved_deployment_fields() {
                 result.grounding.basis["absent-example:*:#repo"],
                 "language-built-in"
             );
+            // Missing context outranks the unmapped repository's blocking warning.
             if deployment_field {
                 assert_eq!(result.outcome, Outcome::NeedsContext);
                 assert_eq!(result.grounding.missing, ["absent-example:*:user"]);
             } else {
-                assert_eq!(result.outcome, Outcome::Ready);
+                assert_eq!(result.outcome, Outcome::NeedsFix);
                 assert!(result.grounding.missing.is_empty());
             }
         }
@@ -715,7 +728,11 @@ fn lenient_grounding_warns_only_for_what_the_map_lacks() {
         );
         assert_eq!(
             result.outcome,
-            Outcome::Ready,
+            if expected.is_some() {
+                Outcome::NeedsFix
+            } else {
+                Outcome::Ready
+            },
             "{query}: {:?}",
             result.diagnostics
         );
@@ -832,7 +849,12 @@ fn unmapped_fields_are_one_warning_after_the_query_diagnostics() {
         },
         Some(&pack(data())),
     );
-    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        result.diagnostics
+    );
     let positions: Vec<_> = result
         .diagnostics
         .iter()
@@ -840,13 +862,18 @@ fn unmapped_fields_are_one_warning_after_the_query_diagnostics() {
         .filter(|(_, d)| d.code == "CQL_UNMAPPED_FIELD")
         .map(|(index, _)| index)
         .collect();
+    // The unanswered warning is followed only by the error that asks for its answer.
     assert_eq!(
         positions,
-        [result.diagnostics.len() - 1],
+        [result.diagnostics.len() - 2],
         "{:?}",
         result.diagnostics
     );
-    let warning = result.diagnostics.last().unwrap();
+    assert_eq!(
+        result.diagnostics.last().unwrap().code,
+        "CQL_ANSWER_REQUIRED"
+    );
+    let warning = &result.diagnostics[result.diagnostics.len() - 2];
     assert_eq!(warning.severity, Severity::Warning);
     assert!(
         warning.message.contains("ComputerName, UserName are"),

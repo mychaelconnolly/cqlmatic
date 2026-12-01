@@ -73,6 +73,12 @@ fn regex_class_tail(token: &str) -> bool {
 }
 
 pub fn parse(input: &str) -> Result<Pipeline> {
+    parse_with_line_comments(input).map(|(pipeline, _)| pipeline)
+}
+
+/// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
+/// trivia, in order. Text inside a string or regex literal is never one of them.
+pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
     if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
         return Err(Failure {
             diagnostic: Diagnostic::error(
@@ -98,7 +104,10 @@ pub fn parse(input: &str) -> Result<Pipeline> {
     })
 }
 
-fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
+fn parse_pipeline(
+    input: &str,
+    function_composition: bool,
+) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
     let mut p = Parser {
         input,
         pos: 0,
@@ -107,6 +116,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
         function_composition,
         advisories: vec![],
         last_or: false,
+        line_comments: Vec::new(),
     };
     let result = p.pipeline()?;
     if pipeline_depth(&result) > MAX_DEPTH {
@@ -116,7 +126,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Pipeline> {
     if p.pos != input.len() {
         return p.fail("Unconsumed CQL syntax.", true);
     }
-    Ok(result)
+    Ok((result, p.line_comments))
 }
 
 struct Parser<'a> {
@@ -127,6 +137,8 @@ struct Parser<'a> {
     function_composition: bool,
     advisories: Vec<Advisory>,
     last_or: bool,
+    /// Byte ranges of skipped `//` comments along the committed parse.
+    line_comments: Vec<std::ops::Range<usize>>,
 }
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
@@ -182,13 +194,28 @@ impl Parser<'_> {
     fn rest(&self) -> &str {
         &self.input[self.pos..]
     }
+    fn rewind(&mut self, pos: usize) {
+        self.pos = pos;
+        self.line_comments.retain(|range| range.start < pos);
+    }
+    fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_pos = self.pos;
+        let saved_comments = self.line_comments.len();
+        self.pos = pos;
+        let out = f(self);
+        self.pos = saved_pos;
+        self.line_comments.truncate(saved_comments);
+        out
+    }
     fn space(&mut self) {
         loop {
             while let Some(c) = self.rest().chars().next().filter(|c| c.is_whitespace()) {
                 self.pos += c.len_utf8();
             }
             if self.rest().starts_with("//") {
+                let start = self.pos;
                 self.pos += self.rest().find('\n').unwrap_or(self.rest().len());
+                self.line_comments.push(start..self.pos);
             } else if self.rest().starts_with("/*") {
                 if let Some(n) = self.rest()[2..].find("*/") {
                     self.pos += n + 4;
@@ -293,7 +320,7 @@ impl Parser<'_> {
                 if self.pos > before + 1 && self.rest().starts_with(']') {
                     self.pos += 1;
                 } else {
-                    self.pos = before;
+                    self.rewind(before);
                     break;
                 }
             } else {
@@ -308,7 +335,7 @@ impl Parser<'_> {
     }
     fn check_assignment_target(&mut self, start: usize, field: &str) -> Result<()> {
         if !self.input[start..].starts_with('"') && reserved_field_prefix(field) {
-            self.pos = start;
+            self.rewind(start);
             return self.fail(
                 "Quote assignment field names whose initial segment is NOT, AND or OR.",
                 true,
@@ -367,7 +394,7 @@ impl Parser<'_> {
             }
             return Ok(Step::Case(cases));
         }
-        self.pos = start;
+        self.rewind(start);
         if let Ok(name) = self.identifier() {
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
@@ -430,13 +457,13 @@ impl Parser<'_> {
                 && !self.input[start..].starts_with('"')
                 && self.eat("(")
             {
-                self.pos = start;
+                self.rewind(start);
                 let name = self.unquoted_identifier()?;
                 let call = self.call(name, start)?;
                 let end = self.pos;
                 let composition =
                     self.function_composition && (self.keyword("AND") || self.keyword("OR"));
-                self.pos = end;
+                self.rewind(end);
                 if composition {
                     return self.nested(|p| {
                         let first = p.or_tail(Filter::Call(call))?;
@@ -446,7 +473,7 @@ impl Parser<'_> {
                 return Ok(Step::Call(call));
             }
         }
-        self.pos = start;
+        self.rewind(start);
         if self.eat("[") {
             let mut args = Vec::new();
             if !self.eat("]") {
@@ -466,7 +493,7 @@ impl Parser<'_> {
                 }],
             )));
         }
-        self.pos = start;
+        self.rewind(start);
         self.space();
         let first = self.pos;
         let filter = self.and()?;
@@ -569,10 +596,7 @@ impl Parser<'_> {
         else {
             return false;
         };
-        let stage_end = self.pos;
-        self.pos -= after_where.len();
-        let explicit_and = self.keyword("AND");
-        self.pos = stage_end;
+        let explicit_and = self.probe(self.pos - after_where.len(), |p| p.keyword("AND"));
         !explicit_and
     }
     fn bare_prefix_end(&self, start: usize, terms: &[&str]) -> Option<usize> {
@@ -587,9 +611,11 @@ impl Parser<'_> {
         Some(self.pos - rest.len())
     }
     fn trivia_ends_stage(&mut self, offset: usize) -> bool {
-        let end = std::mem::replace(&mut self.pos, offset);
-        self.space();
-        std::mem::replace(&mut self.pos, end) == end
+        let end = self.pos;
+        self.probe(offset, |p| {
+            p.space();
+            p.pos
+        }) == end
     }
     fn advise(&mut self, code: &'static str, message: impl Into<String>, informational: bool) {
         self.advisories.push(Advisory {
@@ -684,7 +710,7 @@ impl Parser<'_> {
                     });
                 }
             }
-            p.pos = start;
+            p.rewind(start);
             if p.keyword("true") {
                 return Ok(Filter::Bool(true));
             }
@@ -782,7 +808,7 @@ impl Parser<'_> {
         let operator_or_call = self.rest().starts_with(['=', '<', '>', '('])
             || self.rest().starts_with("!=")
             || self.keyword("like");
-        self.pos = end;
+        self.rewind(end);
         if !operator_or_call {
             self.advise(code, message, false);
         }
@@ -900,7 +926,7 @@ impl Parser<'_> {
             self.pos > name
         };
         let invocation = named && self.eat("(");
-        self.pos = start;
+        self.rewind(start);
         if invocation {
             self.fail(
                 "Saved-query and resource invocations require resolution outside this profile.",
@@ -923,15 +949,15 @@ impl Parser<'_> {
                     if let Ok(s) = p.identifier() {
                         if p.eat("=") {
                             if p.rest().starts_with('=') {
-                                p.pos = before;
+                                p.rewind(before);
                             } else {
                                 argname = Some(s);
                             }
                         } else {
-                            p.pos = before;
+                            p.rewind(before);
                         }
                     } else {
-                        p.pos = before;
+                        p.rewind(before);
                     }
                     let aggregate_argument = spec.is_some_and(|spec| {
                         argname
@@ -1008,7 +1034,7 @@ impl Parser<'_> {
         if self.input[start..end].contains('*') && self.rest().starts_with([',', ')']) {
             Some(self.input[start..end].into())
         } else {
-            self.pos = start;
+            self.rewind(start);
             None
         }
     }
@@ -1028,7 +1054,7 @@ impl Parser<'_> {
             }
         }
         if digits == 0 {
-            self.pos = start;
+            self.rewind(start);
             return None;
         }
         if self.rest().starts_with(['e', 'E']) {
@@ -1041,7 +1067,7 @@ impl Parser<'_> {
                 self.pos += 1;
             }
             if self.pos == exponent {
-                self.pos = start;
+                self.rewind(start);
                 return None;
             }
         }
@@ -1051,7 +1077,7 @@ impl Parser<'_> {
             .next()
             .is_some_and(|c| c.is_alphanumeric() || "_.[".contains(c))
         {
-            self.pos = start;
+            self.rewind(start);
             return None;
         }
         Some(Value::Number(self.input[start..self.pos].into()))
@@ -1126,7 +1152,7 @@ impl Parser<'_> {
                 false,
             );
         }
-        self.pos = start;
+        self.rewind(start);
         self.expression(0)
     }
     fn expression(&mut self, min: u8) -> Result<Value> {

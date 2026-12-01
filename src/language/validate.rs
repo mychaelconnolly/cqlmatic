@@ -440,7 +440,10 @@ impl Checker<'_> {
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
         if let Some(available) = available {
-            for field in reads.iter().filter(|field| !available.contains(*field)) {
+            for field in reads
+                .iter()
+                .filter(|field| !available.contains(*field) && !element_of(available, field))
+            {
                 self.dropped.insert(field.clone());
                 let message = if removed.contains(field) {
                     format!(
@@ -3415,6 +3418,28 @@ impl Checker<'_> {
             );
         }
     }
+}
+
+/// Whether `field` indexes an element of an array output named in `available`, such as
+/// `out[0]` after an aggregate that writes `out[]`.
+fn element_of(available: &BTreeSet<String>, field: &str) -> bool {
+    let mut logical = String::new();
+    let mut rest = field;
+    while let Some((head, tail)) = rest.split_once('[') {
+        logical.push_str(head);
+        logical.push('[');
+        rest = match tail.split_once(']') {
+            Some((index, after))
+                if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                logical.push(']');
+                after
+            }
+            _ => tail,
+        };
+    }
+    logical.push_str(rest);
+    logical != field && available.contains(&logical)
 }
 
 fn inline_writes(value: &Value, output: &str, initial: bool) -> bool {

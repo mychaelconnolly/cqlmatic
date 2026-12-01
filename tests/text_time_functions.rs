@@ -342,7 +342,15 @@ fn every_text_time_function_has_public_catalog_attribution() {
 
 #[test]
 fn filters_and_computations_preserve_nested_query_effect_boundaries() {
-    ready(check("!text:trim(user)"));
+    // Negating a transform does nothing, a blocking warning.
+    let negated = check("!text:trim(user)");
+    assert_eq!(negated.outcome, Outcome::NeedsFix, "{negated:?}");
+    assert!(
+        negated
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_NEGATION_NO_EFFECT")
+    );
     ready(check(
         r#"text:editDistance(target=user,reference="x",maxDistance=5,ignoreCase="true")"#,
     ));

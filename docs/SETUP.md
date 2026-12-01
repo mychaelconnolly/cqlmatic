@@ -220,15 +220,16 @@ cqlmatic env capture --client claude-code --server SERVER --install
 
 Use `--client codex` for Codex, and spell `SERVER` as in the [capture hook table](INVENTORY.md#scrappy-mode-capture-the-agents-searches). A verified setup for Claude Code, Codex or a Copilot client names this command, with the selected server name, in its next actions. The command writes two entries into the client's settings that run the same command: the capture hook after each search, and the guard before it. Codex asks you to review and trust the new hooks with `/hooks`.
 
-The guard checks the call's `query_string` and tells the agent what check found. It never stops a search: no answer makes a permission decision, so the client goes on with the call as it would without the hook, including its own approval of it.
+The guard checks the call's `query_string` and tells the agent what check found. It stops a search only when check's outcome is `needs-fix`, a [blocking warning](QUERY-REFERENCE.md#blocking-warnings) the query neither fixed nor accepted. It never stops the outstanding probe of a running discovery, even when the active map lacks the source or field the probe measures. Its other answers make no permission decision, so the client goes on with the call as it would without the hook, including its own approval of it.
 
 | Check finds | The agent sees |
 | --- | --- |
+| The query is `needs-fix` | The call is denied, with a reason that begins `CQLmatic check blocked this search:` and lists each unanswered blocking warning. Fix the query and search again, or, only when it is right as written, add `// cqlmatic accept CODE: reason` |
 | The query is `invalid` | A note that begins `CQLmatic check expects the search platform to reject this query, but did not block the search.` and lists check's errors, then its warnings |
 | Any other error or warning, such as a part of the query that check does not cover | A note that begins `CQLmatic check found the issues below and did not block this search. Wait for the tool result.` |
 | Nothing to report | Nothing |
 
-Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: MESSAGE` when check gives no position, without the query. Errors come before warnings. A note is kept within 200 lines and 8,000 characters. A longer note leaves out lines from the end, warnings before any error, and ends with `- and N more. Run cqlmatic check on the query to see all.`
+Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: MESSAGE` when check gives no position, without the query. Errors come before warnings. A note or a denial reason is kept within 200 lines and 8,000 characters. A longer note leaves out lines from the end, warnings before any error, and ends with `- and N more. Run cqlmatic check on the query to see all.`
 
 The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. Otherwise, or when the inventory cannot be read, it checks the query without a map, so map warnings drop out. It saves no query leads and writes no file.
 
