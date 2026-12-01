@@ -134,7 +134,12 @@ fn check_warns_on_sort_followed_by_head() {
         "sort(score, limit=300) | head()",
     ] {
         let result = check(query);
-        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{:?}",
+            result.diagnostics
+        );
         assert!(
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "CQL_SORT_HEAD" && diagnostic.severity == Severity::Warning

@@ -482,6 +482,7 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
                 match a.outcome {
                     Outcome::Ready => "accepted",
                     Outcome::NeedsContext => "needs context",
+                    Outcome::NeedsFix => "needs fix",
                     Outcome::Unsupported => "unsupported",
                     Outcome::Invalid => "invalid",
                     Outcome::Error => "error",

@@ -27,6 +27,15 @@ fn generate(plan: Value) -> Analysis {
     app::generate(request, None)
 }
 
+/// Ready, or needs-fix while a blocking warning is neither fixed nor accepted.
+fn accepted_outcome(result: &Analysis) -> Outcome {
+    if result.diagnostics.iter().any(app::is_unanswered_blocking) {
+        Outcome::NeedsFix
+    } else {
+        Outcome::Ready
+    }
+}
+
 #[test]
 fn string_array_values_do_not_become_input_fields() {
     for query in [
@@ -34,7 +43,7 @@ fn string_array_values_do_not_become_input_fields() {
         "array:contains(\"tags[]\",value=\"a\")",
     ] {
         let result = check(query, false);
-        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+        assert_eq!(result.outcome, accepted_outcome(&result), "{result:?}");
         assert!(
             result
                 .grounding
@@ -107,7 +116,11 @@ fn composite_sequences_inherit_order_and_enforce_child_cardinality() {
         "head(10)|stats([accumulate(sum(value)),count()])",
     ] {
         let result = check(query, false);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
     }
     for query in [
         "head(10)|groupBy(host,function={select([host])})",
@@ -180,7 +193,12 @@ fn lowercase_checks_mutations_in_every_include_mode() {
                 {"op":"call","function":"lowercase","args":args}
             ]}));
             for result in [raw, typed] {
-                assert_eq!(result.outcome, outcome, "{field} {mode:?}: {result:?}");
+                let expected = if outcome == Outcome::Ready {
+                    accepted_outcome(&result)
+                } else {
+                    outcome.clone()
+                };
+                assert_eq!(result.outcome, expected, "{field} {mode:?}: {result:?}");
                 assert_eq!(
                     result
                         .diagnostics
@@ -252,7 +270,11 @@ fn direct_assignment_rejects_a_second_output_alias() {
         "count(as=n)",
     ] {
         let result = check(query, false);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
     }
 }
 
@@ -295,7 +317,11 @@ fn assigned_aggregates_establish_single_row_bounds_in_sequence_and_reduce_childr
         let typed = generate(json!({"source":{},"steps":[{"op":"head","limit":10},
             {"op":"call","function":function,"args":args}]}));
         for result in [check(raw, false), typed] {
-            assert_eq!(result.outcome, Outcome::Ready, "{function}: {result:?}");
+            assert_eq!(
+                result.outcome,
+                accepted_outcome(&result),
+                "{function}: {result:?}"
+            );
         }
     }
     for query in [
@@ -303,7 +329,11 @@ fn assigned_aggregates_establish_single_row_bounds_in_sequence_and_reduce_childr
         "head(10)|accumulate({n:=count()|collect(n,multival=false)|head(1)})",
     ] {
         let result = check(query, false);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            accepted_outcome(&result),
+            "{query}: {result:?}"
+        );
     }
     for query in [
         "head(10)|accumulate({n:=count()|split(n)})",
@@ -390,7 +420,7 @@ fn sequence_stats_checks_descend_into_assigned_child_functions() {
                     if invalid {
                         Outcome::Invalid
                     } else {
-                        Outcome::Ready
+                        accepted_outcome(&result)
                     },
                     "{raw}: {result:?}"
                 );
@@ -423,7 +453,11 @@ fn sequence_stats_checks_use_the_canonical_function_name() {
                 .any(|d| d.code == "CQL_SEQUENCE_STATS")
         );
         let good = check(&format!("head(10)|stats([{sequence},count()])"), false);
-        assert_eq!(good.outcome, Outcome::Ready, "{sequence}: {good:?}");
+        assert_eq!(
+            good.outcome,
+            accepted_outcome(&good),
+            "{sequence}: {good:?}"
+        );
     }
     let result = generate(json!({"source":{},"steps":[{"op":"head","limit":10},
     {"op":"call","function":"stats","args":[{"value":{"kind":"array","items":[

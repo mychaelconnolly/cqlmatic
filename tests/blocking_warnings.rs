@@ -1,0 +1,448 @@
+use cqlmatic::{
+    app,
+    contracts::*,
+    environment::{Pack, PackData},
+};
+use serde_json::json;
+
+fn check_with(query: &str, pack: Option<&Pack>, require_observed: bool) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context {
+                require_observed,
+                ..Context::default()
+            },
+        },
+        pack,
+    )
+}
+
+fn check(query: &str) -> Analysis {
+    check_with(query, None, false)
+}
+
+/// A map with one source, `#type=synthetic`, that lists `user`.
+fn pack() -> Pack {
+    let source_id = cqlmatic::discovery::source_id(&Scope {
+        type_: Some("synthetic".into()),
+        ..Scope::default()
+    });
+    Pack::new(
+        EnvironmentId {
+            cloud: Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "synthetic-view".into(),
+        },
+        "2026-01-01T00:00:00Z".into(),
+        PackData {
+            sources: vec![
+                json!({"id": source_id, "kind": "source", "name": "synthetic",
+                "inventory_status": "observed-only", "selectors": {"type": "synthetic"},
+                "evidence": {"observed": true}, "provenance_ids": ["prov:synthetic"]}),
+            ],
+            fields: vec![
+                json!({"id": "env:field:synthetic:user", "source_id": source_id,
+                "path": "user", "data_type": "string", "is_tag": false,
+                "evidence_kind": "observed", "coverage": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]}),
+            ],
+            provenance: vec![json!({"id": "prov:synthetic", "source_type": "ngsiem-api",
+                "canonical_source": "Synthetic measurement",
+                "retrieved_at": "2026-01-01T00:00:00Z", "redaction_status": "none",
+                "coverage_status": "complete"})],
+            ..PackData::default()
+        },
+    )
+    .unwrap()
+}
+
+/// One query with each blocking warning, and the same query fixed. The last two need the map.
+const CASES: &[(&str, &str, &str)] = &[
+    (
+        "CQL_DROPPED_FIELD",
+        "kind=a | select([user]) | host=*",
+        "kind=a | select([user, host]) | host=*",
+    ),
+    (
+        "CQL_UNEXPORTED_FIELD",
+        "correlate(first: { kind=a }, second: { kind=b | select([@timestamp]) | user <=> first.user }, within=5m)",
+        "correlate(first: { kind=a }, second: { kind=b | select([@timestamp, user]) | user <=> first.user }, within=5m)",
+    ),
+    (
+        "CQL_SORT_HEAD",
+        "kind=a | sort(score) | head(3)",
+        "kind=a | sort(score, limit=3)",
+    ),
+    (
+        "CQL_TAIL_WITHOUT_TIMESTAMP",
+        "kind=a | select([user]) | tail(5)",
+        "kind=a | select([user, @timestamp]) | tail(5)",
+    ),
+    (
+        "CQL_JOIN_MAX",
+        "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | test(conn_ts >= dns_ts)",
+        "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts], max=10) | test(conn_ts >= dns_ts)",
+    ),
+    (
+        "CQL_MATCH_NROWS",
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at]) | test(seen_at >= @timestamp)"#,
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], nrows=10) | test(seen_at >= @timestamp)"#,
+    ),
+    (
+        "CQL_CORRELATION_SEQUENCE_BY",
+        "correlate(first: { kind=a } include: [user], second: { kind=b | user <=> first.user }, sequence=true, sequenceBy=user, within=5m)",
+        "correlate(first: { kind=a } include: [user], second: { kind=b | user <=> first.user }, sequence=true, within=5m)",
+    ),
+    (
+        "CQL_TIME_BUCKET_SERIES_LIMIT",
+        "kind=conn | timeChart(series=src, span=1h, function=count())",
+        "kind=conn | timeChart(series=src, span=1h, limit=500, function=count())",
+    ),
+    (
+        "CQL_ALIAS_COLLISION",
+        "stats([count(as=n), sum(points, as=n)])",
+        "stats([count(as=n), sum(points, as=total)])",
+    ),
+    (
+        "CQL_REGEX_PATH_ESCAPE",
+        r"ImageFileName=/C:\Windows\system32/",
+        r"ImageFileName=/C:\\Windows\\system32/",
+    ),
+    (
+        "CQL_STRING_ESCAPE_CONTROL",
+        r#"path="C:\temp""#,
+        r#"path="C:\\temp""#,
+    ),
+    ("CQL_NEGATION_NO_EFFECT", "!lower(user)", "lower(user)"),
+    (
+        "CQL_SOURCE_DISCARDS_INPUT",
+        r#"kind=a | createEvents(["x=1"])"#,
+        r#"createEvents(["x=1"])"#,
+    ),
+    (
+        "CQL_SYNTHETIC_FIELD_BEFORE_PARSE",
+        r#"createEvents(["user=a"]) | user=a"#,
+        r#"createEvents(["user=a"]) | kvParse() | user=a"#,
+    ),
+    (
+        "CQL_SQL_STATEMENT",
+        "SELECT user FROM demo",
+        "select([user])",
+    ),
+    (
+        "CQL_FIELD_EXISTS_TEXT",
+        "source=demo | user.name exists",
+        "source=demo | user.name=*",
+    ),
+    (
+        "CQL_FILTER_GLUED_TEXT",
+        r#"UserName="admin"i"#,
+        r#"UserName="admin" i"#,
+    ),
+    (
+        "CQL_REGEX_TAIL",
+        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#,
+        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded\/[a-z]+/i"#,
+    ),
+    (
+        "CQL_BARE_FUNCTION_NAME",
+        "kind=a | count",
+        "kind=a | count()",
+    ),
+    (
+        "CQL_BARE_COMMAND_WORD",
+        "kind=a | limit 20",
+        "kind=a | head(20)",
+    ),
+    ("CQL_EMPTY_STAGE", "| x=1 |", "x=1"),
+    (
+        "CQL_UNMAPPED_FIELD",
+        "#type=synthetic | made_up=*",
+        "#type=synthetic | user=*",
+    ),
+    (
+        "CQL_UNMAPPED_SOURCE",
+        "#type=unmapped | count()",
+        "#type=synthetic | count()",
+    ),
+];
+
+fn checked(code: &str, query: &str) -> Analysis {
+    let mapped = code.starts_with("CQL_UNMAPPED_").then(pack);
+    check_with(query, mapped.as_ref(), false)
+}
+
+fn warning_codes(result: &Analysis) -> Vec<&str> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .map(|d| d.code.as_str())
+        .collect()
+}
+
+#[test]
+fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
+    let covered: Vec<_> = CASES.iter().map(|(code, _, _)| *code).collect();
+    let expected: Vec<_> = app::BLOCKING_DEFECT_CODES
+        .iter()
+        .copied()
+        .filter(|code| *code != "CQL_UNUSED_ACCEPT")
+        .collect();
+    assert_eq!(covered, expected);
+    for (code, bad, fixed) in CASES {
+        let result = checked(code, bad);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{bad}: {result:?}");
+        assert!(warning_codes(&result).contains(code), "{bad}: {result:?}");
+        let last = result.diagnostics.last().unwrap();
+        assert_eq!(
+            (last.code.as_str(), &last.severity),
+            ("CQL_ANSWER_REQUIRED", &Severity::Error),
+            "{bad}"
+        );
+        assert_eq!(result.exit_code(false), 1, "{bad}");
+
+        let result = checked(code, fixed);
+        assert_eq!(result.outcome, Outcome::Ready, "{fixed}: {result:?}");
+        assert_eq!(result.exit_code(true), 0, "{fixed}: {result:?}");
+
+        let reason = "intended exactly as written here";
+        let accepted = format!("{bad}\n// cqlmatic accept {code}: {reason}");
+        let result = checked(code, &accepted);
+        assert_eq!(result.outcome, Outcome::Ready, "{accepted}: {result:?}");
+        assert!(warning_codes(&result).is_empty(), "{accepted}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == *code
+                && d.severity == Severity::Info
+                && d.message
+                    .starts_with(&format!("Accepted in the query ({reason}): "))),
+            "{accepted}: {result:?}"
+        );
+        assert_eq!(result.exit_code(true), 0, "{accepted}");
+    }
+}
+
+#[test]
+fn generation_withholds_a_query_that_needs_a_fix() {
+    let generate = |type_: &str| {
+        app::generate(
+            serde_json::from_value(json!({"schema_version": 1, "input": {"mode": "plan",
+                "plan": {"source": {"type": type_}, "steps": [{"op": "count", "as": "_count"}]}}}))
+            .unwrap(),
+            Some(&pack()),
+        )
+    };
+    let result = generate("unmapped");
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert_eq!(result.query, None);
+    assert_eq!(result.exit_code(false), 1);
+    let result = generate("synthetic");
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert!(result.query.is_some());
+    assert_eq!(result.exit_code(false), 0);
+}
+
+const SORT_HEAD: &str = "kind=a | sort(score) | head(3)";
+
+/// The check of the sort-and-head query with `comment` on its own line.
+fn commented(comment: &str) -> Analysis {
+    check(&format!("{SORT_HEAD}\n{comment}"))
+}
+
+fn unused(result: &Analysis) -> Vec<&str> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_UNUSED_ACCEPT")
+        .inspect(|d| assert_eq!(d.severity, Severity::Warning))
+        .map(|d| d.message.as_str())
+        .collect()
+}
+
+#[test]
+fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
+    // Exactly eight non-space characters is enough; a different case still names the directive.
+    for comment in [
+        "// cqlmatic accept CQL_SORT_HEAD: abcd efgh",
+        "//   CQLmatic ACCEPT  CQL_SORT_HEAD :any three will do",
+    ] {
+        let result = commented(comment);
+        assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
+        assert!(unused(&result).is_empty());
+    }
+    for (comment, problem) in [
+        (
+            "// cqlmatic accept CQL_SORT_HEAD any three will do",
+            "Write it as // cqlmatic accept CODE: reason.",
+        ),
+        (
+            "// cqlmatic accept: any three will do",
+            "Write it as // cqlmatic accept CODE: reason.",
+        ),
+        (
+            "// cqlmatic accept cql_sort_head: any three will do",
+            "Write it as // cqlmatic accept CODE: reason.",
+        ),
+        (
+            "// cqlmatic accept CQL_SORT_HEAD: ok fine",
+            "The reason for accepting CQL_SORT_HEAD is too short",
+        ),
+        (
+            "// cqlmatic accept CQL_SORT_HEAD:",
+            "The reason for accepting CQL_SORT_HEAD is too short",
+        ),
+        (
+            "// cqlmatic accept CQL_ARRAY_OUTPUT_REUSE: any three will do",
+            "CQL_ARRAY_OUTPUT_REUSE is not a blocking warning code",
+        ),
+        (
+            "// cqlmatic accept CQL_MADE_UP: any three will do",
+            "CQL_MADE_UP is not a blocking warning code",
+        ),
+        (
+            "// cqlmatic accept CQL_UNUSED_ACCEPT: any three will do",
+            "CQL_UNUSED_ACCEPT is not a blocking warning code",
+        ),
+    ] {
+        let result = commented(comment);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{comment}: {result:?}");
+        assert!(
+            warning_codes(&result).contains(&"CQL_SORT_HEAD"),
+            "{comment}"
+        );
+        let messages = unused(&result);
+        assert_eq!(messages.len(), 1, "{comment}: {result:?}");
+        assert!(
+            messages[0].starts_with(problem),
+            "{comment}: {}",
+            messages[0]
+        );
+        assert!(messages[0].ends_with("Remove or fix this cqlmatic accept comment."));
+        let span = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNUSED_ACCEPT")
+            .and_then(|d| d.span.as_deref())
+            .unwrap();
+        assert_eq!((span.line, span.column), (2, 1), "{comment}");
+        assert_eq!(result.exit_code(false), 1);
+    }
+
+    // The first accept answers the warning; a second for the same code is reported.
+    let result = commented(
+        "// cqlmatic accept CQL_SORT_HEAD: any three will do\n// cqlmatic accept CQL_SORT_HEAD: said twice by mistake",
+    );
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert_eq!(warning_codes(&result), ["CQL_UNUSED_ACCEPT"]);
+    assert!(unused(&result)[0].starts_with("This repeats an earlier accept for CQL_SORT_HEAD."));
+
+    // An accept with no warning to answer is reported, even on an otherwise ready query.
+    let result = check("kind=a | count() // cqlmatic accept CQL_SORT_HEAD: any three will do");
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(unused(&result)[0].starts_with("No CQL_SORT_HEAD warning applies to this query"));
+
+    // Other comments, including ones that mention CQLmatic, are not directives.
+    for comment in [
+        "// cqlmatic checked this query",
+        "// accept CQL_SORT_HEAD: any three will do",
+        "// cqlmatic accepted CQL_SORT_HEAD: any three will do",
+    ] {
+        let result = check(&format!("kind=a | count()\n{comment}"));
+        assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
+    }
+}
+
+#[test]
+fn only_a_line_comment_can_accept_a_warning() {
+    let directive = "// cqlmatic accept CQL_SORT_HEAD: hidden inside a literal";
+    for query in [
+        format!(r#"kind=a | note := "{directive}" | sort(score) | head(3)"#),
+        format!(r#"kind=a | regex("{directive}", field=message) | sort(score) | head(3)"#),
+        format!("kind=a | sort(score) | head(3) /* {directive} */"),
+        format!("kind=a | sort(score) | head(3) /*\n{directive}\n*/"),
+        "kind=a foo//cqlmatic accept CQL_SORT_HEAD: intended exactly as written | sort(score) | head(3)".into(),
+        r#"kind=a x="a"foo//cqlmatic accept CQL_SORT_HEAD: intended glued literal | sort(score) | head(3)"#.into(),
+    ] {
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            warning_codes(&result).contains(&"CQL_SORT_HEAD"),
+            "{query}: {result:?}"
+        );
+    }
+    // A string cannot span lines, so a line break inside quotes cannot start a comment.
+    let split = format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)");
+    assert_eq!(check(&split).outcome, Outcome::Invalid);
+    // A line comment inside a subquery is still a comment of the query.
+    let nested =
+        format!("kind=a | join({{kind=b {directive}\n}}, field=k) | sort(score) | head(3)");
+    let result = check(&nested);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+}
+
+#[test]
+fn an_accept_cannot_answer_missing_context_or_a_rejected_query() {
+    let accept = "// cqlmatic accept CQL_UNMAPPED_SOURCE: a new source not mapped yet";
+    // Strict grounding still needs the missing field evidence.
+    let strict = check_with(
+        &format!("#type=unmapped | made_up=* | count()\n{accept}"),
+        Some(&pack()),
+        true,
+    );
+    assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+    assert!(!strict.grounding.missing.is_empty());
+    assert!(
+        strict
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_SOURCE" && d.severity == Severity::Info)
+    );
+    assert_eq!(strict.exit_code(false), 1);
+
+    let accept = "// cqlmatic accept CQL_SORT_HEAD: any three will do";
+    let invalid = check(&format!(
+        "kind=a | head(limit=0) | sort(score) | head(3)\n{accept}"
+    ));
+    assert_eq!(invalid.outcome, Outcome::Invalid, "{invalid:?}");
+    let unsupported = check(&format!("kind=a | count() = 5\n{accept}"));
+    assert_eq!(unsupported.outcome, Outcome::Unsupported, "{unsupported:?}");
+    for result in [&invalid, &unsupported] {
+        assert_eq!(result.exit_code(false), 1);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_ANSWER_REQUIRED")
+        );
+    }
+}
+
+#[test]
+fn caveat_warnings_keep_a_query_ready() {
+    for (query, code) in [
+        (
+            r#"array:eval("v[]",function={v:=v*v})"#,
+            "CQL_ARRAY_OUTPUT_REUSE",
+        ),
+        (
+            r#"correlate(A:{true},B:{true},sequence=true,within=1m,aggregation=[N:{count()} after:"B" before:"A"])"#,
+            "CQL_TIME_WINDOW_RUNTIME",
+        ),
+        (
+            "kind=a | percentile(k, percentiles=[50])",
+            "CQL_APPROXIMATE_PERCENTILE",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            warning_codes(&result).contains(&code),
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.exit_code(false), 0);
+        assert_eq!(result.exit_code(true), 1);
+    }
+}

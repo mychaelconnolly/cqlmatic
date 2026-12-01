@@ -219,7 +219,50 @@ fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
     if state.file_name().is_none() || state.is_dir() {
         return None;
     }
-    note(&crate::guard_check(query, Some(&state), repository)).map(answer)
+    let analysis = crate::guard_check(query, Some(&state), repository);
+    if analysis.outcome == Outcome::NeedsFix {
+        // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
+        if inventory_cli::load_existing(&state)
+            .ok()
+            .flatten()
+            .is_some_and(|saved| inventory_cli::run_awaiting(&saved, arguments).is_some())
+        {
+            return None;
+        }
+        return Some(deny(&analysis));
+    }
+    note(&analysis).map(answer)
+}
+
+fn listed(diagnostic: &Diagnostic) -> String {
+    let message = diagnostic.message.replace(['\r', '\n'], " ");
+    match &diagnostic.span {
+        Some(span) => format!(
+            "- {} at line {}, column {}: {message}",
+            diagnostic.code, span.line, span.column
+        ),
+        None => format!("- {}: {message}", diagnostic.code),
+    }
+}
+
+/// Stops a search whose query still has a blocking warning it neither fixed nor accepted.
+fn deny(analysis: &Analysis) -> String {
+    let lines = analysis
+        .diagnostics
+        .iter()
+        .filter(|d| app::is_unanswered_blocking(d))
+        .map(listed)
+        .collect();
+    let reason = fit(
+        "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason to it, naming that warning's code and why.",
+        lines,
+        (200, 8_000),
+    );
+    ascii_json(json!({"hookSpecificOutput": {
+        "hookEventName": GUARD_EVENT,
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}))
 }
 
 fn note(analysis: &Analysis) -> Option<String> {
@@ -234,16 +277,7 @@ fn note(analysis: &Analysis) -> Option<String> {
                 .iter()
                 .filter(move |d| d.severity == *severity)
         })
-        .map(|d| {
-            let message = d.message.replace(['\r', '\n'], " ");
-            match &d.span {
-                Some(span) => format!(
-                    "- {} at line {}, column {}: {message}",
-                    d.code, span.line, span.column
-                ),
-                None => format!("- {}: {message}", d.code),
-            }
-        })
+        .map(listed)
         .collect();
     if lines.is_empty() {
         return None;
@@ -258,8 +292,13 @@ fn note(analysis: &Analysis) -> Option<String> {
 
 fn answer(context: String) -> String {
     let output = json!({"hookEventName": GUARD_EVENT, "additionalContext": context});
+    ascii_json(json!({ "hookSpecificOutput": output }))
+}
+
+/// JSON text with every character outside ASCII written as a `\u` escape.
+fn ascii_json(value: Value) -> String {
     let mut text = String::new();
-    for c in json!({ "hookSpecificOutput": output }).to_string().chars() {
+    for c in value.to_string().chars() {
         if c.is_ascii() {
             text.push(c);
         } else {

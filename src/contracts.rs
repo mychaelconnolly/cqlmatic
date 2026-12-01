@@ -593,6 +593,7 @@ pub struct CheckRequest {
 pub enum Outcome {
     Ready,
     NeedsContext,
+    NeedsFix,
     Unsupported,
     Invalid,
     Error,

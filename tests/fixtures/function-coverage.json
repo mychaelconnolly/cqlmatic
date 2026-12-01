@@ -5011,7 +5011,7 @@
         "negated"
       ],
       "query": "!matchAsArray(\"synthetic.csv\", field=\"user\", nrows=1, asArray=\"matches[]\", strict=false)",
-      "outcome": "ready",
+      "outcome": "needs-fix",
       "typed": true,
       "diagnostic": "CQL_NEGATION_NO_EFFECT"
     },

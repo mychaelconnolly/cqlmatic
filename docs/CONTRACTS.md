@@ -77,16 +77,16 @@ CLI policy flags strengthen/enable the same request flags with logical OR. They 
 | --- | --- |
 | `schema_version` | Result contract version, currently `1`. |
 | `id` | Successfully decoded request's caller ID, otherwise null. |
-| `outcome` | `ready`, `needs-context`, `unsupported`, `invalid`, or `error`. |
+| `outcome` | `ready`, `needs-context`, `needs-fix`, `unsupported`, `invalid`, or `error`. |
 | `query` | Generated CQL only for ready generation; null on other outcomes and **all check results**. |
 | `validation` | Local language assessment; see below. |
 | `grounding` | Evidence and unresolved requirements; see below. |
 | `interpretation` | Selected input path, visible semantic plan, and assumptions. |
 | `diagnostics` | Ordered diagnostic objects; inspect severity and code, not just count. |
 
-`validation.status` is `accepted`, `rejected`, or `unknown`. `validation.profile_id` identifies the implemented profile; `validation.execution` is `not-run`. Accepted syntax plus unresolved grounding can yield `needs-context`: do not infer outcome from validation alone. `unsupported` is a coverage verdict, not a vendor-invalid verdict.
+`validation.status` is `accepted`, `rejected`, or `unknown`. `validation.profile_id` identifies the implemented profile; `validation.execution` is `not-run`. Accepted syntax plus unresolved grounding can yield `needs-context`: do not infer outcome from validation alone. A result that would otherwise be `ready` is `needs-fix` while a [blocking warning](QUERY-REFERENCE.md#blocking-warnings) is neither fixed nor accepted with `// cqlmatic accept CODE: reason`; its diagnostics end with the error `CQL_ANSWER_REQUIRED`. `needs-fix` never replaces another outcome. `unsupported` is a coverage verdict, not a vendor-invalid verdict.
 
-`grounding.pack_id` identifies the selected digest or is null. `basis` maps requirements to evidence explanations; preserve these explanations rather than treating them as a fixed vocabulary of machine enums. `missing`, `conflicting`, and `stale` list unresolved requirements. Applicable observed provenance, source selection, tag/data namespace, shape, and lineage matter. A source-only count can have no deployment field to ground; strict mode still requires a valid pack. Without strict grounding, `CQL_UNMAPPED_SOURCE` and `CQL_UNMAPPED_FIELD` warnings report a source selection that the selected pack does not hold, or a referenced field that it does not list as observed, documented or declared; `basis` keeps the per-field evidence. Field-pack grounding has no wall-clock freshness cutoff; optional capability observations have their separate 30-day expiry. See [grounding](ENVIRONMENT.md) and [limits](COVERAGE.md).
+`grounding.pack_id` identifies the selected digest or is null. `basis` maps requirements to evidence explanations; preserve these explanations rather than treating them as a fixed vocabulary of machine enums. `missing`, `conflicting`, and `stale` list unresolved requirements. Applicable observed provenance, source selection, tag/data namespace, shape, and lineage matter. A source-only count can have no deployment field to ground; strict mode still requires a valid pack. Without strict grounding, `CQL_UNMAPPED_SOURCE` and `CQL_UNMAPPED_FIELD` warnings report a source selection that the selected pack does not hold, or a referenced field that it does not list as observed, documented or declared; `basis` keeps the per-field evidence. Both are blocking warnings. Field-pack grounding has no wall-clock freshness cutoff; optional capability observations have their separate 30-day expiry. See [grounding](ENVIRONMENT.md) and [limits](COVERAGE.md).
 
 `interpretation.path` identifies `plan`, `recipe`, `english`, `check`, or an input-failure path. `plan` is the normalized semantic plan when available; `assumptions` is a string list. Its presence is not a substitute for caller review of analytic intent.
 
