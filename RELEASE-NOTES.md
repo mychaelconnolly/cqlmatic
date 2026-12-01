@@ -1,60 +1,55 @@
-# CQLmatic v0.1.14
+# CQLmatic v0.1.15
 
-Mapping an environment takes fewer searches, and a source with no events in the window no longer stops the sources that have them. Setup can use an MCP server that is already configured in your client. Inventory status says what is still open, several inventory actions fit in one command, and parser reviews survive a new parser capture. Many refusals now say what stopped the action and what to do next.
+CQLmatic now stops a query that carries a specific mistake, where it used to pass the query with a warning. A check that would have said `ready` says `needs-fix`, generation returns no query, and the search guard for Claude Code and Codex denies the search until the query is fixed or the warning is accepted in a comment. Discovery also records how a field's sampled values are written, such as an address with a port, so you can see that before you group or join. The checker catches more mistakes, and several inventory steps are easier to finish.
 
-## Discovery
+## Checking
 
-- **Fewer searches for fields.** Field discovery counts tag candidates in batches of at most 20 columns per source, replacing one search per tag. With the standard candidates and the default 20-field population cap, a Quick sources + fields source needs at least 4 searches and at most 21; it took at least 13 and up to 30. A window of 15 minutes or less takes one population search where it took two.
-- **Quiet sources.** A selected source with zero events in the discovery window costs only its volume search. The run measures and activates the sources that have events, leaves the quiet source's earlier records unchanged, and fails without activation only when every source is quiet. Status shows the zero and its window, and the source stays pending.
-- **Volume first.** Discovery measures every selected source's volume before any other search, then lists every source with events before any source's tag, kind, population or value searches.
-- **Refusals before anything is written.** `prepare-discovery` refuses a `max_queries` below the searches needed when every selected source has events and names that minimum. It also refuses a window that ends after the current time and a request with more than 100 sources. Search figures add `minimum_all_live` and `below_expected_high`, and Full discovery now has an upper figure.
-- **Saved results.** Saved search responses with MCP metadata or text annotations, JSON-RPC response wrappers, bare text blocks and a UTF-8 byte order mark are accepted, and the original bytes are kept as evidence. A result with a trace or job identifier is refused when an earlier attempt in the run already retained the same result.
-- **Failures explained.** The answer reply and later polls say why discovery failed and how to recover. Replies, polls and status report the search row ceiling.
+- **Blocking warnings.** Warnings that name a specific query mistake, such as `CQL_SORT_HEAD` or `CQL_DROPPED_FIELD`, or a source or field the selected map has no evidence for (`CQL_UNMAPPED_SOURCE`, `CQL_UNMAPPED_FIELD`), now block. A result that would be `ready` is `needs-fix`: `check` and `generate` exit `1` without `--fail-on-warning`, `generate` returns no query, and the diagnostics end with the error `CQL_ANSWER_REQUIRED`. Other warnings still leave a query `ready`. The [query reference](docs/QUERY-REFERENCE.md#blocking-warnings) lists the blocking codes.
+- **Accept a blocking warning when the query is right as written.** Add the line comment `// cqlmatic accept CODE: reason` to the checked query, naming one of the blocking codes. The reason needs at least 8 non-space characters, and one accept covers every warning with that code. The accepted warning becomes informational. A malformed comment, a reason that is too short, a code that does not block, a second accept for the same code, or an accept with no warning to answer is reported as `CQL_UNUSED_ACCEPT`, which also blocks. Typed plans carry no comments, so a generated query cannot accept a warning.
+- **New warnings.** `check` warns about SQL-shaped filters (`CQL_SQL_STATEMENT`), text attached to a quoted or regex comparison value (`CQL_FILTER_GLUED_TEXT`, `CQL_REGEX_TAIL`), and `user.name exists` written as a text search (`CQL_FIELD_EXISTS_TEXT`). `CQL_ALIAS_COLLISION` reports more than one grouping key or aggregate of one `stats()` or `groupBy()` call writing the same output name, as in `[n:=count(), n:=sum(points)]`. All five block.
+- **Fewer warnings on correct queries.** `default(field=...)` no longer reports `CQL_DROPPED_FIELD` for a field an earlier `select([...])` left out or a `drop` removed. An indexed read of an aggregate's array output, such as `out[0]` after `array:union(..., as=out)`, no longer reports it either. `CQL_UNMAPPED_FIELD` no longer compares a source the map lists no fields for.
+- **Notes that no longer fail a run.** `CQL_APPROXIMATE_TOP`, `CQL_SELECTOR_TIES`, `CQL_LAST_EVENT_ORDER`, `CQL_TEMPORAL_STREAM` and `CQL_ENRICHMENT_CAPABILITY` are informational, so `--fail-on-warning` no longer fails on them.
+- `series(memlimit=...)` accepts a decimal number with an optional B, KB or KiB unit in any letter case, such as `1kb` or `0.5KiB`.
 
-## Setup
+## Search guard
 
-- **Use the server you already have.** `setup` accepts `registration: {"mode":"host-managed"}` for Codex, VS Code Local, Claude Code and the Copilot clients, not only for `external`. Setup then uses the MCP server already configured in that client, runs no client command and changes nothing in its configuration. 0.1.13 refused this with `SETUP_REGISTRATION_MODE`.
-- **Client files with comments.** Setup reads client MCP files that contain comments or trailing commas, so VS Code Local no longer stops with `SETUP_NATIVE_CONFIG` when its server is already configured.
-- **Clearer mismatches.** `SETUP_DISCOVERY_BINDING` names the report field that does not match the selection, or the tool count, without repeating the supplied value.
-- **Capture hook offered.** A verified `setup` for Claude Code, Codex or a Copilot client names the command that installs the capture hook.
-- **Equivalent inputs.** Uppercase Falcon CIDs and console checksum suffixes are accepted, and explicit RFC 3339 search-window offsets are converted to UTC.
+- For Claude Code and Codex, the hook that checks each search before it runs now denies a search whose check outcome is `needs-fix`. The reason begins `CQLmatic check blocked this search:` and lists each unanswered blocking warning. The guard never denies the outstanding probe of a running discovery. Its other answers still make no permission decision.
+
+## Discovery and the map
+
+- **Value shapes.** Discovery records the written form of sampled values as `value_shapes` on each field, such as `bare_ip` or `ip_with_port` and `domain_user` or `text`. You can tell before grouping or joining whether a field holds an address with a port or a qualified account. Each source with events takes at most one extra search of up to 10 events projected onto up to 20 measured fields. The pack stores only structural tags, never the sampled values; as for every discovery search, the protected receipt and checkpoint keep the raw answer. With the standard candidates, Quick sources + fields can now take up to 22 searches per source and Full up to 211.
+- **`env inspect`** shows each returned field's `value_shapes`, including those from stored value samples and, when it reads the inventory, from saved and captured search observations. `--full` returns a view marked `enriched: true` with `source_pack_digest` when it adds hints, and the stored pack unchanged otherwise. With no file, `env inspect` reads the saved inventory's active pack, or the active pack of the inventory named by `--state FILE`.
+- **Quick discovery** gives normalized analyst fields such as `source.ip` and `user.name` priority over platform metadata when candidates exceed the 20-field population cap.
+- **After a knowledge revision change,** discovery can resume or recover when the same retained snapshots still reproduce its starting pack. A paused request keeps its original allowance.
 
 ## Inventory
 
-- **Status says what is open.** Full and summary status add `completion_detail` with the counts of expected sources whose reviews or measurements are not done and a `next_action`, the first listed step. Status and `reconcile` advise next steps in one shared order. Text status shows `census saved`, `captured`, `evidence review current` and `run complete, pack activated` where it showed `DONE` or `complete`; JSON values are unchanged.
-- **`reconcile` returns what it recorded:** `recorded` for a new evidence fingerprint and `already-current` when the saved one already matched.
-- **Full map completion.** `full_map_complete` also requires a search-all census below the 10,000-row ceiling. A Full inventory whose search-all censuses all reached the ceiling is no longer reported complete, and status says why.
-- **Several actions at once.** `env inventory` accepts a `batch` request of 1 to 32 `review-source`, `bind-parser`, `exclude-parser`, `parser-not-applicable`, `import-parsers` and `reconcile` actions under one writer lock. Either every item is saved or none is.
-- **Parser reviews are kept.** `import-parsers` and `fetch-parsers` no longer delete parser bindings, their line reviews or parser exclusions. 0.1.13 deleted each one whose exact reviewed bytes were missing from the new capture. A review now stays active, carries over to the same parser saved as other bytes, or is suspended until the same definition is saved again.
-- **Pack imports.** Imports can update matched records while preserving discovery scope, observation ordering and earlier snapshots. An import that would displace an unfinished discovery run reports how to finish or recover it and requires explicit acknowledgement. Destinations that resolve to an input snapshot, environment descriptor or legacy component path are refused.
-- **Pruning.** Historical inventory snapshots can be previewed and pruned while active evidence, run indices and saved proofs are retained.
-- **Clearer request errors.** Unknown action kinds and unexpected request fields are named, and a failed source selection lists the valid source IDs with their selectors.
+- **Finish a cancelled discovery in place.** The new `settle-cancelled-discovery` action settles a host-confirmed cancelled discovery attempt without leaving `env inventory`, and a full `next-probe` reply shows the report fields CQLmatic already holds as `cancellation_report`.
+- **Scout import.** `import-scout` accepts a request without `arguments` and uses the prepared scout's exact arguments. Given arguments are still checked.
+- **Brief replies.** `dispatch-refresh` and `dispatch-capability` refuse `--brief` with `INVENTORY_BRIEF_DISPATCH` before reserving anything, because a brief reply cannot carry the search arguments. Brief `prepare-scout`, `prepare-refresh` and `prepare-capabilities` replies now say what to do next.
+- **Refused results.** Delivering the same refused result file again for a discovery attempt reports its recorded reason without using another entry of the attempt's 16-entry rejection history, so a different result can still be recorded.
+- **Schema.** `cqlmatic --schema inventory` describes the protected host evidence, settlement and cancellation report files as `refresh_host_evidence`, `refresh_settlement` and `delegated_cancellation`. The examples include one synthetic file of each.
+- **Refresh and census.** The first refresh of a source compares its `@sourcetype` labels with those in the saved census and queues review for a new label. Importing a census from an earlier window keeps the counts from the latest window.
 
-## Capability checks
+## Saved searches and capture
 
-- `prepare-capabilities` refuses a `max_seconds` that does not exceed the host evidence's `max_search_seconds` and names the smallest value that can dispatch. 0.1.13 accepted such a run, and no later dispatch from it could pass.
-- `dispatch-capability` says which condition stopped it and what to do next, where 0.1.13 gave one message for all of them.
-- `submit-capability` records an attempt's terminal settlement after 21 unresolved reports. 0.1.13 refused that settlement, so the attempt stayed unresolved and blocked later inventory searches.
+- Saved-query observations and capture hooks accept searches that only filter events with `in`, `cidr`, `wildcard`, `text:contains`, `text:startsWith`, `text:endsWith` or a `regex` without captures, and that project with `table([...])`. Host metadata such as `@timestamp` returned beside a projection is ignored. Assignments, captures, aggregates and joins are still refused.
+- Saved-query and captured observations record value shapes for their positive fields. Observations saved by earlier releases replay unchanged.
 
-## Capture hook
+## Grounding and assessment
 
-- `env capture --install` updates recognized commands for the same client, server and state in place, keeps distinct custom matchers, removes repeated entries for the same matcher, and removes recognized commands with `--hooks none`.
-- The hook still prints nothing and exits 0. It counts its own failures in `tally.json` when the state file exists.
-- The hook no longer queues a new source for a search that names only the repository of a confirmed typed source.
-
-## Checking and grounding
-
-- Strict grounding uses the single field namespace at the query's exact repository and type scope when multiple namespaces match, and excludes positive pack evidence from event families that differ from the query's exact event-name literal.
-- Unmapped literal source warnings are kept when checking or generating with strict grounding.
-- A recent zero no longer hides presence that a whole-window count or a dataset or kind facet saw in the same run, so strict `check --require-observed` grounds those fields.
-- Offline checking, generation and assessment stay available while the default inventory is scouting before target confirmation.
-- Catalog knowledge and function contract lookups rank exact function names first.
+- Grounding recognizes direct writes to flat array elements and measured array members in saved packs. Strict event filters use saved observations only for a matching event family, and positive literal `in()` filters exclude evidence from disjoint families.
+- For a relaxed type filter, `check --require-observed` treats a mapped source whose `sourcetype` repeats its `type` the same as a source with no `sourcetype`.
+- `assess` distinguishes a hosted search rejected at start from a polling failure after the search started. It does not read a zero under a colliding output name as a zero count and reports `RESULT_QUERY_COVERAGE`.
 
 ## Upgrading
 
-- Finish, pause or settle an unfinished discovery run with the 0.1.13 executable before you upgrade. Discovery checkpoints prepared by 0.1.13 and earlier stay readable for status and completed evidence, but 0.1.14 cannot continue or pause them, and it refuses `prepare-discovery` while such a run is unfinished and not paused. Once the run is paused, 0.1.14 prepares a run for a different request, such as a new window; an identical request is refused so the paused run keeps its allowance. CQLmatic 0.1.14 can inspect discovery checkpoints in format 2 from 0.1.0–0.1.13 and in format 3 from 0.1.6–0.1.13.
-- Going back to 0.1.13 is not guaranteed. 0.1.13 and earlier cannot read a setup state that holds a `host-managed` selection for a named client, an inventory state that holds a suspended or carried parser review, an inventory state in which a discovery run recorded a source with no events, or an inventory state while a prepared scout plan is awaiting its reply. They may also refuse an inventory after a pack was imported onto an existing pack, after an update import or after snapshots were pruned. Keep a copy of your state before upgrading if you may need to go back.
-- 0.1.13 refuses a `batch` request with exit 2 and changes nothing. Before sending a batch to an executable you have not checked, confirm that `cqlmatic --schema inventory` offers the `batch` kind.
-- If your capture hooks name a version-specific executable path, re-run `cqlmatic env capture --client CLIENT --server SERVER --install` after moving to the new executable, with the same `--state` and `--program` you installed with.
+- **A query that passed can now stop.** A query that 0.1.14 reported `ready` is `needs-fix` in 0.1.15 and exits `1` when it carries a blocking warning, such as `CQL_SORT_HEAD`, or one of the new warnings that 0.1.14 did not report, such as `CQL_FIELD_EXISTS_TEXT`. A script or agent loop that reads exit `0` from `check` or `generate` as "nothing to fix" will stop on these queries. Fix the query, or add `// cqlmatic accept CODE: reason` when it is right as written. 0.1.14 ignores that comment, so a query that carries it still checks there.
+- **The search guard starts denying.** If the guard hook is installed for Claude Code or Codex, it denies a `needs-fix` search as soon as the hook runs the 0.1.15 executable. If your hooks name a version-specific executable path, re-run `cqlmatic env capture --client CLIENT --server SERVER --install` with the new executable after moving to it, with the same `--state` you installed with. If you installed with `--program`, pass a `--program` that runs the new executable.
+- **Finish, pause or settle an unfinished discovery run with the 0.1.14 executable before you upgrade.** Discovery checkpoints prepared by 0.1.14 and earlier stay readable for status and completed evidence, but 0.1.15 cannot continue or pause them, and it refuses `prepare-discovery` while such a run is unfinished and not paused. Once the run is paused, 0.1.15 prepares a run for a different request, such as a new window; an identical request is refused so the paused run keeps its allowance. CQLmatic 0.1.15 can inspect discovery checkpoints in format 2 from 0.1.0–0.1.14 and in format 3 from 0.1.6–0.1.14.
+- **Search limits.** A source with events can take one more search than in 0.1.14, for its value sample. Without `population_fields`, the fewest searches a request needs is unchanged, so a `max_queries` that 0.1.14 accepted is still accepted. A request whose `population_fields` name a data field needs one more search for each such source; `prepare-discovery` refuses a lower `max_queries` and names the new minimum. Read `minimum_all_live`, `expected_high` and `below_expected_high` in the `prepare-discovery` reply to see whether your limit covers the new figures.
+- **Brief dispatch.** Remove `--brief` from `dispatch-refresh` and `dispatch-capability` calls; 0.1.15 refuses it there with `INVENTORY_BRIEF_DISPATCH`.
+- **Packs.** Packs written by 0.1.14 stay readable.
+- **Going back to 0.1.14 is not guaranteed.** 0.1.14 cannot read a pack written by 0.1.15 and reports `PACK_PROFILE`. Once 0.1.15 has completed a discovery run in an inventory, 0.1.14 `status` fails on that inventory with the same error. Once 0.1.15 has saved or captured a search observation in it, 0.1.14 `status` fails with `INVENTORY_INPUT`. Once 0.1.15 has prepared a discovery run in it, 0.1.14 still reads it but refuses further discovery with `MCP_STATE_RESTART`. An inventory that 0.1.15 only read, or changed with actions such as `set-discovery-mode`, `confirm-target`, `reconcile` or `import-scout`, stays usable by 0.1.14. Keep a copy of your state before upgrading if you may need to go back.
 
 See [installation](docs/SETUP.md) for the package for your platform and the [changelog](CHANGELOG.md) for every change.

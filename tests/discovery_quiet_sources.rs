@@ -759,6 +759,7 @@ fn quiet_reopen() {
     let checkpoint = relay_state(&dir, 0);
     let mut saved = read(&checkpoint);
     saved["discovery_algorithm"] = json!("bounded-discovery-v3");
+    saved["producer_version"] = json!("0.1.14");
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let inspected = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();

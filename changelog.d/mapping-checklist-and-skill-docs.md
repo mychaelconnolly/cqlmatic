@@ -1,1 +1,0 @@
-- Clarify the agent skill and MCP mapping checklist on default inventory state selection, required tenant identity inputs before `init`, `import-scout` selector output paths, connection-dependent search cutoffs, tool discovery (`search_tools` and `execute_tool`), and the scope of a `ready` check outcome.

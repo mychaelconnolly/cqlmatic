@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.15
+
+- `assess` distinguishes a hosted search rejected at start from a polling failure after the search started.
+- Warnings that name a specific query mistake or map mismatch now block: a result that would be `ready` is `needs-fix` and exits `1`, generation returns no query, and the Claude Code and Codex search guard denies the search, never the outstanding probe of a running discovery. A query right as written can accept a warning with a `// cqlmatic accept CODE: reason` line comment. Other warnings still leave a query `ready`. `CQL_UNMAPPED_FIELD` no longer compares a source the map lists no fields for, and an indexed read of an aggregate's array output, such as `out[0]` after `array:union(..., as=out)`, no longer warns `CQL_DROPPED_FIELD`.
+- Saved-query observations and capture hooks accept searches that only filter events with `in`, `cidr`, `wildcard`, `text:contains`, `text:startsWith`, `text:endsWith` or a `regex` without captures, and that project with `table([...])`. Host metadata such as `@timestamp` returned beside a projection is ignored rather than refused. Assignments, captures, aggregates and joins are still refused.
+- The first refresh of a source compares its `@sourcetype` labels with those in the saved census and queues review for a new label, instead of taking the refresh as the baseline.
+- Importing a census from an earlier window keeps the counts from the latest window; sources seen only in the earlier census are added without a current count.
+- `series(memlimit=...)` accepts a decimal number with an optional B, KB or KiB unit in any letter case, such as `1kb` or `0.5KiB`, and compares the exact amount with 1 byte through 1 KiB.
+- `check` warns with `CQL_ALIAS_COLLISION` when more than one grouping key or aggregate of one `stats()` or `groupBy()` call writes the same output name, as in `[n:=count(), n:=sum(points)]`. Saved-result assessment does not read a zero under that name as a zero count and reports `RESULT_QUERY_COVERAGE` instead.
+- `default(field=...)` no longer reports `CQL_DROPPED_FIELD` for a field an earlier `select([...])` left out or a `drop` removed. A tag can take `replaceEmpty=true` when the step directly before `default` is a `select` with literal field names that leaves it out.
+- `CQL_APPROXIMATE_TOP`, `CQL_SELECTOR_TIES`, `CQL_LAST_EVENT_ORDER`, `CQL_TEMPORAL_STREAM` and `CQL_ENRICHMENT_CAPABILITY` are informational, so `--fail-on-warning` no longer fails on them.
+- `check` warns about SQL-shaped filters, text attached to quoted or regex comparison values, and `user.name exists` written as a text search.
+- Grounding recognizes direct writes to flat array elements and measured array members in saved packs. Strict event filters use saved observations only for a matching event family, and positive literal `in()` filters exclude evidence from disjoint families.
+- `env inspect` reads the saved inventory's active pack when no file is given, or the active pack of the inventory named by `--state FILE`. It reports when the inventory has no active pack.
+- `cqlmatic --schema inventory` now describes the protected host evidence, settlement and cancellation report files as `refresh_host_evidence`, `refresh_settlement` and `delegated_cancellation`, and their parse errors name the schema entry. The examples include one synthetic file of each.
+- `dispatch-refresh` and `dispatch-capability` refuse `--brief` with `INVENTORY_BRIEF_DISPATCH` before reserving anything, because a brief reply cannot carry the search arguments. Brief `prepare-scout`, `prepare-refresh` and `prepare-capabilities` replies now say what to do next.
+- `import-scout` accepts a request without `arguments` and uses the prepared scout's exact arguments; given arguments are still checked.
+- The new `settle-cancelled-discovery` inventory action settles a host-confirmed cancelled discovery attempt without leaving `env inventory`, and a full `next-probe` reply shows the report fields CQLmatic already holds as `cancellation_report`.
+- Delivering the same refused result file again for a discovery attempt reports its recorded reason without using another entry of the attempt's 16-entry rejection history or adding an inventory failure, so a different result can still be recorded.
+- Discovery can resume or recover after a knowledge revision change when the same retained snapshots still reproduce its starting pack. A paused request keeps its original allowance.
+- The catalog shows the default input fields for `time:dayOfWeek()` and `xml:prettyPrint()`, describes custom remainder labels for `top()`, and clarifies aggregate accuracy diagnostics. Existing core-v3 packs from 0.1.14 remain readable.
+- Discovery records the written form of sampled values as `value_shapes` on each field, such as `bare_ip` or `ip_with_port` and `domain_user` or `text`, so you can tell before grouping or joining whether a field holds an address with a port or a qualified account. Each source with events takes at most one extra search of up to 10 events projected onto up to 20 measured fields; only structural tags are stored, never the sampled values. Quick sources + fields can now take up to 22 searches per source and Full up to 211.
+- `env inspect` shows each returned field's `value_shapes`, including those from stored value samples and, when it reads the inventory, from saved and captured search observations. `--full` returns a view marked `enriched: true` with `source_pack_digest` when it adds hints, and the stored pack unchanged otherwise.
+- Saved-query and captured observations record value shapes for their positive fields; observations saved by earlier releases replay unchanged. A captured search that alone shows a value shape is no longer dropped as covered by a later capture.
+- Discovery checkpoints from 0.1.14 stay readable, with their original search figures, but continue only with that release.
+- Clarify the agent skill and MCP mapping checklist on default inventory state selection, required tenant identity inputs before `init`, `import-scout` selector output paths, connection-dependent search cutoffs, tool discovery (`search_tools` and `execute_tool`), and the scope of a `ready` check outcome.
+- Quick discovery gives normalized analyst fields such as `source.ip` and `user.name` priority over platform metadata when candidates exceed the 20-field population cap.
+- For a relaxed type filter, `check --require-observed` treats a mapped source whose `sourcetype` repeats its `type` the same as a source with no `sourcetype`.
+
 ## 0.1.14
 
 - Preserve known inventory error codes in brief output with fixed guidance. When an inventory reply cannot be written, check status before repeating the action.
@@ -251,7 +280,7 @@
 First public release.
 
 - Native Rust CLI for recipes, typed plans, bounded English, checking, linting, reference lookup, environment packs, and saved-result assessment.
-- On-demand `npx cqlmatic@0.1.0 setup` with bundled macOS Apple silicon and Linux x86_64 executables; use a supported, patched Node.js release as specified in the [README](README.md#try-v0114).
+- On-demand `npx cqlmatic@0.1.0 setup` with bundled macOS Apple silicon and Linux x86_64 executables; use a supported, patched Node.js release as specified in the [README](README.md#try-v0115).
 - Resumable MCP setup for Codex CLI and VS Code, with CIMD preference, manual registration guidance, command previews, and separate configuration, authentication, and tool-discovery states.
 - Environment inventory and offline status covering scouting, confirmed context, parser catalog/bindings/semantic review, source and field measurements, and reconciliation.
 - Source-bound field batches can measure parser-declared fields absent from event samples. Partial refresh preserves untargeted evidence, original dates, annotations, and historical observations.
