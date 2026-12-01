@@ -14,7 +14,10 @@ use std::{
 };
 
 const EARLIER_PLAN: &str = "bounded-discovery-v2";
-const PLAN: &str = "bounded-discovery-v3";
+/// The plan of 0.1.14, before automatic value samples.
+const SAMPLELESS_PLAN: &str = "bounded-discovery-v3";
+const PLAN: &str = "bounded-discovery-v4";
+const EARLIER_PLANS: [&str; 2] = [EARLIER_PLAN, SAMPLELESS_PLAN];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
 
 struct Temp(PathBuf);
@@ -154,13 +157,17 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     if checkpoint["discovery_algorithm"] == PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v4");
+    }
+    if checkpoint["discovery_algorithm"] == SAMPLELESS_PLAN {
         bytes.extend_from_slice(b"\0bounded-discovery-v3");
     }
     sha256_hex(&bytes)
 }
 
-/// Rewrite a checkpoint as an earlier build wrote it: the earlier plan label and its binding.
-fn as_earlier_plan(path: &Path, owned: bool) {
+/// Rewrite a checkpoint as the build that wrote `plan` did: its label and its binding. Each
+/// phase used here holds only volume searches, which every plan builds alike.
+fn as_plan(path: &Path, owned: bool, plan: &str) {
     let mut saved = read(path);
     assert_eq!(saved["discovery_algorithm"], PLAN);
     assert_eq!(saved["session"]["binding_sha256"], json!(binding(&saved)));
@@ -170,7 +177,7 @@ fn as_earlier_plan(path: &Path, owned: bool) {
             .unwrap()
             .remove("inventory_owner");
     }
-    saved["discovery_algorithm"] = json!(EARLIER_PLAN);
+    saved["discovery_algorithm"] = json!(plan);
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(path, &saved);
     mcp::inspect_state(path).unwrap();
@@ -265,10 +272,13 @@ fn new_checkpoints_name_the_new_plan_and_commit_it_to_the_binding() {
 
 #[test]
 fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
-    for phase in ["idle", "reserved", "paused"] {
+    for (plan, phase) in EARLIER_PLANS
+        .into_iter()
+        .flat_map(|plan| ["idle", "reserved", "paused"].map(|phase| (plan, phase)))
+    {
         let dir = Temp::new();
         let path = run_in_phase(&dir.0, phase);
-        as_earlier_plan(&path, true);
+        as_plan(&path, true, plan);
         let before = snapshot(&dir.0);
         let inspected = mcp::inspect_state(&path).unwrap();
         assert_eq!(
@@ -277,6 +287,15 @@ fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
                 .message,
             EARLIER_PLAN_REFUSAL
         );
+        // Reading an earlier plan reports its own figures and lists no current search.
+        let cost = mcp::cost(&inspected, 0).searches;
+        if plan == SAMPLELESS_PLAN {
+            assert!(cost.minimum_all_live.is_some(), "{plan} {phase}");
+            assert_eq!(mcp::quiet_source_ids(&inspected).unwrap(), Some(vec![]));
+        } else {
+            assert!(cost.minimum_all_live.is_none(), "{plan} {phase}");
+            assert_eq!(mcp::quiet_source_ids(&inspected).unwrap(), None);
+        }
         status(&dir.0);
         unchanged(&before, phase);
         let file = fixture(&dir.0, "answer.json", json!({"result":[{"events":10}]}));
@@ -301,21 +320,30 @@ fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
             json!({"kind":"dispatch-discovery","run_index":0,"probe_id":probe}),
         ] {
             let diagnostic = refused(&dir.0, action.clone());
-            assert_eq!(diagnostic["code"], "MCP_STATE_PRODUCER", "{phase} {action}");
+            assert_eq!(
+                diagnostic["code"], "MCP_STATE_PRODUCER",
+                "{plan} {phase} {action}"
+            );
             assert!(
                 diagnostic["message"]
                     .as_str()
                     .unwrap()
                     .contains(EARLIER_PLAN_REFUSAL),
-                "{phase} {action}: {diagnostic}"
+                "{plan} {phase} {action}: {diagnostic}"
             );
-            unchanged(&before, &format!("{phase} {action}"));
+            unchanged(&before, &format!("{plan} {phase} {action}"));
         }
     }
 }
 
 #[test]
 fn activated_earlier_plan_evidence_still_resolves_open_work() {
+    for plan in EARLIER_PLANS {
+        activated_plan_evidence_resolves_open_work(plan);
+    }
+}
+
+fn activated_plan_evidence_resolves_open_work(plan: &str) {
     let dir = Temp::new();
     confirm(&dir.0);
     call(
@@ -351,7 +379,7 @@ fn activated_earlier_plan_evidence_still_resolves_open_work() {
         .unwrap()
         .remove("resolution");
     write(&state(&dir.0), &saved);
-    as_earlier_plan(&path, true);
+    as_plan(&path, true, plan);
     let checkpoint_bytes = fs::read(&path).unwrap();
     status(&dir.0);
     call(
@@ -366,16 +394,38 @@ fn activated_earlier_plan_evidence_still_resolves_open_work() {
 }
 
 #[test]
-fn relabelling_an_earlier_plan_checkpoint_fails_its_binding() {
+fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
+    for (from, to) in [
+        (EARLIER_PLAN, PLAN),
+        (SAMPLELESS_PLAN, PLAN),
+        (PLAN, SAMPLELESS_PLAN),
+        (PLAN, EARLIER_PLAN),
+        (EARLIER_PLAN, SAMPLELESS_PLAN),
+        (SAMPLELESS_PLAN, EARLIER_PLAN),
+    ] {
+        for owned in [true, false] {
+            let dir = Temp::new();
+            let path = run_in_phase(&dir.0, "paused");
+            as_plan(&path, owned, from);
+            let mut saved = read(&path);
+            saved["discovery_algorithm"] = json!(to);
+            write(&path, &saved);
+            assert_eq!(
+                mcp::inspect_state(&path).unwrap_err().code,
+                "MCP_STATE_TAMPERED",
+                "{from} -> {to}, owned {owned}"
+            );
+        }
+    }
+    // An unknown plan is a restart, not tampering.
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
-    as_earlier_plan(&path, true);
     let mut saved = read(&path);
-    saved["discovery_algorithm"] = json!(PLAN);
+    saved["discovery_algorithm"] = json!("bounded-discovery-v5");
     write(&path, &saved);
     assert_eq!(
         mcp::inspect_state(&path).unwrap_err().code,
-        "MCP_STATE_TAMPERED"
+        "MCP_STATE_RESTART"
     );
 }
 
@@ -390,6 +440,25 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
         mcp::inspect_state(&path).unwrap_err().code,
         "MCP_STATE_TAMPERED"
     );
+    // Releases that wrote the earlier plan never wrote the sampleless one either, and no
+    // other release than this build writes the current plan.
+    for (producer, plan) in [
+        ("0.1.12", SAMPLELESS_PLAN),
+        ("0.1.13", SAMPLELESS_PLAN),
+        ("0.1.15", PLAN),
+        ("0.1.15", SAMPLELESS_PLAN),
+    ] {
+        let mut claimed = saved.clone();
+        claimed["producer_version"] = json!(producer);
+        claimed["discovery_algorithm"] = json!(plan);
+        claimed["session"]["binding_sha256"] = json!(binding(&claimed));
+        write(&path, &claimed);
+        assert_eq!(
+            mcp::inspect_state(&path).unwrap_err().code,
+            "MCP_STATE_TAMPERED",
+            "{producer} {plan}"
+        );
+    }
     // The same history under the plan that release wrote stays readable.
     saved["discovery_algorithm"] = json!(EARLIER_PLAN);
     saved["session"]["binding_sha256"] = json!(binding(&saved));
@@ -402,10 +471,13 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
 
 #[test]
 fn preparing_beside_an_unowned_earlier_plan_run_leaves_it_untouched() {
-    for phase in ["activated", "failed"] {
+    for (plan, phase) in EARLIER_PLANS
+        .into_iter()
+        .flat_map(|plan| ["activated", "failed"].map(|phase| (plan, phase)))
+    {
         let dir = Temp::new();
         let path = run_in_phase(&dir.0, phase);
-        as_earlier_plan(&path, false);
+        as_plan(&path, false, plan);
         let retained = fs::read(&path).unwrap();
         status(&dir.0);
         call(&dir.0, prepare_request(5));
@@ -417,9 +489,15 @@ fn preparing_beside_an_unowned_earlier_plan_run_leaves_it_untouched() {
 
 #[test]
 fn retained_run_guards_ignore_the_plan() {
+    for plan in EARLIER_PLANS {
+        retained_run_guards_ignore(plan);
+    }
+}
+
+fn retained_run_guards_ignore(plan: &str) {
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
-    as_earlier_plan(&path, true);
+    as_plan(&path, true, plan);
     let before = snapshot(&dir.0);
     let diagnostic = refused(&dir.0, prepare_request(4));
     assert!(
@@ -445,7 +523,7 @@ fn retained_run_guards_ignore_the_plan() {
     ] {
         let dir = Temp::new();
         let path = run_in_phase(&dir.0, phase);
-        as_earlier_plan(&path, true);
+        as_plan(&path, true, plan);
         let before = snapshot(&dir.0);
         let diagnostic = refused(&dir.0, prepare_request(5));
         assert!(
@@ -488,7 +566,10 @@ impl SearchBackend for NoSearch {
 
 #[test]
 fn standalone_earlier_plan_checkpoints_refuse_every_lifecycle_step() {
-    for transport in [Transport::Mcp, Transport::Native] {
+    for (plan, transport) in EARLIER_PLANS
+        .into_iter()
+        .flat_map(|plan| [Transport::Mcp, Transport::Native].map(|transport| (plan, transport)))
+    {
         let dir = Temp::new();
         let request: DiscoverRequest = serde_json::from_value(json!({"schema_version":1,
             "environment":environment(),"start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z",
@@ -504,7 +585,7 @@ fn standalone_earlier_plan_checkpoints_refuse_every_lifecycle_step() {
         )
         .unwrap();
         let probe = initial.probes[0]["probe_id"].as_str().unwrap().to_string();
-        as_earlier_plan(&path, true);
+        as_plan(&path, true, plan);
         let retained = fs::read(&path).unwrap();
         let answer = PathBuf::from(fixture(
             &dir.0,
@@ -530,20 +611,26 @@ fn standalone_earlier_plan_checkpoints_refuse_every_lifecycle_step() {
 
 #[test]
 fn earlier_plan_status_preserves_failure_and_row_limit_guidance() {
+    for plan in EARLIER_PLANS {
+        earlier_status_guidance(plan);
+    }
+}
+
+fn earlier_status_guidance(plan: &str) {
     // 1. Failed zero-volume run retains failed_discovery.code in brief status.
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "failed");
-    let v3_brief = status_brief(&dir.0);
+    let current_brief = status_brief(&dir.0);
     assert_eq!(
-        v3_brief["failed_discovery"]["code"], "DISCOVERY_EVIDENCE",
-        "{v3_brief}"
+        current_brief["failed_discovery"]["code"], "DISCOVERY_EVIDENCE",
+        "{current_brief}"
     );
-    as_earlier_plan(&path, true);
+    as_plan(&path, true, plan);
     let retained = fs::read(&path).unwrap();
-    let v2_brief = status_brief(&dir.0);
+    let earlier_brief = status_brief(&dir.0);
     assert_eq!(
-        v2_brief["failed_discovery"], v3_brief["failed_discovery"],
-        "{v2_brief}"
+        earlier_brief["failed_discovery"], current_brief["failed_discovery"],
+        "{earlier_brief}"
     );
     assert_eq!(fs::read(&path).unwrap(), retained);
 
@@ -588,11 +675,11 @@ fn earlier_plan_status_preserves_failure_and_row_limit_guidance() {
     );
     assert_eq!(paused["action"]["state"], "paused", "{paused}");
 
-    let v3_brief = status_brief(&dir.0);
-    let v3_full = status(&dir.0);
+    let current_brief = status_brief(&dir.0);
+    let current_full = status(&dir.0);
     assert_eq!(
-        v3_brief["discovery_row_limit"]["code"], "SEARCH_ROW_LIMIT",
-        "{v3_brief}"
+        current_brief["discovery_row_limit"]["code"], "SEARCH_ROW_LIMIT",
+        "{current_brief}"
     );
     let has_window_advice = |full: &Value| {
         full["next_actions"]
@@ -602,23 +689,29 @@ fn earlier_plan_status_preserves_failure_and_row_limit_guidance() {
             .filter_map(Value::as_str)
             .any(|line| line.contains("narrower") || line.contains("row limit"))
     };
-    assert!(has_window_advice(&v3_full), "{v3_full}");
+    assert!(has_window_advice(&current_full), "{current_full}");
 
     let path = checkpoint(&dir.0, 0);
-    as_earlier_plan(&path, true);
+    as_plan(&path, true, plan);
     let retained = fs::read(&path).unwrap();
-    let v2_brief = status_brief(&dir.0);
-    let v2_full = status(&dir.0);
+    let earlier_brief = status_brief(&dir.0);
+    let earlier_full = status(&dir.0);
     assert_eq!(
-        v2_brief["discovery_row_limit"], v3_brief["discovery_row_limit"],
-        "{v2_brief}"
+        earlier_brief["discovery_row_limit"], current_brief["discovery_row_limit"],
+        "{earlier_brief}"
     );
-    assert!(has_window_advice(&v2_full), "{v2_full}");
+    assert!(has_window_advice(&earlier_full), "{earlier_full}");
     assert_eq!(fs::read(&path).unwrap(), retained);
 }
 
 #[test]
 fn unrelated_prepare_beside_exhausted_earlier_plan_does_not_replay_it() {
+    for plan in EARLIER_PLANS {
+        unrelated_prepare_beside_exhausted(plan);
+    }
+}
+
+fn unrelated_prepare_beside_exhausted(plan: &str) {
     let dir = Temp::new();
     confirm(&dir.0);
     call(&dir.0, prepare_request(1));
@@ -638,7 +731,7 @@ fn unrelated_prepare_beside_exhausted_earlier_plan_does_not_replay_it() {
     );
     assert_eq!(paused["action"]["state"], "paused", "{paused}");
     let path = checkpoint(&dir.0, 0);
-    as_earlier_plan(&path, true);
+    as_plan(&path, true, plan);
     let inspected = mcp::inspect_state(&path).unwrap();
     assert!(!mcp::has_discovery_work_after_resume(&inspected));
     let retained = fs::read(&path).unwrap();

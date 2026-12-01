@@ -78,6 +78,16 @@ impl Scenario {
                 .filter(|count| **count > 0)
                 .map(|count| vec![json!({probe.field.as_ref().unwrap():"sample","events":count})])
                 .unwrap_or_default(),
+            // One projected event holding every field with a positive count.
+            "value-sample" => {
+                let mut row = json!({});
+                for field in &probe.fields {
+                    if self.counts.get(field).is_some_and(|count| *count > 0) {
+                        row[field] = json!("sampled");
+                    }
+                }
+                vec![row]
+            }
             other => panic!("Unexpected probe {other}"),
         }
     }

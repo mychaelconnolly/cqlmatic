@@ -23,6 +23,7 @@ const DATASET: &str = include_str!("../examples/mcp/dataset.json");
 const FIELDSET: &str = include_str!("../examples/mcp/fieldset.json");
 const POPULATION: &str = include_str!("../examples/mcp/population.json");
 const VALUE: &str = include_str!("../examples/mcp/value.json");
+const VALUE_SAMPLE: &str = include_str!("../examples/mcp/value-sample.json");
 const KIND: &str = include_str!("../examples/mcp/kind.json");
 const SIMPLE_NAME: &str = include_str!("../examples/mcp/simple-name.json");
 const TAGS: &str = include_str!("../examples/mcp/tags.json");
@@ -60,6 +61,7 @@ fn fixture(kind: &str, field: Option<&str>) -> &'static str {
         "fieldset" => FIELDSET,
         "population" => POPULATION,
         "value-facet" => VALUE,
+        "value-sample" => VALUE_SAMPLE,
         "record-kind-facet" if field == Some("#type") => KIND,
         "record-kind-facet" if field == Some("#event_simpleName") => SIMPLE_NAME,
         _ => panic!("unexpected probe kind: {kind}"),
@@ -294,12 +296,15 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
             );
         }
         if batches == 5 {
-            assert!(
-                initial
-                    .probes
-                    .iter()
-                    .any(|probe| probe["kind"] == "value-facet")
-            );
+            // The value sample comes first in the final batch, then the requested facet.
+            let kinds = initial
+                .probes
+                .iter()
+                .map(|probe| probe["kind"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, ["value-sample", "value-facet"]);
+            assert_eq!(initial.probes[0]["fields"], json!(["user"]));
+            assert!(initial.probes[0]["field"].is_null());
         }
         for probe in &initial.probes {
             let args = &probe["mcp"]["arguments"];
@@ -326,9 +331,23 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
         sha256_hex(&serde_json::to_vec(&saved.request).unwrap())
     );
     assert_eq!(saved.status, "activated");
-    assert_eq!(saved.answers.len(), 8);
+    assert_eq!(saved.answers.len(), 9);
     let mcp_pack = storage::read_pack(&pack_path).unwrap();
     assert_eq!(mcp_pack.data.values[0]["value"], "synthetic-user");
+    // Only the requested facet's literal is kept; the sample adds a structural hint.
+    assert_eq!(mcp_pack.data.values.len(), 1);
+    let user = mcp_pack
+        .data
+        .fields
+        .iter()
+        .find(|field| field["path"] == "user")
+        .unwrap();
+    assert_eq!(user["value_shapes"], json!(["text"]));
+    assert!(
+        !String::from_utf8(fs::read(&pack_path).unwrap())
+            .unwrap()
+            .contains("qa-shape-only-marker")
+    );
     assert_eq!(
         mcp_pack.data.sources[0]["relationship"]["record_kinds"],
         json!([
@@ -963,7 +982,8 @@ fn busy_activation_retries_without_receipt_or_repeating_answers() {
             .any(|p| p["kind"] == "record-kind-facet")
     );
     let fourth = answer_batch(dir.path(), &state, &third);
-    assert_eq!(fourth.probes.len(), 1);
+    assert_eq!(fourth.probes.len(), 2);
+    assert!(fourth.probes.iter().any(|p| p["kind"] == "value-sample"));
     assert!(fourth.probes.iter().any(|p| p["kind"] == "value-facet"));
     let held = storage::Writer::acquire(&pack).unwrap();
     let blocked = answer_batch(dir.path(), &state, &fourth);

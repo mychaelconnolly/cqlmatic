@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod network;
 pub mod setup;
 pub mod storage;
+pub mod value_shapes;
 
 /// SHA-256 encoded as 64 lowercase hexadecimal digits for persisted fingerprints.
 pub fn sha256_hex(input: &[u8]) -> String {

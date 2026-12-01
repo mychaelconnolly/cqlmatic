@@ -231,6 +231,9 @@ fn binding(saved: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if saved["discovery_algorithm"] == "bounded-discovery-v4" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v4");
+    }
     if saved["discovery_algorithm"] == "bounded-discovery-v3" {
         bytes.extend_from_slice(b"\0bounded-discovery-v3");
     }
@@ -330,6 +333,7 @@ fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
                 ("fieldset", _) => include_str!("../examples/mcp/fieldset.json"),
                 ("population", _) => include_str!("../examples/mcp/population.json"),
                 ("value-facet", _) => include_str!("../examples/mcp/value.json"),
+                ("value-sample", _) => include_str!("../examples/mcp/value-sample.json"),
                 ("record-kind-facet", Some("#type")) => include_str!("../examples/mcp/kind.json"),
                 ("record-kind-facet", Some("#event_simpleName")) => {
                     include_str!("../examples/mcp/simple-name.json")

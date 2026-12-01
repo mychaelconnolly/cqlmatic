@@ -2010,6 +2010,63 @@ fn names(directory: &Path) -> Vec<String> {
 }
 
 #[test]
+fn a_capture_that_alone_shows_a_value_shape_is_kept() {
+    let dir = Temp::new();
+    dir.confirm();
+    let window = |start: i64, end: Option<i64>, rows: Value| {
+        let mut payload = search("#type=synthetic | head(5)", json!(body(rows)));
+        let arguments = &mut payload["tool_input"]["arguments"];
+        arguments["start"] = json!(hours_ago(start));
+        match end {
+            Some(end) => arguments["end"] = json!(hours_ago(end)),
+            None => drop(arguments.as_object_mut().unwrap().remove("end")),
+        }
+        payload
+    };
+    let shapes = |dir: &Temp| {
+        dir.saved()["captured_observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|observation| observation["fields"].clone())
+            .collect::<Vec<_>>()
+    };
+    // A later-starting capture shows the field as a bare address.
+    dir.capture(window(2, Some(1), json!([{"dst": "192.0.2.10"}])));
+    // An earlier one showing the same field with a port is the only proof of that form.
+    dir.capture(window(5, Some(4), json!([{"dst": "192.0.2.10:443"}])));
+    // An earlier bare address shows nothing new.
+    dir.capture(window(6, Some(5), json!([{"dst": "192.0.2.11"}])));
+    assert_eq!(
+        shapes(&dir),
+        [
+            json!([{"field":"dst","positive_rows":1,"value_shapes":["bare_ip"]}]),
+            json!([{"field":"dst","positive_rows":1,"value_shapes":["ip_with_port"]}])
+        ]
+    );
+    assert_eq!(dir.tally(), json!({"recorded": 2, "already-covered": 1}));
+    // A newer capture with a port makes the earlier port capture redundant; the bare-address
+    // capture still holds the only later bare form and stays.
+    dir.capture(window(1, None, json!([{"dst": "192.0.2.12:80", "x": "1"}])));
+    assert_eq!(
+        shapes(&dir),
+        [
+            json!([{"field":"dst","positive_rows":1,"value_shapes":["bare_ip"]}]),
+            json!([
+                {"field":"dst","positive_rows":1,"value_shapes":["ip_with_port"]},
+                {"field":"x","positive_rows":1,"value_shapes":["integer"]}
+            ])
+        ]
+    );
+    assert_eq!(dir.tally(), json!({"recorded": 3, "already-covered": 1}));
+    assert!(
+        !fs::read_to_string(dir.state())
+            .unwrap()
+            .contains("192.0.2.1")
+    );
+}
+
+#[test]
 fn capture_replaces_covered_captures_and_tidies_what_nothing_refers_to() {
     let dir = Temp::new();
     dir.confirm();

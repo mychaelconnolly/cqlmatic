@@ -362,6 +362,10 @@ pub struct LegacyField {
     pub retained_context: Option<RetainedContext>,
     #[serde(default)]
     pub refresh_status: Option<String>,
+    /// Structural hints of sampled values, sorted, at most eight. Absent when none were seen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, schemars(schema_with = "crate::value_shapes::schema"))]
+    pub value_shapes: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -879,6 +883,11 @@ impl PackData {
                 .is_some_and(|s| s != "not-reobserved")
             {
                 return Err(invalid("Invalid historical-field marker."));
+            }
+            if !crate::value_shapes::valid(&f.value_shapes) {
+                return Err(invalid(
+                    "Field value shapes must be distinct known tags in sorted order, at most eight.",
+                ));
             }
             if let Some(c) = f.coverage
                 && c.rate

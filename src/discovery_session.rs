@@ -98,9 +98,12 @@ pub(super) fn binding(state: &State, session: &Session) -> Result<String, Diagno
                 .map_err(|_| error("LOCAL_PATH", "Discovery paths must be valid UTF-8."))?,
         );
     }
-    // Earlier-plan bindings stay unchanged, so relabelling one as this plan reads as tampered.
-    if state.discovery_algorithm == DISCOVERY_ALGORITHM {
-        bytes.extend_from_slice(b"\0bounded-discovery-v3");
+    // Each plan keeps its own binding, so relabelling a checkpoint as another plan reads as
+    // tampered. The earlier plan appends nothing.
+    match state.discovery_algorithm.as_str() {
+        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
+        SAMPLELESS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v3"),
+        _ => {}
     }
     Ok(sha256_hex(&bytes))
 }
@@ -486,8 +489,10 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
     let mut last_dispatch = environment::parse_time(&state.created_at)?;
     let historical_ended_attempts = matches!(
         state.producer_version.as_str(),
-        "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13"
+        "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13" | "0.1.14"
     ) && state.producer_version != producer;
+    // Releases before 0.1.14 checked measurements by earlier rules.
+    let earlier_measurements = historical_ended_attempts && state.producer_version != "0.1.14";
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(&state.request.environment.view, &attempt.probe);
         if !matches!(
@@ -588,7 +593,7 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
             let raw = capture_bytes(&evidence.raw_hex, &evidence.raw_sha256)?;
             let framing = evidence.framing();
             if terminal && ended(&attempt.outcome) {
-                let valid_ending = if historical_ended_attempts
+                let valid_ending = if earlier_measurements
                     && attempt.outcome == "completed-unusable"
                 {
                     // Historical list completion is independent of current measurement rules.

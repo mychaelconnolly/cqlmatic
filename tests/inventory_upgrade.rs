@@ -479,14 +479,14 @@ fn as_writer_ran<T>(
         relabel_plan(
             &checkpoints(),
             "bounded-discovery-v2",
-            "bounded-discovery-v3",
+            "bounded-discovery-v4",
         );
     }
     let result = run();
     if relabelled {
         relabel_plan(
             &checkpoints(),
-            "bounded-discovery-v3",
+            "bounded-discovery-v4",
             "bounded-discovery-v2",
         );
     }
@@ -635,6 +635,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
     if let Some(owner) = checkpoint["session"].get("inventory_owner") {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
+        binding.extend_from_slice(b"\0bounded-discovery-v4");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v3" {
         binding.extend_from_slice(b"\0bounded-discovery-v3");
@@ -1888,6 +1891,9 @@ fn foreign_owner_must_still_match_locked_inventory() {
     binding.extend_from_slice(b"\0inventory-owner-v1\0");
     binding
         .extend_from_slice(&serde_json::to_vec(&checkpoint["session"]["inventory_owner"]).unwrap());
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
+        binding.extend_from_slice(b"\0bounded-discovery-v4");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v3" {
         binding.extend_from_slice(b"\0bounded-discovery-v3");
     }

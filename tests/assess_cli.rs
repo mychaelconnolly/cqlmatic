@@ -620,6 +620,7 @@ fn synthetic_mcp_replay_generates_observed_query_and_assesses_saved_answer() {
                 "fieldset" => "fieldset.json",
                 "population" => "population.json",
                 "value-facet" => "value.json",
+                "value-sample" => "value-sample.json",
                 "record-kind-facet" if field == Some("#type") => "kind.json",
                 "record-kind-facet" if field == Some("#event_simpleName") => "simple-name.json",
                 other => panic!("unexpected probe kind: {other} {field:?}"),

@@ -48,6 +48,35 @@ const POPULATION_CHUNK: usize = 20;
 const KIND_FACET_LIMIT: usize = 50;
 const RARE_KIND_EVENTS: u64 = 50_000;
 const RARE_KIND_LIMIT: usize = 10;
+/// A value sample reads at most this many recent events of one source.
+const SAMPLE_ROWS: u32 = 10;
+/// A value sample projects at most this many measured data fields.
+const SAMPLE_FIELDS: usize = 20;
+/// Final name components that rank a field ahead of others for a value sample.
+const SAMPLE_PRIORITY: [&str; 12] = [
+    "destination",
+    "source",
+    "ip",
+    "address",
+    "user",
+    "username",
+    "name",
+    "timestamp",
+    "time",
+    "url",
+    "hostname",
+    "path",
+];
+/// Event metadata a host may return beside a projection; unrequested, it is ignored.
+pub(crate) const HOST_METADATA: [&str; 7] = [
+    "@timestamp",
+    "@timestamp.nanos",
+    "@id",
+    "@ingesttimestamp",
+    "@timezone",
+    "#repo",
+    "#type",
+];
 /// Every selected source answered its volume search with zero events.
 pub const ALL_QUIET_SOURCES: &str =
     "Every selected source had zero events in the measurement window; no pack was activated.";
@@ -361,6 +390,17 @@ fn probe(
     } else {
         scoped_query(s, suffix)?
     };
+    checked_probe(r, s, kind, query, sample, fields, field)
+}
+fn checked_probe(
+    r: &DiscoverRequest,
+    s: &Scope,
+    kind: &str,
+    query: String,
+    sample: bool,
+    fields: Vec<String>,
+    field: Option<String>,
+) -> Result<Probe, Diagnostic> {
     Ok(Probe {
         kind: kind.into(),
         source: s.clone(),
@@ -371,6 +411,127 @@ fn probe(
         fields,
         field,
     })
+}
+/// A data field whose values a projection reads unchanged: no tag, raw message, wildcard or
+/// empty-index pattern.
+fn sample_eligible(field: &str) -> bool {
+    !field.starts_with('#')
+        && field != "@rawstring"
+        && !field.contains('*')
+        && !field.contains("[]")
+        && plan::checked_field(field).is_ok()
+}
+/// The measured fields a value sample projects, at most twenty: an explicit population list in
+/// its own order, otherwise address, account, time, location and host names first, then other
+/// lowercase names, other names and metadata, each by name.
+fn sample_fields(r: &DiscoverRequest, s: &Scope, fields: &[String]) -> Vec<String> {
+    let mut eligible = fields
+        .iter()
+        .filter(|field| sample_eligible(field))
+        .cloned()
+        .collect::<Vec<_>>();
+    if field_selection(r, s).is_none() {
+        eligible.sort_by_cached_key(|field| {
+            let last = field
+                .rsplit('.')
+                .next()
+                .unwrap_or(field)
+                .to_ascii_lowercase();
+            (
+                field.starts_with('@') || field == "Cps.version",
+                !SAMPLE_PRIORITY.contains(&last.as_str()),
+                !matches!(field.as_bytes().first(), Some(b'a'..=b'z' | b'_')),
+                field.clone(),
+            )
+        });
+    }
+    eligible.truncate(SAMPLE_FIELDS);
+    eligible
+}
+/// One search for at most ten recent events of a measured source, projected onto its
+/// prioritized eligible fields. A source without an eligible field takes none.
+fn value_sample_probe(
+    r: &DiscoverRequest,
+    s: &Scope,
+    fields: &[String],
+    full_window: bool,
+) -> Result<Option<Probe>, Diagnostic> {
+    let mut projected = sample_fields(r, s, fields);
+    while !projected.is_empty() {
+        let query = plan::lower(&Plan {
+            source: s.clone(),
+            filters: vec![],
+            steps: vec![
+                Stage::Head { limit: SAMPLE_ROWS },
+                Stage::Select {
+                    fields: projected.clone(),
+                },
+            ],
+        })?
+        .render();
+        // Very long names can overflow the query length limit; drop names from the tail.
+        if query.encode_utf16().count() > MAX_QUERY_UTF16 && projected.len() > 1 {
+            projected.pop();
+            continue;
+        }
+        let query = checked_query(query)?;
+        return checked_probe(r, s, "value-sample", query, !full_window, projected, None).map(Some);
+    }
+    Ok(None)
+}
+/// Validate a value sample answer: at most ten event objects holding projected fields, host
+/// metadata and selector tags that match the probe's source.
+fn sample_rows(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
+    let distinct = probe.fields.iter().collect::<BTreeSet<_>>();
+    if probe.field.is_some()
+        || probe.fields.is_empty()
+        || probe.fields.len() > SAMPLE_FIELDS
+        || distinct.len() != probe.fields.len()
+        || !probe.fields.iter().all(|field| sample_eligible(field))
+    {
+        return Err(fail(
+            "Value sample requires 1..20 distinct eligible projected fields.",
+        ));
+    }
+    if rows.len() > SAMPLE_ROWS as usize {
+        return Err(fail("Value sample exceeded its ten-row limit."));
+    }
+    for row in rows {
+        let row = row
+            .as_object()
+            .ok_or_else(|| fail("Value sample rows must be event objects."))?;
+        for (key, value) in row {
+            if distinct.contains(key) {
+                continue;
+            }
+            let selector = match key.as_str() {
+                "#repo" => probe.source.repo.as_ref(),
+                "#type" => probe.source.type_.as_ref(),
+                _ => None,
+            };
+            if !HOST_METADATA.contains(&key.as_str()) {
+                return Err(fail(
+                    "Value sample row contains a field outside its projection.",
+                ));
+            }
+            if selector.is_some_and(|expected| value.as_str() != Some(expected)) {
+                return Err(fail(
+                    "Value sample row selectors differ from the measured source.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+/// The structural hints of each projected field in a validated value sample.
+fn sample_shapes(probe: &Probe, rows: &[Value], shapes: &mut BTreeMap<String, Vec<String>>) {
+    for row in rows {
+        for field in &probe.fields {
+            if let Some(tag) = row.get(field).and_then(crate::value_shapes::classify) {
+                crate::value_shapes::insert(shapes.entry(field.clone()).or_default(), tag);
+            }
+        }
+    }
 }
 /// The concrete instants of the sample window (the final 15 minutes of the request window) or of
 /// the full request window. They are equal when the request window is 15 minutes or shorter.
@@ -483,7 +644,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     };
     let listings =
         "dataset facet and fieldset for every source with events, after every source volume";
-    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window","bounded value samples requested by value_fields"],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
+    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window",VALUE_SAMPLE_STAGE,"bounded value samples requested by value_fields"],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
     if r.depth == DiscoveryDepth::SourcesOnly {
         result["depth"] = json!(r.depth);
         result["deferred_stages"] =
@@ -498,6 +659,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             "record-kind facets over the full request window",
             "up to ten literal-filtered rare-kind fieldsets over the full request window",
             "capped population fields: requested, newly discovered, then sampled",
+            VALUE_SAMPLE_STAGE,
             "bounded value samples requested by value_fields"
         ]);
     }
@@ -531,6 +693,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     Ok(result)
 }
 const TAG_STAGE: &str = "tag batches of at most 20 tag namespace counts over the sample window, or the full window after a fieldset fallback";
+const VALUE_SAMPLE_STAGE: &str = "one value-shape sample per source with an eligible measured data field: up to 10 events over the sample window, or the full window after a fieldset fallback, projected onto up to 20 measured fields; only structural hints are kept";
 fn census_probe(r: &DiscoverRequest) -> Result<Probe, Diagnostic> {
     probe(
         r,
@@ -893,6 +1056,7 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
         )
         .map(|_| ()),
         "population" => population_counts(probe, rows, &mut BTreeMap::new()),
+        "value-sample" => sample_rows(probe, rows),
         _ => Ok(()),
     }
 }
@@ -1446,13 +1610,26 @@ pub fn expected_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
     try_expected_searches(r).ok().flatten()
 }
 
+/// The figures of a checkpoint of the plan before automatic value samples
+/// (`bounded-discovery-v3`). That graph is not executed.
+pub(crate) fn sampleless_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
+    searches_with(r, false).ok().flatten()
+}
+
 fn try_expected_searches(r: &DiscoverRequest) -> Result<Option<ExpectedSearches>, Diagnostic> {
+    searches_with(r, true)
+}
+
+fn searches_with(
+    r: &DiscoverRequest,
+    value_sample: bool,
+) -> Result<Option<ExpectedSearches>, Diagnostic> {
     if r.census || r.sources.is_empty() {
         return Ok(None);
     }
     let (mut cheapest, mut all_live, mut high) = (usize::MAX, 0, 0);
     for s in &r.sources {
-        let (low, most) = live_source_searches(r, s)?;
+        let (low, most) = live_source_searches(r, s, value_sample)?;
         cheapest = cheapest.min(low);
         all_live += low;
         high += most;
@@ -1467,8 +1644,13 @@ fn try_expected_searches(r: &DiscoverRequest) -> Result<Option<ExpectedSearches>
 /// The cheapest and the most expensive successful path of one source with events. Every branch
 /// is counted on one path: a fieldset fallback puts every field on the full window, a facet is
 /// counted only when a successful run can issue it, and rare-kind listings only when a
-/// discriminator can legally hold several values.
-fn live_source_searches(r: &DiscoverRequest, s: &Scope) -> Result<(usize, usize), Diagnostic> {
+/// discriminator can legally hold several values. With `value_sample`, a path whose selected
+/// fields include an eligible data field also takes its value sample.
+fn live_source_searches(
+    r: &DiscoverRequest,
+    s: &Scope,
+    value_sample: bool,
+) -> Result<(usize, usize), Diagnostic> {
     if r.depth == DiscoveryDepth::SourcesOnly {
         return Ok((1, 1));
     }
@@ -1525,35 +1707,70 @@ fn live_source_searches(r: &DiscoverRequest, s: &Scope) -> Result<(usize, usize)
                     .filter(|field| mandatory.contains(**field) && !tagged.contains(**field))
                     .count();
                 let optional_facets = facets.len() - mandatory_tagged - mandatory_plain;
-                // On equal windows or after a sparse fallback, observed mandatory tags reuse
-                // the tag batch and occupy slots inside the cap.
-                let same_window = (0..=mandatory_tagged.min(cap))
-                    .map(|m_t| {
-                        let m_p = mandatory_plain.min(cap - m_t);
-                        usize::from(split) + optional_facets + m_t + m_p + rare + chunks(cap - m_t)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                // On a split window without fallback, listed plain fields use the sample window
-                // and unlisted fields (including unlisted mandatory tags) use the full window.
-                let split_direct = if split {
-                    (0..=cap)
-                        .map(|listed| {
-                            optional_facets
-                                + mandatory_plain.min(listed)
-                                + mandatory_tagged.min(cap - listed)
+                // An eligible requested plain kind can hold the slot of a value-sampled column.
+                let eligible_facet = facets.iter().any(|field| {
+                    mandatory.contains(*field) && !tagged.contains(*field) && sample_eligible(field)
+                });
+                // With `reserve`, one slot holds an eligible data field: an eligible requested
+                // plain kind when there is one, otherwise an ordinary field. The chunk count
+                // still covers the whole cap.
+                let same_window = |reserve: bool| {
+                    (0..=mandatory_tagged.min(cap - usize::from(reserve)))
+                        .map(|m_t| {
+                            let plain_slots = cap - m_t - usize::from(reserve && !eligible_facet);
+                            let m_p = mandatory_plain.min(plain_slots);
+                            usize::from(split)
+                                + optional_facets
+                                + m_t
+                                + m_p
                                 + rare
-                                + chunks(listed)
-                                + chunks(cap - listed)
+                                + chunks(cap - m_t)
                         })
                         .max()
-                        .unwrap_or(0)
-                } else {
-                    0
                 };
-                same_window.max(split_direct)
+                // On a split window without fallback, listed plain fields use the sample window
+                // and unlisted fields (including unlisted mandatory tags) use the full window.
+                // Only rare-kind listings name an unlisted data field.
+                let split_direct = |reserve: bool| {
+                    (0..=cap)
+                        .filter(|_| split)
+                        .flat_map(|listed| {
+                            let unlisted = cap - listed;
+                            let slots = if reserve {
+                                vec![
+                                    (listed >= 1)
+                                        .then(|| (listed - usize::from(!eligible_facet), unlisted)),
+                                    (unlisted >= 1 && rare > 0).then(|| (listed, unlisted - 1)),
+                                ]
+                            } else {
+                                vec![Some((listed, unlisted))]
+                            };
+                            slots
+                                .into_iter()
+                                .flatten()
+                                .map(move |(plain_slots, tag_slots)| {
+                                    optional_facets
+                                        + mandatory_plain.min(plain_slots)
+                                        + mandatory_tagged.min(tag_slots)
+                                        + rare
+                                        + chunks(listed)
+                                        + chunks(unlisted)
+                                })
+                        })
+                        .max()
+                };
+                let most = |reserve: bool| same_window(reserve).max(split_direct(reserve));
+                let without = most(false).unwrap_or(0);
+                match most(true).filter(|_| value_sample) {
+                    Some(with) => without.max(with + 1),
+                    None => without,
+                }
             } else {
-                usize::from(split) + facets.len() + chunks(MAX_FIELDS_PER_SOURCE)
+                // A busy listing can include an eligible data field.
+                usize::from(split)
+                    + facets.len()
+                    + chunks(MAX_FIELDS_PER_SOURCE)
+                    + usize::from(value_sample)
             };
             (0, most)
         }
@@ -1597,7 +1814,11 @@ fn live_source_searches(r: &DiscoverRequest, s: &Scope) -> Result<(usize, usize)
                 + sel_plain_facets
                 + rare_for(sel_plain_facets)
                 + chunks(sel_plain.len());
-            if split {
+            // The selected names are fixed, so a selection with an eligible data field always
+            // takes its value sample.
+            let sample =
+                usize::from(value_sample && selected.iter().any(|field| sample_eligible(field)));
+            let (fewest, most) = if split {
                 // Plain kind facets require their fields to appear in the sample listing, so
                 // facet count and split-window population chunks share one assignment.
                 let split_high = (0..=sel_plain.len())
@@ -1640,7 +1861,8 @@ fn live_source_searches(r: &DiscoverRequest, s: &Scope) -> Result<(usize, usize)
                 )
             } else {
                 (same_window_low, same_window_high)
-            }
+            };
+            (fewest + sample, most + sample)
         }
     };
     Ok((fixed + fewest, fixed + most))
@@ -1822,8 +2044,11 @@ pub(crate) fn frontier_with_policy(
                 answered,
             )? {
                 SourceProgress::Pending(probes) => pending.extend(probes),
-                SourceProgress::Complete(_) => {
-                    pending.extend(unanswered(r, &value_probes(r, s, full_window)?, answered));
+                SourceProgress::Complete(measured) => {
+                    let mut values =
+                        Vec::from_iter(value_sample_probe(r, s, &measured.fields, full_window)?);
+                    values.extend(value_probes(r, s, full_window)?);
+                    pending.extend(unanswered(r, &values, answered));
                 }
             }
             continue;
@@ -1841,6 +2066,7 @@ pub(crate) fn frontier_with_policy(
         let mut dependent = pop_probes.clone();
         dependent.extend(record_kind_probes(r, s, &fields, &measured.tags, answered)?);
         if unanswered(r, &pop_probes, answered).is_empty() {
+            dependent.extend(value_sample_probe(r, s, &measured.fields, full_window)?);
             dependent.extend(value_probes(r, s, full_window)?);
         }
         pending.extend(unanswered(r, &dependent, answered));
@@ -2133,6 +2359,12 @@ impl<B: SearchBackend> Run<'_, B> {
             } else {
                 self.measure_source(&s, fields, full_window, answered)?
             };
+            // Value shapes by namespaced field, from the sample and positive value facet rows.
+            let mut shapes = BTreeMap::new();
+            if let Some(p) = value_sample_probe(self.request, &s, &fields, full_window)? {
+                let rows = self.execute(p.clone())?;
+                sample_shapes(&p, &rows, &mut shapes);
+            }
             let sid = source_id(&s);
             let source_window = format!("{}/{}", self.request.start, self.request.end);
             let selected = population.keys().cloned().collect();
@@ -2273,7 +2505,11 @@ impl<B: SearchBackend> Run<'_, B> {
                         "A field has neither observation nor declaration evidence.",
                     ));
                 }
-                data.fields.push(json!({"id":field_id(&sid,&path,is_tag),"source_id":sid,"path":path,"data_type":"unknown","is_tag":is_tag,"is_array":is_array,"evidence_kind":if measurement.is_some(){"observed"}else if seen{"documented"}else{"declared"},"observation_window":field_window,"coverage":{"declared":declared,"observed":observed,"rate":rate},"provenance_ids":provenance}));
+                let mut record = json!({"id":field_id(&sid,&path,is_tag),"source_id":sid,"path":path,"data_type":"unknown","is_tag":is_tag,"is_array":is_array,"evidence_kind":if measurement.is_some(){"observed"}else if seen{"documented"}else{"declared"},"observation_window":field_window,"coverage":{"declared":declared,"observed":observed,"rate":rate},"provenance_ids":provenance});
+                if let Some(tags) = shapes.get(&original) {
+                    add_value_shapes(&mut record, tags);
+                }
+                data.fields.push(record);
             }
             for p in value_probes(self.request, &s, full_window)? {
                 let f = p.field.clone().expect("value probe has a name");
@@ -2291,15 +2527,28 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 let proof = self.provenance(self.report.captures.len() - 1);
                 let pid = proof["id"].clone();
-                data.provenance.push(proof);
+                let mut tags = vec![];
+                let mut recorded = false;
                 for row in rows {
                     let value = row
                         .get(&f)
                         .filter(|v| !v.is_array() && !v.is_object())
                         .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
-                    let _ = number(row.get("events"))?;
+                    if number(row.get("events"))? == 0 {
+                        continue;
+                    }
+                    if let Some(tag) = crate::value_shapes::classify(value) {
+                        crate::value_shapes::insert(&mut tags, tag);
+                    }
                     let value_hash = sha256_hex(&serde_json::to_vec(&(&f, value)).unwrap());
                     data.values.push(json!({"id":format!("env:value:{}:{}",sid.trim_start_matches("env:repo:"),&value_hash[..16]),"field_id":fid,"value_kind":"sample","value":value,"vocabulary":"sampled","evidence_kind":"observed","provenance_ids":[pid]}));
+                    recorded = true;
+                }
+                if recorded {
+                    data.provenance.push(proof);
+                }
+                if let Some(record) = data.fields.iter_mut().find(|v| v["id"] == fid) {
+                    add_value_shapes(record, &tags);
                 }
             }
         }
@@ -2320,6 +2569,18 @@ impl<B: SearchBackend> Run<'_, B> {
         }
         Ok(pack)
     }
+}
+/// Add hints to a field record this run builds; an empty set adds no property.
+fn add_value_shapes(record: &mut Value, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+    let mut shapes = record
+        .get("value_shapes")
+        .and_then(|shapes| serde_json::from_value::<Vec<String>>(shapes.clone()).ok())
+        .unwrap_or_default();
+    crate::value_shapes::union(&mut shapes, tags);
+    record["value_shapes"] = json!(shapes);
 }
 pub fn execute(
     request: &DiscoverRequest,
@@ -2532,6 +2793,77 @@ mod tests {
         );
         let current = field_captures(&[full, batch], &source).unwrap();
         assert_eq!(current["#Vendor"], (0, true, Some(0.4)));
+    }
+    #[test]
+    fn a_value_sample_lowers_to_an_accepted_bounded_projection() {
+        // The bundled profile accepts a tag in a projection read list.
+        checked_query(r#"#repo = "synthetic" | head(10) | select([#type])"#.into()).unwrap();
+        let source = Scope {
+            repo: Some("synthetic".into()),
+            ..Scope::default()
+        };
+        let query = plan::lower(&Plan {
+            source: source.clone(),
+            filters: vec![],
+            steps: vec![
+                Stage::Head { limit: 10 },
+                Stage::Select {
+                    fields: vec!["#type".into()],
+                },
+            ],
+        })
+        .unwrap()
+        .render();
+        checked_query(query).unwrap();
+        let r = DiscoverRequest {
+            schema_version: 1,
+            environment: EnvironmentId {
+                cloud: Cloud::Us1,
+                tenant: "0".repeat(32),
+                view: "search-all".into(),
+            },
+            start: "2026-01-01T00:00:00Z".into(),
+            end: "2026-01-01T01:00:00Z".into(),
+            census: false,
+            depth: DiscoveryDepth::Full,
+            sources: vec![source.clone()],
+            value_fields: vec![],
+            kind_fields: vec![],
+            max_population_fields_per_source: None,
+            population_fields: vec![],
+            contracts: vec![],
+            max_queries: 200,
+            max_seconds: 900,
+        };
+        // Long names drop from the tail until the query fits the parser's length limit.
+        let long = |c: char| format!("{c}{}", "x".repeat(30_000));
+        let fields = vec!["user".to_string(), long('a'), long('b'), long('c')];
+        let probe = value_sample_probe(&r, &source, &fields, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(probe.fields, fields[..3]);
+        assert!(probe.query.encode_utf16().count() <= MAX_QUERY_UTF16);
+        // Tags, raw messages and patterns are never projected; without a data field, no probe.
+        let ineligible = ["#type", "@rawstring", "a.*", "items[].id"].map(String::from);
+        assert!(
+            value_sample_probe(&r, &source, &ineligible, false)
+                .unwrap()
+                .is_none()
+        );
+        let mut rows = vec![json!({"user":"x"})];
+        assert!(sample_rows(&probe, &rows).is_ok());
+        rows.push(json!({"user":"x","#repo":"synthetic","@timestamp":1}));
+        assert!(sample_rows(&probe, &rows).is_ok());
+        rows.push(json!({"#repo":"other"}));
+        assert!(sample_rows(&probe, &rows).is_err());
+        let mut bad = probe.clone();
+        bad.field = Some("user".into());
+        assert!(sample_rows(&bad, &[]).is_err());
+        bad.field = None;
+        bad.fields = vec!["user".into(), "user".into()];
+        assert!(sample_rows(&bad, &[]).is_err());
+        bad.fields = vec!["#type".into()];
+        assert!(sample_rows(&bad, &[]).is_err());
     }
     #[test]
     fn missing_count_is_not_zero() {

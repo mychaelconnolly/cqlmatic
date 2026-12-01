@@ -91,6 +91,7 @@ impl Scenario {
                 vec![row]
             }
             "value-facet" => vec![json!({p.field.as_ref().unwrap():"synthetic","events":1})],
+            "value-sample" => vec![json!({p.fields[0].as_str():"synthetic-sampled"})],
             _ => panic!("unexpected probe: {p:?}"),
         }
     }
@@ -797,7 +798,8 @@ fn api_and_mcp_emit_identical_stratified_probes_and_population_rates() {
     let mut answer_bytes = 0;
     while output.status == "needs-probes" {
         rounds += 1;
-        assert!(rounds <= 6);
+        // Volume, listings, tags, kinds, rare listings, population, then the value sample.
+        assert!(rounds <= 7);
         let answers = output
             .probes
             .iter()
@@ -907,30 +909,30 @@ fn malformed_facets_budgets_and_timeouts_leave_the_active_pack_untouched() {
 fn expected_searches_follow_the_request_shape() {
     let capped = request();
     // Three base searches and one tag batch at least; at most five facets, ten rare-kind
-    // listings and 128 fields over the full window after a fallback listing.
+    // listings, 128 fields over the full window after a fallback listing and a value sample.
     let expected = discovery::expected_searches(&capped).unwrap();
     assert_eq!(
         (expected.low, expected.minimum_all_live, expected.high),
-        (4, 4, 27)
+        (4, 4, 28)
     );
     let plan = discovery::initial_plan(&capped).unwrap();
     assert_eq!(
         plan["searches"],
-        json!({"expected_low":4,"minimum_all_live":4,"expected_high":27,"limit":capped.max_queries,"below_expected_high":false})
+        json!({"expected_low":4,"minimum_all_live":4,"expected_high":28,"limit":capped.max_queries,"below_expected_high":false})
     );
     let mut two = capped.clone();
     two.sources
         .push(serde_json::from_value(json!({"repo":"second"})).unwrap());
     let two = discovery::expected_searches(&two).unwrap();
-    assert_eq!((two.low, two.minimum_all_live, two.high), (5, 8, 54));
+    assert_eq!((two.low, two.minimum_all_live, two.high), (5, 8, 56));
     let mut valued = capped.clone();
     valued.value_fields = vec!["user".into()];
     assert_eq!(discovery::expected_searches(&valued).unwrap().low, 5);
-    // An uncapped field run measures at most 4000 listed fields.
+    // An uncapped field run measures at most 4000 listed fields and samples their values.
     let mut uncapped = capped.clone();
     uncapped.max_population_fields_per_source = None;
     let full = discovery::expected_searches(&uncapped).unwrap();
-    assert_eq!((full.low, full.high), (4, 210));
+    assert_eq!((full.low, full.high), (4, 211));
     // A census names its own sources.
     let mut census = uncapped.clone();
     census.census = true;

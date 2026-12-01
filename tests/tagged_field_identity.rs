@@ -205,6 +205,7 @@ impl Workflow {
                     json!([row])
                 }
                 "value-facet" => json!([{"user":"synthetic","events":10}]),
+                "value-sample" => json!([{"user":"synthetic-sampled"}]),
                 kind => panic!("Unexpected probe {kind}"),
             };
             let path = self.0.join("answer.json");
@@ -724,6 +725,7 @@ fn first_activation_refuses_duplicate_canonical_tag_spellings() {
                 json!([row])
             }
             "value-facet" => json!([{"user":"synthetic","events":10}]),
+            "value-sample" => json!([{"user":"synthetic-sampled"}]),
             kind => panic!("Unexpected probe {kind}"),
         };
         let path = workflow.0.join("answer.json");
@@ -805,6 +807,8 @@ fn completed_poll_recovery_and_next_probe_preserve_field_measurement_warning() {
             json!([row])
         } else if query.contains("groupBy([user]") {
             json!([{"user":"synthetic","events":10}])
+        } else if query.contains("| head(10) | select([") {
+            json!([{"user":"synthetic-sampled"}])
         } else if query.contains("=* | count(as=events)") {
             json!([{"events":u32::from(query.contains("#event.dataset")) * 10}])
         } else {

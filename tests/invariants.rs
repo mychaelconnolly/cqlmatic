@@ -145,6 +145,10 @@ fn kind_fake(field: &str, facet_rows: Vec<Value>) -> Fake {
         rows.push(vec![json!({"total":"3","c0":"3"})]);
     }
     rows.push(facet_rows);
+    // A listed data field is sampled after the facets.
+    if !field.starts_with('#') {
+        rows.push(vec![json!({field:"sampled"})]);
+    }
     Fake {
         rows: rows.into(),
         starts: 0,
@@ -326,6 +330,8 @@ fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
     rows.push(tag_batch_row(&["#event_simpleName"]));
     rows.push(vec![json!({"total":"3","c0":"0","c1":"3","c2":"2"})]);
     rows.push(vec![json!({"#event_simpleName":"synthetic","events":"3"})]);
+    // The value sample precedes the requested facets.
+    rows.push(vec![json!({"user":"SYNTH\\analyst","peer":"192.0.2.9:22"})]);
     rows.push(vec![json!({"peer":"same","events":"3"})]);
     rows.push(vec![json!({"user":"same","events":"2"})]);
     let mut fake = Fake {
@@ -341,6 +347,20 @@ fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
     assert!(fake.rows.is_empty());
     assert_eq!(p.data.values.len(), 2);
     assert_ne!(p.data.values[0]["id"], p.data.values[1]["id"]);
+    // Sampled shapes join the requested facets' shapes; raw samples stay out of the pack.
+    let shapes = |path: &str| {
+        p.data
+            .fields
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap()
+            .get("value_shapes")
+            .cloned()
+    };
+    assert_eq!(shapes("user"), Some(json!(["domain_user", "text"])));
+    assert_eq!(shapes("peer"), Some(json!(["ip_with_port", "text"])));
+    assert_eq!(shapes("only_seen"), None);
+    assert!(!serde_json::to_string(&p).unwrap().contains("192.0.2.9"));
     let f = p
         .data
         .fields

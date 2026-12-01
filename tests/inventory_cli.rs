@@ -1040,6 +1040,7 @@ fn relay(
                 "value-facet" => {
                     json!([{probe["field"].as_str().unwrap():"synthetic","events":10}])
                 }
+                "value-sample" => json!([]),
                 kind => panic!("unexpected probe {kind}"),
             };
             let file = fixture(
@@ -2411,13 +2412,18 @@ fn hint_boundary_does_not_credit_earlier_fields_or_unavailable_checkpoints() {
             if probes.iter().all(|probe| probe["kind"] == "value-facet") {
                 break;
             }
-            for probe in probes {
+            // The value sample shares the facet's stage; answer it and stop before the facet.
+            for probe in probes
+                .into_iter()
+                .filter(|probe| probe["kind"] != "value-facet")
+            {
                 let rows = match probe["kind"].as_str().unwrap() {
                     "volume" => json!([{"events":10}]),
                     "fieldset" => json!([{"field":"hinted_field"},{"field":"unrelated_field"}]),
                     "dataset-facet" => json!([]),
                     "tag-batch" => zero_tag_batch(&probe),
                     "population" => json!([{"total":10,"c0":10,"c1":10}]),
+                    "value-sample" => json!([]),
                     kind => panic!("Unexpected probe {kind}"),
                 };
                 call(
@@ -2793,6 +2799,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
     if let Some(owner) = checkpoint["session"].get("inventory_owner") {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
+        binding.extend_from_slice(b"\0bounded-discovery-v4");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v3" {
         binding.extend_from_slice(b"\0bounded-discovery-v3");
@@ -5305,6 +5314,7 @@ fn complete_offline_relay_inventory_derives_completion_and_detects_pack_changes(
                     json!([row])
                 }
                 "tag-batch" => zero_tag_batch(probe),
+                "value-sample" => json!([]),
                 kind => panic!("unexpected probe {kind}"),
             };
             let result = fixture(
@@ -6471,7 +6481,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                 }
                 let rows = if query.contains("fieldset(") {
                     json!([{"field":"aid"}])
-                } else if query.contains("groupBy") {
+                } else if query.contains("groupBy") || query.contains("| head(10) | select([") {
                     json!([])
                 } else if query.contains("as=total") {
                     let row = query.split("as=c").enumerate().fold(

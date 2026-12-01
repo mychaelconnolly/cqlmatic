@@ -783,6 +783,10 @@ pub enum QueryResultAssertion {
 pub struct FieldObservation {
     pub field: String,
     pub positive_rows: u64,
+    /// Structural hints of the field's positive values, sorted, at most eight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, schemars(schema_with = "crate::value_shapes::schema"))]
+    pub value_shapes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1553,6 +1557,11 @@ impl QueryObservation {
                     "Query observations require distinct fields with 1..9999 positive rows.",
                 ));
             }
+            if !crate::value_shapes::valid(&field.value_shapes) {
+                return Err(fail(
+                    "Query observation value shapes must be distinct known tags in sorted order, at most eight.",
+                ));
+            }
         }
         Ok(())
     }
@@ -1854,16 +1863,14 @@ impl QueryObservation {
                 "Empty or cap-sized results cannot establish field observations.",
             ));
         }
-        const HOST_METADATA: [&str; 7] = [
-            "@timestamp",
-            "@timestamp.nanos",
-            "@id",
-            "@ingesttimestamp",
-            "@timezone",
-            "#repo",
-            "#type",
-        ];
-        let mut fields = BTreeMap::<String, u64>::new();
+        // A retained observation recorded before value shapes existed replays without them.
+        let record_shapes = retained.is_none_or(|saved| {
+            saved
+                .fields
+                .iter()
+                .any(|field| !field.value_shapes.is_empty())
+        });
+        let mut fields = BTreeMap::<String, (u64, Vec<String>)>::new();
         for row in normalized.rows {
             if let (Some(family), Some(value)) = (&event_family, row.get("#event_simpleName"))
                 && value.as_str() != Some(family)
@@ -1889,7 +1896,7 @@ impl QueryObservation {
                     .is_some_and(|selected| !selected.contains(&field))
                 {
                     // Hosts may return event metadata beside a projection; it is never recorded.
-                    if HOST_METADATA.contains(&field.as_str()) {
+                    if discovery::HOST_METADATA.contains(&field.as_str()) {
                         continue;
                     }
                     return Err(fail(
@@ -1897,7 +1904,7 @@ impl QueryObservation {
                     ));
                 }
                 crate::language::plan::checked_field(&field)?;
-                let positive = match value {
+                let positive = match &value {
                     Value::Null => false,
                     Value::String(value) => !value.trim().is_empty(),
                     Value::Array(value) => !value.is_empty(),
@@ -1905,7 +1912,11 @@ impl QueryObservation {
                     _ => true,
                 };
                 if positive {
-                    *fields.entry(field).or_default() += 1;
+                    let (rows, shapes) = fields.entry(field).or_default();
+                    *rows += 1;
+                    if record_shapes && let Some(tag) = crate::value_shapes::classify(&value) {
+                        crate::value_shapes::insert(shapes, tag);
+                    }
                 }
             }
         }
@@ -1923,9 +1934,10 @@ impl QueryObservation {
             caller_assertion,
             fields: fields
                 .into_iter()
-                .map(|(field, positive_rows)| FieldObservation {
+                .map(|(field, (positive_rows, value_shapes))| FieldObservation {
                     field,
                     positive_rows,
+                    value_shapes,
                 })
                 .collect(),
         };
@@ -2385,6 +2397,24 @@ fn scope_ok(scope: &Scope) -> Result<(), Diagnostic> {
         crate::language::plan::checked_text(kind)?;
     }
     Ok(())
+}
+
+/// Each captured field with every value shape seen on it, over the full vocabulary.
+type ShownFields<'a> = BTreeMap<&'a str, u32>;
+
+fn show_fields<'a>(shown: &mut ShownFields<'a>, capture: &'a QueryObservation) {
+    for field in &capture.fields {
+        *shown.entry(field.field.as_str()).or_default() |=
+            crate::value_shapes::mask(&field.value_shapes);
+    }
+}
+
+fn fields_shown(shown: &ShownFields, capture: &QueryObservation) -> bool {
+    capture.fields.iter().all(|field| {
+        shown
+            .get(field.field.as_str())
+            .is_some_and(|seen| crate::value_shapes::mask(&field.value_shapes) & !seen == 0)
+    })
 }
 
 impl InventoryState {
@@ -4381,46 +4411,40 @@ impl InventoryState {
         *self = candidate;
         Ok(())
     }
-    /// Whether later-ranked captures from the same source and family already show every field.
+    /// Whether later-ranked captures from the same source and family already show every field
+    /// with every value shape the candidate saw.
     pub fn capture_is_covered(&self, candidate: &QueryObservation) -> Result<bool, Diagnostic> {
         let rank = candidate.capture_rank()?;
-        let mut shown = BTreeSet::new();
+        let mut shown = ShownFields::new();
         for capture in &self.captured_observations {
             if capture.source_id == candidate.source_id
                 && capture.event_family == candidate.event_family
                 && capture.capture_rank()? > rank
             {
-                shown.extend(capture.fields.iter().map(|field| &field.field));
+                show_fields(&mut shown, capture);
             }
         }
-        Ok(candidate
-            .fields
-            .iter()
-            .all(|field| shown.contains(&field.field)))
+        Ok(fields_shown(&shown, candidate))
     }
-    /// Drops captures whose fields later-ranked captures of their source and family all show, and
-    /// returns how many were dropped.
+    /// Drops captures whose fields and value shapes later-ranked captures of their source and
+    /// family all show, and returns how many were dropped.
     pub fn drop_covered_captures(&mut self) -> Result<usize, Diagnostic> {
         let mut captures = vec![];
         for (index, capture) in self.captured_observations.iter().enumerate() {
             captures.push((capture.capture_rank()?, index));
         }
         captures.sort();
-        let mut shown = BTreeMap::<_, BTreeSet<&str>>::new();
+        let mut shown = BTreeMap::<_, ShownFields>::new();
         let mut covered = BTreeSet::new();
         for (_, index) in captures.into_iter().rev() {
             let capture = &self.captured_observations[index];
             let fields = shown
                 .entry((&capture.source_id, &capture.event_family))
                 .or_default();
-            if capture
-                .fields
-                .iter()
-                .all(|field| fields.contains(field.field.as_str()))
-            {
+            if fields_shown(fields, capture) {
                 covered.insert(index);
             } else {
-                fields.extend(capture.fields.iter().map(|field| field.field.as_str()));
+                show_fields(fields, capture);
             }
         }
         let mut index = 0;

@@ -78,6 +78,8 @@ impl World {
             }
             "fieldset" => listing(self.recent.get(&source).map_or(&[][..], Vec::as_slice)),
             "dataset-facet" | "record-kind-facet" | "kind-fieldset" | "value-facet" => vec![],
+            // One event of the source, projected onto its first sampled field.
+            "value-sample" => vec![json!({probe.fields[0].as_str():format!("{source}-event")})],
             "tag-batch" => {
                 let mut row = json!({"total":10});
                 for (index, field) in probe.fields.iter().enumerate() {

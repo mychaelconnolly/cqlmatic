@@ -1330,6 +1330,186 @@ fn inspect_reads_the_saved_inventory_active_pack() {
 }
 
 #[test]
+fn inspect_shows_value_shapes_from_the_pack_and_saved_observations() {
+    let temp = Temp::new();
+    let other = Scope {
+        repo: Some("other".into()),
+        ..Scope::default()
+    };
+    let date = "2026-01-02T00:00:00Z";
+    let mut data = pack(true, date).data;
+    // A legacy source slug still maps to its repository's inventory source.
+    let slug = "env:repo:legacy-slug";
+    data.sources[0]["id"] = json!(slug);
+    data.fields[0]["source_id"] = json!(slug);
+    data.fields[0]["value_shapes"] = json!(["text"]);
+    let field = |id: &str, source: &str, path: &str, tag: bool| {
+        json!({"id":id,"source_id":source,"path":path,"data_type":"unknown","is_tag":tag,
+            "evidence_kind":"observed","coverage":{"observed":true},"provenance_ids":["prov:sample"]})
+    };
+    data.fields
+        .push(field("env:field:sample:#user", slug, "user", true));
+    data.fields
+        .push(field("env:field:sample:host", slug, "host", false));
+    let other_id = discovery::source_id(&other);
+    let mut other_source = data.sources[0].clone();
+    other_source["id"] = json!(other_id);
+    other_source["name"] = json!("other");
+    other_source["selectors"] = json!({"repo":"other"});
+    data.sources.push(other_source);
+    data.fields
+        .push(field("env:field:other:user", &other_id, "user", false));
+    data.values.push(
+        json!({"id":"env:value:sample:host","field_id":"env:field:sample:host",
+        "value_kind":"sample","vocabulary":"sampled","evidence_kind":"observed",
+        "provenance_ids":["prov:sample"],"value":"192.0.2.10"}),
+    );
+    let input = Pack::new(environment(), date.into(), data).unwrap();
+    let pack_path = temp.0.join("snapshot/pack.json");
+    save_pack(&pack_path, &input);
+    let file = pack_path.to_str().unwrap();
+
+    let shapes = |view: &Value| {
+        view["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_string(),
+                    row["value_shapes"].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    // An explicit pack is read alone: stored hints and the shapes of stored values.
+    let (code, view) = temp.document(&["env", "inspect", file, "--field", "user"]);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(
+        shapes(&view),
+        [
+            ("env:field:other:user".into(), json!([])),
+            ("env:field:sample:#user".into(), json!([])),
+            ("env:field:sample:user".into(), json!(["text"])),
+        ]
+        .into()
+    );
+    let (_, view) = temp.document(&["env", "inspect", file, "--field", "host"]);
+    assert_eq!(view["fields"][0]["value_shapes"], json!(["bare_ip"]));
+    assert_eq!(view["values"][0]["value"], "192.0.2.10");
+    let (_, full) = temp.document(&["env", "inspect", file, "--full"]);
+    assert_eq!(full["enriched"], true);
+    assert_eq!(full["source_pack_digest"], input.content_digest);
+    assert!(full.get("content_digest").is_none());
+    let host = full["data"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "env:field:sample:host")
+        .unwrap();
+    assert_eq!(host["value_shapes"], json!(["bare_ip"]));
+    // Records without derived hints keep their stored form.
+    let tag = full["data"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "env:field:sample:#user")
+        .unwrap();
+    assert!(tag.get("value_shapes").is_none());
+
+    // The inventory adds what its saved and captured searches saw on the same field.
+    let mut active = state(DiscoveryMode::Full);
+    active
+        .confirm(
+            environment(),
+            TargetScope::SelectedSources,
+            "Synthetic source".into(),
+            vec![source(), other.clone()],
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    attach(&mut active, &pack_path, input.content_digest.clone());
+    let observation = |query: &str, rows: Value, assertion: QueryResultAssertion| {
+        QueryObservation::from_result(
+            query.as_bytes(),
+            json!({"result":rows}).to_string().as_bytes(),
+            environment(),
+            source(),
+            "2026-01-01T00:00:00Z".into(),
+            "2026-01-01T00:15:00Z".into(),
+            "2026-01-01T00:16:00Z".into(),
+            assertion,
+            temp.0.join("audit.json").to_string_lossy().into_owned(),
+        )
+        .unwrap()
+    };
+    active.query_observations.push(observation(
+        "#repo=sample | select([user])",
+        json!([{"user":"SYNTH\\analyst"}]),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+    ));
+    active.captured_observations.push(observation(
+        "#repo=sample | select([#user])",
+        json!([{"#user":"192.0.2.10:443"}]),
+        QueryResultAssertion::ClientHookCapture,
+    ));
+    let state_path = temp.0.join("chosen/state.json");
+    save_state(&state_path, &active);
+    let state_file = state_path.to_str().unwrap();
+    let before = [
+        fs::read(&state_path).unwrap(),
+        fs::read(&pack_path).unwrap(),
+    ];
+    let (code, view) = temp.document(&["env", "inspect", "--state", state_file, "--field", "user"]);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(
+        shapes(&view),
+        [
+            ("env:field:other:user".into(), json!([])),
+            ("env:field:sample:#user".into(), json!(["ip_with_port"])),
+            (
+                "env:field:sample:user".into(),
+                json!(["domain_user", "text"])
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(view["pack_id"], input.content_digest);
+    let (_, limited) = temp.document(&[
+        "env", "inspect", "--state", state_file, "--field", "user", "--limit", "1",
+    ]);
+    assert_eq!(limited["fields"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["omitted_fields"], 2);
+    let (_, filtered) = temp.document(&[
+        "env", "inspect", "--state", state_file, "--full", "--source", slug,
+    ]);
+    assert_eq!(filtered["filtered"], true);
+    assert_eq!(filtered["enriched"], true);
+    assert_eq!(filtered["source_pack_digest"], input.content_digest);
+    assert!(filtered.get("content_digest").is_none());
+    let (_, summary) = temp.document(&["env", "inspect", "--state", state_file, "--summary"]);
+    assert!(summary.get("fields").is_none());
+    assert!(!summary.to_string().contains("value_shapes"));
+    let (_, overview) = temp.document(&["env", "inspect", "--state", state_file]);
+    assert!(!overview.to_string().contains("value_shapes"));
+    // Reading changes neither the inventory nor the pack.
+    assert_eq!(
+        [
+            fs::read(&state_path).unwrap(),
+            fs::read(&pack_path).unwrap()
+        ],
+        before
+    );
+
+    // A pack without derived hints returns its stored snapshot, digest included.
+    let plain_path = temp.0.join("plain/pack.json");
+    let plain = pack(true, date);
+    save_pack(&plain_path, &plain);
+    let (_, full) = temp.document(&["env", "inspect", plain_path.to_str().unwrap(), "--full"]);
+    assert_eq!(full, serde_json::to_value(&plain).unwrap());
+}
+
+#[test]
 fn import_replace_rejects_input_aliases_and_keeps_real_output_replacement() {
     let temp = Temp::new();
     let descriptor = temp.0.join("environment.json");

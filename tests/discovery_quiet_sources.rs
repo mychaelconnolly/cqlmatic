@@ -251,6 +251,12 @@ impl World {
             ("value-facet", json!([{field: "synthetic", "events": 3}]))
         } else if query.contains("groupBy([") {
             ("record-kind-facet", json!([]))
+        } else if query.contains("| head(10) | select([") {
+            // The value sample of a live source with listed fields.
+            (
+                "value-sample",
+                json!([{"user": format!("{source}-sampled-user")}]),
+            )
         } else if query.ends_with("count(as=events)") {
             ("volume", json!([{"events":self.volume[&source]}]))
         } else {
@@ -557,6 +563,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v4");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v3" {
         bytes.extend_from_slice(b"\0bounded-discovery-v3");
     }
@@ -738,6 +747,49 @@ fn quiet_reopen() {
     let row = dir.saved()["discovery_runs"][0].clone();
     prepare(&dir, 10, &[], &[]);
     assert_eq!(dir.saved()["discovery_runs"][0], row);
+
+    // A sampleless-plan run (0.1.14) measured every volume first: its row keeps the recorded
+    // quiet sources, recomputed from its saved volume answers and still cross-checked.
+    let dir = Temp::new();
+    confirm(&dir, Depth::SourcesOnly, &["alpha", "bravo"]);
+    prepare(&dir, 10, &[], &[]);
+    drive(&dir, &World::new(&[("alpha", 0), ("bravo", 5)]), None);
+    assert_eq!(last_run(&dir)["status"], "complete");
+    assert_eq!(last_run(&dir)["quiet_source_ids"], json!([id("alpha")]));
+    let checkpoint = relay_state(&dir, 0);
+    let mut saved = read(&checkpoint);
+    saved["discovery_algorithm"] = json!("bounded-discovery-v3");
+    saved["session"]["binding_sha256"] = json!(binding(&saved));
+    write(&checkpoint, &saved);
+    let inspected = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();
+    assert_eq!(
+        cqlmatic::mcp::quiet_source_ids(&inspected).unwrap(),
+        Some(vec![id("alpha")])
+    );
+    let report = status(&dir);
+    assert_eq!(
+        report["discovery_runs"][0]["quiet_source_ids"],
+        json!([id("alpha")])
+    );
+    assert!(source_status(&report, &id("alpha")).get("quiet").is_some());
+    let original = tampered(&dir, |state| {
+        state["discovery_runs"][0]["quiet_source_ids"] = json!([]);
+    });
+    // A row whose quiet list disagrees with the checkpoint is not trusted as that run.
+    let report = status(&dir);
+    assert!(
+        report["completion_detail"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read"),
+        "{report}"
+    );
+    fs::write(dir.state(), original).unwrap();
+    assert!(
+        source_status(&status(&dir), &id("alpha"))
+            .get("quiet")
+            .is_some()
+    );
 }
 
 fn work(dir: &Temp, name: &str) -> Value {

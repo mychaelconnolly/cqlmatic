@@ -140,6 +140,17 @@ fn rows(probe: &Value, sampled: &[&str], rare: &[&str]) -> Vec<Value> {
             let field = probe["field"].as_str().unwrap();
             vec![json!({field:"sample", "events":75})]
         }
+        // One projected event: a bare address for each projected address field.
+        "value-sample" => {
+            let mut row = json!({});
+            for field in probe["fields"].as_array().unwrap() {
+                let field = field.as_str().unwrap();
+                if field.ends_with(".ip") {
+                    row[field] = json!("192.0.2.10");
+                }
+            }
+            vec![row]
+        }
         kind => panic!("unexpected search {kind}"),
     }
 }
@@ -149,7 +160,7 @@ fn measured(pack: &Pack) -> &Value {
 }
 
 #[test]
-fn quick_map_observes_analyst_fields_with_the_same_search_count() {
+fn quick_map_observes_analyst_fields_without_another_population_search() {
     let relay = Relay::new("wide");
     let sampled = [TAGS.as_slice(), &METADATA, &VENDOR, &ANALYST].concat();
     let mut r = request();
@@ -168,6 +179,7 @@ fn quick_map_observes_analyst_fields_with_the_same_search_count() {
             "tag-batch",
             "record-kind-facet",
             "population",
+            "value-sample",
             "value-facet"
         ]
     );
@@ -199,6 +211,49 @@ fn quick_map_observes_analyst_fields_with_the_same_search_count() {
     let mut expected = expected;
     expected.sort_unstable();
     assert_eq!(measured(&pack), &json!(expected));
+    // The value sample projects all twenty selected data fields: address, account and host
+    // names first, then other lowercase names, other names and metadata.
+    assert_eq!(
+        searches[6]["fields"],
+        json!([
+            "destination.ip",
+            "dns.question.name",
+            "host.name",
+            "process.name",
+            "source.ip",
+            "user.name",
+            "destination.port",
+            "event.action",
+            "event.category",
+            "http.request.method",
+            "network.direction",
+            "network.protocol",
+            "source.port",
+            "url.full",
+            "user.id",
+            "Vendor.action",
+            "Vendor.message",
+            "Vendor.reason",
+            "Vendor.zzkind",
+            "@timezone"
+        ])
+    );
+    let query = searches[6]["mcp"]["arguments"]["query_string"]
+        .as_str()
+        .unwrap();
+    assert!(
+        query.starts_with(r#"#repo = "synthetic" | head(10) | select(["#),
+        "{query}"
+    );
+    for path in ["source.ip", "destination.ip"] {
+        let field = pack
+            .data
+            .fields
+            .iter()
+            .find(|field| field["path"] == path)
+            .unwrap();
+        assert_eq!(field["value_shapes"], json!(["bare_ip"]), "{path}");
+    }
 
     let (_, report) = mcp::inspect_completed_report(&relay.0.join("state.json")).unwrap();
     let batch = &report.captures[3];
@@ -312,9 +367,15 @@ fn rare_fields_keep_precedence_and_tag_priority_uses_the_population_window() {
     let (searches, pack) = Relay::new("rare-only").run(r, &sampled, &rare);
     let selected = json!(["#Vendor", "#custom.b", "Vendor.rare", "rare.normalized"]);
     assert_eq!(measured(&pack), &selected);
-    let population = searches.last().unwrap();
+    let population = &searches[searches.len() - 2];
     assert_eq!(population["kind"], "population");
     assert_eq!(population["fields"], selected);
+    // The sample follows, projecting the selected data fields over the recent window: fields
+    // found only over the full window take no wider sample.
+    let sample = searches.last().unwrap();
+    assert_eq!(sample["kind"], "value-sample");
+    assert_eq!(sample["fields"], json!(["rare.normalized", "Vendor.rare"]));
+    assert_eq!(sample["mcp"]["arguments"]["start"], "2026-01-01T00:45:00Z");
     assert_eq!(
         population["mcp"]["arguments"]["start"],
         "2026-01-01T00:00:00Z"

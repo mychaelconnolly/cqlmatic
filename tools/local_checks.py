@@ -80,7 +80,7 @@ def fixture(probe):
     else:
         name = {"census": "census.json", "volume": "count.json", "dataset-facet": "dataset.json",
                 "fieldset": "fieldset.json", "population": "population.json", "tag-batch": "tags.json",
-                "value-facet": "value.json"}[kind]
+                "value-facet": "value.json", "value-sample": "value-sample.json"}[kind]
     return REPO / "examples" / "mcp" / name
 
 
@@ -107,6 +107,11 @@ def synthetic_replay(binary, out):
     if code != 0 or step.get("status") != "complete" or not all(
             path.is_file() and path.stat().st_size for path in (pack, receipt)):
         raise RuntimeError("Replay did not activate")
+    # The sample answer's value reaches the pack only as its structural tag.
+    packed = json.loads(pack.read_bytes())
+    user = [f for f in packed["data"]["fields"] if f["path"] == "user" and not f["is_tag"]]
+    if b"qa-shape-only-marker" in pack.read_bytes() or len(user) != 1 or user[0].get("value_shapes") != ["text"]:
+        raise RuntimeError("Synthetic value shapes changed")
     text = 'show events from synthetic_repo where user equals "synthetic-user" select user limit 20'
     ambiguous, _ = cli(binary, ["generate", "--intent", text, "--pack", str(pack), "--require-observed", "--json"],
                        out, "generate-ambiguous", (1,))

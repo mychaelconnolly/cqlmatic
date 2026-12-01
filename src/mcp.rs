@@ -863,9 +863,14 @@ use crate::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v3";
+const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v4";
+/// The plan of 0.1.14: tag batches and volume-first measurement without value samples. Its
+/// checkpoints stay readable.
+const SAMPLELESS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v3";
 /// The plan of earlier builds: measured each source in turn. Its checkpoints stay readable.
 const EARLIER_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v2";
+/// The only release that wrote the sampleless plan.
+const SAMPLELESS_PRODUCER: &str = "0.1.14";
 
 #[path = "discovery_session.rs"]
 mod session;
@@ -1424,7 +1429,12 @@ fn inspect_checkpoint(
                 .get("discovery_algorithm")
                 .and_then(Value::as_str)
                 .is_some_and(|plan| {
-                    [DISCOVERY_ALGORITHM, EARLIER_DISCOVERY_ALGORITHM].contains(&plan)
+                    [
+                        DISCOVERY_ALGORITHM,
+                        SAMPLELESS_DISCOVERY_ALGORITHM,
+                        EARLIER_DISCOVERY_ALGORITHM,
+                    ]
+                    .contains(&plan)
                 }))
     {
         return Err(Diagnostic::error(
@@ -1454,20 +1464,36 @@ fn inspect_checkpoint(
                         | "0.1.11"
                         | "0.1.12"
                         | "0.1.13"
+                        | "0.1.14"
                 )
         }
         3 => matches!(
             state.producer_version.as_str(),
-            "0.1.6" | "0.1.7" | "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13"
+            "0.1.6"
+                | "0.1.7"
+                | "0.1.8"
+                | "0.1.9"
+                | "0.1.10"
+                | "0.1.11"
+                | "0.1.12"
+                | "0.1.13"
+                | "0.1.14"
         ),
         _ => false,
+    };
+    // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
+    // sampleless one, and only this build the current one.
+    let plan_producer = match state.discovery_algorithm.as_str() {
+        DISCOVERY_ALGORITHM => state.producer_version == producer,
+        SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
+        // 0.1.14 never wrote the earlier plan; this build's own history may carry it.
+        _ => state.producer_version == producer || state.producer_version != SAMPLELESS_PRODUCER,
     };
     if state.format != "cqlmatic-mcp-state"
         || ![STATE_SCHEMA_VERSION, 3].contains(&state.schema_version)
         || (state.schema_version == 3) != state.session.is_some()
         || (state.producer_version != producer && !compatible_history)
-        // Every listed earlier release wrote only the earlier plan.
-        || (state.discovery_algorithm == DISCOVERY_ALGORITHM && state.producer_version != producer)
+        || !plan_producer
         || !matches!(
             state.status.as_str(),
             "needs-probes"
@@ -1622,17 +1648,21 @@ fn wire_probe(state: &State, p: &Probe) -> Value {
 }
 pub fn cost(state: &State, ready: usize) -> Cost {
     let limit = state.request.max_queries;
-    let (expected_low, minimum_all_live, expected_high) =
-        if state.discovery_algorithm == DISCOVERY_ALGORITHM {
-            discovery::expected_searches(&state.request).map_or((None, None, None), |e| {
-                (Some(e.low), Some(e.minimum_all_live), Some(e.high))
-            })
-        } else {
-            // An earlier-plan checkpoint keeps the figures of its own plan.
-            discovery::earlier_plan_searches(&state.request).map_or((None, None, None), |e| {
-                (Some(e.0.min(limit)), None, e.1.map(|high| high.min(limit)))
-            })
-        };
+    let figures = |e: Option<discovery::ExpectedSearches>| {
+        e.map_or((None, None, None), |e| {
+            (Some(e.low), Some(e.minimum_all_live), Some(e.high))
+        })
+    };
+    // An earlier-plan checkpoint keeps the figures of its own plan.
+    let (expected_low, minimum_all_live, expected_high) = match state.discovery_algorithm.as_str() {
+        DISCOVERY_ALGORITHM => figures(discovery::expected_searches(&state.request)),
+        SAMPLELESS_DISCOVERY_ALGORITHM => {
+            figures(discovery::sampleless_plan_searches(&state.request))
+        }
+        _ => discovery::earlier_plan_searches(&state.request).map_or((None, None, None), |e| {
+            (Some(e.0.min(limit)), None, e.1.map(|high| high.min(limit)))
+        }),
+    };
     Cost {
         searches: Searches {
             used: state
@@ -1708,9 +1738,9 @@ fn progress(
 }
 
 /// Source IDs whose accepted volume answer is zero, in request order, from the checkpoint's
-/// verified answers. Only checkpoints of the current plan record them.
+/// verified answers. Only plans that measure every volume first record them.
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
-    if state.discovery_algorithm != DISCOVERY_ALGORITHM {
+    if state.discovery_algorithm == EARLIER_DISCOVERY_ALGORITHM {
         return Ok(None);
     }
     Ok(Some(
@@ -2387,6 +2417,7 @@ mod recovery_tests {
             ("fieldset", _) => include_str!("../examples/mcp/fieldset.json"),
             ("population", _) => include_str!("../examples/mcp/population.json"),
             ("value-facet", _) => include_str!("../examples/mcp/value.json"),
+            ("value-sample", _) => include_str!("../examples/mcp/value-sample.json"),
             ("record-kind-facet", Some("#type")) => include_str!("../examples/mcp/kind.json"),
             ("record-kind-facet", Some("#event_simpleName")) => {
                 include_str!("../examples/mcp/simple-name.json")
@@ -2458,10 +2489,16 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// Released producers wrote the earlier plan, so their simulated history carries it.
+    /// Released producers wrote the plan of their release, so their simulated history carries
+    /// it: the sampleless plan for 0.1.14, the earlier plan before it.
     fn released(state: &mut State, producer: &str) {
         state.producer_version = producer.into();
-        state.discovery_algorithm = EARLIER_DISCOVERY_ALGORITHM.into();
+        state.discovery_algorithm = if producer == SAMPLELESS_PRODUCER {
+            SAMPLELESS_DISCOVERY_ALGORITHM
+        } else {
+            EARLIER_DISCOVERY_ALGORITHM
+        }
+        .into();
         if let Some(session) = &state.session {
             let digest = session::binding(state, session).unwrap();
             let mut value = serde_json::to_value(&*state).unwrap();
@@ -2871,6 +2908,115 @@ mod recovery_tests {
     }
 
     #[test]
+    fn sampleless_ended_attempts_keep_their_measurement_rules_for_a_later_reader() {
+        let run = ready_kind(false, true);
+        let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
+        let mut attempt = saved["session"]["attempts"][0].clone();
+        let probe: Probe = serde_json::from_value(attempt["probe"].clone()).unwrap();
+        let id = discovery::probe_id(
+            saved["request"]["environment"]["view"].as_str().unwrap(),
+            &probe,
+        );
+        let accepted = &saved["answers"][id];
+        let accepted_raw = capture_bytes(
+            accepted["raw_hex"].as_str().unwrap(),
+            accepted["raw_sha256"].as_str().unwrap(),
+        )
+        .unwrap();
+        released_json(&mut saved, SAMPLELESS_PRODUCER);
+        assert_eq!(saved["discovery_algorithm"], SAMPLELESS_DISCOVERY_ALGORITHM);
+        saved["status"] = json!("paused");
+        saved["answers"] = json!({});
+        let mut store_attempt = |label: &str, raw: &[u8]| {
+            attempt["outcome"] = json!(label);
+            attempt["terminal"] = json!({"file":run.directory.join("answer.json"),
+                "raw_hex":raw_hex(raw),"raw_sha256":sha256_hex(raw)});
+            saved["session"]["attempts"] = json!([attempt]);
+            fs::write(&run.state, serde_json::to_vec(&saved).unwrap()).unwrap();
+        };
+        // A later reader admits its ended attempts; an unusable list must still fail today's
+        // measurement, because 0.1.14 measured by the same rules.
+        for (label, raw) in HOSTED_ENDINGS
+            .into_iter()
+            .chain([("completed-unusable", b"{\"result\":[]}".as_slice())])
+        {
+            store_attempt(label, raw);
+            let before = fs::read(&run.state).unwrap();
+            let history = inspect_state_for_producer(&run.state, "0.1.15")
+                .unwrap_or_else(|diagnostic| panic!("{label}: {diagnostic:?}"));
+            assert_eq!(history.status, "paused");
+            assert_eq!(quiet_source_ids(&history).unwrap(), Some(vec![]));
+            assert!(cost(&history, 0).searches.minimum_all_live.is_some());
+            assert!(require_current_producer(&history).is_err());
+            assert_eq!(fs::read(&run.state).unwrap(), before);
+        }
+        store_attempt("completed-unusable", &accepted_raw);
+        assert_eq!(
+            inspect_state_for_producer(&run.state, "0.1.15")
+                .unwrap_err()
+                .code,
+            "MCP_STATE_TAMPERED"
+        );
+    }
+
+    #[test]
+    fn each_plan_is_readable_only_from_the_releases_that_wrote_it() {
+        let run = empty_run();
+        let request: DiscoverRequest =
+            serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+        let output =
+            init_resumable(request, &run.state, &run.pack, &run.receipt, Transport::Mcp).unwrap();
+        dispatch(&run.state, output.probes[0]["probe_id"].as_str().unwrap()).unwrap();
+        let current = read_state(&run.state).unwrap();
+        assert_eq!(current.discovery_algorithm, DISCOVERY_ALGORITHM);
+        let relabel = |producer: &str, plan: &str| {
+            let mut value = serde_json::to_value(&current).unwrap();
+            value["producer_version"] = json!(producer);
+            value["discovery_algorithm"] = json!(plan);
+            let state: State = serde_json::from_value(value.clone()).unwrap();
+            value["session"]["binding_sha256"] =
+                json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
+            fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        for (producer, plan, reader, admitted) in [
+            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.14", true),
+            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.15", false),
+            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.15", true),
+            ("0.1.14", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.14", true),
+            ("0.1.14", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.15", true),
+            ("0.1.13", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.15", false),
+            ("0.1.15", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.15", false),
+            ("0.1.13", EARLIER_DISCOVERY_ALGORITHM, "0.1.15", true),
+            ("0.1.14", EARLIER_DISCOVERY_ALGORITHM, "0.1.14", true),
+            ("0.1.14", EARLIER_DISCOVERY_ALGORITHM, "0.1.15", false),
+            ("0.1.13", DISCOVERY_ALGORITHM, "0.1.14", false),
+        ] {
+            relabel(producer, plan);
+            let before = fs::read(&run.state).unwrap();
+            let result = inspect_state_for_producer(&run.state, reader);
+            assert_eq!(fs::read(&run.state).unwrap(), before);
+            match (result, admitted) {
+                (Ok(state), true) => {
+                    assert_eq!(state.discovery_algorithm, plan);
+                }
+                (Err(diagnostic), false) => {
+                    assert_eq!(
+                        diagnostic.code, "MCP_STATE_TAMPERED",
+                        "{producer} {plan} {reader}"
+                    );
+                }
+                (result, _) => panic!("{producer} {plan} {reader}: {:?}", result.err()),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V0114_BINARY to the unmodified release executable"]
+    fn genuine_version_0114_ended_attempts_are_readable_by_a_later_producer() {
+        assert_genuine_ended_attempt_history("CQLMATIC_V0114_BINARY", "0.1.14", "0.1.15");
+    }
+
+    #[test]
     #[ignore = "Set CQLMATIC_V018_BINARY to the unmodified release executable"]
     fn genuine_version_018_ended_attempts_are_readable_by_a_later_producer() {
         assert_genuine_ended_attempt_history("CQLMATIC_V018_BINARY", "0.1.8", "0.1.14");
@@ -2964,6 +3110,14 @@ mod recovery_tests {
             let saved: Value = serde_json::from_slice(&before).unwrap();
             assert_eq!(saved["producer_version"], writer_version);
             assert_eq!(saved["session"]["attempts"][0]["outcome"], label);
+            assert_eq!(
+                saved["discovery_algorithm"],
+                if writer_version == SAMPLELESS_PRODUCER {
+                    SAMPLELESS_DISCOVERY_ALGORITHM
+                } else {
+                    EARLIER_DISCOVERY_ALGORITHM
+                }
+            );
             let history = inspect_ended_history(&run.state, writer_version, reader_version)
                 .unwrap_or_else(|diagnostic| panic!("{writer_version} {label}: {diagnostic:?}"));
             assert_eq!(history.status, "paused");
