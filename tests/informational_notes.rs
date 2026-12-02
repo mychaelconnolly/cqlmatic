@@ -24,7 +24,7 @@ const NOTES: [(&str, &[&str]); 10] = [
     ),
     ("* | regex(\"needle\")", &["CQL_RAW_SCAN_COST"]),
     (
-        "kind=a | match(file=\"hosts.csv\", field=host, column=host)",
+        "kind=a | match(file=\"hosts.csv\", field=host, column=host, strict=true)",
         &["CQL_LOOKUP_COMPLETENESS", "CQL_TARGET_REQUIREMENT"],
     ),
     (

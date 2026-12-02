@@ -302,3 +302,70 @@ fn join_functions_are_top_level_in_their_own_query() {
         accepted(query);
     }
 }
+
+fn advisories(query: &str, code: &str) -> Vec<Diagnostic> {
+    let result = check(query);
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == code)
+        .cloned()
+        .collect();
+    if !found.is_empty() {
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(found.iter().all(|d| d.severity == Severity::Warning));
+        assert_eq!(result.exit_code(false), 0, "{query}");
+        assert_eq!(result.exit_code(true), 1, "{query}");
+    }
+    found
+}
+
+#[test]
+fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
+    assert_eq!(
+        advisories(
+            r#"x=1 | case { a=1 | v:="a"; b=2 | v:="b" }"#,
+            "CQL_CASE_NO_DEFAULT"
+        )[0]
+        .message,
+        "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept."
+    );
+    assert_eq!(
+        advisories(
+            r#"x=1 | k match { "a" => v:="1"; "b" => v:="2" }"#,
+            "CQL_CASE_NO_DEFAULT"
+        )[0]
+        .message,
+        "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept."
+    );
+    for query in [
+        r#"x=1 | case { regex("(?<user>.+)@", field=email); kind=service }"#,
+        r#"x=1 | case { email=/(?<user>.+)@/; kind=service }"#,
+        r#"x=1 | case { match(file="hosts.csv", field=host); kind=service }"#,
+        r#"x=1 | case { a=1 | v:="a"; * | b=2 | v:="b" }"#,
+        r#"x=1 | case { a=1 | v:=1; * | regex("(?<u>x)", field=y) }"#,
+        r#"x=1 | k match { "a" => v:="1"; "*" => v:="2" }"#,
+        r#"x=1 | k match { "a" => v:="1"; * => b=2 }"#,
+    ] {
+        assert_eq!(advisories(query, "CQL_CASE_NO_DEFAULT").len(), 1, "{query}");
+    }
+    for query in [
+        r#"x=1 | case { a=1 | v:="a"; * | v:="b" }"#,
+        r#"x=1 | case { a=1 | v:="a"; * }"#,
+        r#"x=1 | case { a=1 | v:="a"; true }"#,
+        r#"x=1 | case { a=1 | v:=1; v:=2 }"#,
+        r#"x=1 | case { a=1 | v:=1; * | regex("(?<u>x)", field=y, strict=false) }"#,
+        r#"x=1 | case { a=1 | v:=1; * | case { b=2 | w:=1; * } }"#,
+        r#"x=1 | k match { "a" => v:="1"; * => * }"#,
+        r#"x=1 | k match { "a" => v:="1"; * => v:="2" }"#,
+        "x=1 | case { a=1; b=2 }",
+        "x=1 | case { case { a=1; b=2 }; c=3 }",
+        r#"x=1 | case { match(file="hosts.csv", field=host, include=[]); kind=service }"#,
+        r#"x=1 | k match { "a" => true; "b" => true }"#,
+    ] {
+        assert!(
+            advisories(query, "CQL_CASE_NO_DEFAULT").is_empty(),
+            "{query}"
+        );
+    }
+}

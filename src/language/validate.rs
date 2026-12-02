@@ -16,6 +16,8 @@ pub struct Report {
     pub dropped: BTreeSet<String>,
 }
 
+pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
+
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
         query,
@@ -43,6 +45,7 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         enclosed_queries: 0,
         stored_input: true,
         time_interval_seen: false,
+        in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
     if leading_fixed_time(pipeline) {
@@ -350,6 +353,7 @@ struct Checker<'a> {
     enclosed_queries: usize,
     stored_input: bool,
     time_interval_seen: bool,
+    in_branch: bool,
 }
 impl Checker<'_> {
     fn emit(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>, warning: bool) {
@@ -363,6 +367,46 @@ impl Checker<'_> {
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
+    }
+    fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        if self.in_branch || args.contains_key("strict") {
+            return;
+        }
+        let (code, message) = match function {
+            "regex"
+                if args
+                    .get("regex")
+                    .and_then(|v| v.text())
+                    .is_some_and(|pattern| !regex_captures(pattern).is_empty())
+                    && !self.field_filter(c) =>
+            {
+                (
+                    "CQL_REGEX_STRICT_DEFAULT",
+                    "regex() defaults to strict=true and drops events that do not match. Keep strict=true to filter, or set strict=false to extract fields while keeping unmatched events.",
+                )
+            }
+            "match" if imports_columns(args) => (
+                "CQL_MATCH_STRICT_DEFAULT",
+                "match() defaults to strict=true and drops events with no matching lookup row. Keep strict=true to filter, or set strict=false to enrich while keeping unmatched events.",
+            ),
+            _ => return,
+        };
+        self.emit(code, message, Some(c), true);
+    }
+    /// Whether `c` was written as `field =~ function(...)`, whose field the parser adds as an
+    /// argument that the call's own text lacks.
+    fn field_filter(&self, c: &Call) -> bool {
+        let named_field = |call: &Call| {
+            call.args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some("field"))
+        };
+        named_field(c)
+            && self.query.get(c.start..c.end).is_some_and(|text| {
+                super::parser::parse(text).is_ok_and(
+                    |own| matches!(own.steps.as_slice(), [Step::Call(own)] if !named_field(own)),
+                )
+            })
     }
     fn info(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>) {
         self.emit(code, message, call, true);
@@ -505,6 +549,7 @@ impl Checker<'_> {
         } else {
             context
         };
+        let enclosing_branch = std::mem::replace(&mut self.in_branch, true);
         let mut outcomes = Vec::new();
         for (pipeline, guaranteed_field) in branches {
             for original_step in &pipeline.steps {
@@ -527,6 +572,7 @@ impl Checker<'_> {
             self.pipeline_state(pipeline, context, &mut tables.clone(), &mut branch);
             outcomes.push(branch);
         }
+        self.in_branch = enclosing_branch;
         let mut merged = PipelineState::merge(&outcomes);
         merged.ordered &= incoming.ordered;
         merged
@@ -818,6 +864,9 @@ impl Checker<'_> {
                     }
                 }
                 Step::Case(branches) => {
+                    if !branches.iter().any(retains_every_row) && branches.iter().any(sets_fields) {
+                        self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
+                    }
                     let merged = self.branches(
                         branches.iter().map(|p| (p, None)).collect(),
                         context,
@@ -850,6 +899,9 @@ impl Checker<'_> {
                     present = merged.present;
                 }
                 Step::Match { field, arms } => {
+                    if !arms.iter().any(catch_all_arm) && arms.iter().any(|(_, p)| sets_fields(p)) {
+                        self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
+                    }
                     let previous = std::mem::take(&mut self.fields);
                     self.field(field);
                     if !narrowed
@@ -975,6 +1027,7 @@ impl Checker<'_> {
                         preamble,
                         index.checked_sub(1).map(|previous| &p.steps[previous]),
                     );
+                    self.strict_default(c, spec.name, &args);
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -2308,8 +2361,10 @@ impl Checker<'_> {
                 );
             } else if args.get("limit").and_then(|v| v.text()) == Some("max") {
                 self.info("CQL_GROUPBY_LIMIT", "limit=max still has group and memory ceilings; check the executed result for a cap hit and verify completeness.", Some(c));
-            } else {
+            } else if args.contains_key("limit") {
                 self.info("CQL_GROUPBY_LIMIT", "groupBy can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.", Some(c));
+            } else {
+                self.info("CQL_GROUPBY_LIMIT", GROUPBY_DEFAULT_LIMIT, Some(c));
             }
         }
         if spec.name == "formatTime"
@@ -3991,6 +4046,70 @@ fn first_aggregate(name: &str, effect: Effect) -> bool {
             name,
             "createEvents" | "readFile" | "readPersistedAggregation" | "correlate"
         )
+}
+
+fn filters_events(call: &Call) -> bool {
+    catalog::resolve(call)
+        .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
+}
+
+fn retains_every_row(p: &Pipeline) -> bool {
+    p.steps.iter().all(|step| match step {
+        Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
+        Step::Filter(_) => false,
+        Step::Call(call)
+        | Step::Assign {
+            value: Value::Call(call),
+            ..
+        } => !filters_events(call),
+        Step::Assign { .. } | Step::Link { .. } => true,
+        Step::Case(branches) => branches.iter().any(retains_every_row),
+        Step::Match { arms, .. } => arms.iter().any(catch_all_arm),
+    })
+}
+
+fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
+    matches!(pattern, Pattern::Any) && retains_every_row(p)
+}
+
+fn sets_fields(p: &Pipeline) -> bool {
+    p.steps.iter().any(|step| match step {
+        Step::Filter(filter) => filter_sets_fields(filter),
+        Step::Call(call) => call_sets_fields(call),
+        Step::Assign { .. } => true,
+        Step::Link { .. } => false,
+        Step::Case(branches) => branches.iter().any(sets_fields),
+        Step::Match { arms, .. } => arms.iter().any(|(_, p)| sets_fields(p)),
+    })
+}
+
+fn filter_sets_fields(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            op,
+            value: Pattern::Regex { pattern, .. },
+            ..
+        } if op == "=" => !regex_captures(pattern).is_empty(),
+        Filter::Text(Pattern::Regex { pattern, .. }) => !regex_captures(pattern).is_empty(),
+        Filter::Call(call) => call_sets_fields(call),
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().any(filter_sets_fields),
+        _ => false,
+    }
+}
+
+fn call_sets_fields(call: &Call) -> bool {
+    let Some(resolved) = catalog::resolve(call) else {
+        return true;
+    };
+    let args = &resolved.arguments;
+    resolved.function.resolved_effect(args) != Effect::Filter
+        || resolved.function.name == "match" && imports_columns(args)
+        || catalog::output_writes(call)
+            .is_some_and(|writes| !writes.fields.is_empty() || writes.dynamic_prefix.is_some())
+}
+
+fn imports_columns(args: &BTreeMap<String, &Value>) -> bool {
+    !matches!(args.get("include"), Some(Value::Array(xs)) if xs.is_empty())
 }
 
 fn argument_type(v: &Value, kind: &str) -> bool {
