@@ -1,0 +1,2 @@
+- Compare deployment fields against the matching source scope, retain measured-absence warnings when using an active inventory, and explain skipped field comparisons in grounding output.
+- Warn when a case-sensitive literal differs only in letter case from a matching sampled field value. The advisory omits sample values.

@@ -208,6 +208,9 @@ fn assert_quiet(query: &str, pack: &Pack, key: &str, basis: &str) {
 #[test]
 fn documented_produced_tag_array_and_metadata_fields_are_quiet() {
     let unmeasured = "query-supplied; not measured in selected pack";
+    let array =
+        format!("{unmeasured}; CQL_UNMAPPED_FIELD skipped: covered by array element record");
+    let metadata = format!("{unmeasured}; CQL_UNMAPPED_FIELD skipped: metadata field");
     let listed = "listed field namespace; population not measured";
     for (query, key, basis) in [
         (
@@ -233,12 +236,12 @@ fn documented_produced_tag_array_and_metadata_fields_are_quiet() {
         (
             r#"#repo=alpha_repo | array:contains(array="event.category[]", value="network") | count()"#,
             "alpha_repo:*:event.category[]",
-            unmeasured,
+            array.as_str(),
         ),
         (
             r#"#repo=alpha_repo | @ingesttimestamp > 0 | count()"#,
             "alpha_repo:*:@ingesttimestamp",
-            unmeasured,
+            metadata.as_str(),
         ),
     ] {
         assert_quiet(query, &pack(), key, basis);
@@ -595,13 +598,13 @@ fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
         "#repo=alpha_repo | obj.inner=* | count()",
         &pack,
         "alpha_repo:*:obj.inner",
-        unmeasured,
+        &format!("{unmeasured}; CQL_UNMAPPED_FIELD skipped: covered by documented parent"),
     );
     assert_quiet(
         "#repo=alpha_repo | event.category[9]=* | count()",
         &pack,
         "alpha_repo:*:event.category[9]",
-        unmeasured,
+        &format!("{unmeasured}; CQL_UNMAPPED_FIELD skipped: covered by array element record"),
     );
 }
 
@@ -621,6 +624,12 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
         no_warning(&result, "CQL_UNMAPPED_FIELD");
     }
+    assert_quiet(
+        "#repo=alpha_repo | #event.dataset=auth | count()",
+        &pack,
+        "alpha_repo:*:#event.dataset",
+        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: recorded kind field",
+    );
     let result = check(
         "#repo=beta_repo | #event.dataset=auth | count()",
         Some(&pack),
@@ -878,4 +887,148 @@ fn strict_check_retains_the_literal_source_warning() {
         let correct = check("#repo=alpha_repo | count()", Some(&pack), require_observed);
         assert!(correct.diagnostics.is_empty(), "{correct:?}");
     }
+}
+
+#[test]
+fn field_comparison_matches_named_selectors_and_prefers_fielded_exact_pairs() {
+    let mut sources = sources();
+    sources[0]["selectors"] = json!({"repo":"alpha_repo"});
+    sources[1]["selectors"] = json!({"type":"beta-syslog"});
+    let mut legacy = source("env:source:legacy", "legacy", "legacy-json");
+    legacy.as_object_mut().unwrap().remove("selectors");
+    sources.push(legacy);
+    let mut fields = vec![field("env:repo:alpha", "user", true)];
+    let pack = pack_from(sources.clone(), fields.clone(), "synthetic-view");
+    let result = check("#repo=alpha_repo | missing=*", Some(&pack), false);
+    let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
+    assert!(
+        message.contains("#repo=alpha_repo") && !message.contains("beta-syslog"),
+        "{message}"
+    );
+    assert_quiet(
+        "#repo=unknown | missing=*",
+        &pack,
+        "unknown:*:missing",
+        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: no mapped source matched selection",
+    );
+
+    let type_pack = pack_from(
+        sources.clone(),
+        vec![field("env:repo:beta", "host", true)],
+        "synthetic-view",
+    );
+    one_warning(
+        &check("#type=beta-syslog | missing=*", Some(&type_pack), false),
+        "CQL_UNMAPPED_FIELD",
+    );
+
+    fields.push(field("env:repo:beta", "host", true));
+    let mut child = source("env:source:child", "alpha_repo", "beta-syslog");
+    child["kind"] = json!("source");
+    sources.push(child);
+    fields.push(field("env:source:child", "device", true));
+    let pack = pack_from(sources, fields, "synthetic-view");
+    one_warning(
+        &check(
+            "#repo=alpha_repo #type=beta-syslog | user=*",
+            Some(&pack),
+            false,
+        ),
+        "CQL_UNMAPPED_FIELD",
+    );
+}
+
+#[test]
+fn fieldless_sources_only_veto_comparison_when_their_scope_lacks_field_evidence() {
+    let mut sources = sources();
+    sources[0]["selectors"] = json!({"repo":"alpha_repo"});
+    let mut child = source("env:source:child", "alpha_repo", "alpha-json");
+    child["kind"] = json!("source");
+    sources.push(child);
+    let fields = vec![field("env:repo:alpha", "user", true)];
+    let pack = pack_from(sources.clone(), fields.clone(), "synthetic-view");
+    one_warning(
+        &check(&format!("{ALPHA} | missing=*"), Some(&pack), false),
+        "CQL_UNMAPPED_FIELD",
+    );
+    assert_quiet(
+        "missing=*",
+        &pack,
+        "*:*:missing",
+        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: selected source has no field records (#repo=beta_repo #type=beta-syslog)",
+    );
+    sources[1]["evidence"]["observed"] = json!(false);
+    let pack = pack_from(sources.clone(), fields, "synthetic-view");
+    one_warning(
+        &check("missing=*", Some(&pack), false),
+        "CQL_UNMAPPED_FIELD",
+    );
+
+    let pack = pack_from(sources, vec![], "synthetic-view");
+    assert_quiet(
+        "#repo=beta_repo | missing=*",
+        &pack,
+        "beta_repo:*:missing",
+        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: selected source has no field records (#repo=beta_repo #type=beta-syslog)",
+    );
+}
+
+#[test]
+fn source_membership_explains_why_an_unlisted_field_was_not_compared() {
+    assert_quiet(
+        r##"in(field="#repo", values=["alpha_repo"]) | missing=*"##,
+        &pack(),
+        "*:*:missing",
+        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: in() source selector",
+    );
+}
+
+#[test]
+fn case_advisory_checks_literal_filters_against_scoped_samples() {
+    let mut data = pack().data;
+    for (source, value) in [("alpha", "Sample.exe"), ("beta", "sample.exe")] {
+        data.fields
+            .push(field(&format!("env:repo:{source}"), "FileName", true));
+        data.values.push(json!({
+            "id": format!("env:value:{source}:filename"),
+            "field_id": format!("env:field:env:repo:{source}:FileName"),
+            "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+            "value": value, "provenance_ids": ["prov:synthetic"]
+        }));
+    }
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    for filter in [
+        r#"FileName="sample.exe""#,
+        "FileName=sample.exe",
+        "FileName!=sample.exe",
+        r#"in(field=FileName, values=["sample.exe", "SAMPLE.EXE"])"#,
+        r#"FileName=sample.exe | FileName!=SAMPLE.EXE"#,
+    ] {
+        let result = check(&format!("{ALPHA} | {filter}"), Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{filter}: {result:?}");
+        let message = one_warning(&result, "CQL_VALUE_CASE");
+        assert!(message.contains("FileName"), "{message}");
+        for value in ["Sample.exe", "sample.exe", "SAMPLE.EXE"] {
+            assert!(!message.contains(value), "{message}");
+        }
+    }
+    for query in [
+        "FileName=sample.exe",
+        "#repo=alpha_repo | FileName=Sample.exe",
+        "#repo=alpha_repo | FileName=sample.*",
+        "#repo=alpha_repo | FileName=/sample.exe/i",
+        r#"#repo=alpha_repo | in(field=FileName, values=["sample.exe"], ignoreCase=true)"#,
+        r#"#repo=alpha_repo | in(field=FileName, values=["Sample.exe"])"#,
+        r#"#repo=alpha_repo | FileName := "sample.exe" | FileName=sample.exe"#,
+        r#"#repo=alpha_repo | case { FileName := "sample.exe"; * } | FileName=sample.exe"#,
+        "(#repo=alpha_repo OR #repo=beta_repo) | FileName=sample.exe",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        no_warning(&result, "CQL_VALUE_CASE");
+    }
+    no_warning(
+        &check("#repo=alpha_repo | FileName=sample.exe", Some(&pack), true),
+        "CQL_VALUE_CASE",
+    );
 }

@@ -1178,3 +1178,62 @@ fn captures_assignments_aggregates_selectors_and_extra_fields_stay_refused() {
         );
     }
 }
+
+#[test]
+fn active_inventory_negatives_preserve_basis_and_compare_fields_in_lenient_mode() {
+    const WINDOW: &str = "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z";
+    for (field, observed, stale, saved_observation, warn) in [
+        ("user", false, false, None, true),
+        ("user", true, true, None, false),
+        ("missing", true, true, None, true),
+        ("@ingesttimestamp", true, true, None, false),
+        ("user", false, false, Some(observation()), false),
+    ] {
+        let mut data = data();
+        if stale {
+            data.sources[0]["inventory_status"] = json!("stale");
+        }
+        data.fields[0]["coverage"]["observed"] = json!(observed);
+        data.fields[0]["observation_window"] = json!(WINDOW);
+        let active = pack(data, "2026-01-10T00:00:00Z");
+        let result = app::check_with_evidence(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("#repo=synthetic | {field}=*"),
+                context: Context::default(),
+            },
+            Some(&active),
+            Some(GroundingEvidence {
+                environment: &active.environment,
+                active_pack: Some(&active),
+                query_observations: saved_observation.as_slice(),
+                captured_observations: &[],
+                capabilities: None,
+            }),
+        );
+        let basis = &result.grounding.basis[&format!("synthetic:*:{field}")];
+        let prefix = if saved_observation.is_some() {
+            "caller-attested query observation"
+        } else {
+            "stale, not-reobserved or nonobserved pack measurement remains authoritative"
+        };
+        assert!(basis.starts_with(prefix), "{basis}");
+        if field.starts_with('@') {
+            assert!(
+                basis.ends_with("; CQL_UNMAPPED_FIELD skipped: metadata field"),
+                "{basis}"
+            );
+        } else {
+            assert!(!basis.contains("CQL_UNMAPPED_FIELD skipped"), "{basis}");
+        }
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNMAPPED_FIELD");
+        assert_eq!(warning.is_some(), warn, "{field}: {result:?}");
+        if !observed && warn {
+            assert!(warning.unwrap().message.contains(WINDOW), "{result:?}");
+        }
+    }
+}

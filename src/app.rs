@@ -794,6 +794,7 @@ struct Requirement {
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
     field: String,
+    case_literals: Vec<String>,
     derived: bool,
     conditional: bool,
     origin: Origin,
@@ -1364,6 +1365,10 @@ fn local_field(state: &Flow, field: &str) -> String {
         .unwrap_or_else(|| field.into())
 }
 fn add(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
+    add_read(state, field, Vec::new(), out);
+}
+
+fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut GroundingScan<'_>) {
     if let Some((binding, local)) = local_binding(state, field) {
         let array = &local.array;
         let suffix = &field[binding.len()..];
@@ -1392,6 +1397,7 @@ fn add(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
             scope: state.scope.clone(),
             event_families: state.event_families.clone(),
             field: mapped.clone(),
+            case_literals,
             derived: if suffix.is_empty() {
                 state.array_produces(array)
                     || flat_write
@@ -1432,6 +1438,7 @@ fn add(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
         field: field.into(),
+        case_literals,
         derived: state.produces(field)
             || array && state.array_produces(field)
             || element_written(&state.derived, field),
@@ -1459,6 +1466,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         array: true,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        case_literals: Vec::new(),
         derived: state.array_produces(&field) || element_written(&state.derived, &field),
         conditional: state.array_conditional(&field) || element_written(&state.conditional, &field),
         origin: state.origin,
@@ -1479,6 +1487,7 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
         field: field.into(),
+        case_literals: Vec::new(),
         derived: false,
         conditional: false,
         origin: state.origin,
@@ -1953,7 +1962,21 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                     {
                         add_array(state, &format!("{}[]", field.trim_end_matches("[]")), out);
                     } else {
-                        add(state, &field, out);
+                        let mut literals = Vec::new();
+                        if resolved.function.name == "in"
+                            && name == "field"
+                            && resolved
+                                .arguments
+                                .get("ignoreCase")
+                                .is_none_or(|value| value.boolean() == Some(false))
+                            && let Some(Value::Array(values)) = resolved.arguments.get("values")
+                        {
+                            literals.extend(values.iter().filter_map(|value| match value {
+                                Value::String(text) | Value::Word(text) => Some(text.clone()),
+                                _ => None,
+                            }));
+                        }
+                        add_read(state, &field, literals, out);
                     }
                 }
             }
@@ -2147,7 +2170,13 @@ fn apply_captures(
 }
 fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) {
     match filter {
-        Filter::Compare { field, .. } => add(state, field, out),
+        Filter::Compare { field, op, value } => {
+            let literals = match value {
+                Pattern::Text(text) if matches!(op.as_str(), "=" | "!=") => vec![text.clone()],
+                _ => Vec::new(),
+            };
+            add_read(state, field, literals, out);
+        }
         Filter::And(xs) | Filter::Or(xs) => {
             for x in xs {
                 scan_filter(x, state, out, negated);
@@ -3350,28 +3379,57 @@ fn ground(
         &mut g,
     );
     let lenient = !context.require_observed;
-    let compare = lenient && !in_selector;
-    let pack_sources: Vec<_> = pack
-        .iter()
-        .flat_map(|p| &p.data.sources)
-        .filter_map(|v| environment::source(v).ok())
-        .collect();
+    let primary = pack.map(decoded_of);
+    let pack_sources = primary.map_or(&[][..], |pack| pack.sources.as_slice());
     let mapped: Vec<_> = pack_sources
         .iter()
         .filter(|source| source.selectors.is_some())
         .collect();
-    let mut records = BTreeMap::<String, Vec<(String, environment::LegacyField)>>::new();
-    for field in pack
-        .filter(|_| compare)
-        .iter()
-        .flat_map(|p| &p.data.fields)
-        .filter_map(|v| environment::field(v).ok())
+    let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
+    let mut field_keys = BTreeMap::new();
+    let check_case = lenient
+        && !in_selector
+        && reads.iter().any(|r| {
+            r.is_direct_deployment_input()
+                && !r.uncertain_source
+                && !r.field.starts_with(['#', '@'])
+                && !r.case_literals.is_empty()
+        });
+    for field in primary
+        .filter(|_| lenient)
+        .into_iter()
+        .flat_map(|p| &p.fields)
     {
         let tag = field.is_tag == Some(true) || field.path.starts_with('#');
+        let path = map_path(&field.path, tag);
+        if check_case && !tag && listed(field) {
+            field_keys.insert(field.id.as_str(), (field.source_id.as_str(), path.clone()));
+        }
         records
-            .entry(field.source_id.clone())
+            .entry(&field.source_id)
             .or_default()
-            .push((map_path(&field.path, tag), field));
+            .push((path, field));
+    }
+    let mut samples = BTreeMap::<&str, BTreeMap<&str, Vec<String>>>::new();
+    for value in pack
+        .filter(|_| check_case)
+        .into_iter()
+        .flat_map(|p| &p.data.values)
+        .filter_map(|value| {
+            <environment::LegacyValue as serde::Deserialize>::deserialize(value).ok()
+        })
+    {
+        if value.vocabulary == "sampled"
+            && let Some((source, field)) = field_keys.get(value.field_id.as_str())
+            && let serde_json::Value::String(text) = value.value
+        {
+            samples
+                .entry(source)
+                .or_default()
+                .entry(field)
+                .or_default()
+                .push(text);
+        }
     }
     let recorded = |value: &str, repo: bool| {
         mapped
@@ -3391,6 +3449,7 @@ fn ground(
     let mut unmapped_selections = BTreeSet::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
     let mut measured_absent = BTreeMap::<(String, Option<String>), BTreeSet<String>>::new();
+    let mut case_mismatches = BTreeSet::new();
     for r in reads {
         let key = format!(
             "{}{}:{}:{}",
@@ -3489,7 +3548,37 @@ fn ground(
             record_basis(&mut g, key, "language-built-in".into());
             continue;
         }
+        let compare = lenient && pack.is_some() && r.origin == Origin::Deployment;
+        let candidates = if compare {
+            field_sources(&selected, &r.scope, |s| records.contains_key(s))
+        } else {
+            Vec::new()
+        };
+        let read = map_path(&r.field, r.field.starts_with('#'));
+        if !samples.is_empty() && !r.case_literals.is_empty() && !r.field.starts_with(['#', '@']) {
+            let values = candidates
+                .iter()
+                .filter(|s| {
+                    s.selectors
+                        .as_ref()
+                        .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
+                })
+                .filter_map(|s| samples.get(s.id.as_str())?.get(read.as_str()))
+                .flatten()
+                .collect::<Vec<_>>();
+            if r.case_literals.iter().any(|literal| {
+                !literal.contains('*')
+                    && values
+                        .iter()
+                        .any(|value| value.eq_ignore_ascii_case(literal))
+                    && !values.contains(&literal)
+            }) {
+                case_mismatches.insert(r.field.clone());
+            }
+        }
+
         let mut winning_namespace = None;
+        let mut observation_error = None;
         if evidence.is_some() || !lenient && r.array {
             match query_observation_basis(
                 &r,
@@ -3504,11 +3593,14 @@ fn ground(
                     continue;
                 }
                 Err(basis) => {
-                    record_basis(&mut g, key.clone(), basis);
-                    if context.require_observed {
-                        g.missing.push(key);
+                    if context.require_observed || pack.is_none() {
+                        record_basis(&mut g, key.clone(), basis);
+                        if context.require_observed {
+                            g.missing.push(key);
+                        }
+                        continue;
                     }
-                    continue;
+                    observation_error = Some(basis);
                 }
                 Ok(None) => {}
             }
@@ -3529,6 +3621,84 @@ fn ground(
             }
             continue;
         };
+        let skipped = if compare {
+            let coverage = candidates
+                .iter()
+                .map(|s| {
+                    (
+                        *s,
+                        records
+                            .get(s.id.as_str())
+                            .map(|fields| map_field(fields, &read, &r.field)),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            if coverage
+                .iter()
+                .any(|(_, status)| matches!(status, Some(MapField::Listed)))
+            {
+                None
+            } else if in_selector {
+                Some("in() source selector".into())
+            } else if r.field.starts_with('@') {
+                Some("metadata field".into())
+            } else if candidates.iter().any(|s| records_kind_field(s, &r.field)) {
+                Some("recorded kind field".into())
+            } else if candidates.is_empty() {
+                Some("no mapped source matched selection".into())
+            } else if let Some(reason) = coverage.iter().find_map(|(_, status)| match status {
+                Some(MapField::Covered(reason)) => Some(*reason),
+                _ => None,
+            }) {
+                Some(reason.into())
+            } else if coverage.iter().any(|(_, status)| status.is_none()) {
+                let sources = labels(
+                    coverage
+                        .iter()
+                        .filter_map(|(s, status)| status.is_none().then_some(*s)),
+                );
+                Some(format!("selected source has no field records ({sources})"))
+            } else {
+                let mut unlisted = Vec::new();
+                let mut absent = BTreeMap::<Option<String>, Vec<_>>::new();
+                for (source, status) in coverage {
+                    match status {
+                        Some(MapField::Unlisted) => unlisted.push(source),
+                        Some(MapField::NotObserved(window)) => {
+                            absent.entry(window).or_default().push(source)
+                        }
+                        _ => {}
+                    }
+                }
+                if !unlisted.is_empty() {
+                    unmapped_fields
+                        .entry(labels(unlisted))
+                        .or_default()
+                        .insert(r.field.clone());
+                }
+                for (window, sources) in absent {
+                    measured_absent
+                        .entry((labels(sources), window))
+                        .or_default()
+                        .insert(r.field.clone());
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let record = |mut basis: String| {
+            if let Some(reason) = skipped {
+                basis.push_str("; CQL_UNMAPPED_FIELD skipped: ");
+                basis.push_str(&reason);
+            }
+            record_basis(&mut g, key.clone(), basis);
+        };
+        if let Some(basis) = observation_error {
+            record(basis);
+            continue;
+        }
         let decoded_p = decoded_of(p);
         let mut matches = decoded_p
             .fields
@@ -3625,7 +3795,7 @@ fn ground(
                     "query-supplied; not measured in selected pack".into()
                 };
             }
-            record_basis(&mut g, key.clone(), basis);
+            record(basis);
             if context.require_observed {
                 if status == Presence::Stale {
                     g.stale.push(key);
@@ -3634,53 +3804,13 @@ fn ground(
                 }
             }
         } else {
-            record_basis(
-                &mut g,
-                key.clone(),
-                if matches.len() > 1 {
-                    ambiguity.unwrap_or_else(|| AMBIGUOUS_FIELD.into())
-                } else {
-                    "query-supplied; not measured in selected pack".into()
-                },
-            );
+            record(if matches.len() > 1 {
+                ambiguity.unwrap_or_else(|| AMBIGUOUS_FIELD.into())
+            } else {
+                "query-supplied; not measured in selected pack".into()
+            });
             if context.require_observed {
                 g.missing.push(key);
-            }
-        }
-        if compare
-            && !selected.is_empty()
-            && !r.field.starts_with('@')
-            && !selected.iter().any(|s| records_kind_field(s, &r.field))
-        {
-            let read = map_path(&r.field, r.field.starts_with('#'));
-            let mut unlisted = Vec::new();
-            let mut absent = BTreeMap::<Option<String>, Vec<_>>::new();
-            // A source the map lists no fields for, as in a sources-only map, has no field
-            // evidence to compare against.
-            let has_field = selected.iter().any(|s| {
-                let Some(fields) = records.get(&s.id) else {
-                    return true;
-                };
-                match map_gap(fields.iter(), &read) {
-                    Some(MapGap::Unlisted) => unlisted.push(*s),
-                    Some(MapGap::NotObserved(window)) => absent.entry(window).or_default().push(*s),
-                    None => return true,
-                }
-                false
-            });
-            if !has_field {
-                if !unlisted.is_empty() {
-                    unmapped_fields
-                        .entry(labels(unlisted))
-                        .or_default()
-                        .insert(r.field.clone());
-                }
-                for (window, sources) in absent {
-                    measured_absent
-                        .entry((labels(sources), window))
-                        .or_default()
-                        .insert(r.field.clone());
-                }
             }
         }
     }
@@ -3820,6 +3950,12 @@ fn ground(
     g.stale.sort();
     g.stale.dedup();
     warnings.extend(unmapped);
+    warnings.extend(case_mismatches.into_iter().map(|field| {
+        Diagnostic::warning(
+            "CQL_VALUE_CASE",
+            format!("Comparison on {field} is case-sensitive, and sampled map values for {field} use different letter case. Match the observed letter case, use a case-insensitive regex, or pass ignoreCase=true to in()."),
+        )
+    }));
     (g, dropped, warnings)
 }
 
@@ -3895,33 +4031,86 @@ fn map_path(path: &str, tag: bool) -> String {
     out
 }
 
-enum MapGap {
+fn field_sources<'a>(
+    selected: &[&'a environment::LegacySource],
+    scope: &Scope,
+    has_fields: impl Fn(&str) -> bool,
+) -> Vec<&'a environment::LegacySource> {
+    let mut candidates = selected
+        .iter()
+        .copied()
+        .filter(|source| {
+            scope.repo.is_none() && scope.type_.is_none()
+                || source.selectors.as_ref().is_some_and(|s| {
+                    scope.repo.is_some() && s.repo == scope.repo
+                        || scope.type_.is_some() && s.type_ == scope.type_
+                })
+        })
+        .collect::<Vec<_>>();
+    let fielded = candidates
+        .iter()
+        .copied()
+        .filter(|s| has_fields(&s.id))
+        .collect::<Vec<_>>();
+    let exact_pair = |s: &environment::LegacySource| {
+        scope.repo.is_some()
+            && scope.type_.is_some()
+            && s.selectors
+                .as_ref()
+                .is_some_and(|s| s.repo == scope.repo && s.type_ == scope.type_)
+    };
+    let prefer_exact = fielded.iter().any(|s| exact_pair(s));
+    candidates.retain(|source| {
+        if fielded.is_empty() {
+            return true;
+        }
+        if has_fields(&source.id) {
+            return !prefer_exact || exact_pair(source);
+        }
+        source.evidence.as_ref().and_then(|e| e.observed) != Some(false)
+            && !source.selectors.as_ref().is_some_and(|child| {
+                fielded
+                    .iter()
+                    .filter_map(|s| s.selectors.as_ref())
+                    .any(|parent| {
+                        (parent.repo.is_none() || parent.repo == child.repo)
+                            && (parent.type_.is_none() || parent.type_ == child.type_)
+                    })
+            })
+    });
+    candidates
+}
+
+enum MapField {
+    Listed,
+    Covered(&'static str),
     Unlisted,
     NotObserved(Option<String>),
 }
 
-fn map_gap<'a>(
-    records: impl Iterator<Item = &'a (String, environment::LegacyField)> + Clone,
-    read: &str,
-) -> Option<MapGap> {
-    let exact: Vec<_> = records
-        .clone()
-        .filter(|(path, _)| path == read || read.ends_with("[]") && path_contains(read, path))
-        .map(|(_, field)| field)
-        .collect();
-    if exact.iter().any(|field| listed(field)) {
-        None
-    } else if !exact.is_empty() {
-        let window = exact.iter().find_map(|f| f.observation_window.clone());
-        Some(MapGap::NotObserved(window))
-    } else if records.into_iter().any(|(path, field)| {
+fn map_field(records: &[(String, &environment::LegacyField)], read: &str, field: &str) -> MapField {
+    let exact = || {
+        records
+            .iter()
+            .filter(|(path, _)| path == read || read.ends_with("[]") && path_contains(read, path))
+            .map(|(_, record)| *record)
+    };
+    if exact().any(|record| {
+        listed(record) && record.path.trim_start_matches('#') == field.trim_start_matches('#')
+    }) {
+        MapField::Listed
+    } else if exact().any(listed) {
+        MapField::Covered("covered by array element record")
+    } else if exact().next().is_some() {
+        MapField::NotObserved(exact().find_map(|f| f.observation_window.clone()))
+    } else if records.iter().any(|(path, field)| {
         field.evidence_kind == "documented"
             && matches!(field.data_type.as_str(), "object" | "array")
             && path_contains(path, read)
     }) {
-        None
+        MapField::Covered("covered by documented parent")
     } else {
-        Some(MapGap::Unlisted)
+        MapField::Unlisted
     }
 }
 
