@@ -138,6 +138,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "source=demo | user.name=*",
     ),
     (
+        "CQL_FIELD_COMPARE_LITERAL",
+        r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | a = b"#,
+        r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | test(a == b)"#,
+    ),
+    (
         "CQL_FILTER_GLUED_TEXT",
         r#"UserName="admin"i"#,
         r#"UserName="admin" i"#,

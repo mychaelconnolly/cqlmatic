@@ -45,6 +45,18 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         time_interval_seen: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    let bare = super::parser::bare_comparisons(pipeline, query);
+    if !bare.is_empty() {
+        let mut scan = LiteralScan {
+            bare: &bare,
+            sites: vec![None; bare.len()],
+            reads_by_query: vec![],
+        };
+        scan.query(pipeline);
+        checker
+            .diagnostics
+            .extend(scan.hits().map(|b| field_compare_literal(query, b)));
+    }
     if leading_fixed_time(pipeline) {
         checker.info("CQL_ABSOLUTE_TIME_FILTER", "A top-level filter compares @timestamp with a fixed time, which ties the query to one window. Set the time window with the search request's start and end instead.", None);
     }
@@ -3542,6 +3554,323 @@ pub fn regex_captures(pattern: &str) -> BTreeSet<String> {
     regex_analysis(pattern)
         .map(|info| info.captures)
         .unwrap_or_default()
+}
+
+pub(crate) fn field_shaped(word: &str) -> bool {
+    word.contains(['.', '_'])
+        || word
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+}
+
+pub(crate) fn field_compare_literal(
+    query: &str,
+    bare: &super::parser::BareComparison,
+) -> Diagnostic {
+    let super::parser::BareComparison {
+        field: name,
+        op,
+        word,
+        span: range,
+    } = bare;
+    let test_op = if op == "=" { "==" } else { "!=" };
+    let operand = |name: &str| {
+        if field(name) == name {
+            name.to_string()
+        } else {
+            format!("getField({})", quote(name))
+        }
+    };
+    let (left, right, written) = (operand(name), operand(word), field(name));
+    let mut d = Diagnostic::warning(
+        "CQL_FIELD_COMPARE_LITERAL",
+        format!(
+            "`{written} {op} {word}` compares field `{name}` with the literal text \"{word}\". To compare two fields use `test({left} {test_op} {right})`; to match the literal text, quote it: `{written} {op} \"{word}\"`."
+        ),
+    );
+    d.span = Some(Box::new(span(query, range.start, range.end)));
+    d
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    query: usize,
+    written: bool,
+}
+
+struct LiteralScan<'a> {
+    bare: &'a [(&'a Filter, super::parser::BareComparison)],
+    sites: Vec<Option<Site>>,
+    reads_by_query: Vec<BTreeSet<String>>,
+}
+
+impl<'a> LiteralScan<'a> {
+    fn hits(&self) -> impl Iterator<Item = &'a super::parser::BareComparison> + '_ {
+        self.bare
+            .iter()
+            .zip(&self.sites)
+            .filter_map(|((_, bare), site)| {
+                let site = (*site)?;
+                (bare.word != bare.field
+                    && (site.written
+                        || field_shaped(&bare.word)
+                            && self.reads_by_query[site.query].contains(&bare.word)))
+                .then_some(bare)
+            })
+    }
+
+    fn query(&mut self, pipeline: &'a Pipeline) {
+        self.reads_by_query.push(BTreeSet::new());
+        let query = self.reads_by_query.len() - 1;
+        self.pipeline(pipeline, query, &mut BTreeSet::new());
+    }
+
+    fn pipeline(&mut self, pipeline: &'a Pipeline, query: usize, written: &mut BTreeSet<String>) {
+        let mut events: Vec<&str> = vec![];
+        for step in &pipeline.steps {
+            match step {
+                Step::Filter(filter) => {
+                    self.filter(filter, query, written);
+                    for pattern in positive_regexes(filter) {
+                        written.extend(regex_captures(pattern));
+                    }
+                }
+                Step::Assign { field, value } => {
+                    self.expression(value, query, written);
+                    if let Some(writes) = catalog::aliased_call(field, value)
+                        .as_ref()
+                        .and_then(catalog::output_writes)
+                    {
+                        written.extend(writes.fields);
+                    }
+                    written.insert(field.clone());
+                }
+                Step::Call(call) => {
+                    self.call(call, query, written);
+                    if let Some(resolved) = catalog::resolve(call) {
+                        let args = &resolved.arguments;
+                        match resolved.function.name {
+                            "createEvents" => {
+                                events = match args.get("rawstring") {
+                                    Some(Value::Array(rows)) => {
+                                        rows.iter().filter_map(Value::text).collect()
+                                    }
+                                    Some(row) => row.text().into_iter().collect(),
+                                    None => vec![],
+                                }
+                            }
+                            "kvParse"
+                                if !args.contains_key("as")
+                                    && !args.contains_key("separator")
+                                    && args
+                                        .get("field")
+                                        .is_none_or(|f| f.text() == Some("@rawstring")) =>
+                            {
+                                let exclude_empty = args.get("excludeEmpty").is_some_and(|v| {
+                                    matches!(v, Value::Bool(true)) || v.text() == Some("true")
+                                });
+                                written.extend(
+                                    events.iter().flat_map(|row| kv_keys(row, exclude_empty)),
+                                );
+                            }
+                            "rename" => written.extend(
+                                catalog::rename_bindings(args)
+                                    .into_iter()
+                                    .map(|(_, new)| new.to_string()),
+                            ),
+                            _ => {}
+                        }
+                    }
+                    step_writes(call, written);
+                }
+                Step::Case(branches) => {
+                    let before = written.clone();
+                    for branch in branches {
+                        let mut local = before.clone();
+                        self.pipeline(branch, query, &mut local);
+                        written.extend(local);
+                    }
+                }
+                Step::Match { field, arms } => {
+                    self.reads_by_query[query].insert(field.clone());
+                    let before = written.clone();
+                    for (pattern, arm) in arms {
+                        let mut local = before.clone();
+                        if let Pattern::Regex { pattern, .. } = pattern {
+                            local.extend(regex_captures(pattern));
+                        }
+                        self.pipeline(arm, query, &mut local);
+                        written.extend(local);
+                    }
+                }
+                Step::Link { field, .. } => {
+                    self.reads_by_query[query].insert(field.clone());
+                }
+            }
+        }
+    }
+
+    fn filter(&mut self, filter: &'a Filter, query: usize, written: &mut BTreeSet<String>) {
+        match filter {
+            Filter::Compare { field, .. } => {
+                self.reads_by_query[query].insert(field.clone());
+                if let Some(index) = self
+                    .bare
+                    .iter()
+                    .position(|(node, _)| std::ptr::eq(*node, filter))
+                {
+                    self.sites[index] = Some(Site {
+                        query,
+                        written: written.contains(&self.bare[index].1.word),
+                    });
+                }
+            }
+            Filter::And(filters) | Filter::Or(filters) => {
+                for filter in filters {
+                    self.filter(filter, query, written);
+                }
+            }
+            Filter::Not(filter) => {
+                let mut local = written.clone();
+                self.filter(filter, query, &mut local);
+            }
+            Filter::Call(call) => {
+                self.call(call, query, written);
+                step_writes(call, written);
+            }
+            Filter::Text(_) | Filter::Bool(_) => {}
+        }
+    }
+
+    fn call(&mut self, call: &'a Call, query: usize, written: &BTreeSet<String>) {
+        let Some(resolved) = catalog::resolve(call) else {
+            return;
+        };
+        let spec = resolved.function;
+        if spec.name == "getField"
+            && let Some(Value::String(field)) = resolved.arguments.get("source")
+        {
+            self.reads_by_query[query].insert(field.clone());
+        }
+        for value in &resolved.queries {
+            self.independent(value);
+        }
+        for (name, value) in &resolved.ordered {
+            match spec.argument_role(name) {
+                catalog::ArgumentRole::InputField => {
+                    self.reads_by_query[query].extend(catalog::fields(value));
+                }
+                catalog::ArgumentRole::Renames => self.reads_by_query[query].extend(
+                    catalog::rename_bindings(&resolved.arguments)
+                        .into_iter()
+                        .map(|(old, _)| old.to_string()),
+                ),
+                catalog::ArgumentRole::Expression => {
+                    self.expression(value, query, written);
+                    continue;
+                }
+                _ => {}
+            }
+            if spec.argument_scope(name) == catalog::ArgumentScope::Independent {
+                self.independent(value);
+            } else {
+                self.value(value, query, written);
+            }
+        }
+    }
+
+    fn independent(&mut self, value: &'a Value) {
+        match value {
+            Value::Query { pipeline, .. } => self.query(pipeline),
+            Value::Array(values) => {
+                for value in values {
+                    self.independent(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expression(&mut self, value: &'a Value, query: usize, written: &BTreeSet<String>) {
+        match value {
+            Value::Word(field) => {
+                self.reads_by_query[query].insert(field.clone());
+            }
+            Value::Binary { left, right, .. } => {
+                self.expression(left, query, written);
+                self.expression(right, query, written);
+            }
+            Value::Unary { value, .. } => self.expression(value, query, written),
+            Value::Array(values) => {
+                for value in values {
+                    self.expression(value, query, written);
+                }
+            }
+            value => self.value(value, query, written),
+        }
+    }
+
+    fn value(&mut self, value: &'a Value, query: usize, written: &BTreeSet<String>) {
+        match value {
+            Value::Call(call) => self.call(call, query, written),
+            Value::Query { pipeline, .. } => self.pipeline(pipeline, query, &mut written.clone()),
+            Value::Array(values) => {
+                for value in values {
+                    self.value(value, query, written);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn step_writes(call: &Call, written: &mut BTreeSet<String>) {
+    if let Some(writes) = catalog::output_writes(call) {
+        written.extend(writes.fields);
+    }
+    if let Some((outputs, _)) = catalog::aggregate_outputs(call) {
+        written.extend(outputs);
+    }
+}
+
+fn kv_keys(row: &str, exclude_empty: bool) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = row;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return keys;
+        }
+        let key;
+        (key, rest) = kv_token(rest);
+        if let Some(value) = rest.strip_prefix('=') {
+            let parsed;
+            (parsed, rest) = kv_token(value);
+            if (!exclude_empty || !parsed.is_empty())
+                && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.".contains(c))
+            {
+                keys.push(key.into());
+            }
+        }
+    }
+}
+
+fn kv_token(text: &str) -> (&str, &str) {
+    match text.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let body = &text[1..];
+            body.find(quote)
+                .map_or((body, ""), |end| (&body[..end], &body[end + 1..]))
+        }
+        _ => text.split_at(
+            text.find(|c: char| c.is_whitespace() || ",=".contains(c))
+                .unwrap_or(text.len()),
+        ),
+    }
 }
 
 // Check spelling before conversion: floating point can hide fractions or cross long bounds.

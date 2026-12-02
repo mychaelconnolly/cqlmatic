@@ -525,6 +525,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_SYNTHETIC_FIELD_BEFORE_PARSE",
     "CQL_SQL_STATEMENT",
     "CQL_FIELD_EXISTS_TEXT",
+    "CQL_FIELD_COMPARE_LITERAL",
     "CQL_FILTER_GLUED_TEXT",
     "CQL_REGEX_TAIL",
     "CQL_BARE_FUNCTION_NAME",
@@ -774,7 +775,16 @@ fn finish(
             ));
         }
     }
-    result.diagnostics.extend(unmapped);
+    let compared: BTreeSet<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_FIELD_COMPARE_LITERAL")
+        .filter_map(|d| d.span.as_ref().map(|s| s.start))
+        .collect();
+    result.diagnostics.extend(unmapped.into_iter().filter(|d| {
+        d.code != "CQL_FIELD_COMPARE_LITERAL"
+            || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
+    }));
     result
 }
 
@@ -842,6 +852,7 @@ struct GroundingScan<'a> {
     strict_query: Option<&'a str>,
     literal_equalities: bool,
     requirements: Vec<Requirement>,
+    comparisons: Vec<(*const Filter, usize)>,
     record_kind_context: Option<(&'a Context, Vec<&'a Pack>, &'a mut Grounding)>,
     first_pipeline: bool,
     skip_next_kind_check: bool,
@@ -1323,11 +1334,12 @@ fn requirements(
     context: &Context,
     packs: &[&Pack],
     grounding: &mut Grounding,
-) -> (Vec<Requirement>, bool) {
+) -> (Vec<Requirement>, Vec<(*const Filter, usize)>, bool) {
     let mut out = GroundingScan {
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !query.contains('?'),
         requirements: Vec::new(),
+        comparisons: Vec::new(),
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
         first_pipeline: true,
         skip_next_kind_check: false,
@@ -1343,7 +1355,7 @@ fn requirements(
         },
         &mut out,
     );
-    (out.requirements, out.in_selector)
+    (out.requirements, out.comparisons, out.in_selector)
 }
 fn array_element(field: &str, array: &str) -> bool {
     indexed_member(field, array).is_some_and(|tail| array.ends_with("[]") || tail.is_empty())
@@ -1552,6 +1564,7 @@ fn correlation_inputs(
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
         requirements: Vec::new(),
+        comparisons: Vec::new(),
         record_kind_context: None,
         first_pipeline: false,
         skip_next_kind_check: true,
@@ -2147,7 +2160,11 @@ fn apply_captures(
 }
 fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) {
     match filter {
-        Filter::Compare { field, .. } => add(state, field, out),
+        Filter::Compare { field, .. } => {
+            out.comparisons
+                .push((std::ptr::from_ref(filter), out.requirements.len()));
+            add(state, field, out);
+        }
         Filter::And(xs) | Filter::Or(xs) => {
             for x in xs {
                 scan_filter(x, state, out, negated);
@@ -3341,7 +3358,7 @@ fn ground(
         .map(decoded_of)
         .collect();
     let mut query_observed = false;
-    let (reads, in_selector) = requirements(
+    let (reads, comparisons, in_selector) = requirements(
         pipeline,
         query,
         primary_target.clone(),
@@ -3386,6 +3403,55 @@ fn ground(
             .any(|s| selector(s, repo).is_none())
     };
     let view = primary_target.as_deref();
+    let select = |r: &Requirement| {
+        if pack.is_none() || r.origin != Origin::Deployment {
+            return Some(Vec::new());
+        }
+        let selected: Vec<_> = pack_sources
+            .iter()
+            .filter(|source| {
+                r.scope.repo.is_none() && r.scope.type_.is_none()
+                    || source_overlaps_scope(source, &r.scope)
+            })
+            .collect();
+        let view_repo = r
+            .scope
+            .repo
+            .as_deref()
+            .is_some_and(|repo| Some(repo) == view && !recorded(repo, true));
+        if view_repo || selected.is_empty() && !mapped.is_empty() {
+            None
+        } else {
+            Some(selected)
+        }
+    };
+    let literal: Vec<_> = if records.is_empty() {
+        Vec::new()
+    } else {
+        language::parser::bare_comparisons(pipeline, query)
+            .into_iter()
+            .filter(|(node, b)| {
+                language::validate::field_shaped(&b.word)
+                    && comparisons.iter().any(|&(scanned, index)| {
+                        let r = &reads[index];
+                        std::ptr::eq(scanned, *node)
+                            && !r.uncertain_source
+                            && (r.target.is_none() || r.target == primary_target)
+                            && select(r).is_some_and(|selected| {
+                                selected.iter().any(|s| {
+                                    names_scope(s, &r.scope)
+                                        && records.get(&s.id).is_some_and(|fields| {
+                                            fields.iter().any(|(path, field)| {
+                                                *path == b.word && listed(field)
+                                            })
+                                        })
+                                })
+                            })
+                    })
+            })
+            .map(|(_, b)| language::validate::field_compare_literal(query, &b))
+            .collect()
+    };
     let mut dropped = BTreeSet::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unmapped_selections = BTreeSet::new();
@@ -3443,25 +3509,10 @@ fn ground(
             }
             continue;
         }
-        let mut selected = Vec::new();
-        if pack.is_some() && r.origin == Origin::Deployment {
-            selected = pack_sources
-                .iter()
-                .filter(|source| {
-                    r.scope.repo.is_none() && r.scope.type_.is_none()
-                        || source_overlaps_scope(source, &r.scope)
-                })
-                .collect();
-            let view_repo = r
-                .scope
-                .repo
-                .as_deref()
-                .is_some_and(|repo| Some(repo) == view && !recorded(repo, true));
-            if view_repo || selected.is_empty() && !mapped.is_empty() {
-                unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
-                selected.clear();
-            }
-        }
+        let selected = select(&r).unwrap_or_else(|| {
+            unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
+            Vec::new()
+        });
         if matches!(r.origin, Origin::External | Origin::Mixed) || r.uncertain_source {
             let basis = if r.uncertain_source {
                 "source or field selection unresolved; unverified"
@@ -3820,6 +3871,7 @@ fn ground(
     g.stale.sort();
     g.stale.dedup();
     warnings.extend(unmapped);
+    warnings.extend(literal);
     (g, dropped, warnings)
 }
 
@@ -4024,6 +4076,15 @@ fn source_matches_requirement(source: &environment::LegacySource, r: &Requiremen
                     && environment::distinct_sourcetype(selectors).is_none()))
             && (!r.relaxed_event || selectors.event_family.is_none())
     })
+}
+
+fn names_scope(source: &environment::LegacySource, scope: &Scope) -> bool {
+    match (&scope.repo, &scope.type_) {
+        (None, None) => true,
+        (repo, type_) => source.selectors.as_ref().is_some_and(|s| {
+            repo.is_some() && &s.repo == repo || type_.is_some() && &s.type_ == type_
+        }),
+    }
 }
 
 fn source_overlaps_scope(source: &environment::LegacySource, scope: &Scope) -> bool {

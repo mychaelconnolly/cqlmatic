@@ -879,3 +879,81 @@ fn strict_check_retains_the_literal_source_warning() {
         assert!(correct.diagnostics.is_empty(), "{correct:?}");
     }
 }
+
+#[test]
+fn a_bare_comparison_with_a_mapped_field_name_needs_a_fix() {
+    let mut sources = sources();
+    sources.push(json!({
+        "id": "env:source:gamma",
+        "kind": "source",
+        "name": "gamma-json",
+        "inventory_status": "observed-only",
+        "selectors": {"type": "gamma-json"},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let mut fields = fields();
+    fields.extend(
+        [
+            "dest.ip",
+            "UserName",
+            "TargetUserName",
+            "status",
+            "error",
+            "FileName",
+            "domain",
+        ]
+        .map(|path| field("env:repo:alpha", path, true)),
+    );
+    fields.push(field("env:source:gamma", "OtherUserName", true));
+    fields.push(field("env:repo:beta", "src.ip", true));
+    fields.push(json!({
+        "id": "env:field:env:repo:alpha:example",
+        "source_id": "env:repo:alpha",
+        "path": "example",
+        "data_type": "object",
+        "is_tag": false,
+        "evidence_kind": "documented",
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let pack = pack_from(sources, fields, "synthetic-view");
+    for query in [
+        "#repo=alpha_repo | src.ip = dest.ip",
+        "#repo=alpha_repo | UserName = TargetUserName",
+        "#repo=alpha_repo | UserName = TargetUserName | table([TargetUserName])",
+        "#repo=alpha_repo | a := 1 | a = dest.ip",
+        "#repo=beta_repo src.ip=* | join({#repo=alpha_repo src.ip=dest.ip}, field=src.ip, max=10)",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            warnings(&result, "CQL_FIELD_COMPARE_LITERAL").len(),
+            1,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let strict = check("#repo=alpha_repo | src.ip = dest.ip", Some(&pack), true);
+    assert!(
+        warnings(&strict, "CQL_FIELD_COMPARE_LITERAL").is_empty(),
+        "{:?}",
+        strict.diagnostics
+    );
+    for query in [
+        "#repo=alpha_repo | status=error",
+        "#repo=alpha_repo | FileName=cmd.exe",
+        "#repo=alpha_repo | UserName = OtherUserName",
+        r#"#repo=alpha_repo | UserName = "TargetUserName""#,
+        "#repo=alpha_repo | test(UserName == TargetUserName)",
+        "#repo=alpha_repo | domain=example.com",
+        "#repo!=alpha_repo | src.ip=dest.ip",
+        "#repo=alpha_repo src.ip=* | join({#repo=beta_repo src.ip=dest.ip}, field=src.ip, max=10)",
+    ] {
+        assert_no_warning(query, &pack);
+    }
+}

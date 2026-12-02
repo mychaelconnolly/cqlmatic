@@ -170,6 +170,110 @@ fn qualified_field_exists_text_warning() {
 }
 
 #[test]
+fn bare_field_name_comparison_warning() {
+    let literal = &["CQL_FIELD_COMPARE_LITERAL"];
+    assert_check_warnings(
+        "field-compare-literal",
+        &[
+            (
+                r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | a = b"#,
+                literal,
+            ),
+            ("b := 1 | a = b", literal),
+            ("b := 1 | a != b", literal),
+            (r#"#repo=x | regex("(?<b>x)") | a = b"#, literal),
+            (
+                "#repo=x | groupBy(a, function=count(as=n)) | a = n",
+                literal,
+            ),
+            ("#repo=x | rename(field=y, as=b) | a = b", literal),
+            ("#repo=x | case { b := 1; * } | a = b", literal),
+            (
+                "UserName = TargetUserName | groupBy([TargetUserName], limit=max)",
+                literal,
+            ),
+            ("a=b | b:=2 | a=b", literal),
+            ("join({a=dest.ip | dest.ip=*}, field=k, max=10)", literal),
+            ("user match { /(?<b>x)/ => a=b; * => * }", literal),
+            (
+                r#"createEvents(["msg='saw' error=1 status=x"]) | kvParse() | status=error"#,
+                literal,
+            ),
+            (r#"a=dest.ip | getField("dest.ip")"#, literal),
+            (
+                r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | test(a == b)"#,
+                &[],
+            ),
+            (
+                r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | a = "b""#,
+                &[],
+            ),
+            (r#"createEvents(["a=1 b=1"]) | kvParse(as=p) | a = b"#, &[]),
+            (r#"b := 1 | a = "b""#, &[]),
+            ("a = b | b := 2", &[]),
+            (r#"a=b | b:=2 | a="b""#, &[]),
+            ("a=targetField | targetField:=2", &[]),
+            ("b:=1 | join({a=b}, field=k, max=10)", &[]),
+            ("v:=lower(y) | status=_lower", &[]),
+            (
+                r#"createEvents(["msg='saw error=1' status=error"]) | kvParse() | status=error"#,
+                &[],
+            ),
+            (
+                r#"createEvents(["status=error error=''"]) | kvParse(excludeEmpty=true) | status=error"#,
+                &[],
+            ),
+            (
+                r#"!regex("(?<error>x)", field=message) | status=error"#,
+                &[],
+            ),
+            ("#repo=x | objectClass=user | user=*", &[]),
+            ("#repo=x | level=error | table([level, error])", &[]),
+            ("#repo=x | event.action=allow", &[]),
+            ("#repo=x | FileName=cmd.exe", &[]),
+            ("#repo=x | domain=example.com", &[]),
+            (r#"a = "b""#, &[]),
+            ("#repo=alpha_repo", &[]),
+            ("a = 1", &[]),
+            ("a = true", &[]),
+            ("a = b*", &[]),
+            ("user=user", &[]),
+        ],
+    );
+    for (query, fix) in [
+        (
+            "b := 1 | a = b",
+            r#"use `test(a == b)`; to match the literal text, quote it: `a = "b"`"#,
+        ),
+        (
+            "b := 1 | a != b",
+            r#"use `test(a != b)`; to match the literal text, quote it: `a != "b"`"#,
+        ),
+        (
+            r#"b:=1 | "Event Name"=b"#,
+            r#"use `test(getField("Event Name") == b)`; to match the literal text, quote it: `"Event Name" = "b"`"#,
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FIELD_COMPARE_LITERAL" && d.message.contains(fix)),
+            "{query}: {result:?}"
+        );
+    }
+    let result = check("a=b | b:=2 | a=b");
+    let starts: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_FIELD_COMPARE_LITERAL")
+        .map(|d| d.span.as_ref().map(|span| span.start))
+        .collect();
+    assert_eq!(starts, [Some(13)], "{result:?}");
+}
+
+#[test]
 fn post_aggregate_text_keeps_the_free_text_error() {
     for query in ["count() | SELECT * FROM demo", "count() | user.name exists"] {
         let result = check(query);

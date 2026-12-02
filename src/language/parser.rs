@@ -72,6 +72,86 @@ fn regex_class_tail(token: &str) -> bool {
     false
 }
 
+/// An `=` or `!=` filter comparison whose value is an unquoted identifier-shaped word.
+#[derive(Debug)]
+pub struct BareComparison {
+    pub field: String,
+    pub op: String,
+    pub word: String,
+    /// Byte range from the field name to the end of the word.
+    pub span: std::ops::Range<usize>,
+}
+
+/// The bare-word comparisons of `pipeline`, the parse of `input`, in source order, each with
+/// its `Filter::Compare` node; empty when `input` does not parse.
+pub fn bare_comparisons<'a>(
+    pipeline: &'a Pipeline,
+    input: &str,
+) -> Vec<(&'a Filter, BareComparison)> {
+    let Ok((_, _, comparisons)) = parse_all(input) else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    comparison_nodes(pipeline, &mut nodes);
+    if nodes.len() != comparisons.len() {
+        return Vec::new();
+    }
+    nodes
+        .into_iter()
+        .zip(comparisons)
+        .filter_map(|(node, bare)| Some((node, bare?)))
+        .collect()
+}
+
+fn comparison_nodes<'a>(pipeline: &'a Pipeline, nodes: &mut Vec<&'a Filter>) {
+    fn filter<'a>(f: &'a Filter, nodes: &mut Vec<&'a Filter>) {
+        match f {
+            Filter::Compare { .. } => nodes.push(f),
+            Filter::And(xs) | Filter::Or(xs) => xs.iter().for_each(|x| filter(x, nodes)),
+            Filter::Not(x) => filter(x, nodes),
+            Filter::Call(c) => call(c, nodes),
+            Filter::Text(_) | Filter::Bool(_) => {}
+        }
+    }
+    fn call<'a>(c: &'a Call, nodes: &mut Vec<&'a Filter>) {
+        c.args.iter().for_each(|arg| value(&arg.value, nodes));
+    }
+    fn value<'a>(v: &'a Value, nodes: &mut Vec<&'a Filter>) {
+        match v {
+            Value::Call(c) => call(c, nodes),
+            Value::Query {
+                pipeline,
+                attributes,
+                ..
+            } => {
+                comparison_nodes(pipeline, nodes);
+                attributes.iter().for_each(|arg| value(&arg.value, nodes));
+            }
+            Value::Array(xs) => xs.iter().for_each(|x| value(x, nodes)),
+            Value::Binary { left, right, .. } => {
+                value(left, nodes);
+                value(right, nodes);
+            }
+            Value::Unary { value: v, .. } => value(v, nodes),
+            Value::Word(_)
+            | Value::String(_)
+            | Value::Number(_)
+            | Value::Bool(_)
+            | Value::Parameter(_) => {}
+        }
+    }
+    for step in &pipeline.steps {
+        match step {
+            Step::Filter(f) => filter(f, nodes),
+            Step::Call(c) => call(c, nodes),
+            Step::Assign { value: v, .. } => value(v, nodes),
+            Step::Case(branches) => branches.iter().for_each(|p| comparison_nodes(p, nodes)),
+            Step::Match { arms, .. } => arms.iter().for_each(|(_, p)| comparison_nodes(p, nodes)),
+            Step::Link { .. } => {}
+        }
+    }
+}
+
 pub fn parse(input: &str) -> Result<Pipeline> {
     parse_with_line_comments(input).map(|(pipeline, _)| pipeline)
 }
@@ -79,6 +159,16 @@ pub fn parse(input: &str) -> Result<Pipeline> {
 /// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
 /// trivia, in order. Text inside a string or regex literal is never one of them.
 pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
+    parse_all(input).map(|(pipeline, comments, _)| (pipeline, comments))
+}
+
+type Parsed = (
+    Pipeline,
+    Vec<std::ops::Range<usize>>,
+    Vec<Option<BareComparison>>,
+);
+
+fn parse_all(input: &str) -> Result<Parsed> {
     if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
         return Err(Failure {
             diagnostic: Diagnostic::error(
@@ -104,10 +194,7 @@ pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::
     })
 }
 
-fn parse_pipeline(
-    input: &str,
-    function_composition: bool,
-) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
+fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
     let mut p = Parser {
         input,
         pos: 0,
@@ -117,6 +204,7 @@ fn parse_pipeline(
         advisories: vec![],
         last_or: false,
         line_comments: Vec::new(),
+        comparisons: Vec::new(),
     };
     let result = p.pipeline()?;
     if pipeline_depth(&result) > MAX_DEPTH {
@@ -126,7 +214,11 @@ fn parse_pipeline(
     if p.pos != input.len() {
         return p.fail("Unconsumed CQL syntax.", true);
     }
-    Ok((result, p.line_comments))
+    Ok((
+        result,
+        p.line_comments,
+        p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
+    ))
 }
 
 struct Parser<'a> {
@@ -139,6 +231,7 @@ struct Parser<'a> {
     last_or: bool,
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
+    comparisons: Vec<(usize, Option<BareComparison>)>,
 }
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
@@ -197,14 +290,17 @@ impl Parser<'_> {
     fn rewind(&mut self, pos: usize) {
         self.pos = pos;
         self.line_comments.retain(|range| range.start < pos);
+        self.comparisons.retain(|(start, _)| *start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.line_comments.len();
+        let saved_comparisons = self.comparisons.len();
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.line_comments.truncate(saved_comments);
+        self.comparisons.truncate(saved_comparisons);
         out
     }
     fn space(&mut self) {
@@ -695,18 +791,43 @@ impl Parser<'_> {
                 }
                 for op in ["!=", ">=", "<=", "=", ">", "<"] {
                     if p.eat(op) {
+                        p.space();
+                        let value_start = p.pos;
+                        let value = p.comparison_pattern(&name)?;
+                        let bare = match &value {
+                            Pattern::Text(word)
+                                if matches!(op, "=" | "!=")
+                                    && !name.starts_with(['#', '@'])
+                                    && p.input[value_start..].starts_with(word.as_str())
+                                    && simple_identifier(word)
+                                    && !["true", "false", "null"]
+                                        .iter()
+                                        .any(|literal| word.eq_ignore_ascii_case(literal)) =>
+                            {
+                                Some(BareComparison {
+                                    field: name.clone(),
+                                    op: op.into(),
+                                    word: word.clone(),
+                                    span: start..value_start + word.len(),
+                                })
+                            }
+                            _ => None,
+                        };
+                        p.comparisons.push((start, bare));
                         return Ok(Filter::Compare {
                             field: name.clone(),
                             op: op.into(),
-                            value: p.comparison_pattern(&name)?,
+                            value,
                         });
                     }
                 }
                 if p.keyword("like") {
+                    let value = p.comparison_pattern(&name)?;
+                    p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
                         field: name.clone(),
                         op: "like".into(),
-                        value: p.comparison_pattern(&name)?,
+                        value,
                     });
                 }
             }

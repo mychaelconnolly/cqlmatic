@@ -191,7 +191,7 @@ Regex syntax checks include literals, escaped metacharacters, character classes/
 
 Some warnings name a specific mistake in the query, or a source or field the selected map has no evidence for. They block: while one remains, a result that would be `ready` is `needs-fix`. `check` and `generate` then exit `1` without `--fail-on-warning`, `generate` returns no query, the diagnostics end with the error `CQL_ANSWER_REQUIRED`, and the [search guard](SETUP.md#check-each-search-before-it-runs) denies the search. The blocking codes are:
 
-- Query mistakes: `CQL_DROPPED_FIELD`, `CQL_UNEXPORTED_FIELD`, `CQL_SORT_HEAD`, `CQL_TAIL_WITHOUT_TIMESTAMP`, `CQL_JOIN_MAX`, `CQL_MATCH_NROWS`, `CQL_CORRELATION_SEQUENCE_BY`, `CQL_TIME_BUCKET_SERIES_LIMIT`, `CQL_ALIAS_COLLISION`, `CQL_REGEX_PATH_ESCAPE`, `CQL_STRING_ESCAPE_CONTROL`, `CQL_NEGATION_NO_EFFECT`, `CQL_SOURCE_DISCARDS_INPUT`, `CQL_SYNTHETIC_FIELD_BEFORE_PARSE`, `CQL_SQL_STATEMENT`, `CQL_FIELD_EXISTS_TEXT`, `CQL_FILTER_GLUED_TEXT`, `CQL_REGEX_TAIL`, `CQL_BARE_FUNCTION_NAME`, `CQL_BARE_COMMAND_WORD` and `CQL_EMPTY_STAGE`.
+- Query mistakes: `CQL_DROPPED_FIELD`, `CQL_UNEXPORTED_FIELD`, `CQL_SORT_HEAD`, `CQL_TAIL_WITHOUT_TIMESTAMP`, `CQL_JOIN_MAX`, `CQL_MATCH_NROWS`, `CQL_CORRELATION_SEQUENCE_BY`, `CQL_TIME_BUCKET_SERIES_LIMIT`, `CQL_ALIAS_COLLISION`, `CQL_REGEX_PATH_ESCAPE`, `CQL_STRING_ESCAPE_CONTROL`, `CQL_NEGATION_NO_EFFECT`, `CQL_SOURCE_DISCARDS_INPUT`, `CQL_SYNTHETIC_FIELD_BEFORE_PARSE`, `CQL_SQL_STATEMENT`, `CQL_FIELD_EXISTS_TEXT`, `CQL_FIELD_COMPARE_LITERAL`, `CQL_FILTER_GLUED_TEXT`, `CQL_REGEX_TAIL`, `CQL_BARE_FUNCTION_NAME`, `CQL_BARE_COMMAND_WORD` and `CQL_EMPTY_STAGE`.
 - Map mismatches: `CQL_UNMAPPED_FIELD` and `CQL_UNMAPPED_SOURCE`.
 - An accept comment that answers nothing: `CQL_UNUSED_ACCEPT`.
 
