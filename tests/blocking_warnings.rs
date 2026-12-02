@@ -134,8 +134,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_FIELD_EXISTS_TEXT",
-        "source=demo | user.name exists",
-        "source=demo | user.name=*",
+        "#repo=alpha_repo #event_simpleName=Logon UserName exists",
+        "#repo=alpha_repo #event_simpleName=Logon UserName=*",
     ),
     (
         "CQL_FILTER_GLUED_TEXT",

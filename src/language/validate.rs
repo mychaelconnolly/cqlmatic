@@ -598,11 +598,15 @@ impl Checker<'_> {
                 {
                     continue;
                 }
+                let mut diagnostic = Diagnostic::warning(advice.code, &advice.message);
                 if advice.informational {
-                    self.info(advice.code, &advice.message, None);
-                } else {
-                    self.emit(advice.code, &advice.message, None, true);
+                    diagnostic.severity = Severity::Info;
                 }
+                diagnostic.span = advice
+                    .range
+                    .as_ref()
+                    .map(|range| Box::new(span(self.query, range.start, range.end)));
+                self.diagnostics.push(diagnostic);
             }
             let transformed;
             let step = if let Step::Filter(filter) = original_step
