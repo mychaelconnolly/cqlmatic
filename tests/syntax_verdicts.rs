@@ -224,6 +224,14 @@ fn bare_field_name_comparison_warning() {
                 &[],
             ),
             (
+                r#"createEvents(["error=1 status=error"]) | @rawstring := "status=error" | kvParse() | status=error"#,
+                &[],
+            ),
+            (
+                r#"createEvents(["error=1 status=error"]) | replace("error=1", with="", field=@rawstring) | kvParse() | status=error"#,
+                &[],
+            ),
+            (
                 r#"!regex("(?<error>x)", field=message) | status=error"#,
                 &[],
             ),

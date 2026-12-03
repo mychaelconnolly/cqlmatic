@@ -3638,10 +3638,19 @@ impl<'a> LiteralScan<'a> {
                 }
                 Step::Assign { field, value } => {
                     self.expression(value, query, written);
+                    if field == "@rawstring" {
+                        events.clear();
+                    }
                     if let Some(writes) = catalog::aliased_call(field, value)
                         .as_ref()
                         .and_then(catalog::output_writes)
                     {
+                        if writes.dynamic_prefix.is_some()
+                            || !writes.preserves_existing
+                            || writes.fields.iter().any(|f| f == "@rawstring")
+                        {
+                            events.clear();
+                        }
                         written.extend(writes.fields);
                     }
                     written.insert(field.clone());
@@ -3674,17 +3683,33 @@ impl<'a> LiteralScan<'a> {
                                     events.iter().flat_map(|row| kv_keys(row, exclude_empty)),
                                 );
                             }
-                            "rename" => written.extend(
-                                catalog::rename_bindings(args)
-                                    .into_iter()
-                                    .map(|(_, new)| new.to_string()),
-                            ),
-                            _ => {}
+                            "rename" => {
+                                events.clear();
+                                written.extend(
+                                    catalog::rename_bindings(args)
+                                        .into_iter()
+                                        .map(|(_, new)| new.to_string()),
+                                );
+                            }
+                            _ => {
+                                if resolved.function.resolved_effect(args) != Effect::Filter
+                                    || catalog::output_writes(call).is_some_and(|writes| {
+                                        writes.dynamic_prefix.is_some()
+                                            || !writes.preserves_existing
+                                            || writes.fields.iter().any(|f| f == "@rawstring")
+                                    })
+                                {
+                                    events.clear();
+                                }
+                            }
                         }
+                    } else {
+                        events.clear();
                     }
                     step_writes(call, written);
                 }
                 Step::Case(branches) => {
+                    events.clear();
                     let before = written.clone();
                     for branch in branches {
                         let mut local = before.clone();
@@ -3693,6 +3718,7 @@ impl<'a> LiteralScan<'a> {
                     }
                 }
                 Step::Match { field, arms } => {
+                    events.clear();
                     self.reads_by_query[query].insert(field.clone());
                     let before = written.clone();
                     for (pattern, arm) in arms {
