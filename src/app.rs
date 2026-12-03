@@ -2203,8 +2203,10 @@ fn apply_captures(
 fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) {
     match filter {
         Filter::Compare { field, op, value } => {
-            out.comparisons
-                .push((std::ptr::from_ref(filter), out.requirements.len()));
+            if !matches!(value, Pattern::Text(word) if state.absent(word)) {
+                out.comparisons
+                    .push((std::ptr::from_ref(filter), out.requirements.len()));
+            }
             let literals = match value {
                 Pattern::Text(text) if matches!(op.as_str(), "=" | "!=") => vec![text.clone()],
                 _ => Vec::new(),

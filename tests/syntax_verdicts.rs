@@ -268,6 +268,33 @@ fn bare_field_name_comparison_warning() {
                 r#"createEvents(["msg='saw \\' error=1' status=error"]) | kvParse() | status=error"#,
                 &[],
             ),
+            ("error := 1 | rename(error, as=old) | status=error", &[]),
+            ("error := 1 | rename(error, as=old) | status=old", literal),
+            ("error := 1 | drop([error]) | status=error", &[]),
+            (
+                "error := 1 | drop([error]) | error := 2 | status=error",
+                literal,
+            ),
+            ("error := 1 | select([status]) | status=error", &[]),
+            ("error := 1 | table([status], limit=10) | status=error", &[]),
+            (
+                "error := 1 | select([status, error]) | status=error",
+                literal,
+            ),
+            (
+                "error := 1 | groupBy(status, function=count()) | status=error",
+                &[],
+            ),
+            ("error := 1 | total := count() | total=error", &[]),
+            (
+                "error := 1 | case { a=1 | drop([error]); * | drop([error]) } | status=error",
+                &[],
+            ),
+            (
+                "error := 1 | case { a=1 | drop([error]); * } | status=error",
+                literal,
+            ),
+            ("rename(dest.ip, as=old.ip) | src.ip = dest.ip", &[]),
             (
                 r#"createEvents(["status=error error=''"]) | kvParse(excludeEmpty=true) | status=error"#,
                 &[],

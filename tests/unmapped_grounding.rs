@@ -972,6 +972,7 @@ fn a_bare_comparison_with_a_mapped_field_name_needs_a_fix() {
         "#repo=alpha_repo | UserName = TargetUserName | table([TargetUserName])",
         "#repo=alpha_repo | a := 1 | a = dest.ip",
         "#repo=beta_repo src.ip=* | join({#repo=alpha_repo src.ip=dest.ip}, field=src.ip, max=10)",
+        "#repo=alpha_repo | select([src.ip, dest.ip]) | src.ip=dest.ip",
         r##"#repo=alpha_repo | src.ip=dest.ip | join({in(field="#repo", values=["beta_repo"])}, field=src.ip, max=10)"##,
     ] {
         let result = check(query, Some(&pack), false);
@@ -1003,6 +1004,10 @@ fn a_bare_comparison_with_a_mapped_field_name_needs_a_fix() {
         "#repo=alpha_repo | domain=example.com",
         "#repo!=alpha_repo | src.ip=dest.ip",
         "#repo=alpha_repo src.ip=* | join({#repo=beta_repo src.ip=dest.ip}, field=src.ip, max=10)",
+        "#repo=alpha_repo | drop([dest.ip]) | src.ip=dest.ip",
+        "#repo=alpha_repo | rename(dest.ip, as=old.ip) | src.ip=dest.ip",
+        "#repo=alpha_repo | select([src.ip]) | src.ip=dest.ip",
+        "#repo=alpha_repo | groupBy([src.ip], function=count()) | src.ip=dest.ip",
         r##"in(field="#repo", values=["alpha_repo"]) | src.ip=dest.ip"##,
     ] {
         assert_no_warning(query, &pack);
