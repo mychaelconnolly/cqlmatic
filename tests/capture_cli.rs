@@ -3981,8 +3981,9 @@ fn redact_paths(text: &str, home: &Path) -> String {
 }
 
 fn guard_snapshot(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    // Windows PowerShell writes its own startup cache under LOCALAPPDATA and APPDATA.
+    // Windows PowerShell writes its startup cache under USERPROFILE\AppData, LOCALAPPDATA, or APPDATA.
     let skip = [
+        PathBuf::from("AppData"),
         Path::new("data").join("Microsoft"),
         Path::new("appdata").join("Microsoft"),
     ];
