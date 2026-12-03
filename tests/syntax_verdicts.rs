@@ -419,7 +419,6 @@ fn colon_field_names_require_double_quotes() {
         ("select([a:b])", "a:b"),
         ("select(x, a:b)", "a:b"),
         ("count(field=a:b)", "a:b"),
-        ("eval( /* target */ a:b=1)", "a:b"),
         ("[a:b := count()]", "a:b"),
         ("groupBy(x, function=[a:b := count()])", "a:b"),
     ] {
@@ -450,6 +449,7 @@ fn colon_field_names_require_double_quotes() {
             r#"groupBy("a:b")"#,
             r#"select(["a:b"])"#,
             r#"count(field="a:b")"#,
+            "eval( /* target */ a:b=1)",
             r#"eval( /* target */ "a:b"=1)"#,
             r#"["a:b" := count()]"#,
             r#"text:contains (string=a, substring="b")"#,

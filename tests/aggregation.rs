@@ -448,6 +448,49 @@ fn neighbor_after_an_unordered_aggregate_warns_once_in_every_spelling() {
 }
 
 #[test]
+fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements() {
+    for (query, forbidden_code) in [
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | neighbor(v)"#,
+            "CQL_NEIGHBOR_ORDER",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | groupBy([k], function=neighbor(v))"#,
+            "CQL_NEIGHBOR_ORDER",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | accumulate(sum(v))"#,
+            "CQL_SEQUENCE_PLACEMENT",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | partition(condition={k=b}, function=count())"#,
+            "CQL_SEQUENCE_PLACEMENT",
+        ),
+        (
+            r#"createEvents(["ip=127.0.0.1"]) | kvParse() | reverseDns(ip)"#,
+            "CQL_REVERSE_DNS_PLACEMENT",
+        ),
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().all(|d| d.code != forbidden_code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let nested_join =
+        check_without_pack(r#"createEvents(["k=a"]) | join({neighbor(k)}, field=k, max=1)"#);
+    assert_eq!(nested_join.outcome, Outcome::Invalid, "{nested_join:?}");
+    assert!(
+        nested_join
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_NEIGHBOR_ORDER")
+    );
+}
+
+#[test]
 fn timestamp_literal_checks_keep_decimal_precision_and_signed_long_bounds() {
     for literal in [
         "1700000000000.00001",

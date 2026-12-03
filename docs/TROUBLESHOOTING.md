@@ -31,7 +31,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `CQL_MISSING_POLICY`, `CQL_ACCURACY_MODE`, `CQL_UNSUPPORTED_EXACT_AGGREGATE` | Choose missing inclusion/exclusion or exact/estimated mode explicitly. Exact grouped distinct is not silently replaced by an estimate. |
 | `CQL_FUNCTION_FILTER_COMPOSITION`, `CQL_UNSUPPORTED_BOOLEAN_FUNCTION`, `CQL_UNSUPPORTED_REGEX_FILTER_COMPOSITION` | Use supported typed conjunction/pipeline contexts. Function-containing OR cannot be replaced by successive filters without changing semantics. |
 | `CQL_BRANCH_FUNCTION` | Move aggregates, `join`, `selfJoin` and `selfJoinFilter` before or after the whole `case` or `match`. Branch steps may filter, assign and transform. |
-| `CQL_JOIN_PLACEMENT` | Move `join`, `selfJoin` or `selfJoinFilter` out of the function argument to the top level of the query, or of a `join` subquery. Aggregate before or after the join. |
+| `CQL_JOIN_PLACEMENT` | Move `join`, `selfJoin` or `selfJoinFilter` out of the function argument to the top level of the query, or of a `join` subquery. Keep `selfJoin` and `selfJoinFilter` before aggregation or source replacement. |
 | `CQL_BARE_FUNCTION_NAME` | A stage starts with an unquoted function name searched as text. Write the function with parentheses, or quote the text. |
 | `CQL_BARE_COMMAND_WORD` | The first word is searched as text, rather than acting as a command (including non-CQL commands such as `limit`, `take`, `order`, `project`, `summarize`, `extend`, `distinct`, `where`, `dedup`, or `fields`). Use the suggested CQL filter or function, or quote the text. |
 | `CQL_OPERATOR_TEXT` | Bare `&&` is searched as text. Use `and` or a space between terms. |
@@ -193,7 +193,7 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 | `CQL_QUOTE` | Use straight double quotes as string delimiters. Quotes inside strings, regex literals and comments are ordinary content. |
 | `CQL_STRING_ESCAPE_CONTROL` | A control escape followed by an ASCII letter/digit may be a path typo; write `\\` for a literal backslash. |
 | `CQL_NEGATION_NO_EFFECT` | Negation does not affect this transform; it still runs and writes its outputs. Remove the negation. |
-| `CQL_SORT_HEAD` | `head` right after `sort` can select a different set of rows from the first N in the sorted order. Write `sort(..., limit=N)` instead. |
+| `CQL_SORT_HEAD` | `head` or `tail` after `sort` (including after row-preserving stages such as `select`, `drop`, `rename`, `format`, `eval`, or assignments) can select a different set of rows from the sorted order. Write `sort(..., limit=N)` (reversing `order` for `tail`) instead. |
 | `CQL_DEFAULT_ROW_LIMIT` | `sort` or `table` without `limit` keeps at most 200 rows. As a warning, a later stage such as `count()` or `groupBy` sees only those rows: set `limit=max` or an explicit limit, or aggregate before the `sort` or `table`. As an informational note, either only display stages such as `select`, `eval` or a `table` of at most 200 rows follow and the output stops at 200 rows, or CQLmatic cannot tell whether the earlier stages, such as `bucket` or `timeChart`, return more than 200 rows; set a limit if more may be needed. |
 | `CQL_TAIL_WITHOUT_TIMESTAMP` | `tail` needs `@timestamp`; retain or restore it before calling `tail`. |
 | `CQL_STRING_ESCAPE` | A hexadecimal string escape is malformed; use four digits after `\u` or eight after `\U`. Brace notation is invalid. |

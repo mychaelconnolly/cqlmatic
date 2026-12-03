@@ -1,0 +1,3 @@
+- Accept unquoted colon-bearing target names in `eval(...)`, while continuing to reject unquoted colon field names in filters, `like`, `:=` assignments, and field arguments.
+- Extend `CQL_SORT_HEAD` to `tail` after `sort` and across intervening row-preserving stages (`select`, `drop`, `rename`, `format`, `eval`, and non-aggregate assignments), without duplicating `CQL_DEFAULT_ROW_LIMIT` on the same `sort`.
+- Allow `createEvents()` as finite input for `neighbor`, `accumulate`, `slidingWindow`, `slidingTimeWindow`, `partition`, and `reverseDns`, and reject `selfJoin` and `selfJoinFilter` after aggregation or source replacement (`CQL_JOIN_PLACEMENT`).

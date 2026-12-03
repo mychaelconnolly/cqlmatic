@@ -132,18 +132,34 @@ fn check_warns_on_sort_followed_by_head() {
         "sort(score, limit=200) | head(3)",
         "sort(score, limit=max) | head(3)",
         "sort(score, limit=300) | head()",
+        "sort(score) | tail(3)",
+        "sort(score, limit=200) | tail(3)",
+        "sort(score, limit=300) | tail()",
+        "#repo=alpha | sort(score) | select([score]) | head(3)",
+        "#repo=alpha | sort(score) | select([score]) | head(201)",
+        "#repo=alpha | sort(score) | select([score, @timestamp]) | tail(3)",
+        "head(50) | sort(@id, order=asc) | select([@id, @timestamp]) | head(3)",
+        "head(50) | sort(@id, order=asc) | select([@id, @timestamp]) | tail(2)",
+        "head(50) | sort(@id, order=asc) | x := 1 | head(2)",
+        "head(50) | sort(@id, order=asc) | drop([x]) | rename(field=a, as=b) | eval(c = 1) | head(2)",
     ] {
         let result = check(query);
         assert_eq!(
             result.outcome,
             Outcome::NeedsFix,
-            "{:?}",
+            "{query}: {:?}",
             result.diagnostics
         );
         assert!(
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "CQL_SORT_HEAD" && diagnostic.severity == Severity::Warning
             }),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            default_row_limit(&result),
+            None,
             "{query}: {:?}",
             result.diagnostics
         );
@@ -155,12 +171,15 @@ fn check_leaves_other_row_caps_quiet() {
     for query in [
         "head(3)",
         "sort(score, limit=3)",
-        "sort(score) | tail(3)",
         "sort(score, limit=1) | head(3)",
         "sort(score, limit=3) | head(3)",
         "sort(score, limit=2) | head(limit=3)",
         "sort(score, limit=5) | head()",
         "sort(score, limit=5) | head(max)",
+        "sort(score, limit=1) | tail(3)",
+        "sort(score, limit=3) | tail(3)",
+        "sort(score, limit=3) | select([score]) | head(3)",
+        "sort(score, limit=3) | select([score, @timestamp]) | tail(3)",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
@@ -212,7 +231,7 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "fieldstats(limit=201) | sort(field) | count()",
         r#"readFile("hosts.csv", limit=300) | sort(host) | count()"#,
         "selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
-        "head(300) | selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
+        "selfJoin(field=user, where=[{x=a}, {x=b}], limit=201) | sort(user) | count()",
         "head(10) | split(items) | sort(score) | count()",
         r#"head(10) | regex("(?<d>\\d)", field=x, repeat=true) | sort(d) | count()"#,
         "#repo=alpha | join({kind=b}, field=[user], max=2) | sort(user) | count()",
@@ -221,9 +240,8 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         r#"array:reduceAll("a[]", var=x, function=groupBy([x], limit=max)) | sort(x) | count()"#,
         "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | table([aid], limit=max)",
         "#repo=alpha | sort(score) | sort(other, limit=500)",
-        "#repo=alpha | sort(score) | select([score]) | head(3)",
-        "#repo=alpha | sort(score) | select([score]) | head(201)",
-        "#repo=alpha | sort(score) | select([score, @timestamp]) | tail(3)",
+        "#repo=alpha | table([score]) | select([score]) | head(3)",
+        "#repo=alpha | table([score, @timestamp]) | select([score, @timestamp]) | tail(3)",
         "#repo=alpha | sort(score) | x := 1 | count()",
     ]
     .map(String::from)
@@ -335,7 +353,7 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         r#"readFile("hosts.csv", limit=200) | sort(host) | count()"#,
         "fieldstats() | sort(field) | count()",
         "fieldstats(limit=200) | sort(field) | count()",
-        "head(10) | selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
+        "selfJoin(field=user, where=[{x=a}, {x=b}], limit=10) | sort(user) | count()",
         "selfJoin(field=user, where=[{x=a}, {x=b}], limit=200) | sort(user) | count()",
         "bucket(span=1h) | head(10) | sort(_bucket) | count()",
         "head(10) | join({kind=b}, field=[user]) | sort(user) | count()",
