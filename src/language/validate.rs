@@ -45,6 +45,7 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         enclosed_queries: 0,
         stored_input: true,
         synthetic_input: false,
+        extracted_input: false,
         time_interval_seen: false,
         in_branch: false,
     };
@@ -366,6 +367,7 @@ struct Checker<'a> {
     enclosed_queries: usize,
     stored_input: bool,
     synthetic_input: bool,
+    extracted_input: bool,
     time_interval_seen: bool,
     in_branch: bool,
 }
@@ -609,6 +611,7 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
+            self.extracted_input,
         );
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_reads = std::mem::take(&mut self.reads);
@@ -683,6 +686,7 @@ impl Checker<'_> {
             self.ordered_input = ordered;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
+            self.extracted_input = extracted;
             if context == QueryContext::Mandatory
                 && mandatory_link
                 && !matches!(step, Step::Link { .. })
@@ -1412,6 +1416,7 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
+            self.extracted_input,
         ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
         self.reads = enclosing_reads;
@@ -3426,6 +3431,8 @@ impl Checker<'_> {
                 let mut state = PipelineState {
                     aggregated: self.aggregate_input,
                     after_aggregate: self.after_aggregate,
+                    synthetic: self.synthetic_input,
+                    extracted: self.extracted_input,
                     ordered: self.ordered_input,
                     replaced: !self.stored_input,
                     narrowed: self.narrowed,

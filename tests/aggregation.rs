@@ -459,6 +459,14 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
             "CQL_NEIGHBOR_ORDER",
         ),
         (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | groupBy([k], function={neighbor(v)})"#,
+            "CQL_NEIGHBOR_ORDER",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | groupBy([k], function={v > 0 | neighbor(v)})"#,
+            "CQL_NEIGHBOR_ORDER",
+        ),
+        (
             r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | accumulate(sum(v))"#,
             "CQL_SEQUENCE_PLACEMENT",
         ),
