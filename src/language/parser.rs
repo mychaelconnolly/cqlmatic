@@ -778,6 +778,7 @@ impl Parser<'_> {
                     }
                 }
                 if p.keyword("like") {
+                    p.check_field_name(start, &name)?;
                     return Ok(Filter::Compare {
                         field: name.clone(),
                         op: "like".into(),
@@ -1024,6 +1025,7 @@ impl Parser<'_> {
             if !p.eat(")") {
                 let spec = crate::catalog::function(&name);
                 loop {
+                    p.space();
                     let before = p.pos;
                     let mut argname = None;
                     if let Ok(s) = p.identifier() {
@@ -1031,6 +1033,9 @@ impl Parser<'_> {
                             if p.rest().starts_with('=') {
                                 p.rewind(before);
                             } else {
+                                if spec.is_some_and(|spec| spec.name == "eval") {
+                                    p.check_field_name(before, &s)?;
+                                }
                                 argname = Some(s);
                             }
                         } else {

@@ -253,6 +253,8 @@ fn colon_field_names_require_double_quotes() {
         ("a:b <= 1", "a:b"),
         ("a:b > 1", "a:b"),
         ("a:b >= 1", "a:b"),
+        (r#"a:b like "x*""#, "a:b"),
+        (r#"x=1 | case { a:b like "x*" | y:=1; * }"#, "a:b"),
         ("#repo=alpha_repo a:b=*", "a:b"),
         (r#"in(kind, values=["logon"]) AND a:b=1"#, "a:b"),
         ("a:b := 1", "a:b"),
@@ -263,6 +265,7 @@ fn colon_field_names_require_double_quotes() {
         ("select([a:b])", "a:b"),
         ("select(x, a:b)", "a:b"),
         ("count(field=a:b)", "a:b"),
+        ("eval( /* target */ a:b=1)", "a:b"),
         ("[a:b := count()]", "a:b"),
         ("groupBy(x, function=[a:b := count()])", "a:b"),
     ] {
@@ -285,12 +288,15 @@ fn colon_field_names_require_double_quotes() {
     rows(
         &[
             r#""Vendor.request.aws:s3:arn"=*"#,
+            r#""a:b" like "x*""#,
+            r#"x=1 | case { "a:b" like "x*" | y:=1; * }"#,
             r#""a:b" := 1"#,
             r#""a:b" =~ regex("x")"#,
             r#""a:b" match { * => true }"#,
             r#"groupBy("a:b")"#,
             r#"select(["a:b"])"#,
             r#"count(field="a:b")"#,
+            r#"eval( /* target */ "a:b"=1)"#,
             r#"["a:b" := count()]"#,
             r#"text:contains (string=a, substring="b")"#,
             "x := math:mod(value, divisor=3)",
