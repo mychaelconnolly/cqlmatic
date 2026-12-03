@@ -187,7 +187,7 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 | `CQL_STRING_ESCAPE_CONTROL` | A control escape followed by an ASCII letter/digit may be a path typo; write `\\` for a literal backslash. |
 | `CQL_NEGATION_NO_EFFECT` | Negation does not affect this transform; it still runs and writes its outputs. Remove the negation. |
 | `CQL_SORT_HEAD` | `head` right after `sort` can select a different set of rows from the first N in the sorted order. Write `sort(..., limit=N)` instead. |
-| `CQL_DEFAULT_ROW_LIMIT` | `sort` or `table` without `limit` keeps at most 200 rows. As a warning, a later stage such as `count()` or `groupBy` sees only those rows: set `limit=max` or an explicit limit, or aggregate before the `sort` or `table`. As an informational note on the last stage, the output stops at 200 rows; set a limit if more may be needed. |
+| `CQL_DEFAULT_ROW_LIMIT` | `sort` or `table` without `limit` keeps at most 200 rows. As a warning, a later stage such as `count()` or `groupBy` sees only those rows: set `limit=max` or an explicit limit, or aggregate before the `sort` or `table`. As an informational note, either only display stages such as `select`, `eval` or a `table` of at most 200 rows follow and the output stops at 200 rows, or CQLmatic cannot tell whether the earlier stages, such as `bucket` or `timeChart`, return more than 200 rows; set a limit if more may be needed. |
 | `CQL_TAIL_WITHOUT_TIMESTAMP` | `tail` needs `@timestamp`; retain or restore it before calling `tail`. |
 | `CQL_STRING_ESCAPE` | A hexadecimal string escape is malformed; use four digits after `\u` or eight after `\U`. Brace notation is invalid. |
 
