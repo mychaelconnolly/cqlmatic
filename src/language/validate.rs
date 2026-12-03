@@ -44,6 +44,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         aggregate_parents: vec![],
         enclosed_queries: 0,
         stored_input: true,
+        synthetic_input: false,
+        extracted_input: false,
         time_interval_seen: false,
         in_branch: false,
     };
@@ -364,6 +366,8 @@ struct Checker<'a> {
     aggregate_parents: Vec<&'static str>,
     enclosed_queries: usize,
     stored_input: bool,
+    synthetic_input: bool,
+    extracted_input: bool,
     time_interval_seen: bool,
     in_branch: bool,
 }
@@ -602,7 +606,13 @@ impl Checker<'_> {
     ) {
         self.nesting += 1;
         let enclosing_narrowed = self.narrowed;
-        let enclosing_input = (self.aggregate_input, self.ordered_input, self.stored_input);
+        let enclosing_input = (
+            self.aggregate_input,
+            self.ordered_input,
+            self.stored_input,
+            self.synthetic_input,
+            self.extracted_input,
+        );
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_projection = self.projected_input.take();
@@ -675,6 +685,8 @@ impl Checker<'_> {
             self.after_aggregate = after_aggregate;
             self.ordered_input = ordered;
             self.stored_input = !synthetic && !replaced;
+            self.synthetic_input = synthetic;
+            self.extracted_input = extracted;
             if context == QueryContext::Mandatory
                 && mandatory_link
                 && !matches!(step, Step::Link { .. })
@@ -753,7 +765,11 @@ impl Checker<'_> {
                             available.extend(captures);
                         }
                     }
-                    if synthetic && !extracted && has_non_raw_comparison(f) {
+                    if synthetic
+                        && !extracted
+                        && context != QueryContext::Subaggregate
+                        && has_non_raw_comparison(f)
+                    {
                         self.emit("CQL_SYNTHETIC_FIELD_BEFORE_PARSE","createEvents emits raw strings. Parse before filtering extracted fields.",None,true);
                     }
                     self.projected_reads(
@@ -1004,14 +1020,16 @@ impl Checker<'_> {
                     }
                     let previous = std::mem::take(&mut self.fields);
                     let preamble = self.nesting == 1 && !has_input && self.definitions == 0;
-                    if spec.name == "head" && index > 0 && head_narrows_sort(&p.steps[index - 1], c)
+                    if matches!(spec.name, "head" | "tail")
+                        && index > 0
+                        && row_cap_after_sort(&p.steps, index, c, spec.name)
                     {
-                        self.emit(
-                            "CQL_SORT_HEAD",
-                            "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order.",
-                            Some(c),
-                            true,
-                        );
+                        let message = if spec.name == "tail" {
+                            "tail after sort can select a different set of rows from the last N in the sorted order. Reverse the sort order and use sort(..., limit=N) to select those N rows."
+                        } else {
+                            "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
+                        };
+                        self.emit("CQL_SORT_HEAD", message, Some(c), true);
                     }
                     if own_stages
                         && matches!(spec.name, "sort" | "table")
@@ -1020,6 +1038,7 @@ impl Checker<'_> {
                             .steps
                             .get(index + 1)
                             .is_some_and(|next| is_call(next, &["head", "tail"]))
+                        && !(spec.name == "sort" && sort_followed_by_row_cap(&p.steps[index + 1..]))
                     {
                         let upstream = pipeline_row_effect(&p.steps[..index], None);
                         if upstream.bound.is_none_or(|n| n > DEFAULT_ROW_LIMIT) {
@@ -1396,7 +1415,13 @@ impl Checker<'_> {
         }
         self.nesting -= 1;
         self.narrowed = enclosing_narrowed;
-        (self.aggregate_input, self.ordered_input, self.stored_input) = enclosing_input;
+        (
+            self.aggregate_input,
+            self.ordered_input,
+            self.stored_input,
+            self.synthetic_input,
+            self.extracted_input,
+        ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
         self.reads = enclosing_reads;
         self.projected_input = enclosing_projection;
@@ -1774,7 +1799,9 @@ impl Checker<'_> {
             );
         }
         if spec.name == "reverseDns"
-            && (self.nesting != 1 || !self.aggregate_input || !self.aggregate_parents.is_empty())
+            && (self.nesting != 1
+                || (!self.aggregate_input && !self.synthetic_input)
+                || !self.aggregate_parents.is_empty())
         {
             self.emit(
                 "CQL_REVERSE_DNS_PLACEMENT",
@@ -1895,7 +1922,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "neighbor" {
-            if !self.aggregate_input {
+            if !self.aggregate_input && !self.synthetic_input {
                 self.emit(
                     "CQL_NEIGHBOR_ORDER",
                     "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
@@ -1904,17 +1931,27 @@ impl Checker<'_> {
                 );
             }
             if !self.ordered_input {
-                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
+                let message = if self.synthetic_input && !self.aggregate_input {
+                    "createEvents output has no qualified row order. Sort explicitly when the neighbor relationship depends on order."
+                } else {
+                    "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order."
+                };
+                self.emit("CQL_NEIGHBOR_UNORDERED", message, Some(c), true);
             }
         }
         if matches!(
             spec.name,
             "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
         ) {
-            if !self.aggregate_input {
+            if !self.aggregate_input && !self.synthetic_input {
                 self.emit("CQL_SEQUENCE_PLACEMENT", "Sequence functions require a preceding aggregation that establishes the input stream order.", Some(c), false);
             } else if !self.ordered_input {
-                self.emit("CQL_SEQUENCE_ORDER", "The preceding aggregate has no statically established row order; verify ordering before sequence analysis.", Some(c), true);
+                let message = if self.synthetic_input && !self.aggregate_input {
+                    "createEvents output has no statically established row order; verify ordering before sequence analysis."
+                } else {
+                    "The preceding aggregate has no statically established row order; verify ordering before sequence analysis."
+                };
+                self.emit("CQL_SEQUENCE_ORDER", message, Some(c), true);
             }
         }
         if matches!(
@@ -2119,6 +2156,19 @@ impl Checker<'_> {
                 "CQL_JOIN_PLACEMENT",
                 format!(
                     "{}() must be at the top level of the query or of a join subquery; it cannot be used inside a function argument.",
+                    spec.name
+                ),
+                Some(c),
+                false,
+            );
+        }
+        if matches!(spec.name, "selfJoin" | "selfJoinFilter")
+            && (self.aggregate_input || !self.stored_input)
+        {
+            self.emit(
+                "CQL_JOIN_PLACEMENT",
+                format!(
+                    "{}() must run on the event stream before aggregation or source replacement.",
                     spec.name
                 ),
                 Some(c),
@@ -3395,6 +3445,8 @@ impl Checker<'_> {
                 let mut state = PipelineState {
                     aggregated: self.aggregate_input,
                     after_aggregate: self.after_aggregate,
+                    synthetic: self.synthetic_input,
+                    extracted: self.extracted_input,
                     ordered: self.ordered_input,
                     replaced: !self.stored_input,
                     narrowed: self.narrowed,
@@ -4675,19 +4727,57 @@ fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
     }
 }
 
-fn head_narrows_sort(previous: &Step, head: &Call) -> bool {
-    let Step::Call(sort) = previous else {
-        return false;
-    };
-    sort.name.eq_ignore_ascii_case("sort")
-        && !matches!(
-            (row_cap(sort, None), row_cap(head, head_default_limit())),
-            (Some(sort), Some(head)) if sort <= head
-        )
+fn keeps_sort_order(step: &Step) -> bool {
+    match step {
+        Step::Assign { value, .. } => catalog::assigned_aggregate(value).is_none(),
+        Step::Call(call) => catalog::resolve(call).is_some_and(|r| {
+            matches!(
+                r.function.name,
+                "select" | "drop" | "rename" | "format" | "eval"
+            )
+        }),
+        _ => false,
+    }
 }
 
-fn head_default_limit() -> Option<u64> {
-    catalog::parameter_rules("head")
+fn preceding_sort(steps: &[Step], index: usize) -> Option<&Call> {
+    for step in steps[..index].iter().rev() {
+        if let Step::Call(call) = step
+            && call.name.eq_ignore_ascii_case("sort")
+        {
+            return Some(call);
+        }
+        if !keeps_sort_order(step) {
+            return None;
+        }
+    }
+    None
+}
+
+fn sort_followed_by_row_cap(steps: &[Step]) -> bool {
+    for step in steps {
+        if is_call(step, &["head", "tail"]) {
+            return true;
+        }
+        if !keeps_sort_order(step) {
+            return false;
+        }
+    }
+    false
+}
+
+fn row_cap_after_sort(steps: &[Step], index: usize, cap: &Call, cap_name: &str) -> bool {
+    let Some(sort) = preceding_sort(steps, index) else {
+        return false;
+    };
+    !matches!(
+        (row_cap(sort, None), row_cap(cap, default_row_cap(cap_name))),
+        (Some(sort), Some(cap)) if sort <= cap
+    )
+}
+
+fn default_row_cap(name: &str) -> Option<u64> {
+    catalog::parameter_rules(name)
         .iter()
         .find(|rule| rule.name == "limit")?
         .default

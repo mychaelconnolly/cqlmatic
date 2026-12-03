@@ -1157,9 +1157,6 @@ impl Parser<'_> {
                             if p.rest().starts_with('=') {
                                 p.rewind(before);
                             } else {
-                                if spec.is_some_and(|spec| spec.name == "eval") {
-                                    p.check_field_name(before, &s)?;
-                                }
                                 argname = Some(s);
                             }
                         } else {

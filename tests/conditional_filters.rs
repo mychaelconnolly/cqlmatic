@@ -297,9 +297,32 @@ fn join_functions_are_top_level_in_their_own_query() {
         "x=1 | join({y=1 | groupBy(k, function=count())}, field=k) | groupBy(k)",
         "x=1 | selfJoin(k, where=[{a=1},{b=2}])",
         "x=1 | selfJoinFilter(k, where=[{a=1},{b=2}])",
-        "x=1 | count() | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | select([k]) | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | kvParse() | selfJoin(k, where=[{a=1},{b=2}])",
     ] {
         accepted(query);
+    }
+    for query in [
+        "x=1 | count() | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | groupBy([k], function=count()) | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | head(10) | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | head(10) | selfJoinFilter(k, where=[{a=1},{b=2}])",
+        "x=1 | tail(10) | selfJoin(k, where=[{a=1},{b=2}])",
+        "x=1 | sort(k, limit=10) | selfJoin(k, where=[{a=1},{b=2}])",
+        r#"createEvents(["k=a s=1","k=a s=2"]) | selfJoin(field=@rawstring, where=[{@rawstring=*},{@rawstring=*}])"#,
+        r#"createEvents(["k=a s=1","k=a s=2"]) | kvParse() | selfJoinFilter(field=k, where=[{s=1},{s=2}])"#,
+        r#"readFile("hosts.csv") | selfJoin(field=host, where=[{host=*},{host=*}])"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_JOIN_PLACEMENT" && d.severity == Severity::Error),
+            "{query}: {:?}",
+            result.diagnostics
+        );
     }
 }
 

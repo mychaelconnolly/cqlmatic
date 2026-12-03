@@ -1,2 +1,2 @@
 - Flag field-like names followed by `exists` in filter stages, including stages with tag filters. Use `field=*` to require the field.
-- Reject unquoted colon-bearing field names and aliases with an error that shows the double-quoted spelling.
+- Reject unquoted colon-bearing field names and aliases with an error that shows the double-quoted spelling. 0.1.15 accepted the unquoted forms.
