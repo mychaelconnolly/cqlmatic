@@ -35,6 +35,7 @@ pub struct Call {
     pub args: Vec<Arg>,
     pub start: usize,
     pub end: usize,
+    pub field_binding: Option<usize>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
@@ -241,15 +242,21 @@ impl Call {
             args,
             start: 0,
             end: 0,
+            field_binding: None,
         }
     }
     pub fn render(&self) -> String {
+        self.render_without_arg(None)
+    }
+    fn render_without_arg(&self, excluded: Option<usize>) -> String {
         format!(
             "{}({})",
             self.name,
             self.args
                 .iter()
-                .map(|a| format!(
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != excluded)
+                .map(|(_, a)| format!(
                     "{}{}",
                     a.name
                         .as_ref()
@@ -260,6 +267,20 @@ impl Call {
                 .collect::<Vec<_>>()
                 .join(", ")
         )
+    }
+    fn render_stage(&self, negated: bool) -> String {
+        let negation = if negated { "!" } else { "" };
+        match self
+            .field_binding
+            .and_then(|index| Some((index, self.args.get(index)?.value.text()?)))
+        {
+            Some((index, target)) => format!(
+                "{} =~ {negation}{}",
+                field(target),
+                self.render_without_arg(Some(index))
+            ),
+            None => format!("{negation}{}", self.render()),
+        }
     }
 }
 impl Pattern {
@@ -316,9 +337,11 @@ impl Filter {
                 "({})",
                 xs.iter().map(Self::render).collect::<Vec<_>>().join(" OR ")
             ),
-            Self::Not(x) if matches!(x.as_ref(), Self::Call(_)) => format!("!{}", x.render()),
-            Self::Not(x) => format!("!({})", x.render()),
-            Self::Call(c) => c.render(),
+            Self::Not(x) => match x.as_ref() {
+                Self::Call(c) => c.render_stage(true),
+                x => format!("!({})", x.render()),
+            },
+            Self::Call(c) => c.render_stage(false),
             Self::Text(p) => p.render(),
             Self::Bool(b) => b.to_string(),
         }
@@ -337,7 +360,7 @@ impl Step {
     pub fn render(&self) -> String {
         match self {
             Self::Filter(f) => f.render(),
-            Self::Call(c) => c.render(),
+            Self::Call(c) => c.render_stage(false),
             Self::Assign { field: f, value } => format!("{} := {}", field(f), value.render()),
             Self::Case(xs) => format!(
                 "case {{ {} }}",

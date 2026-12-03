@@ -346,6 +346,8 @@ fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
         r#"x=1 | case { a=1 | v:=1; * | regex("(?<u>x)", field=y) }"#,
         r#"x=1 | k match { "a" => v:="1"; "*" => v:="2" }"#,
         r#"x=1 | k match { "a" => v:="1"; * => b=2 }"#,
+        "x=1 | case { a=1 | lower(v, as=w); b=2 }",
+        "x=1 | case { a=1 | drop([v]) | w:=1; b=2 }",
     ] {
         assert_eq!(advisories(query, "CQL_CASE_NO_DEFAULT").len(), 1, "{query}");
     }
@@ -362,6 +364,9 @@ fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
         "x=1 | case { case { a=1; b=2 }; c=3 }",
         r#"x=1 | case { match(file="hosts.csv", field=host, include=[]); kind=service }"#,
         r#"x=1 | k match { "a" => true; "b" => true }"#,
+        "x=1 | case { a=1 | drop([v]); b=2 }",
+        "x=1 | case { a=1 | select([v]); b=2 }",
+        r#"x=1 | k match { "a" => drop([v]); "b" => true }"#,
     ] {
         assert!(
             advisories(query, "CQL_CASE_NO_DEFAULT").is_empty(),

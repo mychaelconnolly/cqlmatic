@@ -1595,6 +1595,33 @@ fn regex_with_named_captures_warns_when_strict_filtering_is_only_the_default() {
 }
 
 #[test]
+fn regex_field_shorthand_keeps_its_binding_when_rendered() {
+    for (query, expected) in [
+        (
+            r#"x=1 | "User Name" =~ /* trivia */ regex("(?<user>x)")"#,
+            r#"x = "1" | "User Name" =~ regex("(?<user>x)")"#,
+        ),
+        (
+            r#"x=1 | "User Name" =~ !regex("(?<user>x)")"#,
+            r#"x = "1" | "User Name" =~ !regex("(?<user>x)")"#,
+        ),
+    ] {
+        let rendered = cqlmatic::language::parser::parse(query).unwrap().render();
+        assert_eq!(rendered, expected, "{query}");
+        assert_eq!(
+            cqlmatic::language::parser::parse(&rendered)
+                .unwrap()
+                .render(),
+            rendered
+        );
+        assert!(
+            advisories(&rendered, "CQL_REGEX_STRICT_DEFAULT").is_empty(),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn match_warns_when_strict_filtering_is_only_the_default() {
     let found = advisories(
         r#"x=1 | match(file="hosts.csv", field=host)"#,

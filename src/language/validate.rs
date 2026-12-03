@@ -378,7 +378,7 @@ impl Checker<'_> {
                     .get("regex")
                     .and_then(|v| v.text())
                     .is_some_and(|pattern| !regex_captures(pattern).is_empty())
-                    && !self.field_filter(c) =>
+                    && c.field_binding.is_none() =>
             {
                 (
                     "CQL_REGEX_STRICT_DEFAULT",
@@ -392,21 +392,6 @@ impl Checker<'_> {
             _ => return,
         };
         self.emit(code, message, Some(c), true);
-    }
-    /// Whether `c` was written as `field =~ function(...)`, whose field the parser adds as an
-    /// argument that the call's own text lacks.
-    fn field_filter(&self, c: &Call) -> bool {
-        let named_field = |call: &Call| {
-            call.args
-                .iter()
-                .any(|arg| arg.name.as_deref() == Some("field"))
-        };
-        named_field(c)
-            && self.query.get(c.start..c.end).is_some_and(|text| {
-                super::parser::parse(text).is_ok_and(
-                    |own| matches!(own.steps.as_slice(), [Step::Call(own)] if !named_field(own)),
-                )
-            })
     }
     fn info(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>) {
         self.emit(code, message, call, true);
@@ -4101,6 +4086,9 @@ fn call_sets_fields(call: &Call) -> bool {
     let Some(resolved) = catalog::resolve(call) else {
         return true;
     };
+    if matches!(resolved.function.name, "drop" | "array:drop" | "select") {
+        return false;
+    }
     let args = &resolved.arguments;
     resolved.function.resolved_effect(args) != Effect::Filter
         || resolved.function.name == "match" && imports_columns(args)
