@@ -84,6 +84,29 @@ fn generate_folds_consecutive_heads_into_the_sort() {
 }
 
 #[test]
+fn generate_returns_no_query_when_head_or_tail_would_ignore_the_sort() {
+    for steps in [
+        json!([{"op": "sort", "fields": ["score"], "limit": 20}, {"op": "tail", "limit": 5}]),
+        json!([
+            {"op": "sort", "fields": ["score"]},
+            {"op": "select", "fields": ["score"]},
+            {"op": "head", "limit": 5}
+        ]),
+    ] {
+        let result = generate(steps.clone());
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{steps}: {result:?}");
+        assert!(result.query.is_none(), "{steps}: {:?}", result.query);
+        assert!(
+            result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "CQL_SORT_HEAD" && diagnostic.severity == Severity::Warning
+            }),
+            "{steps}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn generate_reports_an_out_of_range_head_against_head() {
     let result = generate(json!([
         {"op": "sort", "fields": ["score"], "limit": 1},

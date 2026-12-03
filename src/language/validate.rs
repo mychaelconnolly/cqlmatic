@@ -765,7 +765,11 @@ impl Checker<'_> {
                             available.extend(captures);
                         }
                     }
-                    if synthetic && !extracted && has_non_raw_comparison(f) {
+                    if synthetic
+                        && !extracted
+                        && context != QueryContext::Subaggregate
+                        && has_non_raw_comparison(f)
+                    {
                         self.emit("CQL_SYNTHETIC_FIELD_BEFORE_PARSE","createEvents emits raw strings. Parse before filtering extracted fields.",None,true);
                     }
                     self.projected_reads(
@@ -1927,7 +1931,12 @@ impl Checker<'_> {
                 );
             }
             if !self.ordered_input {
-                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
+                let message = if self.synthetic_input && !self.aggregate_input {
+                    "createEvents output has no qualified row order. Sort explicitly when the neighbor relationship depends on order."
+                } else {
+                    "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order."
+                };
+                self.emit("CQL_NEIGHBOR_UNORDERED", message, Some(c), true);
             }
         }
         if matches!(
@@ -1937,7 +1946,12 @@ impl Checker<'_> {
             if !self.aggregate_input && !self.synthetic_input {
                 self.emit("CQL_SEQUENCE_PLACEMENT", "Sequence functions require a preceding aggregation that establishes the input stream order.", Some(c), false);
             } else if !self.ordered_input {
-                self.emit("CQL_SEQUENCE_ORDER", "The preceding aggregate has no statically established row order; verify ordering before sequence analysis.", Some(c), true);
+                let message = if self.synthetic_input && !self.aggregate_input {
+                    "createEvents output has no statically established row order; verify ordering before sequence analysis."
+                } else {
+                    "The preceding aggregate has no statically established row order; verify ordering before sequence analysis."
+                };
+                self.emit("CQL_SEQUENCE_ORDER", message, Some(c), true);
             }
         }
         if matches!(

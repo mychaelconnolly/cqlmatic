@@ -499,6 +499,75 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
 }
 
 #[test]
+fn filters_inside_an_aggregate_function_after_create_events_are_not_called_unparsed() {
+    for query in [
+        r#"createEvents(["a=1"]) | regex("a=(?<a>\\d+)") | groupBy([a], function={ a = 1 | count() })"#,
+        r#"createEvents(["a=1 b=2"]) | count() | groupBy([_count], function={ _count > 0 | count(as=n) })"#,
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_SYNTHETIC_FIELD_BEFORE_PARSE"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn order_advisories_name_create_events_only_when_no_aggregate_precedes() {
+    for (query, code, subject) in [
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | neighbor(v)"#,
+            "CQL_NEIGHBOR_UNORDERED",
+            "createEvents output",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | groupBy([k], function=neighbor(v))"#,
+            "CQL_NEIGHBOR_UNORDERED",
+            "createEvents output",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | accumulate(sum(v))"#,
+            "CQL_SEQUENCE_ORDER",
+            "createEvents output",
+        ),
+        (
+            r#"createEvents(["k=a v=1", "k=a v=2"]) | kvParse() | groupBy(k) | neighbor(_count)"#,
+            "CQL_NEIGHBOR_UNORDERED",
+            "The preceding aggregate",
+        ),
+        (
+            "groupBy(k) | neighbor(_count)",
+            "CQL_NEIGHBOR_UNORDERED",
+            "The preceding aggregate",
+        ),
+        (
+            "groupBy(k) | accumulate(sum(_count))",
+            "CQL_SEQUENCE_ORDER",
+            "The preceding aggregate",
+        ),
+    ] {
+        let result = check_without_pack(query);
+        let messages: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert!(
+            messages[0].starts_with(&format!("{subject} has no ")),
+            "{query}: {}",
+            messages[0]
+        );
+    }
+}
+
+#[test]
 fn timestamp_literal_checks_keep_decimal_precision_and_signed_long_bounds() {
     for literal in [
         "1700000000000.00001",
