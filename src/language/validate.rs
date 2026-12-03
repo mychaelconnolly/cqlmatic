@@ -3953,8 +3953,17 @@ fn kv_token(text: &str) -> (&str, &str) {
     match text.chars().next() {
         Some(quote @ ('"' | '\'')) => {
             let body = &text[1..];
-            body.find(quote)
-                .map_or((body, ""), |end| (&body[..end], &body[end + 1..]))
+            let mut escaped = false;
+            for (index, ch) in body.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    return (&body[..index], &body[index + 1..]);
+                }
+            }
+            (body, "")
         }
         _ => text.split_at(
             text.find(|c: char| c.is_whitespace() || ",=".contains(c))

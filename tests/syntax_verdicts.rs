@@ -253,7 +253,19 @@ fn bare_field_name_comparison_warning() {
             ("b:=1 | join({a=b}, field=k, max=10)", &[]),
             ("v:=lower(y) | status=_lower", &[]),
             (
+                r#"createEvents(["msg=\"saw \\\\\" error=1 status=error"]) | kvParse() | status=error"#,
+                literal,
+            ),
+            (
                 r#"createEvents(["msg='saw error=1' status=error"]) | kvParse() | status=error"#,
+                &[],
+            ),
+            (
+                r#"createEvents(["msg=\"saw \\\" error=1\" status=error"]) | kvParse() | status=error"#,
+                &[],
+            ),
+            (
+                r#"createEvents(["msg='saw \\' error=1' status=error"]) | kvParse() | status=error"#,
                 &[],
             ),
             (
