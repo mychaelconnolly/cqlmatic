@@ -3241,16 +3241,24 @@ fn map_at(state: &Path) {
 
 /// Every path under a folder with its bytes, so a test can tell that nothing was written.
 fn snapshot(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    snapshot_excluding(directory, &[])
+}
+
+fn snapshot_excluding(directory: &Path, skip: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(next) = pending.pop() {
         for entry in fs::read_dir(next).unwrap() {
             let path = entry.unwrap().path();
+            let relative = path.strip_prefix(directory).unwrap().to_path_buf();
+            if skip.contains(&relative) {
+                continue;
+            }
             if path.is_dir() {
-                pending.push(path.clone());
-                found.push((path, Vec::new()));
+                pending.push(path);
+                found.push((relative, Vec::new()));
             } else {
-                found.push((path.clone(), fs::read(path).unwrap()));
+                found.push((relative, fs::read(&path).unwrap()));
             }
         }
     }
@@ -3958,6 +3966,29 @@ fn installed_guard_runs_the_way_each_client_starts_it_and_fails_open() {
     }
 }
 
+fn redact_paths(text: &str, home: &Path) -> String {
+    let mut out = text.to_owned();
+    for path in [home, Path::new(env!("CARGO_BIN_EXE_cqlmatic"))] {
+        let raw = path.to_string_lossy();
+        let slashed = raw.replace('\\', "/");
+        let escaped = raw.replace('\\', "\\\\");
+        out = out
+            .replace(escaped.as_str(), "<path>")
+            .replace(raw.as_ref(), "<path>")
+            .replace(slashed.as_str(), "<path>");
+    }
+    out
+}
+
+fn guard_snapshot(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    // Windows PowerShell writes its own startup cache under LOCALAPPDATA and APPDATA.
+    let skip = [
+        Path::new("data").join("Microsoft"),
+        Path::new("appdata").join("Microsoft"),
+    ];
+    snapshot_excluding(home, &skip)
+}
+
 fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i32>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
     isolated(&mut command, home)
@@ -3968,9 +3999,13 @@ fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i
         command.arg("--json");
     }
     let output = command.output().unwrap();
-    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        redact_paths(&String::from_utf8_lossy(&output.stderr), home)
+    );
     let text = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(text.lines().count(), 1, "{}", redact_paths(&text, home));
     (output.status.code(), text.trim_end().to_owned())
 }
 
@@ -3980,16 +4015,27 @@ fn guard_check_runs_the_registered_command_and_writes_nothing() {
         let dir = Temp::new();
         let state = dir.state();
         let (code, line) = check_guard(&dir.0, client, &state, false);
-        assert_eq!(code, Some(1), "{line}");
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
         assert!(
             line.starts_with("failed: ") && line.contains(" does not exist;"),
-            "{line}"
+            "{}",
+            redact_paths(&line, &dir.0)
         );
         let (_, line) = check_guard(&dir.0, client, &state, true);
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(answer["guard"], "no-settings", "{line}");
-        assert_eq!(answer["healthy"], false, "{line}");
-        assert_eq!(answer["command"], Value::Null, "{line}");
+        assert_eq!(
+            answer["guard"],
+            "no-settings",
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+        assert_eq!(answer["healthy"], false, "{}", redact_paths(&line, &dir.0));
+        assert_eq!(
+            answer["command"],
+            Value::Null,
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
 
         let mut installer = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
         isolated(&mut installer, &dir.0)
@@ -4000,11 +4046,11 @@ fn guard_check_runs_the_registered_command_and_writes_nothing() {
         let path = settings_file(&dir.0, client);
         let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(0), "{line}");
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(answer["guard"], "ok", "{line}");
-        assert_eq!(answer["healthy"], true, "{line}");
-        assert_eq!(answer["map"], "none", "{line}");
+        assert_eq!(answer["guard"], "ok", "{}", redact_paths(&line, &dir.0));
+        assert_eq!(answer["healthy"], true, "{}", redact_paths(&line, &dir.0));
+        assert_eq!(answer["map"], "none", "{}", redact_paths(&line, &dir.0));
         assert_eq!(
             answer["command"],
             settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -4012,20 +4058,21 @@ fn guard_check_runs_the_registered_command_and_writes_nothing() {
 
         dir.confirm();
         map_at(&state);
-        let before = snapshot(&dir.0);
+        let before = guard_snapshot(&dir.0);
         let (code, line) = check_guard(&dir.0, client, &state, false);
-        assert_eq!(code, Some(0), "{line}");
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
         assert!(
             line.starts_with("ok: ") && line.ends_with("; map=ready"),
-            "{line}"
+            "{}",
+            redact_paths(&line, &dir.0)
         );
-        let (code, _) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(0));
-        assert_eq!(snapshot(&dir.0), before);
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        assert_eq!(guard_snapshot(&dir.0), before);
 
         fs::write(&state, b"{").unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(0), "{line}");
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
         let answer: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
             (&answer["guard"], &answer["map"]),
@@ -4036,15 +4083,23 @@ fn guard_check_runs_the_registered_command_and_writes_nothing() {
         moved["hooks"]["PreToolUse"][0]["matcher"] = json!("mcp__other__.*");
         fs::write(&path, moved.to_string()).unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(1), "{line}");
-        assert!(line.contains(r#""guard":"wrong-matcher""#), "{line}");
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"wrong-matcher""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
 
         let mut asynchronous = settings.clone();
         asynchronous["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!(true);
         fs::write(&path, asynchronous.to_string()).unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(1), "{line}");
-        assert!(line.contains(r#""guard":"unusable""#), "{line}");
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"unusable""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
 
         let entry = &settings["hooks"]["PreToolUse"][0];
         let flat = json!({"hooks": {"PreToolUse": [
@@ -4052,13 +4107,21 @@ fn guard_check_runs_the_registered_command_and_writes_nothing() {
         ]}});
         fs::write(&path, flat.to_string()).unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, true);
-        assert_eq!(code, Some(1), "{line}");
-        assert!(line.contains(r#""guard":"not-installed""#), "{line}");
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"not-installed""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
 
         fs::write(&path, r#"{"hooks": {}}"#).unwrap();
         let (code, line) = check_guard(&dir.0, client, &state, false);
-        assert_eq!(code, Some(1), "{line}");
-        assert!(line.contains("has no CQLmatic guard"), "{line}");
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains("has no CQLmatic guard"),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
     }
 }
 
@@ -4077,17 +4140,19 @@ fn guard_check_fails_when_the_registered_program_is_stale_or_silent() {
             .args(["--install", "--hooks", "guard", "--state"])
             .arg(&state);
         report(&mut installer);
-        assert_eq!(check_guard(&dir.0, client, &state, false).0, Some(0));
-        fs::remove_file(&program).unwrap();
-        let before = snapshot(&dir.0);
         let (code, line) = check_guard(&dir.0, client, &state, false);
-        assert_eq!(code, Some(1), "{line}");
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        fs::remove_file(&program).unwrap();
+        let before = guard_snapshot(&dir.0);
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
         assert!(
             line.starts_with("failed: the guard command printed nothing")
                 && line.contains("install it again with cqlmatic env capture --install"),
-            "{line}"
+            "{}",
+            redact_paths(&line, &dir.0)
         );
-        assert_eq!(snapshot(&dir.0), before);
+        assert_eq!(guard_snapshot(&dir.0), before);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

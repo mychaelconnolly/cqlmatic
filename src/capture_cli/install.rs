@@ -602,14 +602,22 @@ fn launcher(_: Shell, command: &str) -> process::Command {
 #[cfg(windows)]
 fn launcher(shell: Shell, command: &str) -> process::Command {
     use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if matches!(shell, Shell::Cmd) {
         let mut cmd =
             process::Command::new(env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
-        cmd.arg("/C").raw_arg(format!("\"{command}\""));
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("/C")
+            .raw_arg(format!("\"{command}\""));
         cmd
     } else {
-        let mut powershell = process::Command::new("powershell.exe");
+        let program = env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let mut powershell = process::Command::new(program);
         powershell
+            .creation_flags(CREATE_NO_WINDOW)
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg("& ([ScriptBlock]::Create($env:CQLMATIC_GUARD_COMMAND))")
             .env("CQLMATIC_GUARD_COMMAND", command);
