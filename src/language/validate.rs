@@ -581,10 +581,10 @@ impl Checker<'_> {
         } = state.clone();
         let mut mandatory_link = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
-        let mut order = (context == QueryContext::Plain
+        let own_stages = context == QueryContext::Plain
             && self.enclosed_queries == 0
-            && self.aggregate_parents.is_empty())
-        .then(StageOrder::default);
+            && self.aggregate_parents.is_empty();
+        let mut order = own_stages.then(StageOrder::default);
         for (index, original_step) in p.steps.iter().enumerate() {
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
@@ -960,6 +960,25 @@ impl Checker<'_> {
                             true,
                         );
                     }
+                    if own_stages
+                        && matches!(spec.name, "sort" | "table")
+                        && catalog::resolve(c).is_some_and(|r| !r.arguments.contains_key("limit"))
+                        && !p
+                            .steps
+                            .get(index + 1)
+                            .is_some_and(|next| is_call(next, &["head", "tail"]))
+                        && row_bound(&p.steps[..index], None).is_none_or(|n| n > DEFAULT_ROW_LIMIT)
+                    {
+                        let name = spec.name;
+                        if p.steps[index + 1..]
+                            .iter()
+                            .all(|later| is_call(later, &["select", "drop", "rename"]))
+                        {
+                            self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
+                        } else {
+                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
+                        }
+                    }
                     if spec.name == "tail"
                         && projected
                             .as_ref()
@@ -1103,19 +1122,6 @@ impl Checker<'_> {
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
-                        }
-                        "neighbor" => {
-                            if !aggregated {
-                                self.emit(
-                                    "CQL_NEIGHBOR_ORDER",
-                                    "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
-                                    Some(c),
-                                    false,
-                                );
-                            }
-                            if !ordered {
-                                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
-                            }
                         }
                         "definetable" | "remotetable" => {
                             if let Some(n) = args
@@ -1831,6 +1837,19 @@ impl Checker<'_> {
                     Some(c),
                     false,
                 );
+            }
+        }
+        if spec.name == "neighbor" {
+            if !self.aggregate_input {
+                self.emit(
+                    "CQL_NEIGHBOR_ORDER",
+                    "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
+                    Some(c),
+                    false,
+                );
+            }
+            if !self.ordered_input {
+                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
             }
         }
         if matches!(
@@ -3728,6 +3747,117 @@ fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
         None => default,
         Some(v) if v.text() == Some("max") => Some(u64::MAX),
         Some(v) => v.unsigned_integer(),
+    }
+}
+
+const DEFAULT_ROW_LIMIT: u64 = 200;
+
+fn is_call(step: &Step, names: &[&str]) -> bool {
+    let call = match step {
+        Step::Call(call) => Some(call.clone()),
+        Step::Assign { field, value } => catalog::aliased_call(field, value),
+        _ => None,
+    };
+    call.is_some_and(|call| {
+        names
+            .iter()
+            .any(|name| call.name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn row_bound(steps: &[Step], mut bound: Option<u64>) -> Option<u64> {
+    for step in steps {
+        bound = match step.semantic().as_ref() {
+            Step::Filter(_) | Step::Link { .. } => bound,
+            Step::Assign { value, .. } => match catalog::assigned_aggregate(value) {
+                None => bound,
+                Some(_) => single_aggregate(value).then_some(1),
+            },
+            Step::Case(branches) => bound.filter(|&n| {
+                branches
+                    .iter()
+                    .all(|p| row_bound(&p.steps, Some(n)).is_some_and(|m| m <= n))
+            }),
+            Step::Match { arms, .. } => bound.filter(|&n| {
+                arms.iter()
+                    .all(|(_, p)| row_bound(&p.steps, Some(n)).is_some_and(|m| m <= n))
+            }),
+            Step::Call(call) => catalog::resolve(call).and_then(|resolved| {
+                let args = &resolved.arguments;
+                match resolved.function.name {
+                    "head" | "tail" | "sort" | "table" => bound
+                        .into_iter()
+                        .chain(row_cap(call, Some(DEFAULT_ROW_LIMIT)))
+                        .min(),
+                    "top" => {
+                        let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
+                        bound
+                            .into_iter()
+                            .chain(row_cap(call, Some(10)))
+                            .min()
+                            .map(|n| n.saturating_add(u64::from(rest)))
+                    }
+                    "groupBy" => {
+                        let groups = bound
+                            .into_iter()
+                            .chain(args.get("limit").and_then(|v| v.unsigned_integer()))
+                            .min();
+                        let per_group = match args.get("function") {
+                            None => Some(1),
+                            Some(value) => aggregate_row_bound(value, None),
+                        };
+                        groups
+                            .zip(per_group)
+                            .map(|(groups, rows)| groups.saturating_mul(rows))
+                    }
+                    "createEvents" => match args.get("rawstring")? {
+                        Value::Array(rows) => u64::try_from(rows.len()).ok(),
+                        _ => Some(1),
+                    },
+                    "partition" => bound.filter(|&n| {
+                        args.get("function")
+                            .is_none_or(|v| aggregate_row_bound(v, Some(n)).is_some_and(|m| m <= n))
+                    }),
+                    "accumulate" | "neighbor" | "slidingWindow" | "slidingTimeWindow" => bound,
+                    "split" => None,
+                    "join"
+                        if args
+                            .get("max")
+                            .is_some_and(|v| v.unsigned_integer() != Some(1)) =>
+                    {
+                        None
+                    }
+                    "match"
+                        if args
+                            .get("nrows")
+                            .is_some_and(|v| v.unsigned_integer() != Some(1)) =>
+                    {
+                        None
+                    }
+                    "regex" if args.get("repeat").and_then(|v| v.boolean()) == Some(true) => None,
+                    _ => match resolved.function.resolved_effect(args) {
+                        Effect::Filter | Effect::Transform | Effect::Definition => bound,
+                        Effect::Aggregate => {
+                            single_aggregate(&Value::Call(call.clone())).then_some(1)
+                        }
+                        Effect::Source | Effect::Correlation => None,
+                    },
+                }
+            }),
+        };
+    }
+    bound
+}
+
+fn aggregate_row_bound(value: &Value, input: Option<u64>) -> Option<u64> {
+    if single_aggregate(value) {
+        return Some(1);
+    }
+    match value {
+        Value::Call(call) => row_bound(&[Step::Call(call.clone())], input),
+        Value::Query { pipeline, .. } => row_bound(&pipeline.steps, input),
+        Value::Array(items) if items.iter().all(single_aggregate) => Some(1),
+        _ => None,
     }
 }
 

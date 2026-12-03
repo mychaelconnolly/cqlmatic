@@ -513,7 +513,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (
             ("neighbor", "distance"),
-            "sort(@timestamp)|neighbor(user,distance=BOUND)",
+            "sort(@timestamp,limit=max)|neighbor(user,distance=BOUND)",
         ),
         (
             ("readFile", "limit"),
@@ -526,7 +526,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (
             ("slidingWindow", "events"),
-            "sort(@timestamp)|slidingWindow(count(),events=BOUND)",
+            "sort(@timestamp,limit=max)|slidingWindow(count(),events=BOUND)",
         ),
         (("tail", "limit"), "tail(BOUND)"),
         (
@@ -789,7 +789,7 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
     }
     for span in ["5m", "5000"] {
         ready(&format!(
-            "sort(@timestamp) | slidingTimeWindow(function=count(), span={span})"
+            "sort(@timestamp, limit=max) | slidingTimeWindow(function=count(), span={span})"
         ));
     }
 }

@@ -156,7 +156,6 @@ fn check_leaves_other_row_caps_quiet() {
         "head(3)",
         "sort(score, limit=3)",
         "sort(score) | tail(3)",
-        "sort(score) | score > 0 | head(3)",
         "sort(score, limit=1) | head(3)",
         "sort(score, limit=3) | head(3)",
         "sort(score, limit=2) | head(limit=3)",
@@ -171,4 +170,83 @@ fn check_leaves_other_row_caps_quiet() {
             result.diagnostics
         );
     }
+}
+
+fn default_row_limit(result: &Analysis) -> Option<&Severity> {
+    result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_DEFAULT_ROW_LIMIT")
+        .map(|d| &d.severity)
+}
+
+#[test]
+fn check_blocks_a_default_row_limit_that_later_stages_consume() {
+    for query in [
+        "#repo=alpha | groupBy([aid], function=count(), limit=max) | sort(_count) | count()",
+        "#repo=alpha | table([aid]) | count()",
+        "sort(score) | score > 0 | head(3)",
+        "groupBy(k, function=head(3), limit=100) | sort(k) | count()",
+        "head(10) | case { kind=a | split(items); * } | sort(score) | count()",
+        "head(10) | partition(function={head(10) | split(items)}, condition=test(value > 0)) | sort(_index) | count()",
+        "top(k, limit=200, rest=true) | sort(k) | count()",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Warning),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn check_notes_a_default_row_limit_on_the_final_stage() {
+    for query in [
+        "#repo=alpha | table([aid])",
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count)",
+        "#repo=alpha | sort(score) | select([score])",
+        "sort(score) | shown := rename(score)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.exit_code(true), 0, "{query}");
+    }
+}
+
+#[test]
+fn check_leaves_explicit_limits_and_bounded_input_quiet() {
+    for query in [
+        "#repo=alpha | groupBy([aid], function=count(), limit=max) | sort(_count, limit=max) | count()",
+        "#repo=alpha | table([aid], limit=max) | count()",
+        "head(10) | sort(x) | count()",
+        "groupBy([aid], limit=50) | sort(_count) | count()",
+        "groupBy(k, function=head(3), limit=50) | sort(k) | count()",
+        "count() | sort(_count) | count()",
+        r#"createEvents(["a=1","a=2"]) | sort(@rawstring) | count()"#,
+        "#repo=alpha | groupBy([aid], function=sort(FileName)) | count()",
+        "head(10) | sort(score, limit=max) | table([score]) | count()",
+        "top(k, limit=200, rest=false) | sort(k) | count()",
+        "top(k, limit=200) | sort(k) | count()",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            None,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result = check("#repo=alpha | sort(_count) | head(10)");
+    assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+    assert_eq!(default_row_limit(&result), None, "{:?}", result.diagnostics);
 }
