@@ -3765,103 +3765,196 @@ fn is_call(step: &Step, names: &[&str]) -> bool {
     })
 }
 
-fn row_bound(steps: &[Step], mut bound: Option<u64>) -> Option<u64> {
+#[derive(Clone, Copy)]
+struct RowEffect {
+    non_expanding: bool,
+    bound: Option<u64>,
+}
+
+impl RowEffect {
+    const SINGLE: Self = Self {
+        non_expanding: true,
+        bound: Some(1),
+    };
+    const UNKNOWN: Self = Self {
+        non_expanding: false,
+        bound: None,
+    };
+}
+
+fn min_bound(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    left.into_iter().chain(right).min()
+}
+
+fn row_bound(steps: &[Step], input: Option<u64>) -> Option<u64> {
+    pipeline_row_effect(steps, input).bound
+}
+
+fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
+    let mut state = RowEffect {
+        non_expanding: true,
+        bound: input,
+    };
     for step in steps {
-        bound = match step.semantic().as_ref() {
-            Step::Filter(_) | Step::Link { .. } => bound,
+        state = match step.semantic().as_ref() {
+            Step::Filter(_) | Step::Link { .. } => state,
             Step::Assign { value, .. } => match catalog::assigned_aggregate(value) {
-                None => bound,
-                Some(_) => single_aggregate(value).then_some(1),
+                None => state,
+                Some(_) if single_aggregate(value) => RowEffect {
+                    non_expanding: state.non_expanding,
+                    bound: Some(1),
+                },
+                Some(_) => RowEffect::UNKNOWN,
             },
-            Step::Case(branches) => bound.filter(|&n| {
-                branches
-                    .iter()
-                    .all(|p| row_bound(&p.steps, Some(n)).is_some_and(|m| m <= n))
-            }),
-            Step::Match { arms, .. } => bound.filter(|&n| {
-                arms.iter()
-                    .all(|(_, p)| row_bound(&p.steps, Some(n)).is_some_and(|m| m <= n))
-            }),
-            Step::Call(call) => catalog::resolve(call).and_then(|resolved| {
+            Step::Case(branches) => branch_row_effect(branches.iter(), state),
+            Step::Match { arms, .. } => branch_row_effect(arms.iter().map(|(_, p)| p), state),
+            Step::Call(call) => catalog::resolve(call).map_or(RowEffect::UNKNOWN, |resolved| {
                 let args = &resolved.arguments;
                 match resolved.function.name {
-                    "head" | "tail" | "sort" | "table" => bound
-                        .into_iter()
-                        .chain(row_cap(call, Some(DEFAULT_ROW_LIMIT)))
-                        .min(),
+                    "head" | "tail" | "sort" | "table" => RowEffect {
+                        non_expanding: state.non_expanding,
+                        bound: min_bound(state.bound, row_cap(call, Some(DEFAULT_ROW_LIMIT))),
+                    },
                     "top" => {
                         let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
-                        bound
-                            .into_iter()
-                            .chain(row_cap(call, Some(10)))
-                            .min()
-                            .map(|n| n.saturating_add(u64::from(rest)))
+                        RowEffect {
+                            non_expanding: state.non_expanding && !rest,
+                            bound: min_bound(state.bound, row_cap(call, Some(10)))
+                                .map(|n| n.saturating_add(u64::from(rest))),
+                        }
                     }
                     "groupBy" => {
-                        let groups = bound
-                            .into_iter()
-                            .chain(args.get("limit").and_then(|v| v.unsigned_integer()))
-                            .min();
-                        let per_group = match args.get("function") {
-                            None => Some(1),
-                            Some(value) => aggregate_row_bound(value, bound),
+                        let groups = min_bound(
+                            state.bound,
+                            args.get("limit").and_then(|v| v.unsigned_integer()),
+                        );
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, state.bound),
                         };
-                        groups
-                            .zip(per_group)
-                            .map(|(groups, rows)| groups.saturating_mul(rows))
+                        let product = groups
+                            .zip(reducer.bound)
+                            .map(|(groups, rows)| groups.saturating_mul(rows));
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: if reducer.non_expanding {
+                                min_bound(state.bound, product)
+                            } else {
+                                product
+                            },
+                        }
                     }
-                    "stats" => match args.get("function") {
-                        None => Some(1),
-                        Some(value) => aggregate_row_bound(value, bound),
+                    "stats" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, state.bound),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: reducer.bound,
+                        }
+                    }
+                    "createEvents" => RowEffect {
+                        non_expanding: false,
+                        bound: args.get("rawstring").and_then(|raw| match raw {
+                            Value::Array(rows) => u64::try_from(rows.len()).ok(),
+                            _ => Some(1),
+                        }),
                     },
-                    "createEvents" => match args.get("rawstring")? {
-                        Value::Array(rows) => u64::try_from(rows.len()).ok(),
-                        _ => Some(1),
-                    },
-                    "partition" => bound.filter(|&n| {
-                        args.get("function")
-                            .is_none_or(|v| aggregate_row_bound(v, Some(n)).is_some_and(|m| m <= n))
-                    }),
-                    "accumulate" | "neighbor" | "slidingWindow" | "slidingTimeWindow" => bound,
-                    "split" => None,
+                    "partition" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect {
+                                non_expanding: true,
+                                bound: state.bound,
+                            },
+                            Some(value) => aggregate_row_effect(value, state.bound),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: if reducer.non_expanding {
+                                state.bound
+                            } else {
+                                state
+                                    .bound
+                                    .zip(reducer.bound)
+                                    .map(|(partitions, rows)| partitions.saturating_mul(rows))
+                            },
+                        }
+                    }
+                    "accumulate" | "neighbor" | "slidingWindow" | "slidingTimeWindow" => state,
+                    "split" => RowEffect::UNKNOWN,
                     "join"
                         if args
                             .get("max")
                             .is_some_and(|v| v.unsigned_integer() != Some(1)) =>
                     {
-                        None
+                        RowEffect::UNKNOWN
                     }
                     "match"
                         if args
                             .get("nrows")
                             .is_some_and(|v| v.unsigned_integer() != Some(1)) =>
                     {
-                        None
+                        RowEffect::UNKNOWN
                     }
-                    "regex" if args.get("repeat").and_then(|v| v.boolean()) == Some(true) => None,
+                    "regex"
+                        if args
+                            .get("repeat")
+                            .is_some_and(|v| v.boolean() != Some(false)) =>
+                    {
+                        RowEffect::UNKNOWN
+                    }
                     _ => match resolved.function.resolved_effect(args) {
-                        Effect::Filter | Effect::Transform | Effect::Definition => bound,
-                        Effect::Aggregate => {
-                            single_aggregate(&Value::Call(call.clone())).then_some(1)
+                        Effect::Filter | Effect::Transform | Effect::Definition => state,
+                        Effect::Aggregate if single_aggregate(&Value::Call(call.clone())) => {
+                            RowEffect {
+                                non_expanding: state.non_expanding,
+                                bound: Some(1),
+                            }
                         }
-                        Effect::Source | Effect::Correlation => None,
+                        Effect::Aggregate | Effect::Source | Effect::Correlation => {
+                            RowEffect::UNKNOWN
+                        }
                     },
                 }
             }),
         };
     }
-    bound
+    state
 }
 
-fn aggregate_row_bound(value: &Value, input: Option<u64>) -> Option<u64> {
+fn branch_row_effect<'a>(
+    branches: impl Iterator<Item = &'a Pipeline>,
+    state: RowEffect,
+) -> RowEffect {
+    let mut all_non_expanding = true;
+    let mut sum = Some(0u64);
+    for branch in branches {
+        let effect = pipeline_row_effect(&branch.steps, state.bound);
+        all_non_expanding &= effect.non_expanding && !pipeline_aggregates(branch, false);
+        sum = sum
+            .zip(effect.bound)
+            .map(|(total, rows)| total.saturating_add(rows));
+    }
+    RowEffect {
+        non_expanding: state.non_expanding && all_non_expanding,
+        bound: if all_non_expanding {
+            min_bound(state.bound, sum)
+        } else {
+            sum
+        },
+    }
+}
+
+fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
     if single_aggregate(value) {
-        return Some(1);
+        return RowEffect::SINGLE;
     }
     match value {
-        Value::Call(call) => row_bound(&[Step::Call(call.clone())], input),
-        Value::Query { pipeline, .. } => row_bound(&pipeline.steps, input),
-        Value::Array(items) if items.iter().all(single_aggregate) => Some(1),
-        _ => None,
+        Value::Call(call) => pipeline_row_effect(&[Step::Call(call.clone())], input),
+        Value::Query { pipeline, .. } => pipeline_row_effect(&pipeline.steps, input),
+        Value::Array(items) if items.iter().all(single_aggregate) => RowEffect::SINGLE,
+        _ => RowEffect::UNKNOWN,
     }
 }
 
