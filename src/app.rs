@@ -5,6 +5,7 @@ use crate::{
     inventory::{FieldObservation, InventoryHint, QueryObservation, UnverifiedFieldLead},
     language::{self, ast::*},
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -411,8 +412,7 @@ fn inventory_requirements(query: &str) -> Result<Vec<Requirement>, Diagnostic> {
         &Context::default(),
         &[],
         &mut Grounding::default(),
-    )
-    .0)
+    ))
 }
 
 pub fn unverified_leads(query: &str) -> Result<Vec<UnverifiedFieldLead>, Diagnostic> {
@@ -793,6 +793,7 @@ struct Requirement {
     array: bool,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
+    in_selector: Rc<Cell<bool>>,
     field: String,
     case_literals: Vec<String>,
     derived: bool,
@@ -846,7 +847,6 @@ struct GroundingScan<'a> {
     record_kind_context: Option<(&'a Context, Vec<&'a Pack>, &'a mut Grounding)>,
     first_pipeline: bool,
     skip_next_kind_check: bool,
-    in_selector: bool,
     query: Option<String>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -869,6 +869,7 @@ struct Flow {
     field_target: Option<String>,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
+    in_selector: Rc<Cell<bool>>,
     derived: BTreeSet<String>,
     definite: BTreeSet<String>,
     conditional: BTreeSet<String>,
@@ -1120,6 +1121,7 @@ fn independent(state: &Flow) -> Flow {
         target: state.target.clone(),
         field_target: state.target.clone(),
         tables: state.tables.clone(),
+        in_selector: state.in_selector.clone(),
         ..Flow::default()
     }
 }
@@ -1324,7 +1326,7 @@ fn requirements(
     context: &Context,
     packs: &[&Pack],
     grounding: &mut Grounding,
-) -> (Vec<Requirement>, bool) {
+) -> Vec<Requirement> {
     let mut out = GroundingScan {
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !query.contains('?'),
@@ -1332,7 +1334,6 @@ fn requirements(
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
         first_pipeline: true,
         skip_next_kind_check: false,
-        in_selector: false,
         query: None,
     };
     scan_pipeline(
@@ -1344,7 +1345,7 @@ fn requirements(
         },
         &mut out,
     );
-    (out.requirements, out.in_selector)
+    out.requirements
 }
 fn array_element(field: &str, array: &str) -> bool {
     indexed_member(field, array).is_some_and(|tail| array.ends_with("[]") || tail.is_empty())
@@ -1396,6 +1397,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             array: suffix.is_empty(),
             scope: state.scope.clone(),
             event_families: state.event_families.clone(),
+            in_selector: state.in_selector.clone(),
             field: mapped.clone(),
             case_literals,
             derived: if suffix.is_empty() {
@@ -1437,6 +1439,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         array: false,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        in_selector: state.in_selector.clone(),
         field: field.into(),
         case_literals,
         derived: state.produces(field)
@@ -1466,6 +1469,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         array: true,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
         derived: state.array_produces(&field) || element_written(&state.derived, &field),
         conditional: state.array_conditional(&field) || element_written(&state.conditional, &field),
@@ -1486,6 +1490,7 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         array: false,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        in_selector: state.in_selector.clone(),
         field: field.into(),
         case_literals: Vec::new(),
         derived: false,
@@ -1516,7 +1521,7 @@ fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
             }
         }
         Value::Query { pipeline, .. } => {
-            scan_pipeline(pipeline, independent(state), out);
+            scan_subquery(pipeline, independent(state), out);
         }
         _ => {}
     }
@@ -1564,7 +1569,6 @@ fn correlation_inputs(
         record_kind_context: None,
         first_pipeline: false,
         skip_next_kind_check: true,
-        in_selector: false,
         query: None,
     };
     let mut start = 0;
@@ -1631,12 +1635,15 @@ fn correlation_inputs(
 
 fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) -> Option<Flow> {
     let resolved = crate::catalog::resolve(c)?;
-    out.in_selector |= resolved.function.name == "in"
+    if resolved.function.name == "in"
         && resolved.arguments.get("field").is_some_and(|value| {
             fields_of(value)
                 .iter()
                 .any(|field| matches!(field.as_str(), "#repo" | "#type"))
-        });
+        })
+    {
+        state.in_selector.set(true);
+    }
     if !resolved.diagnostics.is_empty() {
         return None;
     }
@@ -1670,23 +1677,25 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                 check_record_kinds(pipeline, state, out, true);
                 out.query = Some(name.clone());
                 let export = Some(Export::Query(name.clone()));
+                let mut branch = state.clone();
+                branch.in_selector = Rc::default();
                 if *aggregation {
                     if let Some(mut input) =
-                        correlation_inputs(pipeline, state.clone(), &resolved.arguments, out)
+                        correlation_inputs(pipeline, branch.clone(), &resolved.arguments, out)
                     {
                         input.export = export.clone();
                         correlation_input_fields(&input, &resolved.arguments, out);
                     }
                 } else {
                     out.skip_next_kind_check = true;
-                    let mut input = scan_pipeline(pipeline, state.clone(), out);
+                    let mut input = scan_pipeline(pipeline, branch, out);
                     input.export = export;
                     correlation_input_fields(&input, &resolved.arguments, out);
                     contexts.insert(name.clone(), input);
                     continue;
                 }
                 out.skip_next_kind_check = true;
-                let mut local = scan_pipeline(pipeline, state.clone(), out);
+                let mut local = scan_pipeline(pipeline, branch, out);
                 local.export = export;
                 contexts.insert(name.clone(), local);
             }
@@ -1843,13 +1852,13 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                 ..Flow::default()
             };
             return Some(if let Value::Query { pipeline, .. } = value {
-                scan_pipeline(pipeline, external, out)
+                scan_subquery(pipeline, external, out)
             } else {
                 external
             });
         }
         if let Value::Query { pipeline, .. } = value {
-            Some(scan_pipeline(
+            Some(scan_subquery(
                 pipeline,
                 query_context(state, &resolved.arguments),
                 out,
@@ -1905,7 +1914,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
     }
     for value in &resolved.queries {
         if let Value::Query { pipeline, .. } = value {
-            scan_pipeline(pipeline, independent(state), out);
+            scan_subquery(pipeline, independent(state), out);
         }
     }
     for (name, value) in &resolved.arguments {
@@ -2019,7 +2028,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                         );
                     }
                     let exported = match value {
-                        Value::Query { pipeline, .. } => Some(scan_pipeline(pipeline, local, out)),
+                        Value::Query { pipeline, .. } => Some(scan_subquery(pipeline, local, out)),
                         Value::Call(call) => Some(scan_pipeline(
                             &Pipeline {
                                 advisories: vec![],
@@ -2101,7 +2110,7 @@ fn scan_nested_calls(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
 fn scan_queries(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
     match value {
         Value::Query { pipeline, .. } => {
-            scan_pipeline(pipeline, state.clone(), out);
+            scan_subquery(pipeline, state.clone(), out);
         }
         Value::Array(xs) => {
             for x in xs {
@@ -2507,6 +2516,11 @@ fn collect_event_filter(filter: &Filter, query: &str, literal_equalities: bool, 
     }
 }
 
+fn scan_subquery(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> Flow {
+    state.in_selector = Rc::default();
+    scan_pipeline(p, state, out)
+}
+
 fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> Flow {
     let root = out.first_pipeline;
     out.first_pipeline = false;
@@ -2624,6 +2638,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     if spec.resolved_effect(&resolved.arguments) == crate::catalog::Effect::Source {
                         let tables = state.tables.clone();
                         let target = state.target.clone();
+                        let in_selector = state.in_selector.clone();
                         state = exported.clone().unwrap_or_else(|| Flow {
                             target: target.clone(),
                             field_target: target,
@@ -2634,6 +2649,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             },
                             ..Flow::default()
                         });
+                        state.in_selector = in_selector;
                         state.tables = tables;
                         if spec.name == "createEvents" {
                             let fields = ["@rawstring", "@timestamp", "@timestamp.nanos"]
@@ -2648,7 +2664,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     if spec.name == "correlate"
                         && let Some(exported) = &exported
                     {
+                        let in_selector = state.in_selector.clone();
                         state = exported.clone();
+                        state.in_selector = in_selector;
                     }
                     if matches!(spec.name, "defineTable" | "remoteTable")
                         && let (Some(name), Some(mut exported)) = (
@@ -3370,7 +3388,7 @@ fn ground(
         .map(decoded_of)
         .collect();
     let mut query_observed = false;
-    let (reads, in_selector) = requirements(
+    let reads = requirements(
         pipeline,
         query,
         primary_target.clone(),
@@ -3388,9 +3406,9 @@ fn ground(
     let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
     let mut field_keys = BTreeMap::new();
     let check_case = lenient
-        && !in_selector
         && reads.iter().any(|r| {
-            r.is_direct_deployment_input()
+            !r.in_selector.get()
+                && r.is_direct_deployment_input()
                 && !r.uncertain_source
                 && !r.field.starts_with(['#', '@'])
                 && !r.case_literals.is_empty()
@@ -3555,7 +3573,11 @@ fn ground(
             Vec::new()
         };
         let read = map_path(&r.field, r.field.starts_with('#'));
-        if !samples.is_empty() && !r.case_literals.is_empty() && !r.field.starts_with(['#', '@']) {
+        if !r.in_selector.get()
+            && !samples.is_empty()
+            && !r.case_literals.is_empty()
+            && !r.field.starts_with(['#', '@'])
+        {
             let values = candidates
                 .iter()
                 .filter(|s| {
@@ -3639,7 +3661,7 @@ fn ground(
                 .any(|(_, status)| matches!(status, Some(MapField::Listed)))
             {
                 None
-            } else if in_selector {
+            } else if r.in_selector.get() {
                 Some("in() source selector".into())
             } else if r.field.starts_with('@') {
                 Some("metadata field".into())

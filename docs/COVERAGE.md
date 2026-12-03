@@ -25,7 +25,7 @@ With an explicit `#repo` or `#type`, field comparison uses overlapping sources t
 
 Built-ins and query-produced values are outside the field comparison. For deployment reads without an exact listed field, `grounding.basis` explains skipped comparisons, including source membership via `in()`, metadata, record-kind fields, a selection without comparable sources or field records, and coverage by a documented parent or array element.
 
-`CQL_VALUE_CASE` is an advisory in ordinary mode. A literal `=`, `!=`, or case-sensitive `in()` comparison can warn when the selected map's string samples match the literal only with different ASCII letter case. The diagnostic omits sampled values. Shape records alone provide no spelling evidence.
+`CQL_VALUE_CASE` is an advisory in ordinary mode. A literal `=`, `!=`, or case-sensitive `in()` comparison can warn when the selected map's string samples match the literal only with different ASCII letter case. The diagnostic omits sampled values. Shape records alone provide no spelling evidence. Tag fields (`#...`) are excluded from `CQL_VALUE_CASE`.
 
 Reading a field that an earlier step such as `drop` or `rename` removed warns `CQL_DROPPED_FIELD`, with or without a map, but only when no step between them can create fields.
 

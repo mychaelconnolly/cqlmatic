@@ -485,6 +485,46 @@ fn in_selectors_are_not_compared() {
 }
 
 #[test]
+fn membership_selectors_only_skip_fields_in_their_own_query() {
+    let pack = pack();
+    for (query, expected, skipped) in [
+        (
+            r#"#repo=alpha_repo outer.missing=* | join({inner.missing=* | in(#repo, values=["alpha_repo"])}, field=src.ip, max=10)"#,
+            "outer.missing",
+            "inner.missing",
+        ),
+        (
+            r##"#repo=alpha_repo outer.missing=* | join({in(field="#repo", values=["alpha_repo"]) | inner.missing=*}, field=src.ip, max=10)"##,
+            "outer.missing",
+            "inner.missing",
+        ),
+        (
+            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=*"##,
+            "outer.missing",
+            "inner.missing",
+        ),
+        (
+            r#"in(#repo, values=["alpha_repo"]) | outer.missing=* | join({#repo=alpha_repo inner.missing=*}, field=src.ip, max=10)"#,
+            "inner.missing",
+            "outer.missing",
+        ),
+        (
+            r#"correlate(A:{in(#repo, values=["alpha_repo"]) | a.missing=*}, B:{#repo=alpha_repo b.missing=* | src.ip <=> A.src.ip}, within=5m)"#,
+            "b.missing",
+            "a.missing",
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
+        assert!(
+            message.contains(expected) && !message.contains(skipped),
+            "{query}: {message}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
+}
+
+#[test]
 fn strict_mode_ignores_in_selectors_as_before() {
     for query in [
         r##"src.ip=* | in(field="#repo",values=["beta_repo"]) | count()"##,
@@ -1031,4 +1071,39 @@ fn case_advisory_checks_literal_filters_against_scoped_samples() {
         &check("#repo=alpha_repo | FileName=sample.exe", Some(&pack), true),
         "CQL_VALUE_CASE",
     );
+}
+
+#[test]
+fn membership_selectors_preserve_case_and_unmapped_warnings_in_the_parent_query() {
+    let mut data = pack().data;
+    for (name, value) in [("FileName", "Sample.exe"), ("OtherName", "Another.exe")] {
+        data.fields.push(field("env:repo:alpha", name, true));
+        data.values.push(json!({
+            "id": format!("env:value:alpha:{name}"),
+            "field_id": format!("env:field:env:repo:alpha:{name}"),
+            "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+            "value": value, "provenance_ids": ["prov:synthetic"]
+        }));
+    }
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    for selector in [
+        r#"in(#repo, values=["alpha_repo"])"#,
+        r##"in(field="#repo", values=["alpha_repo"])"##,
+    ] {
+        let query = format!(
+            "#repo=alpha_repo FileName=sample.exe outer.missing=* | join({{#repo=alpha_repo OtherName=another.exe inner.missing=* | {selector}}}, field=src.ip, max=10)"
+        );
+        let result = check(&query, Some(&pack), false);
+        let case = one_warning(&result, "CQL_VALUE_CASE");
+        assert!(
+            case.contains("FileName") && !case.contains("OtherName"),
+            "{query}: {case}"
+        );
+        let unmapped = one_warning(&result, "CQL_UNMAPPED_FIELD");
+        assert!(
+            unmapped.contains("outer.missing") && !unmapped.contains("inner.missing"),
+            "{query}: {unmapped}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
 }
