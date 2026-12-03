@@ -535,12 +535,20 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     UNUSED_ACCEPT,
 ];
 const UNUSED_ACCEPT: &str = "CQL_UNUSED_ACCEPT";
+const ACCEPTED_PREFIX: &str = "Accepted in the query (";
 const MIN_ACCEPT_REASON: usize = 8;
 
 /// Whether `diagnostic` is a blocking warning that the query has neither fixed nor accepted.
 pub fn is_unanswered_blocking(diagnostic: &Diagnostic) -> bool {
     diagnostic.severity == Severity::Warning
         && BLOCKING_DEFECT_CODES.contains(&diagnostic.code.as_str())
+}
+
+/// Whether `diagnostic` is a blocking warning that a `// cqlmatic accept` comment accepted.
+pub fn is_accepted_blocking(diagnostic: &Diagnostic) -> bool {
+    diagnostic.severity == Severity::Info
+        && BLOCKING_DEFECT_CODES.contains(&diagnostic.code.as_str())
+        && diagnostic.message.starts_with(ACCEPTED_PREFIX)
 }
 
 /// Applies the query's `// cqlmatic accept CODE: reason` comments to its blocking warnings: an
@@ -622,7 +630,7 @@ fn answer_blocking_warnings(
             accept.used = true;
             diagnostic.severity = Severity::Info;
             diagnostic.message = format!(
-                "Accepted in the query ({}): {}",
+                "{ACCEPTED_PREFIX}{}): {}",
                 accept.reason, diagnostic.message
             );
         }

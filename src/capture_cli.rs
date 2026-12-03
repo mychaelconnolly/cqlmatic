@@ -14,7 +14,7 @@ use cqlmatic::{
     contracts::{Analysis, Diagnostic, EnvironmentId, Outcome, Severity},
     discovery,
     inventory::{InventoryAction, InventoryState, QueryObservation, QueryResultAssertion},
-    language::{ast, parser},
+    language::{ast, parser, validate},
     mcp,
     setup::SEARCH_TOOL,
     storage,
@@ -77,6 +77,18 @@ pub struct CaptureArgs {
         help = "Hooks to keep installed, comma-separated: capture, guard, or none to remove both; claude-code and codex default to capture,guard, other clients to capture"
     )]
     hooks: Vec<HookName>,
+    #[arg(
+        long,
+        conflicts_with_all = ["install", "dry_run", "program", "hooks"],
+        help = "Run the installed guard on a synthetic search and report whether it blocks it, writing no CQLmatic file"
+    )]
+    check: bool,
+    #[arg(
+        long,
+        requires = "check",
+        help = "Report the check as one line of JSON"
+    )]
+    json: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -114,6 +126,9 @@ struct Search {
 }
 
 pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
+    if args.check {
+        return install::check(&args);
+    }
     if args.install {
         return install::run(&args);
     }
@@ -265,11 +280,19 @@ fn deny(analysis: &Analysis) -> String {
     }}))
 }
 
+fn silent_cap(diagnostic: &Diagnostic) -> bool {
+    diagnostic.severity == Severity::Info
+        && !app::is_accepted_blocking(diagnostic)
+        && (diagnostic.code == "CQL_DEFAULT_ROW_LIMIT"
+            || diagnostic.code == "CQL_GROUPBY_LIMIT"
+                && diagnostic.message == validate::GROUPBY_DEFAULT_LIMIT)
+}
+
 fn note(analysis: &Analysis) -> Option<String> {
     if analysis.outcome == Outcome::Error {
         return None;
     }
-    let lines: Vec<_> = [Severity::Error, Severity::Warning]
+    let issues: Vec<_> = [Severity::Error, Severity::Warning]
         .iter()
         .flat_map(|severity| {
             analysis
@@ -277,16 +300,35 @@ fn note(analysis: &Analysis) -> Option<String> {
                 .iter()
                 .filter(move |d| d.severity == *severity)
         })
+        .chain(analysis.diagnostics.iter().filter(|d| silent_cap(d)))
         .map(listed)
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
+    let accepted: BTreeSet<&str> = analysis
+        .diagnostics
+        .iter()
+        .filter(|d| app::is_accepted_blocking(d))
+        .map(|d| d.code.as_str())
+        .collect();
     let heading = if analysis.outcome == Outcome::Invalid {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
+    } else if issues.is_empty() {
+        "CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result."
     } else {
         "CQLmatic check found the issues below and did not block this search. Wait for the tool result."
     };
+    let mut lines: Vec<_> = (!accepted.is_empty())
+        .then(|| {
+            format!(
+                "- Accepted blocking warnings in this query: {}. Verify each override is intentional.",
+                accepted.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .into_iter()
+        .collect();
+    lines.extend(issues);
+    if lines.is_empty() {
+        return None;
+    }
     Some(fit(heading, lines, (200, 8_000)))
 }
 

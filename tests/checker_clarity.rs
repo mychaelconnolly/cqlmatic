@@ -238,7 +238,7 @@ fn match_nrows_warns_only_when_omitted_and_informs_when_explicit() {
     // Explicit nrows=max, numeric nrows=25, nrows=1, and parameterized nrows=?{cap=50} are informational.
     for explicit_arg in ["nrows=max", "nrows=25", "nrows=1", "nrows=?{cap=50}"] {
         let res = check(&format!(
-            "{raw_table} | match(table=\"events_b\", field=key, column=key, include=[seen_at], {explicit_arg}) | test(seen_at >= @timestamp)"
+            "{raw_table} | match(table=\"events_b\", field=key, column=key, include=[seen_at], strict=true, {explicit_arg}) | test(seen_at >= @timestamp)"
         ));
         let diags = diags_by_code(&res, "CQL_MATCH_NROWS");
         assert_eq!(diags.len(), 1, "{explicit_arg}: {:?}", res.diagnostics);

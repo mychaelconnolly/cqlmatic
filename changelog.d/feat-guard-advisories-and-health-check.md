@@ -1,0 +1,5 @@
+- `check` warns with `CQL_CASE_NO_DEFAULT` when a `case` or `match` statement whose branches set fields has no branch that keeps every event, so events that match no branch are dropped.
+- `check` warns with `CQL_REGEX_STRICT_DEFAULT` when `regex()` with named capture groups has no `strict` argument, and with `CQL_MATCH_STRICT_DEFAULT` when `match()` has none, because both then drop unmatched events. Set `strict` to silence them. They leave a query `ready`; `--fail-on-warning` fails on them.
+- `CQL_GROUPBY_LIMIT` for a `groupBy` without `limit` now says that `groupBy` defaults to 20,000 groups. It stays informational, and the Claude Code and Codex search guard now passes it on to the agent.
+- When a query accepts blocking warnings with `// cqlmatic accept`, the search guard's note names each accepted code once, without the reasons.
+- `cqlmatic env capture --client CLIENT --server SERVER --check` runs the installed search guard on a synthetic search and reports in one line, or in JSON with `--json`, whether it blocked the search and whether the inventory map can be read. It writes no CQLmatic file.

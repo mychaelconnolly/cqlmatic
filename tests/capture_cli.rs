@@ -1328,9 +1328,15 @@ fn powershell() -> Command {
 /// Copies the built executable to `executable` and returns once it can be run.
 fn copy_runner(executable: &Path) {
     fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), executable).unwrap();
-    // Another test's child process, started during the copy, can hold the new file open
-    // for writing for a moment, and Linux will not run a file in that state.
-    #[cfg(not(target_os = "macos"))]
+    wait_until_runnable(executable);
+}
+
+/// Another test's child process, started while `executable` was written, can hold it open for
+/// writing for a moment, and Linux will not run a file in that state.
+fn wait_until_runnable(executable: &Path) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     while let Err(error) = Command::new(executable).arg("--version").output() {
         assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2905,6 +2911,9 @@ fn capture_answers_the_probe_of_a_resumed_earlier_run() {
 const INVALID: &str = "#type=synthetic | join(query={#type=other | head(1)}, key=user_id)";
 const REJECT_HEADING: &str = "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below.";
 const NOTE_HEADING: &str = "CQLmatic check found the issues below and did not block this search. Wait for the tool result.";
+const ACCEPTED_HEADING: &str =
+    "CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result.";
+const ACCEPTED_SORT_HEAD: &str = "- Accepted blocking warnings in this query: CQL_SORT_HEAD. Verify each override is intentional.";
 const DENY_HEADING: &str = "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason to it, naming that warning's code and why.";
 const SORT_HEAD: &str =
     "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count) | head(3)";
@@ -3029,21 +3038,33 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
                     "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
                 )
             );
-            // A query that accepts its warning runs unremarked.
             assert_eq!(
-                dir.ask(
+                note(dir.ask(
                     client,
                     gateway,
                     "third-party",
                     &format!(
                         "{SORT_HEAD}\n// cqlmatic accept CQL_SORT_HEAD: any three of the top groups will do"
                     )
-                ),
-                None
+                )),
+                format!("{ACCEPTED_HEADING}\n{ACCEPTED_SORT_HEAD}")
+            );
+            assert_eq!(
+                note(dir.ask(
+                    client,
+                    gateway,
+                    "third-party",
+                    "#type=synthetic | groupBy([alpha_field])"
+                )),
+                format!(
+                    "{NOTE_HEADING}\n- CQL_GROUPBY_LIMIT at line 1, column 19: {}",
+                    cqlmatic::language::validate::GROUPBY_DEFAULT_LIMIT
+                )
             );
             for informational_only in [
                 "#type=synthetic | head(5)",
-                "#type=synthetic | groupBy([alpha_field])",
+                "#type=synthetic | groupBy([alpha_field], limit=50)",
+                "#type=synthetic | groupBy([alpha_field], limit=max)",
                 "#type=synthetic | x := \"v\" | series(x, memlimit=\"1kb\") | count()",
             ] {
                 assert_eq!(
@@ -3112,7 +3133,7 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
         ("#type=synthetic | xml:prettyPrint()", None),
         ("#type=synthetic | time:dayOfWeek()", None),
         (
-            "#type=synthetic | default(field=[\"#event.dataset\", alpha_field, beta_field], value=\"<missing>\") | groupBy([alpha_field, beta_field])",
+            "#type=synthetic | default(field=[\"#event.dataset\", alpha_field, beta_field], value=\"<missing>\") | groupBy([alpha_field, beta_field], limit=max)",
             None,
         ),
         (
@@ -3220,16 +3241,24 @@ fn map_at(state: &Path) {
 
 /// Every path under a folder with its bytes, so a test can tell that nothing was written.
 fn snapshot(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    snapshot_excluding(directory, &[])
+}
+
+fn snapshot_excluding(directory: &Path, skip: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(next) = pending.pop() {
         for entry in fs::read_dir(next).unwrap() {
             let path = entry.unwrap().path();
+            let relative = path.strip_prefix(directory).unwrap().to_path_buf();
+            if skip.contains(&relative) {
+                continue;
+            }
             if path.is_dir() {
-                pending.push(path.clone());
-                found.push((path, Vec::new()));
+                pending.push(path);
+                found.push((relative, Vec::new()));
             } else {
-                found.push((path.clone(), fs::read(path).unwrap()));
+                found.push((relative, fs::read(&path).unwrap()));
             }
         }
     }
@@ -3345,19 +3374,62 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
     let dir = Temp::new();
     let accept = "// cqlmatic accept CQL_SORT_HEAD: any three of the top groups will do";
     for client in ["claude-code", "codex"] {
-        // Fixed, or accepted with a reason: the search runs unremarked.
-        for query in [
-            "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count, limit=3)"
-                .to_owned(),
-            format!("{SORT_HEAD} {accept}"),
+        assert_eq!(
+            dir.ask(
+                client,
+                false,
+                "third-party",
+                "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count, limit=3)"
+            ),
+            None
+        );
+        for (query, expected) in [
+            (
+                format!("{SORT_HEAD} {accept}"),
+                format!("{ACCEPTED_HEADING}\n{ACCEPTED_SORT_HEAD}"),
+            ),
+            (
+                format!("{SORT_HEAD} | sort(_count) | head(2) {accept}"),
+                format!("{ACCEPTED_HEADING}\n{ACCEPTED_SORT_HEAD}"),
+            ),
+            (
+                format!(
+                    "#type=synthetic | groupBy([alpha_field]) | sort(_count) | head(3) {accept}"
+                ),
+                format!(
+                    "{NOTE_HEADING}\n{ACCEPTED_SORT_HEAD}\n- CQL_GROUPBY_LIMIT at line 1, column 19: {}",
+                    cqlmatic::language::validate::GROUPBY_DEFAULT_LIMIT
+                ),
+            ),
+            (
+                format!(
+                    "#type=synthetic | regex(\"(?<user>\\w+)@\", field=email) | groupBy([user], limit=max) | sort(_count) | head(3) {accept}"
+                ),
+                format!(
+                    "{NOTE_HEADING}\n{ACCEPTED_SORT_HEAD}\n- CQL_REGEX_STRICT_DEFAULT at line 1, column 19: regex() defaults to strict=true and drops events that do not match. Keep strict=true to filter, or set strict=false to extract fields while keeping unmatched events."
+                ),
+            ),
         ] {
-            assert_eq!(
-                dir.ask(client, false, "third-party", &query),
-                None,
-                "{query}"
-            );
+            let context = note(dir.ask(client, false, "third-party", &query));
+            assert_eq!(context, expected, "{query}");
+            assert!(!context.contains("top groups"), "{context}");
         }
-        // A rubber-stamp reason, or an accept quoted inside a string, answers nothing.
+        let extractions: String = (0..60)
+            .map(|n| format!(" | regex(\"(?<user{n}>\\w+)@\", field=email)"))
+            .collect();
+        let context = note(dir.ask(
+            client,
+            false,
+            "third-party",
+            &format!(
+                "#type=synthetic{extractions} | groupBy([user0], limit=max) | sort(_count) | head(3) {accept}"
+            ),
+        ));
+        assert!(
+            context.starts_with(&format!("{NOTE_HEADING}\n{ACCEPTED_SORT_HEAD}\n"))
+                && context.ends_with("Run cqlmatic check on the query to see all."),
+            "{context}"
+        );
         for (query, codes) in [
             (
                 format!("{SORT_HEAD}\n// cqlmatic accept CQL_SORT_HEAD: ok"),
@@ -3366,6 +3438,10 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
             (
                 format!("#type=synthetic | x := \"{accept}\" | {}", &SORT_HEAD[18..]),
                 vec!["CQL_SORT_HEAD"],
+            ),
+            (
+                format!("#type=synthetic | head(5)\n{accept}"),
+                vec!["CQL_UNUSED_ACCEPT"],
             ),
         ] {
             let reason = denial(dir.ask(client, false, "third-party", &query));
@@ -3884,6 +3960,288 @@ fn installed_guard_runs_the_way_each_client_starts_it_and_fails_open() {
                 assert!(
                     output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
                     "{program}: {output:?}"
+                );
+            }
+        }
+    }
+}
+
+fn redact_paths(text: &str, home: &Path) -> String {
+    let mut out = text.to_owned();
+    for path in [home, Path::new(env!("CARGO_BIN_EXE_cqlmatic"))] {
+        let raw = path.to_string_lossy();
+        let slashed = raw.replace('\\', "/");
+        let escaped = raw.replace('\\', "\\\\");
+        out = out
+            .replace(escaped.as_str(), "<path>")
+            .replace(raw.as_ref(), "<path>")
+            .replace(slashed.as_str(), "<path>");
+    }
+    out
+}
+
+fn guard_snapshot(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    // Windows PowerShell writes its startup cache under USERPROFILE\AppData, LOCALAPPDATA, or APPDATA.
+    let skip = [
+        PathBuf::from("AppData"),
+        Path::new("data").join("Microsoft"),
+        Path::new("appdata").join("Microsoft"),
+    ];
+    snapshot_excluding(home, &skip)
+}
+
+fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i32>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+    isolated(&mut command, home)
+        .args(["env", "capture", "--client", client, "--server", SERVER])
+        .args(["--check", "--state"])
+        .arg(state);
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        redact_paths(&String::from_utf8_lossy(&output.stderr), home)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{}", redact_paths(&text, home));
+    (output.status.code(), text.trim_end().to_owned())
+}
+
+#[test]
+fn guard_check_runs_the_registered_command_and_writes_nothing() {
+    for client in ["claude-code", "codex"] {
+        let dir = Temp::new();
+        let state = dir.state();
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.starts_with("failed: ") && line.contains(" does not exist;"),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+        let (_, line) = check_guard(&dir.0, client, &state, true);
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            answer["guard"],
+            "no-settings",
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+        assert_eq!(answer["healthy"], false, "{}", redact_paths(&line, &dir.0));
+        assert_eq!(
+            answer["command"],
+            Value::Null,
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+
+        let mut installer = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        isolated(&mut installer, &dir.0)
+            .args(["env", "capture", "--client", client, "--server", SERVER])
+            .args(["--install", "--hooks", "guard", "--state"])
+            .arg(&state);
+        report(&mut installer);
+        let path = settings_file(&dir.0, client);
+        let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["guard"], "ok", "{}", redact_paths(&line, &dir.0));
+        assert_eq!(answer["healthy"], true, "{}", redact_paths(&line, &dir.0));
+        assert_eq!(answer["map"], "none", "{}", redact_paths(&line, &dir.0));
+        assert_eq!(
+            answer["command"],
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        );
+
+        dir.confirm();
+        map_at(&state);
+        let before = guard_snapshot(&dir.0);
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.starts_with("ok: ") && line.ends_with("; map=ready"),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        assert_eq!(guard_snapshot(&dir.0), before);
+
+        fs::write(&state, b"{").unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (&answer["guard"], &answer["map"]),
+            (&json!("ok"), &json!("unreadable"))
+        );
+
+        let mut moved = settings.clone();
+        moved["hooks"]["PreToolUse"][0]["matcher"] = json!("mcp__other__.*");
+        fs::write(&path, moved.to_string()).unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"wrong-matcher""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+
+        let mut asynchronous = settings.clone();
+        asynchronous["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!(true);
+        fs::write(&path, asynchronous.to_string()).unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"unusable""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+
+        let entry = &settings["hooks"]["PreToolUse"][0];
+        let flat = json!({"hooks": {"PreToolUse": [
+            {"matcher": entry["matcher"], "command": entry["hooks"][0]["command"]},
+        ]}});
+        fs::write(&path, flat.to_string()).unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains(r#""guard":"not-installed""#),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+
+        fs::write(&path, r#"{"hooks": {}}"#).unwrap();
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.contains("has no CQLmatic guard"),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+    }
+}
+
+#[test]
+fn guard_check_fails_when_the_registered_program_is_stale_or_silent() {
+    for client in ["claude-code", "codex"] {
+        let dir = Temp::new();
+        let state = dir.state();
+        let stale = dir.0.join("old");
+        fs::create_dir(&stale).unwrap();
+        let program = stale.join(format!("cqlmatic{}", std::env::consts::EXE_SUFFIX));
+        copy_runner(&program);
+        let mut installer = Command::new(&program);
+        isolated(&mut installer, &dir.0)
+            .args(["env", "capture", "--client", client, "--server", SERVER])
+            .args(["--install", "--hooks", "guard", "--state"])
+            .arg(&state);
+        report(&mut installer);
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+        fs::remove_file(&program).unwrap();
+        let before = guard_snapshot(&dir.0);
+        let (code, line) = check_guard(&dir.0, client, &state, false);
+        assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+        assert!(
+            line.starts_with("failed: the guard command printed nothing")
+                && line.contains("install it again with cqlmatic env capture --install"),
+            "{}",
+            redact_paths(&line, &dir.0)
+        );
+        assert_eq!(guard_snapshot(&dir.0), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (script, health) in [
+                ("echo '{}'", "wrong-answer"),
+                ("echo 'npx: installed 1 package'", "invalid-answer"),
+            ] {
+                fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+                wait_until_runnable(&program);
+                let (code, line) = check_guard(&dir.0, client, &state, true);
+                assert_eq!(code, Some(1), "{line}");
+                let answer: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(answer["guard"], health, "{line}");
+            }
+            let path = settings_file(&dir.0, client);
+            let mut settings: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(1);
+            fs::write(&path, settings.to_string()).unwrap();
+            fs::write(
+                &program,
+                "#!/bin/sh\nsleep 2\necho '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"CQL_SORT_HEAD\"}}'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            wait_until_runnable(&program);
+            let (code, line) = check_guard(&dir.0, client, &state, true);
+            assert_eq!(code, Some(1), "{line}");
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["guard"], "timeout", "{line}");
+        }
+    }
+}
+
+#[test]
+fn guard_check_refuses_install_options_and_clients_without_the_guard() {
+    let dir = Temp::new();
+    let base = ["env", "capture", "--server", SERVER, "--check"];
+    for extra in [
+        &["--client", "claude-code", "--install"][..],
+        &["--client", "claude-code", "--hooks", "guard"],
+        &["--client", "codex", "--dry-run"],
+        &["--client", "codex", "--program", "launcher"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        let output = isolated(&mut command, &dir.0)
+            .args(base)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {output:?}");
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+    let output = isolated(&mut command, &dir.0)
+        .args(base)
+        .args(["--client", "cursor"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "CLI_INPUT");
+    assert!(!dir.0.join(".claude").exists() && !dir.0.join(".codex").exists());
+}
+
+#[test]
+fn guard_passes_on_silent_drop_advisories_without_blocking() {
+    let dir = Temp::new();
+    for client in ["claude-code", "codex"] {
+        for (query, code) in [
+            (
+                r#"#type=synthetic | regex("(?<user>\w+)@", field=email)"#,
+                "CQL_REGEX_STRICT_DEFAULT",
+            ),
+            (
+                r#"#type=synthetic | match(file="hosts.csv", field=host)"#,
+                "CQL_MATCH_STRICT_DEFAULT",
+            ),
+            (
+                r#"#type=synthetic | case { a=1 | v:="a"; b=2 | v:="b" }"#,
+                "CQL_CASE_NO_DEFAULT",
+            ),
+        ] {
+            for gateway in [false, true] {
+                let context = note(dir.ask(client, gateway, "third-party", query));
+                assert!(
+                    context.starts_with(&format!("{NOTE_HEADING}\n- {code}")),
+                    "{context}"
                 );
             }
         }

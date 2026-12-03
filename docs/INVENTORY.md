@@ -445,7 +445,7 @@ cqlmatic env capture --client CLIENT --server SERVER
 
 `--client` names the payload format. `--server` is the server's name exactly as that client spells it. `--state FILE` selects a state other than the default.
 
-Use `--install` to write the hook for clients marked **Writes** below. For `claude-code` and `codex` it also writes the search guard, which checks each search before it runs; see [check each search before it runs](SETUP.md#check-each-search-before-it-runs) for the guard and for `--hooks`, which chooses the hooks to keep. The JSON report gives the entry or instructions for the other clients. Use `--dry-run` to preview the edit and `--program TEXT` to supply a launcher prefix in place of the absolute executable path.
+Use `--install` to write the hook for clients marked **Writes** below. For `claude-code` and `codex` it also writes the search guard, which checks each search before it runs; see [check each search before it runs](SETUP.md#check-each-search-before-it-runs) for the guard, for `--hooks`, which chooses the hooks to keep, and for `--check`, which tests the installed guard. The JSON report gives the entry or instructions for the other clients. Use `--dry-run` to preview the edit and `--program TEXT` to supply a launcher prefix in place of the absolute executable path.
 
 ```sh
 cqlmatic env capture --client CLIENT --server SERVER --install

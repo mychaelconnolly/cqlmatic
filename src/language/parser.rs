@@ -457,6 +457,9 @@ impl Parser<'_> {
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
+                if c.name.eq_ignore_ascii_case("regex") {
+                    c.field_binding = Some(c.args.len());
+                }
                 c.args.push(Arg {
                     name: Some("field".into()),
                     value: Value::String(name),
@@ -1111,6 +1114,7 @@ impl Parser<'_> {
                 args,
                 start,
                 end: p.pos,
+                field_binding: None,
             })
         })
     }

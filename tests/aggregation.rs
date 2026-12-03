@@ -159,7 +159,7 @@ fn group_by_limit_is_informational_for_every_limit() {
         ),
         (
             "groupBy([user], function=count())",
-            "groupBy can discard groups",
+            "groupBy without limit defaults to 20,000 groups",
         ),
         (
             "groupBy([user], function=count(), limit=100)",

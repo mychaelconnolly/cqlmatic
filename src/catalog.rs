@@ -1469,12 +1469,7 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
             if function(name)
                 .is_some_and(|f| f.effect == Effect::Aggregate && f.required.is_empty()) =>
         {
-            aggregate_outputs(&Call {
-                name: name.clone(),
-                args: vec![],
-                start: 0,
-                end: 0,
-            })
+            aggregate_outputs(&Call::new(name, vec![]))
         }
         Value::Query { pipeline, .. } => {
             let mut outputs = BTreeSet::new();

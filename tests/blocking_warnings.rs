@@ -88,8 +88,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_MATCH_NROWS",
-        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at]) | test(seen_at >= @timestamp)"#,
-        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], nrows=10) | test(seen_at >= @timestamp)"#,
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], strict=true) | test(seen_at >= @timestamp)"#,
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], strict=true, nrows=10) | test(seen_at >= @timestamp)"#,
     ),
     (
         "CQL_CORRELATION_SEQUENCE_BY",

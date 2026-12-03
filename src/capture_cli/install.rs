@@ -2,7 +2,12 @@
 use super::{CaptureArgs, Client, GUARD_EVENT, HookName};
 use crate::{inventory_cli, setup_cli};
 use clap::ValueEnum;
-use cqlmatic::{contracts::Diagnostic, mcp, setup::SEARCH_TOOL, storage};
+use cqlmatic::{
+    contracts::{Context, Diagnostic},
+    mcp,
+    setup::SEARCH_TOOL,
+    storage,
+};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 #[cfg(unix)]
@@ -14,7 +19,9 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::SystemTime,
+    process::{self, Stdio},
+    sync::mpsc,
+    time::{Duration, SystemTime},
 };
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
@@ -23,6 +30,10 @@ const POST_TOOL_USE: &str = "PostToolUse";
 const COPILOT_EVENT: &str = "postToolUse";
 /// Long enough for a check against a large map; after it the client runs the search unchecked.
 const GUARD_TIMEOUT_SECONDS: u64 = 5;
+const CHECK_REPOSITORY: &str = "cqlmatic-guard-health-check";
+const CHECK_QUERY: &str = "#repo=synthetic | sort(_count) | head(10)";
+const CHECK_CODE: &str = "CQL_SORT_HEAD";
+const MAX_ANSWER_BYTES: u64 = 65_536;
 
 struct Managed {
     name: &'static str,
@@ -380,6 +391,299 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         .to_string(),
     )?;
     refusal.map_or(Ok(0), Err)
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Health {
+    Ok,
+    NoSettings,
+    UnreadableSettings,
+    NotInstalled,
+    WrongMatcher,
+    Unusable,
+    LaunchFailed,
+    Timeout,
+    NoAnswer,
+    InvalidAnswer,
+    WrongAnswer,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum MapHealth {
+    Ready,
+    None,
+    Unreadable,
+}
+
+pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
+    if args.server.is_empty() {
+        return Err(crate::input_error("--server must be non-empty."));
+    }
+    let client = args.client;
+    if !super::guards(client) {
+        return Err(crate::input_error(
+            "Only claude-code and codex have the guard hook.",
+        ));
+    }
+    let name = client
+        .to_possible_value()
+        .expect("A capture client has a name");
+    let path = config_path(client)?.expect("A client with the guard has a settings file");
+    let shell = Shell::for_client(client);
+    let direct = command(args, name.get_name(), shell)?;
+    let launches = [Launch::new(args, name.get_name(), shell, &direct)?];
+    let server = super::codex_server(client, &args.server);
+    let state = inventory_cli::state_path(args.state.clone())?;
+    let registered = registered_guard(
+        &path,
+        &launches,
+        &shell.fail_open(&direct),
+        &matcher("mcp__", &server, "__.*"),
+        cfg!(windows) && client == Client::ClaudeCode,
+    );
+    let (guard, timeout_seconds) = match &registered {
+        Ok((command, timeout_seconds)) => {
+            let payload = json!({
+                "hook_event_name": GUARD_EVENT,
+                "session_id": CHECK_REPOSITORY,
+                "tool_use_id": CHECK_REPOSITORY,
+                "tool_name": format!("mcp__{server}__{SEARCH_TOOL}"),
+                "tool_input": {"repository": CHECK_REPOSITORY, "query_string": CHECK_QUERY},
+            });
+            let health = run_registered(
+                shell,
+                command,
+                payload.to_string().as_bytes(),
+                *timeout_seconds,
+            )
+            .map_or_else(|health| health, |answer| judge(&answer));
+            (health, *timeout_seconds)
+        }
+        Err(health) => (*health, GUARD_TIMEOUT_SECONDS),
+    };
+    let map = match setup_cli::private_input_exists(&state) {
+        Ok(false) => MapHealth::None,
+        Ok(true) => match crate::select_inventory(Some(&state), &mut Context::default(), None) {
+            Ok((Some(saved), _)) if saved.active_pack.is_some() => MapHealth::Ready,
+            Ok(_) => MapHealth::None,
+            Err(_) => MapHealth::Unreadable,
+        },
+        Err(_) => MapHealth::Unreadable,
+    };
+    let healthy = guard == Health::Ok;
+    if args.json {
+        crate::line(
+            &json!({
+                "healthy": healthy,
+                "guard": guard,
+                "map": map,
+                "client": name.get_name(),
+                "command": registered.as_ref().ok().map(|(command, _)| command.as_str()),
+                "settings_path": path,
+                "state_path": state,
+            })
+            .to_string(),
+        )?;
+    } else {
+        let settings = path.display();
+        let install = "cqlmatic env capture --install and the same --client, --server and --state";
+        let guard = match guard {
+            Health::Ok => {
+                format!("the guard in {settings} blocked a synthetic search with {CHECK_CODE}")
+            }
+            Health::NoSettings => {
+                format!("{settings} does not exist; install the guard with {install}")
+            }
+            Health::UnreadableSettings => format!("{settings} cannot be read as hook settings"),
+            Health::NotInstalled => format!(
+                "{settings} has no CQLmatic guard for this server and state; install it with {install}"
+            ),
+            Health::WrongMatcher => format!(
+                "the guard in {settings} does not match the tool names mcp__{server}__*; install it again with {install}"
+            ),
+            Health::Unusable => format!(
+                "the guard in {settings} is asynchronous, not a command handler, or set to the wrong shell, so it cannot block a search; install it again with {install}"
+            ),
+            Health::LaunchFailed => "the shell that runs the guard command could not start".into(),
+            Health::Timeout => {
+                format!("the guard command gave no answer within {timeout_seconds} seconds")
+            }
+            Health::NoAnswer => format!(
+                "the guard command printed nothing, so its program is missing, failing or older than the guard; install it again with {install}"
+            ),
+            Health::InvalidAnswer => format!(
+                "the guard command printed something other than a hook answer; install it again with {install}"
+            ),
+            Health::WrongAnswer => format!(
+                "the guard command did not block the synthetic search, so its program may be older than this release; install it again with {install}"
+            ),
+        };
+        let map = match map {
+            MapHealth::Ready => "map=ready".to_owned(),
+            MapHealth::None => "map=none".into(),
+            MapHealth::Unreadable => format!(
+                "map=unreadable ({} cannot be read, so the guard checks without the map)",
+                state.display()
+            ),
+        };
+        let verdict = if healthy { "ok" } else { "failed" };
+        crate::line(&crate::human(&format!("{verdict}: {guard}; {map}")))?;
+    }
+    Ok(if healthy { 0 } else { 1 })
+}
+
+fn registered_guard(
+    path: &Path,
+    launches: &[Launch],
+    installed: &str,
+    expected: &str,
+    powershell: bool,
+) -> Result<(String, u64), Health> {
+    let real = fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Health::NoSettings
+        } else {
+            Health::UnreadableSettings
+        }
+    })?;
+    let bytes =
+        storage::read_bytes(&real, MAX_SETTINGS_BYTES).map_err(|_| Health::UnreadableSettings)?;
+    let settings = settings_value(&bytes, [GUARD_EVENT]).map_err(|_| Health::UnreadableSettings)?;
+    let (mut elsewhere, mut unusable) = (false, false);
+    for entry in settings["hooks"][GUARD_EVENT]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        for handler in entry["hooks"].as_array().into_iter().flatten() {
+            let Some(command) = handler["command"].as_str() else {
+                continue;
+            };
+            if !owns_commands(launches, &[installed], &[command]) {
+                continue;
+            }
+            if entry["matcher"] != expected {
+                elsewhere = true;
+            } else if handler["type"] == "command"
+                && handler["async"] != true
+                && (handler["shell"] == "powershell") == powershell
+            {
+                let timeout_seconds = handler["timeout"]
+                    .as_u64()
+                    .filter(|&seconds| seconds > 0)
+                    .map_or(GUARD_TIMEOUT_SECONDS, |seconds| {
+                        seconds.min(GUARD_TIMEOUT_SECONDS)
+                    });
+                return Ok((command.to_owned(), timeout_seconds));
+            } else {
+                unusable = true;
+            }
+        }
+    }
+    Err(if unusable {
+        Health::Unusable
+    } else if elsewhere {
+        Health::WrongMatcher
+    } else {
+        Health::NotInstalled
+    })
+}
+
+#[cfg(unix)]
+fn launcher(_: Shell, command: &str) -> process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut shell = process::Command::new("/bin/sh");
+    shell.args(["-c", command]).process_group(0);
+    shell
+}
+
+#[cfg(windows)]
+fn launcher(shell: Shell, command: &str) -> process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if matches!(shell, Shell::Cmd) {
+        let mut cmd =
+            process::Command::new(env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("/C")
+            .raw_arg(format!("\"{command}\""));
+        cmd
+    } else {
+        let program = env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let mut powershell = process::Command::new(program);
+        powershell
+            .creation_flags(CREATE_NO_WINDOW)
+            .env_remove("PSModulePath")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("& ([ScriptBlock]::Create($env:CQLMATIC_GUARD_COMMAND))")
+            .env("CQLMATIC_GUARD_COMMAND", command);
+        powershell
+    }
+}
+
+fn run_registered(
+    shell: Shell,
+    command: &str,
+    payload: &[u8],
+    timeout_seconds: u64,
+) -> Result<Vec<u8>, Health> {
+    let mut child = launcher(shell, command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Health::LaunchFailed)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload);
+    }
+    let stdout = child.stdout.take().expect("A piped standard output");
+    let (sender, receiver) = mpsc::channel();
+    // A program the shell started can hold the pipe open after the shell is stopped, so the
+    // reader is left to finish on its own.
+    std::thread::spawn(move || {
+        let mut answer = Vec::new();
+        let read = stdout.take(MAX_ANSWER_BYTES + 1).read_to_end(&mut answer);
+        let _ = sender.send(read.map(|_| answer));
+    });
+    let read = receiver.recv_timeout(Duration::from_secs(timeout_seconds));
+    #[cfg(unix)]
+    let _ = process::Command::new("/bin/sh")
+        .args(["-c", r#"kill -KILL -"$1""#, "sh", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+    match read {
+        Ok(Ok(answer)) if answer.len() as u64 <= MAX_ANSWER_BYTES => Ok(answer),
+        Ok(_) => Err(Health::InvalidAnswer),
+        Err(_) => Err(Health::Timeout),
+    }
+}
+
+fn judge(answer: &[u8]) -> Health {
+    if answer.iter().all(u8::is_ascii_whitespace) {
+        return Health::NoAnswer;
+    }
+    let Ok(answer) = serde_json::from_slice::<Value>(answer) else {
+        return Health::InvalidAnswer;
+    };
+    let output = &answer["hookSpecificOutput"];
+    if output["hookEventName"] == GUARD_EVENT
+        && output["permissionDecision"] == "deny"
+        && output["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(CHECK_CODE))
+    {
+        Health::Ok
+    } else {
+        Health::WrongAnswer
+    }
 }
 
 /// Record the settings file that confirmed capture, so a different profile can't clear the note.
@@ -2088,6 +2392,8 @@ mod tests {
                 dry_run: true,
                 program: Some("launcher".into()),
                 hooks: Vec::new(),
+                check: false,
+                json: false,
             };
             command(&args, "codex", shell)
         };
@@ -2115,6 +2421,8 @@ mod tests {
                 dry_run: true,
                 program: Some(program.into()),
                 hooks: Vec::new(),
+                check: false,
+                json: false,
             };
             command(&args, "codex", shell)
         };
@@ -2139,6 +2447,8 @@ mod tests {
             dry_run: true,
             program: Some(r#""C:\Tools With A Bang!\cqlmatic.exe""#.into()),
             hooks: Vec::new(),
+            check: false,
+            json: false,
         };
         let direct = command(&args, "codex", shell).unwrap();
         let launch = Launch::new(&args, "codex", shell, &direct).unwrap();
@@ -2179,6 +2489,8 @@ mod tests {
             dry_run: true,
             program: Some(r#""C:\Tools With A Bang!\cqlmatic.exe""#.into()),
             hooks: Vec::new(),
+            check: false,
+            json: false,
         };
         let old = shell.fail_open(&command(&args, "codex", shell).unwrap());
         let settings = json!({"hooks": {POST_TOOL_USE: [matcher_hook(".*", &old, true)]}});
@@ -2341,5 +2653,37 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), br#"{"keep":true}"#);
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_stops_a_stalled_command_and_every_program_it_started() {
+        let temp = Temp::new("stalled");
+        let pid = temp.0.join("pid");
+        let stalled = format!("echo $$ > '{}'; exec sleep 30", pid.display());
+        assert!(matches!(
+            run_registered(
+                Shell::Bash,
+                &Shell::Bash.fail_open(&stalled),
+                b"",
+                GUARD_TIMEOUT_SECONDS
+            ),
+            Err(Health::Timeout)
+        ));
+        let pid = fs::read_to_string(&pid).unwrap();
+        let gone = (0..50).any(|_| {
+            let status = process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap()
+                .stdout;
+            let status = status.trim_ascii();
+            let gone = status.is_empty() || status.starts_with(b"Z");
+            if !gone {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            gone
+        });
+        assert!(gone, "process {} outlived the timeout", pid.trim());
     }
 }
