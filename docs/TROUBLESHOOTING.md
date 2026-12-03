@@ -72,6 +72,8 @@ Generation emits CQL only when ready. Checking always returns `query:null`; reta
 | Symptom | Safe next action |
 | --- | --- |
 | `CQL_CONTEXT_REQUIRED` | Inspect `grounding.missing`, `conflicting`, `stale`, and especially `basis`. Identify the source/field/shape/provenance requirement rather than inferring it from the outcome word. |
+| `CQL_UNMAPPED_FIELD` | Check the matching source selectors and the field's spelling. If a map measurement found no observed values, use the reported window to judge its relevance. When a comparison is skipped, inspect `grounding.basis` for the applicable reason, such as a selected source without field records or coverage by a documented parent. |
+| `CQL_VALUE_CASE` | A case-sensitive equality, inequality or `in()` literal differs in ASCII letter case from matching string samples. Check the intended spelling or use case-insensitive matching if it fits the query. The advisory omits sampled values. |
 | `CQL_RECORD_KIND_NOTICE` | Ordinary mixed/incompletely sampled kinds are informational. Continue query writing while reviewing whether the intended result needs separate kinds; the notice alone does not trigger `--fail-on-warning`. |
 | `CQL_RECORD_KIND_AMBIGUOUS` | Strict observed mode requires one measured exact kind value, the applicable event selector, or grouping by kind before field-changing/aggregating stages. Explicitly accepted strict mixing retains a warning and still triggers `--fail-on-warning`. |
 | `CQL_QUICK_TARGET` / `CQL_QUICK_TARGET_MISMATCH` | Full or Quick inventory supplied unspecified target context, or foreign inventory was skipped before opening its active snapshot. Explicit request/pack identities remain authoritative. |
