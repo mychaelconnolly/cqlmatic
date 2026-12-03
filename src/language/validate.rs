@@ -3804,7 +3804,7 @@ fn row_bound(steps: &[Step], mut bound: Option<u64>) -> Option<u64> {
                             .min();
                         let per_group = match args.get("function") {
                             None => Some(1),
-                            Some(value) => aggregate_row_bound(value, None),
+                            Some(value) => aggregate_row_bound(value, bound),
                         };
                         groups
                             .zip(per_group)

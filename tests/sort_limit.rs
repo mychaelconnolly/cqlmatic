@@ -240,6 +240,7 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "stats(function=head(10)) | sort(@timestamp) | count()",
         "stats(head(10)) | sort(@timestamp) | count()",
         "stats() | sort(_count) | count()",
+        "head(10) | groupBy(k, function=head(250), limit=1) | sort(k) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
