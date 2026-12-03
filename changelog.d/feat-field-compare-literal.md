@@ -1,0 +1,1 @@
+- `check` warns with the blocking `CQL_FIELD_COMPARE_LITERAL` when a filter such as `a = b` compares a field with an unquoted word that the query or the selected map shows is a field, because the word is matched as text. Write `test(a == b)` to compare two fields, or quote the word to match the text.

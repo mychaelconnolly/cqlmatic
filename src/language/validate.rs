@@ -48,6 +48,18 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    let bare = super::parser::bare_comparisons(pipeline, query);
+    if !bare.is_empty() {
+        let mut scan = LiteralScan {
+            bare: &bare,
+            sites: vec![None; bare.len()],
+            reads_by_query: vec![],
+        };
+        scan.query(pipeline);
+        checker
+            .diagnostics
+            .extend(scan.hits().map(|b| field_compare_literal(query, b)));
+    }
     if leading_fixed_time(pipeline) {
         checker.info("CQL_ABSOLUTE_TIME_FILTER", "A top-level filter compares @timestamp with a fixed time, which ties the query to one window. Set the time window with the search request's start and end instead.", None);
     }
@@ -3606,6 +3618,572 @@ pub fn regex_captures(pattern: &str) -> BTreeSet<String> {
     regex_analysis(pattern)
         .map(|info| info.captures)
         .unwrap_or_default()
+}
+
+pub(crate) fn field_shaped(word: &str) -> bool {
+    word.contains(['.', '_'])
+        || word
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+}
+
+pub(crate) fn field_compare_literal(
+    query: &str,
+    bare: &super::parser::BareComparison,
+) -> Diagnostic {
+    let super::parser::BareComparison {
+        field: name,
+        op,
+        word,
+        span: range,
+    } = bare;
+    let test_op = if op == "=" { "==" } else { "!=" };
+    let operand = |name: &str| {
+        if field(name) == name {
+            name.to_string()
+        } else {
+            format!("getField({})", quote(name))
+        }
+    };
+    let (left, right, written) = (operand(name), operand(word), field(name));
+    let mut d = Diagnostic::warning(
+        "CQL_FIELD_COMPARE_LITERAL",
+        format!(
+            "`{written} {op} {word}` compares field `{name}` with the literal text \"{word}\". To compare two fields use `test({left} {test_op} {right})`; to match the literal text, quote it: `{written} {op} \"{word}\"`."
+        ),
+    );
+    d.span = Some(Box::new(span(query, range.start, range.end)));
+    d
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    query: usize,
+    written: bool,
+    absent: bool,
+}
+
+#[derive(Clone, Default)]
+struct LiveFields {
+    written: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    removed_prefixes: BTreeSet<String>,
+    projected: Option<BTreeSet<String>>,
+}
+
+impl LiveFields {
+    fn write(&mut self, field: String) {
+        self.removed.remove(&field);
+        self.removed_prefixes
+            .retain(|prefix| !crate::app::path_contains(prefix, &field));
+        if let Some(kept) = &mut self.projected {
+            kept.insert(field.clone());
+        }
+        self.written.insert(field);
+    }
+
+    fn extend_writes(&mut self, fields: impl IntoIterator<Item = String>) {
+        for field in fields {
+            self.write(field);
+        }
+    }
+
+    fn remove(&mut self, field: &str) {
+        self.written.remove(field);
+        if let Some(kept) = &mut self.projected {
+            kept.remove(field);
+        }
+        self.removed.insert(field.into());
+    }
+
+    fn remove_prefix(&mut self, prefix: &str) {
+        self.written
+            .retain(|field| !crate::app::path_contains(prefix, field));
+        if let Some(kept) = &mut self.projected {
+            kept.retain(|field| !crate::app::path_contains(prefix, field));
+        }
+        self.removed_prefixes.insert(prefix.into());
+    }
+
+    fn project(&mut self, keep: BTreeSet<String>) {
+        self.written.retain(|field| keep.contains(field));
+        self.removed.clear();
+        self.removed_prefixes.clear();
+        self.projected = Some(keep);
+    }
+
+    fn replace(&mut self, outputs: BTreeSet<String>) {
+        self.written = outputs.clone();
+        self.removed.clear();
+        self.removed_prefixes.clear();
+        self.projected = Some(outputs);
+    }
+
+    fn reset_unknown(&mut self) {
+        self.written.clear();
+        self.removed.clear();
+        self.removed_prefixes.clear();
+        self.projected = None;
+    }
+
+    fn allow_dynamic(&mut self, prefix: &str) {
+        self.projected = None;
+        if prefix.is_empty() {
+            self.removed.clear();
+            self.removed_prefixes.clear();
+        } else {
+            self.removed.retain(|field| !field.starts_with(prefix));
+            self.removed_prefixes
+                .retain(|removed| !removed.starts_with(prefix) && !prefix.starts_with(removed));
+        }
+    }
+
+    fn is_absent(&self, word: &str) -> bool {
+        self.removed.contains(word)
+            || self
+                .removed_prefixes
+                .iter()
+                .any(|prefix| crate::app::path_contains(prefix, word))
+            || self
+                .projected
+                .as_ref()
+                .is_some_and(|kept| !kept.contains(word))
+    }
+
+    fn merge(branches: Vec<Self>) -> Self {
+        let mut iter = branches.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return Self::default();
+        };
+        for branch in iter {
+            merged.written.extend(branch.written);
+            merged.removed.retain(|f| branch.removed.contains(f));
+            merged
+                .removed_prefixes
+                .retain(|p| branch.removed_prefixes.contains(p));
+            merged.projected = match (merged.projected, branch.projected) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+        }
+        merged
+    }
+}
+
+struct LiteralScan<'a> {
+    bare: &'a [(&'a Filter, super::parser::BareComparison)],
+    sites: Vec<Option<Site>>,
+    reads_by_query: Vec<BTreeSet<String>>,
+}
+
+impl<'a> LiteralScan<'a> {
+    fn hits(&self) -> impl Iterator<Item = &'a super::parser::BareComparison> + '_ {
+        self.bare
+            .iter()
+            .zip(&self.sites)
+            .filter_map(|((_, bare), site)| {
+                let site = (*site)?;
+                (bare.word != bare.field
+                    && !site.absent
+                    && (site.written
+                        || field_shaped(&bare.word)
+                            && self.reads_by_query[site.query].contains(&bare.word)))
+                .then_some(bare)
+            })
+    }
+
+    fn query(&mut self, pipeline: &'a Pipeline) {
+        self.reads_by_query.push(BTreeSet::new());
+        let query = self.reads_by_query.len() - 1;
+        self.pipeline(pipeline, query, &mut LiveFields::default());
+    }
+
+    fn pipeline(&mut self, pipeline: &'a Pipeline, query: usize, live: &mut LiveFields) {
+        let mut events: Vec<&str> = vec![];
+        for step in &pipeline.steps {
+            match step {
+                Step::Filter(filter) => {
+                    self.filter(filter, query, live);
+                    for pattern in positive_regexes(filter) {
+                        live.extend_writes(regex_captures(pattern));
+                    }
+                }
+                Step::Assign { field, value } => {
+                    self.expression(value, query, live);
+                    if catalog::assigned_aggregate(value).is_some() {
+                        events.clear();
+                        live.replace(BTreeSet::from([field.clone()]));
+                    } else {
+                        if field == "@rawstring" {
+                            events.clear();
+                        }
+                        if let Some(writes) = catalog::aliased_call(field, value)
+                            .as_ref()
+                            .and_then(catalog::output_writes)
+                        {
+                            if writes.dynamic_prefix.is_some()
+                                || !writes.preserves_existing
+                                || writes.fields.iter().any(|f| f == "@rawstring")
+                            {
+                                events.clear();
+                            }
+                            if let Some(prefix) = &writes.dynamic_prefix {
+                                live.allow_dynamic(prefix);
+                            }
+                            live.extend_writes(writes.fields);
+                        }
+                        live.write(field.clone());
+                    }
+                }
+                Step::Call(call) => {
+                    self.call(call, query, live);
+                    if let Some(resolved) = catalog::resolve(call) {
+                        let spec = resolved.function;
+                        let args = &resolved.arguments;
+                        let effect = spec.resolved_effect(args);
+                        match spec.name {
+                            "createEvents" => {
+                                live.reset_unknown();
+                                events = match args.get("rawstring") {
+                                    Some(Value::Array(rows)) => {
+                                        rows.iter().filter_map(Value::text).collect()
+                                    }
+                                    Some(row) => row.text().into_iter().collect(),
+                                    None => vec![],
+                                };
+                                step_output_writes(call, live);
+                            }
+                            "kvParse"
+                                if !args.contains_key("as")
+                                    && !args.contains_key("separator")
+                                    && args
+                                        .get("field")
+                                        .is_none_or(|f| f.text() == Some("@rawstring")) =>
+                            {
+                                let exclude_empty = args.get("excludeEmpty").is_some_and(|v| {
+                                    matches!(v, Value::Bool(true)) || v.text() == Some("true")
+                                });
+                                live.extend_writes(
+                                    events.iter().flat_map(|row| kv_keys(row, exclude_empty)),
+                                );
+                                step_output_writes(call, live);
+                            }
+                            "rename" => {
+                                events.clear();
+                                for (old, new) in catalog::rename_bindings(args) {
+                                    if old != new {
+                                        live.remove(old);
+                                        live.write(new.to_string());
+                                    }
+                                }
+                            }
+                            "drop" => {
+                                events.clear();
+                                if let Some(fields) = args.get("fields") {
+                                    for field in catalog::fields(fields) {
+                                        live.remove(&field);
+                                    }
+                                }
+                            }
+                            "select" | "table" => {
+                                events.clear();
+                                if let Some(fields) = args.get("fields") {
+                                    live.project(catalog::fields(fields));
+                                }
+                            }
+                            "array:drop" | "array:rename" => {
+                                events.clear();
+                                if let Some(array) = args.get("array").and_then(|v| v.text())
+                                    && (spec.name == "array:drop"
+                                        || args.get("asArray").and_then(|v| v.text())
+                                            != Some(array))
+                                {
+                                    live.remove_prefix(array.trim_end_matches("[]"));
+                                }
+                                step_output_writes(call, live);
+                            }
+                            "lowercase" => {
+                                events.clear();
+                                if args
+                                    .get("include")
+                                    .and_then(|v| v.text())
+                                    .is_some_and(|mode| matches!(mode, "fields" | "both"))
+                                    && let Some(fields) = args.get("field")
+                                {
+                                    for old in catalog::fields(fields) {
+                                        if old.to_lowercase() != old {
+                                            live.remove(&old);
+                                        }
+                                    }
+                                }
+                                step_output_writes(call, live);
+                            }
+                            _ if matches!(effect, Effect::Source | Effect::Correlation) => {
+                                events.clear();
+                                live.reset_unknown();
+                                step_output_writes(call, live);
+                            }
+                            _ if effect == Effect::Aggregate => {
+                                events.clear();
+                                if spec.name == "appendAggregation" {
+                                    if let Some((outputs, _)) = catalog::aggregate_outputs(call) {
+                                        live.extend_writes(outputs);
+                                    }
+                                } else if let Some((outputs, retains)) =
+                                    catalog::aggregate_outputs(call)
+                                {
+                                    if retains {
+                                        live.extend_writes(outputs);
+                                    } else {
+                                        live.replace(outputs);
+                                    }
+                                } else {
+                                    live.reset_unknown();
+                                }
+                                step_output_writes(call, live);
+                            }
+                            _ => {
+                                if effect != Effect::Filter
+                                    || catalog::output_writes(call).is_some_and(|writes| {
+                                        writes.dynamic_prefix.is_some()
+                                            || !writes.preserves_existing
+                                            || writes.fields.iter().any(|f| f == "@rawstring")
+                                    })
+                                {
+                                    events.clear();
+                                }
+                                if matches!(spec.name, "match" | "join")
+                                    && args.get("include").is_none_or(|v| catalog::all_columns(v))
+                                {
+                                    live.allow_dynamic("");
+                                }
+                                step_output_writes(call, live);
+                            }
+                        }
+                    } else {
+                        events.clear();
+                    }
+                }
+                Step::Case(branches) => {
+                    events.clear();
+                    if !branches.is_empty() {
+                        let before = live.clone();
+                        let mut outcomes = Vec::with_capacity(branches.len());
+                        for branch in branches {
+                            let mut local = before.clone();
+                            self.pipeline(branch, query, &mut local);
+                            outcomes.push(local);
+                        }
+                        *live = LiveFields::merge(outcomes);
+                    }
+                }
+                Step::Match { field, arms } => {
+                    events.clear();
+                    self.reads_by_query[query].insert(field.clone());
+                    if !arms.is_empty() {
+                        let before = live.clone();
+                        let mut outcomes = Vec::with_capacity(arms.len());
+                        for (pattern, arm) in arms {
+                            let mut local = before.clone();
+                            if let Pattern::Regex { pattern, .. } = pattern {
+                                local.extend_writes(regex_captures(pattern));
+                            }
+                            self.pipeline(arm, query, &mut local);
+                            outcomes.push(local);
+                        }
+                        *live = LiveFields::merge(outcomes);
+                    }
+                }
+                Step::Link { field, .. } => {
+                    self.reads_by_query[query].insert(field.clone());
+                }
+            }
+        }
+    }
+
+    fn filter(&mut self, filter: &'a Filter, query: usize, live: &mut LiveFields) {
+        match filter {
+            Filter::Compare { field, .. } => {
+                self.reads_by_query[query].insert(field.clone());
+                if let Some(index) = self
+                    .bare
+                    .iter()
+                    .position(|(node, _)| std::ptr::eq(*node, filter))
+                {
+                    let word = &self.bare[index].1.word;
+                    self.sites[index] = Some(Site {
+                        query,
+                        written: live.written.contains(word),
+                        absent: live.is_absent(word),
+                    });
+                }
+            }
+            Filter::And(filters) | Filter::Or(filters) => {
+                for filter in filters {
+                    self.filter(filter, query, live);
+                }
+            }
+            Filter::Not(filter) => {
+                let mut local = live.clone();
+                self.filter(filter, query, &mut local);
+            }
+            Filter::Call(call) => {
+                self.call(call, query, live);
+                if catalog::resolve(call).is_some_and(|r| {
+                    matches!(r.function.name, "match" | "join")
+                        && r.arguments
+                            .get("include")
+                            .is_none_or(|v| catalog::all_columns(v))
+                }) {
+                    live.allow_dynamic("");
+                }
+                step_output_writes(call, live);
+            }
+            Filter::Text(_) | Filter::Bool(_) => {}
+        }
+    }
+
+    fn call(&mut self, call: &'a Call, query: usize, live: &LiveFields) {
+        let Some(resolved) = catalog::resolve(call) else {
+            return;
+        };
+        let spec = resolved.function;
+        if spec.name == "getField"
+            && let Some(Value::String(field)) = resolved.arguments.get("source")
+        {
+            self.reads_by_query[query].insert(field.clone());
+        }
+        for value in &resolved.queries {
+            self.independent(value);
+        }
+        for (name, value) in &resolved.ordered {
+            match spec.argument_role(name) {
+                catalog::ArgumentRole::InputField => {
+                    self.reads_by_query[query].extend(catalog::fields(value));
+                }
+                catalog::ArgumentRole::Renames => self.reads_by_query[query].extend(
+                    catalog::rename_bindings(&resolved.arguments)
+                        .into_iter()
+                        .map(|(old, _)| old.to_string()),
+                ),
+                catalog::ArgumentRole::Expression => {
+                    self.expression(value, query, live);
+                    continue;
+                }
+                _ => {}
+            }
+            if spec.argument_scope(name) == catalog::ArgumentScope::Independent {
+                self.independent(value);
+            } else {
+                self.value(value, query, live);
+            }
+        }
+    }
+
+    fn independent(&mut self, value: &'a Value) {
+        match value {
+            Value::Query { pipeline, .. } => self.query(pipeline),
+            Value::Array(values) => {
+                for value in values {
+                    self.independent(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expression(&mut self, value: &'a Value, query: usize, live: &LiveFields) {
+        match value {
+            Value::Word(field) => {
+                self.reads_by_query[query].insert(field.clone());
+            }
+            Value::Binary { left, right, .. } => {
+                self.expression(left, query, live);
+                self.expression(right, query, live);
+            }
+            Value::Unary { value, .. } => self.expression(value, query, live),
+            Value::Array(values) => {
+                for value in values {
+                    self.expression(value, query, live);
+                }
+            }
+            value => self.value(value, query, live),
+        }
+    }
+
+    fn value(&mut self, value: &'a Value, query: usize, live: &LiveFields) {
+        match value {
+            Value::Call(call) => self.call(call, query, live),
+            Value::Query { pipeline, .. } => self.pipeline(pipeline, query, &mut live.clone()),
+            Value::Array(values) => {
+                for value in values {
+                    self.value(value, query, live);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn step_output_writes(call: &Call, live: &mut LiveFields) {
+    if let Some(writes) = catalog::output_writes(call) {
+        if let Some(prefix) = &writes.dynamic_prefix {
+            live.allow_dynamic(prefix);
+        }
+        live.extend_writes(writes.fields);
+    }
+}
+
+fn kv_keys(row: &str, exclude_empty: bool) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = row;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return keys;
+        }
+        let key;
+        (key, rest) = kv_token(rest);
+        if let Some(value) = rest.strip_prefix('=') {
+            let parsed;
+            (parsed, rest) = kv_token(value);
+            if (!exclude_empty || !parsed.is_empty())
+                && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.".contains(c))
+            {
+                keys.push(key.into());
+            }
+        }
+    }
+}
+
+fn kv_token(text: &str) -> (&str, &str) {
+    match text.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let body = &text[1..];
+            let mut escaped = false;
+            for (index, ch) in body.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    return (&body[..index], &body[index + 1..]);
+                }
+            }
+            (body, "")
+        }
+        _ => text.split_at(
+            text.find(|c: char| c.is_whitespace() || ",=".contains(c))
+                .unwrap_or(text.len()),
+        ),
+    }
 }
 
 // Check spelling before conversion: floating point can hide fractions or cross long bounds.
