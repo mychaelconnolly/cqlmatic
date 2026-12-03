@@ -323,6 +323,9 @@ fn fields_extracted_after_create_events_can_be_read() {
         r#"createEvents(["a,b"]) | parseCsv(columns=[x, y]) | y = "b""#,
         r#"createEvents(["a=1"]) | a := 1 | a = 1"#,
         r#"createEvents(["a=1"]) | eval(a = 1) | a = 1"#,
+        r#"createEvents(["x"]) | eval(a = 1, b = a)"#,
+        r#"createEvents(["x"]) | eval(z = 1, a = z) | a = 1"#,
+        r#"createEvents(["abc"]) | wildcard("a*", field=[])"#,
         r#"createEvents(["a=1"]) | count() | _count > 0"#,
         r#"createEvents(["a=1"]) | groupBy([@rawstring]) | _count > 0"#,
         r#"createEvents(["a=1"]) | x := count() | x > 0"#,
@@ -356,6 +359,9 @@ fn fields_never_extracted_after_create_events_are_reported() {
         r#"createEvents(["a=1"]) | neighbor(a)"#,
         r#"createEvents(["a=1"]) | b := a + 1"#,
         r#"createEvents(["a=1"]) | eval(b = a + 1)"#,
+        r#"createEvents(["x"]) | eval(b = a, a = 1)"#,
+        r#"createEvents(["x"]) | eval(a = a + 1)"#,
+        r#"createEvents(["a=1"]) | a = /(?<a>\d+)/"#,
         r#"createEvents(["a=1"]) | format("%s", field=[a], as=f)"#,
     ] {
         let result = check(query, false);

@@ -757,6 +757,13 @@ impl Checker<'_> {
                     self.check_empty_negations(f, &present);
                     present.extend(fields_proven_present(f));
                     narrowed |= narrowing_filter(f);
+                    self.projected_reads(
+                        previous,
+                        projected.as_ref(),
+                        projected_origin,
+                        &removed,
+                        None,
+                    );
                     for pattern in positive_regexes(f) {
                         let captures = regex_captures(pattern);
                         for cap in &captures {
@@ -766,13 +773,6 @@ impl Checker<'_> {
                             available.extend(captures);
                         }
                     }
-                    self.projected_reads(
-                        previous,
-                        projected.as_ref(),
-                        projected_origin,
-                        &removed,
-                        None,
-                    );
                 }
                 Step::Assign { field, value } => {
                     self.fields.insert(field.clone());
@@ -1770,6 +1770,7 @@ impl Checker<'_> {
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
         }
+        let ordered = resolved.ordered;
         let args = resolved.arguments;
         if spec.name == "wildcard" && !args.contains_key("field") {
             self.free_text(Some(c));
@@ -2503,10 +2504,23 @@ impl Checker<'_> {
                 }
             }
         }
+        if spec.name == "eval" {
+            let mut written = BTreeSet::new();
+            for (name, value) in &ordered {
+                self.output_field(name, Some(c));
+                let prior = std::mem::take(&mut self.reads);
+                self.scalar_value(value, tables);
+                let expression_reads = std::mem::replace(&mut self.reads, prior);
+                self.reads.extend(
+                    expression_reads
+                        .into_iter()
+                        .filter(|field| !written.contains(field) && !element_of(&written, field)),
+                );
+                written.insert(name.clone());
+            }
+        }
         for (name, value) in &args {
             if spec.name == "eval" {
-                self.output_field(name, Some(c));
-                self.scalar_value(value, tables);
                 continue;
             }
             let Some(kind) = spec.argument_kind(name) else {
