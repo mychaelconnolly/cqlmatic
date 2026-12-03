@@ -691,21 +691,73 @@ fn string_escapes() {
         ],
         &[r#"p="\u{1F600}""#, "p=\"x\\"],
     );
-    for q in [r#"p="C:\temp\new.exe""#, r#"p="a\tb""#] {
+    let control = |q: &str| {
+        let r = check(q);
+        let found: Vec<_> = r
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_STRING_ESCAPE_CONTROL")
+            .collect();
+        (r.outcome, found)
+    };
+    let path = r"write \\ for a backslash.";
+    let regex_path = r"write \\\\ for a backslash.";
+    let boundary = r"write \\b for a word boundary.";
+    for (q, advice) in [
+        (r#"p="C:\temp\new.exe""#, path),
+        (r#"p="a\tb""#, path),
+        // A division earlier in the query is not the start of a regex literal.
+        (r#"x := a / 2 | p="C:\temp\new.exe""#, path),
+        (
+            r#"selfJoinFilter(field=k, where=[{p="C:\temp\new.exe"}, {b=2}])"#,
+            path,
+        ),
+        (
+            r#"groupBy([k], function={p="C:\temp\new.exe" | count()})"#,
+            path,
+        ),
+        // A regex argument reports a control escape only in a Windows path.
+        (r#"regex("C:\temp\new.exe", field=p)"#, regex_path),
+        (r#"replace("[A-Z]:\temp", with="x", field=p)"#, regex_path),
+        (r#"regex("\\share\new", field=p)"#, regex_path),
+        (r#"regex("C:\bin\tool.exe", field=p)"#, regex_path),
+        // A quoted \b is a backspace, whatever follows it.
+        (r#"regex("\bfoo\b", field=m)"#, boundary),
+        (r#"regex("\b(foo|bar)", field=m)"#, boundary),
+        (r#"regex("foo\b", field=m)"#, boundary),
+    ] {
+        let (outcome, found) = control(q);
+        assert_eq!(outcome, Outcome::NeedsFix, "{q}");
+        assert_eq!(found.len(), 1, "{q}: {found:?}");
+        assert!(found[0].message.ends_with(advice), "{q}: {found:?}");
+        let span = found[0].span.as_ref().unwrap();
+        let token = &q[span.start..span.end];
         assert!(
-            check(q)
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "CQL_STRING_ESCAPE_CONTROL")
+            token.starts_with('"') && token.ends_with('"') && token.matches('"').count() == 2,
+            "{q}: {token}"
         );
+        assert!(token.contains('\\'), "{q}: {token}");
     }
-    for q in [r#"p="a\t b""#, r#"p="a\n""#] {
-        assert!(
-            !check(q)
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "CQL_STRING_ESCAPE_CONTROL")
-        );
+    for q in [
+        r#"p="a\t b""#,
+        r#"p="a\n""#,
+        // The decoded character matches what the regex escape matches.
+        r#"regex("foo\nbar", field=m)"#,
+        r#"regex("(\r\n|\nfoo)", field=m)"#,
+        r#"m =~ regex("a\tb")"#,
+        r#"splitString(field=m, by="\nx")"#,
+        r#"replace("\r\nfoo", with="x", field=m)"#,
+        r#"array:regex("tags[]", regex="a\nb")"#,
+        r#"regex("Account Name:\t\t(?<acct>\S+)\n\tAccount Domain:\t", field=m)"#,
+        r#"regex("\\bfoo\\b", field=m)"#,
+        r"m=/foo\nbar/",
+        // Without a drive or \\segment prefix a regex string is not read as a path.
+        r#"regex(".*\net\.exe", field=p)"#,
+        r#"a=1 // "C:\temp\new""#,
+    ] {
+        let (outcome, found) = control(q);
+        assert_eq!(outcome, Outcome::Ready, "{q}");
+        assert!(found.is_empty(), "{q}: {found:?}");
     }
 }
 #[test]

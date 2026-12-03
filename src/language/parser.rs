@@ -223,6 +223,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         last_or: false,
         line_comments: Vec::new(),
         comparisons: Vec::new(),
+        strings: Vec::new(),
     };
     let result = p.pipeline()?;
     if pipeline_depth(&result) > MAX_DEPTH {
@@ -251,6 +252,15 @@ struct Parser<'a> {
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
+    /// Quoted strings of the stage being parsed, along the committed parse.
+    strings: Vec<QuotedString>,
+}
+
+/// A double-quoted token: its byte range including the quotes, and whether it is the
+/// regular expression argument of a function.
+struct QuotedString {
+    range: Range<usize>,
+    regex: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -318,16 +328,19 @@ impl Parser<'_> {
         self.pos = pos;
         self.line_comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
+        self.strings.retain(|string| string.range.start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.line_comments.len();
         let saved_comparisons = self.comparisons.len();
+        let saved_strings = self.strings.len();
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.line_comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
+        self.strings.truncate(saved_strings);
         out
     }
     fn space(&mut self) {
@@ -395,13 +408,18 @@ impl Parser<'_> {
         while let Some(c) = self.rest().chars().next() {
             self.pos += c.len_utf8();
             if c == '"' && !escaped {
-                return decode_string(&self.input[start..self.pos]).map_err(|_| Failure {
+                let text = decode_string(&self.input[start..self.pos]).map_err(|_| Failure {
                     diagnostic: Diagnostic::error(
                         "CQL_STRING_ESCAPE",
                         "Invalid hexadecimal string escape; use four or eight hexadecimal digits.",
                     ),
                     unsupported: false,
+                })?;
+                self.strings.push(QuotedString {
+                    range: start..self.pos,
+                    regex: false,
                 });
+                return Ok(text);
             }
             if c == '\n' || c == '\r' {
                 return self.fail("A quoted CQL string cannot span lines.", false);
@@ -498,7 +516,19 @@ impl Parser<'_> {
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
+                let earlier_strings = p.strings.len();
                 let step = p.step()?;
+                for string in p.strings.split_off(earlier_strings) {
+                    let raw = &p.input[string.range.start + 1..string.range.end - 1];
+                    if let Some(message) = control_escape_advice(raw, string.regex) {
+                        p.advisories.push(Advisory {
+                            code: "CQL_STRING_ESCAPE_CONTROL",
+                            message,
+                            informational: false,
+                            range: Some(string.range),
+                        });
+                    }
+                }
                 p.bare_text_terms = enclosing_text;
                 advisories.extend(
                     std::mem::replace(&mut p.advisories, enclosing)
@@ -1165,23 +1195,24 @@ impl Parser<'_> {
                     } else {
                         p.rewind(before);
                     }
-                    let context = spec.map_or(ExpressionContext::Value, |spec| {
-                        let arg = argname.as_deref().or_else(|| {
+                    let parameter = spec.and_then(|spec| {
+                        argname.as_deref().or_else(|| {
                             spec.positional
                                 .get(positional)
                                 .copied()
                                 .or_else(|| (spec.name == "select").then_some("fields"))
-                        });
-                        match arg {
-                            Some(arg) if spec.argument_kind(arg) == Some("g") => {
-                                ExpressionContext::Aggregate
-                            }
-                            Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
-                                ExpressionContext::Field
-                            }
-                            _ => ExpressionContext::Value,
-                        }
+                        })
                     });
+                    let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
+                        Some(arg) if spec.argument_kind(arg) == Some("g") => {
+                            ExpressionContext::Aggregate
+                        }
+                        Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
+                            ExpressionContext::Field
+                        }
+                        _ => ExpressionContext::Value,
+                    });
+                    let value_start = p.pos;
                     let mut value = if name.eq_ignore_ascii_case("defineTable")
                         && argname.as_deref() == Some("include")
                         && p.eat("*")
@@ -1209,6 +1240,18 @@ impl Parser<'_> {
                         for value in values {
                             coerce_quoted_number(value);
                         }
+                    }
+                    // Only a string that is itself the argument denotes the regular expression.
+                    if matches!(value, Value::String(_))
+                        && spec.zip(parameter).is_some_and(|(spec, parameter)| {
+                            spec.argument_kind(parameter) == Some("r")
+                        })
+                        && let Some(string) = p
+                            .strings
+                            .last_mut()
+                            .filter(|string| string.range.start >= value_start)
+                    {
+                        string.regex = true;
                     }
                     positional += usize::from(argname.is_none());
                     args.push(Arg {
@@ -1625,6 +1668,49 @@ fn decode_string(raw: &str) -> std::result::Result<String, ()> {
     serde_json::from_str(&json).map_err(|_| ())
 }
 
+/// The warning for the first control escape in the quoted text `raw` that probably stands for
+/// something else. A regular expression matches a decoded tab, newline, carriage return or
+/// form feed as it matches the escape, so a regex argument reports those only in a Windows
+/// path. A decoded `\b` is a backspace and never a word boundary.
+fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        if chars[i] != '\\' {
+            i += 1;
+            continue;
+        }
+        let escape = chars[i + 1];
+        if "tnrbf".contains(escape) {
+            let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
+                && (!regex
+                    || super::validate::is_drive_prefix(&chars, i)
+                    || super::validate::is_path_segment_prefix(&chars, i));
+            if path {
+                let name = match escape {
+                    't' => "tab",
+                    'n' => "newline",
+                    'r' => "carriage return",
+                    'b' => "backspace",
+                    _ => "form feed",
+                };
+                let backslash = if regex { r"\\\\" } else { r"\\" };
+                return Some(format!(
+                    "The escape is a {name} control character and will not match a literal backslash; write {backslash} for a backslash."
+                ));
+            }
+            if regex && escape == 'b' {
+                return Some(
+                    r"In a quoted string \b is a backspace character, not a regex word boundary; write \\b for a word boundary."
+                        .into(),
+                );
+            }
+        }
+        i += 2;
+    }
+    None
+}
+
 pub(super) fn lexical_diagnostics(input: &str) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let chars: Vec<char> = input.chars().collect();
@@ -1646,20 +1732,6 @@ pub(super) fn lexical_diagnostics(input: &str) -> Vec<Diagnostic> {
             i += 1;
             while i < chars.len() && chars[i] != delimiter {
                 if chars[i] == '\\' {
-                    if delimiter == '"'
-                        && let Some(escape) = chars.get(i + 1)
-                        && "tnrbf".contains(*escape)
-                        && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
-                    {
-                        let name = match escape {
-                            't' => "tab",
-                            'n' => "newline",
-                            'r' => "carriage return",
-                            'b' => "backspace",
-                            _ => "form feed",
-                        };
-                        out.push(Diagnostic::warning("CQL_STRING_ESCAPE_CONTROL", format!("The escape is a {name} control character and will not match a literal backslash; write \\\\ for a backslash.")));
-                    }
                     i += 1;
                 }
                 i += 1;
@@ -1708,6 +1780,24 @@ mod tests {
         assert!(parse("groupBy(").is_err());
         assert!(parse("count() garbage").is_err());
         assert!(parse("x=/[a-z]+/i | count()").is_ok());
+    }
+    #[test]
+    fn control_escape_advice_follows_the_committed_parse() {
+        let advice = |q: &str| {
+            parse(q)
+                .unwrap()
+                .advisories
+                .iter()
+                .filter(|(_, advice)| advice.code == "CQL_STRING_ESCAPE_CONTROL")
+                .count()
+        };
+        // An unnamed argument is first read as a possible argument name, then as a value.
+        assert_eq!(advice(r#"regex("a\tb")"#), 0);
+        assert_eq!(advice(r#"format("a\tb")"#), 1);
+        assert_eq!(advice(r#"in(p, values=["C:\temp"])"#), 1);
+        assert_eq!(advice(r#"regex(?{re="a\tb"})"#), 0);
+        // A string inside another expression is not itself the regular expression.
+        assert_eq!(advice(r#"regex(lower("a\tb"))"#), 1);
     }
     #[test]
     fn nested_queries_and_links() {

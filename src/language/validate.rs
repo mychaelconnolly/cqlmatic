@@ -5674,7 +5674,7 @@ fn call_fields_proven_present(call: &Call) -> BTreeSet<String> {
     }
 }
 
-fn is_drive_prefix(chars: &[char], slash_idx: usize) -> bool {
+pub(super) fn is_drive_prefix(chars: &[char], slash_idx: usize) -> bool {
     if slash_idx < 2 || chars[slash_idx - 1] != ':' {
         return false;
     }
@@ -5715,7 +5715,7 @@ fn is_drive_prefix(chars: &[char], slash_idx: usize) -> bool {
     false
 }
 
-fn is_path_segment_prefix(chars: &[char], slash_idx: usize) -> bool {
+pub(super) fn is_path_segment_prefix(chars: &[char], slash_idx: usize) -> bool {
     let mut j = slash_idx;
     let mut has_alnum = false;
     while j > 0 {
