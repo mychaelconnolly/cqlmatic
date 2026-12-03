@@ -190,6 +190,7 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "head(10) | case { kind=a | split(items); * } | sort(score) | count()",
         "head(10) | partition(function={head(10) | split(items)}, condition=test(value > 0)) | sort(_index) | count()",
         "top(k, limit=200, rest=true) | sort(k) | count()",
+        "stats(function=head(250)) | sort(@timestamp) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
@@ -236,6 +237,9 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "head(10) | sort(score, limit=max) | table([score]) | count()",
         "top(k, limit=200, rest=false) | sort(k) | count()",
         "top(k, limit=200) | sort(k) | count()",
+        "stats(function=head(10)) | sort(@timestamp) | count()",
+        "stats(head(10)) | sort(@timestamp) | count()",
+        "stats() | sort(_count) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");

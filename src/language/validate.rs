@@ -3810,6 +3810,10 @@ fn row_bound(steps: &[Step], mut bound: Option<u64>) -> Option<u64> {
                             .zip(per_group)
                             .map(|(groups, rows)| groups.saturating_mul(rows))
                     }
+                    "stats" => match args.get("function") {
+                        None => Some(1),
+                        Some(value) => aggregate_row_bound(value, bound),
+                    },
                     "createEvents" => match args.get("rawstring")? {
                         Value::Array(rows) => u64::try_from(rows.len()).ok(),
                         _ => Some(1),
