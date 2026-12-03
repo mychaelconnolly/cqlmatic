@@ -131,13 +131,26 @@ fn attached_filter_text_warnings() {
 }
 
 #[test]
-fn qualified_field_exists_text_warning() {
-    let query = "source=demo | user.name exists";
+fn field_exists_text_warning_requires_two_adjacent_bare_terms() {
+    let query = "#repo=alpha_repo #event_simpleName=Logon\n  user.name ExIsTs | count()";
     let exists = &["CQL_FIELD_EXISTS_TEXT"];
     assert_check_warnings(
         "field-exists-text",
         &[
             (query, exists),
+            (
+                "#repo=alpha_repo #event_simpleName=Logon UserName exists",
+                exists,
+            ),
+            (
+                "#repo=alpha_repo /* scope */ userId exists kind=logon",
+                exists,
+            ),
+            ("true not quiet FileName exists", exists),
+            ("(one OR two) UserName exists", exists),
+            ("UserName exists", exists),
+            ("#tag exists", exists),
+            ("user_name exists", exists),
             (
                 "| user.name exists",
                 &["CQL_EMPTY_STAGE", "CQL_FIELD_EXISTS_TEXT"],
@@ -148,6 +161,8 @@ fn qualified_field_exists_text_warning() {
             ),
             ("source=demo | user.name=*", &[]),
             ("file exists", &[]),
+            ("Error exists", &[]),
+            ("ERROR exists", &[]),
             (r#""user.name" exists"#, &[]),
             (r#"user.name "exists""#, &[]),
             ("user.name AND exists", &[]),
@@ -155,18 +170,37 @@ fn qualified_field_exists_text_warning() {
             ("user.name=exists", &[]),
             ("exists", &[]),
             ("(user.name) exists", &[]),
+            ("(user.name exists)", &[]),
+            ("UserName exists OR x", &[]),
+            ("UserName OR x exists", &[]),
+            ("not UserName exists", &[]),
+            ("user.name kind=logon exists", &[]),
+            ("user.name /* separator */ exists", &[]),
+            ("user.name // separator\nexists", &[]),
+            (r#"user.name exists "extra""#, &[]),
+            ("user.name | exists", &[]),
             ("?{field=user.name} exists", &[]),
             ("user..name exists", &[]),
         ],
     );
     let result = check(query);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_FIELD_EXISTS_TEXT" && d.message.contains("user.name=*")),
-        "{result:?}"
-    );
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_FIELD_EXISTS_TEXT")
+        .unwrap();
+    assert!(diagnostic.message.contains("user.name=*"));
+    let span = diagnostic.span.as_ref().unwrap();
+    assert_eq!(&query[span.start..span.end], "user.name ExIsTs");
+    assert_eq!((span.line, span.column), (2, 3));
+
+    let result = check(r#"in(kind, values=["logon"]) AND UserName exists"#);
+    for code in ["CQL_FUNCTION_FILTER_COMPOSITION", "CQL_FIELD_EXISTS_TEXT"] {
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{result:?}"
+        );
+    }
 }
 
 #[test]
@@ -181,7 +215,10 @@ fn bare_field_name_comparison_warning() {
             ),
             ("b := 1 | a = b", literal),
             ("b := 1 | a != b", literal),
-            (r#"#repo=x | regex("(?<b>x)") | a = b"#, literal),
+            (
+                r#"#repo=x | regex("(?<b>x)") | a = b"#,
+                &["CQL_REGEX_STRICT_DEFAULT", "CQL_FIELD_COMPARE_LITERAL"],
+            ),
             (
                 "#repo=x | groupBy(a, function=count(as=n)) | a = n",
                 literal,
@@ -283,7 +320,11 @@ fn bare_field_name_comparison_warning() {
 
 #[test]
 fn post_aggregate_text_keeps_the_free_text_error() {
-    for query in ["count() | SELECT * FROM demo", "count() | user.name exists"] {
+    for query in [
+        "count() | SELECT * FROM demo",
+        "count() | user.name exists",
+        "count() | UserName exists",
+    ] {
         let result = check(query);
         assert!(result.diagnostics.iter().any(|d| d.code == "CQL_FREE_TEXT_AFTER_AGGREGATE" && d.severity == Severity::Error), "{query}: {result:?}");
         assert!(
@@ -317,6 +358,84 @@ fn rows(accepted: &[&str], rejected: &[&str]) {
         assert_eq!(r.validation.status, Acceptance::Rejected, "{q}: {r:?}");
     }
 }
+
+#[test]
+fn colon_field_names_require_double_quotes() {
+    for (query, name) in [
+        ("Vendor.request.aws:s3:arn=*", "Vendor.request.aws:s3:arn"),
+        ("a:b != 1", "a:b"),
+        ("a:b < 1", "a:b"),
+        ("a:b <= 1", "a:b"),
+        ("a:b > 1", "a:b"),
+        ("a:b >= 1", "a:b"),
+        (r#"a:b like "x*""#, "a:b"),
+        (r#"x=1 | case { a:b like "x*" | y:=1; * }"#, "a:b"),
+        ("#repo=alpha_repo a:b=*", "a:b"),
+        (r#"in(kind, values=["logon"]) AND a:b=1"#, "a:b"),
+        ("a:b := 1", "a:b"),
+        (r#"a:b =~ regex("x")"#, "a:b"),
+        ("a:b <=> q.x", "a:b"),
+        ("a:b match { * => true }", "a:b"),
+        ("groupBy(a:b)", "a:b"),
+        ("select([a:b])", "a:b"),
+        ("select(x, a:b)", "a:b"),
+        ("count(field=a:b)", "a:b"),
+        ("eval( /* target */ a:b=1)", "a:b"),
+        ("[a:b := count()]", "a:b"),
+        ("groupBy(x, function=[a:b := count()])", "a:b"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert_eq!(result.validation.status, Acceptance::Rejected, "{query}");
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_FIELD_NAME_COLON")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        assert_eq!(diagnostic.severity, Severity::Error, "{query}");
+        assert!(
+            diagnostic.message.contains(&format!("\"{name}\"")),
+            "{query}"
+        );
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], name, "{query}");
+    }
+    rows(
+        &[
+            r#""Vendor.request.aws:s3:arn"=*"#,
+            r#""a:b" like "x*""#,
+            r#"x=1 | case { "a:b" like "x*" | y:=1; * }"#,
+            r#""a:b" := 1"#,
+            r#""a:b" =~ regex("x")"#,
+            r#""a:b" match { * => true }"#,
+            r#"groupBy("a:b")"#,
+            r#"select(["a:b"])"#,
+            r#"count(field="a:b")"#,
+            r#"eval( /* target */ "a:b"=1)"#,
+            r#"["a:b" := count()]"#,
+            r#"text:contains (string=a, substring="b")"#,
+            "x := math:mod(value, divisor=3)",
+            "correlate(q:{x=1}, r:{x=2 | x <=> q.x}, within=5m)",
+            "x := 1",
+            "ip=fe80::1",
+            "time=10:00",
+            "error:timeout",
+            "fe80::1",
+            "regex(error:timeout)",
+            "in(kind, values=[error:timeout])",
+        ],
+        &[],
+    );
+    let parameter = check("count(field=?param)");
+    assert_eq!(parameter.validation.status, Acceptance::Unknown);
+    assert!(
+        parameter
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_PARAMETER")
+    );
+}
+
 #[test]
 fn empty_stages() {
     rows(

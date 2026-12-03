@@ -77,6 +77,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | sort(score, limit=3)",
     ),
     (
+        "CQL_DEFAULT_ROW_LIMIT",
+        "kind=a | sort(score) | count()",
+        "kind=a | sort(score, limit=max) | count()",
+    ),
+    (
         "CQL_TAIL_WITHOUT_TIMESTAMP",
         "kind=a | select([user]) | tail(5)",
         "kind=a | select([user, @timestamp]) | tail(5)",
@@ -88,8 +93,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_MATCH_NROWS",
-        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at]) | test(seen_at >= @timestamp)"#,
-        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], nrows=10) | test(seen_at >= @timestamp)"#,
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], strict=true) | test(seen_at >= @timestamp)"#,
+        r#"defineTable(name="events_b", query={kind=b | seen_at := @timestamp}, include=[key, seen_at]) | kind=a | match(table="events_b", field=key, column=key, include=[seen_at], strict=true, nrows=10) | test(seen_at >= @timestamp)"#,
     ),
     (
         "CQL_CORRELATION_SEQUENCE_BY",
@@ -134,8 +139,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_FIELD_EXISTS_TEXT",
-        "source=demo | user.name exists",
-        "source=demo | user.name=*",
+        "#repo=alpha_repo #event_simpleName=Logon UserName exists",
+        "#repo=alpha_repo #event_simpleName=Logon UserName=*",
     ),
     (
         "CQL_FIELD_COMPARE_LITERAL",

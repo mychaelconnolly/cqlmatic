@@ -1,6 +1,8 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
 use super::ast::*;
+use crate::catalog::ArgumentRole;
 use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
+use std::ops::Range;
 
 #[derive(Debug)]
 pub struct Failure {
@@ -49,6 +51,18 @@ fn simple_identifier(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
+}
+
+fn field_like_identifier(text: &str) -> bool {
+    if let Some(tag) = text.strip_prefix('#') {
+        return simple_identifier(tag);
+    }
+    simple_identifier(text)
+        && (text.contains(['.', '_'])
+            || text
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase()))
 }
 
 fn bare_pattern_delimiter(c: char) -> bool {
@@ -182,7 +196,10 @@ fn parse_all(input: &str) -> Result<Parsed> {
     parse_pipeline(input, false).or_else(|failure| {
         if failure.unsupported {
             parse_pipeline(input, true).map_err(|alternative| {
-                if alternative.diagnostic.code == "CQL_QUOTE" {
+                if matches!(
+                    alternative.diagnostic.code.as_str(),
+                    "CQL_QUOTE" | "CQL_FIELD_NAME_COLON"
+                ) {
                     alternative
                 } else {
                     failure
@@ -202,6 +219,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         nodes: 0,
         function_composition,
         advisories: vec![],
+        bare_text_terms: vec![],
         last_or: false,
         line_comments: Vec::new(),
         comparisons: Vec::new(),
@@ -228,11 +246,20 @@ struct Parser<'a> {
     nodes: usize,
     function_composition: bool,
     advisories: Vec<Advisory>,
+    bare_text_terms: Vec<Range<usize>>,
     last_or: bool,
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
 }
+
+#[derive(Clone, Copy)]
+enum ExpressionContext {
+    Field,
+    Value,
+    Aggregate,
+}
+
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
         let end = self.input[self.pos..]
@@ -429,7 +456,25 @@ impl Parser<'_> {
             Ok(self.input[start..self.pos].into())
         }
     }
+    fn check_field_name(&self, start: usize, field: &str) -> Result<()> {
+        if !self.input[start..].starts_with('"') && field.contains(':') {
+            let mut diagnostic = Diagnostic::error(
+                "CQL_FIELD_NAME_COLON",
+                format!(
+                    "Unquoted field name '{field}' contains ':'. Use {} to quote the field name.",
+                    quote(field)
+                ),
+            );
+            diagnostic.span = Some(Box::new(span(self.input, start, start + field.len())));
+            return Err(Failure {
+                diagnostic,
+                unsupported: false,
+            });
+        }
+        Ok(())
+    }
     fn check_assignment_target(&mut self, start: usize, field: &str) -> Result<()> {
+        self.check_field_name(start, field)?;
         if !self.input[start..].starts_with('"') && reserved_field_prefix(field) {
             self.rewind(start);
             return self.fail(
@@ -452,7 +497,9 @@ impl Parser<'_> {
             }
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
+                let enclosing_text = std::mem::take(&mut p.bare_text_terms);
                 let step = p.step()?;
+                p.bare_text_terms = enclosing_text;
                 advisories.extend(
                     std::mem::replace(&mut p.advisories, enclosing)
                         .into_iter()
@@ -500,11 +547,15 @@ impl Parser<'_> {
                 });
             }
             if self.eat("=~") {
+                self.check_field_name(start, &name)?;
                 let negated = self.eat("!");
                 self.space();
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
+                if c.name.eq_ignore_ascii_case("regex") {
+                    c.field_binding = Some(c.args.len());
+                }
                 c.args.push(Arg {
                     name: Some("field".into()),
                     value: Value::String(name),
@@ -516,6 +567,7 @@ impl Parser<'_> {
                 });
             }
             if self.eat("<=>") {
+                self.check_field_name(start, &name)?;
                 if self.rest().trim_start().starts_with('"') {
                     return self.fail(
                         "Quoted link targets are not qualified field references.",
@@ -529,6 +581,7 @@ impl Parser<'_> {
                 });
             }
             if self.keyword("match") && self.eat("{") {
+                self.check_field_name(start, &name)?;
                 let mut arms = Vec::new();
                 loop {
                     self.space();
@@ -562,8 +615,10 @@ impl Parser<'_> {
                 self.rewind(end);
                 if composition {
                     return self.nested(|p| {
-                        let first = p.or_tail(Filter::Call(call))?;
-                        Ok(Step::Filter(p.and_tail(first)?))
+                        let first = p.or_tail(Filter::Call(call), p.bare_text_terms.len())?;
+                        let filter = p.and_tail(first)?;
+                        p.advise_field_exists_text(&filter);
+                        Ok(Step::Filter(filter))
                     });
                 }
                 return Ok(Step::Call(call));
@@ -599,23 +654,9 @@ impl Parser<'_> {
                 "This stage looks like SQL SELECT ... FROM. CQL searches those words as text. Choose the source in the search target or with a CQL source filter, write field comparisons directly, and use select(...) to project fields.",
                 false,
             );
-        } else if let Filter::And(terms) = &filter
-            && let [
-                Filter::Text(Pattern::Text(field)),
-                Filter::Text(Pattern::Text(exists)),
-            ] = terms.as_slice()
-            && field.contains('.')
-            && simple_identifier(field)
-            && exists.eq_ignore_ascii_case("exists")
-            && let Some(end) = self.bare_prefix_end(first, &[field, exists])
-            && self.trivia_ends_stage(end)
+        } else if !self.advise_field_exists_text(&filter)
+            && matches!(&filter, Filter::Text(_) | Filter::And(_) | Filter::Or(_))
         {
-            self.advise(
-                "CQL_FIELD_EXISTS_TEXT",
-                format!("This searches two text terms. To require the field, write {field}=*."),
-                false,
-            );
-        } else if matches!(&filter, Filter::Text(_) | Filter::And(_) | Filter::Or(_)) {
             let mut head = &filter;
             while let Filter::And(xs) | Filter::Or(xs) = head {
                 head = &xs[0];
@@ -641,6 +682,33 @@ impl Parser<'_> {
             }
         }
         Ok(Step::Filter(filter))
+    }
+    fn advise_field_exists_text(&mut self, filter: &Filter) -> bool {
+        let (Filter::And(terms), [field, exists]) = (filter, self.bare_text_terms.as_slice())
+        else {
+            return false;
+        };
+        let name = &self.input[field.clone()];
+        let gap = &self.input[field.end..exists.start];
+        if !gap.starts_with(char::is_whitespace)
+            || !gap.chars().all(char::is_whitespace)
+            || !self.input[exists.clone()].eq_ignore_ascii_case("exists")
+            || !field_like_identifier(name)
+            || terms
+                .iter()
+                .filter(|term| matches!(term, Filter::Text(Pattern::Text(_))))
+                .count()
+                != 2
+        {
+            return false;
+        }
+        self.advisories.push(Advisory {
+            code: "CQL_FIELD_EXISTS_TEXT",
+            message: format!("This searches two text terms. To require the field, write {name}=*."),
+            informational: false,
+            range: Some(field.start..exists.end),
+        });
+        true
     }
     fn looks_like_sql(&mut self, start: usize, filter: &Filter) -> bool {
         let Filter::And(terms) = filter else {
@@ -718,6 +786,7 @@ impl Parser<'_> {
             code,
             message: message.into(),
             informational,
+            range: None,
         });
     }
     fn and(&mut self) -> Result<Filter> {
@@ -751,15 +820,19 @@ impl Parser<'_> {
         Ok(filter)
     }
     fn or(&mut self) -> Result<Filter> {
+        let bare_terms_before = self.bare_text_terms.len();
         let first = self.primary_filter()?;
-        self.or_tail(first)
+        self.or_tail(first, bare_terms_before)
     }
-    fn or_tail(&mut self, first: Filter) -> Result<Filter> {
+    fn or_tail(&mut self, first: Filter, bare_terms_before: usize) -> Result<Filter> {
         let mut xs = vec![first];
         while self.keyword("OR") {
             xs.push(self.primary_filter()?);
         }
         self.last_or = xs.len() > 1;
+        if self.last_or {
+            self.bare_text_terms.truncate(bare_terms_before);
+        }
         Ok(if xs.len() == 1 {
             xs.remove(0)
         } else {
@@ -768,16 +841,20 @@ impl Parser<'_> {
     }
     fn primary_filter(&mut self) -> Result<Filter> {
         self.nested(|p| {
+            let bare_terms_before = p.bare_text_terms.len();
             let word_negation = p.keyword("NOT");
             if word_negation || p.eat("!") {
                 if word_negation && p.ending() {
                     return Err(Failure { diagnostic: Diagnostic::error("CQL_RESERVED_WORD", "'not' is reserved; supply a filter to negate, or quote it to search for text."), unsupported: false });
                 }
-                return Ok(Filter::Not(Box::new(p.primary_filter()?)));
+                let filter = p.primary_filter()?;
+                p.bare_text_terms.truncate(bare_terms_before);
+                return Ok(Filter::Not(Box::new(filter)));
             }
             if p.eat("(") {
                 let f = p.and()?;
                 p.expect(")")?;
+                p.bare_text_terms.truncate(bare_terms_before);
                 if f.has_call() {
                     return p.fail("Filter functions cannot be parenthesized as Boolean expressions; use a pipeline stage.", false);
                 }
@@ -791,6 +868,7 @@ impl Parser<'_> {
                 }
                 for op in ["!=", ">=", "<=", "=", ">", "<"] {
                     if p.eat(op) {
+                        p.check_field_name(start, &name)?;
                         p.space();
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name)?;
@@ -822,6 +900,7 @@ impl Parser<'_> {
                     }
                 }
                 if p.keyword("like") {
+                    p.check_field_name(start, &name)?;
                     let value = p.comparison_pattern(&name)?;
                     p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
@@ -847,6 +926,11 @@ impl Parser<'_> {
             }
             if !quoted && pattern == Pattern::Text("&&".into()) {
                 p.advise("CQL_OPERATOR_TEXT", "&& is searched as text; use and or a space between the terms.", false);
+            }
+            if !quoted && let Pattern::Text(word) = &pattern
+                && word != "*" && p.input[start..p.pos] == *word
+            {
+                p.bare_text_terms.push(start..p.pos);
             }
             Ok(Filter::Text(if !quoted && matches!(&pattern, Pattern::Text(text) if text == "*") {
                 Pattern::Any
@@ -1065,6 +1149,7 @@ impl Parser<'_> {
             if !p.eat(")") {
                 let spec = crate::catalog::function(&name);
                 loop {
+                    p.space();
                     let before = p.pos;
                     let mut argname = None;
                     if let Ok(s) = p.identifier() {
@@ -1072,6 +1157,9 @@ impl Parser<'_> {
                             if p.rest().starts_with('=') {
                                 p.rewind(before);
                             } else {
+                                if spec.is_some_and(|spec| spec.name == "eval") {
+                                    p.check_field_name(before, &s)?;
+                                }
                                 argname = Some(s);
                             }
                         } else {
@@ -1080,11 +1168,22 @@ impl Parser<'_> {
                     } else {
                         p.rewind(before);
                     }
-                    let aggregate_argument = spec.is_some_and(|spec| {
-                        argname
-                            .as_deref()
-                            .or_else(|| spec.positional.get(positional).copied())
-                            .is_some_and(|arg| spec.argument_kind(arg) == Some("g"))
+                    let context = spec.map_or(ExpressionContext::Value, |spec| {
+                        let arg = argname.as_deref().or_else(|| {
+                            spec.positional
+                                .get(positional)
+                                .copied()
+                                .or_else(|| (spec.name == "select").then_some("fields"))
+                        });
+                        match arg {
+                            Some(arg) if spec.argument_kind(arg) == Some("g") => {
+                                ExpressionContext::Aggregate
+                            }
+                            Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
+                                ExpressionContext::Field
+                            }
+                            _ => ExpressionContext::Value,
+                        }
                     });
                     let mut value = if name.eq_ignore_ascii_case("defineTable")
                         && argname.as_deref() == Some("include")
@@ -1097,10 +1196,10 @@ impl Parser<'_> {
                         if let Some(pattern) = p.bare_glob() {
                             Value::String(pattern)
                         } else {
-                            p.expression(0)?
+                            p.expression_in_context(0, context)?
                         }
                     } else {
-                        p.expression_with_aggregate_aliases(0, aggregate_argument)?
+                        p.expression_in_context(0, context)?
                     };
                     if name.eq_ignore_ascii_case("sample")
                         && matches!(argname.as_deref(), None | Some("percentage"))
@@ -1136,6 +1235,7 @@ impl Parser<'_> {
                 args,
                 start,
                 end: p.pos,
+                field_binding: None,
             })
         })
     }
@@ -1239,7 +1339,12 @@ impl Parser<'_> {
                 }
                 Value::Array(fields)
             } else {
-                self.expression(0)?
+                let context = if name == "include" {
+                    ExpressionContext::Field
+                } else {
+                    ExpressionContext::Value
+                };
+                self.expression_in_context(0, context)?
             };
             attributes.push(Arg {
                 name: Some(name.into()),
@@ -1277,13 +1382,13 @@ impl Parser<'_> {
         self.expression(0)
     }
     fn expression(&mut self, min: u8) -> Result<Value> {
-        self.expression_with_aggregate_aliases(min, false)
+        self.expression_in_context(min, ExpressionContext::Field)
     }
-    fn expression_with_aggregate_aliases(
-        &mut self,
-        min: u8,
-        aggregate_argument: bool,
-    ) -> Result<Value> {
+    fn expression_in_context(&mut self, min: u8, context: ExpressionContext) -> Result<Value> {
+        let inner_context = match context {
+            ExpressionContext::Aggregate => ExpressionContext::Value,
+            _ => context,
+        };
         self.nested(|p| {
             p.saved_call()?;
             if p.pos == p.input.len() || p.rest().starts_with([',', ')', ']', '}', ';', '|']) {
@@ -1292,30 +1397,30 @@ impl Parser<'_> {
             let mut left = if p.eat("!") {
                 Value::Unary {
                     op: "!".into(),
-                    value: Box::new(p.expression(9)?),
+                    value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
             } else if p.eat("-") {
                 Value::Unary {
                     op: "-".into(),
-                    value: Box::new(p.expression(9)?),
+                    value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
             } else if p.eat("+") {
                 Value::Unary {
                     op: "+".into(),
-                    value: Box::new(p.expression(9)?),
+                    value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
             } else if p.eat("(") {
-                let v = p.expression(0)?;
+                let v = p.expression_in_context(0, inner_context)?;
                 p.expect(")")?;
                 v
             } else if p.eat("[") {
                 let mut xs = Vec::new();
                 if !p.eat("]") {
                     loop {
-                        xs.push(if aggregate_argument {
+                        xs.push(if matches!(context, ExpressionContext::Aggregate) {
                             p.aggregate_list_item()?
                         } else {
-                            p.expression(0)?
+                            p.expression_in_context(0, inner_context)?
                         });
                         if p.eat("]") {
                             break;
@@ -1338,7 +1443,7 @@ impl Parser<'_> {
                 if p.eat("{") {
                     p.identifier()?;
                     p.expect("=")?;
-                    let value = p.expression(0)?;
+                    let value = p.expression_in_context(0, inner_context)?;
                     p.expect("}")?;
                     value
                 } else {
@@ -1350,7 +1455,7 @@ impl Parser<'_> {
                 p.space();
                 let before = p.pos;
                 let word = p.unquoted_identifier()?;
-                if aggregate_argument && p.eat(":=") {
+                if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
                     p.expect("{")?;
@@ -1368,6 +1473,9 @@ impl Parser<'_> {
                 } else if word.parse::<serde_json::Number>().is_ok() {
                     Value::Number(word)
                 } else {
+                    if matches!(context, ExpressionContext::Field) {
+                        p.check_field_name(before, &word)?;
+                    }
                     Value::Word(word)
                 }
             };
@@ -1400,7 +1508,7 @@ impl Parser<'_> {
                     break;
                 };
                 p.pos += op.len();
-                let right = p.expression(prec + 1)?;
+                let right = p.expression_in_context(prec + 1, inner_context)?;
                 if p.depth + 1 + value_depth(&left).max(value_depth(&right)) > MAX_DEPTH {
                     return p.fail("CQL nesting or node budget exceeded.", true);
                 }

@@ -159,7 +159,7 @@ fn group_by_limit_is_informational_for_every_limit() {
         ),
         (
             "groupBy([user], function=count())",
-            "groupBy can discard groups",
+            "groupBy without limit defaults to 20,000 groups",
         ),
         (
             "groupBy([user], function=count(), limit=100)",
@@ -332,7 +332,7 @@ fn nested_calls_keep_accuracy_requirements_and_ordering_expires() {
         "groupBy(user)",
         "stats([collect([user],multival=false)])",
     ] {
-        let q = format!("sort(user,type=string) | {aggregate} | neighbor(user)");
+        let q = format!("sort(user,type=string,limit=max) | {aggregate} | neighbor(user)");
         let r = check(&q, false);
         assert_eq!(r.outcome, Outcome::Ready, "{q}");
         assert!(
@@ -341,7 +341,7 @@ fn nested_calls_keep_accuracy_requirements_and_ordering_expires() {
                 .any(|d| d.code == "CQL_NEIGHBOR_UNORDERED")
         );
         let q = format!(
-            "sort(user,type=string) | {aggregate} | sort(user,type=string) | neighbor(user)"
+            "sort(user,type=string,limit=max) | {aggregate} | sort(user,type=string,limit=max) | neighbor(user)"
         );
         assert_eq!(check(&q, false).outcome, Outcome::Ready, "{q}");
     }
@@ -391,6 +391,59 @@ fn nested_calls_keep_accuracy_requirements_and_ordering_expires() {
         let r = app::generate(req, None);
         assert_eq!(r.outcome, expected);
         assert!(r.diagnostics.iter().any(|d| d.code == code));
+    }
+}
+
+#[test]
+fn neighbor_inside_an_aggregate_needs_a_preceding_aggregate() {
+    for query in [
+        "#repo=alpha | groupBy([aid], function=neighbor(FileName, prefix=prev)) | count()",
+        "#repo=alpha | stats(function=neighbor(FileName))",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_NEIGHBOR_ORDER" && d.severity == Severity::Error),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "#repo=alpha | head(10) | groupBy([aid], function=neighbor(FileName))",
+        "#repo=alpha | groupBy([aid], function=session(maxpause=15m))",
+        "#repo=alpha | groupBy([aid], function=series(FileName, maxpause=5m))",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn neighbor_after_an_unordered_aggregate_warns_once_in_every_spelling() {
+    for query in [
+        "groupBy(k) | neighbor(_count)",
+        "groupBy(k) | groupBy(k, function=neighbor(_count))",
+        "groupBy(k) | groupBy(k, function={neighbor(_count)})",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "CQL_NEIGHBOR_UNORDERED")
+                .count(),
+            1,
+            "{query}: {:?}",
+            result.diagnostics
+        );
     }
 }
 

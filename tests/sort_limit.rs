@@ -156,7 +156,6 @@ fn check_leaves_other_row_caps_quiet() {
         "head(3)",
         "sort(score, limit=3)",
         "sort(score) | tail(3)",
-        "sort(score) | score > 0 | head(3)",
         "sort(score, limit=1) | head(3)",
         "sort(score, limit=3) | head(3)",
         "sort(score, limit=2) | head(limit=3)",
@@ -171,4 +170,196 @@ fn check_leaves_other_row_caps_quiet() {
             result.diagnostics
         );
     }
+}
+
+fn default_row_limit(result: &Analysis) -> Option<&Severity> {
+    result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_DEFAULT_ROW_LIMIT")
+        .map(|d| &d.severity)
+}
+
+fn created_events(rows: usize) -> String {
+    let rows = (0..rows)
+        .map(|i| format!("\"a={i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("createEvents([{rows}]) | sort(@rawstring) | count()")
+}
+
+#[test]
+fn check_blocks_a_default_row_limit_that_later_stages_consume() {
+    for query in [
+        "#repo=alpha | groupBy([aid], function=count(), limit=max) | sort(_count) | count()",
+        "#repo=alpha | table([aid]) | count()",
+        "sort(score) | score > 0 | head(3)",
+        "groupBy(k, function=head(3), limit=100) | sort(k) | count()",
+        "head(10) | case { kind=a | split(items); * } | sort(score) | count()",
+        "head(10) | partition(function={head(10) | split(items)}, condition=test(value > 0)) | sort(_index) | count()",
+        "top(k, limit=200, rest=true) | sort(k) | count()",
+        "stats(function=head(250)) | sort(@timestamp) | count()",
+        "stats([head(20), tail(20)]) | sort(@timestamp) | count()",
+        "stats([head(201), count()]) | sort(@timestamp) | count()",
+        "collect([user], multival=false, limit=250) | sort(user) | count()",
+        "collect([user], multival=false) | sort(user) | count()",
+        "head(300) | collect([user], multival=false) | sort(user) | count()",
+        "#repo=alpha | groupBy([aid]) | sort(_count) | count()",
+        "#repo=alpha | groupBy([aid], limit=201) | sort(_count) | count()",
+        "top(k, limit=201) | sort(k) | count()",
+        "head(201) | sort(x) | count()",
+        "fieldstats(limit=300) | sort(field) | count()",
+        "fieldstats(limit=201) | sort(field) | count()",
+        r#"readFile("hosts.csv", limit=300) | sort(host) | count()"#,
+        "selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
+        "head(300) | selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
+        "head(10) | split(items) | sort(score) | count()",
+        r#"head(10) | regex("(?<d>\\d)", field=x, repeat=true) | sort(d) | count()"#,
+        "#repo=alpha | join({kind=b}, field=[user], max=2) | sort(user) | count()",
+        r#"head(10) | match(file="hosts.csv", field=host, nrows=max) | sort(host) | count()"#,
+        "head(10) | kind match { a => split(items); * => * } | sort(score) | count()",
+        r#"array:reduceAll("a[]", var=x, function=groupBy([x], limit=max)) | sort(x) | count()"#,
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | table([aid], limit=max)",
+        "#repo=alpha | sort(score) | sort(other, limit=500)",
+        "#repo=alpha | sort(score) | select([score]) | head(3)",
+        "#repo=alpha | sort(score) | select([score]) | head(201)",
+        "#repo=alpha | sort(score) | select([score, @timestamp]) | tail(3)",
+        "#repo=alpha | sort(score) | x := 1 | count()",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([created_events(201)])
+    {
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Warning),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn check_notes_a_default_row_limit_on_the_final_stage() {
+    for query in [
+        "#repo=alpha | table([aid])",
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count)",
+        "#repo=alpha | sort(score) | select([score])",
+        "sort(score) | shown := rename(score)",
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | table([aid, _count])",
+        "#repo=alpha | table([aid]) | sort(aid)",
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | pct := _count * 100",
+        "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | shown := lower(aid)",
+        r#"#repo=alpha | groupBy([aid], limit=max) | sort(_count) | format("%s", field=[aid], as=label)"#,
+        "#repo=alpha | sort(score) | eval(y = score * 2)",
+        "#repo=alpha | sort(score) | sort(other)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.exit_code(true), 0, "{query}");
+    }
+}
+
+#[test]
+fn check_notes_a_default_row_limit_it_cannot_bound() {
+    for query in [
+        "bucket(span=1h) | sort(_bucket) | count()",
+        "timeChart(span=1h) | sort(_bucket) | count()",
+        "session(maxpause=15m) | sort(_count) | count()",
+        "head(10) | bucket(span=1h) | sort(_bucket) | count()",
+        "groupBy([status], limit=10) | transpose() | sort(status) | count()",
+        r#"readFile("hosts.csv") | sort(host) | count()"#,
+        "collect([user, host], multival=false, limit=10) | sort(user) | count()",
+        "head(200) | partition(condition=test(value > 0), function={head(1) | appendAggregation(count()) | head(2)}) | sort(@timestamp) | count()",
+        "head(200) | groupBy(k, function={head(1) | appendAggregation(count()) | head(2)}) | sort(k) | count()",
+        "head(150) | groupBy(k, function=[head(2), count()]) | sort(k) | count()",
+        "head(150) | join({kind=b}, field=[user], max=2) | sort(user) | count()",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result.diagnostics.iter().any(app::is_unanswered_blocking),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn check_leaves_explicit_limits_and_bounded_input_quiet() {
+    for query in [
+        "#repo=alpha | groupBy([aid], function=count(), limit=max) | sort(_count, limit=max) | count()",
+        "#repo=alpha | table([aid], limit=max) | count()",
+        "head(10) | sort(x) | count()",
+        "head(200) | sort(x) | count()",
+        "groupBy([aid], limit=50) | sort(_count) | count()",
+        "#repo=alpha | groupBy([aid], limit=200) | sort(_count) | count()",
+        "groupBy(k, function=head(3), limit=50) | sort(k) | count()",
+        "count() | sort(_count) | count()",
+        r#"createEvents(["a=1","a=2"]) | sort(@rawstring) | count()"#,
+        "#repo=alpha | groupBy([aid], function=sort(FileName)) | count()",
+        "head(10) | sort(score, limit=max) | table([score]) | count()",
+        "top(k, limit=200, rest=false) | sort(k) | count()",
+        "top(k, limit=200) | sort(k) | count()",
+        "top(k, limit=199, rest=true) | sort(k) | count()",
+        "stats(function=head(10)) | sort(@timestamp) | count()",
+        "stats(head(10)) | sort(@timestamp) | count()",
+        "stats() | sort(_count) | count()",
+        "stats([count(), head(200)]) | sort(@timestamp) | count()",
+        "stats([head(20), tail(10)]) | sort(@timestamp) | count()",
+        "head(10) | groupBy(k, function=head(250), limit=1) | sort(k) | count()",
+        "head(20) | groupBy(k, function=head(20)) | sort(k) | count()",
+        "head(200) | partition(condition=test(value > 0), function=head(5)) | sort(@timestamp) | count()",
+        "stats([head(10)]) | sort(@timestamp) | count()",
+        "stats([head(10), count()]) | sort(@timestamp) | count()",
+        "head(20) | groupBy(k, function=[head(20)]) | sort(k) | count()",
+        "collect([user], multival=false, limit=10) | sort(user) | count()",
+        "head(10) | collect([user], multival=false) | sort(user) | count()",
+        "array:reduceAll(\"a[]\", var=x, function=groupBy([x], limit=10)) | sort(x) | count()",
+        r#"array:reduceAll("a[]", var=x, function=count()) | sort(_count) | count()"#,
+        "readFile(\"hosts.csv\", limit=10) | sort(host) | count()",
+        r#"readFile("hosts.csv", limit=200) | sort(host) | count()"#,
+        "fieldstats() | sort(field) | count()",
+        "fieldstats(limit=200) | sort(field) | count()",
+        "head(10) | selfJoin(field=user, where=[{x=a}, {x=b}]) | sort(user) | count()",
+        "selfJoin(field=user, where=[{x=a}, {x=b}], limit=200) | sort(user) | count()",
+        "bucket(span=1h) | head(10) | sort(_bucket) | count()",
+        "head(10) | join({kind=b}, field=[user]) | sort(user) | count()",
+        "head(10) | join({kind=b}, field=[user], max=2) | sort(user) | count()",
+        r#"head(10) | match(file="hosts.csv", field=host, nrows=2) | sort(host) | count()"#,
+        r#"head(10) | regex("(?<d>\\d)", field=x) | sort(d) | count()"#,
+        "head(10) | accumulate(sum(x)) | sort(x) | count()",
+        r#"head(10) | kind match { a => label := "a"; * => label := "b" } | sort(label) | count()"#,
+        "head(10) | case { kind=a | x := 1; * } | sort(x) | count()",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([created_events(200)])
+    {
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            default_row_limit(&result),
+            None,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result = check("#repo=alpha | sort(_count) | head(10)");
+    assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+    assert_eq!(default_row_limit(&result), None, "{:?}", result.diagnostics);
 }

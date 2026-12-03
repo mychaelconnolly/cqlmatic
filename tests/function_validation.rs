@@ -513,7 +513,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (
             ("neighbor", "distance"),
-            "sort(@timestamp)|neighbor(user,distance=BOUND)",
+            "sort(@timestamp,limit=max)|neighbor(user,distance=BOUND)",
         ),
         (
             ("readFile", "limit"),
@@ -526,7 +526,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (
             ("slidingWindow", "events"),
-            "sort(@timestamp)|slidingWindow(count(),events=BOUND)",
+            "sort(@timestamp,limit=max)|slidingWindow(count(),events=BOUND)",
         ),
         (("tail", "limit"), "tail(BOUND)"),
         (
@@ -789,7 +789,7 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
     }
     for span in ["5m", "5000"] {
         ready(&format!(
-            "sort(@timestamp) | slidingTimeWindow(function=count(), span={span})"
+            "sort(@timestamp, limit=max) | slidingTimeWindow(function=count(), span={span})"
         ));
     }
 }
@@ -1536,4 +1536,121 @@ fn unconditional_function_notes_keep_their_severity() {
     }
     invalid(r#"series(user,memlimit="2KiB")"#, "CQL_ARGUMENT_RANGE");
     invalid("percentile(points, accuracy=2)", "CQL_ARGUMENT_RANGE");
+}
+
+fn advisories(query: &str, code: &str) -> Vec<Diagnostic> {
+    let result = check(query);
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == code)
+        .cloned()
+        .collect();
+    if !found.is_empty() {
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(found.iter().all(|d| d.severity == Severity::Warning));
+        assert_eq!(result.exit_code(false), 0, "{query}");
+        assert_eq!(result.exit_code(true), 1, "{query}");
+    }
+    found
+}
+
+#[test]
+fn regex_with_named_captures_warns_when_strict_filtering_is_only_the_default() {
+    let found = advisories(
+        r#"x=1 | regex("(?<user>\w+)@", field=email)"#,
+        "CQL_REGEX_STRICT_DEFAULT",
+    );
+    assert_eq!(
+        found[0].message,
+        "regex() defaults to strict=true and drops events that do not match. Keep strict=true to filter, or set strict=false to extract fields while keeping unmatched events."
+    );
+    assert!(found[0].span.is_some());
+    for query in [
+        r#"x=1 | regex("(?<user>\w+)@", field="email")"#,
+        r#"correlate(A: { user=alice | regex("(?<user>\w+)@", field=email) }, B: { user=bob | aid <=> A.aid }, within=5m)"#,
+    ] {
+        assert_eq!(
+            advisories(query, "CQL_REGEX_STRICT_DEFAULT").len(),
+            1,
+            "{query}"
+        );
+    }
+    for query in [
+        r#"x=1 | regex("(?<user>\w+)@", field=email, strict=false)"#,
+        r#"x=1 | regex("(?<user>\w+)@", field=email, strict=true)"#,
+        r#"x=1 | email =~ regex("(?<user>\w+)@")"#,
+        r#"x=1 | email =~ /* extract user */ regex("(?<user>\w+)@")"#,
+        r#"x=1 | !regex("(?<user>\w+)@", field=email)"#,
+        r#"x=1 | not regex("(?<user>\w+)@", field=email)"#,
+        r#"x=1 | regex("\w+@", field=email)"#,
+        r#"x=1 | case { regex("(?<user>\w+)@", field=email) | v:=1; * }"#,
+        r#"correlate(A: { user=alice | case { regex("(?<user>\w+)@", field=email) | v:=1; * } }, B: { user=bob | aid <=> A.aid }, within=5m)"#,
+    ] {
+        assert!(
+            advisories(query, "CQL_REGEX_STRICT_DEFAULT").is_empty(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn regex_field_shorthand_keeps_its_binding_when_rendered() {
+    for (query, expected) in [
+        (
+            r#"x=1 | "User Name" =~ /* trivia */ regex("(?<user>x)")"#,
+            r#"x = "1" | "User Name" =~ regex("(?<user>x)")"#,
+        ),
+        (
+            r#"x=1 | "User Name" =~ !regex("(?<user>x)")"#,
+            r#"x = "1" | "User Name" =~ !regex("(?<user>x)")"#,
+        ),
+    ] {
+        let rendered = cqlmatic::language::parser::parse(query).unwrap().render();
+        assert_eq!(rendered, expected, "{query}");
+        assert_eq!(
+            cqlmatic::language::parser::parse(&rendered)
+                .unwrap()
+                .render(),
+            rendered
+        );
+        assert!(
+            advisories(&rendered, "CQL_REGEX_STRICT_DEFAULT").is_empty(),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn match_warns_when_strict_filtering_is_only_the_default() {
+    let found = advisories(
+        r#"x=1 | match(file="hosts.csv", field=host)"#,
+        "CQL_MATCH_STRICT_DEFAULT",
+    );
+    assert_eq!(
+        found[0].message,
+        "match() defaults to strict=true and drops events with no matching lookup row. Keep strict=true to filter, or set strict=false to enrich while keeping unmatched events."
+    );
+    assert!(found[0].span.is_some());
+    assert_eq!(
+        advisories(
+            r#"x=1 | match(file="hosts.csv", field=host, include=[owner])"#,
+            "CQL_MATCH_STRICT_DEFAULT"
+        )
+        .len(),
+        1
+    );
+    for query in [
+        r#"x=1 | match(file="hosts.csv", field=host, include=[])"#,
+        r#"x=1 | match(file="hosts.csv", field=host, strict=false)"#,
+        r#"x=1 | match(file="hosts.csv", field=host, strict=true)"#,
+        r#"x=1 | !match(file="hosts.csv", field=host)"#,
+        r#"x=1 | not match(file="hosts.csv", field=host)"#,
+        r#"x=1 | case { match(file="hosts.csv", field=host) | v:=1; * }"#,
+    ] {
+        assert!(
+            advisories(query, "CQL_MATCH_STRICT_DEFAULT").is_empty(),
+            "{query}"
+        );
+    }
 }

@@ -16,6 +16,8 @@ pub struct Report {
     pub dropped: BTreeSet<String>,
 }
 
+pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
+
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
         query,
@@ -43,6 +45,7 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         enclosed_queries: 0,
         stored_input: true,
         time_interval_seen: false,
+        in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
     let bare = super::parser::bare_comparisons(pipeline, query);
@@ -362,6 +365,7 @@ struct Checker<'a> {
     enclosed_queries: usize,
     stored_input: bool,
     time_interval_seen: bool,
+    in_branch: bool,
 }
 impl Checker<'_> {
     fn emit(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>, warning: bool) {
@@ -375,6 +379,31 @@ impl Checker<'_> {
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
+    }
+    fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        if self.in_branch || args.contains_key("strict") {
+            return;
+        }
+        let (code, message) = match function {
+            "regex"
+                if args
+                    .get("regex")
+                    .and_then(|v| v.text())
+                    .is_some_and(|pattern| !regex_captures(pattern).is_empty())
+                    && c.field_binding.is_none() =>
+            {
+                (
+                    "CQL_REGEX_STRICT_DEFAULT",
+                    "regex() defaults to strict=true and drops events that do not match. Keep strict=true to filter, or set strict=false to extract fields while keeping unmatched events.",
+                )
+            }
+            "match" if imports_columns(args) => (
+                "CQL_MATCH_STRICT_DEFAULT",
+                "match() defaults to strict=true and drops events with no matching lookup row. Keep strict=true to filter, or set strict=false to enrich while keeping unmatched events.",
+            ),
+            _ => return,
+        };
+        self.emit(code, message, Some(c), true);
     }
     fn info(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>) {
         self.emit(code, message, call, true);
@@ -517,6 +546,7 @@ impl Checker<'_> {
         } else {
             context
         };
+        let enclosing_branch = std::mem::replace(&mut self.in_branch, true);
         let mut outcomes = Vec::new();
         for (pipeline, guaranteed_field) in branches {
             for original_step in &pipeline.steps {
@@ -539,6 +569,7 @@ impl Checker<'_> {
             self.pipeline_state(pipeline, context, &mut tables.clone(), &mut branch);
             outcomes.push(branch);
         }
+        self.in_branch = enclosing_branch;
         let mut merged = PipelineState::merge(&outcomes);
         merged.ordered &= incoming.ordered;
         merged
@@ -593,10 +624,10 @@ impl Checker<'_> {
         } = state.clone();
         let mut mandatory_link = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
-        let mut order = (context == QueryContext::Plain
+        let own_stages = context == QueryContext::Plain
             && self.enclosed_queries == 0
-            && self.aggregate_parents.is_empty())
-        .then(StageOrder::default);
+            && self.aggregate_parents.is_empty();
+        let mut order = own_stages.then(StageOrder::default);
         for (index, original_step) in p.steps.iter().enumerate() {
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
@@ -610,11 +641,15 @@ impl Checker<'_> {
                 {
                     continue;
                 }
+                let mut diagnostic = Diagnostic::warning(advice.code, &advice.message);
                 if advice.informational {
-                    self.info(advice.code, &advice.message, None);
-                } else {
-                    self.emit(advice.code, &advice.message, None, true);
+                    diagnostic.severity = Severity::Info;
                 }
+                diagnostic.span = advice
+                    .range
+                    .as_ref()
+                    .map(|range| Box::new(span(self.query, range.start, range.end)));
+                self.diagnostics.push(diagnostic);
             }
             let transformed;
             let step = if let Step::Filter(filter) = original_step
@@ -830,6 +865,9 @@ impl Checker<'_> {
                     }
                 }
                 Step::Case(branches) => {
+                    if !branches.iter().any(retains_every_row) && branches.iter().any(sets_fields) {
+                        self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
+                    }
                     let merged = self.branches(
                         branches.iter().map(|p| (p, None)).collect(),
                         context,
@@ -862,6 +900,9 @@ impl Checker<'_> {
                     present = merged.present;
                 }
                 Step::Match { field, arms } => {
+                    if !arms.iter().any(catch_all_arm) && arms.iter().any(|(_, p)| sets_fields(p)) {
+                        self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
+                    }
                     let previous = std::mem::take(&mut self.fields);
                     self.field(field);
                     if !narrowed
@@ -972,6 +1013,26 @@ impl Checker<'_> {
                             true,
                         );
                     }
+                    if own_stages
+                        && matches!(spec.name, "sort" | "table")
+                        && catalog::resolve(c).is_some_and(|r| !r.arguments.contains_key("limit"))
+                        && !p
+                            .steps
+                            .get(index + 1)
+                            .is_some_and(|next| is_call(next, &["head", "tail"]))
+                    {
+                        let upstream = pipeline_row_effect(&p.steps[..index], None);
+                        if upstream.bound.is_none_or(|n| n > DEFAULT_ROW_LIMIT) {
+                            let name = spec.name;
+                            if !upstream.known {
+                                self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows; CQLmatic cannot tell whether the earlier stages return more. Set limit=max (or an explicit limit) if they can."), Some(c));
+                            } else if p.steps[index + 1..].iter().all(display_only) {
+                                self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
+                            } else {
+                                self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
+                            }
+                        }
+                    }
                     if spec.name == "tail"
                         && projected
                             .as_ref()
@@ -987,6 +1048,7 @@ impl Checker<'_> {
                         preamble,
                         index.checked_sub(1).map(|previous| &p.steps[previous]),
                     );
+                    self.strict_default(c, spec.name, &args);
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -1115,19 +1177,6 @@ impl Checker<'_> {
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
-                        }
-                        "neighbor" => {
-                            if !aggregated {
-                                self.emit(
-                                    "CQL_NEIGHBOR_ORDER",
-                                    "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
-                                    Some(c),
-                                    false,
-                                );
-                            }
-                            if !ordered {
-                                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
-                            }
                         }
                         "definetable" | "remotetable" => {
                             if let Some(n) = args
@@ -1845,6 +1894,19 @@ impl Checker<'_> {
                 );
             }
         }
+        if spec.name == "neighbor" {
+            if !self.aggregate_input {
+                self.emit(
+                    "CQL_NEIGHBOR_ORDER",
+                    "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
+                    Some(c),
+                    false,
+                );
+            }
+            if !self.ordered_input {
+                self.emit("CQL_NEIGHBOR_UNORDERED", "The preceding aggregate has no qualified row order. Sort explicitly when the neighbor relationship depends on order.", Some(c), true);
+            }
+        }
         if matches!(
             spec.name,
             "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
@@ -2320,8 +2382,10 @@ impl Checker<'_> {
                 );
             } else if args.get("limit").and_then(|v| v.text()) == Some("max") {
                 self.info("CQL_GROUPBY_LIMIT", "limit=max still has group and memory ceilings; check the executed result for a cap hit and verify completeness.", Some(c));
-            } else {
+            } else if args.contains_key("limit") {
                 self.info("CQL_GROUPBY_LIMIT", "groupBy can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.", Some(c));
+            } else {
+                self.info("CQL_GROUPBY_LIMIT", GROUPBY_DEFAULT_LIMIT, Some(c));
             }
         }
         if spec.name == "formatTime"
@@ -4086,6 +4150,308 @@ fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
     }
 }
 
+const DEFAULT_ROW_LIMIT: u64 = 200;
+
+fn is_call(step: &Step, names: &[&str]) -> bool {
+    let call = match step {
+        Step::Call(call) => Some(call.clone()),
+        Step::Assign { field, value } => catalog::aliased_call(field, value),
+        _ => None,
+    };
+    call.is_some_and(|call| {
+        names
+            .iter()
+            .any(|name| call.name.eq_ignore_ascii_case(name))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct RowEffect {
+    non_expanding: bool,
+    bound: Option<u64>,
+    known: bool,
+}
+
+impl RowEffect {
+    const SINGLE: Self = Self {
+        non_expanding: true,
+        bound: Some(1),
+        known: true,
+    };
+    const UNBOUNDED: Self = Self {
+        non_expanding: false,
+        bound: None,
+        known: true,
+    };
+    const UNKNOWN: Self = Self {
+        non_expanding: false,
+        bound: None,
+        known: false,
+    };
+}
+
+fn min_bound(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    left.into_iter().chain(right).min()
+}
+
+fn capped(state: RowEffect, cap: Option<u64>) -> RowEffect {
+    RowEffect {
+        bound: min_bound(state.bound, cap),
+        known: state.known && cap.is_some(),
+        ..state
+    }
+}
+
+fn independent_rows(rows: Option<u64>) -> RowEffect {
+    RowEffect {
+        non_expanding: false,
+        bound: rows,
+        known: rows.is_some(),
+    }
+}
+
+fn reduced_known(state: RowEffect, reducer: RowEffect) -> bool {
+    state.known
+        && reducer.known
+        && (reducer.non_expanding || state.bound.is_none() || reducer.bound.is_none())
+}
+
+fn display_only(step: &Step) -> bool {
+    match step {
+        Step::Call(call) if is_call(step, &["sort", "table"]) => {
+            row_cap(call, Some(DEFAULT_ROW_LIMIT)).is_some_and(|rows| rows <= DEFAULT_ROW_LIMIT)
+        }
+        Step::Assign { value, .. } => catalog::assigned_aggregate(value).is_none(),
+        _ => is_call(step, &["select", "drop", "rename", "format", "eval"]),
+    }
+}
+
+fn fan_out(state: RowEffect, factor: Option<&Value>) -> RowEffect {
+    let Some(value) = factor else {
+        return state;
+    };
+    match value.unsigned_integer() {
+        Some(1) => state,
+        Some(n) => RowEffect {
+            non_expanding: false,
+            bound: state.bound.map(|rows| rows.saturating_mul(n)),
+            known: state.known && state.bound.is_none(),
+        },
+        None if value.text() == Some("max") => RowEffect::UNBOUNDED,
+        None => RowEffect::UNKNOWN,
+    }
+}
+
+fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
+    let mut state = RowEffect {
+        non_expanding: true,
+        bound: input,
+        known: true,
+    };
+    for step in steps {
+        state = match step.semantic().as_ref() {
+            Step::Filter(_) | Step::Link { .. } => state,
+            Step::Assign { value, .. } => match catalog::assigned_aggregate(value) {
+                None => state,
+                Some(_) if single_aggregate(value) => RowEffect {
+                    bound: Some(1),
+                    known: true,
+                    ..state
+                },
+                Some(_) => RowEffect::UNKNOWN,
+            },
+            Step::Case(branches) => branch_row_effect(branches.iter(), state),
+            Step::Match { arms, .. } => branch_row_effect(arms.iter().map(|(_, p)| p), state),
+            Step::Call(call) => catalog::resolve(call).map_or(RowEffect::UNKNOWN, |resolved| {
+                let args = &resolved.arguments;
+                match resolved.function.name {
+                    "head" | "tail" | "sort" | "table" => {
+                        capped(state, row_cap(call, Some(DEFAULT_ROW_LIMIT)))
+                    }
+                    "top" => {
+                        let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
+                        let cap = row_cap(call, Some(10));
+                        RowEffect {
+                            non_expanding: state.non_expanding && !rest,
+                            bound: min_bound(state.bound, cap)
+                                .map(|n| n.saturating_add(u64::from(rest))),
+                            known: state.known && cap.is_some(),
+                        }
+                    }
+                    "groupBy" => {
+                        let groups = min_bound(
+                            state.bound,
+                            args.get("limit").and_then(|v| v.unsigned_integer()),
+                        );
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, state.bound),
+                        };
+                        let product = groups
+                            .zip(reducer.bound)
+                            .map(|(groups, rows)| groups.saturating_mul(rows));
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: if reducer.non_expanding {
+                                min_bound(state.bound, product)
+                            } else {
+                                product
+                            },
+                            known: reduced_known(state, reducer),
+                        }
+                    }
+                    "stats" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, state.bound),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: reducer.bound,
+                            known: reduced_known(state, reducer),
+                        }
+                    }
+                    "array:reduceAll" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, None),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.bound == Some(1),
+                            bound: reducer.bound,
+                            known: reduced_known(state, reducer),
+                        }
+                    }
+                    "collect" => match args.get("multival").map(|v| v.boolean()) {
+                        None | Some(Some(true)) => RowEffect {
+                            bound: Some(1),
+                            known: true,
+                            ..state
+                        },
+                        Some(Some(false)) => match args.get("fields") {
+                            Some(Value::Array(fields)) if fields.len() > 1 => RowEffect::UNKNOWN,
+                            _ => capped(state, row_cap(call, Some(2000))),
+                        },
+                        Some(None) => RowEffect::UNKNOWN,
+                    },
+                    "fieldstats" => independent_rows(row_cap(call, Some(200))),
+                    "readFile" => independent_rows(row_cap(call, None)),
+                    "selfJoin" => capped(state, row_cap(call, Some(20_000))),
+                    "createEvents" => independent_rows(match args.get("rawstring") {
+                        Some(Value::Array(rows)) => u64::try_from(rows.len()).ok(),
+                        Some(Value::Parameter(_)) | None => None,
+                        Some(_) => Some(1),
+                    }),
+                    "partition" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect {
+                                non_expanding: true,
+                                bound: state.bound,
+                                known: true,
+                            },
+                            Some(value) => aggregate_row_effect(value, state.bound),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.non_expanding,
+                            bound: if reducer.non_expanding {
+                                state.bound
+                            } else {
+                                state
+                                    .bound
+                                    .zip(reducer.bound)
+                                    .map(|(partitions, rows)| partitions.saturating_mul(rows))
+                            },
+                            known: reduced_known(state, reducer),
+                        }
+                    }
+                    "accumulate" | "neighbor" | "slidingWindow" | "slidingTimeWindow" => state,
+                    "split" => RowEffect::UNBOUNDED,
+                    "join" => fan_out(state, args.get("max").copied()),
+                    "match" => fan_out(state, args.get("nrows").copied()),
+                    "regex"
+                        if args
+                            .get("repeat")
+                            .is_some_and(|v| v.boolean() != Some(false)) =>
+                    {
+                        RowEffect::UNBOUNDED
+                    }
+                    _ => match resolved.function.resolved_effect(args) {
+                        Effect::Filter | Effect::Transform | Effect::Definition => state,
+                        Effect::Aggregate if single_aggregate(&Value::Call(call.clone())) => {
+                            RowEffect {
+                                bound: Some(1),
+                                known: true,
+                                ..state
+                            }
+                        }
+                        Effect::Aggregate | Effect::Source | Effect::Correlation => {
+                            RowEffect::UNKNOWN
+                        }
+                    },
+                }
+            }),
+        };
+    }
+    state
+}
+
+fn branch_row_effect<'a>(
+    branches: impl Iterator<Item = &'a Pipeline>,
+    state: RowEffect,
+) -> RowEffect {
+    let mut all_non_expanding = true;
+    let mut known = state.known;
+    let mut sum = Some(0u64);
+    for branch in branches {
+        let effect = pipeline_row_effect(&branch.steps, state.bound);
+        all_non_expanding &= effect.non_expanding && !pipeline_aggregates(branch, false);
+        known &= effect.known;
+        sum = sum
+            .zip(effect.bound)
+            .map(|(total, rows)| total.saturating_add(rows));
+    }
+    RowEffect {
+        non_expanding: state.non_expanding && all_non_expanding,
+        bound: if all_non_expanding {
+            min_bound(state.bound, sum)
+        } else {
+            sum
+        },
+        known: known && (all_non_expanding || sum.is_none()),
+    }
+}
+
+fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
+    if single_aggregate(value) {
+        return RowEffect::SINGLE;
+    }
+    match value {
+        Value::Call(call) => pipeline_row_effect(&[Step::Call(call.clone())], input),
+        Value::Query { pipeline, .. } => pipeline_row_effect(&pipeline.steps, input),
+        Value::Array(items) => match items.as_slice() {
+            [] => RowEffect::UNKNOWN,
+            [only] => aggregate_row_effect(only, input),
+            _ => {
+                let mut bound = Some(1u64);
+                let mut known = true;
+                for item in items {
+                    let effect = aggregate_row_effect(item, input);
+                    bound = bound
+                        .zip(effect.bound)
+                        .map(|(acc, rows)| acc.saturating_mul(rows.max(1)));
+                    known &= effect.known;
+                }
+                RowEffect {
+                    non_expanding: false,
+                    bound,
+                    known,
+                }
+            }
+        },
+        _ => RowEffect::UNKNOWN,
+    }
+}
+
 fn head_narrows_sort(previous: &Step, head: &Call) -> bool {
     let Step::Call(sort) = previous else {
         return false;
@@ -4346,6 +4712,73 @@ fn first_aggregate(name: &str, effect: Effect) -> bool {
             name,
             "createEvents" | "readFile" | "readPersistedAggregation" | "correlate"
         )
+}
+
+fn filters_events(call: &Call) -> bool {
+    catalog::resolve(call)
+        .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
+}
+
+fn retains_every_row(p: &Pipeline) -> bool {
+    p.steps.iter().all(|step| match step {
+        Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
+        Step::Filter(_) => false,
+        Step::Call(call)
+        | Step::Assign {
+            value: Value::Call(call),
+            ..
+        } => !filters_events(call),
+        Step::Assign { .. } | Step::Link { .. } => true,
+        Step::Case(branches) => branches.iter().any(retains_every_row),
+        Step::Match { arms, .. } => arms.iter().any(catch_all_arm),
+    })
+}
+
+fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
+    matches!(pattern, Pattern::Any) && retains_every_row(p)
+}
+
+fn sets_fields(p: &Pipeline) -> bool {
+    p.steps.iter().any(|step| match step {
+        Step::Filter(filter) => filter_sets_fields(filter),
+        Step::Call(call) => call_sets_fields(call),
+        Step::Assign { .. } => true,
+        Step::Link { .. } => false,
+        Step::Case(branches) => branches.iter().any(sets_fields),
+        Step::Match { arms, .. } => arms.iter().any(|(_, p)| sets_fields(p)),
+    })
+}
+
+fn filter_sets_fields(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            op,
+            value: Pattern::Regex { pattern, .. },
+            ..
+        } if op == "=" => !regex_captures(pattern).is_empty(),
+        Filter::Text(Pattern::Regex { pattern, .. }) => !regex_captures(pattern).is_empty(),
+        Filter::Call(call) => call_sets_fields(call),
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().any(filter_sets_fields),
+        _ => false,
+    }
+}
+
+fn call_sets_fields(call: &Call) -> bool {
+    let Some(resolved) = catalog::resolve(call) else {
+        return true;
+    };
+    if matches!(resolved.function.name, "drop" | "array:drop" | "select") {
+        return false;
+    }
+    let args = &resolved.arguments;
+    resolved.function.resolved_effect(args) != Effect::Filter
+        || resolved.function.name == "match" && imports_columns(args)
+        || catalog::output_writes(call)
+            .is_some_and(|writes| !writes.fields.is_empty() || writes.dynamic_prefix.is_some())
+}
+
+fn imports_columns(args: &BTreeMap<String, &Value>) -> bool {
+    !matches!(args.get("include"), Some(Value::Array(xs)) if xs.is_empty())
 }
 
 fn argument_type(v: &Value, kind: &str) -> bool {
