@@ -3953,7 +3953,26 @@ fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
     match value {
         Value::Call(call) => pipeline_row_effect(&[Step::Call(call.clone())], input),
         Value::Query { pipeline, .. } => pipeline_row_effect(&pipeline.steps, input),
-        Value::Array(items) if items.iter().all(single_aggregate) => RowEffect::SINGLE,
+        Value::Array(items) => match items.as_slice() {
+            [] => RowEffect::UNKNOWN,
+            [only] => aggregate_row_effect(only, input),
+            _ if items.iter().all(single_aggregate) => RowEffect::SINGLE,
+            _ => {
+                let mut sum = Some(0u64);
+                let mut product = Some(1u64);
+                for item in items {
+                    let bound = aggregate_row_effect(item, input).bound;
+                    sum = sum.zip(bound).map(|(acc, rows)| acc.saturating_add(rows));
+                    product = product
+                        .zip(bound)
+                        .map(|(acc, rows)| acc.saturating_mul(rows));
+                }
+                RowEffect {
+                    non_expanding: false,
+                    bound: sum.zip(product).map(|(s, p)| s.max(p)),
+                }
+            }
+        },
         _ => RowEffect::UNKNOWN,
     }
 }

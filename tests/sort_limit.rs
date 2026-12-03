@@ -193,6 +193,7 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "stats(function=head(250)) | sort(@timestamp) | count()",
         "head(200) | partition(condition=test(value > 0), function={head(1) | appendAggregation(count()) | head(2)}) | sort(@timestamp) | count()",
         "head(200) | groupBy(k, function={head(1) | appendAggregation(count()) | head(2)}) | sort(k) | count()",
+        "stats([head(20), tail(20)]) | sort(@timestamp) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
@@ -245,6 +246,9 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "head(10) | groupBy(k, function=head(250), limit=1) | sort(k) | count()",
         "head(20) | groupBy(k, function=head(20)) | sort(k) | count()",
         "head(200) | partition(condition=test(value > 0), function=head(5)) | sort(@timestamp) | count()",
+        "stats([head(10)]) | sort(@timestamp) | count()",
+        "stats([head(10), count()]) | sort(@timestamp) | count()",
+        "head(20) | groupBy(k, function=[head(20)]) | sort(k) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
