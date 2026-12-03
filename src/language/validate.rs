@@ -3854,6 +3854,43 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                             bound: reducer.bound,
                         }
                     }
+                    "array:reduceAll" => {
+                        let reducer = match args.get("function") {
+                            None => RowEffect::SINGLE,
+                            Some(value) => aggregate_row_effect(value, None),
+                        };
+                        RowEffect {
+                            non_expanding: state.non_expanding && reducer.bound == Some(1),
+                            bound: reducer.bound,
+                        }
+                    }
+                    "collect" => match args.get("multival") {
+                        None => RowEffect {
+                            non_expanding: state.non_expanding,
+                            bound: Some(1),
+                        },
+                        Some(v) if v.boolean() == Some(true) => RowEffect {
+                            non_expanding: state.non_expanding,
+                            bound: Some(1),
+                        },
+                        Some(v) if v.boolean() == Some(false) => RowEffect {
+                            non_expanding: false,
+                            bound: row_cap(call, Some(2000)),
+                        },
+                        Some(_) => RowEffect::UNKNOWN,
+                    },
+                    "fieldstats" => RowEffect {
+                        non_expanding: false,
+                        bound: row_cap(call, Some(200)),
+                    },
+                    "readFile" => RowEffect {
+                        non_expanding: false,
+                        bound: row_cap(call, None),
+                    },
+                    "selfJoin" => RowEffect {
+                        non_expanding: false,
+                        bound: row_cap(call, Some(20_000)),
+                    },
                     "createEvents" => RowEffect {
                         non_expanding: false,
                         bound: args.get("rawstring").and_then(|raw| match raw {

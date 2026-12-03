@@ -194,6 +194,8 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "head(200) | partition(condition=test(value > 0), function={head(1) | appendAggregation(count()) | head(2)}) | sort(@timestamp) | count()",
         "head(200) | groupBy(k, function={head(1) | appendAggregation(count()) | head(2)}) | sort(k) | count()",
         "stats([head(20), tail(20)]) | sort(@timestamp) | count()",
+        "collect([user], multival=false, limit=250) | sort(user) | count()",
+        "collect([user], multival=false) | sort(user) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
@@ -249,6 +251,9 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "stats([head(10)]) | sort(@timestamp) | count()",
         "stats([head(10), count()]) | sort(@timestamp) | count()",
         "head(20) | groupBy(k, function=[head(20)]) | sort(k) | count()",
+        "collect([user], multival=false, limit=10) | sort(user) | count()",
+        "array:reduceAll(\"a[]\", var=x, function=groupBy([x], limit=10)) | sort(x) | count()",
+        "readFile(\"hosts.csv\", limit=10) | sort(host) | count()",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
