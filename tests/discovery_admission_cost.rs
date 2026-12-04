@@ -1270,11 +1270,17 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     assert_eq!(field(&pack, "event.kind")["value_shapes"], json!(["text"]));
 
     // Over a longer window the kind facet covers more than the value sample, so the value
-    // search runs; its sample of the same rows gives the same values and shapes.
+    // search runs with `limit=max` before `sort(limit=25)`; its sample of the same rows gives
+    // the same values and shapes.
     let split_full = request(&["synthetic"], json!({"value_fields":["event.kind"]}));
     let (probes, searched, searched_report) =
         witness(&split_full, &World::of(&[("synthetic", listed(&three))]));
     assert_eq!(count(&probes, "value-facet"), 1);
+    let value_probe = probes.iter().find(|p| p.kind == "value-facet").unwrap();
+    assert_eq!(
+        value_probe.query,
+        r#"#repo = "synthetic" | groupBy(["event.kind"], function=count(as=events), limit=max) | sort(events, order=desc, limit=25)"#
+    );
     let proofs = sampled(&searched, &searched_report, "event.kind");
     assert!(
         proofs
@@ -1288,8 +1294,9 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     }
     assert_eq!(reused, search);
 
-    // 25 values are reused; 26, or a facet cut at its 50-row limit, take the value search.
-    for (rows, value_searches) in [(25, 0), (26, 1), (50, 1)] {
+    // Any complete kind facet (< 50 rows) is reused and trimmed to its 25 most frequent values;
+    // a facet cut at its 50-row limit still takes the value search.
+    for (rows, value_searches) in [(25, 0), (26, 0), (49, 0), (50, 1)] {
         let values = kinds_of(rows);
         let world = World::of(&[("synthetic", listed(&named(&values)))]);
         for r in [
@@ -1303,7 +1310,12 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
             assert_eq!(count(&probes, "value-facet"), value_searches, "{rows} rows");
             assert_eq!(count(&probes, "record-kind-facet"), 1, "{rows} rows");
             let kept = sampled(&pack, &report, "event.kind");
-            assert_eq!(kept.len(), rows, "{rows} rows");
+            let expected_len = if value_searches == 0 {
+                rows.min(25)
+            } else {
+                rows
+            };
+            assert_eq!(kept.len(), expected_len, "{rows} rows");
             let proof = if value_searches == 0 {
                 "record-kind-facet"
             } else {
@@ -1316,32 +1328,64 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
         }
     }
 
-    // The value search of a kind candidate waits for its facet, whose size decides it.
-    let world = World::of(&[("synthetic", listed(&named(&kinds_of(26))))]);
-    let mut answers = BTreeMap::new();
-    let facet = loop {
-        let pending = discovery::frontier(&short_full, &answers).unwrap();
-        assert_eq!(count(&pending, "value-facet"), 0, "{:?}", kinds(&pending));
-        if let [probe] = &pending[..]
-            && probe.kind == "record-kind-facet"
-        {
-            break probe.clone();
-        }
-        for probe in pending.iter().filter(|p| p.kind != "record-kind-facet") {
-            answers.insert(
-                discovery::probe_id(VIEW, probe),
-                world.rows(&short_full, probe),
-            );
-        }
-    };
-    answers.insert(
-        discovery::probe_id(VIEW, &facet),
-        world.rows(&short_full, &facet),
+    // A 30-row complete kind facet yields its 25 largest positive values, breaking a tie across
+    // ranks 25 and 26 by ascending value.
+    let mut thirty: Vec<(String, u64)> = (1..=24)
+        .map(|i| (format!("v-{i:02}"), 100 - i as u64))
+        .collect();
+    thirty.push(("v-tie-b".into(), 10));
+    thirty.push(("v-tie-a".into(), 10));
+    thirty.push(("v-zero".into(), 0));
+    for i in 1..=3 {
+        thirty.push((format!("v-low-{i:02}"), 5 - i as u64));
+    }
+    assert_eq!(thirty.len(), 30);
+    let (probes, pack, report) = witness(
+        &short_full,
+        &World::of(&[("synthetic", listed(&named(&thirty)))]),
     );
-    assert_eq!(
-        kinds(&discovery::frontier(&short_full, &answers).unwrap()),
-        ["value-facet"]
-    );
+    assert_eq!(count(&probes, "value-facet"), 0);
+    let kept: Vec<&str> = sampled(&pack, &report, "event.kind")
+        .into_iter()
+        .map(|(value, _)| value.as_str().unwrap())
+        .collect();
+    assert_eq!(kept.len(), 25);
+    assert_eq!(kept[0], "v-01");
+    assert_eq!(kept[23], "v-24");
+    assert_eq!(kept[24], "v-tie-a");
+    assert!(!kept.contains(&"v-tie-b"));
+    assert!(!kept.contains(&"v-zero"));
+
+    // The value search of a kind candidate waits for its facet, whose truncation decides it.
+    for (rows, expect_search) in [(26, false), (50, true)] {
+        let world = World::of(&[("synthetic", listed(&named(&kinds_of(rows))))]);
+        let mut answers = BTreeMap::new();
+        let facet = loop {
+            let pending = discovery::frontier(&short_full, &answers).unwrap();
+            assert_eq!(count(&pending, "value-facet"), 0, "{:?}", kinds(&pending));
+            if let [probe] = &pending[..]
+                && probe.kind == "record-kind-facet"
+            {
+                break probe.clone();
+            }
+            for probe in pending.iter().filter(|p| p.kind != "record-kind-facet") {
+                answers.insert(
+                    discovery::probe_id(VIEW, probe),
+                    world.rows(&short_full, probe),
+                );
+            }
+        };
+        answers.insert(
+            discovery::probe_id(VIEW, &facet),
+            world.rows(&short_full, &facet),
+        );
+        let expected: &[&str] = if expect_search { &["value-facet"] } else { &[] };
+        assert_eq!(
+            kinds(&discovery::frontier(&short_full, &answers).unwrap()),
+            expected,
+            "{rows} rows"
+        );
+    }
 
     // The dataset listing of the first search answers a requested dataset value field, in a
     // short window and after a fallback listing, whether or not the datasets cover every event.
@@ -1391,14 +1435,22 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
             .iter()
             .all(|(_, capture)| capture.probe.kind == "value-facet")
     );
-    // More than 25 datasets take the value search even over the same window.
+    // More than 25 datasets still reuse the complete base listing over the same window, keeping
+    // the 25 most frequent values.
     let many = kinds_of(26);
     let many_datasets = Source::live(&["#event.dataset", "user"])
         .w(&[("#event.dataset", 400), ("user", 100)])
-        .datasets(&named(&many))
-        .values("#event.dataset", &named(&many)[..25]);
-    let probes = witness(&short_quick, &World::of(&[("synthetic", many_datasets)])).0;
-    assert_eq!(count(&probes, "value-facet"), 1);
+        .datasets(&named(&many));
+    let (probes, pack, report) = witness(&short_quick, &World::of(&[("synthetic", many_datasets)]));
+    assert_eq!(count(&probes, "value-facet"), 0);
+    let kept = sampled(&pack, &report, "#event.dataset");
+    assert_eq!(kept.len(), 25);
+    assert_eq!(kept[0].0, "kind-25");
+    assert_eq!(kept[24].0, "kind-01");
+    assert!(
+        kept.iter()
+            .all(|(_, capture)| capture.probe.kind == "volume-dataset")
+    );
 
     // The single type of a literal type selector, counted by the volume, answers a requested
     // #type value field where the run measured the type; otherwise the value search runs.
@@ -1419,15 +1471,38 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     assert_eq!(count(&probes, "value-facet"), 1);
     assert!(pack.data.values.is_empty());
 
-    // The cheapest path leaves out the value searches the first search answers. Over a longer
-    // window only a fallback listing lets it, at the cost of that listing.
-    assert_eq!(estimate(&short_quick), (3, 3, 11));
+    // The cheapest path leaves out the value searches the first search answers, and over a short
+    // window the base dataset listing always answers `#event.dataset` at any size (so the upper
+    // bound drops by one too). Over a longer window only a fallback listing lets it, at the cost
+    // of that listing.
+    assert_eq!(estimate(&short_quick), (3, 3, 10));
+    let mut busy_short = busiest(plain("p", 30), false, &[]);
+    busy_short.full = busy_short.sample.clone();
+    busy_short.w = busy_short.a.clone();
+    assert_eq!(
+        searches(&short_quick, &World::of(&[("synthetic", busy_short)])),
+        10
+    );
     let bare = Source::live(&["#Vendor"]).w(&[("#Vendor", 10)]);
     assert_eq!(
         searches(&short_quick, &World::of(&[("synthetic", bare)])),
         3
     );
-    assert_eq!(estimate(&fallback).0, 4);
+    assert_eq!(estimate(&fallback), (4, 4, 22));
+    assert_eq!(
+        estimate(&short(request(
+            &["synthetic"],
+            json!({"value_fields":["#event.dataset"]})
+        ))),
+        (3, 3, 209)
+    );
+    assert_eq!(
+        estimate(&request(
+            &["synthetic"],
+            json!({"value_fields":["#event.dataset"]})
+        )),
+        (4, 4, 210)
+    );
     assert_eq!(estimate(&pinned).0, 3);
     let mut both = quick(&[], json!({"value_fields":["#type","#event.dataset"]}));
     both.sources = pinned.sources.clone();
@@ -1883,7 +1958,7 @@ fn reachable_cost_matrix() {
     assert_eq!(estimate(&r).0, 4);
     let listed = Source::live(&["#event.module"])
         .a(&[("#event.module", 10)])
-        .facet("#event.module", &[("one", 10)]);
+        .facet("#event.module", &[("one", 1000)]);
     assert_eq!(searches(&r, &World::of(&[("synthetic", listed)])), 4);
     let unlisted = Source::live(&["other"]).w(&[("#event.module", 10)]);
     assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 4);
