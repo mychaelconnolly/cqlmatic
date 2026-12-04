@@ -4908,7 +4908,7 @@ pub(crate) fn has_parameter(value: &Value) -> bool {
     }
 }
 
-fn numeric_literal(value: &Value) -> Option<f64> {
+pub(crate) fn numeric_literal(value: &Value) -> Option<f64> {
     let number = match value {
         Value::Number(number) => number.parse::<f64>().ok()?,
         Value::Unary { op, value } if matches!(op.as_str(), "+" | "-") => {
@@ -6052,7 +6052,9 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 self.at += 1;
             }
             let start = self.at;
+            let leading_bracket = self.xs.get(start) == Some(&']');
             let mut prev = None;
+            let mut range_start = None;
             loop {
                 let Some(c) = self.xs.get(self.at).copied() else {
                     return self.err(false, "Unclosed regex character class.");
@@ -6061,9 +6063,30 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 if c == ']' && self.at > start + 1 {
                     return Ok(());
                 }
+                if c == '[' && leading_bracket {
+                    return self.err(
+                        false,
+                        "An unescaped [ cannot follow a leading ] in a character class; escape either bracket.",
+                    );
+                }
+                if c == '-' && prev.is_some() {
+                    while self.xs.get(self.at) == Some(&'-') {
+                        self.at += 1;
+                    }
+                    // A hyphen run is one range operator, or literal when it ends the class.
+                    if self.xs.get(self.at).is_some_and(|c| *c != ']') {
+                        range_start = prev;
+                    }
+                    prev = None;
+                    continue;
+                }
                 let current = if c == '\\' {
                     match self.escape()? {
                         Escape::Literal(c) => Some(c),
+                        _ if range_start.is_some() => {
+                            return self
+                                .err(true, "Class range endpoints must be literal characters.");
+                        }
                         Escape::Class => None,
                         Escape::Anchor => {
                             return self.err(
@@ -6075,25 +6098,8 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 } else {
                     Some(c)
                 };
-                if c == '-' && prev.is_some() && self.xs.get(self.at).is_some_and(|c| *c != ']') {
-                    let next = self.xs[self.at];
-                    self.at += 1;
-                    let end = if next == '\\' {
-                        match self.escape()? {
-                            Escape::Literal(c) => Some(c),
-                            _ => {
-                                return self.err(
-                                    true,
-                                    "Class range endpoints must be literal characters.",
-                                );
-                            }
-                        }
-                    } else {
-                        Some(next)
-                    };
-                    if let (Some(start), Some(end)) = (prev, end)
-                        && start > end
-                    {
+                if let Some(first) = range_start.take() {
+                    if current.is_some_and(|last| first > last) {
                         return self.err(false, "Reversed regex range.");
                     }
                     prev = None;

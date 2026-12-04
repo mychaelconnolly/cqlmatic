@@ -95,7 +95,7 @@ Discovery does not inventory event-scoped sources; very large multi-event reposi
 
 ## Regex subset
 
-Static syntax includes literals, escaped metacharacters, character classes/ranges, alternation, capturing/noncapturing/named groups, repetition, anchors, common shorthand classes and word boundaries. Literal `g/m/i/d/F` flags (including repeats), distinct function `i/m/d/F` flags and bounded inline `i/m/s` modifiers are checked. `F` records the requested vendor engine selection while validation remains a conservative shared syntax subset. The `regex()` flags argument excludes `g`; use `regex(repeat=true)` for repeated capture. Lookarounds, backreferences, non-ASCII case folding and Unicode property/quoted escapes remain outside the profile.
+Static syntax includes literals, escaped metacharacters, character classes/ranges, alternation, capturing/noncapturing/named groups, repetition, anchors, common shorthand classes and word boundaries. In a character class, a leading `]` is literal and rules out a later unescaped `[`; a run of hyphens is one range operator, or literal directly before the closing `]`. Literal `g/m/i/d/F` flags (including repeats), distinct function `i/m/d/F` flags and bounded inline `i/m/s` modifiers are checked. `F` records the requested vendor engine selection while validation remains a conservative shared syntax subset. The `regex()` flags argument excludes `g`; use `regex(repeat=true)` for repeated capture. Lookarounds, backreferences, non-ASCII case folding and Unicode property/quoted escapes remain outside the profile.
 
 The checker parses regex syntax; it does not execute Rust regex matching as a substitute for CQL behavior.
 

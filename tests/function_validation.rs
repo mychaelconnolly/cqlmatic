@@ -172,6 +172,209 @@ fn sample_and_percentile_apply_the_same_bounds_to_quoted_and_bare_numbers() {
     }
 }
 
+fn dropped(result: &Analysis) -> bool {
+    result
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "CQL_DROPPED_FIELD")
+}
+
+#[test]
+fn percentile_outputs_are_named_from_the_numeric_value() {
+    for (percentile, field) in [
+        ("50", "_50"),
+        ("50.0", "_50"),
+        ("50.00", "_50"),
+        ("50.000", "_50"),
+        ("050", "_50"),
+        ("50.0000000000000001", "_50"),
+        ("0.0", "_0"),
+        ("100.0", "_100"),
+        ("99.5", "_99.5"),
+        ("99.50", "_99.5"),
+        (".5", "_0.5"),
+        ("0.5", "_0.5"),
+        ("75.10", "_75.1"),
+        ("1e1", "_10"),
+        ("99.95", "_99.95"),
+        ("99.999", "_99.999"),
+        ("0.001", "_0.001"),
+        ("0.0001", "_0.0001"),
+        ("50.123456789", "_50.1235"),
+        ("33.333333333333336", "_33.3333"),
+        ("99.99999", "_100"),
+        ("0.00001", "_0"),
+        ("1e-5", "_0"),
+        ("-0.0", "_-0"),
+    ] {
+        for spelling in [percentile.to_string(), format!("\"{percentile}\"")] {
+            let query = format!("percentile(quantity, percentiles=[{spelling}])");
+            let result = check(&format!(r#"{query} | select("{field}")"#));
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(!dropped(&result), "{query}: {result:?}");
+            let spelled = format!("_{percentile}");
+            if spelled != field {
+                let result = check(&format!(r#"{query} | select("{spelled}")"#));
+                assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+                assert!(dropped(&result), "{query}: {result:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn percentile_outputs_share_equal_values_and_keep_the_as_prefix() {
+    for query in [
+        r#"percentile(quantity, percentiles=["50.0"]) | select(_50)"#,
+        r#"percentile(quantity, percentiles=["0.5", "050", "50.000", "100.0", "0.0"]) | select([_0, "_0.5", _50, _100])"#,
+        r#"percentile(quantity, percentiles=["50.0", 99.50], as=p) | select([p_50, "p_99.5"])"#,
+        r#"groupBy(category, function=percentile(quantity, percentiles=[50.0])) | sort(_50)"#,
+        "percentile(quantity) | select([_50, _75, _99])",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(!dropped(&result), "{query}: {result:?}");
+    }
+    for query in [
+        r#"percentile(quantity, percentiles=["50.0"]) | select("_50.0")"#,
+        r#"percentile(quantity, percentiles=["50", "50.0"]) | select("_50.0")"#,
+        r#"percentile(quantity, percentiles=["50.0"], as=p) | select("p_50.0")"#,
+        r#"percentile(quantity, percentiles=["50.0"], as=p) | select(_50)"#,
+        r#"percentile(quantity, percentiles=[99.50], as=p) | select("p_99.50")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(dropped(&result), "{query}: {result:?}");
+    }
+    // A parameter's value, and so its output name, is not known.
+    let result = check("percentile(quantity, percentiles=[?p, 99]) | select(_50)");
+    assert!(!dropped(&result), "{result:?}");
+}
+
+#[test]
+fn percentile_outputs_ground_by_numeric_value_under_strict_grounding() {
+    let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    let strict = |query: &str| {
+        app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context {
+                    require_observed: true,
+                    ..Context::default()
+                },
+            },
+            Some(&pack),
+        )
+    };
+    let result = strict(r#"#repo=example | percentile(user, percentiles=["50.0"]) | select(_50)"#);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert_eq!(result.grounding.basis["example:*:_50"], "query-produced");
+    assert!(result.grounding.missing.is_empty(), "{result:?}");
+
+    let result =
+        strict(r#"#repo=example | percentile(user, percentiles=["50.0"]) | select("_50.0")"#);
+    assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+    assert!(
+        result
+            .grounding
+            .missing
+            .iter()
+            .any(|field| field.contains("_50.0")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn regex_character_classes_follow_bracket_and_hyphen_rules() {
+    for query in [
+        // A leading ] is literal; [ is literal unless the class starts with ].
+        "/[]]/",
+        "/[^]]/",
+        "/[[]/",
+        "/[a[]/",
+        "/[^a[]/",
+        "/[a[b]]/",
+        "/[]a][b]/",
+        r"/[]\[]/",
+        r"/[\][]/",
+        r#"regex("[a[]")"#,
+        // A hyphen run before the closing ] is literal.
+        "/[-]/",
+        "/[--]/",
+        "/[---]/",
+        "/[]-]/",
+        "/[]--]/",
+        "/[^]--]/",
+        "/[0--]/",
+        "/[+--]/",
+        "/[a--]/",
+        "/[a-z--]/",
+        r"/[\]--]/",
+        r#"regex("[]--]")"#,
+        // A hyphen run between two characters is one range operator.
+        "/[]-a]/",
+        "/[]--a]/",
+        "/[0--a]/",
+        "/[+--0]/",
+        "/[+---0]/",
+        "/[+--,]/",
+        "/[+---,]/",
+        "/[--0]/",
+        "/[--z]/",
+        r"/[+-\-]/",
+        r#"regex("[+--,]")"#,
+        // A hyphen after a finished range or an escaped hyphen is literal.
+        "/[a-c-f]/",
+        "/[a-c-0]/",
+        "/[a-c--z]/",
+        r"/[]\-0]/",
+    ] {
+        ready(query);
+    }
+    const BRACKET: &str =
+        "An unescaped [ cannot follow a leading ] in a character class; escape either bracket.";
+    const REVERSED: &str = "Reversed regex range.";
+    for (query, code, message) in [
+        ("/[][]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[^][]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[]a[]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[][a]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[][]]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[^]a[]/", "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[]!-[]/", "CQL_REGEX_SYNTAX", BRACKET),
+        (r#"regex("[][]")"#, "CQL_REGEX_SYNTAX", BRACKET),
+        ("/[]-0]/", "CQL_REGEX_SYNTAX", REVERSED),
+        ("/[^]-0]/", "CQL_REGEX_SYNTAX", REVERSED),
+        ("/[a--0]/", "CQL_REGEX_SYNTAX", REVERSED),
+        ("/[,--+]/", "CQL_REGEX_SYNTAX", REVERSED),
+        ("/[--+]/", "CQL_REGEX_SYNTAX", REVERSED),
+        (r#"regex("[a--0]")"#, "CQL_REGEX_SYNTAX", REVERSED),
+        (
+            "/[a--/",
+            "CQL_REGEX_SYNTAX",
+            "Unclosed regex character class.",
+        ),
+        (
+            r"/[a--\d]/",
+            "CQL_UNSUPPORTED_REGEX",
+            "Class range endpoints must be literal characters.",
+        ),
+    ] {
+        let result = check(query);
+        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message == message),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
 #[test]
 fn quoted_names_do_not_dispatch_as_function_calls() {
     for query in [

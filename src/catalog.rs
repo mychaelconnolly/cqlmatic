@@ -1310,11 +1310,13 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
                 return None;
             };
             let prefix = args.get("as").and_then(|v| v.text()).unwrap_or("");
-            outputs.extend(
-                values
-                    .iter()
-                    .map(|value| format!("{prefix}_{}", value.render())),
-            );
+            for value in values {
+                // Each name carries the value to at most four decimal places, not its spelling.
+                let number = crate::language::validate::numeric_literal(value)?;
+                let rounded = format!("{number:.4}");
+                let suffix = rounded.trim_end_matches('0').trim_end_matches('.');
+                outputs.insert(format!("{prefix}_{suffix}"));
+            }
         }
         "top" => {
             outputs = argument_fields("field");
