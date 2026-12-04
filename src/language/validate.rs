@@ -1026,10 +1026,10 @@ impl Checker<'_> {
                         let table = is_call(&p.steps[sort], &["table"]);
                         let mut message = String::from(match (spec.name, table) {
                             ("tail", false) => {
-                                "tail after sort can select a different set of rows from the last N in the sorted order. Reverse the sort order and use sort(..., limit=N) to select those N rows."
+                                "tail after sort can select a different set of rows from the last N in the sorted order. To select the opposite end of the input instead, reverse the sort order and use sort(..., limit=N); if sort already capped the input, reversing it selects from the full input rather than the capped rows."
                             }
                             ("tail", true) => {
-                                "tail after table can select a different set of rows from the last N in the table order. Reverse the table order and use table(..., limit=N) to select those N rows."
+                                "tail after table can select a different set of rows from the last N in the table order. To select the opposite end of the input instead, reverse the table order and use table(..., limit=N); if table already capped the input, reversing it selects from the full input rather than the capped rows."
                             }
                             (_, false) => {
                                 "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
@@ -1040,9 +1040,9 @@ impl Checker<'_> {
                         });
                         if !p.steps[sort + 1..index].iter().all(display_only) {
                             message.push_str(if table {
-                                " Move the stages between them ahead of table, so that its limit applies to the rows they keep."
+                                " Move filters and other row-changing stages between them ahead of table (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
                             } else {
-                                " Move the stages between them ahead of sort, so that its limit applies to the rows they keep."
+                                " Move filters and other row-changing stages between them ahead of sort (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
                             });
                         }
                         self.emit("CQL_SORT_HEAD", message, Some(c), true);
@@ -4782,7 +4782,8 @@ fn sort_followed_by_row_cap(steps: &[Step]) -> bool {
 }
 
 /// The `sort` or `table` whose order the `head` or `tail` at `index` ignores, unless the
-/// rows that can reach it are proven to fit within its limit.
+/// rows that can reach it are proven to fit within its limit and the ordering stage does not
+/// silently truncate a larger upstream input at its default 200-row limit.
 fn sort_ignored_by_row_cap(
     steps: &[Step],
     index: usize,
@@ -4793,8 +4794,16 @@ fn sort_ignored_by_row_cap(
     let Step::Call(call) = &steps[sort] else {
         return None;
     };
-    let kept = row_cap(call, None)
-        .and_then(|limit| pipeline_row_effect(&steps[sort + 1..index], Some(limit)).bound);
+    let upstream = pipeline_row_effect(&steps[..sort], None).bound;
+    let explicit = row_cap(call, None);
+    let bound = match (upstream, explicit) {
+        (Some(u), Some(e)) => Some(u.min(e)),
+        (Some(u), None) if u <= DEFAULT_ROW_LIMIT => Some(u),
+        (None, Some(e)) => Some(e),
+        _ => None,
+    };
+    let kept =
+        bound.and_then(|limit| pipeline_row_effect(&steps[sort + 1..index], Some(limit)).bound);
     (!matches!(
         (kept, row_cap(cap, default_row_cap(cap_name))),
         (Some(kept), Some(cap)) if kept <= cap

@@ -254,12 +254,15 @@ fn check_warns_on_sort_followed_by_head() {
         r#"sort(score, limit=1000) | case { score > 5 | sev := "hi"; * } | head(3)"#,
         r#"sort(score, limit=1000) | kind match { a => label := "a"; * => label := "b" } | head(3)"#,
         "sort(score, limit=5) | split(items) | head(10)",
+        "head(5) | sort(score) | split(items) | head(10)",
+        "head(250) | sort(score) | head(250)",
         "sort(score, limit=5) | join({kind=b}, field=user, max=3) | head(10)",
         "#repo=alpha | table([score]) | head(3)",
         "#repo=alpha | table([score]) | select([score]) | head(3)",
         "#repo=alpha | table([score, @timestamp]) | select([score, @timestamp]) | tail(3)",
         "#repo=alpha | table([score]) | score > 0 | head(3)",
         "table([score], limit=20) | head(3)",
+        r#"createEvents(["a=1", "a=2", "a=3"]) | table([@rawstring, @timestamp], limit=20) | head(2)"#,
         "groupBy([user]) | table([user, _count]) | head(10)",
         "groupBy([user]) | sort(_count, limit=1000) | table([user]) | head(10)",
     ] {
@@ -305,6 +308,10 @@ fn check_leaves_other_row_caps_quiet() {
         "sort(score, limit=max) | score > 0 | head(max)",
         "table([score], limit=3) | head(3)",
         "table([score], limit=3) | score > 0 | head(3)",
+        r#"createEvents(["a"]) | table([@timestamp, @rawstring], limit=20) | head(2)"#,
+        r#"createEvents(["a"]) | sort(@rawstring, limit=20) | @rawstring=* | head(2)"#,
+        "head(5) | sort(score) | head(10)",
+        "head(250) | sort(score, limit=max) | head(250)",
         "sort(score, limit=1000) | table([score], limit=3) | head(3)",
         "sort(score, limit=1000) | n := count() | head(3)",
     ] {
@@ -333,7 +340,7 @@ fn sort_head_message(query: &str) -> String {
 
 #[test]
 fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
-    const MOVE: &str = " Move the stages between them ahead of ";
+    const MOVE: &str = " Move filters and other row-changing stages between them ahead of ";
     for (query, start, moved) in [
         ("sort(score) | head(3)", "head after sort can", None),
         (
@@ -349,6 +356,11 @@ fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
         (
             "sort(score, limit=1000) | x := 1 | score > 5 | tail(3)",
             "tail after sort can",
+            Some("sort"),
+        ),
+        (
+            "a=* | sort(score, limit=20) | select([user]) | user=* | head(5)",
+            "head after sort can",
             Some("sort"),
         ),
         (
@@ -377,7 +389,7 @@ fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
         match moved {
             Some(stage) => assert!(
                 message.ends_with(&format!(
-                    "{MOVE}{stage}, so that its limit applies to the rows they keep."
+                    "{MOVE}{stage} (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
                 )),
                 "{query}: {message}"
             ),
@@ -390,7 +402,7 @@ fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
     );
     assert_eq!(
         sort_head_message("table([score, @timestamp], limit=20) | tail(3)"),
-        "tail after table can select a different set of rows from the last N in the table order. Reverse the table order and use table(..., limit=N) to select those N rows."
+        "tail after table can select a different set of rows from the last N in the table order. To select the opposite end of the input instead, reverse the table order and use table(..., limit=N); if table already capped the input, reversing it selects from the full input rather than the capped rows."
     );
 }
 
