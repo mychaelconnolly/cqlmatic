@@ -305,6 +305,146 @@ fn branch_validation_inherits_stream_and_repeated_reads_still_warn() {
     );
 }
 
+fn unparsed_field_reports(result: &Analysis) -> Vec<&Diagnostic> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_SYNTHETIC_FIELD_BEFORE_PARSE")
+        .collect()
+}
+
+#[test]
+fn fields_extracted_after_create_events_can_be_read() {
+    for query in [
+        r#"createEvents(["a=1"]) | kvParse() | a = 1"#,
+        r#"createEvents(["{\"a\":1}"]) | parseJson() | a = 1"#,
+        r#"createEvents(["a=1"]) | regex("a=(?<a>\\d+)") | a = 1"#,
+        r#"createEvents(["a=1"]) | @rawstring=/a=(?<a>\d+)/ | a = 1"#,
+        r#"createEvents(["a,b"]) | parseCsv(columns=[x, y]) | y = "b""#,
+        r#"createEvents(["a=1"]) | a := 1 | a = 1"#,
+        r#"createEvents(["a=1"]) | eval(a = 1) | a = 1"#,
+        r#"createEvents(["x"]) | eval(a = 1, b = a)"#,
+        r#"createEvents(["x"]) | eval(z = 1, a = z) | a = 1"#,
+        r#"createEvents(["abc"]) | wildcard("a*", field=[])"#,
+        r#"createEvents(["a=1"]) | count() | _count > 0"#,
+        r#"createEvents(["a=1"]) | groupBy([@rawstring]) | _count > 0"#,
+        r#"createEvents(["a=1"]) | x := count() | x > 0"#,
+        r#"createEvents(["a=1"]) | default(field=a, value=0) | a = 0"#,
+        r#"createEvents(["a=1"]) | length(@rawstring, as=len) | len > 2"#,
+        r#"createEvents(["a=1"]) | rename(field=@rawstring, as=raw) | raw = "a=1""#,
+        r#"createEvents(["a=1"]) | case { @rawstring=/a/ | k := "x"; * } | k = "x""#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            unparsed_field_reports(&result).is_empty(),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn fields_never_extracted_after_create_events_are_reported() {
+    for query in [
+        r#"createEvents(["a=1"]) | a = 1"#,
+        r#"createEvents(["a=1"]) | a = 1 | kvParse()"#,
+        r#"createEvents(["a=1"]) | case { a = 1 | x := 1; * }"#,
+        r#"createEvents(["a=1"]) | test(a == 1)"#,
+        r#"createEvents(["a=1"]) | in(a, values=[1])"#,
+        r#"createEvents(["a=1"]) | a =~ regex("1")"#,
+        r#"createEvents(["a=1"]) | sort(a)"#,
+        r#"createEvents(["a=1"]) | groupBy([a])"#,
+        r#"createEvents(["a=1"]) | select([a])"#,
+        r#"createEvents(["a=1"]) | neighbor(a)"#,
+        r#"createEvents(["a=1"]) | b := a + 1"#,
+        r#"createEvents(["a=1"]) | eval(b = a + 1)"#,
+        r#"createEvents(["x"]) | eval(b = a, a = 1)"#,
+        r#"createEvents(["x"]) | eval(a = a + 1)"#,
+        r#"createEvents(["a=1"]) | a = /(?<a>\d+)/"#,
+        r#"createEvents(["a=1"]) | format("%s", field=[a], as=f)"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let reported = unparsed_field_reports(&result);
+        assert_eq!(reported.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert!(reported[0].message.contains("'a'"), "{query}: {reported:?}");
+    }
+
+    let other_field = check(
+        r#"createEvents(["a=1"]) | regex("(?<a>\\d+)") | b = 1"#,
+        false,
+    );
+    assert_eq!(other_field.outcome, Outcome::NeedsFix, "{other_field:?}");
+    let reported = unparsed_field_reports(&other_field);
+    assert_eq!(reported.len(), 1, "{:?}", other_field.diagnostics);
+    assert!(reported[0].message.contains("'b'"), "{reported:?}");
+
+    let accepted = check(
+        "createEvents([\"a=1\"]) | a = 1\n// cqlmatic accept CQL_SYNTHETIC_FIELD_BEFORE_PARSE: the field is absent on purpose",
+        false,
+    );
+    assert_eq!(accepted.outcome, Outcome::Ready, "{accepted:?}");
+}
+
+#[test]
+fn drop_and_default_after_create_events_name_a_field_without_reading_it() {
+    for query in [
+        r#"createEvents(["a=1"]) | drop([a])"#,
+        r#"createEvents(["a=1"]) | default(field=a, value=0)"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            unparsed_field_reports(&result).is_empty(),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_projection_after_create_events_reports_one_code() {
+    let result = check(
+        r#"createEvents(["a=1"]) | select([@rawstring]) | a = 1"#,
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD"),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        unparsed_field_reports(&result).is_empty(),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn built_in_fields_of_create_events_stay_readable() {
+    for query in [
+        r#"createEvents(["a=1"]) | @timestamp > 0 | @timestamp.nanos > 0"#,
+        r#"createEvents(["a=1"]) | @rawstring = "a=1""#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_DROPPED_FIELD"
+                    && d.code != "CQL_SYNTHETIC_FIELD_BEFORE_PARSE"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
 #[test]
 fn diagnostic_classification_is_explicit_and_not_a_code_substring() {
     assert!(!Diagnostic::error("UNSUPPORTED_AS_TEXT", "an established rule").is_unsupported());

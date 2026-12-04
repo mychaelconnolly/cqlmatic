@@ -503,6 +503,9 @@ fn filters_inside_an_aggregate_function_after_create_events_are_not_called_unpar
     for query in [
         r#"createEvents(["a=1"]) | regex("a=(?<a>\\d+)") | groupBy([a], function={ a = 1 | count() })"#,
         r#"createEvents(["a=1 b=2"]) | count() | groupBy([_count], function={ _count > 0 | count(as=n) })"#,
+        r#"createEvents(["a,b"]) | parseCsv(columns=[x, y]) | groupBy([x], function={ y = "b" | count() })"#,
+        r#"createEvents(["a=1"]) | groupBy([@rawstring], function={ b := 1 | b = 1 | count() })"#,
+        r#"createEvents(["a=1"]) | groupBy([@rawstring], function={ regex("a=(?<a>\\d+)") | a = 1 | count() })"#,
     ] {
         let result = check_without_pack(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
@@ -515,6 +518,20 @@ fn filters_inside_an_aggregate_function_after_create_events_are_not_called_unpar
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn a_filter_inside_an_aggregate_function_reports_a_field_create_events_rows_lack() {
+    let query = r#"createEvents(["a=1"]) | groupBy([@rawstring], function=[count(), { a = 1 | count(as=long) }])"#;
+    let result = check_without_pack(query);
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    let reported: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_SYNTHETIC_FIELD_BEFORE_PARSE")
+        .collect();
+    assert_eq!(reported.len(), 1, "{:?}", result.diagnostics);
+    assert!(reported[0].message.contains("'a'"), "{:?}", reported[0]);
 }
 
 #[test]

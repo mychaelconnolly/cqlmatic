@@ -45,7 +45,6 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         enclosed_queries: 0,
         stored_input: true,
         synthetic_input: false,
-        extracted_input: false,
         time_interval_seen: false,
         in_branch: false,
     };
@@ -276,6 +275,7 @@ enum ProjectionOrigin {
     Projected,
     Correlate,
     ReadFile,
+    CreateEvents,
 }
 
 #[derive(Clone, Default)]
@@ -285,7 +285,6 @@ struct PipelineState {
     after_aggregate: bool,
     synthetic: bool,
     replaced: bool,
-    extracted: bool,
     ordered: bool,
     narrowed: bool,
     projected: Option<BTreeSet<String>>,
@@ -304,7 +303,6 @@ impl PipelineState {
         merged.after_aggregate = branches.iter().any(|b| b.after_aggregate);
         merged.synthetic = branches.iter().any(|b| b.synthetic);
         merged.replaced = branches.iter().any(|b| b.replaced);
-        merged.extracted = branches.iter().all(|b| b.extracted);
         merged.ordered = branches.iter().all(|b| b.ordered);
         merged.narrowed = branches.iter().all(|b| b.narrowed);
         merged.projected_origin = if branches
@@ -367,7 +365,6 @@ struct Checker<'a> {
     enclosed_queries: usize,
     stored_input: bool,
     synthetic_input: bool,
-    extracted_input: bool,
     time_interval_seen: bool,
     in_branch: bool,
 }
@@ -490,12 +487,19 @@ impl Checker<'_> {
                 .filter(|field| !available.contains(*field) && !element_of(available, field))
             {
                 self.dropped.insert(field.clone());
+                let mut code = "CQL_DROPPED_FIELD";
                 let message = if removed.contains(field) {
                     format!(
                         "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
                     )
                 } else {
                     match origin {
+                        ProjectionOrigin::CreateEvents => {
+                            code = "CQL_SYNTHETIC_FIELD_BEFORE_PARSE";
+                            format!(
+                                "createEvents emits raw strings, so '{field}' does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
+                            )
+                        }
                         ProjectionOrigin::Correlate => format!(
                             "'{field}' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
                         ),
@@ -507,7 +511,7 @@ impl Checker<'_> {
                         ),
                     }
                 };
-                self.emit("CQL_DROPPED_FIELD", message, call, true);
+                self.emit(code, message, call, true);
             }
         }
     }
@@ -611,7 +615,6 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
-            self.extracted_input,
         );
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_reads = std::mem::take(&mut self.reads);
@@ -624,7 +627,6 @@ impl Checker<'_> {
             mut after_aggregate,
             mut synthetic,
             mut replaced,
-            mut extracted,
             mut ordered,
             mut narrowed,
             mut projected,
@@ -686,7 +688,6 @@ impl Checker<'_> {
             self.ordered_input = ordered;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
-            self.extracted_input = extracted;
             if context == QueryContext::Mandatory
                 && mandatory_link
                 && !matches!(step, Step::Link { .. })
@@ -756,6 +757,13 @@ impl Checker<'_> {
                     self.check_empty_negations(f, &present);
                     present.extend(fields_proven_present(f));
                     narrowed |= narrowing_filter(f);
+                    self.projected_reads(
+                        previous,
+                        projected.as_ref(),
+                        projected_origin,
+                        &removed,
+                        None,
+                    );
                     for pattern in positive_regexes(f) {
                         let captures = regex_captures(pattern);
                         for cap in &captures {
@@ -765,20 +773,6 @@ impl Checker<'_> {
                             available.extend(captures);
                         }
                     }
-                    if synthetic
-                        && !extracted
-                        && context != QueryContext::Subaggregate
-                        && has_non_raw_comparison(f)
-                    {
-                        self.emit("CQL_SYNTHETIC_FIELD_BEFORE_PARSE","createEvents emits raw strings. Parse before filtering extracted fields.",None,true);
-                    }
-                    self.projected_reads(
-                        previous,
-                        projected.as_ref(),
-                        projected_origin,
-                        &removed,
-                        None,
-                    );
                 }
                 Step::Assign { field, value } => {
                     self.fields.insert(field.clone());
@@ -894,7 +888,6 @@ impl Checker<'_> {
                             after_aggregate,
                             synthetic,
                             replaced,
-                            extracted,
                             ordered,
                             narrowed,
                             projected: projected.clone(),
@@ -907,7 +900,6 @@ impl Checker<'_> {
                     after_aggregate = merged.after_aggregate;
                     synthetic = merged.synthetic;
                     replaced = merged.replaced;
-                    extracted = merged.extracted;
                     ordered = merged.ordered;
                     narrowed = merged.narrowed;
                     projected = merged.projected;
@@ -954,7 +946,6 @@ impl Checker<'_> {
                             after_aggregate,
                             synthetic,
                             replaced,
-                            extracted,
                             ordered,
                             narrowed,
                             projected: projected.clone(),
@@ -967,7 +958,6 @@ impl Checker<'_> {
                     after_aggregate = merged.after_aggregate;
                     synthetic = merged.synthetic;
                     replaced = merged.replaced;
-                    extracted = merged.extracted;
                     ordered = merged.ordered;
                     narrowed = merged.narrowed;
                     projected = merged.projected;
@@ -1089,7 +1079,6 @@ impl Checker<'_> {
                                 after_aggregate,
                                 synthetic,
                                 replaced,
-                                extracted,
                                 ordered,
                                 narrowed,
                                 projected: projected.clone(),
@@ -1113,7 +1102,6 @@ impl Checker<'_> {
                         }
                         synthetic = c.name.eq_ignore_ascii_case("createEvents");
                         replaced = true;
-                        extracted = false;
                         aggregated = false;
                         ordered = false;
                         narrowed = false;
@@ -1192,7 +1180,6 @@ impl Checker<'_> {
                             removed.clear();
                         }
                         "parsejson" | "kvparse" => {
-                            extracted = true;
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
@@ -1285,6 +1272,14 @@ impl Checker<'_> {
                                     available.extend(defaulted);
                                 }
                             }
+                        }
+                        "createevents" => {
+                            projected = Some(
+                                ["@rawstring", "@timestamp", "@timestamp.nanos"]
+                                    .map(String::from)
+                                    .into(),
+                            );
+                            projected_origin = ProjectionOrigin::CreateEvents;
                         }
                         "readfile" => {
                             projected = args
@@ -1420,7 +1415,6 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
-            self.extracted_input,
         ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
         self.reads = enclosing_reads;
@@ -1433,7 +1427,6 @@ impl Checker<'_> {
             after_aggregate,
             synthetic,
             replaced,
-            extracted,
             ordered,
             narrowed,
             projected,
@@ -1777,6 +1770,7 @@ impl Checker<'_> {
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
         }
+        let ordered = resolved.ordered;
         let args = resolved.arguments;
         if spec.name == "wildcard" && !args.contains_key("field") {
             self.free_text(Some(c));
@@ -2510,10 +2504,23 @@ impl Checker<'_> {
                 }
             }
         }
+        if spec.name == "eval" {
+            let mut written = BTreeSet::new();
+            for (name, value) in &ordered {
+                self.output_field(name, Some(c));
+                let prior = std::mem::take(&mut self.reads);
+                self.scalar_value(value, tables);
+                let expression_reads = std::mem::replace(&mut self.reads, prior);
+                self.reads.extend(
+                    expression_reads
+                        .into_iter()
+                        .filter(|field| !written.contains(field) && !element_of(&written, field)),
+                );
+                written.insert(name.clone());
+            }
+        }
         for (name, value) in &args {
             if spec.name == "eval" {
-                self.output_field(name, Some(c));
-                self.scalar_value(value, tables);
                 continue;
             }
             let Some(kind) = spec.argument_kind(name) else {
@@ -3446,7 +3453,6 @@ impl Checker<'_> {
                     aggregated: self.aggregate_input,
                     after_aggregate: self.after_aggregate,
                     synthetic: self.synthetic_input,
-                    extracted: self.extracted_input,
                     ordered: self.ordered_input,
                     replaced: !self.stored_input,
                     narrowed: self.narrowed,
@@ -5899,18 +5905,6 @@ fn named_values(value: &Value, names: &mut BTreeSet<String>) {
             }
         }
         _ => {}
-    }
-}
-
-fn has_non_raw_comparison(f: &Filter) -> bool {
-    match f {
-        Filter::Compare { field, .. } => !matches!(
-            field.as_str(),
-            "@rawstring" | "@timestamp" | "@timestamp.nanos"
-        ),
-        Filter::And(xs) | Filter::Or(xs) => xs.iter().any(has_non_raw_comparison),
-        Filter::Not(x) => has_non_raw_comparison(x),
-        _ => false,
     }
 }
 
