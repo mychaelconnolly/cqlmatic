@@ -19,7 +19,16 @@ use std::{
 // Execution reads the process-wide cancellation flag, which the native pause test sets.
 static SIGNAL: Mutex<()> = Mutex::new(());
 
-const BASE: [&str; 3] = ["volume", "dataset-facet", "fieldset"];
+const BASE: [&str; 3] = ["volume", "volume-dataset", "fieldset"];
+/// The first search of each source: its volume alone at sources-only depth, otherwise with its
+/// dataset listing.
+fn volume_kind(r: &DiscoverRequest) -> &'static str {
+    if r.depth == discovery::DiscoveryDepth::SourcesOnly {
+        "volume"
+    } else {
+        "volume-dataset"
+    }
+}
 
 fn request(sources: &[&str], end: &str, quick: bool) -> DiscoverRequest {
     let mut value = json!({"schema_version":1,
@@ -73,11 +82,14 @@ impl World {
         match probe.kind.as_str() {
             "census" => self.census.clone(),
             "volume" => vec![json!({"events":self.volume.get(&source).copied().unwrap_or(10)})],
+            "volume-dataset" => {
+                vec![json!({"total":self.volume.get(&source).copied().unwrap_or(10)})]
+            }
             "fieldset" if probe.start == r.start && window_minutes(r) > 15 => {
                 listing(self.full.get(&source).map_or(&[][..], Vec::as_slice))
             }
             "fieldset" => listing(self.recent.get(&source).map_or(&[][..], Vec::as_slice)),
-            "dataset-facet" | "record-kind-facet" | "kind-fieldset" | "value-facet" => vec![],
+            "record-kind-facet" | "kind-fieldset" | "value-facet" => vec![],
             // One event of the source, projected onto its first sampled field.
             "value-sample" => vec![json!({probe.fields[0].as_str():format!("{source}-event")})],
             "tag-batch" => {
@@ -249,7 +261,7 @@ fn ids(r: &DiscoverRequest, probes: &[Probe]) -> Vec<String> {
 fn assert_stage_order(probes: &[Probe], sources: &[&str]) {
     let volumes = &probes[..sources.len()];
     assert!(
-        volumes.iter().all(|probe| probe.kind == "volume"),
+        volumes.iter().all(|probe| probe.kind == "volume-dataset"),
         "{:?}",
         kinds(probes)
     );
@@ -282,8 +294,8 @@ fn assert_stage_order(probes: &[Probe], sources: &[&str]) {
 fn stage(probe: &Probe) -> u8 {
     match probe.kind.as_str() {
         "census" => 0,
-        "volume" => 1,
-        "dataset-facet" | "fieldset" => 2,
+        "volume" | "volume-dataset" => 1,
+        "fieldset" => 2,
         _ => 3,
     }
 }
@@ -304,7 +316,7 @@ fn second_source_volume_is_the_second_search_and_base_listings_precede_dependent
         let world = World::live(&sources);
         let (relayed, failure) = relay(&r, &world);
         assert!(failure.is_none(), "{failure:?}");
-        assert_eq!(relayed[1].kind, "volume");
+        assert_eq!(relayed[1].kind, "volume-dataset");
         assert_eq!(source_of(&relayed[1]), "two");
         assert_stage_order(&relayed, &sources);
         let (executed, activated) = execute(&r, &world);
@@ -329,18 +341,18 @@ fn sparse_fallback_listing_stays_in_the_base_pass() {
         .position(|probe| probe.kind == "fieldset" && probe.start == r.start)
         .expect("source one takes the full-window listing");
     assert_eq!(source_of(&relayed[fallback]), "one");
-    assert!(fallback < 6, "{:?}", kinds(&relayed));
+    assert!(fallback < 5, "{:?}", kinds(&relayed));
     let (executed, activated) = execute(&r, &world);
     assert!(activated);
     assert_eq!(ids(&r, &executed), ids(&r, &relayed));
 }
 
 #[test]
-fn an_empty_second_listing_fails_after_three_searches_per_source() {
+fn an_empty_second_listing_fails_after_two_searches_per_source() {
     let _lock = SIGNAL.lock().unwrap();
     let sources = ["one", "two"];
     // A 15 minute window has no wider listing; a longer window spends one fallback search.
-    for (end, searches) in [("2026-01-01T00:15:00Z", 6), ("2026-01-01T01:00:00Z", 7)] {
+    for (end, searches) in [("2026-01-01T00:15:00Z", 4), ("2026-01-01T01:00:00Z", 5)] {
         for quick in [false, true] {
             let r = request(&sources, end, quick);
             let mut world = World::live(&sources);
@@ -379,7 +391,11 @@ fn a_zero_first_source_costs_one_search_in_every_depth() {
         world.volume.insert("one".into(), 0);
         let (relayed, failure) = relay(&r, &world);
         assert!(failure.is_none(), "{failure:?}");
-        assert_eq!(kinds(&relayed)[..2], ["one:volume", "two:volume"]);
+        let volume = volume_kind(&r);
+        assert_eq!(
+            kinds(&relayed)[..2],
+            [format!("one:{volume}"), format!("two:{volume}")]
+        );
         assert!(relayed[1..].iter().all(|probe| source_of(probe) == "two"));
         let (executed, activated) = execute(&r, &world);
         assert!(activated);
@@ -414,7 +430,7 @@ fn census_is_the_only_first_probe_even_with_requested_sources() {
             assert!(
                 relayed[1..=expected.len()]
                     .iter()
-                    .all(|probe| probe.kind == "volume"),
+                    .all(|probe| probe.kind == volume_kind(&r)),
                 "{:?}",
                 kinds(&relayed)
             );
@@ -440,10 +456,17 @@ fn initial_plan_lists_only_volumes_and_names_the_gated_stages() {
         let plan = discovery::initial_plan(&r).unwrap();
         let initial = plan["initial_probes"].as_array().unwrap();
         assert_eq!(initial.len(), 2, "{plan}");
-        assert!(initial.iter().all(|probe| probe["kind"] == "volume"));
+        assert!(
+            initial
+                .iter()
+                .all(|probe| probe["kind"] == "volume-dataset")
+        );
         assert_eq!(initial[1]["source"]["type"], "two");
         let stages = plan["deferred_stages"].to_string();
-        assert!(stages.contains("dataset facet"), "{stages}");
+        assert!(
+            stages.contains("combined volume and dataset search"),
+            "{stages}"
+        );
         assert!(stages.contains("fieldset"), "{stages}");
     }
 }
@@ -551,7 +574,7 @@ fn capped_mandatory_selection_failure_stops_after_listings() {
     ] {
         let mut r = request(&sources, "2026-01-01T00:15:00Z", true);
         r.max_population_fields_per_source = Some(1);
-        r.max_queries = 8;
+        r.max_queries = 6;
         r.value_fields = vec!["alpha".into(), "beta".into()];
         if explicit {
             let mut value = serde_json::to_value(&r).unwrap();
@@ -563,7 +586,7 @@ fn capped_mandatory_selection_failure_stops_after_listings() {
         let (relayed, failure) = relay(&r, &world);
         let failure = failure.expect("capped mandatory mismatch must fail");
         assert_eq!(failure.message, expected_message);
-        assert_eq!(relayed.len(), 6, "{:?}", kinds(&relayed));
+        assert_eq!(relayed.len(), 4, "{:?}", kinds(&relayed));
         assert!(
             relayed
                 .iter()
@@ -573,7 +596,7 @@ fn capped_mandatory_selection_failure_stops_after_listings() {
         );
         let (executed, activated) = execute(&r, &world);
         assert!(!activated);
-        assert_eq!(executed.len(), 6);
+        assert_eq!(executed.len(), 4);
         assert_eq!(ids(&r, &executed), ids(&r, &relayed));
 
         // Resumable MCP with a tight budget surfaces the selection failure instead of budget exhaustion.
@@ -613,7 +636,7 @@ fn capped_mandatory_selection_failure_stops_after_listings() {
                 break answered;
             }
         };
-        assert_eq!(charged, 6, "explicit={explicit}");
+        assert_eq!(charged, 4, "explicit={explicit}");
         assert_eq!(final_step.status, "failed");
         assert_eq!(final_step.diagnostics[0].message, expected_message);
     }

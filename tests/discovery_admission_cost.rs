@@ -201,6 +201,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v5");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
         bytes.extend_from_slice(b"\0bounded-discovery-v4");
     }
@@ -427,15 +430,15 @@ fn admission_is_read_only() {
         "sources":names.iter().map(|name| json!({"repo":name})).collect::<Vec<_>>(),
         "population_fields":selections,"max_queries":1000,"max_seconds":60}))
     .unwrap();
-    assert_eq!(estimate(&explicit).1, 5 * 205);
+    assert_eq!(estimate(&explicit).1, 5 * 204);
     let ceiling = discovery::admit(&explicit, None, now).unwrap_err();
     assert_eq!(
         ceiling.message,
-        "The 1025 searches needed when every selected source has events exceed the 1000-query ceiling. Select fewer sources or population fields."
+        "The 1020 searches needed when every selected source has events exceed the 1000-query ceiling. Select fewer sources or population fields."
     );
     explicit.sources.pop();
     explicit.population_fields.pop();
-    assert_eq!(estimate(&explicit).1, 4 * 205);
+    assert_eq!(estimate(&explicit).1, 4 * 204);
     discovery::admit(&explicit, None, now).unwrap();
     // A predecessor created at the same instant admits the run, but activation still needs a
     // candidate created after it.
@@ -523,11 +526,12 @@ fn as_plan_request(dir: &Temp, index: usize, plan: &str, change: impl Fn(&mut Va
     saved["request_sha256"] = json!(sha256_hex(&serde_json::to_vec(&typed).unwrap()));
     saved["request"] = serde_json::to_value(&typed).unwrap();
     saved["discovery_algorithm"] = json!(plan);
-    // Only 0.1.14 wrote the sampleless plan; the earlier plan here is this build's own history.
-    saved["producer_version"] = json!(if plan == "bounded-discovery-v3" {
-        "0.1.14"
-    } else {
-        env!("CARGO_PKG_VERSION")
+    // Only 0.1.15 wrote the plan before this one and only 0.1.14 the sampleless plan; the
+    // earlier plan here is this build's own history.
+    saved["producer_version"] = json!(match plan {
+        "bounded-discovery-v4" => "0.1.15",
+        "bounded-discovery-v3" => "0.1.14",
+        _ => env!("CARGO_PKG_VERSION"),
     });
     save_checkpoint(&path, &mut saved);
     let mut state = read(&dir.state());
@@ -565,7 +569,7 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
             );
             call(&dir, prepare_action(&[], START, END, 4));
             let step = next_probe(&dir, None, false);
-            let file = answer_file(&dir, json!([{"events":0}]));
+            let file = answer_file(&dir, json!([{"total":0}]));
             let step = next_probe(&dir, Some((&step["probe"]["probe_id"], &file)), false);
             assert_eq!(step["state"], "failed", "{step}");
         }
@@ -584,27 +588,30 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
             (None, None)
         );
         status(&dir);
-        // The same history as the sampleless plan keeps that plan's own unclipped figures.
-        let sampleless = as_plan_request(&dir, 0, "bounded-discovery-v3", |_| {});
-        let inspected = mcp::inspect_state(&sampleless).unwrap();
-        let cost = mcp::cost(&inspected, 0).searches;
-        let expected = if case == "future" {
-            (Some(2), Some(2), Some(2), Some(false))
-        } else {
-            // A literal type selector answers its #type facet from the volume.
-            (Some(4), Some(4), Some(20), Some(true))
-        };
-        assert_eq!(
-            (
-                cost.expected_low,
-                cost.minimum_all_live,
-                cost.expected_high,
-                cost.below_expected_high
-            ),
-            expected,
-            "{case}"
-        );
-        status(&dir);
+        // The same history as the plan of 0.1.15 or the sampleless plan keeps that plan's own
+        // unclipped figures; the sampleless plan took no value sample.
+        for (plan, most) in [("bounded-discovery-v4", 21), ("bounded-discovery-v3", 20)] {
+            let retained = as_plan_request(&dir, 0, plan, |_| {});
+            let inspected = mcp::inspect_state(&retained).unwrap();
+            let cost = mcp::cost(&inspected, 0).searches;
+            let expected = if case == "future" {
+                (Some(2), Some(2), Some(2), Some(false))
+            } else {
+                // A literal type selector answers its #type facet from the volume.
+                (Some(4), Some(4), Some(most), Some(true))
+            };
+            assert_eq!(
+                (
+                    cost.expected_low,
+                    cost.minimum_all_live,
+                    cost.expected_high,
+                    cost.below_expected_high
+                ),
+                expected,
+                "{case} {plan}"
+            );
+            status(&dir);
+        }
         as_earlier_plan_request(&dir, 0, |_| {});
         let bytes = (fs::read(&path).unwrap(), fs::read(dir.state()).unwrap());
         for action in [
@@ -621,8 +628,9 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         );
     }
 
-    // A repository source: the sampleless plan keeps Quick's (4, 4, 21); the current plan adds
-    // the value sample to the most, (4, 4, 22).
+    // A repository source: the sampleless plan keeps Quick's (4, 4, 21) and the plan of 0.1.15,
+    // with its value sample, (4, 4, 22); the current plan lists datasets with the volume,
+    // (3, 3, 21).
     let dir = Temp::new();
     confirm(
         &dir,
@@ -635,6 +643,8 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         let cost = mcp::cost(&mcp::inspect_state(path).unwrap(), 0).searches;
         (cost.expected_low, cost.minimum_all_live, cost.expected_high)
     };
+    assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
+    as_plan_request(&dir, 0, "bounded-discovery-v4", |_| {});
     assert_eq!(figures(&path), (Some(4), Some(4), Some(22)));
     as_plan_request(&dir, 0, "bounded-discovery-v3", |_| {});
     assert_eq!(figures(&path), (Some(4), Some(4), Some(21)));
@@ -657,6 +667,7 @@ struct Source {
     w: BTreeMap<String, u64>,
     datasets: Vec<Value>,
     facets: BTreeMap<String, Vec<Value>>,
+    values: BTreeMap<String, Vec<Value>>,
     rare: Vec<String>,
 }
 impl Source {
@@ -669,6 +680,7 @@ impl Source {
             w: BTreeMap::new(),
             datasets: vec![],
             facets: BTreeMap::new(),
+            values: BTreeMap::new(),
             rare: vec![],
         }
     }
@@ -704,6 +716,17 @@ impl Source {
         );
         self
     }
+    /// The answer to a value search of `field`.
+    fn values(mut self, field: &str, values: &[(&str, u64)]) -> Self {
+        self.values.insert(
+            field.into(),
+            values
+                .iter()
+                .map(|(value, events)| json!({field:value,"events":events}))
+                .collect(),
+        );
+        self
+    }
     fn datasets(mut self, values: &[(&str, u64)]) -> Self {
         self.datasets = values
             .iter()
@@ -726,7 +749,16 @@ impl Source {
         };
         match p.kind.as_str() {
             "volume" => vec![json!({"events":self.volume})],
-            "dataset-facet" => self.datasets.clone(),
+            "volume-dataset" if self.datasets.is_empty() => vec![json!({"total":self.volume})],
+            "volume-dataset" => self
+                .datasets
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row["total"] = json!(self.volume);
+                    row
+                })
+                .collect(),
             "fieldset" if full && r.start != SHORT_START => listing(&self.full),
             "fieldset" => listing(&self.sample),
             "tag-batch" | "population" => {
@@ -750,7 +782,12 @@ impl Source {
                 })
             }
             "kind-fieldset" => listing(&self.rare),
-            "value-facet" | "value-sample" => vec![],
+            "value-facet" => self
+                .values
+                .get(p.field.as_deref().unwrap())
+                .cloned()
+                .unwrap_or_default(),
+            "value-sample" => vec![],
             other => panic!("unexpected probe {other}"),
         }
     }
@@ -963,7 +1000,7 @@ fn exact_facets() {
         "{:?}",
         kinds(&probes)
     );
-    assert_eq!(probes.len(), 6);
+    assert_eq!(probes.len(), 5);
     assert_eq!(
         record_kind(&pack, "#event.dataset"),
         &json!({"field":"#event.dataset","values":["a","b","c","d"],"truncated":false})
@@ -1038,7 +1075,7 @@ fn exact_facets() {
         "{:?}",
         kinds(&probes)
     );
-    assert_eq!(probes.len(), 6);
+    assert_eq!(probes.len(), 5);
     assert_eq!(
         record_kind(&pack, "#type"),
         &json!({"field":"#type","values":["pinned"],"truncated":false})
@@ -1047,12 +1084,12 @@ fn exact_facets() {
     let record = field(&pack, "#type");
     assert_eq!(record["coverage"]["observed"], true);
     let capture = proof(&report, record);
-    assert_eq!(capture.probe.kind, "volume");
+    assert_eq!(capture.probe.kind, "volume-dataset");
     assert_eq!(record["observation_window"], format!("{START}/{END}"));
     let r = pinned("pin*ned");
     let (probes, pack, _) = witness(&r, &typed("pin*ned"));
     assert_eq!(count(&probes, "record-kind-facet"), 1);
-    assert_eq!(probes.len(), 7);
+    assert_eq!(probes.len(), 6);
     assert_eq!(record_kind(&pack, "#type")["values"], json!(["pin*ned"]));
     // A literal type the source never lists or counts takes no facet and no volume proof: its
     // tag batch zero stands.
@@ -1066,11 +1103,19 @@ fn exact_facets() {
 
     // Its proof is the volume answer: a #type hint queued before the run resolves with it; one
     // queued after the last search that measures #type stays open, with no later facet search.
-    let (work, volume) = hinted_type_run(false);
+    let (work, volume) = hinted_type_run(&["#type"]);
     assert_eq!(work["resolution"]["kind"], "inventoried", "{work}");
     assert_eq!(work["resolution"]["evidence"][0]["fields"]["#type"], volume);
-    let (work, _) = hinted_type_run(true);
+    let (work, _) = hinted_type_run_after_batch();
     assert!(work["resolution"].is_null(), "{work}");
+    // A hint that names a new source alone resolves with the same search, which counted the
+    // source's events.
+    let (work, volume) = hinted_type_run(&[]);
+    assert_eq!(work["resolution"]["kind"], "inventoried", "{work}");
+    assert_eq!(
+        work["resolution"]["evidence"][0]["source_probe_id"], volume,
+        "{work}"
+    );
 
     // Repository only, one dataset and several types: the type facet is searched and drives the
     // rare-kind listings.
@@ -1105,22 +1150,16 @@ fn exact_facets() {
         &json!({"field":"#event.dataset","values":["only"],"truncated":false})
     );
 
-    // Partial answers: until the base listings answer, no facet is planned, and once they do the
+    // Partial answers: until the base searches answer, no facet is planned, and once they do the
     // reused facets never appear.
     let r = request(&["synthetic"], json!({"kind_fields":["#event.dataset"]}));
     let world = world_with_tags();
     let mut answers = BTreeMap::new();
     let first = discovery::frontier(&r, &answers).unwrap();
-    assert_eq!(kinds(&first), ["volume"]);
+    assert_eq!(kinds(&first), ["volume-dataset"]);
     for probe in &first {
         answers.insert(discovery::probe_id(VIEW, probe), world.rows(&r, probe));
     }
-    let second = discovery::frontier(&r, &answers).unwrap();
-    assert_eq!(kinds(&second), ["dataset-facet", "fieldset"]);
-    answers.insert(
-        discovery::probe_id(VIEW, &second[0]),
-        world.rows(&r, &second[0]),
-    );
     // The dataset listing alone does not let the run skip the fieldset.
     assert_eq!(
         kinds(&discovery::frontier(&r, &answers).unwrap()),
@@ -1144,6 +1183,266 @@ fn exact_facets() {
     let pinned_searched = searches(&pinned("pin*ned"), &typed("pin*ned"));
     assert_eq!(pinned_searched, pinned_saved + 1);
 }
+/// A field's sampled values in pack order, with the search that proves each.
+fn sampled<'a>(
+    pack: &'a Pack,
+    report: &'a discovery::DiscoverReport,
+    name: &str,
+) -> Vec<(&'a Value, &'a discovery::Capture)> {
+    let id = &field(pack, name)["id"];
+    pack.data
+        .values
+        .iter()
+        .filter(|value| value["field_id"] == *id)
+        .map(|value| {
+            assert_eq!(value["value_kind"], "sample");
+            assert_eq!(value["vocabulary"], "sampled");
+            assert_eq!(value["evidence_kind"], "observed");
+            let id = value["provenance_ids"][0].as_str().unwrap();
+            assert_eq!(
+                pack.data
+                    .provenance
+                    .iter()
+                    .filter(|record| record["id"] == id)
+                    .count(),
+                1,
+                "{id}"
+            );
+            (&value["value"], proof(report, value))
+        })
+        .collect()
+}
+/// The value records of a field without their proof, and the field's value shapes.
+fn value_records(pack: &Pack, name: &str) -> (Vec<Value>, Value) {
+    let record = field(pack, name);
+    let values = pack
+        .data
+        .values
+        .iter()
+        .filter(|value| value["field_id"] == record["id"])
+        .map(|value| {
+            let mut value = value.clone();
+            value.as_object_mut().unwrap().remove("provenance_ids");
+            value
+        })
+        .collect();
+    (values, record["value_shapes"].clone())
+}
+
+#[test]
+fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
+    let kinds_of = |n: usize| -> Vec<(String, u64)> {
+        (0..n)
+            .map(|index| (format!("kind-{index:02}"), 1 + index as u64))
+            .collect()
+    };
+    fn named(values: &[(String, u64)]) -> Vec<(&str, u64)> {
+        values.iter().map(|(v, n)| (v.as_str(), *n)).collect()
+    }
+    let listed = |values: &[(&str, u64)]| {
+        Source::live(&["event.kind", "user"])
+            .a(&[("event.kind", 100), ("user", 100)])
+            .w(&[("event.kind", 100), ("user", 100)])
+            .facet("event.kind", values)
+            .values("event.kind", values)
+    };
+
+    // A searched kind facet of at most 25 values over the value window is the value sample:
+    // no value search, zero counts dropped, most frequent first and then by value.
+    let short_full = short(request(
+        &["synthetic"],
+        json!({"value_fields":["event.kind"]}),
+    ));
+    let three = [("b", 5), ("zero", 0), ("c", 5), ("a", 9)];
+    let (probes, pack, report) = witness(&short_full, &World::of(&[("synthetic", listed(&three))]));
+    assert_eq!(count(&probes, "value-facet"), 0, "{:?}", kinds(&probes));
+    assert_eq!(count(&probes, "record-kind-facet"), 1);
+    let values = sampled(&pack, &report, "event.kind");
+    assert_eq!(
+        values.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    for (_, capture) in &values {
+        assert_eq!(capture.probe.kind, "record-kind-facet");
+        assert_eq!(capture.probe.field.as_deref(), Some("event.kind"));
+        assert_eq!(capture.probe.start, short_full.start);
+    }
+    assert_eq!(field(&pack, "event.kind")["value_shapes"], json!(["text"]));
+
+    // Over a longer window the kind facet covers more than the value sample, so the value
+    // search runs; its sample of the same rows gives the same values and shapes.
+    let split_full = request(&["synthetic"], json!({"value_fields":["event.kind"]}));
+    let (probes, searched, searched_report) =
+        witness(&split_full, &World::of(&[("synthetic", listed(&three))]));
+    assert_eq!(count(&probes, "value-facet"), 1);
+    let proofs = sampled(&searched, &searched_report, "event.kind");
+    assert!(
+        proofs
+            .iter()
+            .all(|(_, capture)| capture.probe.kind == "value-facet")
+    );
+    let mut reused = value_records(&pack, "event.kind");
+    let mut search = value_records(&searched, "event.kind");
+    for records in [&mut reused.0, &mut search.0] {
+        records.sort_by_key(|record| record["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(reused, search);
+
+    // 25 values are reused; 26, or a facet cut at its 50-row limit, take the value search.
+    for (rows, value_searches) in [(25, 0), (26, 1), (50, 1)] {
+        let values = kinds_of(rows);
+        let world = World::of(&[("synthetic", listed(&named(&values)))]);
+        for r in [
+            &short_full,
+            &short(quick(
+                &["synthetic"],
+                json!({"value_fields":["event.kind"]}),
+            )),
+        ] {
+            let (probes, pack, report) = witness(r, &world);
+            assert_eq!(count(&probes, "value-facet"), value_searches, "{rows} rows");
+            assert_eq!(count(&probes, "record-kind-facet"), 1, "{rows} rows");
+            let kept = sampled(&pack, &report, "event.kind");
+            assert_eq!(kept.len(), rows, "{rows} rows");
+            let proof = if value_searches == 0 {
+                "record-kind-facet"
+            } else {
+                "value-facet"
+            };
+            assert!(
+                kept.iter().all(|(_, capture)| capture.probe.kind == proof),
+                "{rows} rows"
+            );
+        }
+    }
+
+    // The value search of a kind candidate waits for its facet, whose size decides it.
+    let world = World::of(&[("synthetic", listed(&named(&kinds_of(26))))]);
+    let mut answers = BTreeMap::new();
+    let facet = loop {
+        let pending = discovery::frontier(&short_full, &answers).unwrap();
+        assert_eq!(count(&pending, "value-facet"), 0, "{:?}", kinds(&pending));
+        if let [probe] = &pending[..]
+            && probe.kind == "record-kind-facet"
+        {
+            break probe.clone();
+        }
+        for probe in pending.iter().filter(|p| p.kind != "record-kind-facet") {
+            answers.insert(
+                discovery::probe_id(VIEW, probe),
+                world.rows(&short_full, probe),
+            );
+        }
+    };
+    answers.insert(
+        discovery::probe_id(VIEW, &facet),
+        world.rows(&short_full, &facet),
+    );
+    assert_eq!(
+        kinds(&discovery::frontier(&short_full, &answers).unwrap()),
+        ["value-facet"]
+    );
+
+    // The dataset listing of the first search answers a requested dataset value field, in a
+    // short window and after a fallback listing, whether or not the datasets cover every event.
+    let datasets = [("b", 2), ("a", 2), ("c", 7)];
+    let with_datasets = |source: Source| {
+        source
+            .datasets(&datasets)
+            .values("#event.dataset", &datasets)
+    };
+    let short_quick = short(quick(
+        &["synthetic"],
+        json!({"value_fields":["#event.dataset"]}),
+    ));
+    let fallback = quick(&["synthetic"], json!({"value_fields":["#event.dataset"]}));
+    let sparse = Source::live(&[])
+        .full(strings(&["#event.dataset", "user"]))
+        .w(&[("#event.dataset", 11), ("user", 100)]);
+    let recent = Source::live(&["#event.dataset", "user"])
+        .a(&[("#event.dataset", 11), ("user", 100)])
+        .w(&[("#event.dataset", 11), ("user", 100)]);
+    for (r, source) in [(&short_quick, recent.clone()), (&fallback, sparse)] {
+        let (probes, pack, report) =
+            witness(r, &World::of(&[("synthetic", with_datasets(source))]));
+        assert_eq!(count(&probes, "value-facet"), 0, "{:?}", kinds(&probes));
+        let values = sampled(&pack, &report, "#event.dataset");
+        assert_eq!(
+            values.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+        for (_, capture) in &values {
+            assert_eq!(capture.probe.kind, "volume-dataset");
+        }
+        assert_eq!(
+            values[0].1.probe,
+            proof(&report, &pack.data.sources[0]).probe,
+            "the source and its dataset values share one proof"
+        );
+    }
+    // With the recent listing answered, the same request over the longer window searches.
+    let (probes, pack, report) = witness(
+        &fallback,
+        &World::of(&[("synthetic", with_datasets(recent))]),
+    );
+    assert_eq!(count(&probes, "value-facet"), 1);
+    assert!(
+        sampled(&pack, &report, "#event.dataset")
+            .iter()
+            .all(|(_, capture)| capture.probe.kind == "value-facet")
+    );
+    // More than 25 datasets take the value search even over the same window.
+    let many = kinds_of(26);
+    let many_datasets = Source::live(&["#event.dataset", "user"])
+        .w(&[("#event.dataset", 400), ("user", 100)])
+        .datasets(&named(&many))
+        .values("#event.dataset", &named(&many)[..25]);
+    let probes = witness(&short_quick, &World::of(&[("synthetic", many_datasets)])).0;
+    assert_eq!(count(&probes, "value-facet"), 1);
+
+    // The single type of a literal type selector, counted by the volume, answers a requested
+    // #type value field where the run measured the type; otherwise the value search runs.
+    let mut pinned = short(quick(&[], json!({"value_fields":["#type"]})));
+    pinned.sources = vec![Scope {
+        type_: Some("pinned".into()),
+        ..Scope::default()
+    }];
+    let typed = Source::live(&["#type", "user"]).w(&[("#type", 1000), ("user", 100)]);
+    let (probes, pack, report) = witness(&pinned, &World::of(&[("pinned", typed)]));
+    assert_eq!(count(&probes, "value-facet"), 0, "{:?}", kinds(&probes));
+    let values = sampled(&pack, &report, "#type");
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].0, "pinned");
+    assert_eq!(values[0].1.probe.kind, "volume-dataset");
+    let untyped = Source::live(&["user"]).w(&[("user", 100)]);
+    let (probes, pack, _) = witness(&pinned, &World::of(&[("pinned", untyped)]));
+    assert_eq!(count(&probes, "value-facet"), 1);
+    assert!(pack.data.values.is_empty());
+
+    // The cheapest path leaves out the value searches the first search answers. Over a longer
+    // window only a fallback listing lets it, at the cost of that listing.
+    assert_eq!(estimate(&short_quick), (3, 3, 11));
+    let bare = Source::live(&["#Vendor"]).w(&[("#Vendor", 10)]);
+    assert_eq!(
+        searches(&short_quick, &World::of(&[("synthetic", bare)])),
+        3
+    );
+    assert_eq!(estimate(&fallback).0, 4);
+    assert_eq!(estimate(&pinned).0, 3);
+    let mut both = quick(&[], json!({"value_fields":["#type","#event.dataset"]}));
+    both.sources = pinned.sources.clone();
+    assert_eq!(estimate(&both).0, 4);
+    let sparse = Source::live(&[])
+        .full(strings(&["#type"]))
+        .w(&[("#type", 1000)]);
+    let probes = witness(&both, &World::of(&[("pinned", sparse)])).0;
+    assert_eq!(
+        kinds(&probes),
+        ["volume-dataset", "fieldset", "fieldset", "tag-batch"]
+    );
+    let direct = Source::live(&["#type"]).a(&[("#type", 100)]);
+    assert_eq!(searches(&both, &World::of(&[("pinned", direct)])), 5);
+}
 fn wire_probe(wire: &Value) -> Probe {
     let args = &wire["mcp"]["arguments"];
     Probe {
@@ -1156,15 +1455,27 @@ fn wire_probe(wire: &Value) -> Probe {
         field: serde_json::from_value(wire["field"].clone()).unwrap(),
     }
 }
-/// A Quick inventory run for a literal type whose `#type` hint is queued before the run or
-/// after its tag batch answer, the last search that measures `#type`; the pending work item
-/// afterwards and the volume probe ID.
-fn hinted_type_run(after_batch: bool) -> (Value, String) {
+/// A Quick inventory run for a literal type with a hint for `fields` queued before the run;
+/// the pending work item afterwards and the volume probe ID.
+fn hinted_type_run(fields: &[&str]) -> (Value, String) {
+    hinted_run(fields, false)
+}
+/// The same run with its `#type` hint queued after the tag batch answer, the last search that
+/// measures `#type`.
+fn hinted_type_run_after_batch() -> (Value, String) {
+    hinted_run(&["#type"], true)
+}
+fn hinted_run(fields: &[&str], after_batch: bool) -> (Value, String) {
     let dir = Temp::new();
-    confirm(&dir, "sources-and-fields", &[json!({"type":"pinned"})]);
     let hint = json!({"kind":"record-inventory-hints","environment":environment_value(),
-        "hints":[{"source":{"type":"pinned"},"fields":["#type"]}]});
-    if !after_batch {
+        "hints":[{"source":{"type":"pinned"},"fields":fields}]});
+    if fields.is_empty() {
+        // A hint without fields is open work only for a source the inventory does not yet hold.
+        confirm(&dir, "sources-and-fields", &[json!({"type":"other"})]);
+        call(&dir, hint.clone());
+    }
+    confirm(&dir, "sources-and-fields", &[json!({"type":"pinned"})]);
+    if !after_batch && !fields.is_empty() {
         call(&dir, hint.clone());
     }
     let world = World::of(&[(
@@ -1185,7 +1496,7 @@ fn hinted_type_run(after_batch: bool) -> (Value, String) {
             &dir,
             json!({"kind":"discovery-step","answers":[{"probe_id":id,"result_file":file}]}),
         );
-        if probe.kind == "volume" {
+        if probe.kind == "volume-dataset" {
             volume = id.as_str().unwrap().to_string();
         }
         if probe.kind == "tag-batch" && after_batch {
@@ -1222,13 +1533,13 @@ fn world_datasets(datasets: &[(&str, u64)]) -> World {
 /// Answer each next-probe search: `quiet` sources have no events; a live source lists only a
 /// counted tag, its cheapest path.
 fn rows_for(query: &str, quiet: &[&str]) -> Value {
-    if query.ends_with("count(as=events)") {
-        let events = if quiet.iter().any(|name| query.contains(name)) {
+    if query.contains("groupBy([#event.dataset]") {
+        let total = if quiet.iter().any(|name| query.contains(name)) {
             0
         } else {
             1000
         };
-        json!([{"events":events}])
+        json!([{"total":total}])
     } else if query.ends_with("fieldset()") {
         json!([{"field":"#Vendor"}])
     } else if query.contains("stats([count(as=total)") {
@@ -1249,9 +1560,9 @@ fn rows_for(query: &str, quiet: &[&str]) -> Value {
 fn expected_cost(cost: &Value, used: u64, limit: u64) {
     let searches = &cost["searches"];
     assert_eq!(searches["used"], used, "{cost}");
-    assert_eq!(searches["expected_low"], 5, "{cost}");
-    assert_eq!(searches["minimum_all_live"], 8, "{cost}");
-    assert_eq!(searches["expected_high"], 44, "{cost}");
+    assert_eq!(searches["expected_low"], 4, "{cost}");
+    assert_eq!(searches["minimum_all_live"], 6, "{cost}");
+    assert_eq!(searches["expected_high"], 42, "{cost}");
     assert_eq!(searches["limit"], limit, "{cost}");
     assert_eq!(searches["below_expected_high"], true, "{cost}");
 }
@@ -1292,37 +1603,37 @@ fn drive(dir: &Temp, quiet: &[&str], limit: u64, brief: bool) -> (Value, u64) {
 #[test]
 fn two_live_or_quiet() {
     let sources = [json!({"repo":"alpha_repo"}), json!({"repo":"bravo_repo"})];
-    let planned = quick(&["alpha_repo", "bravo_repo"], json!({"max_queries":8}));
-    assert_eq!(estimate(&planned), (5, 8, 44));
+    let planned = quick(&["alpha_repo", "bravo_repo"], json!({"max_queries":6}));
+    assert_eq!(estimate(&planned), (4, 6, 42));
     let shown = discovery::initial_plan(&planned).unwrap();
     assert_eq!(
         shown["searches"],
-        json!({"expected_low":5,"minimum_all_live":8,"expected_high":44,"limit":8,"below_expected_high":true})
+        json!({"expected_low":4,"minimum_all_live":6,"expected_high":42,"limit":6,"below_expected_high":true})
     );
 
-    // A limit of 7 cannot complete both sources live.
+    // A limit of 5 cannot complete both sources live.
     let dir = Temp::new();
     confirm(&dir, "sources-and-fields", &sources);
     let before = (fs::read(dir.state()).unwrap(), entries(&dir));
-    let refusal = refused_with(&dir, &prepare_action(&[], START, END, 7), &[]);
+    let refusal = refused_with(&dir, &prepare_action(&[], START, END, 5), &[]);
     assert!(
         refusal["message"]
             .as_str()
             .unwrap()
-            .contains("Set max_queries to at least 8."),
+            .contains("Set max_queries to at least 6."),
         "{refusal}"
     );
     assert!((fs::read(dir.state()).unwrap(), entries(&dir)) == before);
 
-    // At 8: one quiet and one live source activate at 5, both live at 8, all quiet fails at 2.
+    // At 6: one quiet and one live source activate at 4, both live at 6, all quiet fails at 2.
     for (quiet, brief, total, outcome) in [
-        (vec!["alpha_repo"], true, 5, "complete"),
-        (vec![], false, 8, "complete"),
+        (vec!["alpha_repo"], true, 4, "complete"),
+        (vec![], false, 6, "complete"),
         (vec!["alpha_repo", "bravo_repo"], false, 2, "failed"),
     ] {
         let dir = Temp::new();
         confirm(&dir, "sources-and-fields", &sources);
-        let (step, used) = drive(&dir, &quiet, 8, brief);
+        let (step, used) = drive(&dir, &quiet, 6, brief);
         assert_eq!(used, total, "{quiet:?}");
         assert_eq!(step["state"], outcome, "{quiet:?}: {step}");
         assert_eq!(
@@ -1334,22 +1645,22 @@ fn two_live_or_quiet() {
     // The discovery-step brief projects the boolean beside the minimum.
     let dir = Temp::new();
     confirm(&dir, "sources-and-fields", &sources);
-    call(&dir, prepare_action(&[], START, END, 8));
+    call(&dir, prepare_action(&[], START, END, 6));
     let brief = call_with(
         &dir,
         json!({"kind":"discovery-step","answers":[]}),
         &["--brief"],
     );
-    expected_cost(&brief["action"]["cost"], 0, 8);
+    expected_cost(&brief["action"]["cost"], 0, 6);
 
     // Pause and resume keep the charge, the figures and the allowance.
     let paused = call(&dir, json!({"kind":"pause-discovery"}));
     assert_eq!(paused["action"]["relay"]["status"], "paused", "{paused}");
     let resumed = call(&dir, json!({"kind":"resume-discovery"}));
-    expected_cost(&resumed["action"]["relay"]["cost"], 0, 8);
+    expected_cost(&resumed["action"]["relay"]["cost"], 0, 6);
     let step = next_probe(&dir, None, false);
-    expected_cost(&step["cost"], 1, 8);
-    expected_cost(&next_probe(&dir, None, false)["cost"], 1, 8);
+    expected_cost(&step["cost"], 1, 6);
+    expected_cost(&next_probe(&dir, None, false)["cost"], 1, 6);
     // State and checkpoint round-trip byte for byte through this build's types.
     let bytes = fs::read(dir.state()).unwrap();
     let parsed: InventoryState = serde_json::from_slice(&bytes).unwrap();
@@ -1393,62 +1704,65 @@ fn busiest(fields: Vec<String>, fallback: bool, kinds: &[&str]) -> Source {
 
 #[test]
 fn reachable_cost_matrix() {
-    // Quick, the full window longer than the sample window: cheapest 4, most 22.
+    // Quick, the full window longer than the sample window: cheapest 3, most 21.
     let r = quick(&["synthetic"], json!({}));
-    assert_eq!(estimate(&r), (4, 4, 22));
+    assert_eq!(estimate(&r), (3, 3, 21));
     let cheapest = World::of(&[(
         "synthetic",
         Source::live(&["#Vendor"]).a(&[("#Vendor", 10)]),
     )]);
     let (probes, _, _) = witness(&r, &cheapest);
-    assert_eq!(
-        kinds(&probes),
-        ["volume", "dataset-facet", "fieldset", "tag-batch"]
-    );
-    // Most without the fallback: two population windows; with the sparse fallback: one window
-    // and the fallback listing. Either way the selected plain fields take a value sample.
+    assert_eq!(kinds(&probes), ["volume-dataset", "fieldset", "tag-batch"]);
+    // Most without the fallback: ten rare-kind listings and two population windows. The sparse
+    // fallback lists the whole window, so it takes no rare-kind listing and one population
+    // window. Either way the selected plain fields take a value sample.
     let split = {
         let mut source = busiest(plain("p", 19), false, &[]);
         source.rare = plain("r", 5);
         source
     };
     let probes = witness(&r, &World::of(&[("synthetic", split)])).0;
-    assert_eq!(probes.len(), 22, "{:?}", kinds(&probes));
+    assert_eq!(probes.len(), 21, "{:?}", kinds(&probes));
     assert_eq!(count(&probes, "value-sample"), 1);
     assert_eq!(count(&probes, "population"), 2);
     assert_eq!(count(&probes, "record-kind-facet"), 5);
     assert_eq!(count(&probes, "kind-fieldset"), 10);
     let sparse = busiest(plain("p", 25), true, &[]);
     let probes = witness(&r, &World::of(&[("synthetic", sparse)])).0;
-    assert_eq!(probes.len(), 22, "{:?}", kinds(&probes));
+    assert_eq!(probes.len(), 11, "{:?}", kinds(&probes));
     assert_eq!(count(&probes, "fieldset"), 2);
     assert_eq!(count(&probes, "population"), 1);
-    // Quick, equal windows: no fallback and one population window.
+    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(count(&probes, "kind-fieldset"), 0);
+    // Quick, equal windows: no fallback, no rare-kind listing and one population window.
     let r = short(quick(&["synthetic"], json!({})));
-    assert_eq!(estimate(&r), (4, 4, 21));
+    assert_eq!(estimate(&r), (3, 3, 10));
     let mut equal = busiest(plain("p", 30), false, &[]);
     equal.full = equal.sample.clone();
     equal.w = equal.a.clone();
-    assert_eq!(searches(&r, &World::of(&[("synthetic", equal)])), 21);
-    assert_eq!(searches(&r, &cheapest), 4);
+    let probes = witness(&r, &World::of(&[("synthetic", equal)])).0;
+    assert_eq!(probes.len(), 10, "{:?}", kinds(&probes));
+    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(count(&probes, "kind-fieldset"), 0);
+    assert_eq!(searches(&r, &cheapest), 3);
 
     // Full, automatic fields: 4,000 listed fields after a fallback, no rare listings, and the
     // value sample.
     let r = request(&["synthetic"], json!({}));
-    assert_eq!(estimate(&r), (4, 4, 211));
+    assert_eq!(estimate(&r), (3, 3, 210));
     let full = busiest(plain("p", 3999), true, &[]);
     let probes = witness(&r, &World::of(&[("synthetic", full.clone())])).0;
-    assert_eq!(probes.len(), 211);
+    assert_eq!(probes.len(), 210);
     assert_eq!(count(&probes, "kind-fieldset"), 0);
-    assert_eq!(searches(&r, &cheapest), 4);
+    assert_eq!(searches(&r, &cheapest), 3);
 
     // Full, explicit plain fields: 1, 20, 21, 40 and 41 fields, each path with its value sample.
     for (n, low, high) in [
-        (1, 6, 12),
-        (20, 6, 12),
-        (21, 7, 13),
-        (40, 7, 13),
-        (41, 8, 14),
+        (1, 5, 11),
+        (20, 5, 11),
+        (21, 6, 12),
+        (40, 6, 12),
+        (41, 7, 13),
     ] {
         let fields = plain("p", n);
         let r = request(
@@ -1484,15 +1798,17 @@ fn reachable_cost_matrix() {
         &["alpha", "bravo"],
         json!({"kind_fields":["custom.kind"],"value_fields":["value.field"]}),
     );
-    assert_eq!(estimate(&r), (6, 10, 48));
+    assert_eq!(estimate(&r), (5, 8, 46));
     let world = World::of(&[
         ("alpha", Source::quiet()),
         ("bravo", Source::live(&["#Vendor"]).a(&[("#Vendor", 10)])),
     ]);
-    assert_eq!(searches(&r, &world), 6);
-    let busy = busiest(plain("p", 25), true, &["custom.kind"]).facet("custom.kind", &[("one", 5)]);
+    assert_eq!(searches(&r, &world), 5);
+    let mut busy =
+        busiest(plain("p", 19), false, &["custom.kind"]).facet("custom.kind", &[("one", 5)]);
+    busy.rare = plain("r", 5);
     let world = World::of(&[("alpha", busy.clone()), ("bravo", busy)]);
-    assert_eq!(searches(&r, &world), 48);
+    assert_eq!(searches(&r, &world), 46);
 
     // (a) Full with an explicit selection succeeds when it omits observed kind and value fields.
     let r = request(
@@ -1531,22 +1847,22 @@ fn reachable_cost_matrix() {
         r
     };
     let r = omitting(short(quick(&["synthetic"], json!({}))));
-    assert_eq!(estimate(&r), (6, 6, 6));
+    assert_eq!(estimate(&r), (5, 5, 5));
     let user = Source::live(&["user"])
         .a(&[("user", 10)])
         .w(&[("user", 10)]);
     let probes = witness(&r, &World::of(&[("synthetic", user.clone())])).0;
-    assert_eq!(probes.len(), 6);
+    assert_eq!(probes.len(), 5);
     let r = omitting(quick(&["synthetic"], json!({})));
-    assert_eq!(estimate(&r), (6, 6, 7));
+    assert_eq!(estimate(&r), (5, 5, 6));
     // The selected name is sampled even where the recent listing did not name it.
     let unlisted = Source::live(&["other"]).w(&[("user", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 6);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 5);
     let sparse = Source::live(&[])
         .full(strings(&["user"]))
         .w(&[("user", 10)]);
     let probes = witness(&r, &World::of(&[("synthetic", sparse)])).0;
-    assert_eq!(probes.len(), 7);
+    assert_eq!(probes.len(), 6);
     assert_eq!(
         count(&probes, "record-kind-facet") + count(&probes, "kind-fieldset"),
         0
@@ -1555,55 +1871,55 @@ fn reachable_cost_matrix() {
     let observed = user.datasets(&[("one", 5), ("two", 5)]);
     assert!(plan(&r, &World::of(&[("synthetic", observed)])).is_err());
 
-    // (c) An explicit tagged kind candidate over a longer window costs 5: a listed one takes its
-    // facet, an unlisted one a full-window count. With 20 plain fields, 7, adding their value
-    // sample. Over equal windows, or a tag that is no kind candidate, 4: tags take no sample.
+    // (c) An explicit tagged kind candidate over a longer window costs 4: a listed one takes its
+    // facet, an unlisted one a full-window count. With 20 plain fields, 6, adding their value
+    // sample. Over equal windows, or a tag that is no kind candidate, 3: tags take no sample.
     let module = |extra: &[&str]| {
         let mut fields = vec!["#event.module".to_string()];
         fields.extend(extra.iter().map(|field| field.to_string()));
         json!({"population_fields":[{"source":{"repo":"synthetic"},"fields":fields}]})
     };
     let r = quick(&["synthetic"], module(&[]));
-    assert_eq!(estimate(&r).0, 5);
+    assert_eq!(estimate(&r).0, 4);
     let listed = Source::live(&["#event.module"])
         .a(&[("#event.module", 10)])
         .facet("#event.module", &[("one", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("synthetic", listed)])), 5);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", listed)])), 4);
     let unlisted = Source::live(&["other"]).w(&[("#event.module", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 5);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 4);
     let twenty = plain("p", 20);
     let twenty: Vec<&str> = twenty.iter().map(String::as_str).collect();
     // Twenty-one selected fields exceed the Quick cap, so Full selects them.
     let r = request(&["synthetic"], module(&twenty));
-    assert_eq!(estimate(&r).0, 7);
+    assert_eq!(estimate(&r).0, 6);
     let mut listed = Source::live(&[]);
     listed.sample = strings(&twenty);
-    assert_eq!(searches(&r, &World::of(&[("synthetic", listed)])), 7);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", listed)])), 6);
     let r = short(quick(&["synthetic"], module(&[])));
-    assert_eq!(estimate(&r).0, 4);
+    assert_eq!(estimate(&r).0, 3);
     assert_eq!(
         searches(&r, &World::of(&[("synthetic", Source::live(&["other"]))])),
-        4
+        3
     );
     let r = quick(
         &["synthetic"],
         json!({"population_fields":[{"source":{"repo":"synthetic"},"fields":["#Vendor"]}]}),
     );
-    assert_eq!(estimate(&r).0, 4);
-    assert_eq!(searches(&r, &cheapest), 4);
+    assert_eq!(estimate(&r).0, 3);
+    assert_eq!(searches(&r, &cheapest), 3);
 
     // Requested kinds share the 20-field cap: 20 of 21 observed succeed, 21 or an omitted one in
     // an explicit selection fail.
     let custom = plain("kind.", 21);
     let r = quick(&["synthetic"], json!({"kind_fields":custom}));
-    assert_eq!(estimate(&r).2, 42);
-    let mut twenty = busiest(vec![], true, &[]);
-    twenty.full.extend(custom[..20].iter().cloned());
+    assert_eq!(estimate(&r).2, 40);
+    let mut twenty = busiest(vec![], false, &[]);
+    twenty.sample.extend(custom[..20].iter().cloned());
     for kind in &custom[..20] {
-        twenty = twenty.facet(kind, &[("one", 1)]).w(&[(kind.as_str(), 50)]);
+        twenty = twenty.facet(kind, &[("one", 1)]).a(&[(kind.as_str(), 50)]);
     }
     let probes = witness(&r, &World::of(&[("synthetic", twenty)])).0;
-    assert_eq!(probes.len(), 42);
+    assert_eq!(probes.len(), 40);
     let mut all = Source::live(&[]);
     all.sample = custom.clone();
     assert!(plan(&r, &World::of(&[("synthetic", all)])).is_err());
@@ -1613,20 +1929,20 @@ fn reachable_cost_matrix() {
     let listed = Source::live(&["kind.0001", "user"]);
     assert!(plan(&omitted, &World::of(&[("synthetic", listed)])).is_err());
 
-    // Above the 1,000-search ceiling: five Full sources can take 1,055 searches and 100 Quick
-    // sources 2,200. The highest total within the limit completes; the most exhausts it.
+    // Above the 1,000-search ceiling: five Full sources can take 1,050 searches and 100 Quick
+    // sources 2,100. The highest total within the limit completes; the most exhausts it.
     let names: Vec<String> = (0..5).map(|index| format!("full-{index}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let r = request(&refs, json!({}));
-    assert_eq!(estimate(&r), (4 + 4, 20, 1055));
+    assert_eq!(estimate(&r), (4 + 3, 15, 1050));
     let shown = discovery::initial_plan(&r).unwrap();
-    assert_eq!(shown["searches"]["expected_high"], 1055);
+    assert_eq!(shown["searches"]["expected_high"], 1050);
     assert_eq!(shown["searches"]["below_expected_high"], true);
     let mut sources: Vec<(&str, Source)> =
         refs[..4].iter().map(|name| (*name, full.clone())).collect();
-    // 4 × 211 plus 156: three base searches, the fallback, the tag batch, five facets, 145
+    // 4 × 210 plus 160: two base searches, the fallback, the tag batch, five facets, 150
     // population chunks and the value sample.
-    sources.push((refs[4], busiest(plain("p", 2899), true, &[])));
+    sources.push((refs[4], busiest(plain("p", 2999), true, &[])));
     let at_ceiling = World::of(&sources);
     let probes = witness(&r, &at_ceiling).0;
     assert_eq!(probes.len(), 1000);
@@ -1637,7 +1953,7 @@ fn reachable_cost_matrix() {
             .collect::<Vec<_>>(),
     );
     let planned = plan(&r, &most).unwrap();
-    assert_eq!(planned.len(), 1055);
+    assert_eq!(planned.len(), 1050);
     let (emitted, result, _) = native(&r, &most, &planned);
     assert_eq!(emitted.len(), 1000);
     assert!(
@@ -1650,23 +1966,23 @@ fn reachable_cost_matrix() {
     let names: Vec<String> = (0..100).map(|index| format!("quick-{index:03}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let r = quick(&refs, json!({}));
-    assert_eq!(estimate(&r), (99 + 4, 400, 2200));
+    assert_eq!(estimate(&r), (99 + 3, 300, 2100));
     let busy = {
         let mut source = busiest(plain("p", 19), false, &[]);
         source.rare = plain("r", 5);
         source
     };
-    // 42 × 22 plus 6 × 4 on the cheapest path plus 52 quiet sources.
-    let mut sources: Vec<(&str, Source)> = refs[..42]
+    // 44 × 21 plus 10 × 3 on the cheapest path plus 46 quiet sources.
+    let mut sources: Vec<(&str, Source)> = refs[..44]
         .iter()
         .map(|name| (*name, busy.clone()))
         .collect();
     sources.extend(
-        refs[42..48]
+        refs[44..54]
             .iter()
             .map(|name| (*name, Source::live(&["#Vendor"]).a(&[("#Vendor", 10)]))),
     );
-    sources.extend(refs[48..].iter().map(|name| (*name, Source::quiet())));
+    sources.extend(refs[54..].iter().map(|name| (*name, Source::quiet())));
     assert_eq!(witness(&r, &World::of(&sources)).0.len(), 1000);
     let most = World::of(
         &refs
@@ -1675,7 +1991,7 @@ fn reachable_cost_matrix() {
             .collect::<Vec<_>>(),
     );
     let planned = plan(&r, &most).unwrap();
-    assert_eq!(planned.len(), 2200);
+    assert_eq!(planned.len(), 2100);
     let (emitted, result, _) = native(&r, &most, &planned);
     assert_eq!(emitted.len(), 1000);
     assert!(result.is_err());
@@ -1684,7 +2000,7 @@ fn reachable_cost_matrix() {
 #[test]
 fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     // Finding 1: Quick explicit selection omitting a requested kind fails right after
-    // the tag batch proves it positive (4 charges), never reserving facets or rare fieldsets.
+    // the tag batch proves it positive (3 charges), never reserving facets or rare fieldsets.
     let dir = Temp::new();
     confirm(&dir, "sources-and-fields", &[json!({"repo":"demo"})]);
     let ids = source_ids(&dir);
@@ -1701,7 +2017,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     action["population_fields"] = json!([{"source":{"repo":"demo"},"fields":["user"]}]);
     let prepared = call(&dir, action);
     assert_eq!(
-        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 6,
+        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 5,
         "{prepared}"
     );
 
@@ -1719,12 +2035,12 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
             )
         };
         if reply["state"] == "failed" {
-            assert_eq!(reply["cost"]["searches"]["used"], 4, "{reply}");
+            assert_eq!(reply["cost"]["searches"]["used"], 3, "{reply}");
             assert_eq!(
                 reply["diagnostics"][0]["code"], "DISCOVERY_EVIDENCE",
                 "{reply}"
             );
-            assert_eq!(used, 4);
+            assert_eq!(used, 3);
             break;
         }
         assert_eq!(reply["state"], "probe", "{reply}");
@@ -1732,10 +2048,10 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
         let query = reply["probe"]["arguments"]["query_string"]
             .as_str()
             .unwrap();
-        let rows = if query.contains("groupBy(") {
+        let rows = if query.contains("groupBy([#event.dataset]") {
+            json!({"result":[{"total":1000}]})
+        } else if query.contains("groupBy(") {
             json!({"result":[]})
-        } else if query.contains("count(as=events)") {
-            json!({"result":[{"events":1000}]})
         } else if query.contains("fieldset()") {
             json!({"result":[{"field":"user"}]})
         } else if query.contains("count(field=\"#type\"") {
@@ -1752,10 +2068,10 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
         write(&answer_file, &rows);
         last_reply = reply;
     }
-    assert_eq!(used, 4);
+    assert_eq!(used, 3);
     assert!(read(&dir.state())["active_pack"].is_null());
 
-    // Native execution also stops after exactly 4 searches.
+    // Native execution also stops after exactly 3 searches.
     let mut r = short(quick(
         &["demo"],
         json!({"kind_fields":kinds_req,"max_queries":32}),
@@ -1778,21 +2094,21 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     source = source.facet("#type", &types);
     let world = World::of(&[("demo", source)]);
     assert!(plan(&r, &world).is_err());
-    // Feed the first 4 base+tag probes directly into native backend and verify stop at 4.
+    // Feed the first 3 base+tag probes directly into native backend and verify stop at 3.
     let mut answers = BTreeMap::new();
-    let mut first_four = Vec::new();
+    let mut first_three = Vec::new();
     while let Ok(pending) = discovery::frontier(&r, &answers) {
         if pending.is_empty() {
             break;
         }
         for probe in pending {
             answers.insert(discovery::probe_id(VIEW, &probe), world.rows(&r, &probe));
-            first_four.push(probe);
+            first_three.push(probe);
         }
     }
-    assert_eq!(first_four.len(), 4);
-    let (emitted, result, _) = native(&r, &world, &first_four);
-    assert_eq!(emitted.len(), 4);
+    assert_eq!(first_three.len(), 3);
+    let (emitted, result, _) = native(&r, &world, &first_three);
+    assert_eq!(emitted.len(), 3);
     assert!(result.unwrap_err().message.contains(
         "Explicit population selections must include observed requested kind/value fields."
     ));
@@ -1801,7 +2117,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
 #[test]
 fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     // Full with explicit 22 fields (event.kind, custom.kind, 18 plain, #Vendor, #ecs.version):
-    // proven max is 13 across fallback, 2-listed-kind, and 1-listed-kind paths, each with the
+    // proven max is 12 across fallback, 2-listed-kind, and 1-listed-kind paths, each with the
     // value sample of its fixed selection.
     let mut selected = vec!["event.kind".to_string(), "custom.kind".to_string()];
     selected.extend(plain("ord.", 18));
@@ -1809,16 +2125,16 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     selected.push("#ecs.version".into());
     let mut r = request(
         &["demo"],
-        json!({"kind_fields":["custom.kind"],"max_queries":13}),
+        json!({"kind_fields":["custom.kind"],"max_queries":12}),
     );
     r.population_fields =
         serde_json::from_value(json!([{"source":{"repo":"demo"},"fields":selected}])).unwrap();
-    assert_eq!(estimate(&r), (6, 6, 13));
+    assert_eq!(estimate(&r), (5, 5, 12));
     let shown = discovery::initial_plan(&r).unwrap();
-    assert_eq!(shown["searches"]["expected_high"], 13);
+    assert_eq!(shown["searches"]["expected_high"], 12);
     assert_eq!(shown["searches"]["below_expected_high"], false);
 
-    // Path 1: sparse fallback (4 + 1 + 6 + 1 + 1 = 13).
+    // Path 1: sparse fallback (3 + 1 + 6 + 1 + 1 = 12).
     let mut fallback = Source::live(&[]).full(vec!["event.kind".into(), "custom.kind".into()]);
     fallback = fallback
         .w(&[
@@ -1835,9 +2151,9 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event_simpleName", &[("a", 10)])
         .facet("event.kind", &[("a", 10)])
         .facet("custom.kind", &[("a", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", fallback)])), 13);
+    assert_eq!(searches(&r, &World::of(&[("demo", fallback)])), 12);
 
-    // Path 2: recent listing names both plain kinds (4 + 0 + 6 + 2 + 1 = 13).
+    // Path 2: recent listing names both plain kinds (3 + 0 + 6 + 2 + 1 = 12).
     let mut both = Source::live(&["event.kind", "custom.kind"])
         .a(&[
             ("#type", 10),
@@ -1855,9 +2171,9 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("custom.kind", &[("a", 10)]);
     both.w.insert("#Vendor".into(), 1);
     both.w.insert("#ecs.version".into(), 1);
-    assert_eq!(searches(&r, &World::of(&[("demo", both)])), 13);
+    assert_eq!(searches(&r, &World::of(&[("demo", both)])), 12);
 
-    // Path 3: recent listing names 1 plain kind (4 + 0 + 5 + 3 + 1 = 13).
+    // Path 3: recent listing names 1 plain kind (3 + 0 + 5 + 3 + 1 = 12).
     let one = Source::live(&["event.kind"])
         .a(&[
             ("#type", 10),
@@ -1871,19 +2187,20 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event.kind", &[("a", 10)])
         .facet("#event_simpleName", &[("a", 10)])
         .facet("event.kind", &[("a", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", one)])), 13);
+    assert_eq!(searches(&r, &World::of(&[("demo", one)])), 12);
 
     // Capped automatic over a 15-minute window with `cap` custom tagged kinds:
     // mandatory same-window tags occupy slots and reuse the tag batch. Every tag positive fills
     // the cap with tags and takes no value sample; with the last tag absent an eligible field
-    // takes its slot, at the same old cost plus the sample.
+    // takes its slot, at the same old cost plus the sample. The listing covers the whole
+    // window, so a multi-valued kind takes no rare-kind listing.
     for (cap, expected_max) in [
-        (1usize, 21u32),
-        (2, 22),
-        (19, 40),
-        (20, 41),
-        (21, 42),
-        (40, 62),
+        (1usize, 10u32),
+        (2, 11),
+        (19, 29),
+        (20, 30),
+        (21, 31),
+        (40, 51),
     ] {
         let custom_tags: Vec<String> = (1..=cap).map(|i| format!("#custom.tag{i:02}")).collect();
         let r = short(request(
@@ -1916,6 +2233,7 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         src.rare = vec!["extra.plain".into()];
         let (probes, _, _) = witness(&r, &World::of(&[("demo", src.clone())]));
         assert_eq!(probes.len(), expected_max as usize - 1, "cap={cap}");
+        assert_eq!(count(&probes, "kind-fieldset"), 0, "cap={cap}");
         assert_eq!(count(&probes, "value-sample"), 0, "cap={cap}");
         src.w.insert(custom_tags.last().unwrap().clone(), 0);
         let (probes, _, _) = witness(&r, &World::of(&[("demo", src)]));
@@ -1923,14 +2241,14 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         assert_eq!(count(&probes, "value-sample"), 1, "cap={cap}");
     }
 
-    // Over a split window, unlisted mandatory tags go to full-window population and reach 63 at
-    // cap=40; with one tag absent the listed plain field takes its slot and its sample: 64.
+    // Over a split window, unlisted mandatory tags go to full-window population and reach 62 at
+    // cap=40; with one tag absent the listed plain field takes its slot and its sample: 63.
     let custom_tags: Vec<String> = (1..=40).map(|i| format!("#custom.tag{i:02}")).collect();
     let split_40 = request(
         &["demo"],
         json!({"max_population_fields_per_source":40,"kind_fields":custom_tags}),
     );
-    assert_eq!(estimate(&split_40).2, 64);
+    assert_eq!(estimate(&split_40).2, 63);
     let mut src = Source::live(&["event.kind"]);
     for tag in [
         "#type",
@@ -1957,20 +2275,22 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("event.kind", &[("e1", 10)]);
     assert_eq!(
         searches(&split_40, &World::of(&[("demo", src.clone())])),
-        63
+        62
     );
     let last = custom_tags.last().unwrap().clone();
     src.a.insert(last.clone(), 0);
     src.w.insert(last, 0);
     let (probes, _, _) = witness(&split_40, &World::of(&[("demo", src)]));
-    assert_eq!(probes.len(), 64);
+    assert_eq!(probes.len(), 63);
     let sample = probes.iter().find(|p| p.kind == "value-sample").unwrap();
     assert_eq!(sample.fields, ["event.kind"]);
 
-    // Quick with one additional plain kind activates at 23 and matches expected_high = 23.
+    // Quick with one additional plain kind activates at 22 and matches expected_high = 22: its
+    // recent listing names both plain kinds and a rare kind lists fields of its own.
     let r = quick(&["demo"], json!({"kind_fields":["custom.kind"]}));
-    assert_eq!(estimate(&r).2, 23);
-    let mut src = Source::live(&[]).full(vec!["event.kind".into(), "custom.kind".into()]);
+    assert_eq!(estimate(&r).2, 22);
+    let mut src = Source::live(&["event.kind", "custom.kind"]);
+    src.rare = plain("r", 5);
     for tag in [
         "#type",
         "#event.module",
@@ -1979,7 +2299,7 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         "event.kind",
         "custom.kind",
     ] {
-        src.w.insert(tag.into(), 100);
+        src.a.insert(tag.into(), 100);
     }
     src = src
         .facet("#type", &rare_refs)
@@ -1988,7 +2308,7 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event_simpleName", &[("s1", 10)])
         .facet("event.kind", &[("e1", 10)])
         .facet("custom.kind", &[("c1", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", src)])), 23);
+    assert_eq!(searches(&r, &World::of(&[("demo", src)])), 22);
 }
 
 #[test]

@@ -19,7 +19,7 @@ use std::{
 const REQUEST: &str = include_str!("../examples/mcp/discover.request.json");
 const COUNT: &str = include_str!("../examples/mcp/count.json");
 const CENSUS: &str = include_str!("../examples/mcp/census.json");
-const DATASET: &str = include_str!("../examples/mcp/dataset.json");
+const VOLUME_DATASET: &str = include_str!("../examples/mcp/volume-dataset.json");
 const FIELDSET: &str = include_str!("../examples/mcp/fieldset.json");
 const POPULATION: &str = include_str!("../examples/mcp/population.json");
 const VALUE: &str = include_str!("../examples/mcp/value.json");
@@ -56,8 +56,8 @@ fn fixture(kind: &str, field: Option<&str>) -> &'static str {
     match kind {
         "census" => CENSUS,
         "volume" => COUNT,
+        "volume-dataset" => VOLUME_DATASET,
         "tag-batch" => TAGS,
-        "dataset-facet" => DATASET,
         "fieldset" => FIELDSET,
         "population" => POPULATION,
         "value-facet" => VALUE,
@@ -88,6 +88,13 @@ fn existing_pack(path: &Path, r: &DiscoverRequest, different_view: bool) -> Vec<
         .commit(&pack)
         .unwrap();
     fs::read(path).unwrap()
+}
+/// Answer batches until one offers several searches at once.
+fn wide_batch(dir: &Path, state: &Path, mut progress: StepOutput) -> StepOutput {
+    while progress.probes.len() < 2 {
+        progress = answer_batch(dir, state, &progress);
+    }
+    progress
 }
 fn answer_batch(dir: &Path, state: &Path, progress: &StepOutput) -> StepOutput {
     let answers = progress
@@ -331,7 +338,7 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
         sha256_hex(&serde_json::to_vec(&saved.request).unwrap())
     );
     assert_eq!(saved.status, "activated");
-    assert_eq!(saved.answers.len(), 9);
+    assert_eq!(saved.answers.len(), 8);
     let mcp_pack = storage::read_pack(&pack_path).unwrap();
     assert_eq!(mcp_pack.data.values[0]["value"], "synthetic-user");
     // Only the requested facet's literal is kept; the sample adds a structural hint.
@@ -669,11 +676,12 @@ fn later_failed_answer_ends_run_without_emitting_unanswered_probes_or_changing_p
         let before = existing_pack(&pack, &request(), false);
         let volume = mcp::init(request(), &state, &pack, &receipt).unwrap();
         assert_eq!(volume.probes.len(), 1);
-        assert_eq!(volume.probes[0]["kind"], "volume");
-        // The listings follow the volume; fail the later one while the earlier is unanswered.
-        let first = answer_batch(dir.path(), &state, &volume);
-        assert_eq!(first.probes[0]["kind"], "dataset-facet");
-        assert_eq!(first.probes[1]["kind"], "fieldset");
+        assert_eq!(volume.probes[0]["kind"], "volume-dataset");
+        // The population and the kind facets follow the tag batch together; fail a later one
+        // while the earlier is unanswered.
+        let first = wide_batch(dir.path(), &state, volume);
+        assert_eq!(first.probes[0]["kind"], "population");
+        assert_eq!(first.probes[1]["kind"], "record-kind-facet");
         let path = dir.path().join("bad-answer.json");
         fs::write(&path, raw).unwrap();
         let output = mcp::step(
@@ -716,8 +724,8 @@ fn ten_thousand_object_rows_fail_immediately_even_when_earlier_probe_is_unanswer
     let (state, pack, receipt) = paths(dir.path());
     let before = existing_pack(&pack, &request(), false);
     let volume = mcp::init(request(), &state, &pack, &receipt).unwrap();
-    let first = answer_batch(dir.path(), &state, &volume);
-    assert_eq!(first.probes[1]["kind"], "fieldset");
+    let first = wide_batch(dir.path(), &state, volume);
+    assert_eq!(first.probes[1]["kind"], "record-kind-facet");
     let path = dir.path().join("ten-thousand.json");
     fs::write(&path, json!({"result":vec![json!({});10_000]}).to_string()).unwrap();
     let output = mcp::step(
@@ -744,7 +752,7 @@ fn persisted_rows_are_not_authoritative_and_raw_bytes_require_matching_sha256() 
         let before = existing_pack(&pack, &request(), false);
         let first = mcp::init(request(), &state, &pack, &receipt).unwrap();
         let path = dir.path().join("count.json");
-        fs::write(&path, COUNT).unwrap();
+        fs::write(&path, VOLUME_DATASET).unwrap();
         mcp::step(
             &state,
             &[(first.probes[0]["probe_id"].as_str().unwrap().into(), path)],
@@ -845,8 +853,8 @@ fn empty_fieldset_zero_volume_and_exhausted_budget_fail_closed() {
     for (kind, raw, expected) in [
         ("fieldset", r#"{"result":[]}"#, "DISCOVERY_EVIDENCE"),
         (
-            "volume",
-            r#"{"result":[{"events":"0"}]}"#,
+            "volume-dataset",
+            r#"{"result":[{"total":"0"}]}"#,
             "DISCOVERY_EVIDENCE",
         ),
     ] {
@@ -899,7 +907,7 @@ fn unknown_future_duplicate_and_tampered_probes_are_rejected() {
     let (state, pack, receipt) = paths(dir.path());
     let first = mcp::init(request(), &state, &pack, &receipt).unwrap();
     let path = dir.path().join("answer.json");
-    fs::write(&path, COUNT).unwrap();
+    fs::write(&path, VOLUME_DATASET).unwrap();
     let unknown = mcp::step(&state, &[("p-0000000000000000".into(), path.clone())]).unwrap_err();
     assert_eq!(unknown.code, "MCP_UNKNOWN_PROBE");
     let id = first.probes[0]["probe_id"].as_str().unwrap().to_string();
@@ -955,7 +963,7 @@ fn answer_after_wall_clock_budget_is_recorded_as_deadline() {
     raw["created_at"] = json!("2020-01-01T00:00:00Z");
     fs::write(&state, serde_json::to_vec(&raw).unwrap()).unwrap();
     let path = dir.path().join("late-answer.json");
-    fs::write(&path, COUNT).unwrap();
+    fs::write(&path, VOLUME_DATASET).unwrap();
     let output = mcp::step(
         &state,
         &[(first.probes[0]["probe_id"].as_str().unwrap().into(), path)],
@@ -1112,7 +1120,7 @@ fn expired_partially_answered_run_does_not_advertise_probes() {
     let (state, pack, receipt) = paths(dir.path());
     let first = mcp::init(request(), &state, &pack, &receipt).unwrap();
     let path = dir.path().join("count.json");
-    fs::write(&path, COUNT).unwrap();
+    fs::write(&path, VOLUME_DATASET).unwrap();
     mcp::step(
         &state,
         &[(first.probes[0]["probe_id"].as_str().unwrap().into(), path)],

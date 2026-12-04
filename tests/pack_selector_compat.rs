@@ -107,7 +107,7 @@ impl Inventory {
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "tag-detect" => json!([{"events":0}]),
                 "tag-batch" => {
                     let mut row = json!({"total":10});
@@ -256,6 +256,9 @@ fn make_unowned(result: &Value) -> PathBuf {
     .unwrap();
     if state["session"]["sparse_fieldset_fallback"] == true {
         binding.extend_from_slice(b"\0sparse-fieldset-fallback-v1");
+    }
+    if state["discovery_algorithm"] == "bounded-discovery-v5" {
+        binding.extend_from_slice(b"\0bounded-discovery-v5");
     }
     if state["discovery_algorithm"] == "bounded-discovery-v4" {
         binding.extend_from_slice(b"\0bounded-discovery-v4");

@@ -1023,7 +1023,7 @@ fn relay(
                         .map(|field| json!({"field":field}))
                         .collect::<Vec<_>>()
                 ),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "population" => {
                     let mut row = json!({"total":10});
                     for (i, field) in probe["fields"].as_array().unwrap().iter().enumerate() {
@@ -1538,21 +1538,13 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
         &dir.0,
         json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources","context":"Synthetic discovery target","expected_sources":[{"type":"synthetic-a"},{"type":"synthetic-b"}]}),
     );
-    // Eight searches complete both sources when each lists only a counted tag; an ordinary
+    // Six searches complete both sources when each lists only a counted tag; an ordinary
     // field needs one more search per source than the limit leaves.
-    call(&dir.0, source_run_request(8));
-    let first = call(&dir.0, json!({"kind":"next-probe"}));
-    let mut next = first.clone();
-    let mut answer = Value::Null;
-    for step in 0..8 {
-        let query = next["action"]["probe"]["arguments"]["query_string"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let rows = if query.ends_with("count(as=events)") {
-            json!([{"events":10}])
+    let rows_for = |query: &str, listed: &str| {
+        if query.contains("groupBy([#event.dataset]") {
+            json!([{"total":10}])
         } else if query.ends_with("fieldset()") {
-            json!([{"field":"user"}])
+            json!([{"field":listed}])
         } else if query.contains("stats([count(as=total)") {
             let mut row = json!({"total":10});
             for index in 0..query.matches(", as=c").count() {
@@ -1561,7 +1553,18 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
             json!([row])
         } else {
             json!([])
-        };
+        }
+    };
+    call(&dir.0, source_run_request(6));
+    let first = call(&dir.0, json!({"kind":"next-probe"}));
+    let mut next = first.clone();
+    let mut answer = Value::Null;
+    for step in 0..6 {
+        let query = next["action"]["probe"]["arguments"]["query_string"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rows = rows_for(&query, "user");
         let result = fixture(
             &dir.0,
             &format!("answer-{step}.json"),
@@ -1632,26 +1635,32 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
     assert_eq!(status["failed_discovery"]["run_index"], 0);
     assert_eq!(status["failed_discovery"]["code"], "DISCOVERY_EVIDENCE");
 
-    call(
-        &dir.0,
-        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
-    );
-    let result = fixture(&dir.0, "volume.json", json!({"result":[{"events":10}]}));
-    let fresh = call(&dir.0, source_run_request(4));
+    // A fresh run starts with the same search and completes within the six when each source
+    // lists only a counted tag.
+    let fresh = call(&dir.0, source_run_request(6));
     let index = fresh["action"]["run_index"].as_u64().unwrap();
     let mut next = call(&dir.0, json!({"kind":"next-probe","run_index":index}));
     assert_eq!(
         next["action"]["probe"]["probe_id"],
         first["action"]["probe"]["probe_id"]
     );
-    for _ in 0..2 {
+    for step in 0..6 {
+        let query = next["action"]["probe"]["arguments"]["query_string"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let result = fixture(
+            &dir.0,
+            &format!("fresh-{step}.json"),
+            json!({"result":rows_for(&query, "#Vendor")}),
+        );
         next = call(
             &dir.0,
             json!({"kind":"next-probe","run_index":index,"answer":{
             "probe_id":next["action"]["probe"]["probe_id"],"result_file":result}}),
         );
     }
-    assert_eq!(next["action"]["state"], "complete");
+    assert_eq!(next["action"]["state"], "complete", "{next}");
     let status = brief_value(
         Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
             .args(["status", "--json", "--brief", "--state"])
@@ -2420,7 +2429,7 @@ fn hint_boundary_does_not_credit_earlier_fields_or_unavailable_checkpoints() {
                 let rows = match probe["kind"].as_str().unwrap() {
                     "volume" => json!([{"events":10}]),
                     "fieldset" => json!([{"field":"hinted_field"},{"field":"unrelated_field"}]),
-                    "dataset-facet" => json!([]),
+                    "volume-dataset" => json!([{"total":10}]),
                     "tag-batch" => zero_tag_batch(&probe),
                     "population" => json!([{"total":10,"c0":10,"c1":10}]),
                     "value-sample" => json!([]),
@@ -2799,6 +2808,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
     if let Some(owner) = checkpoint["session"].get("inventory_owner") {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
+        binding.extend_from_slice(b"\0bounded-discovery-v5");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
         binding.extend_from_slice(b"\0bounded-discovery-v4");
@@ -5305,7 +5317,7 @@ fn complete_offline_relay_inventory_derives_completion_and_detects_pack_changes(
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "population" => {
                     let mut row = json!({"total":10});
                     for (i, _) in probe["fields"].as_array().unwrap().iter().enumerate() {
@@ -6448,7 +6460,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
         };
         let original = fixture(&dir.0, "original.json", body.clone());
         if ended {
-            let volume = fixture(&dir.0, "volume.json", json!({"result":[{"events":23}]}));
+            let volume = fixture(&dir.0, "volume.json", json!({"result":[{"total":23}]}));
             reply = submit(&reply, &volume);
             // Every source's volume comes before the first listing.
             assert!(
@@ -6457,13 +6469,13 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                     .unwrap()
                     .contains("synthetic-b")
             );
-            let volume = fixture(&dir.0, "volume-b.json", json!({"result":[{"events":24}]}));
+            let volume = fixture(&dir.0, "volume-b.json", json!({"result":[{"total":24}]}));
             reply = submit(&reply, &volume);
             assert!(
                 reply["action"]["probe"]["arguments"]["query_string"]
                     .as_str()
                     .unwrap()
-                    .contains("groupBy")
+                    .ends_with("fieldset()")
             );
             reply = submit(&reply, &original);
             assert_eq!(reply["action"]["state"], "paused", "{reply}");
@@ -7131,7 +7143,7 @@ fn identified_reuse_cannot_end_an_incompatible_or_capped_attempt() {
             );
             let first = call(&dir.0, json!({"kind":"next-probe"}));
             let file = dir.0.join("original.json");
-            let body = json!({"result":vec![json!({"events":23});if capped {10_000} else {1}],metadata:{job:"original-job"}});
+            let body = json!({"result":vec![json!({"total":23});if capped {10_000} else {1}],metadata:{job:"original-job"}});
             fs::write(&file, body.to_string()).unwrap();
             let mut second = submit_next_answer(&dir.0, &first, &file);
             if capped {
@@ -7140,13 +7152,13 @@ fn identified_reuse_cannot_end_an_incompatible_or_capped_attempt() {
                 second = call(&dir.0, json!({"kind":"next-probe"}));
             } else {
                 // Answer the second source's volume so the next search is a listing.
-                let volume = fixture(&dir.0, "volume-b.json", json!({"result":[{"events":24}]}));
+                let volume = fixture(&dir.0, "volume-b.json", json!({"result":[{"total":24}]}));
                 second = submit_next_answer(&dir.0, &second, Path::new(&volume));
                 assert!(
                     second["action"]["probe"]["arguments"]["query_string"]
                         .as_str()
                         .unwrap()
-                        .contains("groupBy")
+                        .ends_with("fieldset()")
                 );
             }
             let wrapped = fixture(

@@ -203,7 +203,7 @@ fn complete_discovery(dir: &Path, mut progress: Value, values: Option<Value>) {
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "population" => {
                     let mut row = json!({"total":10});
                     for (i, _) in probe["fields"].as_array().unwrap().iter().enumerate() {
@@ -1025,7 +1025,7 @@ fn reconcile_settles_a_reserved_discovery_probe_before_scouting() {
         json!({"kind":"dispatch-discovery","probe_id":probe}),
     );
     advice(&dir.0, "discovery-step");
-    let result = fixture(&dir.0, "result.json", json!({"result":[{"events":10}]}));
+    let result = fixture(&dir.0, "result.json", json!({"result":[{"total":10}]}));
     let answered = call(
         &dir.0,
         json!({"kind":"discovery-step","answers":[{"probe_id":probe,"result_file":result}]}),
@@ -1353,7 +1353,7 @@ fn status_and_reconcile_name_the_blocking_discovery_run() {
     let next = agreed(&dir.0, "discovery-step with run_index 0");
     assert!(next.contains("pause-discovery with run_index 0"), "{next}");
     no_new_search(&dir.0);
-    let result = fixture(&dir.0, "result.json", json!({"result":[{"events":10}]}));
+    let result = fixture(&dir.0, "result.json", json!({"result":[{"total":10}]}));
     let answered = call(
         &dir.0,
         json!({"kind":"discovery-step","run_index":0,"answers":[{"probe_id":probe,"result_file":result}]}),

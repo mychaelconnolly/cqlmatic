@@ -135,8 +135,7 @@ fn tag_batch_row(present: &[&str]) -> Vec<Value> {
 }
 fn kind_fake(field: &str, facet_rows: Vec<Value>) -> Fake {
     let mut rows = vec![
-        vec![json!({"events":"3"})],
-        vec![json!({"#event.dataset":"synthetic","events":"3"})],
+        vec![json!({"#event.dataset":"synthetic","events":"3","total":"3"})],
         vec![json!({"field":field})],
         tag_batch_row(&[field]),
     ];
@@ -158,53 +157,193 @@ fn kind_fake(field: &str, facet_rows: Vec<Value>) -> Fake {
 }
 
 #[test]
-fn dataset_facets_reject_malformed_rows_in_execution_and_frontier() {
+fn combined_volume_and_dataset_answers_reject_malformed_rows_in_execution_and_frontier() {
     let request = discovery_request();
-    for row in [
-        json!({"events":3}),
-        json!({"#event.dataset":null,"events":3}),
-        json!({"#event.dataset":7,"events":3}),
-        json!({"#event.dataset":true,"events":3}),
-        json!({"#event.dataset":[],"events":3}),
-        json!({"#event.dataset":{},"events":3}),
-        json!({"#event.dataset":"synthetic"}),
-        json!({"#event.dataset":"synthetic","events":-1}),
-        json!({"#event.dataset":"synthetic","events":1.5}),
-        json!({"#event.dataset":"synthetic","events":"unknown"}),
-        json!({"#event.dataset":"bad\u{0000}value","events":3}),
-        json!({"#event.dataset":"x".repeat(MAX_QUERY_UTF16 + 1),"events":3}),
+    let dataset =
+        |value: Value, events: Value| json!({"#event.dataset":value,"events":events,"total":3});
+    let good = dataset(json!("synthetic"), json!(3));
+    for rows in [
+        // No row is not a zero.
+        vec![],
+        // A total is required on every row and is the same on each.
+        vec![json!({"events":3})],
+        vec![json!({"#event.dataset":"synthetic","events":3})],
+        vec![json!({"total":"unknown"})],
+        vec![json!({"total":-1})],
+        vec![json!({"total":3}), json!({"total":3})],
+        vec![
+            dataset(json!("first"), json!(1)),
+            json!({"#event.dataset":"second","events":1,"total":4}),
+        ],
+        vec![
+            dataset(json!("first"), json!(1)),
+            json!({"#event.dataset":"second","events":1}),
+        ],
+        // A dataset row names its dataset and counts its events.
+        vec![json!({"events":3,"total":3})],
+        vec![json!({"#event.dataset":"synthetic","total":3})],
+        vec![dataset(Value::Null, json!(3))],
+        vec![dataset(json!(7), json!(3))],
+        vec![dataset(json!(true), json!(3))],
+        vec![dataset(json!([]), json!(3))],
+        vec![dataset(json!({}), json!(3))],
+        vec![dataset(json!("synthetic"), json!(-1))],
+        vec![dataset(json!("synthetic"), json!(1.5))],
+        vec![dataset(json!("synthetic"), json!("unknown"))],
+        vec![dataset(json!("bad\u{0000}value"), json!(3))],
+        vec![dataset(json!("x".repeat(MAX_QUERY_UTF16 + 1)), json!(3))],
+        vec![good.clone(), good.clone()],
+        // The datasets hold no more events than the source, and a source with none lists none.
+        vec![
+            dataset(json!("first"), json!(2)),
+            dataset(json!("second"), json!(2)),
+        ],
+        vec![json!({"#event.dataset":"synthetic","events":0,"total":0})],
+        vec![
+            dataset(json!("first"), json!(u64::MAX)),
+            dataset(json!("second"), json!(u64::MAX)),
+        ],
     ] {
         let mut fake = Fake {
-            rows: vec![vec![json!({"events":3})], vec![row.clone()]].into(),
+            rows: vec![rows.clone()].into(),
             starts: 0,
             stops: 0,
             stop_error: false,
         };
         let (candidate, report) = discovery::execute(&request, &mut fake);
-        assert!(candidate.is_none(), "{row}");
+        assert!(candidate.is_none(), "{rows:?}");
         assert_eq!(report.status, "error");
         assert_eq!(report.diagnostics[0].code, "DISCOVERY_EVIDENCE");
         assert!(!report.active_pack_updated);
-        assert_eq!(fake.starts, 2);
+        assert_eq!(fake.starts, 1, "{rows:?}");
         assert_eq!(fake.stops, fake.starts);
 
         let initial = discovery::frontier(&request, &BTreeMap::new()).unwrap();
-        assert_eq!(initial[0].kind, "volume");
-        let mut answered = BTreeMap::from([(
+        assert_eq!(initial[0].kind, "volume-dataset");
+        let answered = BTreeMap::from([(
             discovery::probe_id(&request.environment.view, &initial[0]),
-            vec![json!({"events":3})],
+            rows,
         )]);
-        let listings = discovery::frontier(&request, &answered).unwrap();
-        let dataset = listings.iter().find(|p| p.kind == "dataset-facet").unwrap();
-        answered.insert(
-            discovery::probe_id(&request.environment.view, dataset),
-            vec![row],
-        );
         assert_eq!(
             discovery::frontier(&request, &answered).unwrap_err().code,
             "DISCOVERY_EVIDENCE"
         );
     }
+}
+
+#[test]
+fn combined_volume_and_dataset_answers_decide_live_quiet_and_listed_datasets() {
+    let request = discovery_request();
+    let view = &request.environment.view;
+    let first = discovery::frontier(&request, &BTreeMap::new()).unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].query.ends_with(
+        "| stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])"
+    ));
+    let after = |rows: Vec<Value>| {
+        let answered = BTreeMap::from([(discovery::probe_id(view, &first[0]), rows)]);
+        (
+            discovery::frontier(&request, &answered),
+            discovery::quiet_sources(&request, &answered).unwrap(),
+        )
+    };
+    // A source with no events answers one row with a zero total, and takes no further search.
+    let (next, quiet) = after(vec![json!({"total":"0"})]);
+    assert_eq!(next.unwrap_err().message, discovery::ALL_QUIET_SOURCES);
+    assert_eq!(quiet, request.sources);
+    // A source with events lists its fields next, whether no event has a dataset, some have
+    // none, or a listed dataset counts no event: the volume is the total, not the listed sum.
+    for rows in [
+        vec![json!({"total":"3"})],
+        vec![json!({"#event.dataset":"synthetic","events":"1","total":"3"})],
+        vec![
+            json!({"#event.dataset":"","events":1,"total":3}),
+            json!({"#event.dataset":"synthetic","events":2,"total":3}),
+        ],
+        vec![json!({"#event.dataset":"synthetic","events":0,"total":3})],
+    ] {
+        let (next, quiet) = after(rows.clone());
+        let next = next.unwrap();
+        assert_eq!(next.len(), 1, "{rows:?}");
+        assert_eq!(next[0].kind, "fieldset", "{rows:?}");
+        assert!(quiet.is_empty(), "{rows:?}");
+    }
+    // The pack lists the datasets in answer order and proves the source by that one search.
+    let mut fake = kind_fake("#type", vec![json!({"#type":"synthetic","events":3})]);
+    fake.rows[0] = vec![
+        json!({"#event.dataset":"second","events":1,"total":3}),
+        json!({"#event.dataset":"first","events":1,"total":3}),
+    ];
+    let mut request = request;
+    request.value_fields.clear();
+    let (candidate, report) = discovery::execute(&request, &mut fake);
+    assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+    let pack = candidate.unwrap();
+    let source = &pack.data.sources[0];
+    assert_eq!(
+        source["relationship"]["datasets"],
+        json!(["second", "first"])
+    );
+    assert_eq!(report.captures[0].probe.kind, "volume-dataset");
+    assert!(
+        source["provenance_ids"][0]
+            .as_str()
+            .unwrap()
+            .ends_with(":volume-dataset:0")
+    );
+    assert_eq!(
+        report
+            .captures
+            .iter()
+            .filter(|capture| matches!(capture.probe.kind.as_str(), "volume" | "dataset-facet"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn sources_only_discovery_keeps_its_count_search() {
+    let mut request = discovery_request();
+    request.value_fields.clear();
+    request.depth = discovery::DiscoveryDepth::SourcesOnly;
+    let first = discovery::frontier(&request, &BTreeMap::new()).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, "volume");
+    assert_eq!(first[0].query, r#"#repo = "selected" | count(as=events)"#);
+    let answer = |rows: Vec<Value>| {
+        BTreeMap::from([(
+            discovery::probe_id(&request.environment.view, &first[0]),
+            rows,
+        )])
+    };
+    // One search per source: a count completes the run, and a combined answer is not a count.
+    assert!(
+        discovery::frontier(&request, &answer(vec![json!({"events":"3"})]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        discovery::frontier(&request, &answer(vec![json!({"total":"3"})]))
+            .unwrap_err()
+            .code,
+        "DISCOVERY_EVIDENCE"
+    );
+    let mut fake = Fake {
+        rows: vec![vec![json!({"events":"3"})]].into(),
+        starts: 0,
+        stops: 0,
+        stop_error: false,
+    };
+    let (candidate, report) = discovery::execute(&request, &mut fake);
+    assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+    assert_eq!(fake.starts, 1);
+    assert_eq!(report.captures[0].probe.kind, "volume");
+    assert!(
+        candidate.unwrap().data.sources[0]["provenance_ids"][0]
+            .as_str()
+            .unwrap()
+            .ends_with(":volume:0")
+    );
 }
 mod poll_snapshot_tests {
     use super::*;
@@ -319,8 +458,7 @@ mod poll_snapshot_tests {
 #[test]
 fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
     let mut rows = vec![
-        vec![json!({"events":"3"})],
-        vec![json!({"#event.dataset":"example","events":"3"})],
+        vec![json!({"#event.dataset":"example","events":"3","total":"3"})],
         vec![
             json!({"field":"user"}),
             json!({"field":"peer"}),
@@ -613,14 +751,15 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
     let request = discovery_request();
     let view = &request.environment.view;
     let mut answered = BTreeMap::new();
-    // The volume comes first, then the dataset facet and fieldset.
-    for expected in [1, 2] {
+    // The volume and datasets come first, then the fieldset.
+    for _ in 0..2 {
         let base = discovery::frontier(&request, &answered).unwrap();
-        assert_eq!(base.len(), expected);
+        assert_eq!(base.len(), 1);
         for probe in &base {
             let rows = match probe.kind.as_str() {
-                "volume" => vec![json!({"events":"3"})],
-                "dataset-facet" => vec![json!({"#event.dataset":"synthetic","events":"3"})],
+                "volume-dataset" => {
+                    vec![json!({"#event.dataset":"synthetic","events":"3","total":"3"})]
+                }
                 "fieldset" => vec![json!({"field":"user"})],
                 _ => panic!("unexpected initial probe"),
             };
@@ -687,7 +826,7 @@ fn empty_or_budget_exhausted_discovery_never_yields_an_active_candidate() {
     request = discovery_request();
     request.max_queries = 1;
     let mut fake = Fake {
-        rows: vec![vec![json!({"events":3})]].into(),
+        rows: vec![vec![json!({"total":3})]].into(),
         starts: 0,
         stops: 0,
         stop_error: false,
@@ -972,7 +1111,7 @@ proptest! {
 #[test]
 fn discovery_stops_on_unconfirmed_cleanup_before_measuring_more_or_activating() {
     let mut backend = Fake {
-        rows: vec![vec![json!({"events":"3"})]].into(),
+        rows: vec![vec![json!({"total":"3"})]].into(),
         starts: 0,
         stops: 0,
         stop_error: true,

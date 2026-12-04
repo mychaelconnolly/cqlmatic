@@ -101,7 +101,8 @@ pub(super) fn binding(state: &State, session: &Session) -> Result<String, Diagno
     // Each plan keeps its own binding, so relabelling a checkpoint as another plan reads as
     // tampered. The earlier plan appends nothing.
     match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
+        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
+        PREVIOUS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
         SAMPLELESS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v3"),
         _ => {}
     }
@@ -489,10 +490,11 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
     let mut last_dispatch = environment::parse_time(&state.created_at)?;
     let historical_ended_attempts = matches!(
         state.producer_version.as_str(),
-        "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13" | "0.1.14"
+        "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13" | "0.1.14" | "0.1.15"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
-    let earlier_measurements = historical_ended_attempts && state.producer_version != "0.1.14";
+    let earlier_measurements = historical_ended_attempts
+        && !matches!(state.producer_version.as_str(), "0.1.14" | "0.1.15");
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(&state.request.environment.view, &attempt.probe);
         if !matches!(

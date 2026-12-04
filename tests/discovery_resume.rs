@@ -231,6 +231,9 @@ fn binding(saved: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if saved["discovery_algorithm"] == "bounded-discovery-v5" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v5");
+    }
     if saved["discovery_algorithm"] == "bounded-discovery-v4" {
         bytes.extend_from_slice(b"\0bounded-discovery-v4");
     }
@@ -327,9 +330,8 @@ fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
         }
         for probe in probes {
             let raw = match (probe.kind.as_str(), probe.field.as_deref()) {
-                ("volume", _) => include_str!("../examples/mcp/count.json"),
+                ("volume-dataset", _) => include_str!("../examples/mcp/volume-dataset.json"),
                 ("tag-batch", _) => include_str!("../examples/mcp/tags.json"),
-                ("dataset-facet", _) => include_str!("../examples/mcp/dataset.json"),
                 ("fieldset", _) => include_str!("../examples/mcp/fieldset.json"),
                 ("population", _) => include_str!("../examples/mcp/population.json"),
                 ("value-facet", _) => include_str!("../examples/mcp/value.json"),
@@ -2435,7 +2437,7 @@ fn zero_population_total_ends_without_accepting_the_measurement() {
         let rows = match kind {
             "volume" => json!([{"events":10}]),
             "fieldset" => json!([{"field":"user"}]),
-            "dataset-facet" => json!([]),
+            "volume-dataset" => json!([{"total":10}]),
             "tag-batch" => {
                 let mut row = json!({"total":10});
                 for index in 0..probe["fields"].as_array().unwrap().len() {

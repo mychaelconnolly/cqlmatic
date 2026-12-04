@@ -206,7 +206,9 @@ impl Workflow {
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([{"#event.dataset":"synthetic","events":10}]),
+                "volume-dataset" => {
+                    json!([{"#event.dataset":"synthetic","events":10,"total":10}])
+                }
                 "tag-detect" => json!([{"events":0}]),
                 "tag-batch" => {
                     let mut row = json!({"total":10});

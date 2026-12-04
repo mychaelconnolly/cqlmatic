@@ -150,7 +150,7 @@ fn discovery_windows_convert_explicit_offsets_to_utc() {
     let expected = initial_plan(&discovery_request(START, END)).unwrap();
     let probes = expected["initial_probes"].as_array().unwrap();
     assert_eq!(probes.len(), 1);
-    assert_eq!(probes[0]["kind"], "volume");
+    assert_eq!(probes[0]["kind"], "volume-dataset");
     assert_eq!(probes[0]["start"], "2026-01-01T00:00:00.12Z");
     assert_eq!(probes[0]["end"], END);
     for (start, end) in [
