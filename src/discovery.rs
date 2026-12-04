@@ -1129,6 +1129,19 @@ fn population_counts(
     }
     Ok(())
 }
+fn value_facet_rows(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
+    if rows.len() > VALUE_FACET_LIMIT {
+        return Err(fail("Value facet exceeded its result-row limit."));
+    }
+    let field = probe.field.as_deref().expect("value probe has a name");
+    for row in rows {
+        row.get(field)
+            .filter(|v| !v.is_array() && !v.is_object())
+            .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
+        number(row.get("events"))?;
+    }
+    Ok(())
+}
 pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
     match probe.kind.as_str() {
         "volume" | "volume-dataset" => base_measurement(&probe.kind, rows).map(|_| ()),
@@ -1143,6 +1156,7 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
         )
         .map(|_| ()),
         "population" => population_counts(probe, rows, &mut BTreeMap::new()),
+        "value-facet" => value_facet_rows(probe, rows),
         "value-sample" => sample_rows(probe, rows),
         _ => Ok(()),
     }
@@ -1588,20 +1602,19 @@ fn stratified_source(
                 .fold(0_u64, |acc, (_, count)| acc.saturating_add(*count));
             volume.saturating_sub(covered)
         };
+        let positive_values =
+            |facet: &KindFacet| facet.values.iter().filter(|(_, count)| *count > 0).count();
         let candidates = record_kind_candidates(r);
         let chosen = candidates
             .iter()
             .filter_map(|field| facets.get(*field))
-            .find(|facet| !facet.truncated && facet.values.len() > 1)
+            .find(|facet| !facet.truncated && positive_values(facet) > 1)
             .or_else(|| {
                 candidates
                     .iter()
                     .filter_map(|field| facets.get(*field))
                     .find(|facet| {
-                        !facet.truncated
-                            && facet.values.len() == 1
-                            && facet.values[0].1 > 0
-                            && missing_of(facet) > 0
+                        !facet.truncated && positive_values(facet) == 1 && missing_of(facet) > 0
                     })
             });
         if let Some(facet) = chosen {

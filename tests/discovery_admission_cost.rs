@@ -1240,11 +1240,14 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
         values.iter().map(|(v, n)| (v.as_str(), *n)).collect()
     }
     let listed = |values: &[(&str, u64)]| {
+        let mut top = values.to_vec();
+        top.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+        top.truncate(25);
         Source::live(&["event.kind", "user"])
             .a(&[("event.kind", 100), ("user", 100)])
             .w(&[("event.kind", 100), ("user", 100)])
             .facet("event.kind", values)
-            .values("event.kind", values)
+            .values("event.kind", &top)
     };
 
     // A searched kind facet of at most 25 values over the value window is the value sample:
@@ -1310,12 +1313,7 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
             assert_eq!(count(&probes, "value-facet"), value_searches, "{rows} rows");
             assert_eq!(count(&probes, "record-kind-facet"), 1, "{rows} rows");
             let kept = sampled(&pack, &report, "event.kind");
-            let expected_len = if value_searches == 0 {
-                rows.min(25)
-            } else {
-                rows
-            };
-            assert_eq!(kept.len(), expected_len, "{rows} rows");
+            assert_eq!(kept.len(), rows.min(25), "{rows} rows");
             let proof = if value_searches == 0 {
                 "record-kind-facet"
             } else {
@@ -1327,6 +1325,21 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
             );
         }
     }
+
+    // An oversized searched value-facet answer (> 25 rows) is refused rather than writing more
+    // than 25 values into the pack.
+    let fifty = kinds_of(50);
+    let oversized = Source::live(&["event.kind", "user"])
+        .a(&[("event.kind", 100), ("user", 100)])
+        .w(&[("event.kind", 100), ("user", 100)])
+        .facet("event.kind", &named(&fifty))
+        .values("event.kind", &named(&fifty));
+    let oversized_world = World::of(&[("synthetic", oversized)]);
+    let planned = plan(&short_full, &oversized_world).unwrap();
+    let (_, result, _) = native(&short_full, &oversized_world, &planned);
+    let err = result.unwrap_err();
+    assert_eq!(err.code, "DISCOVERY_EVIDENCE");
+    assert!(err.message.contains("result-row limit"), "{}", err.message);
 
     // A 30-row complete kind facet yields its 25 largest positive values, breaking a tie across
     // ranks 25 and 26 by ascending value.

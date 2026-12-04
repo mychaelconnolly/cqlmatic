@@ -1267,4 +1267,65 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
         rare[1].query,
         "#repo = \"synthetic\" | \"custom kind\" = \"only\" | fieldset()"
     );
+
+    // Zero-count rows do not count as positive strata in either pass, so an unobserved
+    // explicit-selection discriminator cannot emit an extra absence fieldset past expected_high.
+    let mut explicit = request();
+    explicit.max_population_fields_per_source = Some(2);
+    explicit.kind_fields = vec![
+        "#event_simpleName".into(),
+        "#type".into(),
+        "#event.kind".into(),
+        "event.kind".into(),
+        "#event.module".into(),
+        "#event.dataset".into(),
+    ];
+    explicit.population_fields = serde_json::from_value(json!([
+        {"source":{"repo":"synthetic"},"fields":["user","later"]}
+    ]))
+    .unwrap();
+    let zero_datasets = Scenario {
+        volume: 100,
+        sampled: vec!["user".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![
+            json!({"#event.dataset":"z.a","events":0}),
+            json!({"#event.dataset":"z.b","events":0}),
+        ],
+        rare_fields: vec!["user".into(), "later".into()],
+        missing_fields: Some(vec!["user".into(), "later".into()]),
+    };
+    let (_, probes) = execute(&explicit, &zero_datasets);
+    assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
+    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 6);
+    assert!(probes.len() <= 6, "{}", probes.len());
+
+    // One positive value plus a zero-count row does not beat a later multi-valued candidate.
+    let one_positive_plus_zero = Scenario {
+        volume: 1_000,
+        sampled: vec!["#type".into(), "recent".into()],
+        facets: BTreeMap::from([(
+            "#type".into(),
+            vec![
+                json!({"#type":"only","events":200}),
+                json!({"#type":"zero","events":0}),
+            ],
+        )]),
+        datasets: vec![
+            json!({"#event.dataset":"ds.a","events":400}),
+            json!({"#event.dataset":"ds.b","events":600}),
+        ],
+        rare_fields: vec!["rare.ds".into()],
+        missing_fields: None,
+    };
+    let (probes, _) = one_positive_plus_zero.graph(&request());
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(rare.len(), 2);
+    assert!(
+        rare.iter()
+            .all(|p| p.field.as_deref() == Some("#event.dataset"))
+    );
 }
