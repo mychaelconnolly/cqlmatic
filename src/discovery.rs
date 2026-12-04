@@ -2858,15 +2858,18 @@ pub(crate) fn base_measurement(
         _ => return Err(fail("Only a source's first search measures its volume.")),
     }
     let malformed = || fail("Unrecognized combined volume and dataset result shape.");
-    let first = rows.first().ok_or_else(malformed)?;
+    let first = rows
+        .first()
+        .and_then(Value::as_object)
+        .ok_or_else(malformed)?;
     let total = number(first.get("total"))?;
-    if rows.len() == 1 && first.get("#event.dataset").is_none() && first.get("events").is_none() {
+    if rows.len() == 1 && first.len() == 1 {
         return Ok((total, vec![]));
     }
     let datasets = kind_facet(rows, "#event.dataset", None)?.values;
     let mut listed = 0_u64;
     for (row, (_, events)) in rows.iter().zip(&datasets) {
-        if number(row.get("total"))? != total {
+        if row.as_object().is_none_or(|map| map.len() != 3) || number(row.get("total"))? != total {
             return Err(malformed());
         }
         listed = listed.checked_add(*events).ok_or_else(malformed)?;
@@ -3105,7 +3108,10 @@ mod tests {
         for refused in [
             json!([]),
             json!([{"events":7}]),
+            json!([{"total":0,"_count":12}]),
+            json!([{"total":7,"extra":1}]),
             json!([{"#event.dataset":"a","events":7}]),
+            json!([{"#event.dataset":"a","events":1,"total":7,"extra":1}]),
             json!([{"#event.dataset":"a","events":1,"total":7},{"#event.dataset":"b","events":1,"total":8}]),
             json!([{"#event.dataset":"a","events":4,"total":7},{"#event.dataset":"b","events":4,"total":7}]),
             json!([{"#event.dataset":"a","events":0,"total":0}]),

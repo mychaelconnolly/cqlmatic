@@ -1311,9 +1311,13 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             };
             let prefix = args.get("as").and_then(|v| v.text()).unwrap_or("");
             for value in values {
-                // Each name carries the value to at most four decimal places, not its spelling.
+                // Each name carries the 32-bit float percentile value rounded half-up to at most four decimal places.
                 let number = crate::language::validate::numeric_literal(value)?;
-                let rounded = format!("{number:.4}");
+                let scaled = f64::from(number as f32) * 10_000.0;
+                if !scaled.is_finite() {
+                    return None;
+                }
+                let rounded = format!("{:.4}", scaled.round() / 10_000.0);
                 let suffix = rounded.trim_end_matches('0').trim_end_matches('.');
                 outputs.insert(format!("{prefix}_{suffix}"));
             }
