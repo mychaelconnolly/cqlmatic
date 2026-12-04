@@ -419,3 +419,80 @@ fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
         );
     }
 }
+
+#[test]
+fn match_arm_patterns_reject_named_capture_groups() {
+    use serde_json::json;
+    let code = "CQL_MATCH_ARM_CAPTURE";
+    for query in [
+        r#"user match { /(?<n>x)/ => k := n; * => k := "0" }"#,
+        r#"user match { /(?<n>x)/ => k := "hit"; * => * }"#,
+        "user match { /a(b(?<n>c))/ => *; * => * }",
+        "user match { /a/ => *; /(?<n>b)/i => * }",
+        "user match { /(?<n>a)/ => *; /(?<m>b)/ => * }",
+        r#"createEvents(["user=x"]) | @rawstring match { /user=(?<n>\w+)/ => k := n; * => * }"#,
+        "case { user match { /(?<n>a)/ => k := n; * => * }; * }",
+        "user match { /a/ => host match { /(?<n>b)/ => *; * => * }; * => * }",
+        "groupBy(a, function={ user match { /(?<n>a)/ => *; * => * } | count() })",
+        "join({ user match { /(?<n>a)/ => *; * => * } }, field=k, max=10)",
+        r#"defineTable(name="t", query={ user match { /(?<n>a)/ => *; * => * } }, include=[k]) | match(table="t", field=k)"#,
+    ] {
+        rejected(query, code);
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert_eq!(
+            result.diagnostics.iter().filter(|d| d.code == code).count(),
+            1,
+            "{query}: {result:?}"
+        );
+    }
+    let result = check(r#""user:name" match { /(?<n>x)/ => k := n; * => * }"#);
+    let message = &result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == code)
+        .unwrap()
+        .message;
+    assert!(message.contains("(?<n>...)"), "{message}");
+    assert!(
+        message.contains(r#"case { "user:name" = /(?<n>...)/ | ... }"#),
+        "{message}"
+    );
+
+    for query in [
+        "user match { /x/ => k := 1; * => * }",
+        "user match { /(x)/ => k := 1; * => * }",
+        "user match { /(?:x)/ => k := 1; * => * }",
+        "user match { /(?i)x/ => k := 1; * => * }",
+        r"user match { /\(\?<n>x\)/ => k := 1; * => * }",
+        "user match { /[(?<n>]x/ => k := 1; * => * }",
+        r#"user match { "(?<n>x)" => k := 1; * => * }"#,
+        r#"case { user = /(?<n>x)/ | k := n; * | k := "0" }"#,
+        "user = /(?<n>x)/ | k := n",
+    ] {
+        accepted(query);
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+
+    let generate = |pattern: &str| {
+        app::generate(
+            serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"steps":[{"op":"match","field":"user","arms":[
+                {"pattern":{"kind":"regex","pattern":pattern},"plan":{"source":{},"steps":[{"op":"assign","field":"k","expression":{"kind":"literal","value":1}}]}},
+                {"pattern":{"kind":"any"},"plan":{"source":{}}}
+            ]}]}}}))
+            .unwrap(),
+            None,
+        )
+    };
+    let named = generate("(?<n>x)");
+    assert_eq!(named.outcome, Outcome::Invalid, "{named:?}");
+    assert!(named.query.is_none());
+    assert!(named.diagnostics.iter().any(|d| d.code == code));
+    let unnamed = generate("(x)");
+    assert_eq!(unnamed.outcome, Outcome::Ready, "{unnamed:?}");
+    assert_eq!(
+        unnamed.query.as_deref(),
+        Some("user match { /(x)/ => k := 1; * => true }")
+    );
+}

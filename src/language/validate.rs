@@ -919,6 +919,18 @@ impl Checker<'_> {
                     {
                         self.raw_scan_note(None);
                     }
+                    if let Some(name) = arms.iter().find_map(|(pattern, _)| match pattern {
+                        Pattern::Regex { pattern, .. } => regex_captures(pattern).pop_first(),
+                        _ => None,
+                    }) {
+                        let tested = super::ast::field(field);
+                        self.emit(
+                            "CQL_MATCH_ARM_CAPTURE",
+                            format!("A match arm pattern cannot contain a named capture group, such as (?<{name}>...). To extract the group, use a case branch instead: case {{ {tested} = /(?<{name}>...)/ | ... }}. To only test the value, write the group as (...) or (?:...)."),
+                            None,
+                            false,
+                        );
+                    }
                     for (pattern, _) in arms {
                         self.pattern(pattern);
                     }
@@ -4057,11 +4069,8 @@ impl<'a> LiteralScan<'a> {
                     if !arms.is_empty() {
                         let before = live.clone();
                         let mut outcomes = Vec::with_capacity(arms.len());
-                        for (pattern, arm) in arms {
+                        for (_, arm) in arms {
                             let mut local = before.clone();
-                            if let Pattern::Regex { pattern, .. } = pattern {
-                                local.extend_writes(regex_captures(pattern));
-                            }
                             self.pipeline(arm, query, &mut local);
                             outcomes.push(local);
                         }
