@@ -5127,6 +5127,269 @@ fn import_scout_uses_the_prepared_arguments_when_they_are_omitted() {
     );
 }
 
+const RETAINED_SCOUT: &str = "retained-scout-capture";
+
+fn scout_request(end: &str) -> Value {
+    json!({"kind":"prepare-scout","environment":environment(),"start":"2026-01-01T00:00:00Z","end":end})
+}
+
+fn import_census(dir: &Path, name: &str, rows: usize, retrieved_at: &str) -> Value {
+    let rows: Vec<_> = (0..rows)
+        .map(|i| json!({"#repo":"synthetic","#type":format!("type-{i}"),"events":1}))
+        .collect();
+    let result = fixture(dir, name, json!({"result":rows}));
+    call(
+        dir,
+        json!({"kind":"import-scout","result_file":result,"retrieved_at":retrieved_at}),
+    )
+}
+
+/// A Full inventory holding one two-row capture of the default census; returns its plan reply.
+fn captured_scout(dir: &Path) -> Value {
+    call(dir, json!({"kind":"init"}));
+    let plan = call(dir, scout_request("2026-01-02T00:00:00Z"));
+    assert_eq!(plan["action"]["mode"], "agent-relayed-mcp");
+    import_census(dir, "scout.json", 2, "2026-01-02T00:05:00Z");
+    plan
+}
+
+fn awaiting_capture(reply: &Value) -> &Value {
+    &reply["status"]["completion_detail"]["scout_awaiting_capture"]
+}
+
+#[test]
+fn an_identical_scout_request_reports_the_saved_capture_and_prepares_nothing() {
+    let dir = Temp::new();
+    let plan = captured_scout(&dir.0);
+    let state = dir.0.join("workflow/state.json");
+    let saved = fs::read(&state).unwrap();
+    let stored: Value = serde_json::from_slice(&saved).unwrap();
+    let identical = scout_request("2026-01-02T00:00:00Z");
+    let mut budgeted = identical.clone();
+    budgeted["max_seconds"] = json!(60);
+    let mut respelled = identical.clone();
+    respelled["start"] = json!("2026-01-01T01:00:00+01:00");
+    respelled["environment"]["tenant"] = json!("0".repeat(32) + "-00");
+    for request in [identical, budgeted, respelled] {
+        let reply = call(&dir.0, request.clone());
+        let action = &reply["action"];
+        assert_eq!(action["mode"], RETAINED_SCOUT, "{request}");
+        assert_eq!(action["retained"], true);
+        assert_eq!(action["executes_searches"], false);
+        assert_eq!(action["authorization_required"], false);
+        assert_eq!(action["arguments"], plan["action"]["arguments"]);
+        assert_eq!(action["query_sha256"], plan["action"]["query_sha256"]);
+        assert_eq!(
+            action["captured"],
+            json!({"retrieved_at":"2026-01-02T00:05:00Z","rows":2,"at_row_ceiling":false,
+                "raw_sha256":stored["scouting"][0]["snapshot"]["sha256"]})
+        );
+        assert!(action.get("tool").is_none(), "{action}");
+        assert!(action.get("search_budget").is_none(), "{action}");
+        assert!(
+            action["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("`rerun: true`"),
+            "{action}"
+        );
+        assert_eq!(awaiting_capture(&reply), false);
+        assert_eq!(fs::read(&state).unwrap(), saved, "{request}");
+    }
+}
+
+#[test]
+fn a_quick_scout_is_reused_across_host_budgets() {
+    let dir = Temp::new();
+    call(
+        &dir.0,
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
+    );
+    let mut request = scout_request("2026-01-02T00:00:00Z");
+    request["environment"]["view"] = json!("selected-view");
+    request["max_seconds"] = json!(60);
+    let plan = call(&dir.0, request.clone());
+    assert_eq!(plan["action"]["arguments"]["repository"], "selected-view");
+    import_census(&dir.0, "scout.json", 1, "2026-01-02T00:00:00Z");
+    for max_seconds in [60, 120] {
+        request["max_seconds"] = json!(max_seconds);
+        let reply = call(&dir.0, request.clone());
+        assert_eq!(reply["action"]["mode"], RETAINED_SCOUT, "{max_seconds}");
+        assert_eq!(reply["action"]["arguments"], plan["action"]["arguments"]);
+        assert_eq!(awaiting_capture(&reply), false);
+    }
+}
+
+#[test]
+fn rerun_prepares_a_saved_census_again_and_the_newest_capture_is_reported() {
+    let dir = Temp::new();
+    let plan = captured_scout(&dir.0);
+    let mut rerun = scout_request("2026-01-02T00:00:00Z");
+    rerun["rerun"] = json!(true);
+
+    let brief = brief_call(&dir.0, rerun.clone());
+    assert_eq!(brief["action"]["outcome"], "applied");
+    assert!(brief["action"].get("captured").is_none(), "{brief}");
+    assert_eq!(awaiting_capture(&brief), true);
+    let again = call(&dir.0, rerun.clone());
+    assert_eq!(again["action"], plan["action"]);
+    assert_eq!(awaiting_capture(&again), true);
+    assert_eq!(
+        again["status"]["scouting_evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // An earlier retrieval imported later does not displace the newest capture.
+    let imported = import_census(&dir.0, "earlier.json", 3, "2026-01-02T00:01:00Z");
+    assert_eq!(awaiting_capture(&imported), false);
+    assert_eq!(
+        imported["status"]["scouting_evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let retained = call(&dir.0, scout_request("2026-01-02T00:00:00Z"));
+    assert_eq!(retained["action"]["mode"], RETAINED_SCOUT);
+    assert_eq!(retained["action"]["captured"]["rows"], 2);
+
+    // On equal retrieval times the later import is reported.
+    call(&dir.0, rerun);
+    import_census(&dir.0, "tied.json", 4, "2026-01-02T00:05:00Z");
+    let retained = call(&dir.0, scout_request("2026-01-02T00:00:00Z"));
+    assert_eq!(retained["action"]["captured"]["rows"], 4);
+    assert_eq!(
+        retained["action"]["captured"]["retrieved_at"],
+        "2026-01-02T00:05:00Z"
+    );
+    assert_eq!(awaiting_capture(&retained), false);
+}
+
+#[test]
+fn a_prepared_scout_without_a_capture_is_offered_again() {
+    let dir = Temp::new();
+    call(&dir.0, json!({"kind":"init"}));
+    let request = scout_request("2026-01-02T00:00:00Z");
+    let first = call(&dir.0, request.clone());
+    let brief = brief_call(&dir.0, request.clone());
+    assert_eq!(brief["action"]["outcome"], "applied");
+    assert!(
+        brief["action"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("without --brief"),
+        "{brief}"
+    );
+    assert_eq!(awaiting_capture(&brief), true);
+    let full = call(&dir.0, request);
+    assert_eq!(full["action"]["mode"], "agent-relayed-mcp");
+    assert_eq!(full["action"], first["action"]);
+    assert_eq!(awaiting_capture(&full), true);
+}
+
+#[test]
+fn a_brief_scout_reply_reports_the_saved_capture_without_offering_the_search() {
+    let dir = Temp::new();
+    let plan = captured_scout(&dir.0);
+    let brief = brief_call(&dir.0, scout_request("2026-01-02T00:00:00Z"));
+    let action = &brief["action"];
+    assert_eq!(action["outcome"], "retained");
+    assert_eq!(action["executes_searches"], false);
+    assert_eq!(
+        action["captured"],
+        json!({"retrieved_at":"2026-01-02T00:05:00Z","rows":2,"at_row_ceiling":false})
+    );
+    let next = action["next_action"].as_str().unwrap();
+    assert!(next.contains("run no search"), "{next}");
+    assert!(next.contains("`rerun: true`"), "{next}");
+    assert!(!next.contains("without --brief"), "{next}");
+    let text = brief.to_string();
+    for withheld in [
+        "\"arguments\"",
+        "\"query_string\"",
+        plan["action"]["arguments"]["query_string"]
+            .as_str()
+            .unwrap(),
+    ] {
+        assert!(!text.contains(withheld), "{withheld}: {text}");
+    }
+    assert_eq!(awaiting_capture(&brief), false);
+}
+
+#[test]
+fn a_different_window_or_search_target_prepares_a_fresh_scout() {
+    let dir = Temp::new();
+    call(&dir.0, json!({"kind":"init"}));
+    let mut request = scout_request("2026-01-02T00:00:00Z");
+    request["environment"]["view"] = json!("selected-view");
+    let plan = call(&dir.0, request.clone());
+    assert_eq!(plan["action"]["arguments"]["repository"], "search-all");
+    import_census(&dir.0, "scout.json", 2, "2026-01-02T00:05:00Z");
+    assert_eq!(
+        call(&dir.0, request.clone())["action"]["mode"],
+        RETAINED_SCOUT
+    );
+
+    let mut later = request.clone();
+    later["end"] = json!("2026-01-03T00:00:00Z");
+    let fresh = call(&dir.0, later);
+    assert_eq!(fresh["action"]["mode"], "agent-relayed-mcp");
+    assert_eq!(fresh["action"]["arguments"]["end"], "2026-01-03T00:00:00Z");
+    assert_eq!(awaiting_capture(&fresh), true);
+    import_census(&dir.0, "later.json", 2, "2026-01-03T00:00:00Z");
+
+    // Quick searches the chosen view, so the same window is a different census.
+    call(&dir.0, json!({"kind":"set-discovery-mode","mode":"quick"}));
+    request["max_seconds"] = json!(60);
+    let quick = call(&dir.0, request);
+    assert_eq!(quick["action"]["mode"], "agent-relayed-mcp");
+    assert_eq!(quick["action"]["arguments"]["repository"], "selected-view");
+    assert_eq!(awaiting_capture(&quick), true);
+}
+
+#[test]
+fn an_invalid_scout_request_is_refused_even_when_its_census_is_saved() {
+    let dir = Temp::new();
+    captured_scout(&dir.0);
+    let state = dir.0.join("workflow/state.json");
+    let request = scout_request("2026-01-02T00:00:00Z");
+
+    let mut over_budget = request.clone();
+    over_budget["max_seconds"] = json!(601);
+    let mut other_tenant = request.clone();
+    other_tenant["environment"]["tenant"] = json!("1".repeat(32));
+    let mut bad_time = request.clone();
+    bad_time["start"] = json!("2026-01-01T00:00:00");
+    let saved = fs::read(&state).unwrap();
+    for (invalid, reason) in [
+        (over_budget, "Scout host budgets must be 1..600 seconds."),
+        (
+            other_tenant,
+            "Start a new state for a different environment.",
+        ),
+        (bad_time, "RFC3339 timestamp with an explicit offset"),
+    ] {
+        assert_rejected(&dir.0, invalid, reason);
+        assert_eq!(fs::read(&state).unwrap(), saved, "{reason}");
+    }
+
+    // The saved census searched search-all, which Quick also emits for this view.
+    call(&dir.0, json!({"kind":"set-discovery-mode","mode":"quick"}));
+    let saved = fs::read(&state).unwrap();
+    assert_rejected(
+        &dir.0,
+        request.clone(),
+        "Quick scouting requires an explicit host search budget of 1..600 seconds.",
+    );
+    assert_eq!(fs::read(&state).unwrap(), saved);
+    let mut budgeted = request;
+    budgeted["max_seconds"] = json!(60);
+    assert_eq!(call(&dir.0, budgeted)["action"]["mode"], RETAINED_SCOUT);
+}
+
 #[test]
 fn relative_inventory_state_path_resolves_before_protection() {
     let dir = Temp::new();

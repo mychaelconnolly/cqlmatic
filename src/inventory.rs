@@ -136,6 +136,9 @@ pub enum InventoryAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, schemars(range(min = 1, max = 600)))]
         max_seconds: Option<u64>,
+        /// Prepare the census again when a capture of it is already saved.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerun: bool,
     },
     ImportScout {
         result_file: String,
@@ -977,6 +980,24 @@ pub struct ScoutEvidence {
     pub plan: ScoutPlan,
     pub snapshot: RawSnapshot,
     pub rows: usize,
+}
+
+impl ScoutEvidence {
+    fn summary(&self) -> ScoutSummary {
+        ScoutSummary {
+            plan: self.plan.clone(),
+            raw_sha256: self.snapshot.sha256.clone(),
+            retrieved_at: self.snapshot.retrieved_at.clone(),
+            row_count: self.rows,
+        }
+    }
+}
+
+/// A census plan now awaiting its capture, or the saved capture that already answers it.
+#[derive(Debug)]
+pub enum PrepareScoutOutcome {
+    Prepared(ScoutPlan),
+    Retained(ScoutSummary),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4108,11 +4129,54 @@ impl InventoryState {
     ) -> Result<ScoutPlan, Diagnostic> {
         self.prepare_scout_with_budget(environment, start, end, None)
     }
+    /// Prepares the census even when a capture of it is already saved.
     pub fn prepare_scout_with_budget(
         &mut self,
         environment: EnvironmentId,
         start: String,
         end: String,
+        max_seconds: Option<u64>,
+    ) -> Result<ScoutPlan, Diagnostic> {
+        let plan = self.scout_plan_for(environment, &start, &end, max_seconds)?;
+        Ok(self.await_scout(plan))
+    }
+    /// Prepares the census unless `rerun` is false and a capture of the same environment and
+    /// arguments is saved. The host budget is not part of that identity.
+    pub fn prepare_scout_request(
+        &mut self,
+        environment: EnvironmentId,
+        start: String,
+        end: String,
+        max_seconds: Option<u64>,
+        rerun: bool,
+    ) -> Result<PrepareScoutOutcome, Diagnostic> {
+        let plan = self.scout_plan_for(environment, &start, &end, max_seconds)?;
+        if !rerun && let Some(capture) = self.retained_scout(&plan) {
+            return Ok(PrepareScoutOutcome::Retained(capture));
+        }
+        Ok(PrepareScoutOutcome::Prepared(self.await_scout(plan)))
+    }
+    /// The newest saved capture of the plan's census; the later import wins equal times.
+    fn retained_scout(&self, plan: &ScoutPlan) -> Option<ScoutSummary> {
+        self.scouting
+            .iter()
+            .enumerate()
+            .filter(|(_, scout)| {
+                scout.plan.environment == plan.environment && scout.plan.arguments == plan.arguments
+            })
+            .max_by_key(|(index, scout)| {
+                (
+                    environment::parse_time(&scout.snapshot.retrieved_at).ok(),
+                    *index,
+                )
+            })
+            .map(|(_, scout)| scout.summary())
+    }
+    fn scout_plan_for(
+        &self,
+        environment: EnvironmentId,
+        start: &str,
+        end: &str,
         max_seconds: Option<u64>,
     ) -> Result<ScoutPlan, Diagnostic> {
         if self.discovery_mode == DiscoveryMode::Quick && max_seconds.is_none() {
@@ -4126,17 +4190,20 @@ impl InventoryState {
             arguments: SearchArguments {
                 repository: self.scout_repository(&environment).into(),
                 query_string: SCOUT_QUERY.into(),
-                start: environment::normalize_request_time(&start)?,
-                end: environment::normalize_request_time(&end)?,
+                start: environment::normalize_request_time(start)?,
+                end: environment::normalize_request_time(end)?,
             },
             environment,
             query_sha256: sha256_hex(SCOUT_QUERY.as_bytes()),
             max_seconds,
         };
         validate_scout_plan(&plan)?;
+        Ok(plan)
+    }
+    fn await_scout(&mut self, plan: ScoutPlan) -> ScoutPlan {
         self.scout_plan = Some(plan.clone());
         self.scout_plan_pending = true;
-        Ok(plan)
+        plan
     }
     pub fn import_scout(
         &mut self,
@@ -5812,16 +5879,7 @@ fn assess_inner(
                 review_lines: p.declarations.review_lines.clone(),
             })
             .collect(),
-        scouting_evidence: state
-            .scouting
-            .iter()
-            .map(|s| ScoutSummary {
-                plan: s.plan.clone(),
-                raw_sha256: s.snapshot.sha256.clone(),
-                retrieved_at: s.snapshot.retrieved_at.clone(),
-                row_count: s.rows,
-            })
-            .collect(),
+        scouting_evidence: state.scouting.iter().map(ScoutEvidence::summary).collect(),
         unclassified_parser_ids: unclassified,
         suspended_parser_reviews: state.suspended_parser_reviews.clone(),
         suspended_parser_exclusions: Some(
@@ -5992,7 +6050,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                         "The latest saved search-all census reached the 10,000-row ceiling. Use prepare-scout over a shorter window and import its entire response with import-scout."
                     }
                     Some(_) => {
-                        "The latest saved search-all census rows did not pass census validation. Use prepare-scout for a fresh capture and import its entire response with import-scout."
+                        "The latest saved search-all census rows did not pass census validation. Use prepare-scout for a fresh capture, with `rerun: true` to repeat a saved window, and import its entire response with import-scout."
                     }
                 };
                 steps.push(format!(

@@ -1847,25 +1847,32 @@ fn reconcile_comes_before_optional_broader_work_in_quick_and_selected_scopes() {
 }
 
 #[test]
-fn preparing_the_same_scout_again_awaits_its_fresh_reply() {
+fn rerunning_a_saved_scout_awaits_its_fresh_reply() {
     let dir = Temp::new();
     full_inventory(&dir.0, invalid_census(0), true, None);
     let status = &call(&dir.0, reconcile())["status"];
     assert_eq!(status["completion_detail"]["scout_awaiting_capture"], false);
-    assert!(
-        census_warnings(status)[0].contains("fresh capture"),
-        "{status}"
-    );
+    let warning = &census_warnings(status)[0];
+    assert!(warning.contains("fresh capture"), "{status}");
+    assert!(warning.contains("`rerun: true`"), "{status}");
     // The exact arguments of the saved, invalid capture.
-    let plan_request = || {
-        scout_request(
+    let plan_request = |rerun: bool| {
+        let mut request = scout_request(
             environment(),
             "2026-01-01T00:00:00Z",
             "2026-01-02T00:00:00Z",
             false,
-        )
+        );
+        request["rerun"] = json!(rerun);
+        request
     };
-    let plan = call(&dir.0, plan_request());
+    let retained = call(&dir.0, plan_request(false));
+    assert_eq!(retained["action"]["mode"], "retained-scout-capture");
+    assert_eq!(
+        retained["status"]["completion_detail"]["scout_awaiting_capture"],
+        false
+    );
+    let plan = call(&dir.0, plan_request(true));
     assert_eq!(
         plan["status"]["completion_detail"]["scout_awaiting_capture"],
         true
@@ -1889,8 +1896,8 @@ fn preparing_the_same_scout_again_awaits_its_fresh_reply() {
         false
     );
     assert_eq!(replayed["status"]["full_map_complete"], true);
-    // Preparing the plan once more awaits a reply; importing that same reply settles it.
-    let again = call(&dir.0, plan_request());
+    // Preparing the plan once more with `rerun` awaits a reply; importing that same reply settles it.
+    let again = call(&dir.0, plan_request(true));
     assert_eq!(
         again["status"]["completion_detail"]["scout_awaiting_capture"],
         true
@@ -2076,16 +2083,15 @@ fn retried_scout_blocks_refresh_and_keeps_reviewed_evidence_current() {
         ["reconciled_evidence_sha256"]
         .clone();
 
-    // Re-preparing the identical scout flags scouting as pending without invalidating evidence.
-    let retry = call(
-        &dir.0,
-        scout_request(
-            environment(),
-            "2026-01-01T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-            false,
-        ),
+    // Rerunning the identical scout flags scouting as pending without invalidating evidence.
+    let mut request = scout_request(
+        environment(),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        false,
     );
+    request["rerun"] = json!(true);
+    let retry = call(&dir.0, request);
     assert_eq!(retry["status"]["full_map_complete"], true, "{retry}");
     assert_eq!(retry["status"]["reconciliation"], "done", "{retry}");
     assert_eq!(
