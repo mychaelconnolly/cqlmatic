@@ -5015,4 +5015,89 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["hooks"]["PostToolUse"], json!([]));
     assert_eq!(saved["hooks"]["PreToolUse"], json!([]));
+
+    // Upgrading, checking, and removing from a new executable path containing '%' still recognizes
+    // earlier cmd.exe entries written for the same server and state from another path.
+    let percent_dir = dir.0.join("copy 100%");
+    fs::create_dir(&percent_dir).unwrap();
+    let percent_exe = percent_dir.join("cqlmatic.exe");
+    copy_runner(&percent_exe);
+    let old_path_cmd = format!(
+        "\"C:\\Tools\\cqlmatic.exe\" env capture --client codex --server \"{server}\" --state \"{}\" 2>nul & exit 0",
+        state.display()
+    );
+    let old_path_settings = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "mcp__.+__(falcon_search_ngsiem|execute_tool)$",
+                "hooks": [{"type": "command", "command": old_path_cmd, "async": true}]
+            }],
+            "PreToolUse": [{
+                "matcher": format!("mcp__{server}__.*"),
+                "hooks": [{"type": "command", "command": old_path_cmd, "timeout": 5}]
+            }]
+        }
+    });
+    fs::write(&path, old_path_settings.to_string()).unwrap();
+
+    let mut check_from_percent = Command::new(&percent_exe);
+    isolated(&mut check_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--check", "--json", "--state"])
+        .arg(&state);
+    let out = check_from_percent.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["healthy"], false);
+    assert_eq!(answer["guard"], "unusable");
+
+    let mut upgrade_from_percent = Command::new(&percent_exe);
+    isolated(&mut upgrade_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--state"])
+        .arg(&state);
+    let upgraded = report(&mut upgrade_from_percent);
+    assert_eq!(upgraded["installed"], true);
+    assert_eq!(upgraded["changed"], true);
+    assert_eq!(
+        upgraded["hooks"],
+        json!({"capture": "added", "guard": "added"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert!(
+        saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("copy 100%")
+    );
+
+    let mut check_after_percent_upgrade = Command::new(&percent_exe);
+    isolated(&mut check_after_percent_upgrade, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--check", "--json", "--state"])
+        .arg(&state);
+    let out = check_after_percent_upgrade.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["healthy"], true);
+    assert_eq!(answer["guard"], "ok");
+
+    fs::write(&path, old_path_settings.to_string()).unwrap();
+    let mut remove_from_percent = Command::new(&percent_exe);
+    isolated(&mut remove_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--hooks", "none", "--state"])
+        .arg(&state);
+    let removed = report(&mut remove_from_percent);
+    assert_eq!(removed["installed"], true);
+    assert_eq!(removed["changed"], true);
+    assert_eq!(
+        removed["hooks"],
+        json!({"capture": "removed", "guard": "removed"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"], json!([]));
+    assert_eq!(saved["hooks"]["PreToolUse"], json!([]));
 }

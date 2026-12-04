@@ -554,7 +554,6 @@ fn registered_guard(
     let bytes =
         storage::read_bytes(&real, MAX_SETTINGS_BYTES).map_err(|_| Health::UnreadableSettings)?;
     let settings = settings_value(&bytes, [GUARD_EVENT]).map_err(|_| Health::UnreadableSettings)?;
-    let legacy_installed = legacy.map(|launch| launch.shell.fail_open(&launch.direct));
     let (mut elsewhere, mut unusable) = (false, false);
     for entry in settings["hooks"][GUARD_EVENT]
         .as_array()
@@ -566,14 +565,8 @@ fn registered_guard(
                 continue;
             };
             let current = owns_commands(launches, &[installed], &[command]);
-            let old_shell = !current
-                && legacy.is_some_and(|launch| {
-                    owns_commands(
-                        std::slice::from_ref(launch),
-                        &[legacy_installed.as_deref().expect("legacy command")],
-                        &[command],
-                    )
-                });
+            let old_shell =
+                !current && legacy.is_some_and(|launch| owns_legacy(launch, &[command]));
             if !current && !old_shell {
                 continue;
             }
@@ -1046,7 +1039,7 @@ impl Shell {
 
 struct Launch {
     shell: Shell,
-    direct: String,
+    direct: Option<String>,
     arguments: String,
     argument_prefix: String,
     state_identity: Option<PathBuf>,
@@ -1059,6 +1052,15 @@ impl Launch {
         shell: Shell,
         direct: &str,
     ) -> Result<Self, Diagnostic> {
+        Self::with_optional_direct(args, client, shell, Some(direct.into()))
+    }
+
+    fn with_optional_direct(
+        args: &CaptureArgs,
+        client: &str,
+        shell: Shell,
+        direct: Option<String>,
+    ) -> Result<Self, Diagnostic> {
         let arguments = arguments(args, client, shell)?;
         let state = inventory_cli::state_path(args.state.clone())?;
         let quoted_state = shell.quote(state.to_str().expect("A resolved state path is Unicode"));
@@ -1068,7 +1070,7 @@ impl Launch {
             .to_owned();
         Ok(Self {
             shell,
-            direct: direct.into(),
+            direct,
             arguments,
             argument_prefix,
             state_identity: resolved_parent_path(&state),
@@ -1233,13 +1235,15 @@ fn owns_commands(launches: &[Launch], current: &[&str], old: &[&str]) -> bool {
     if current.len() != old.len() || launches.len() != old.len() || old.is_empty() {
         return false;
     }
-    if current == old || matches!(old, [single] if *single == launches[0].direct) {
+    if current == old || matches!(old, [single] if launches[0].direct.as_deref() == Some(*single)) {
         return true;
     }
     if launches.iter().zip(old).all(|(launch, command)| {
-        launch
-            .prefix(&launch.unwrap(command))
-            .is_some_and(|prefix| Some(prefix) == launch.direct.strip_suffix(&launch.arguments))
+        launch.direct.as_deref().is_some_and(|direct| {
+            launch
+                .prefix(&launch.unwrap(command))
+                .is_some_and(|prefix| Some(prefix) == direct.strip_suffix(&launch.arguments))
+        })
     }) {
         return true;
     }
@@ -1249,6 +1253,19 @@ fn owns_commands(launches: &[Launch], current: &[&str], old: &[&str]) -> bool {
         .map(|(launch, command)| launch.program(command))
         .collect::<Option<Vec<_>>>();
     programs.is_some_and(|programs| programs.len() == 1 || programs[0] == programs[1])
+}
+
+fn owns_legacy(launch: &Launch, old: &[&str]) -> bool {
+    let [command] = old else {
+        return false;
+    };
+    if let Some(direct) = launch.direct.as_deref() {
+        let installed = launch.shell.fail_open(direct);
+        if owns_commands(std::slice::from_ref(launch), &[installed.as_str()], old) {
+            return true;
+        }
+    }
+    launch.program(command).is_some()
 }
 
 fn is_powershell_quote(c: char) -> bool {
@@ -1811,13 +1828,12 @@ enum HandlerEdit {
 }
 
 /// Earlier Windows releases wrote Codex hook commands for `cmd.exe`, so upgrading,
-/// removing or checking them still recognizes those entries when the current inputs fit `cmd.exe`.
+/// removing or checking them still recognizes those entries when the server and state fit `cmd.exe`.
 fn legacy_launch(args: &CaptureArgs, client: Client, name: &str) -> Option<Launch> {
     if !(cfg!(windows) && client == Client::Codex) {
         return None;
     }
-    let direct = command(args, name, Shell::Cmd).ok()?;
-    Launch::new(args, name, Shell::Cmd, &direct).ok()
+    Launch::with_optional_direct(args, name, Shell::Cmd, command(args, name, Shell::Cmd).ok()).ok()
 }
 
 fn edit(
@@ -1827,7 +1843,6 @@ fn edit(
     legacy_cmd: Option<&Launch>,
 ) -> Result<Plan, String> {
     settings_value(bytes, managed.iter().map(|hook| hook.event))?;
-    let legacy_installed = legacy_cmd.map(|launch| launch.shell.fail_open(&launch.direct));
     let mut output = bytes.to_vec();
     let mut statuses = Vec::new();
     let mut others = Vec::new();
@@ -1848,14 +1863,8 @@ fn edit(
             };
             let old: Vec<_> = old.iter().map(String::as_str).collect();
             let owned_current = owns_commands(launches, &installed, &old);
-            let owned_legacy = !owned_current
-                && legacy_cmd.is_some_and(|launch| {
-                    owns_commands(
-                        std::slice::from_ref(launch),
-                        &[legacy_installed.as_deref().expect("legacy command")],
-                        &old,
-                    )
-                });
+            let owned_legacy =
+                !owned_current && legacy_cmd.is_some_and(|launch| owns_legacy(launch, &old));
             if !owned_current && !owned_legacy {
                 if old.iter().any(|command| {
                     launches
@@ -2677,6 +2686,121 @@ mod tests {
         assert_eq!(timeout, GUARD_TIMEOUT_SECONDS);
 
         // --hooks none removes legacy cmd.exe entries directly without requiring an upgrade first.
+        let removed = edit(
+            old_settings.to_string().as_bytes(),
+            &managed(false),
+            &launches,
+            Some(&legacy),
+        )
+        .unwrap();
+        assert!(removed.statuses == [Status::Removed, Status::Removed]);
+        let Edit::Write(bytes) = removed.edit else {
+            panic!("Expected legacy cmd.exe entries to be removed");
+        };
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["hooks"][POST_TOOL_USE], json!([]));
+        assert_eq!(saved["hooks"][GUARD_EVENT], json!([]));
+    }
+
+    #[test]
+    fn legacy_cmd_detection_works_when_current_program_cannot_fit_cmd() {
+        let temp = Temp::new("codex-cmd-percent-exe");
+        let state = temp.0.join("state.json");
+        let settings_path = temp.0.join("hooks.json");
+        let new_args = CaptureArgs {
+            client: Client::Codex,
+            server: "synthetic-server".into(),
+            state: Some(state.clone()),
+            install: true,
+            dry_run: true,
+            program: Some(r#"& 'C:\Tools\100%\cqlmatic.exe'"#.into()),
+            hooks: Vec::new(),
+            check: false,
+            json: false,
+        };
+        let ps_direct = command(&new_args, "codex", Shell::PowerShell).unwrap();
+        let ps_installed = Shell::PowerShell.fail_open(&ps_direct);
+        let launches = [Launch::new(&new_args, "codex", Shell::PowerShell, &ps_direct).unwrap()];
+
+        // Mirrors a new executable path containing '%', where cmd.exe rejects current_exe()
+        // so Launch has direct=None while server and state still fit cmd.exe.
+        let legacy = Launch::with_optional_direct(&new_args, "codex", Shell::Cmd, None).unwrap();
+
+        let old_args = CaptureArgs {
+            program: Some(r#""C:\Tools\cqlmatic.exe""#.into()),
+            ..new_args.clone()
+        };
+        let old_cmd = Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap());
+        let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
+        let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
+        let old_settings = json!({
+            "hooks": {
+                POST_TOOL_USE: [matcher_hook(&capture_matcher, &old_cmd, true)],
+                GUARD_EVENT: [{
+                    "matcher": guard_matcher,
+                    "hooks": [{"type": "command", "command": old_cmd, "timeout": 5}]
+                }]
+            }
+        });
+        fs::write(&settings_path, old_settings.to_string()).unwrap();
+
+        assert!(matches!(
+            registered_guard(
+                &settings_path,
+                &launches,
+                Some(&legacy),
+                &ps_installed,
+                &guard_matcher,
+                false,
+            ),
+            Err(Health::Unusable)
+        ));
+
+        let managed = |wanted: bool| {
+            vec![
+                Managed {
+                    name: "capture",
+                    event: POST_TOOL_USE,
+                    entry: matcher_hook(&capture_matcher, &ps_installed, true),
+                    previous_matcher: Some(guard_matcher.clone()),
+                    wanted,
+                },
+                Managed {
+                    name: "guard",
+                    event: GUARD_EVENT,
+                    entry: json!({
+                        "matcher": guard_matcher,
+                        "hooks": [{"type": "command", "command": ps_installed, "timeout": GUARD_TIMEOUT_SECONDS}]
+                    }),
+                    previous_matcher: None,
+                    wanted,
+                },
+            ]
+        };
+
+        let upgraded = edit(
+            old_settings.to_string().as_bytes(),
+            &managed(true),
+            &launches,
+            Some(&legacy),
+        )
+        .unwrap();
+        assert!(upgraded.statuses == [Status::Added, Status::Added]);
+        let Edit::Write(bytes) = upgraded.edit else {
+            panic!("Expected legacy cmd.exe entries to upgrade");
+        };
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            saved["hooks"][POST_TOOL_USE][0]["hooks"][0]["command"],
+            ps_installed
+        );
+        assert_eq!(
+            saved["hooks"][GUARD_EVENT][0]["hooks"][0]["command"],
+            ps_installed
+        );
+        assert_eq!(saved["hooks"][POST_TOOL_USE].as_array().unwrap().len(), 1);
+        assert_eq!(saved["hooks"][GUARD_EVENT].as_array().unwrap().len(), 1);
+
         let removed = edit(
             old_settings.to_string().as_bytes(),
             &managed(false),
