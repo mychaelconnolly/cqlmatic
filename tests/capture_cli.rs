@@ -438,19 +438,17 @@ fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
         };
         // Claude Code and Codex run the command through a wrapper that ends every failure with
         // exit status 0 and no output; the command inside it is quoted once more for that.
-        // Codex starts hooks with cmd.exe on Windows, which quotes with double quotes.
         let (before, quote, after) = match (client, cfg!(windows)) {
             ("claude-code" | "codex", false) => (
                 r#"/bin/sh -c 'if out=$(/bin/sh -c "$1") && [ -n "$out" ]; then printf '\''%s\n'\'' "$out"; fi; exit 0' sh '"#,
                 r"'\''",
                 "' 2>/dev/null; exit 0",
             ),
-            ("claude-code", true) => (
+            ("claude-code" | "codex", true) => (
                 "try { Invoke-Expression '",
                 "''",
                 "' 2>$null } catch {}; exit 0",
             ),
-            ("codex", true) => ("", "\"", " 2>nul & exit 0"),
             _ => ("", "'", ""),
         };
         // Codex writes a server's hyphens as underscores, and the entry uses that spelling.
@@ -1477,7 +1475,7 @@ fn installed_codex_hook_runs_the_way_codex_starts_it() {
     let again = report(&mut again);
     assert_eq!(again["installed"], true);
     assert_eq!(again["changed"], false);
-    // Codex passes the command to the login shell, or to `cmd.exe /C` inside one pair of quotes.
+    // Codex runs hook commands through the login shell on Unix and PowerShell on Windows.
     #[cfg(unix)]
     let mut shell = {
         let mut shell = Command::new("/bin/sh");
@@ -1486,9 +1484,10 @@ fn installed_codex_hook_runs_the_way_codex_starts_it() {
     };
     #[cfg(windows)]
     let mut shell = {
-        use std::os::windows::process::CommandExt;
-        let mut shell = Command::new(std::env::var_os("COMSPEC").unwrap());
-        shell.arg("/C").raw_arg(format!("\"{command}\""));
+        let mut shell = powershell();
+        shell
+            .arg("& ([ScriptBlock]::Create($env:CQLMATIC_TEST_HOOK))")
+            .env("CQLMATIC_TEST_HOOK", command);
         shell
     };
     let mut child = isolated(&mut shell, &dir.0)
@@ -3854,12 +3853,8 @@ fn launch(client: &str, command: &str, payload: &[u8], home: &Path) -> Vec<Outpu
             .collect()
     };
     #[cfg(windows)]
-    let shells = vec![if client == "codex" {
-        use std::os::windows::process::CommandExt;
-        let mut shell = Command::new(std::env::var_os("COMSPEC").unwrap());
-        shell.arg("/C").raw_arg(format!("\"{command}\""));
-        shell
-    } else {
+    let shells = vec![{
+        let _ = client;
         let mut shell = powershell();
         shell
             .arg("& ([ScriptBlock]::Create($env:CQLMATIC_TEST_HOOK))")
@@ -3931,9 +3926,7 @@ fn installed_guard_runs_the_way_each_client_starts_it_and_fails_open() {
         // parse, and a prefix that prints a line before its program fails to start all end
         // with exit status 0 and no output, so the search runs.
         let path = executable.to_str().unwrap();
-        let quoted = if cfg!(windows) && client == "codex" {
-            format!("\"{path}\"")
-        } else if cfg!(windows) {
+        let quoted = if cfg!(windows) {
             format!("& '{}'", path.replace('\'', "''"))
         } else {
             format!("'{}'", path.replace('\'', r"'\''"))
@@ -4930,4 +4923,181 @@ fn capture_retains_each_event_family_with_identical_fields() {
     families.sort();
     assert_eq!(families, [Some("File"), Some("Process")]);
     assert_eq!(dir.tally(), json!({"recorded":3,"already-covered":1}));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
+    let dir = Temp::new();
+    let state = dir.0.join("inv 100%").join("state.json");
+    let executable = env!("CARGO_BIN_EXE_cqlmatic");
+    let mut percent_install = Command::new(executable);
+    isolated(&mut percent_install, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--dry-run", "--state"])
+        .arg(&state);
+    let preview = report(&mut percent_install);
+    assert!(
+        preview["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("try { Invoke-Expression '"),
+        "{preview}"
+    );
+
+    let state = dir.state();
+    let path = settings_file(&dir.0, "codex");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let server = SERVER.replace('-', "_");
+    let legacy_cmd = format!(
+        "\"{executable}\" env capture --client codex --server \"{server}\" --state \"{}\" 2>nul & exit 0",
+        state.display()
+    );
+    let legacy_settings = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "mcp__.+__(falcon_search_ngsiem|execute_tool)$",
+                "hooks": [{"type": "command", "command": legacy_cmd, "async": true}]
+            }],
+            "PreToolUse": [{
+                "matcher": format!("mcp__{server}__.*"),
+                "hooks": [{"type": "command", "command": legacy_cmd, "timeout": 5}]
+            }]
+        }
+    });
+    fs::write(&path, legacy_settings.to_string()).unwrap();
+
+    // --check rejects the legacy cmd.exe Codex guard as unusable.
+    let (code, line) = check_guard(&dir.0, "codex", &state, true);
+    assert_eq!(code, Some(1), "{}", redact_paths(&line, &dir.0));
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(answer["healthy"], false);
+    assert_eq!(answer["guard"], "unusable");
+
+    // Reinstalling upgrades both legacy cmd.exe entries in place to PowerShell.
+    let mut reinstall = Command::new(executable);
+    isolated(&mut reinstall, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--state"])
+        .arg(&state);
+    let upgraded = report(&mut reinstall);
+    assert_eq!(upgraded["installed"], true);
+    assert_eq!(upgraded["changed"], true);
+    assert_eq!(
+        upgraded["hooks"],
+        json!({"capture": "added", "guard": "added"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+
+    // The upgraded PowerShell guard passes --check.
+    let (code, line) = check_guard(&dir.0, "codex", &state, true);
+    assert_eq!(code, Some(0), "{}", redact_paths(&line, &dir.0));
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(answer["healthy"], true);
+    assert_eq!(answer["guard"], "ok");
+
+    // --hooks none removes legacy cmd.exe entries cleanly without upgrading first.
+    fs::write(&path, legacy_settings.to_string()).unwrap();
+    let mut remove = Command::new(executable);
+    isolated(&mut remove, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--hooks", "none", "--state"])
+        .arg(&state);
+    let removed = report(&mut remove);
+    assert_eq!(removed["installed"], true);
+    assert_eq!(removed["changed"], true);
+    assert_eq!(
+        removed["hooks"],
+        json!({"capture": "removed", "guard": "removed"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"], json!([]));
+    assert_eq!(saved["hooks"]["PreToolUse"], json!([]));
+
+    // Upgrading, checking, and removing from a new executable path containing '%' still recognizes
+    // earlier cmd.exe entries written for the same server and state from another path.
+    let percent_dir = dir.0.join("copy 100%");
+    fs::create_dir(&percent_dir).unwrap();
+    let percent_exe = percent_dir.join("cqlmatic.exe");
+    copy_runner(&percent_exe);
+    let old_path_cmd = format!(
+        "\"C:\\Tools\\cqlmatic.exe\" env capture --client codex --server \"{server}\" --state \"{}\" 2>nul & exit 0",
+        state.display()
+    );
+    let old_path_settings = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "mcp__.+__(falcon_search_ngsiem|execute_tool)$",
+                "hooks": [{"type": "command", "command": old_path_cmd, "async": true}]
+            }],
+            "PreToolUse": [{
+                "matcher": format!("mcp__{server}__.*"),
+                "hooks": [{"type": "command", "command": old_path_cmd, "timeout": 5}]
+            }]
+        }
+    });
+    fs::write(&path, old_path_settings.to_string()).unwrap();
+
+    let mut check_from_percent = Command::new(&percent_exe);
+    isolated(&mut check_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--check", "--json", "--state"])
+        .arg(&state);
+    let out = check_from_percent.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["healthy"], false);
+    assert_eq!(answer["guard"], "unusable");
+
+    let mut upgrade_from_percent = Command::new(&percent_exe);
+    isolated(&mut upgrade_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--state"])
+        .arg(&state);
+    let upgraded = report(&mut upgrade_from_percent);
+    assert_eq!(upgraded["installed"], true);
+    assert_eq!(upgraded["changed"], true);
+    assert_eq!(
+        upgraded["hooks"],
+        json!({"capture": "added", "guard": "added"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert!(
+        saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("copy 100%")
+    );
+
+    let mut check_after_percent_upgrade = Command::new(&percent_exe);
+    isolated(&mut check_after_percent_upgrade, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--check", "--json", "--state"])
+        .arg(&state);
+    let out = check_after_percent_upgrade.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["healthy"], true);
+    assert_eq!(answer["guard"], "ok");
+
+    fs::write(&path, old_path_settings.to_string()).unwrap();
+    let mut remove_from_percent = Command::new(&percent_exe);
+    isolated(&mut remove_from_percent, &dir.0)
+        .args(["env", "capture", "--client", "codex", "--server", SERVER])
+        .args(["--install", "--hooks", "none", "--state"])
+        .arg(&state);
+    let removed = report(&mut remove_from_percent);
+    assert_eq!(removed["installed"], true);
+    assert_eq!(removed["changed"], true);
+    assert_eq!(
+        removed["hooks"],
+        json!({"capture": "removed", "guard": "removed"})
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["hooks"]["PostToolUse"], json!([]));
+    assert_eq!(saved["hooks"]["PreToolUse"], json!([]));
 }
