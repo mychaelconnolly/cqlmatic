@@ -1021,24 +1021,36 @@ impl Checker<'_> {
                     let previous = std::mem::take(&mut self.fields);
                     let preamble = self.nesting == 1 && !has_input && self.definitions == 0;
                     if matches!(spec.name, "head" | "tail")
-                        && index > 0
-                        && row_cap_after_sort(&p.steps, index, c, spec.name)
+                        && let Some(sort) = sort_ignored_by_row_cap(&p.steps, index, c, spec.name)
                     {
-                        let message = if spec.name == "tail" {
-                            "tail after sort can select a different set of rows from the last N in the sorted order. Reverse the sort order and use sort(..., limit=N) to select those N rows."
-                        } else {
-                            "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
-                        };
+                        let table = is_call(&p.steps[sort], &["table"]);
+                        let mut message = String::from(match (spec.name, table) {
+                            ("tail", false) => {
+                                "tail after sort can select a different set of rows from the last N in the sorted order. Reverse the sort order and use sort(..., limit=N) to select those N rows."
+                            }
+                            ("tail", true) => {
+                                "tail after table can select a different set of rows from the last N in the table order. Reverse the table order and use table(..., limit=N) to select those N rows."
+                            }
+                            (_, false) => {
+                                "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
+                            }
+                            (_, true) => {
+                                "head after table can select a different set of rows from the first N in the table order. Use table(..., limit=N) to select the first N rows in that order."
+                            }
+                        });
+                        if !p.steps[sort + 1..index].iter().all(display_only) {
+                            message.push_str(if table {
+                                " Move the stages between them ahead of table, so that its limit applies to the rows they keep."
+                            } else {
+                                " Move the stages between them ahead of sort, so that its limit applies to the rows they keep."
+                            });
+                        }
                         self.emit("CQL_SORT_HEAD", message, Some(c), true);
                     }
                     if own_stages
                         && matches!(spec.name, "sort" | "table")
                         && catalog::resolve(c).is_some_and(|r| !r.arguments.contains_key("limit"))
-                        && !p
-                            .steps
-                            .get(index + 1)
-                            .is_some_and(|next| is_call(next, &["head", "tail"]))
-                        && !(spec.name == "sort" && sort_followed_by_row_cap(&p.steps[index + 1..]))
+                        && !sort_followed_by_row_cap(&p.steps[index + 1..])
                     {
                         let upstream = pipeline_row_effect(&p.steps[..index], None);
                         if upstream.bound.is_none_or(|n| n > DEFAULT_ROW_LIMIT) {
@@ -4727,27 +4739,30 @@ fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
     }
 }
 
-fn keeps_sort_order(step: &Step) -> bool {
-    match step {
+/// Whether `step` hands on the rows it receives, possibly fewer, more or changed, without
+/// aggregating them or replacing the stream. `head` and `tail` select by `@timestamp`, so
+/// across such stages they still ignore the order of an earlier `sort` or `table`.
+fn passes_rows_through(step: &Step) -> bool {
+    match step.semantic().as_ref() {
+        Step::Filter(_) | Step::Case(_) | Step::Match { .. } => true,
         Step::Assign { value, .. } => catalog::assigned_aggregate(value).is_none(),
         Step::Call(call) => catalog::resolve(call).is_some_and(|r| {
             matches!(
-                r.function.name,
-                "select" | "drop" | "rename" | "format" | "eval"
+                r.function.resolved_effect(&r.arguments),
+                Effect::Filter | Effect::Transform
             )
         }),
-        _ => false,
+        Step::Link { .. } => false,
     }
 }
 
-fn preceding_sort(steps: &[Step], index: usize) -> Option<&Call> {
-    for step in steps[..index].iter().rev() {
-        if let Step::Call(call) = step
-            && call.name.eq_ignore_ascii_case("sort")
-        {
-            return Some(call);
+/// The nearest `sort` or `table` before `index` that only such stages separate from it.
+fn preceding_sort(steps: &[Step], index: usize) -> Option<usize> {
+    for (at, step) in steps[..index].iter().enumerate().rev() {
+        if is_call(step, &["sort", "table"]) {
+            return Some(at);
         }
-        if !keeps_sort_order(step) {
+        if !passes_rows_through(step) {
             return None;
         }
     }
@@ -4759,21 +4774,32 @@ fn sort_followed_by_row_cap(steps: &[Step]) -> bool {
         if is_call(step, &["head", "tail"]) {
             return true;
         }
-        if !keeps_sort_order(step) {
+        if !passes_rows_through(step) {
             return false;
         }
     }
     false
 }
 
-fn row_cap_after_sort(steps: &[Step], index: usize, cap: &Call, cap_name: &str) -> bool {
-    let Some(sort) = preceding_sort(steps, index) else {
-        return false;
+/// The `sort` or `table` whose order the `head` or `tail` at `index` ignores, unless the
+/// rows that can reach it are proven to fit within its limit.
+fn sort_ignored_by_row_cap(
+    steps: &[Step],
+    index: usize,
+    cap: &Call,
+    cap_name: &str,
+) -> Option<usize> {
+    let sort = preceding_sort(steps, index)?;
+    let Step::Call(call) = &steps[sort] else {
+        return None;
     };
-    !matches!(
-        (row_cap(sort, None), row_cap(cap, default_row_cap(cap_name))),
-        (Some(sort), Some(cap)) if sort <= cap
-    )
+    let kept = row_cap(call, None)
+        .and_then(|limit| pipeline_row_effect(&steps[sort + 1..index], Some(limit)).bound);
+    (!matches!(
+        (kept, row_cap(cap, default_row_cap(cap_name))),
+        (Some(kept), Some(cap)) if kept <= cap
+    ))
+    .then_some(sort)
 }
 
 fn default_row_cap(name: &str) -> Option<u64> {

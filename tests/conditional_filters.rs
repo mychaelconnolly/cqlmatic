@@ -326,6 +326,28 @@ fn join_functions_are_top_level_in_their_own_query() {
     }
 }
 
+#[test]
+fn no_self_join_follows_self_join_but_other_join_chains_are_accepted() {
+    let self_join = "selfJoin(k, where=[{a=1},{b=2}])";
+    let self_join_filter = "selfJoinFilter(k, where=[{a=1},{b=2}])";
+    let join = "join({y=1}, field=k)";
+    for later in [self_join, self_join_filter] {
+        rejected(
+            &format!("x=1 | {self_join} | {later}"),
+            "CQL_JOIN_PLACEMENT",
+        );
+    }
+    for (earlier, later) in [
+        (self_join_filter, self_join),
+        (self_join_filter, self_join_filter),
+        (join, self_join),
+        (join, self_join_filter),
+        (self_join, join),
+    ] {
+        accepted(&format!("x=1 | {earlier} | {later}"));
+    }
+}
+
 fn advisories(query: &str, code: &str) -> Vec<Diagnostic> {
     let result = check(query);
     let found: Vec<_> = result
