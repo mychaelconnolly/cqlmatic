@@ -231,7 +231,8 @@ fn bare_field_name_comparison_warning() {
             ),
             ("a=b | b:=2 | a=b", literal),
             ("join({a=dest.ip | dest.ip=*}, field=k, max=10)", literal),
-            ("user match { /(?<b>x)/ => a=b; * => * }", literal),
+            ("case { user = /(?<b>x)/ | a=b; * }", literal),
+            ("user match { x => b := 1 | a=b; * => * }", literal),
             (
                 r#"createEvents(["msg='saw' error=1 status=x"]) | kvParse() | status=error"#,
                 literal,

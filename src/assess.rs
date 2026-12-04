@@ -982,9 +982,6 @@ fn inspect_pipeline(
                     .filter(|(_, branch)| !rejects_all(branch))
                     .map(|(pattern, branch)| {
                         let mut input = state.clone();
-                        if let Pattern::Regex { pattern, .. } = pattern {
-                            inspect_captures(pattern, true, &mut input);
-                        }
                         if matches!(pattern, Pattern::Parameter(_)) {
                             input.issues.insert("A match pattern contains an unresolved parameter; branch coverage is unknown.".into());
                         }

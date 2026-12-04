@@ -2643,11 +2643,6 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                 })],
                             );
                         }
-                        if let Pattern::Regex { pattern, .. } = pattern
-                            && let Ok(info) = language::validate::regex_analysis(pattern)
-                        {
-                            apply_captures(&mut branch, info, true, false);
-                        }
                         scan_pipeline(p, branch, out)
                     })
                     .collect();
