@@ -604,8 +604,11 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
     for f in &plan.filters {
         append_filter(&mut q, predicate(f, depth + 1)?)?;
     }
-    let mut stages = plan.steps.iter().enumerate().peekable();
-    while let Some((i, stage)) = stages.next() {
+    let mut folded_heads = BTreeSet::new();
+    for (i, stage) in plan.steps.iter().enumerate() {
+        if folded_heads.contains(&i) {
+            continue;
+        }
         let start = q.steps.len();
         let r: Result<()> = (|| {
             match stage {
@@ -762,12 +765,20 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                     }
                     let mut limit = *limit;
                     if row_limit_in_range("sort", limit) {
-                        while let Some((_, Stage::Head { limit: head })) = stages.peek() {
-                            if !row_limit_in_range("head", *head) {
-                                break;
+                        // Taking the first rows commutes with stages that keep every row.
+                        for (later, stage) in plan.steps.iter().enumerate().skip(i + 1) {
+                            match stage {
+                                Stage::Head { limit: head }
+                                    if row_limit_in_range("head", *head) =>
+                                {
+                                    limit = limit.min(*head);
+                                    folded_heads.insert(later);
+                                }
+                                Stage::Select { .. } => {}
+                                Stage::Assign { expression, .. }
+                                    if !assigns_aggregate(expression) => {}
+                                _ => break,
                             }
-                            limit = limit.min(*head);
-                            stages.next();
                         }
                     }
                     q.steps.push(call(
@@ -980,6 +991,14 @@ pub fn signed_duration(s: &str) -> Option<i128> {
 }
 pub fn query_label(s: &str) -> bool {
     label(s)
+}
+
+fn assigns_aggregate(expression: &Expression) -> bool {
+    matches!(
+        expression,
+        Expression::Call { function, .. }
+            if catalog::function(function).is_some_and(|f| f.effect == catalog::Effect::Aggregate)
+    )
 }
 
 fn row_limit_in_range(function: &str, limit: u32) -> bool {

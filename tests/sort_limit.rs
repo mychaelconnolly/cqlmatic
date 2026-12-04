@@ -88,8 +88,15 @@ fn generate_returns_no_query_when_head_or_tail_would_ignore_the_sort() {
     for steps in [
         json!([{"op": "sort", "fields": ["score"], "limit": 20}, {"op": "tail", "limit": 5}]),
         json!([
+            {"op": "sort", "fields": ["score"], "limit": 1000},
+            {"op": "filter", "predicate": {"op": "eq", "field": "kind", "value": "a"}},
+            {"op": "head", "limit": 5}
+        ]),
+        json!([
             {"op": "sort", "fields": ["score"]},
-            {"op": "select", "fields": ["score"]},
+            {"op": "call", "function": "drop", "args": [
+                {"value": {"kind": "array", "items": [{"kind": "field", "name": "host"}]}}
+            ]},
             {"op": "head", "limit": 5}
         ]),
     ] {
@@ -104,6 +111,76 @@ fn generate_returns_no_query_when_head_or_tail_would_ignore_the_sort() {
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn generate_folds_heads_across_select_and_assignments() {
+    let select = json!({"op": "select", "fields": ["score"]});
+    let assign = json!({
+        "op": "assign", "field": "x", "expression": {"kind": "literal", "value": 1}
+    });
+    for (steps, expected) in [
+        (
+            json!([{"op": "sort", "fields": ["score"]}, select, {"op": "head", "limit": 5}]),
+            r#"sort(["score"], order="desc", type="number", limit=5) | select(["score"])"#,
+        ),
+        (
+            json!([{"op": "sort", "fields": ["score"]}, assign, {"op": "head", "limit": 5}]),
+            r#"sort(["score"], order="desc", type="number", limit=5) | x := 1"#,
+        ),
+        (
+            json!([
+                {"op": "sort", "fields": ["score"], "limit": 3},
+                select,
+                {"op": "head", "limit": 5}
+            ]),
+            r#"sort(["score"], order="desc", type="number", limit=3) | select(["score"])"#,
+        ),
+        (
+            json!([
+                {"op": "sort", "fields": ["score"]},
+                select,
+                {"op": "head", "limit": 10},
+                assign,
+                {"op": "head", "limit": 3}
+            ]),
+            r#"sort(["score"], order="desc", type="number", limit=3) | select(["score"]) | x := 1"#,
+        ),
+    ] {
+        let result = generate(steps.clone());
+        assert_eq!(result.outcome, Outcome::Ready, "{steps}: {result:?}");
+        assert_eq!(result.query.as_deref(), Some(expected), "{steps}");
+    }
+}
+
+#[test]
+fn generate_keeps_a_head_after_an_assignment_that_aggregates() {
+    let result = generate(json!([
+        {"op": "sort", "fields": ["score"]},
+        {"op": "assign", "field": "n", "expression": {"kind": "call", "function": "count"}},
+        {"op": "head", "limit": 5}
+    ]));
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        result.query.as_deref(),
+        Some(r#"sort(["score"], order="desc", type="number", limit=200) | n := count() | head(5)"#)
+    );
+}
+
+#[test]
+fn generate_reports_an_out_of_range_head_after_select_against_head() {
+    let result = generate(json!([
+        {"op": "sort", "fields": ["score"], "limit": 1},
+        {"op": "select", "fields": ["score"]},
+        {"op": "head", "limit": 200001}
+    ]));
+    assert_eq!(result.outcome, Outcome::Invalid, "{:?}", result.diagnostics);
+    let range = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_ARGUMENT_RANGE")
+        .expect("range diagnostic");
+    assert_eq!(range.reference.as_deref(), Some("cql:function:head"));
 }
 
 #[test]
@@ -165,6 +242,29 @@ fn check_warns_on_sort_followed_by_head() {
         "head(50) | sort(@id, order=asc) | select([@id, @timestamp]) | tail(2)",
         "head(50) | sort(@id, order=asc) | x := 1 | head(2)",
         "head(50) | sort(@id, order=asc) | drop([x]) | rename(field=a, as=b) | eval(c = 1) | head(2)",
+        "groupBy([user]) | sort(_count, order=desc, limit=1000) | _count > 5 | head(10)",
+        "sort(score) | score > 0 | head(3)",
+        "head(100) | sort(x) | y > 5 | head(5)",
+        "sort(score, limit=1000) | score > 5 | tail(3)",
+        "sort(score, limit=1000) | test(score > 5) | head(3)",
+        r#"sort(score, limit=1000) | in(user, values=["a"]) | head(3)"#,
+        "sort(score, limit=1000) | default(field=x, value=0) | head(3)",
+        "sort(score, limit=1000) | round(score) | head(3)",
+        "sort(score, limit=1000) | lower(user, as=name) | head(3)",
+        r#"sort(score, limit=1000) | case { score > 5 | sev := "hi"; * } | head(3)"#,
+        r#"sort(score, limit=1000) | kind match { a => label := "a"; * => label := "b" } | head(3)"#,
+        "sort(score, limit=5) | split(items) | head(10)",
+        "head(5) | sort(score) | split(items) | head(10)",
+        "head(250) | sort(score) | head(250)",
+        "sort(score, limit=5) | join({kind=b}, field=user, max=3) | head(10)",
+        "#repo=alpha | table([score]) | head(3)",
+        "#repo=alpha | table([score]) | select([score]) | head(3)",
+        "#repo=alpha | table([score, @timestamp]) | select([score, @timestamp]) | tail(3)",
+        "#repo=alpha | table([score]) | score > 0 | head(3)",
+        "table([score], limit=20) | head(3)",
+        r#"createEvents(["a=1", "a=2", "a=3"]) | table([@rawstring, @timestamp], limit=20) | head(2)"#,
+        "groupBy([user]) | table([user, _count]) | head(10)",
+        "groupBy([user]) | sort(_count, limit=1000) | table([user]) | head(10)",
     ] {
         let result = check(query);
         assert_eq!(
@@ -203,6 +303,17 @@ fn check_leaves_other_row_caps_quiet() {
         "sort(score, limit=3) | tail(3)",
         "sort(score, limit=3) | select([score]) | head(3)",
         "sort(score, limit=3) | select([score, @timestamp]) | tail(3)",
+        "sort(score, limit=3) | score > 0 | head(3)",
+        "sort(score, limit=5) | join({kind=b}, field=user, max=3) | head(15)",
+        "sort(score, limit=max) | score > 0 | head(max)",
+        "table([score], limit=3) | head(3)",
+        "table([score], limit=3) | score > 0 | head(3)",
+        r#"createEvents(["a"]) | table([@timestamp, @rawstring], limit=20) | head(2)"#,
+        r#"createEvents(["a"]) | sort(@rawstring, limit=20) | @rawstring=* | head(2)"#,
+        "head(5) | sort(score) | head(10)",
+        "head(250) | sort(score, limit=max) | head(250)",
+        "sort(score, limit=1000) | table([score], limit=3) | head(3)",
+        "sort(score, limit=1000) | n := count() | head(3)",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
@@ -212,6 +323,87 @@ fn check_leaves_other_row_caps_quiet() {
             result.diagnostics
         );
     }
+}
+
+fn sort_head_message(query: &str) -> String {
+    let result = check(query);
+    let mut messages = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_SORT_HEAD")
+        .map(|d| d.message.clone());
+    match (messages.next(), messages.next()) {
+        (Some(message), None) => message,
+        _ => panic!("{query}: {:?}", result.diagnostics),
+    }
+}
+
+#[test]
+fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
+    const MOVE: &str = " Move filters and other row-changing stages between them ahead of ";
+    for (query, start, moved) in [
+        ("sort(score) | head(3)", "head after sort can", None),
+        (
+            "sort(score) | select([score]) | head(3)",
+            "head after sort can",
+            None,
+        ),
+        (
+            "sort(score, limit=1000) | score > 5 | head(3)",
+            "head after sort can",
+            Some("sort"),
+        ),
+        (
+            "sort(score, limit=1000) | x := 1 | score > 5 | tail(3)",
+            "tail after sort can",
+            Some("sort"),
+        ),
+        (
+            "a=* | sort(score, limit=20) | select([user]) | user=* | head(5)",
+            "head after sort can",
+            Some("sort"),
+        ),
+        (
+            "table([score], limit=20) | head(3)",
+            "head after table can",
+            None,
+        ),
+        (
+            "table([score, @timestamp], limit=20) | tail(3)",
+            "tail after table can",
+            None,
+        ),
+        (
+            "table([score], limit=20) | score > 5 | head(3)",
+            "head after table can",
+            Some("table"),
+        ),
+        (
+            "sort(score, limit=1000) | table([score]) | head(3)",
+            "head after table can",
+            None,
+        ),
+    ] {
+        let message = sort_head_message(query);
+        assert!(message.starts_with(start), "{query}: {message}");
+        match moved {
+            Some(stage) => assert!(
+                message.ends_with(&format!(
+                    "{MOVE}{stage} (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
+                )),
+                "{query}: {message}"
+            ),
+            None => assert!(!message.contains(MOVE), "{query}: {message}"),
+        }
+    }
+    assert_eq!(
+        sort_head_message("table([score], limit=20) | head(3)"),
+        "head after table can select a different set of rows from the first N in the table order. Use table(..., limit=N) to select the first N rows in that order."
+    );
+    assert_eq!(
+        sort_head_message("table([score, @timestamp], limit=20) | tail(3)"),
+        "tail after table can select a different set of rows from the last N in the table order. To select the opposite end of the input instead, reverse the table order and use table(..., limit=N); if table already capped the input, reversing it selects from the full input rather than the capped rows."
+    );
 }
 
 fn default_row_limit(result: &Analysis) -> Option<&Severity> {
@@ -235,7 +427,8 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
     for query in [
         "#repo=alpha | groupBy([aid], function=count(), limit=max) | sort(_count) | count()",
         "#repo=alpha | table([aid]) | count()",
-        "sort(score) | score > 0 | head(3)",
+        "sort(score) | score > 0 | count()",
+        "#repo=alpha | table([score]) | score > 0 | count()",
         "groupBy(k, function=head(3), limit=100) | sort(k) | count()",
         "head(10) | case { kind=a | split(items); * } | sort(score) | count()",
         "head(10) | partition(function={head(10) | split(items)}, condition=test(value > 0)) | sort(_index) | count()",
@@ -263,8 +456,6 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         r#"array:reduceAll("a[]", var=x, function=groupBy([x], limit=max)) | sort(x) | count()"#,
         "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | table([aid], limit=max)",
         "#repo=alpha | sort(score) | sort(other, limit=500)",
-        "#repo=alpha | table([score]) | select([score]) | head(3)",
-        "#repo=alpha | table([score, @timestamp]) | select([score, @timestamp]) | tail(3)",
         "#repo=alpha | sort(score) | x := 1 | count()",
     ]
     .map(String::from)
