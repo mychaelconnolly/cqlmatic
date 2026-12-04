@@ -615,8 +615,8 @@ fn synthetic_mcp_replay_generates_observed_query_and_assesses_saved_answer() {
             let file = match probe["kind"].as_str().unwrap() {
                 "census" => "census.json",
                 "volume" => "count.json",
+                "volume-dataset" => "volume-dataset.json",
                 "tag-batch" => "tags.json",
-                "dataset-facet" => "dataset.json",
                 "fieldset" => "fieldset.json",
                 "population" => "population.json",
                 "value-facet" => "value.json",

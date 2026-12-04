@@ -46,6 +46,8 @@ const MAX_SOURCES: usize = 100;
 const MAX_QUERIES: u32 = 1000;
 const POPULATION_CHUNK: usize = 20;
 const KIND_FACET_LIMIT: usize = 50;
+/// A value sample keeps at most this many values of one field.
+const VALUE_FACET_LIMIT: usize = 25;
 const RARE_KIND_EVENTS: u64 = 50_000;
 const RARE_KIND_LIMIT: usize = 10;
 /// A value sample reads at most this many recent events of one source.
@@ -642,9 +644,8 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             .map(|s| volume_probe(r, s))
             .collect::<Result<Vec<_>, _>>()?
     };
-    let listings =
-        "dataset facet and fieldset for every source with events, after every source volume";
-    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window",VALUE_SAMPLE_STAGE,"bounded value samples requested by value_fields"],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
+    let listings = "fieldset for every source with events, after every source's combined volume and dataset search";
+    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window",VALUE_SAMPLE_STAGE,VALUE_STAGE],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
     if r.depth == DiscoveryDepth::SourcesOnly {
         result["depth"] = json!(r.depth);
         result["deferred_stages"] =
@@ -657,10 +658,10 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             listings,
             TAG_STAGE,
             "record-kind facets over the full request window",
-            "up to ten literal-filtered rare-kind fieldsets over the full request window",
+            "up to ten literal-filtered rare-kind fieldsets over the full request window, when the field listing covered only the shorter sample window",
             "capped population fields: requested, newly discovered, then sampled",
             VALUE_SAMPLE_STAGE,
-            "bounded value samples requested by value_fields"
+            VALUE_STAGE
         ]);
     }
     if !r.population_fields.is_empty() {
@@ -693,6 +694,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     Ok(result)
 }
 const TAG_STAGE: &str = "tag batches of at most 20 tag namespace counts over the sample window, or the full window after a fieldset fallback";
+const VALUE_STAGE: &str = "bounded value samples requested by value_fields; a field with a complete kind facet of at most 25 values over the same window takes no search";
 const VALUE_SAMPLE_STAGE: &str = "one value-shape sample per source with an eligible measured data field: up to 10 events over the sample window, or the full window after a fieldset fallback, projected onto up to 20 measured fields; only structural hints are kept";
 fn census_probe(r: &DiscoverRequest) -> Result<Probe, Diagnostic> {
     probe(
@@ -875,7 +877,7 @@ fn kind_probe(r: &DiscoverRequest, s: &Scope, field: &str) -> Result<Probe, Diag
         Some(field.into()),
     )
 }
-/// A record-kind facet that the base measurements over the request window already answer
+/// A record-kind facet that the base measurement over the request window already answers
 /// exactly, with no search of its own: the single type of a literal type selector, counted by
 /// the source volume, and a Full `#event.dataset` facet whose complete dataset listing has fewer
 /// rows than the facet limit, ordered as the facet search orders it.
@@ -885,29 +887,32 @@ fn base_facet(
     field: &str,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Option<KindFacet>, Diagnostic> {
-    let id = |p: &Probe| probe_id(&r.environment.view, p);
-    if field == "#type"
-        && let Some(value) = literal_type(s)?
-    {
-        // Every facet follows the answered volume of its source.
-        let events = count_row(&answered[&id(&volume_probe(r, s)?)])?;
-        return Ok(Some(KindFacet {
-            field: field.into(),
-            values: vec![(value.into(), events)],
-            truncated: false,
-        }));
+    let literal = if field == "#type" {
+        literal_type(s)?
+    } else {
+        None
+    };
+    let dataset = field == "#event.dataset" && r.max_population_fields_per_source.is_none();
+    if literal.is_none() && !dataset {
+        return Ok(None);
     }
-    if field == "#event.dataset" && r.max_population_fields_per_source.is_none() {
-        let rows = &answered[&id(&base_probes(r, s)?[1])];
-        if rows.len() < KIND_FACET_LIMIT {
-            let mut facet = kind_facet(rows, field, None)?;
-            facet
-                .values
-                .sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
-            return Ok(Some(facet));
+    // Every facet follows the answered base measurement of its source.
+    let base = volume_probe(r, s)?;
+    let (events, mut datasets) =
+        base_measurement(&base.kind, &answered[&probe_id(&r.environment.view, &base)])?;
+    let values = match literal {
+        Some(value) => vec![(value.into(), events)],
+        None if datasets.len() < KIND_FACET_LIMIT => {
+            datasets.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+            datasets
         }
-    }
-    Ok(None)
+        None => return Ok(None),
+    };
+    Ok(Some(KindFacet {
+        field: field.into(),
+        values,
+        truncated: false,
+    }))
 }
 fn record_kind_probes(
     r: &DiscoverRequest,
@@ -945,28 +950,97 @@ fn kind_facets(
         })
         .collect()
 }
-fn value_probes(
+/// How one requested value field of a source gets its sample.
+enum ValueSource {
+    /// A `value-facet` search of its own.
+    Search(Probe),
+    /// Complete kind evidence over the same window with at most 25 rows, which holds exactly the
+    /// rows the value search returns: the rows, and the probe whose answer proves them.
+    Kind {
+        field: String,
+        values: Vec<(String, u64)>,
+        proof: Probe,
+    },
+}
+/// Where each requested value field of a source gets its sample. Kind evidence covers the
+/// request window, so it stands in only when the value sample covers that window too: after a
+/// fieldset fallback, or when the request is no longer than the sample window. A field whose
+/// own kind facet has not answered yet is left out until it does.
+fn value_sources(
     r: &DiscoverRequest,
     s: &Scope,
+    listing: &[String],
+    tags: &Counts,
     full_window: bool,
-) -> Result<Vec<Probe>, Diagnostic> {
-    r.value_fields
-        .iter()
-        .map(|f| {
-            probe(
+    answered: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<ValueSource>, Diagnostic> {
+    let id = |p: &Probe| probe_id(&r.environment.view, p);
+    let same_window = full_window || window(r, true)? == window(r, false)?;
+    let kinds = eligible_kinds(r, listing, tags);
+    let mut sources = Vec::new();
+    for field in &r.value_fields {
+        // The base listing is complete at any size, and a searched facet below its row limit.
+        let complete = if !same_window {
+            None
+        } else if field == "#event.dataset" {
+            let base = volume_probe(r, s)?;
+            let (_, datasets) = base_measurement(&base.kind, &answered[&id(&base)])?;
+            Some((datasets, base))
+        } else if !kinds.contains(&field.as_str()) {
+            None
+        } else if let Some(facet) = base_facet(r, s, field, answered)? {
+            Some((facet.values, volume_probe(r, s)?))
+        } else {
+            let proof = kind_probe(r, s, field)?;
+            let Some(rows) = answered.get(&id(&proof)) else {
+                continue;
+            };
+            Some((
+                kind_facet(rows, field, Some(KIND_FACET_LIMIT))?.values,
+                proof,
+            ))
+        };
+        sources.push(match complete {
+            Some((mut values, proof)) if values.len() <= VALUE_FACET_LIMIT => {
+                values.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+                ValueSource::Kind {
+                    field: field.clone(),
+                    values,
+                    proof,
+                }
+            }
+            _ => ValueSource::Search(probe(
                 r,
                 s,
                 "value-facet",
                 &format!(
-                    "groupBy([{}], function=count(as=events), limit=25) | sort(events, order=desc, limit=25)",
-                    quote(f)
+                    "groupBy([{}], function=count(as=events), limit={VALUE_FACET_LIMIT}) | sort(events, order=desc, limit={VALUE_FACET_LIMIT})",
+                    quote(field)
                 ),
                 !full_window,
                 vec![],
-                Some(f.clone()),
-            )
+                Some(field.clone()),
+            )?),
+        });
+    }
+    Ok(sources)
+}
+/// The value searches a source still takes once its kind facets have answered.
+fn value_probes(
+    r: &DiscoverRequest,
+    s: &Scope,
+    listing: &[String],
+    tags: &Counts,
+    full_window: bool,
+    answered: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<Probe>, Diagnostic> {
+    Ok(value_sources(r, s, listing, tags, full_window, answered)?
+        .into_iter()
+        .filter_map(|source| match source {
+            ValueSource::Search(probe) => Some(probe),
+            ValueSource::Kind { .. } => None,
         })
-        .collect()
+        .collect())
 }
 
 struct KindFacet {
@@ -1045,7 +1119,8 @@ fn population_counts(
 }
 pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
     match probe.kind.as_str() {
-        "volume" | "tag-detect" => count_row(rows).map(|_| ()),
+        "volume" | "volume-dataset" => base_measurement(&probe.kind, rows).map(|_| ()),
+        "tag-detect" => count_row(rows).map(|_| ()),
         "tag-batch" => population_counts(probe, rows, &mut BTreeMap::new()),
         "dataset-facet" => kind_facet(rows, "#event.dataset", None).map(|_| ()),
         "fieldset" | "kind-fieldset" => fieldset_fields(rows).map(|_| ()),
@@ -1206,6 +1281,18 @@ fn field_captures_for(
                     .collect::<Vec<_>>()
             }
             "volume" if type_from_volume => vec![("#type".into(), count_row(rows)? > 0, None)],
+            "volume-dataset" => {
+                let (volume, datasets) = base_measurement(&probe.kind, rows)?;
+                let mut values = vec![(
+                    "#event.dataset".into(),
+                    datasets.iter().any(|(_, count)| *count > 0),
+                    None,
+                )];
+                if type_from_volume {
+                    values.push(("#type".into(), volume > 0, None));
+                }
+                values
+            }
             "tag-detect" => vec![(
                 format!(
                     "#{}",
@@ -1428,7 +1515,7 @@ fn stratified_source(
     s: &Scope,
     sampled: &[String],
     full_window: bool,
-    dataset_rows: &[Value],
+    datasets: &[(String, u64)],
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<SourceProgress, Diagnostic> {
     let limit = r
@@ -1445,10 +1532,7 @@ fn stratified_source(
     };
     let mut early_observed: BTreeSet<String> = sampled.iter().cloned().collect();
     if record_kind_candidates(r).contains(&"#event.dataset")
-        && kind_facet(dataset_rows, "#event.dataset", None)?
-            .values
-            .iter()
-            .any(|(_, count)| *count > 0)
+        && datasets.iter().any(|(_, count)| *count > 0)
     {
         early_observed.insert("#event.dataset".into());
     }
@@ -1471,13 +1555,21 @@ fn stratified_source(
         .collect::<BTreeMap<_, _>>();
     facets.insert(
         "#event.dataset".into(),
-        kind_facet(dataset_rows, "#event.dataset", None)?,
+        KindFacet {
+            field: "#event.dataset".into(),
+            values: datasets.to_vec(),
+            truncated: false,
+        },
     );
     let mut rare_probes = Vec::new();
-    if let Some(facet) = record_kind_candidates(r)
-        .into_iter()
-        .filter_map(|field| facets.get(field))
-        .find(|facet| !facet.truncated && facet.values.len() > 1)
+    // A listing of the whole request window already names every field a kind-filtered listing
+    // of that window can, so rare kinds are listed only beside a shorter sample listing.
+    let listed = full_window || window(r, true)? == window(r, false)?;
+    if !listed
+        && let Some(facet) = record_kind_candidates(r)
+            .into_iter()
+            .filter_map(|field| facets.get(field))
+            .find(|facet| !facet.truncated && facet.values.len() > 1)
     {
         let mut values = facet
             .values
@@ -1610,26 +1702,46 @@ pub fn expected_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
     try_expected_searches(r).ok().flatten()
 }
 
+/// The figures of a checkpoint of the plan of 0.1.15 (`bounded-discovery-v4`). That graph is not
+/// executed.
+pub(crate) fn previous_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
+    searches_with(r, Graph::Previous).ok().flatten()
+}
+
 /// The figures of a checkpoint of the plan before automatic value samples
 /// (`bounded-discovery-v3`). That graph is not executed.
 pub(crate) fn sampleless_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
-    searches_with(r, false).ok().flatten()
+    searches_with(r, Graph::Sampleless).ok().flatten()
 }
 
 fn try_expected_searches(r: &DiscoverRequest) -> Result<Option<ExpectedSearches>, Diagnostic> {
-    searches_with(r, true)
+    searches_with(r, Graph::Current)
+}
+
+/// The measurement graph whose searches are counted. Only the current one is executed; a
+/// retained checkpoint keeps the figures of the plan it was prepared under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Graph {
+    /// `bounded-discovery-v3`: three base searches, rare-kind listings on every capped path, no
+    /// value sample.
+    Sampleless,
+    /// `bounded-discovery-v4`: the sampleless graph with one value sample.
+    Previous,
+    /// Two base searches, rare-kind listings only beside a shorter sample listing, and value
+    /// fields that complete kind evidence over the same window can answer.
+    Current,
 }
 
 fn searches_with(
     r: &DiscoverRequest,
-    value_sample: bool,
+    graph: Graph,
 ) -> Result<Option<ExpectedSearches>, Diagnostic> {
     if r.census || r.sources.is_empty() {
         return Ok(None);
     }
     let (mut cheapest, mut all_live, mut high) = (usize::MAX, 0, 0);
     for s in &r.sources {
-        let (low, most) = live_source_searches(r, s, value_sample)?;
+        let (low, most) = live_source_searches(r, s, graph)?;
         cheapest = cheapest.min(low);
         all_live += low;
         high += most;
@@ -1644,18 +1756,25 @@ fn searches_with(
 /// The cheapest and the most expensive successful path of one source with events. Every branch
 /// is counted on one path: a fieldset fallback puts every field on the full window, a facet is
 /// counted only when a successful run can issue it, and rare-kind listings only when a
-/// discriminator can legally hold several values. With `value_sample`, a path whose selected
-/// fields include an eligible data field also takes its value sample.
+/// discriminator can legally hold several values and, in the current graph, the sample listing
+/// is shorter than the request window. A path whose selected fields include an eligible data
+/// field also takes its value sample, except in the sampleless graph. The most expensive path
+/// searches every requested value field; the cheapest current path does not search one that the
+/// base measurement answers over the same window.
 fn live_source_searches(
     r: &DiscoverRequest,
     s: &Scope,
-    value_sample: bool,
+    graph: Graph,
 ) -> Result<(usize, usize), Diagnostic> {
     if r.depth == DiscoveryDepth::SourcesOnly {
         return Ok((1, 1));
     }
+    let current = graph == Graph::Current;
+    let value_sample = graph != Graph::Sampleless;
     let tags = tag_probes(r, s, false)?;
-    let fixed = base_probes(r, s)?.len() + tags.len() + r.value_fields.len();
+    // The volume, the dataset listing unless the volume search carries it, and the field listing.
+    let base = if current { 2 } else { 3 };
+    let fixed = base + tags.len() + r.value_fields.len();
     let tagged: BTreeSet<&str> = tags
         .iter()
         .flat_map(|p| p.fields.iter().map(String::as_str))
@@ -1686,6 +1805,22 @@ fn live_source_searches(
         }
         _ => true,
     };
+    // Requested value fields the base measurement answers when the value sample covers the
+    // request window: the dataset listing, and the single type of a literal type selector.
+    let reusable = if current {
+        r.value_fields
+            .iter()
+            .filter(|field| {
+                *field == "#event.dataset" || singleton && *field == "#type" && legal("#type")
+            })
+            .count()
+    } else {
+        0
+    };
+    // Rare-kind listings on a path where the base listing covers the request window.
+    let listed_rare = |rare: usize| if current { 0 } else { rare };
+    // The fixed searches of such a path at its cheapest.
+    let reused = fixed - reusable;
     let (fewest, most) = match selection {
         // The listing decides the fields: one non-kind tag listed alone costs nothing more.
         None => {
@@ -1723,7 +1858,7 @@ fn live_source_searches(
                                 + optional_facets
                                 + m_t
                                 + m_p
-                                + rare
+                                + listed_rare(rare)
                                 + chunks(cap - m_t)
                         })
                         .max()
@@ -1772,7 +1907,10 @@ fn live_source_searches(
                     + chunks(MAX_FIELDS_PER_SOURCE)
                     + usize::from(value_sample)
             };
-            (0, most)
+            // Over a split window only a fallback, at the cost of its listing, covers the
+            // request window.
+            let fewest = if split { fixed.min(reused + 1) } else { reused };
+            (fewest, fixed + most)
         }
         Some(selected) => {
             let (sel_tags, sel_plain): (Vec<&String>, Vec<&String>) = selected
@@ -1812,7 +1950,7 @@ fn live_source_searches(
                 + legal_tagged_facets
                 + unsel_plain_facets
                 + sel_plain_facets
-                + rare_for(sel_plain_facets)
+                + listed_rare(rare_for(sel_plain_facets))
                 + chunks(sel_plain.len());
             // The selected names are fixed, so a selection with an eligible data field always
             // takes its value sample.
@@ -1856,16 +1994,16 @@ fn live_source_searches(
                     .min()
                     .unwrap_or(0);
                 (
-                    split_low.min(same_window_low),
+                    (fixed + split_low).min(reused + same_window_low),
                     split_high.max(same_window_high),
                 )
             } else {
-                (same_window_low, same_window_high)
+                (reused + same_window_low, same_window_high)
             };
-            (fewest + sample, most + sample)
+            (fewest + sample, fixed + most + sample)
         }
     };
-    Ok((fixed + fewest, fixed + most))
+    Ok((fewest, most))
 }
 /// The figures of a checkpoint of the earlier plan, which counted each tag candidate in its own
 /// search. The earlier graph is not executed.
@@ -1885,7 +2023,8 @@ pub(crate) fn earlier_plan_searches(r: &DiscoverRequest) -> Option<(u32, Option<
             .iter()
             .map(|p| p.fields.len())
             .sum::<usize>();
-        let fixed = base_probes(r, s).ok()?.len() + tag_searches + r.value_fields.len();
+        // That plan took the volume, the dataset listing and the field listing separately.
+        let fixed = 3 + tag_searches + r.value_fields.len();
         // Fields are measured in chunks, over the sample window, the whole window or both.
         let selected = field_selection(r, s).map(|fields| fields.len().max(1));
         low += fixed + selected.unwrap_or(1).div_ceil(POPULATION_CHUNK);
@@ -1924,11 +2063,26 @@ pub fn frontier(
     frontier_with_policy(&r.clone().normalize_inputs()?, answered, true)
 }
 
-/// Sources whose accepted volume answer is zero, in request order. Only the exact volume probe
+/// Sources whose accepted volume answer is zero, in request order. Only the exact first search
 /// of each source, over the request window, counts.
 pub fn quiet_sources(
     r: &DiscoverRequest,
     answered: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<Scope>, Diagnostic> {
+    quiet_sources_by(r, answered, volume_probe)
+}
+/// The quiet sources of a checkpoint of a plan before `bounded-discovery-v5`, which counted
+/// every source's volume in a search of its own.
+pub(crate) fn counted_quiet_sources(
+    r: &DiscoverRequest,
+    answered: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<Scope>, Diagnostic> {
+    quiet_sources_by(r, answered, count_probe)
+}
+fn quiet_sources_by(
+    r: &DiscoverRequest,
+    answered: &BTreeMap<String, Vec<Value>>,
+    first_search: fn(&DiscoverRequest, &Scope) -> Result<Probe, Diagnostic>,
 ) -> Result<Vec<Scope>, Diagnostic> {
     let mut sources = r.sources.clone();
     if r.census {
@@ -1939,8 +2093,9 @@ pub fn quiet_sources(
     }
     let mut quiet = Vec::new();
     for s in sources {
-        if let Some(rows) = answered.get(&probe_id(&r.environment.view, &volume_probe(r, &s)?))
-            && count_row(rows)? == 0
+        let p = first_search(r, &s)?;
+        if let Some(rows) = answered.get(&probe_id(&r.environment.view, &p))
+            && base_measurement(&p.kind, rows)?.0 == 0
         {
             quiet.push(s);
         }
@@ -1975,8 +2130,12 @@ pub(crate) fn frontier_with_policy(
         validate_scope(s)?;
         let p = volume_probe(r, s)?;
         match answered.get(&id(&p)) {
-            Some(rows) if count_row(rows)? == 0 => {}
-            Some(_) => live.push(s.clone()),
+            Some(rows) => {
+                let (volume, datasets) = base_measurement(&p.kind, rows)?;
+                if volume > 0 {
+                    live.push((s, datasets));
+                }
+            }
             None => pending.push(p),
         }
     }
@@ -1989,19 +2148,16 @@ pub(crate) fn frontier_with_policy(
     if r.depth == DiscoveryDepth::SourcesOnly {
         return Ok(pending);
     }
-    // Then every live source's listings, so an empty one fails before dependent searches.
+    // Then every live source's listing, so an empty one fails before dependent searches.
     let mut listed = Vec::new();
-    for s in &live {
-        let base = base_probes(r, s)?;
-        if let Some(rows) = answered.get(&id(&base[1])) {
-            kind_facet(rows, "#event.dataset", None)?;
-        }
-        pending.extend(unanswered(r, &base[1..], answered));
+    for (s, datasets) in live {
+        let listing = fieldset_probe(r, s)?;
         let Some(mut fields) = answered
-            .get(&id(&base[2]))
+            .get(&id(&listing))
             .map(|rows| fieldset_fields(rows))
             .transpose()?
         else {
+            pending.push(listing);
             continue;
         };
         let mut full_window = false;
@@ -2018,36 +2174,32 @@ pub(crate) fn frontier_with_policy(
             return Err(fail(EMPTY_FIELD_LISTING));
         }
         let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
-        if let Some(rows) = answered.get(&id(&base[1]))
-            && record_kind_candidates(r).contains(&"#event.dataset")
-            && kind_facet(rows, "#event.dataset", None)?
-                .values
-                .iter()
-                .any(|(_, count)| *count > 0)
+        if record_kind_candidates(r).contains(&"#event.dataset")
+            && datasets.iter().any(|(_, count)| *count > 0)
         {
             known_observed.insert("#event.dataset".into());
         }
         validate_mandatory_population(r, s, &known_observed)?;
-        listed.push((s, base, fields, full_window));
+        listed.push((s, datasets, fields, full_window));
     }
     if !pending.is_empty() {
         return Ok(pending);
     }
-    for (s, base, fields, full_window) in listed {
+    for (s, datasets, fields, full_window) in listed {
         if r.max_population_fields_per_source.is_some() {
-            match stratified_source(
-                r,
-                s,
-                &fields,
-                full_window,
-                &answered[&id(&base[1])],
-                answered,
-            )? {
+            match stratified_source(r, s, &fields, full_window, &datasets, answered)? {
                 SourceProgress::Pending(probes) => pending.extend(probes),
                 SourceProgress::Complete(measured) => {
                     let mut values =
                         Vec::from_iter(value_sample_probe(r, s, &measured.fields, full_window)?);
-                    values.extend(value_probes(r, s, full_window)?);
+                    values.extend(value_probes(
+                        r,
+                        s,
+                        &fields,
+                        &measured.tags,
+                        full_window,
+                        answered,
+                    )?);
                     pending.extend(unanswered(r, &values, answered));
                 }
             }
@@ -2067,7 +2219,14 @@ pub(crate) fn frontier_with_policy(
         dependent.extend(record_kind_probes(r, s, &fields, &measured.tags, answered)?);
         if unanswered(r, &pop_probes, answered).is_empty() {
             dependent.extend(value_sample_probe(r, s, &measured.fields, full_window)?);
-            dependent.extend(value_probes(r, s, full_window)?);
+            dependent.extend(value_probes(
+                r,
+                s,
+                &fields,
+                &measured.tags,
+                full_window,
+                answered,
+            )?);
         }
         pending.extend(unanswered(r, &dependent, answered));
     }
@@ -2112,26 +2271,30 @@ fn sparse_fieldset_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagno
     }
     probe(r, s, "fieldset", "fieldset()", false, vec![], None)
 }
+/// The first search of a source, over the request window: its event count alone at sources-only
+/// depth, otherwise the count and the `#event.dataset` listing in one answer.
 fn volume_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
+    if r.depth == DiscoveryDepth::SourcesOnly {
+        return count_probe(r, s);
+    }
+    probe(
+        r,
+        s,
+        "volume-dataset",
+        "stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])",
+        false,
+        vec![],
+        None,
+    )
+}
+/// The volume search of a sources-only run, and of every source under the plans before
+/// `bounded-discovery-v5`.
+fn count_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     probe(r, s, "volume", "count(as=events)", false, vec![], None)
 }
-fn base_probes(r: &DiscoverRequest, s: &Scope) -> Result<Vec<Probe>, Diagnostic> {
-    if r.depth == DiscoveryDepth::SourcesOnly {
-        return Ok(vec![volume_probe(r, s)?]);
-    }
-    Ok(vec![
-        volume_probe(r, s)?,
-        probe(
-            r,
-            s,
-            "dataset-facet",
-            "groupBy([#event.dataset], function=count(as=events), limit=max)",
-            false,
-            vec![],
-            None,
-        )?,
-        probe(r, s, "fieldset", "fieldset()", true, vec![], None)?,
-    ])
+/// The field listing of a source over the sample window.
+fn fieldset_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
+    probe(r, s, "fieldset", "fieldset()", true, vec![], None)
 }
 struct Run<'a, B> {
     backend: &'a mut B,
@@ -2206,25 +2369,25 @@ impl<B: SearchBackend> Run<'_, B> {
                 .unwrap_or_else(|| fail("Incomplete search evidence or unconfirmed search cleanup; no further measurement or pack activation is allowed.")))
         }
     }
+    /// Measure a listed source, adding each answer its later measurements depend on to
+    /// `answered`.
     fn measure_source(
         &mut self,
         source: &Scope,
         fields: Vec<String>,
         full_window: bool,
-        mut answered: BTreeMap<String, Vec<Value>>,
+        datasets: &[(String, u64)],
+        answered: &mut BTreeMap<String, Vec<Value>>,
     ) -> Result<SourceMeasurements, Diagnostic> {
         if self.request.max_population_fields_per_source.is_some() {
-            let dataset_probe = &base_probes(self.request, source)?[1];
-            let dataset_rows =
-                answered[&probe_id(&self.request.environment.view, dataset_probe)].clone();
             loop {
                 match stratified_source(
                     self.request,
                     source,
                     &fields,
                     full_window,
-                    &dataset_rows,
-                    &answered,
+                    datasets,
+                    answered,
                 )? {
                     SourceProgress::Complete(measured) => return Ok(*measured),
                     SourceProgress::Pending(probes) => {
@@ -2249,12 +2412,12 @@ impl<B: SearchBackend> Run<'_, B> {
         }
         reuse_tag_counts(self.request, &mut measured)?;
         let sampled = measured.fieldset_seen.iter().cloned().collect::<Vec<_>>();
-        for p in record_kind_probes(self.request, source, &sampled, &measured.tags, &answered)? {
+        for p in record_kind_probes(self.request, source, &sampled, &measured.tags, answered)? {
             let id = probe_id(&self.request.environment.view, &p);
             let rows = self.execute(p)?;
             answered.insert(id, rows);
         }
-        for facet in kind_facets(self.request, source, &sampled, &measured.tags, &answered)? {
+        for facet in kind_facets(self.request, source, &sampled, &measured.tags, answered)? {
             measured.record_kinds.push(facet.metadata());
         }
         Ok(measured)
@@ -2276,13 +2439,17 @@ impl<B: SearchBackend> Run<'_, B> {
             ));
         }
         // A source whose volume is zero takes no further search and stays out of the pack.
-        let (mut live, mut volumes) = (Vec::new(), Vec::new());
+        let (mut live, mut bases) = (Vec::new(), Vec::new());
         for s in &sources {
             validate_scope(s)?;
-            let rows = self.execute(volume_probe(self.request, s)?)?;
-            if count_row(&rows)? > 0 {
+            let p = volume_probe(self.request, s)?;
+            let id = probe_id(&self.request.environment.view, &p);
+            let kind = p.kind.clone();
+            let rows = self.execute(p)?;
+            let (volume, datasets) = base_measurement(&kind, &rows)?;
+            if volume > 0 {
                 live.push(s.clone());
-                volumes.push(rows);
+                bases.push((id, rows, datasets));
             }
         }
         if live.is_empty() {
@@ -2291,33 +2458,14 @@ impl<B: SearchBackend> Run<'_, B> {
         let sources = live;
         // Every live source is listed before any source's dependent measurements.
         let mut listings = Vec::new();
-        for (s, volume) in sources.iter().zip(volumes) {
-            let mut datasets = Vec::new();
-            let mut dataset_observed = false;
+        for (s, (base, rows, datasets)) in sources.iter().zip(bases) {
             let mut fields = Vec::new();
-            let mut answered = BTreeMap::new();
-            answered.insert(
-                probe_id(
-                    &self.request.environment.view,
-                    &volume_probe(self.request, s)?,
-                ),
-                volume,
-            );
-            for p in base_probes(self.request, s)?.into_iter().skip(1) {
-                let kind = p.kind.clone();
+            let mut answered = BTreeMap::from([(base, rows)]);
+            if self.request.depth != DiscoveryDepth::SourcesOnly {
+                let p = fieldset_probe(self.request, s)?;
                 let id = probe_id(&self.request.environment.view, &p);
                 let rows = self.execute(p)?;
-                match kind.as_str() {
-                    "dataset-facet" => {
-                        let facet = kind_facet(&rows, "#event.dataset", None)?;
-                        dataset_observed = facet.values.iter().any(|(_, count)| *count > 0);
-                        datasets = facet.values.into_iter().map(|(value, _)| value).collect();
-                    }
-                    "fieldset" => {
-                        fields = fieldset_fields(&rows)?;
-                    }
-                    _ => unreachable!(),
-                }
+                fields = fieldset_fields(&rows)?;
                 answered.insert(id, rows);
             }
             let mut full_window = false;
@@ -2337,7 +2485,7 @@ impl<B: SearchBackend> Run<'_, B> {
             }
             if self.request.depth != DiscoveryDepth::SourcesOnly {
                 let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
-                if dataset_observed
+                if datasets.iter().any(|(_, count)| *count > 0)
                     && record_kind_candidates(self.request).contains(&"#event.dataset")
                 {
                     known_observed.insert("#event.dataset".into());
@@ -2347,18 +2495,24 @@ impl<B: SearchBackend> Run<'_, B> {
             listings.push((datasets, fields, full_window, answered));
         }
         let mut data = PackData::default();
-        for (s, (datasets, fields, full_window, answered)) in sources.into_iter().zip(listings) {
+        for (s, (datasets, listing, full_window, mut answered)) in sources.into_iter().zip(listings)
+        {
             let SourceMeasurements {
                 fields,
                 fieldset_seen,
                 population,
                 record_kinds,
+                tags,
                 ..
             } = if self.request.depth == DiscoveryDepth::SourcesOnly {
                 sampled_measurements(self.request, &s, vec![], false)
             } else {
-                self.measure_source(&s, fields, full_window, answered)?
+                self.measure_source(&s, listing.clone(), full_window, &datasets, &mut answered)?
             };
+            let datasets = datasets
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect::<Vec<_>>();
             // Value shapes by namespaced field, from the sample and positive value facet rows.
             let mut shapes = BTreeMap::new();
             if let Some(p) = value_sample_probe(self.request, &s, &fields, full_window)? {
@@ -2371,11 +2525,12 @@ impl<B: SearchBackend> Run<'_, B> {
             let current_plan = source_uses_tag_batch_policy(&self.report.captures, &s);
             let measurements =
                 field_captures_for(&self.report.captures, &s, Some(&selected), current_plan)?;
+            let base = volume_probe(self.request, &s)?;
             let volume = self
                 .report
                 .captures
                 .iter()
-                .position(|capture| capture.probe.source == s && capture.probe.kind == "volume")
+                .position(|capture| capture.probe == base)
                 .expect("completed source has a volume capture");
             let source_provenance = self.provenance(volume);
             let source_pid = source_provenance["id"].clone();
@@ -2511,12 +2666,36 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 data.fields.push(record);
             }
-            for p in value_probes(self.request, &s, full_window)? {
-                let f = p.field.clone().expect("value probe has a name");
+            for sample in value_sources(self.request, &s, &listing, &tags, full_window, &answered)?
+            {
+                // Reused kind evidence already has its capture among the source's provenance.
+                let (f, rows, capture, searched) = match sample {
+                    ValueSource::Search(p) => {
+                        let f = p.field.clone().expect("value probe has a name");
+                        let rows = self.execute(p)?;
+                        (f, rows, self.report.captures.len() - 1, true)
+                    }
+                    ValueSource::Kind {
+                        field,
+                        values,
+                        proof,
+                    } => {
+                        let rows = values
+                            .into_iter()
+                            .map(|(value, events)| json!({field.as_str():value,"events":events}))
+                            .collect();
+                        let capture = self
+                            .report
+                            .captures
+                            .iter()
+                            .position(|capture| capture.probe == proof)
+                            .expect("reused kind evidence has a capture");
+                        (field, rows, capture, false)
+                    }
+                };
                 let tag = f.starts_with('#');
                 let path = f.strip_prefix('#').unwrap_or(&f);
                 let fid = field_id(&sid, path, tag);
-                let rows = self.execute(p)?;
                 if rows.is_empty() {
                     continue;
                 }
@@ -2525,7 +2704,7 @@ impl<B: SearchBackend> Run<'_, B> {
                         "Requested value field was not observed or declared in this source.",
                     ));
                 }
-                let proof = self.provenance(self.report.captures.len() - 1);
+                let proof = self.provenance(capture);
                 let pid = proof["id"].clone();
                 let mut tags = vec![];
                 let mut recorded = false;
@@ -2544,7 +2723,7 @@ impl<B: SearchBackend> Run<'_, B> {
                     data.values.push(json!({"id":format!("env:value:{}:{}",sid.trim_start_matches("env:repo:"),&value_hash[..16]),"field_id":fid,"value_kind":"sample","value":value,"vocabulary":"sampled","evidence_kind":"observed","provenance_ids":[pid]}));
                     recorded = true;
                 }
-                if recorded {
+                if recorded && searched {
                     data.provenance.push(proof);
                 }
                 if let Some(record) = data.fields.iter_mut().find(|v| v["id"] == fid) {
@@ -2663,6 +2842,39 @@ fn count_row(rows: &[Value]) -> Result<u64, Diagnostic> {
         return Err(fail("Count measurement requires exactly one explicit row."));
     }
     number(rows[0].get("events").or_else(|| rows[0].get("_count")))
+}
+/// A source's event count and `#event.dataset` rows over the request window, from the answer to
+/// its first search. A `volume` answer counts events and lists no dataset. A `volume-dataset`
+/// answer is one row holding `total` alone when no event has a dataset, otherwise one row per
+/// dataset, each with its `events` and the same positive `total`. Events without a dataset are
+/// in `total` only, so the count is always `total`. Any other shape is refused.
+pub(crate) fn base_measurement(
+    kind: &str,
+    rows: &[Value],
+) -> Result<(u64, Vec<(String, u64)>), Diagnostic> {
+    match kind {
+        "volume" => return Ok((count_row(rows)?, vec![])),
+        "volume-dataset" => {}
+        _ => return Err(fail("Only a source's first search measures its volume.")),
+    }
+    let malformed = || fail("Unrecognized combined volume and dataset result shape.");
+    let first = rows.first().ok_or_else(malformed)?;
+    let total = number(first.get("total"))?;
+    if rows.len() == 1 && first.get("#event.dataset").is_none() && first.get("events").is_none() {
+        return Ok((total, vec![]));
+    }
+    let datasets = kind_facet(rows, "#event.dataset", None)?.values;
+    let mut listed = 0_u64;
+    for (row, (_, events)) in rows.iter().zip(&datasets) {
+        if number(row.get("total"))? != total {
+            return Err(malformed());
+        }
+        listed = listed.checked_add(*events).ok_or_else(malformed)?;
+    }
+    if total == 0 || listed > total {
+        return Err(malformed());
+    }
+    Ok((total, datasets))
 }
 fn compact(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
@@ -2869,5 +3081,43 @@ mod tests {
     fn missing_count_is_not_zero() {
         assert!(count_row(&[]).is_err());
         assert_eq!(count_row(&[json!({"events":"0"})]).unwrap(), 0);
+    }
+    #[test]
+    fn a_combined_answer_counts_by_its_total() {
+        let base = |rows: Value| base_measurement("volume-dataset", rows.as_array().unwrap());
+        let dataset = |name: &str, events: u64| (name.to_string(), events);
+        // A quiet source, and a source none of whose events has a dataset, answer one row.
+        assert_eq!(base(json!([{"total":"0"}])).unwrap(), (0, vec![]));
+        assert_eq!(base(json!([{"total":"7"}])).unwrap(), (7, vec![]));
+        // Events without a dataset are in the total only.
+        assert_eq!(
+            base(json!([
+                {"#event.dataset":"a","events":"2","total":"7"},
+                {"#event.dataset":"b","events":"1","total":"7"}
+            ]))
+            .unwrap(),
+            (7, vec![dataset("a", 2), dataset("b", 1)])
+        );
+        assert_eq!(
+            base(json!([{"#event.dataset":"a","events":7,"total":7}])).unwrap(),
+            (7, vec![dataset("a", 7)])
+        );
+        for refused in [
+            json!([]),
+            json!([{"events":7}]),
+            json!([{"#event.dataset":"a","events":7}]),
+            json!([{"#event.dataset":"a","events":1,"total":7},{"#event.dataset":"b","events":1,"total":8}]),
+            json!([{"#event.dataset":"a","events":4,"total":7},{"#event.dataset":"b","events":4,"total":7}]),
+            json!([{"#event.dataset":"a","events":0,"total":0}]),
+        ] {
+            assert!(base(refused.clone()).is_err(), "{refused}");
+        }
+        // A count answer lists no dataset, and no other search measures a volume.
+        assert_eq!(
+            base_measurement("volume", &[json!({"events":"3"})]).unwrap(),
+            (3, vec![])
+        );
+        assert!(base_measurement("volume", &[json!({"total":"3"})]).is_err());
+        assert!(base_measurement("dataset-facet", &[json!({"events":"3"})]).is_err());
     }
 }

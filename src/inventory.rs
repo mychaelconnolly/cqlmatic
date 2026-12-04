@@ -3166,16 +3166,10 @@ impl InventoryState {
                         capture_runs.push((run_index, id));
                     }
                 }
+                // Only a source's first search answers its volume, alone or with its datasets.
                 let Some(index) = captures.iter().rposition(|capture| {
-                    capture.probe.kind == "volume"
-                        && capture.receipt.events.first().is_some_and(|row| {
-                            row.get("events")
-                                .or_else(|| row.get("_count"))
-                                .and_then(|value| {
-                                    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-                                })
-                                .is_some_and(|count| count > 0)
-                        })
+                    discovery::base_measurement(&capture.probe.kind, &capture.receipt.events)
+                        .is_ok_and(|(volume, _)| volume > 0)
                 }) else {
                     continue;
                 };

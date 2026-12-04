@@ -54,7 +54,8 @@ impl Source {
     fn rows(&self, p: &Probe) -> Vec<Value> {
         match p.kind.as_str() {
             "volume" => vec![json!({"events":self.volume})],
-            "dataset-facet" | "record-kind-facet" => vec![],
+            "volume-dataset" => vec![json!({"total":self.volume})],
+            "record-kind-facet" => vec![],
             "fieldset" | "kind-fieldset" => {
                 self.fields.iter().map(|f| json!({"field":f})).collect()
             }

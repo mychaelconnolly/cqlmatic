@@ -18,8 +18,12 @@ const EARLIER_PLAN: &str = "bounded-discovery-v2";
 const SAMPLELESS_PLAN: &str = "bounded-discovery-v3";
 /// The only release that wrote the sampleless plan.
 const SAMPLELESS_PRODUCER: &str = "0.1.14";
-const PLAN: &str = "bounded-discovery-v4";
-const EARLIER_PLANS: [&str; 2] = [EARLIER_PLAN, SAMPLELESS_PLAN];
+/// The plan of 0.1.15, before the volume search listed datasets.
+const PREVIOUS_PLAN: &str = "bounded-discovery-v4";
+/// The only release that wrote the previous plan.
+const PREVIOUS_PRODUCER: &str = "0.1.15";
+const PLAN: &str = "bounded-discovery-v5";
+const EARLIER_PLANS: [&str; 3] = [EARLIER_PLAN, SAMPLELESS_PLAN, PREVIOUS_PLAN];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
 
 struct Temp(PathBuf);
@@ -139,17 +143,24 @@ fn runs(dir: &Path) -> usize {
         .len()
 }
 
-/// What a lifecycle step answers for a checkpoint under an earlier `plan`. Only another release
-/// wrote the sampleless plan, so its refusal names that release; an earlier-plan checkpoint of
-/// this build names the plan.
+/// The only release that wrote `plan`, where one did.
+fn producer(plan: &str) -> Option<&'static str> {
+    match plan {
+        SAMPLELESS_PLAN => Some(SAMPLELESS_PRODUCER),
+        PREVIOUS_PLAN => Some(PREVIOUS_PRODUCER),
+        _ => None,
+    }
+}
+
+/// What a lifecycle step answers for a checkpoint under an earlier `plan`. A plan that another
+/// release wrote names that release; one carrying this build's own version names the plan.
 fn refusal(plan: &str) -> String {
-    if plan == SAMPLELESS_PLAN {
-        format!(
-            "Discovery checkpoint was written by CQLmatic {SAMPLELESS_PRODUCER}, but this build is {}.",
+    match producer(plan) {
+        Some(producer) if producer != env!("CARGO_PKG_VERSION") => format!(
+            "Discovery checkpoint was written by CQLmatic {producer}, but this build is {}.",
             env!("CARGO_PKG_VERSION")
-        )
-    } else {
-        EARLIER_PLAN_REFUSAL.into()
+        ),
+        _ => EARLIER_PLAN_REFUSAL.into(),
     }
 }
 
@@ -173,6 +184,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     if checkpoint["discovery_algorithm"] == PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v5");
+    }
+    if checkpoint["discovery_algorithm"] == PREVIOUS_PLAN {
         bytes.extend_from_slice(b"\0bounded-discovery-v4");
     }
     if checkpoint["discovery_algorithm"] == SAMPLELESS_PLAN {
@@ -194,8 +208,8 @@ fn as_plan(path: &Path, owned: bool, plan: &str) {
             .remove("inventory_owner");
     }
     saved["discovery_algorithm"] = json!(plan);
-    if plan == SAMPLELESS_PLAN {
-        saved["producer_version"] = json!(SAMPLELESS_PRODUCER);
+    if let Some(producer) = producer(plan) {
+        saved["producer_version"] = json!(producer);
     }
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(path, &saved);
@@ -308,7 +322,7 @@ fn earlier_plan_checkpoints_stay_readable_but_cannot_continue() {
         );
         // Reading an earlier plan reports its own figures and lists no current search.
         let cost = mcp::cost(&inspected, 0).searches;
-        if plan == SAMPLELESS_PLAN {
+        if producer(plan).is_some() {
             assert!(cost.minimum_all_live.is_some(), "{plan} {phase}");
             assert_eq!(mcp::quiet_source_ids(&inspected).unwrap(), Some(vec![]));
         } else {
@@ -414,33 +428,36 @@ fn activated_plan_evidence_resolves_open_work(plan: &str) {
 
 #[test]
 fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
-    for (from, to) in [
-        (EARLIER_PLAN, PLAN),
-        (SAMPLELESS_PLAN, PLAN),
-        (PLAN, SAMPLELESS_PLAN),
-        (PLAN, EARLIER_PLAN),
-        (EARLIER_PLAN, SAMPLELESS_PLAN),
-        (SAMPLELESS_PLAN, EARLIER_PLAN),
-    ] {
+    let plans = [EARLIER_PLAN, SAMPLELESS_PLAN, PREVIOUS_PLAN, PLAN];
+    for (from, to) in plans
+        .into_iter()
+        .flat_map(|from| plans.map(|to| (from, to)))
+        .filter(|(from, to)| from != to)
+    {
         for owned in [true, false] {
             let dir = Temp::new();
             let path = run_in_phase(&dir.0, "paused");
             as_plan(&path, owned, from);
             let mut saved = read(&path);
             saved["discovery_algorithm"] = json!(to);
+            // Name a release that wrote the new label, so only the binding is wrong.
+            saved["producer_version"] = json!(producer(to).unwrap_or(env!("CARGO_PKG_VERSION")));
             write(&path, &saved);
             assert_eq!(
                 mcp::inspect_state(&path).unwrap_err().code,
                 "MCP_STATE_TAMPERED",
                 "{from} -> {to}, owned {owned}"
             );
+            saved["session"]["binding_sha256"] = json!(binding(&saved));
+            write(&path, &saved);
+            mcp::inspect_state(&path).unwrap();
         }
     }
     // An unknown plan is a restart, not tampering.
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
     let mut saved = read(&path);
-    saved["discovery_algorithm"] = json!("bounded-discovery-v5");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v6");
     write(&path, &saved);
     assert_eq!(
         mcp::inspect_state(&path).unwrap_err().code,
@@ -459,12 +476,15 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
         mcp::inspect_state(&path).unwrap_err().code,
         "MCP_STATE_TAMPERED"
     );
-    // Releases that wrote the earlier plan never wrote the sampleless one either, and no
-    // other release than this build writes the current plan.
+    // Releases that wrote the earlier plan never wrote a later one, each later plan has one
+    // release, and no other release than this build writes the current plan.
     for (producer, plan) in [
         ("0.1.12", SAMPLELESS_PLAN),
         ("0.1.13", SAMPLELESS_PLAN),
+        ("0.1.13", PREVIOUS_PLAN),
+        (SAMPLELESS_PRODUCER, PREVIOUS_PLAN),
         (SAMPLELESS_PRODUCER, PLAN),
+        (PREVIOUS_PRODUCER, SAMPLELESS_PLAN),
         (env!("CARGO_PKG_VERSION"), SAMPLELESS_PLAN),
     ] {
         let mut claimed = saved.clone();
@@ -668,7 +688,7 @@ fn earlier_status_guidance(plan: &str) {
         .as_str()
         .unwrap()
         .to_string();
-    let f1 = fixture(&dir.0, "vol.json", json!({"result":[{"events":10}]}));
+    let f1 = fixture(&dir.0, "vol.json", json!({"result":[{"total":10}]}));
     let p2 = call(
         &dir.0,
         json!({"kind":"next-probe","answer":{"probe_id":p1,"result_file":f1}}),
@@ -676,21 +696,13 @@ fn earlier_status_guidance(plan: &str) {
         .as_str()
         .unwrap()
         .to_string();
-    let f2 = fixture(&dir.0, "ds.json", json!({"result":[]}));
-    let p3 = call(
-        &dir.0,
-        json!({"kind":"next-probe","answer":{"probe_id":p2,"result_file":f2}}),
-    )["action"]["probe"]["probe_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let rows: Vec<Value> = (0..10_000)
         .map(|i| json!({"field":format!("f{i}")}))
         .collect();
-    let f3 = fixture(&dir.0, "fieldset-10k.json", json!({"result":rows}));
+    let f2 = fixture(&dir.0, "fieldset-10k.json", json!({"result":rows}));
     let paused = call(
         &dir.0,
-        json!({"kind":"next-probe","answer":{"probe_id":p3,"result_file":f3}}),
+        json!({"kind":"next-probe","answer":{"probe_id":p2,"result_file":f2}}),
     );
     assert_eq!(paused["action"]["state"], "paused", "{paused}");
 

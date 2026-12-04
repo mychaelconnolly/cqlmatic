@@ -185,7 +185,9 @@ impl Workflow {
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([{"#event.dataset":"synthetic","events":10}]),
+                "volume-dataset" => {
+                    json!([{"#event.dataset":"synthetic","events":10,"total":10}])
+                }
                 "tag-detect" => {
                     let query = probe["mcp"]["arguments"]["query_string"].as_str().unwrap();
                     json!([{"events":u32::from(query.contains("#event.dataset")) * 10}])
@@ -705,7 +707,9 @@ fn first_activation_refuses_duplicate_canonical_tag_spellings() {
         let rows = match probe["kind"].as_str().unwrap() {
             "volume" => json!([{"events":10}]),
             "fieldset" => json!([{"field":"user"},{"field":"##event.dataset"}]),
-            "dataset-facet" => json!([{"#event.dataset":"synthetic","events":10}]),
+            "volume-dataset" => {
+                json!([{"#event.dataset":"synthetic","events":10,"total":10}])
+            }
             "tag-detect" => {
                 let query = probe["mcp"]["arguments"]["query_string"].as_str().unwrap();
                 json!([{"events":u32::from(query.contains("#event.dataset")) * 10}])
@@ -797,7 +801,7 @@ fn completed_poll_recovery_and_next_probe_preserve_field_measurement_warning() {
         let rows = if query.contains("fieldset()") {
             json!([{"field":"user"}])
         } else if query.contains("groupBy([#event.dataset]") {
-            json!([{"#event.dataset":"synthetic","events":10}])
+            json!([{"#event.dataset":"synthetic","events":10,"total":10}])
         } else if query.contains("stats([count(as=total)") {
             let mut row = json!({"total":10});
             for (i, clause) in query.split("count(").skip(2).enumerate() {

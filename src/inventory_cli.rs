@@ -8446,17 +8446,17 @@ mod tests {
             json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
             "context":"Synthetic notice fixture","expected_sources":[{"type":"first"},{"type":"second"}]}),
         );
-        // Four queries pass admission for one Full source but cannot also count an observed field.
+        // Three queries pass admission for one Full source but cannot also count an observed field.
         let mut step = action(
             json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":at,
-            "source_ids":[source("first")],"max_queries":4,"max_seconds":3600}),
+            "source_ids":[source("first")],"max_queries":3,"max_seconds":3600}),
         );
         let mut answers = 0;
         while step["relay"]["status"] == "needs-probes" {
             let probe = step["relay"]["probes"][0].clone();
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "fieldset" => json!([{"field":"user"}]),
                 "tag-batch" => {
                     let mut row = json!({"total":10});
@@ -8468,7 +8468,7 @@ mod tests {
                 kind => panic!("unexpected probe {kind}"),
             };
             answers += 1;
-            assert!(answers <= 4);
+            assert!(answers <= 3);
             let answer = file(&format!("answer-{answers}.json"), json!({"result":rows}));
             action(json!({"kind":"dispatch-discovery","run_index":0,"probe_id":probe["probe_id"]}));
             step = action(json!({"kind":"discovery-step","run_index":0,

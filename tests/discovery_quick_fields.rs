@@ -116,11 +116,10 @@ fn request() -> DiscoverRequest {
 fn rows(probe: &Value, sampled: &[&str], rare: &[&str]) -> Vec<Value> {
     let listing = |fields: &[&str]| fields.iter().map(|name| json!({"field":name})).collect();
     match probe["kind"].as_str().unwrap() {
-        "volume" => vec![json!({"events":100})],
-        "dataset-facet" if rare.is_empty() => vec![],
-        "dataset-facet" => vec![
-            json!({"#event.dataset":"common", "events":99}),
-            json!({"#event.dataset":"rare", "events":1}),
+        "volume-dataset" if rare.is_empty() => vec![json!({"total":100})],
+        "volume-dataset" => vec![
+            json!({"#event.dataset":"common", "events":99, "total":100}),
+            json!({"#event.dataset":"rare", "events":1, "total":100}),
         ],
         "fieldset" => listing(sampled),
         "kind-fieldset" => listing(rare),
@@ -173,8 +172,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
             .map(|probe| probe["kind"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
-            "volume",
-            "dataset-facet",
+            "volume-dataset",
             "fieldset",
             "tag-batch",
             "record-kind-facet",
@@ -207,14 +205,14 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
     assert!(checked.status.success(), "{result}");
 
     let expected = [&["@timezone", "Vendor.zzkind"][..], &ANALYST, &VENDOR[..3]].concat();
-    assert_eq!(searches[5]["fields"], json!(expected));
+    assert_eq!(searches[4]["fields"], json!(expected));
     let mut expected = expected;
     expected.sort_unstable();
     assert_eq!(measured(&pack), &json!(expected));
     // The value sample projects all twenty selected data fields: address, account and host
     // names first, then other lowercase names, other names and metadata.
     assert_eq!(
-        searches[6]["fields"],
+        searches[5]["fields"],
         json!([
             "destination.ip",
             "dns.question.name",
@@ -238,7 +236,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
             "@timezone"
         ])
     );
-    let query = searches[6]["mcp"]["arguments"]["query_string"]
+    let query = searches[5]["mcp"]["arguments"]["query_string"]
         .as_str()
         .unwrap();
     assert!(
@@ -256,7 +254,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
     }
 
     let (_, report) = mcp::inspect_completed_report(&relay.0.join("state.json")).unwrap();
-    let batch = &report.captures[3];
+    let batch = &report.captures[2];
     for (tag, count) in [("#Vendor", 7), ("#ecs.version", 0)] {
         let index = batch
             .probe
@@ -280,7 +278,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
             .iter()
             .find(|p| p["id"] == field["provenance_ids"][0])
             .unwrap();
-        assert!(proof["id"].as_str().unwrap().ends_with(":tag-batch:3"));
+        assert!(proof["id"].as_str().unwrap().ends_with(":tag-batch:2"));
         assert_eq!(
             field["observation_window"],
             format!("{}/{}", batch.probe.start, batch.probe.end)
@@ -304,7 +302,7 @@ fn at_the_cap_keeps_the_original_probe_bytes() {
         ],
         &[],
     );
-    let population = &searches[4];
+    let population = &searches[3];
     assert_eq!(population["kind"], "population");
     assert_eq!(
         population["mcp"]["arguments"]["query_string"],

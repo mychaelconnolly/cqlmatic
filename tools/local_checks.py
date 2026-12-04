@@ -78,7 +78,7 @@ def fixture(probe):
     if kind == "record-kind-facet":
         name = {"#type": "kind.json", "#event_simpleName": "simple-name.json"}[field]
     else:
-        name = {"census": "census.json", "volume": "count.json", "dataset-facet": "dataset.json",
+        name = {"census": "census.json", "volume": "count.json", "volume-dataset": "volume-dataset.json",
                 "fieldset": "fieldset.json", "population": "population.json", "tag-batch": "tags.json",
                 "value-facet": "value.json", "value-sample": "value-sample.json"}[kind]
     return REPO / "examples" / "mcp" / name

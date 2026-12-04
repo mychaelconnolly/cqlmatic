@@ -2568,19 +2568,19 @@ mod tests {
         assert_eq!(exit_code(&malformed), 2);
         assert_eq!(malformed.unwrap_err().code, "CLI_INPUT");
         for (index, relative) in [(0, true), (1, false)] {
-            // The volume comes first; the next search is the dataset facet.
+            // The volume and datasets come first; the next search is the field listing.
             let pending = mcp::step(&state, &[]).unwrap();
             let p = &pending.probes[0];
             let answer = dir.join(format!("answer-{index}.json"));
-            let (fixture, body) = if p["kind"] == "volume" {
+            let (fixture, body) = if p["kind"] == "volume-dataset" {
                 (
-                    "examples/mcp/count.json",
-                    include_str!("../examples/mcp/count.json"),
+                    "examples/mcp/volume-dataset.json",
+                    include_str!("../examples/mcp/volume-dataset.json"),
                 )
             } else {
                 (
-                    "examples/mcp/dataset.json",
-                    include_str!("../examples/mcp/dataset.json"),
+                    "examples/mcp/fieldset.json",
+                    include_str!("../examples/mcp/fieldset.json"),
                 )
             };
             std::fs::write(&answer, body).unwrap();
@@ -2710,7 +2710,7 @@ mod tests {
             "DISCOVERY_CLEANUP_PENDING"
         );
         let result = dir.join("result.json");
-        std::fs::write(&result, include_str!("../examples/mcp/count.json")).unwrap();
+        std::fs::write(&result, include_str!("../examples/mcp/volume-dataset.json")).unwrap();
         assert_eq!(
             parsed_mcp_control(
                 &state,

@@ -47,7 +47,8 @@ impl Scenario {
     fn rows(&self, probe: &Probe) -> Vec<Value> {
         match probe.kind.as_str() {
             "volume" => vec![json!({"events":1000})],
-            "dataset-facet" | "record-kind-facet" => vec![],
+            "volume-dataset" => vec![json!({"total":1000})],
+            "record-kind-facet" => vec![],
             "fieldset" => self
                 .sampled
                 .iter()

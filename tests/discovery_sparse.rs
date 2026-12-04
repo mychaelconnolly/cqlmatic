@@ -52,8 +52,10 @@ impl Scenario {
     fn rows(&self, r: &DiscoverRequest, p: &Probe) -> Vec<Value> {
         let total = if self.zero_volume { 0 } else { 3 };
         match p.kind.as_str() {
-            "volume" => vec![json!({"events":total})],
-            "dataset-facet" => vec![json!({"#event.dataset":"synthetic","events":total})],
+            "volume-dataset" if self.zero_volume => vec![json!({"total":0})],
+            "volume-dataset" => {
+                vec![json!({"#event.dataset":"synthetic","events":total,"total":total})]
+            }
             "fieldset"
                 if (p.source.repo.as_deref() == Some("sparse") && p.start != r.start)
                     || self.empty_full =>
@@ -225,6 +227,9 @@ impl Saved {
             v["session"]["predecessor_sha256"]
         ]))
         .unwrap();
+        if v["discovery_algorithm"] == "bounded-discovery-v5" {
+            binding.extend_from_slice(b"\0bounded-discovery-v5");
+        }
         if v["discovery_algorithm"] == "bounded-discovery-v4" {
             binding.extend_from_slice(b"\0bounded-discovery-v4");
         }
@@ -416,30 +421,12 @@ fn empty_recent_fieldset_defers_auxiliaries_and_reaches_one_fallback() {
         let initial = mcp::step(&saved.state, &[]).unwrap();
         assert_eq!(initial.probes.len(), 1);
         let volume = wire(&initial.probes[0]);
-        assert_eq!(volume.kind, "volume");
+        assert_eq!(volume.kind, "volume-dataset");
         let mut output = saved.answer(&volume, scenario.rows(&r, &volume));
-        let p = wire(
-            output
-                .probes
-                .iter()
-                .find(|p| p["kind"] == "fieldset")
-                .unwrap(),
-        );
+        assert_eq!(output.probes.len(), 1);
+        let p = wire(&output.probes[0]);
+        assert_eq!(p.kind, "fieldset");
         output = saved.answer(&p, vec![]);
-        assert!(
-            output
-                .probes
-                .iter()
-                .all(|p| matches!(p["kind"].as_str(), Some("dataset-facet" | "fieldset")))
-        );
-        let dataset = wire(
-            output
-                .probes
-                .iter()
-                .find(|p| p["kind"] == "dataset-facet")
-                .unwrap(),
-        );
-        output = saved.answer(&dataset, scenario.rows(&r, &dataset));
         assert_eq!(output.probes.len(), 1);
         let fallback = wire(&output.probes[0]);
         assert_eq!(fallback.kind, "fieldset");
@@ -453,7 +440,6 @@ fn empty_recent_fieldset_defers_auxiliaries_and_reaches_one_fallback() {
         assert_eq!(wire(&output.probes[0]), fallback);
         let mut seen = BTreeSet::from([
             discovery::probe_id(&r.environment.view, &p),
-            discovery::probe_id(&r.environment.view, &dataset),
             discovery::probe_id(&r.environment.view, &volume),
         ]);
         while output.status == "needs-probes" {
@@ -475,13 +461,13 @@ fn full_empty_short_zero_and_insufficient_budget_never_activate() {
             r.start = "2026-01-01T00:45:00Z".into();
         }
         if case == "budget" {
-            r.max_queries = 3;
+            r.max_queries = 2;
         }
         let scenario = Scenario {
             empty_full: case == "full-empty" || case == "short",
             zero_volume: case == "zero",
         };
-        // The volume, then the listings unless the volume is zero.
+        // The volume, then the listing unless the volume is zero.
         let mut answers = BTreeMap::new();
         for _ in 0..2 {
             let Ok(pending) = discovery::frontier(&r, &answers) else {
@@ -505,9 +491,9 @@ fn full_empty_short_zero_and_insufficient_budget_never_activate() {
         assert_eq!(
             backend.calls.len(),
             match case {
-                "full-empty" => 4,
+                "full-empty" => 3,
                 "zero" => 1,
-                _ => 3,
+                _ => 2,
             }
         );
         let saved = Saved::new(r.clone(), Transport::Mcp);
@@ -582,8 +568,8 @@ fn old_session_policy_fails_an_empty_listing_without_a_fallback_search() {
         let initial = mcp::step(&saved.state, &[]).unwrap();
         assert_eq!(initial.probes.len(), 1);
         let volume = wire(&initial.probes[0]);
-        assert_eq!(volume.kind, "volume");
-        let output = saved.answer(&volume, vec![json!({"events":3})]);
+        assert_eq!(volume.kind, "volume-dataset");
+        let output = saved.answer(&volume, vec![json!({"total":3})]);
         let recent = wire(
             output
                 .probes
@@ -616,7 +602,7 @@ fn legacy_native_and_format_two_replay_keep_their_original_empty_sample_failure(
         let scenario = Scenario::default();
         let saved = Saved::new(r.clone(), Transport::Native);
         saved.legacy(missing);
-        // The volume, then the dataset facet and the empty recent fieldset.
+        // The volume, then the empty recent fieldset.
         let mut answers = BTreeMap::new();
         for _ in 0..2 {
             for p in discovery::frontier(&r, &answers).unwrap() {
@@ -627,7 +613,7 @@ fn legacy_native_and_format_two_replay_keep_their_original_empty_sample_failure(
             }
         }
         let mut backend = Backend::new(answers);
-        backend.cancel_after = Some(2);
+        backend.cancel_after = Some(1);
         assert_eq!(
             mcp::run_native(&saved.state, &mut backend).unwrap().status,
             "paused"
@@ -639,7 +625,7 @@ fn legacy_native_and_format_two_replay_keep_their_original_empty_sample_failure(
             mcp::run_native(&saved.state, &mut backend).unwrap().status,
             "failed"
         );
-        assert_eq!(backend.calls.len(), 3);
+        assert_eq!(backend.calls.len(), 2);
         assert!(!saved.pack.exists());
     }
     let r = request(Some(2), false);
@@ -660,38 +646,125 @@ fn legacy_native_and_format_two_replay_keep_their_original_empty_sample_failure(
         output = mcp::step(&legacy, &answers).unwrap();
     }
     assert_eq!(output.status, "failed");
-    assert_eq!(output.answered, 3);
+    assert_eq!(output.answered, 2);
     assert!(output.probes.is_empty());
     assert!(!pack.exists());
     assert!(!receipt.exists());
 }
 
-#[test]
-fn automatic_sparse_population_keeps_the_cap_and_full_window_rare_schema_hints() {
-    let _lock = SIGNAL.lock().unwrap();
-    network::CANCELLED.store(false, Ordering::Relaxed);
+/// A capped run with no explicit selection, whose listed `event.kind` holds two kinds.
+fn stratified(repo: &str, start: &str) -> DiscoverRequest {
     let mut r = request(Some(1), false);
     r.population_fields.clear();
-    let (probes, answers) = Scenario::default().graph(&r);
-    let populations = probes
+    r.sources[0].repo = Some(repo.into());
+    r.start = start.into();
+    r
+}
+fn kind_listings(probes: &[Probe]) -> Vec<&Probe> {
+    probes
         .iter()
-        .filter(|p| p.kind == "population")
-        .collect::<Vec<_>>();
-    assert_eq!(populations.len(), 1);
-    assert_eq!(populations[0].fields, vec!["field.real"]);
-    assert_eq!(populations[0].start, r.start);
-    assert_eq!(
-        probes.iter().filter(|p| p.kind == "kind-fieldset").count(),
-        2
-    );
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect()
+}
+/// Each field's evidence, whether it covers the whole request window, and the kind of search
+/// that proves it.
+fn field_evidence(pack: &Pack, r: &DiscoverRequest) -> Vec<Value> {
+    let whole = format!("{}/{}", r.start, r.end);
+    pack.data
+        .fields
+        .iter()
+        .map(|f| {
+            let proof = f["provenance_ids"][0].as_str().unwrap();
+            json!({"path":f["path"],"is_tag":f["is_tag"],"evidence_kind":f["evidence_kind"],
+                "coverage":f["coverage"],"whole_window":f["observation_window"] == whole.as_str(),
+                "proof":proof.rsplit(':').nth(1)})
+        })
+        .collect()
+}
+
+#[test]
+fn a_listing_of_the_whole_window_takes_no_rare_kind_listing() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    // An empty recent listing falls back to the whole hour; a request of 15 minutes lists its
+    // whole window at once. Either listing already names every field of every kind.
+    let mut evidence = vec![];
+    for (repo, start) in [
+        ("sparse", "2026-01-01T00:00:00Z"),
+        ("sparse", "2026-01-01T00:45:00Z"),
+    ] {
+        let r = stratified(repo, start);
+        let (probes, answers) = Scenario::default().graph(&r);
+        assert!(kind_listings(&probes).is_empty(), "{start}");
+        let facets = probes
+            .iter()
+            .filter(|p| p.kind == "record-kind-facet")
+            .map(|p| p.field.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(facets, ["event.kind"], "{start}");
+        let populations = probes
+            .iter()
+            .filter(|p| p.kind == "population")
+            .collect::<Vec<_>>();
+        assert_eq!(populations.len(), 1);
+        assert_eq!(populations[0].fields, vec!["field.real"]);
+        assert_eq!(populations[0].start, r.start);
+        let mut backend = Backend::new(answers);
+        let (pack, report) = discovery::execute(&r, &mut backend);
+        assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+        assert_eq!(backend.calls.len(), probes.len());
+        let pack = pack.unwrap();
+        let hint = field(&pack, &r, 0, "hint.only", false);
+        assert_eq!(hint["evidence_kind"], "documented");
+        assert!(hint["coverage"]["observed"].is_null());
+        assert!(hint["coverage"]["rate"].is_null());
+        assert_eq!(
+            pack.data.sources[0]["relationship"]["record_kinds"][1],
+            json!({"field":"event.kind","values":["alpha","beta"],"truncated":false})
+        );
+        let fields = field_evidence(&pack, &r);
+        assert!(
+            fields.iter().all(|f| f["whole_window"] == true),
+            "{fields:?}"
+        );
+        assert!(!fields.iter().any(|f| f["path"] == "rare.extra"));
+        evidence.push(fields);
+    }
+    // The fallback run and the short run hold the same fields, coverage and kinds of proof.
+    assert_eq!(evidence[0], evidence[1]);
+}
+
+#[test]
+fn a_shorter_sample_listing_still_takes_rare_kind_listings() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let r = stratified("recent", "2026-01-01T00:00:00Z");
+    let (probes, answers) = Scenario::default().graph(&r);
+    let listings = kind_listings(&probes);
+    assert_eq!(listings.len(), 2);
+    for (listing, kind) in listings.iter().zip(["alpha", "beta"]) {
+        assert_eq!(listing.field.as_deref(), Some("event.kind"));
+        assert!(
+            listing
+                .query
+                .ends_with(&format!("event.kind = \"{kind}\" | fieldset()")),
+            "{}",
+            listing.query
+        );
+        assert_eq!(listing.start, r.start);
+    }
     let mut backend = Backend::new(answers);
     let (pack, report) = discovery::execute(&r, &mut backend);
     assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
     let pack = pack.unwrap();
-    for path in ["hint.only", "rare.extra"] {
-        let f = field(&pack, &r, 0, path, false);
-        assert!(f["coverage"]["observed"].is_null());
-        assert!(f["coverage"]["rate"].is_null());
-        assert_eq!(f["observation_window"], format!("{}/{}", r.start, r.end));
-    }
+    // A field only a rare kind lists is a hint over the whole window; the sampled hint keeps
+    // the recent one.
+    let rare = field(&pack, &r, 0, "rare.extra", false);
+    assert_eq!(rare["evidence_kind"], "documented");
+    assert!(rare["coverage"]["observed"].is_null());
+    assert_eq!(rare["observation_window"], format!("{}/{}", r.start, r.end));
+    assert_eq!(
+        field(&pack, &r, 0, "hint.only", false)["observation_window"],
+        format!("2026-01-01T00:45:00Z/{}", r.end)
+    );
 }

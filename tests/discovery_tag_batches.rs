@@ -155,8 +155,16 @@ impl World {
                 .collect::<Vec<_>>()
         };
         match p.kind.as_str() {
-            "volume" => vec![json!({"events":self.total_w})],
-            "dataset-facet" => self.datasets.clone(),
+            "volume-dataset" if self.datasets.is_empty() => vec![json!({"total":self.total_w})],
+            "volume-dataset" => self
+                .datasets
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row["total"] = json!(self.total_w);
+                    row
+                })
+                .collect(),
             "fieldset" if full => listing(&self.full),
             "fieldset" => listing(&self.sample),
             "tag-batch" if self.bad_tags.is_some() => self.bad_tags.clone().unwrap(),
@@ -499,8 +507,7 @@ fn tag_stage_order() {
     assert_eq!(
         kinds(&probes),
         [
-            "volume",
-            "dataset-facet",
+            "volume-dataset",
             "fieldset",
             "tag-batch",
             "record-kind-facet",
@@ -515,9 +522,9 @@ fn tag_stage_order() {
             "value-sample"
         ]
     );
-    assert_eq!(probes[3].fields, TAGS);
-    assert_eq!(probes[3].start, SAMPLE_START);
-    assert!(probes[3].query.ends_with(
+    assert_eq!(probes[2].fields, TAGS);
+    assert_eq!(probes[2].start, SAMPLE_START);
+    assert!(probes[2].query.ends_with(
         "stats([count(as=total), count(field=\"#event_simpleName\", as=c0), count(field=\"#event.dataset\", as=c1), count(field=\"#event.module\", as=c2), count(field=\"#event.outcome\", as=c3), count(field=\"#ecs.version\", as=c4), count(field=\"#Cps.version\", as=c5), count(field=\"#Vendor\", as=c6), count(field=\"#type\", as=c7), count(field=\"#event.kind\", as=c8)])"
     ));
     assert_no_repeated_columns(&probes);
@@ -539,15 +546,15 @@ fn tag_stage_order() {
     assert_eq!(
         stages,
         [
-            "volume",
-            "dataset-facet,fieldset",
+            "volume-dataset",
+            "fieldset",
             "tag-batch",
             "population,record-kind-facet,record-kind-facet,record-kind-facet",
             "value-sample"
         ]
     );
     let (probes, _, _) = completed(&r, &world);
-    assert_eq!(probes.len(), 9);
+    assert_eq!(probes.len(), 8);
     assert_no_repeated_columns(&probes);
     assert!(
         probes
@@ -578,7 +585,7 @@ fn tag_stage_order() {
             .query
             .ends_with("count(field=\"#kind.k11\", as=c0)])")
     );
-    assert_eq!(kinds(&probes[3..5]), ["tag-batch", "tag-batch"]);
+    assert_eq!(kinds(&probes[2..4]), ["tag-batch", "tag-batch"]);
     assert_no_repeated_columns(&probes);
 
     // Malformed batch answers are refused at intake: native runs stop without a pack, and a
@@ -628,17 +635,17 @@ fn tag_stage_order() {
         let (pack, report) = discovery::execute(&small, &mut backend);
         assert!(pack.is_none(), "{label}");
         assert_eq!(report.diagnostics[0].code, "DISCOVERY_EVIDENCE", "{label}");
-        assert_eq!(backend.emitted.len(), 4, "{label}");
+        assert_eq!(backend.emitted.len(), 3, "{label}");
 
         let relay = Relay::new(small.clone());
         let output = relay.drive(&small, &small_world, |probe| probe.kind == "tag-batch");
         let batch = output.probes[0].clone();
         let refused = relay.answer(&batch, rows);
         assert_eq!(refused.status, "paused", "{label}");
-        assert_eq!(refused.cost.searches.used, 4, "{label}");
+        assert_eq!(refused.cost.searches.used, 3, "{label}");
         let saved = read(&relay.state);
         assert_eq!(
-            saved["session"]["attempts"][3]["outcome"], "completed-unusable",
+            saved["session"]["attempts"][2]["outcome"], "completed-unusable",
             "{label}"
         );
         let batch_id = batch["probe_id"].as_str().unwrap();
@@ -653,7 +660,7 @@ fn tag_stage_order() {
         let resumed = mcp::resume(&relay.state).unwrap();
         assert_eq!(resumed.probes[0]["probe_id"], batch["probe_id"], "{label}");
         let retried = relay.answer(&batch, small_world.rows(&small, &wire_probe(&batch)));
-        assert_eq!(retried.cost.searches.used, 5, "{label}");
+        assert_eq!(retried.cost.searches.used, 4, "{label}");
         // Replay applies the same check to the saved batch answer: the same edit with a count
         // within its total replays, an above-total count fails the run without activation.
         if label == "above total" {
@@ -838,11 +845,11 @@ fn cap_and_tags() {
 
 #[test]
 fn residual_windows() {
-    // The Quick run takes 13 searches and its value sample, where separate tag checks took 21,
+    // The Quick run takes 12 searches and its value sample, where separate tag checks took 21,
     // with the same logical fields, counts and genuine proofs.
     let (r, world) = quick_rare_kinds();
     let (probes, pack, report) = completed(&r, &world);
-    assert_eq!(probes.len(), 14);
+    assert_eq!(probes.len(), 13);
     let mut logical = strings(&[
         "#Cps.version",
         "#Vendor",
@@ -919,17 +926,16 @@ fn residual_windows() {
     assert_eq!(
         kinds(&probes),
         [
-            "volume",
-            "dataset-facet",
+            "volume-dataset",
             "fieldset",
             "tag-batch",
             "population",
             "value-sample"
         ]
     );
-    assert_eq!(probes[4].fields, strings(&["user", "extra"]));
+    assert_eq!(probes[3].fields, strings(&["user", "extra"]));
     // The sample follows the residual population and projects the ordinary selected fields.
-    assert_eq!(probes[5].fields, strings(&["user", "extra"]));
+    assert_eq!(probes[4].fields, strings(&["user", "extra"]));
     assert_eq!(field(&pack, "#Vendor")["coverage"]["rate"], 0.3);
     assert_genuine(&report, &pack, "#Vendor");
     assert_eq!(
@@ -1017,7 +1023,7 @@ fn residual_windows() {
         "#repo=synthetic_repo #event_simpleName=* | groupBy([#type])",
     );
 
-    // (c) #event.dataset, seen by the full-window dataset facet and not in the recent window.
+    // (c) #event.dataset, seen by the full-window dataset listing and not in the recent window.
     let r = request(json!({}));
     let mut world = World::new(&["user"]).a(&[("user", 100)]);
     world.datasets = vec![json!({"#event.dataset":"synthetic","events":500})];
@@ -1028,7 +1034,7 @@ fn residual_windows() {
     assert_eq!(dataset["coverage"]["observed"], true);
     assert_eq!(dataset["observation_window"], window);
     let (_, _, _, report) = native(&r, &world, |_| None);
-    assert_eq!(proof(&report, dataset).probe.kind, "dataset-facet");
+    assert_eq!(proof(&report, dataset).probe.kind, "volume-dataset");
     assert_grounded(
         &run.dir,
         &run.pack,
@@ -1166,7 +1172,9 @@ fn rate_and_work_boundary() {
 
             // Earlier-plan evidence: reopened work still resolves from the same capture, and the
             // cost keeps the earlier plan's separate tag searches without running its graph.
-            let v4 = mcp::cost(&inspected, 0).searches;
+            let v5 = mcp::cost(&inspected, 0).searches;
+            as_plan(&checkpoint, "bounded-discovery-v4");
+            let v4 = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             as_plan(&checkpoint, "bounded-discovery-v3");
             let v3 = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             let mut reopened = saved.clone();
@@ -1178,8 +1186,13 @@ fn rate_and_work_boundary() {
             as_plan(&checkpoint, "bounded-discovery-v2");
             let checkpoint_bytes = fs::read(&checkpoint).unwrap();
             let earlier = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
-            // The literal type selector's volume answers its #type facet; the current plan adds
-            // the value sample to the most, and the sampleless plan keeps its own figures.
+            // The literal type selector's volume answers its #type facet. The current plan
+            // lists datasets with the volume; the plan of 0.1.15 and the sampleless plan keep
+            // their own figures, the latter without the value sample.
+            assert_eq!(
+                (v5.expected_low, v5.minimum_all_live, v5.expected_high),
+                (Some(3), Some(3), Some(20))
+            );
             assert_eq!(
                 (v4.expected_low, v4.minimum_all_live, v4.expected_high),
                 (Some(4), Some(4), Some(21))
@@ -1282,11 +1295,12 @@ impl<'a> Inventory<'a> {
 fn as_plan(path: &Path, plan: &str) {
     let mut saved = read(path);
     saved["discovery_algorithm"] = json!(plan);
-    // Only 0.1.14 wrote the sampleless plan; the earlier plan here is this build's own history.
-    saved["producer_version"] = json!(if plan == "bounded-discovery-v3" {
-        "0.1.14"
-    } else {
-        env!("CARGO_PKG_VERSION")
+    // Only 0.1.15 wrote the plan before this one and only 0.1.14 the sampleless plan; the
+    // earlier plan here is this build's own history.
+    saved["producer_version"] = json!(match plan {
+        "bounded-discovery-v4" => "0.1.15",
+        "bounded-discovery-v3" => "0.1.14",
+        _ => env!("CARGO_PKG_VERSION"),
     });
     let session = &saved["session"];
     let mut bytes = serde_json::to_vec(&(
@@ -1306,6 +1320,9 @@ fn as_plan(path: &Path, plan: &str) {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     // The earlier plan appends nothing.
+    if plan == "bounded-discovery-v4" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v4");
+    }
     if plan == "bounded-discovery-v3" {
         bytes.extend_from_slice(b"\0bounded-discovery-v3");
     }
@@ -1317,7 +1334,7 @@ fn as_plan(path: &Path, plan: &str) {
 #[test]
 fn intervening_recent_capture_does_not_hide_equal_time_contradiction() {
     // Full discovery over W = 00:00..01:00 with an intervening positive A tag-batch between
-    // a positive W dataset-facet and a contradictory W measurement at the exact same retrieval time.
+    // a positive W dataset listing and a contradictory W measurement at the exact same retrieval time.
     let explicit_zero = World {
         datasets: vec![json!({"#event.dataset":"synthetic","events":50})],
         ..World::new(&["user"])
@@ -1338,9 +1355,10 @@ fn intervening_recent_capture_does_not_hide_equal_time_contradiction() {
         report.diagnostics
     );
 
-    // Same pattern when an empty W record-kind-facet contradicts the positive W dataset-facet. A
+    // Same pattern when an empty W record-kind-facet contradicts the positive W dataset listing. A
     // dataset listing of 50 rows takes its own facet search.
     let empty_kind = World {
+        total_w: 2500,
         datasets: (0..50)
             .map(|index| json!({"#event.dataset":format!("synthetic-{index:02}"),"events":50}))
             .collect(),
@@ -1364,10 +1382,10 @@ fn intervening_recent_capture_does_not_hide_equal_time_contradiction() {
 
 #[test]
 fn two_runs_apply_within_run_precedence_separately() {
-    // Two v3 runs: Run 0 has positive W=00:00..01:00 dataset-facet + zero A tag-batch;
-    // Run 1 has empty W=00:45..01:00 dataset-facet + zero tag-batch + `later` field.
+    // Two runs: Run 0 has a positive W=00:00..01:00 dataset listing + zero A tag-batch;
+    // Run 1 has an empty W=00:45..01:00 dataset listing + zero tag-batch + `later` field.
     // The stored work proof for `#event.dataset` must cite Run 1's tag-batch (matching
-    // the active pack's observed=false), not Run 0's positive dataset-facet.
+    // the active pack's observed=false), not Run 0's positive dataset listing.
     let dir = Temp::new();
     let inventory = Inventory::new(&dir);
     inventory.call(json!({

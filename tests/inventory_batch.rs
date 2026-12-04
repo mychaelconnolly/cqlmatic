@@ -221,7 +221,7 @@ fn measured_fixture() -> Fixture {
             let rows = match probe["kind"].as_str().unwrap() {
                 "volume" => json!([{"events":10}]),
                 "fieldset" => json!([{"field":"user"}]),
-                "dataset-facet" => json!([]),
+                "volume-dataset" => json!([{"total":10}]),
                 "tag-detect" => json!([{"events":0}]),
                 "tag-batch" => {
                     let mut row = json!({"total":10});
@@ -794,17 +794,17 @@ fn noticed_fixture() -> Fixture {
         .map(|source| json!({"source":source,"fields":["user"]}))
         .collect();
     inventory(json!({"kind":"record-inventory-hints","environment":environment(),"hints":hints}));
-    // Four queries pass admission for one Full source but cannot also count an observed field.
+    // Three queries pass admission for one Full source but cannot also count an observed field.
     let mut step = inventory(
         json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":AT,
-            "source_ids":[sources[0]],"max_queries":4,"max_seconds":3600}),
+            "source_ids":[sources[0]],"max_queries":3,"max_seconds":3600}),
     );
     let mut answers = 0;
     while step["action"]["relay"]["status"] == "needs-probes" {
         let probe = step["action"]["relay"]["probes"][0].clone();
         let rows = match probe["kind"].as_str().unwrap() {
             "volume" => json!([{"events":10}]),
-            "dataset-facet" => json!([]),
+            "volume-dataset" => json!([{"total":10}]),
             "fieldset" => json!([{"field":"user"}]),
             "tag-batch" => {
                 let mut row = json!({"total":10});
@@ -816,7 +816,7 @@ fn noticed_fixture() -> Fixture {
             kind => panic!("unexpected probe {kind}"),
         };
         answers += 1;
-        assert!(answers <= 4);
+        assert!(answers <= 3);
         let answer = file(&format!("answer-{answers}.json"), json!({"result":rows}));
         inventory(json!({"kind":"dispatch-discovery","run_index":0,"probe_id":probe["probe_id"]}));
         step = inventory(json!({"kind":"discovery-step","run_index":0,

@@ -227,7 +227,8 @@ impl World {
             };
             ("fieldset", rows)
         } else if query.contains("groupBy([#event.dataset]") {
-            ("dataset-facet", json!([]))
+            // A field run's volume search also lists datasets; these sources have none.
+            ("volume", json!([{"total":self.volume[&source]}]))
         } else if query.contains("count(field=\"#event_simpleName\"") {
             // No tag candidate is present.
             let mut row = json!({"total":10});
@@ -426,9 +427,14 @@ fn mixed_and_empty() {
             let receipt = read(Path::new(saved["receipt_path"].as_str().unwrap()));
             let captures = receipt["captures"].as_array().unwrap();
             assert_eq!(captures.len(), run.searches.len());
-            assert!(captures.iter().any(|c| c["probe"]["kind"] == "volume"
+            let (kind, zero) = if depth == Depth::SourcesOnly {
+                ("volume", json!([{"events":0}]))
+            } else {
+                ("volume-dataset", json!([{"total":0}]))
+            };
+            assert!(captures.iter().any(|c| c["probe"]["kind"] == kind
                 && c["probe"]["source"]["type"] == format!("{quiet}_type")
-                && c["receipt"]["events"] == json!([{"events":0}])));
+                && c["receipt"]["events"] == zero));
             let report = status(&dir);
             let quiet_status = source_status(&report, &id(quiet));
             assert_eq!(quiet_status["measurements"], "pending");
@@ -495,9 +501,7 @@ fn mixed_and_empty() {
             [
                 "alpha:volume",
                 "bravo:volume",
-                "alpha:dataset-facet",
                 "alpha:fieldset",
-                "bravo:dataset-facet",
                 "bravo:fieldset",
                 "bravo:fieldset"
             ],
@@ -562,6 +566,9 @@ fn binding(checkpoint: &Value) -> String {
     if let Some(owner) = session.get("inventory_owner") {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v5");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v4" {
         bytes.extend_from_slice(b"\0bounded-discovery-v4");
@@ -790,6 +797,78 @@ fn quiet_reopen() {
         source_status(&status(&dir), &id("alpha"))
             .get("quiet")
             .is_some()
+    );
+}
+
+#[test]
+fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
+    // The plan of 0.1.15 counted every source's volume in a search of its own, at field depth
+    // too. A field run in which every source is quiet holds only those searches, so this
+    // build's sources-only run has the same searches and answers.
+    let dir = Temp::new();
+    confirm(&dir, Depth::SourcesOnly, &["alpha", "bravo"]);
+    prepare(&dir, 10, &[], &[]);
+    let run = drive(&dir, &World::new(&[("alpha", 0), ("bravo", 0)]), None);
+    assert_eq!(run.searches, ["alpha:volume", "bravo:volume"]);
+    assert_eq!(last_run(&dir)["status"], "failed");
+    let quiet = vec![id("alpha"), id("bravo")];
+    assert_eq!(last_run(&dir)["quiet_source_ids"], json!(quiet));
+
+    // Rewrite it as that release's Quick field run: the request, its digest, the plan and the
+    // binding in the checkpoint, and the depth in the inventory's row.
+    let checkpoint = relay_state(&dir, 0);
+    let as_plan = |plan: &str, producer: &str| {
+        let mut saved = read(&checkpoint);
+        let mut request = saved["request"].clone();
+        request.as_object_mut().unwrap().remove("depth");
+        request["max_population_fields_per_source"] = json!(20);
+        let typed: discovery::DiscoverRequest = serde_json::from_value(request).unwrap();
+        saved["request_sha256"] = json!(cqlmatic::sha256_hex(&serde_json::to_vec(&typed).unwrap()));
+        saved["request"] = serde_json::to_value(&typed).unwrap();
+        saved["discovery_algorithm"] = json!(plan);
+        saved["producer_version"] = json!(producer);
+        saved["session"]["binding_sha256"] = json!(binding(&saved));
+        write(&checkpoint, &saved);
+        cqlmatic::mcp::inspect_state(&checkpoint).unwrap()
+    };
+    let retained = as_plan("bounded-discovery-v4", "0.1.15");
+    for attempt in read(&checkpoint)["session"]["attempts"].as_array().unwrap() {
+        assert_eq!(attempt["probe"]["kind"], "volume");
+        assert!(
+            attempt["probe"]["query"]
+                .as_str()
+                .unwrap()
+                .ends_with("| count(as=events)")
+        );
+    }
+    assert_eq!(
+        cqlmatic::mcp::quiet_source_ids(&retained).unwrap(),
+        Some(quiet.clone())
+    );
+    tampered(&dir, |state| {
+        state["discovery_runs"][0]["quick_depth"] = json!("sources-and-fields");
+    });
+    // Status still reads the run and shows both sources quiet in its window.
+    let report = status(&dir);
+    assert_eq!(report["discovery_runs"][0]["status"], "failed", "{report}");
+    assert_eq!(
+        report["discovery_runs"][0]["quiet_source_ids"],
+        json!(quiet)
+    );
+    for name in ["alpha", "bravo"] {
+        assert_eq!(source_status(&report, &id(name))["quiet"]["events"], 0);
+    }
+    assert_eq!(
+        dir.saved()["discovery_runs"][0]["quiet_source_ids"],
+        json!(quiet)
+    );
+
+    // The current plan's first search of a field run also lists datasets, so the same answers
+    // under its label name no quiet source: each plan is read by its own volume search.
+    let current = as_plan("bounded-discovery-v5", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        cqlmatic::mcp::quiet_source_ids(&current).unwrap(),
+        Some(vec![])
     );
 }
 
@@ -1388,7 +1467,7 @@ fn quiet_sources_cost_one_search_each() {
         json!({"kind":"dispatch-discovery","probe_id":first["probe_id"]}),
     );
     let file = paused.0.join("zero.json");
-    write(&file, &json!({"result":[{"events":0}]}));
+    write(&file, &json!({"result":[{"total":0}]}));
     call(
         &paused,
         json!({"kind":"discovery-step","answers":[{"probe_id":first["probe_id"],"result_file":file}]}),
