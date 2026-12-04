@@ -233,6 +233,43 @@ fn an_older_census_adds_sources_without_replacing_newer_counts() {
 }
 
 #[test]
+fn a_saved_census_is_reported_without_replacing_a_pending_plan() {
+    let mut state = InventoryState::new(NOW).unwrap();
+    let saved = state
+        .prepare_scout(environment(), START.into(), NOW.into())
+        .unwrap();
+    state
+        .import_scout(saved.arguments.clone(), br#"{"result":[]}"#, NOW)
+        .unwrap();
+    let pending = state
+        .prepare_scout(environment(), NOW.into(), "2026-01-03T00:00:00Z".into())
+        .unwrap();
+
+    let PrepareScoutOutcome::Retained(capture) = state
+        .prepare_scout_request(environment(), START.into(), NOW.into(), Some(60), false)
+        .unwrap()
+    else {
+        panic!("expected the saved capture");
+    };
+    assert_eq!(capture.plan, saved);
+    assert_eq!(capture.retrieved_at, NOW);
+    assert_eq!(capture.row_count, 0);
+    assert_eq!(state.scout_plan.as_ref(), Some(&pending));
+    assert!(state.scout_awaiting_capture());
+
+    let PrepareScoutOutcome::Prepared(plan) = state
+        .prepare_scout_request(environment(), START.into(), NOW.into(), Some(60), true)
+        .unwrap()
+    else {
+        panic!("expected a prepared plan");
+    };
+    assert_eq!(plan.arguments, saved.arguments);
+    assert_eq!(plan.max_seconds, Some(60));
+    assert_eq!(state.scout_plan, Some(plan));
+    assert!(state.scout_awaiting_capture());
+}
+
+#[test]
 fn captured_scout_binds_the_environment_before_confirmation() {
     let mut state = InventoryState::new(NOW).unwrap();
     let first = state

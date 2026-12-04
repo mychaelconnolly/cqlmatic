@@ -1404,6 +1404,8 @@ const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
 const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
+const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
+const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
 const DISPATCH_BRIEF_REFUSED: &str = "Dispatch returns the exact search arguments only in full output, so nothing was reserved. Send it again with --json and without --brief.";
 const PREPARE_REFRESH_NEXT: &str = "Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime.";
 const PREPARE_CAPABILITIES_NEXT: &str = "Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack.";
@@ -4292,6 +4294,13 @@ fn action_brief(action: &Value) -> Value {
     if action.get("arguments").is_some() && action.get("search_budget").is_some() {
         compact["next_action"] = json!(SCOUT_BRIEF_POINTER);
     }
+    if action["mode"] == RETAINED_SCOUT_MODE {
+        let captured = &action["captured"];
+        compact["outcome"] = json!("retained");
+        compact["next_action"] = json!(RETAINED_SCOUT_NEXT);
+        compact["captured"] = json!({"retrieved_at":captured["retrieved_at"],
+            "rows":captured["rows"],"at_row_ceiling":captured["at_row_ceiling"]});
+    }
     if let Some(next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT)) =
         action["next_action"].as_str()
     {
@@ -5947,6 +5956,7 @@ fn apply(
             start,
             end,
             max_seconds,
+            rerun,
         } => {
             check_retained_searches(state, None, None, now)?;
             if state.refresh_blocked() {
@@ -5954,9 +5964,15 @@ fn apply(
                     "Reconcile the unresolved refresh before preparing a new search.",
                 ));
             }
-            let plan = state.prepare_scout_with_budget(environment, start, end, max_seconds)?;
             Ok(
-                json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."}),
+                match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
+                    PrepareScoutOutcome::Prepared(plan) => {
+                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
+                    }
+                    PrepareScoutOutcome::Retained(capture) => {
+                        json!({"mode":RETAINED_SCOUT_MODE,"retained":true,"arguments":capture.plan.arguments,"query_sha256":capture.plan.query_sha256,"captured":{"retrieved_at":capture.retrieved_at,"rows":capture.row_count,"at_row_ceiling":capture.row_count >= 10_000,"raw_sha256":capture.raw_sha256},"authorization_required":false,"executes_searches":false,"next_action":RETAINED_SCOUT_NEXT})
+                    }
+                },
             )
         }
         InventoryAction::ImportScout {
@@ -7638,6 +7654,16 @@ fn interactive(
             } else {
                 None
             };
+            let rerun = !state.scouting.is_empty()
+                && match prompt(
+                    "If this exact census is already saved, capture it again [no / yes]",
+                )?
+                .as_str()
+                {
+                    "" | "no" => false,
+                    "yes" => true,
+                    _ => return Err(fail("Expected no or yes.")),
+                };
             InventoryAction::PrepareScout {
                 environment: cqlmatic::contracts::EnvironmentId {
                     cloud,
@@ -7647,6 +7673,7 @@ fn interactive(
                 start,
                 end,
                 max_seconds,
+                rerun,
             }
         }
         "pause" => InventoryAction::PauseDiscovery { run_index: None },

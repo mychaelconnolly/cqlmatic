@@ -1098,6 +1098,10 @@
               "maximum": 600,
               "minimum": 1
             },
+            "rerun": {
+              "description": "Prepare the census again when a capture of it is already saved.",
+              "type": "boolean"
+            },
             "start": {
               "type": "string"
             }
