@@ -29,14 +29,17 @@ fn request() -> DiscoverRequest {
     .unwrap()
 }
 struct Scenario {
+    volume: u64,
     sampled: Vec<String>,
     facets: BTreeMap<String, Vec<Value>>,
     datasets: Vec<Value>,
     rare_fields: Vec<String>,
+    missing_fields: Option<Vec<String>>,
 }
 impl Default for Scenario {
     fn default() -> Self {
         Self {
+            volume: 1_000_000,
             sampled: vec!["#type".into(), "recent".into()],
             facets: BTreeMap::from([(
                 "#type".into(),
@@ -47,19 +50,20 @@ impl Default for Scenario {
             )]),
             datasets: vec![json!({"#event.dataset":"synthetic","events":1000000})],
             rare_fields: vec!["rare.new".into(), "recent".into(), "rare.new".into()],
+            missing_fields: None,
         }
     }
 }
 impl Scenario {
     fn rows(&self, request: &DiscoverRequest, p: &Probe) -> Vec<Value> {
         match p.kind.as_str() {
-            "volume-dataset" if self.datasets.is_empty() => vec![json!({"total":1000000})],
+            "volume-dataset" if self.datasets.is_empty() => vec![json!({"total":self.volume})],
             "volume-dataset" => self
                 .datasets
                 .iter()
                 .cloned()
                 .map(|mut row| {
-                    row["total"] = json!(1000000);
+                    row["total"] = json!(self.volume);
                     row
                 })
                 .collect(),
@@ -70,7 +74,7 @@ impl Scenario {
                 .collect(),
             "tag-batch" => {
                 let total = if p.start == request.start {
-                    1_000_000
+                    self.volume
                 } else {
                     100
                 };
@@ -81,14 +85,17 @@ impl Scenario {
                 vec![row]
             }
             "record-kind-facet" => self.facets[p.field.as_ref().unwrap()].clone(),
-            "kind-fieldset" => self
-                .rare_fields
-                .iter()
-                .map(|field| json!({"field":field}))
-                .collect(),
+            "kind-fieldset" => {
+                let fields = if p.query.contains("!= \"*\"") {
+                    self.missing_fields.as_ref().unwrap_or(&self.rare_fields)
+                } else {
+                    &self.rare_fields
+                };
+                fields.iter().map(|field| json!({"field":field})).collect()
+            }
             "population" => {
                 let (count, total) = if p.start == request.start {
-                    (10, 1_000_000)
+                    (10, self.volume)
                 } else {
                     (50, 100)
                 };
@@ -975,5 +982,350 @@ fn expected_searches_follow_the_request_shape() {
             sources_only.high
         ),
         (2, 2, 2)
+    );
+}
+
+#[test]
+fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() {
+    let r = request();
+    let scenario = Scenario {
+        volume: 10_000,
+        sampled: vec!["recent".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![
+            json!({"#event.dataset":"ds.a","events":5_000}),
+            json!({"#event.dataset":"ds.b","events":2_000}),
+            json!({"#event.dataset":"ds.c","events":500}),
+        ],
+        rare_fields: vec!["rare.value.field".into()],
+        missing_fields: Some(vec!["missing.only.field".into()]),
+    };
+    let (pack, probes) = execute(&r, &scenario);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(rare.len(), 4);
+    assert_eq!(
+        rare[0].query,
+        "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()"
+    );
+    assert_eq!(rare[0].field.as_deref(), Some("#event.dataset"));
+    assert_eq!(rare[0].start, r.start);
+    assert_eq!(
+        rare[1].query,
+        "#repo = \"synthetic\" | #event.dataset = \"ds.c\" | fieldset()"
+    );
+    let missing_field = field(&pack, "missing.only.field");
+    assert_eq!(missing_field["coverage"]["rate"], 10.0 / 10_000.0);
+    assert_eq!(
+        missing_field["observation_window"],
+        format!("{}/{}", r.start, r.end)
+    );
+
+    // Relay and API emit the exact same absence probe and population rate.
+    let dir = TestDir::new();
+    let state = dir.0.join("state.json");
+    let pack_path = dir.0.join("pack.json");
+    let receipt = dir.0.join("receipt.json");
+    let mut output = mcp::init(r.clone(), &state, &pack_path, &receipt).unwrap();
+    let mut relayed_rare = Vec::new();
+    let mut round = 0;
+    while output.status == "needs-probes" {
+        round += 1;
+        let answers = output
+            .probes
+            .iter()
+            .enumerate()
+            .map(|(index, wire)| {
+                let p = wire_probe(wire);
+                if p.kind == "kind-fieldset" {
+                    relayed_rare.push(p.query.clone());
+                }
+                let path = dir.0.join(format!("missing-{round}-{index}.json"));
+                fs::write(&path, json!({"result":scenario.rows(&r, &p)}).to_string()).unwrap();
+                (wire["probe_id"].as_str().unwrap().to_string(), path)
+            })
+            .collect::<Vec<_>>();
+        output = mcp::step(&state, &answers).unwrap();
+    }
+    assert_eq!(output.status, "complete", "{:?}", output.diagnostics);
+    assert_eq!(
+        relayed_rare,
+        rare.iter().map(|p| p.query.clone()).collect::<Vec<_>>()
+    );
+    let relayed_pack = storage::read_pack(&pack_path).unwrap();
+    assert_eq!(
+        field(&relayed_pack, "missing.only.field")["coverage"],
+        missing_field["coverage"]
+    );
+
+    // Exact coverage (missing == 0) emits no absence probe.
+    let covered = Scenario {
+        volume: 7_500,
+        ..scenario
+    };
+    let (probes, _) = covered.graph(&r);
+    assert!(
+        probes
+            .iter()
+            .filter(|p| p.kind == "kind-fieldset")
+            .all(|p| !p.query.contains("!= \"*\""))
+    );
+
+    // Boundary: missing == 50,000 is listed; missing == 50,001 is skipped.
+    for (missing, expect_missing) in [(50_000_u64, true), (50_001, false)] {
+        let bound = Scenario {
+            volume: 7_500 + missing,
+            ..Scenario {
+                volume: 0,
+                sampled: vec!["recent".into()],
+                facets: BTreeMap::new(),
+                datasets: vec![
+                    json!({"#event.dataset":"ds.a","events":5_000}),
+                    json!({"#event.dataset":"ds.b","events":2_000}),
+                    json!({"#event.dataset":"ds.c","events":500}),
+                ],
+                rare_fields: vec!["rare.value.field".into()],
+                missing_fields: None,
+            }
+        };
+        let (probes, _) = bound.graph(&r);
+        let has_missing = probes
+            .iter()
+            .any(|p| p.kind == "kind-fieldset" && p.query.contains("!= \"*\""));
+        assert_eq!(has_missing, expect_missing, "missing={missing}");
+    }
+
+    // Eleven eligible values plus missing events still stop at ten probes: the absence probe
+    // takes the first slot and the nine rarest values fill the rest.
+    let crowded = Scenario {
+        volume: 500,
+        sampled: vec!["#type".into(), "recent".into()],
+        facets: BTreeMap::from([(
+            "#type".into(),
+            (0..11)
+                .map(|i| json!({"#type":format!("k{i:02}"),"events":10 + i}))
+                .collect(),
+        )]),
+        datasets: vec![json!({"#event.dataset":"synthetic","events":500})],
+        rare_fields: vec!["rare.value".into()],
+        missing_fields: None,
+    };
+    let (probes, _) = crowded.graph(&r);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(rare.len(), 10);
+    assert_eq!(
+        rare[0].query,
+        "#repo = \"synthetic\" | #type != \"*\" | fieldset()"
+    );
+    assert_eq!(
+        rare[1].query,
+        "#repo = \"synthetic\" | #type = \"k00\" | fieldset()"
+    );
+    assert_eq!(
+        rare[9].query,
+        "#repo = \"synthetic\" | #type = \"k08\" | fieldset()"
+    );
+
+    // Same-window runs (<= 15m) still emit zero kind-fieldset probes even with missing events.
+    let mut short = r;
+    short.start = "2026-01-01T00:45:00Z".into();
+    let (probes, _) = crowded.graph(&short);
+    assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
+}
+
+#[test]
+fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_valued_facet_exists() {
+    let r = request();
+    // Single positive value + missing events <= 50,000 lists both strata.
+    let both_rare = Scenario {
+        volume: 1_000,
+        sampled: vec!["recent".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![json!({"#event.dataset":"only.ds","events":200})],
+        rare_fields: vec!["only.field".into()],
+        missing_fields: Some(vec!["missing.field".into()]),
+    };
+    let (pack, probes) = execute(&r, &both_rare);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(
+        rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
+        [
+            "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()",
+            "#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset()",
+        ]
+    );
+    assert_eq!(
+        field(&pack, "missing.field")["coverage"]["rate"],
+        10.0 / 1_000.0
+    );
+    assert_eq!(
+        field(&pack, "only.field")["coverage"]["rate"],
+        10.0 / 1_000.0
+    );
+
+    // Single rare value + large missing stratum (> 50,000) lists only the rare value.
+    let rare_named = Scenario {
+        volume: 100_000,
+        ..both_rare
+    };
+    let (probes, _) = rare_named.graph(&r);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(
+        rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
+        ["#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset()"]
+    );
+
+    // Single common value (> 50,000) + rare missing stratum lists only the absence probe.
+    let rare_missing = Scenario {
+        volume: 100_000,
+        sampled: vec!["recent".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![json!({"#event.dataset":"common.ds","events":99_500})],
+        rare_fields: vec!["common.field".into()],
+        missing_fields: Some(vec!["missing.field".into()]),
+    };
+    let (probes, _) = rare_missing.graph(&r);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(
+        rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
+        ["#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()"]
+    );
+
+    // Single value covering every event (missing == 0) emits zero kind-fieldset probes.
+    let full_single = Scenario {
+        volume: 200,
+        sampled: vec!["recent".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![json!({"#event.dataset":"only.ds","events":200})],
+        rare_fields: vec![],
+        missing_fields: None,
+    };
+    let (probes, _) = full_single.graph(&r);
+    assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
+
+    // Multi-valued candidate always beats an earlier single-value-plus-missing candidate.
+    let prefer_multi = Scenario {
+        volume: 1_000,
+        sampled: vec!["#type".into(), "recent".into()],
+        facets: BTreeMap::from([("#type".into(), vec![json!({"#type":"only","events":200})])]),
+        datasets: vec![
+            json!({"#event.dataset":"ds.a","events":400}),
+            json!({"#event.dataset":"ds.b","events":600}),
+        ],
+        rare_fields: vec!["rare.ds".into()],
+        missing_fields: None,
+    };
+    let (probes, _) = prefer_multi.graph(&r);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert!(
+        rare.iter()
+            .all(|p| p.field.as_deref() == Some("#event.dataset"))
+    );
+    assert_eq!(rare.len(), 2);
+
+    // A discriminator name with a space lowers through typed exists-negation and validates.
+    let mut spaced_request = r;
+    spaced_request.kind_fields = vec!["custom kind".into()];
+    let spaced = Scenario {
+        volume: 1_000,
+        sampled: vec!["custom kind".into(), "recent".into()],
+        facets: BTreeMap::from([(
+            "custom kind".into(),
+            vec![json!({"custom kind":"only","events":200})],
+        )]),
+        datasets: vec![],
+        rare_fields: vec!["spaced.value".into()],
+        missing_fields: Some(vec!["spaced.missing".into()]),
+    };
+    let (probes, _) = spaced.graph(&spaced_request);
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(
+        rare[0].query,
+        "#repo = \"synthetic\" | \"custom kind\" != \"*\" | fieldset()"
+    );
+    assert_eq!(
+        rare[1].query,
+        "#repo = \"synthetic\" | \"custom kind\" = \"only\" | fieldset()"
+    );
+
+    // Zero-count rows do not count as positive strata in either pass, so an unobserved
+    // explicit-selection discriminator cannot emit an extra absence fieldset past expected_high.
+    let mut explicit = request();
+    explicit.max_population_fields_per_source = Some(2);
+    explicit.kind_fields = vec![
+        "#event_simpleName".into(),
+        "#type".into(),
+        "#event.kind".into(),
+        "event.kind".into(),
+        "#event.module".into(),
+        "#event.dataset".into(),
+    ];
+    explicit.population_fields = serde_json::from_value(json!([
+        {"source":{"repo":"synthetic"},"fields":["user","later"]}
+    ]))
+    .unwrap();
+    let zero_datasets = Scenario {
+        volume: 100,
+        sampled: vec!["user".into()],
+        facets: BTreeMap::new(),
+        datasets: vec![
+            json!({"#event.dataset":"z.a","events":0}),
+            json!({"#event.dataset":"z.b","events":0}),
+        ],
+        rare_fields: vec!["user".into(), "later".into()],
+        missing_fields: Some(vec!["user".into(), "later".into()]),
+    };
+    let (_, probes) = execute(&explicit, &zero_datasets);
+    assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
+    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 6);
+    assert!(probes.len() <= 6, "{}", probes.len());
+
+    // One positive value plus a zero-count row does not beat a later multi-valued candidate.
+    let one_positive_plus_zero = Scenario {
+        volume: 1_000,
+        sampled: vec!["#type".into(), "recent".into()],
+        facets: BTreeMap::from([(
+            "#type".into(),
+            vec![
+                json!({"#type":"only","events":200}),
+                json!({"#type":"zero","events":0}),
+            ],
+        )]),
+        datasets: vec![
+            json!({"#event.dataset":"ds.a","events":400}),
+            json!({"#event.dataset":"ds.b","events":600}),
+        ],
+        rare_fields: vec!["rare.ds".into()],
+        missing_fields: None,
+    };
+    let (probes, _) = one_positive_plus_zero.graph(&request());
+    let rare: Vec<&Probe> = probes
+        .iter()
+        .filter(|p| p.kind == "kind-fieldset")
+        .collect();
+    assert_eq!(rare.len(), 2);
+    assert!(
+        rare.iter()
+            .all(|p| p.field.as_deref() == Some("#event.dataset"))
     );
 }

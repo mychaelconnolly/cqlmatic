@@ -658,7 +658,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             listings,
             TAG_STAGE,
             "record-kind facets over the full request window",
-            "up to ten literal-filtered rare-kind fieldsets over the full request window, when the field listing covered only the shorter sample window",
+            "up to ten rare-kind fieldsets over the full request window (including events without the chosen discriminator), when the field listing covered only the shorter sample window",
             "capped population fields: requested, newly discovered, then sampled",
             VALUE_SAMPLE_STAGE,
             VALUE_STAGE
@@ -694,7 +694,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     Ok(result)
 }
 const TAG_STAGE: &str = "tag batches of at most 20 tag namespace counts over the sample window, or the full window after a fieldset fallback";
-const VALUE_STAGE: &str = "bounded value samples requested by value_fields; a field with a complete kind facet of at most 25 values over the same window takes no search";
+const VALUE_STAGE: &str = "bounded value samples requested by value_fields; a field with complete kind evidence over the same window takes no search";
 const VALUE_SAMPLE_STAGE: &str = "one value-shape sample per source with an eligible measured data field: up to 10 events over the sample window, or the full window after a fieldset fallback, projected onto up to 20 measured fields; only structural hints are kept";
 fn census_probe(r: &DiscoverRequest) -> Result<Probe, Diagnostic> {
     probe(
@@ -954,8 +954,8 @@ fn kind_facets(
 enum ValueSource {
     /// A `value-facet` search of its own.
     Search(Probe),
-    /// Complete kind evidence over the same window with at most 25 rows, which holds exactly the
-    /// rows the value search returns: the rows, and the probe whose answer proves them.
+    /// Complete kind evidence over the same window, trimmed to its 25 most frequent positive
+    /// values: the rows, and the probe whose answer proves them.
     Kind {
         field: String,
         values: Vec<(String, u64)>,
@@ -995,28 +995,25 @@ fn value_sources(
             let Some(rows) = answered.get(&id(&proof)) else {
                 continue;
             };
-            Some((
-                kind_facet(rows, field, Some(KIND_FACET_LIMIT))?.values,
-                proof,
-            ))
+            let facet = kind_facet(rows, field, Some(KIND_FACET_LIMIT))?;
+            (!facet.truncated).then_some((facet.values, proof))
         };
         sources.push(match complete {
-            Some((mut values, proof)) if values.len() <= VALUE_FACET_LIMIT => {
+            Some((mut values, proof)) => {
+                values.retain(|(_, count)| *count > 0);
                 values.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+                values.truncate(VALUE_FACET_LIMIT);
                 ValueSource::Kind {
                     field: field.clone(),
                     values,
                     proof,
                 }
             }
-            _ => ValueSource::Search(probe(
+            None => ValueSource::Search(probe(
                 r,
                 s,
                 "value-facet",
-                &format!(
-                    "groupBy([{}], function=count(as=events), limit={VALUE_FACET_LIMIT}) | sort(events, order=desc, limit={VALUE_FACET_LIMIT})",
-                    quote(field)
-                ),
+                &facet_suffix(field, VALUE_FACET_LIMIT),
                 !full_window,
                 vec![],
                 Some(field.clone()),
@@ -1053,21 +1050,36 @@ impl KindFacet {
         json!({"field":self.field,"values":self.values.iter().map(|(value,_)|value).collect::<Vec<_>>(),"truncated":self.truncated})
     }
 }
-fn literal_filter(field: &str, value: &str) -> Result<String, Diagnostic> {
+fn lower_filter(predicate: Predicate, error: &str) -> Result<String, Diagnostic> {
     let query = plan::lower(&Plan {
         source: Scope::default(),
-        filters: vec![Predicate::Eq {
-            field: field.into(),
-            value: Scalar::Text(value.into()),
-        }],
+        filters: vec![predicate],
         steps: vec![],
     })?
     .render();
     let parsed = crate::language::parser::parse(&query).map_err(|e| e.diagnostic)?;
     if crate::language::validate::validate(&parsed, &query).status != Acceptance::Accepted {
-        return Err(fail("Facet value cannot be expressed as a CQL literal."));
+        return Err(fail(error));
     }
     Ok(query)
+}
+fn literal_filter(field: &str, value: &str) -> Result<String, Diagnostic> {
+    lower_filter(
+        Predicate::Eq {
+            field: field.into(),
+            value: Scalar::Text(value.into()),
+        },
+        "Facet value cannot be expressed as a CQL literal.",
+    )
+}
+fn missing_filter(field: &str) -> Result<String, Diagnostic> {
+    lower_filter(
+        Predicate::Exists {
+            field: field.into(),
+            present: false,
+        },
+        "Facet field cannot be expressed as an absence filter.",
+    )
 }
 fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindFacet, Diagnostic> {
     if limit.is_some_and(|limit| rows.len() > limit) || rows.len() >= 10_000 {
@@ -1117,6 +1129,19 @@ fn population_counts(
     }
     Ok(())
 }
+fn value_facet_rows(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
+    if rows.len() > VALUE_FACET_LIMIT {
+        return Err(fail("Value facet exceeded its result-row limit."));
+    }
+    let field = probe.field.as_deref().expect("value probe has a name");
+    for row in rows {
+        row.get(field)
+            .filter(|v| !v.is_array() && !v.is_object())
+            .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
+        number(row.get("events"))?;
+    }
+    Ok(())
+}
 pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
     match probe.kind.as_str() {
         "volume" | "volume-dataset" => base_measurement(&probe.kind, rows).map(|_| ()),
@@ -1131,6 +1156,7 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
         )
         .map(|_| ()),
         "population" => population_counts(probe, rows, &mut BTreeMap::new()),
+        "value-facet" => value_facet_rows(probe, rows),
         "value-sample" => sample_rows(probe, rows),
         _ => Ok(()),
     }
@@ -1565,28 +1591,65 @@ fn stratified_source(
     // A listing of the whole request window already names every field a kind-filtered listing
     // of that window can, so rare kinds are listed only beside a shorter sample listing.
     let listed = full_window || window(r, true)? == window(r, false)?;
-    if !listed
-        && let Some(facet) = record_kind_candidates(r)
-            .into_iter()
-            .filter_map(|field| facets.get(field))
-            .find(|facet| !facet.truncated && facet.values.len() > 1)
-    {
-        let mut values = facet
-            .values
+    if !listed {
+        let base = volume_probe(r, s)?;
+        let (volume, _) =
+            base_measurement(&base.kind, &answered[&probe_id(&r.environment.view, &base)])?;
+        let missing_of = |facet: &KindFacet| {
+            let covered = facet
+                .values
+                .iter()
+                .fold(0_u64, |acc, (_, count)| acc.saturating_add(*count));
+            volume.saturating_sub(covered)
+        };
+        let positive_values =
+            |facet: &KindFacet| facet.values.iter().filter(|(_, count)| *count > 0).count();
+        let candidates = record_kind_candidates(r);
+        let chosen = candidates
             .iter()
-            .filter(|(_, count)| (1..=RARE_KIND_EVENTS).contains(count))
-            .collect::<Vec<_>>();
-        values.sort_by(|(a, n), (b, m)| n.cmp(m).then_with(|| a.cmp(b)));
-        for (value, _) in values.into_iter().take(RARE_KIND_LIMIT) {
-            rare_probes.push(probe(
-                r,
-                s,
-                "kind-fieldset",
-                &format!("{} | fieldset()", literal_filter(&facet.field, value)?),
-                false,
-                vec![],
-                Some(facet.field.clone()),
-            )?);
+            .filter_map(|field| facets.get(*field))
+            .find(|facet| !facet.truncated && positive_values(facet) > 1)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter_map(|field| facets.get(*field))
+                    .find(|facet| {
+                        !facet.truncated && positive_values(facet) == 1 && missing_of(facet) > 0
+                    })
+            });
+        if let Some(facet) = chosen {
+            let include_missing = (1..=RARE_KIND_EVENTS).contains(&missing_of(facet));
+            if include_missing {
+                rare_probes.push(probe(
+                    r,
+                    s,
+                    "kind-fieldset",
+                    &format!("{} | fieldset()", missing_filter(&facet.field)?),
+                    false,
+                    vec![],
+                    Some(facet.field.clone()),
+                )?);
+            }
+            let mut values = facet
+                .values
+                .iter()
+                .filter(|(_, count)| (1..=RARE_KIND_EVENTS).contains(count))
+                .collect::<Vec<_>>();
+            values.sort_by(|(a, n), (b, m)| n.cmp(m).then_with(|| a.cmp(b)));
+            for (value, _) in values
+                .into_iter()
+                .take(RARE_KIND_LIMIT - usize::from(include_missing))
+            {
+                rare_probes.push(probe(
+                    r,
+                    s,
+                    "kind-fieldset",
+                    &format!("{} | fieldset()", literal_filter(&facet.field, value)?),
+                    false,
+                    vec![],
+                    Some(facet.field.clone()),
+                )?);
+            }
         }
     }
     let pending = unanswered(r, &rare_probes, answered);
@@ -1756,11 +1819,12 @@ fn searches_with(
 /// The cheapest and the most expensive successful path of one source with events. Every branch
 /// is counted on one path: a fieldset fallback puts every field on the full window, a facet is
 /// counted only when a successful run can issue it, and rare-kind listings only when a
-/// discriminator can legally hold several values and, in the current graph, the sample listing
+/// discriminator can legally hold several strata and, in the current graph, the sample listing
 /// is shorter than the request window. A path whose selected fields include an eligible data
-/// field also takes its value sample, except in the sampleless graph. The most expensive path
-/// searches every requested value field; the cheapest current path does not search one that the
-/// base measurement answers over the same window.
+/// field also takes its value sample, except in the sampleless graph. In the current graph, a
+/// same-window path never searches `#event.dataset` as a value field because the base dataset
+/// listing always answers it; the cheapest current path also skips a literal `#type` value
+/// search over the same window.
 fn live_source_searches(
     r: &DiscoverRequest,
     s: &Scope,
@@ -1806,7 +1870,16 @@ fn live_source_searches(
         _ => true,
     };
     // Requested value fields the base measurement answers when the value sample covers the
-    // request window: the dataset listing, and the single type of a literal type selector.
+    // request window: the dataset listing at any size, and the single type of a literal type
+    // selector when measured.
+    let dataset_values = if current {
+        r.value_fields
+            .iter()
+            .filter(|field| *field == "#event.dataset")
+            .count()
+    } else {
+        0
+    };
     let reusable = if current {
         r.value_fields
             .iter()
@@ -1819,8 +1892,9 @@ fn live_source_searches(
     };
     // Rare-kind listings on a path where the base listing covers the request window.
     let listed_rare = |rare: usize| if current { 0 } else { rare };
-    // The fixed searches of such a path at its cheapest.
+    // The fixed searches of a same-window path: at its cheapest, and with `#event.dataset` reused.
     let reused = fixed - reusable;
+    let same_window_fixed = fixed - dataset_values;
     let (fewest, most) = match selection {
         // The listing decides the fields: one non-kind tag listed alone costs nothing more.
         None => {
@@ -1854,7 +1928,8 @@ fn live_source_searches(
                         .map(|m_t| {
                             let plain_slots = cap - m_t - usize::from(reserve && !eligible_facet);
                             let m_p = mandatory_plain.min(plain_slots);
-                            usize::from(split)
+                            same_window_fixed
+                                + usize::from(split)
                                 + optional_facets
                                 + m_t
                                 + m_p
@@ -1884,7 +1959,8 @@ fn live_source_searches(
                                 .into_iter()
                                 .flatten()
                                 .map(move |(plain_slots, tag_slots)| {
-                                    optional_facets
+                                    fixed
+                                        + optional_facets
                                         + mandatory_plain.min(plain_slots)
                                         + mandatory_tagged.min(tag_slots)
                                         + rare
@@ -1895,14 +1971,16 @@ fn live_source_searches(
                         .max()
                 };
                 let most = |reserve: bool| same_window(reserve).max(split_direct(reserve));
-                let without = most(false).unwrap_or(0);
+                let without = most(false).unwrap_or(same_window_fixed);
                 match most(true).filter(|_| value_sample) {
                     Some(with) => without.max(with + 1),
                     None => without,
                 }
             } else {
                 // A busy listing can include an eligible data field.
-                usize::from(split)
+                let path_fixed =
+                    (same_window_fixed + usize::from(split)).max(if split { fixed } else { 0 });
+                path_fixed
                     + facets.len()
                     + chunks(MAX_FIELDS_PER_SOURCE)
                     + usize::from(value_sample)
@@ -1910,7 +1988,7 @@ fn live_source_searches(
             // Over a split window only a fallback, at the cost of its listing, covers the
             // request window.
             let fewest = if split { fixed.min(reused + 1) } else { reused };
-            (fewest, fixed + most)
+            (fewest, most)
         }
         Some(selected) => {
             let (sel_tags, sel_plain): (Vec<&String>, Vec<&String>) = selected
@@ -1946,7 +2024,8 @@ fn live_source_searches(
                 }
             };
             let same_window_low = usize::from(split) + chunks(sel_plain.len());
-            let same_window_high = usize::from(split)
+            let same_window_high = same_window_fixed
+                + usize::from(split)
                 + legal_tagged_facets
                 + unsel_plain_facets
                 + sel_plain_facets
@@ -1962,7 +2041,8 @@ fn live_source_searches(
                 let split_high = (0..=sel_plain.len())
                     .map(|listed| {
                         let listed_pf = listed.min(sel_plain_facets);
-                        legal_tagged_facets
+                        fixed
+                            + legal_tagged_facets
                             + unsel_plain_facets
                             + listed_pf
                             + rare_for(listed_pf)
@@ -1970,7 +2050,7 @@ fn live_source_searches(
                             + chunks(sel_plain.len() - listed + sel_tags.len())
                     })
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(fixed);
                 // A listed kind candidate takes its facet; left unlisted it is counted over the
                 // full window instead. A capped run's dataset facet and a Full one with a short
                 // dataset listing come from the base measurement.
@@ -2000,7 +2080,7 @@ fn live_source_searches(
             } else {
                 (reused + same_window_low, same_window_high)
             };
-            (fewest + sample, fixed + most + sample)
+            (fewest + sample, most + sample)
         }
     };
     Ok((fewest, most))

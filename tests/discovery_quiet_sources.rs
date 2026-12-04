@@ -242,7 +242,7 @@ impl World {
                 row[format!("c{index}")] = json!(10);
             }
             ("population", json!([row]))
-        } else if query.contains("limit=25) | sort(events, order=desc, limit=25)") {
+        } else if query.contains("limit=max) | sort(events, order=desc, limit=25)") {
             let field = query
                 .split("groupBy([")
                 .nth(1)

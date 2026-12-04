@@ -756,7 +756,8 @@ fn cap_and_tags() {
         .iter()
         .filter(|probe| probe.kind == "kind-fieldset")
         .collect::<Vec<_>>();
-    assert_eq!(rare.len(), 2);
+    assert_eq!(rare.len(), 3);
+    assert!(rare[0].query.contains("#requested.kind != \"*\""));
     assert!(
         rare.iter()
             .all(|probe| probe.query.contains("#requested.kind"))
