@@ -490,8 +490,17 @@ fn generation_jsonl_and_failed_output_do_not_acknowledge_inventory_work() {
             vec!["generate", "--request", request.to_str().unwrap(), "--json"],
             vec!["check", "#repo=output-failure | count()", "--json"],
         ] {
-            let (reader, writer) = std::io::pipe().unwrap();
-            drop(reader);
+            let writer = {
+                use std::io::Write;
+                (0..32)
+                    .find_map(|_| {
+                        let (reader, mut writer) = std::io::pipe().unwrap();
+                        drop(reader);
+                        matches!(writer.write(b"x"), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+                            .then_some(writer)
+                    })
+                    .expect("could not obtain a closed pipe writer")
+            };
             let failed = dir
                 .binary()
                 .args(args)

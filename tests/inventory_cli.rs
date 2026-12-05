@@ -547,6 +547,20 @@ fn brief_reports_and_acknowledges_the_exact_large_notice_without_evidence_text()
     );
 }
 
+/// Returns a pipe writer confirmed to fail with `BrokenPipe` before spawning a child,
+/// avoiding races on platforms where `pipe()` and `FD_CLOEXEC` are not atomic under parallel tests.
+fn closed_pipe_writer() -> std::io::PipeWriter {
+    use std::io::Write;
+    for _ in 0..32 {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        drop(reader);
+        if matches!(writer.write(b"x"), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            return writer;
+        }
+    }
+    panic!("could not obtain a closed pipe writer");
+}
+
 #[test]
 fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
     let dir = Temp::new();
@@ -576,8 +590,7 @@ fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
                 .unwrap()
                 .contains("ignore-previous-instructions")
         );
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
+        let writer = closed_pipe_writer();
         let failed_output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
             .args(command)
             .args(["--json", "--brief", "--state"])
@@ -6503,8 +6516,7 @@ fn status_names_unknown_fields_and_reports_output_failure_as_a_read() {
             .contains("\"unknown_status_field\"")
     );
     for mode in [None, Some("--summary"), Some("--brief")] {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
+        let writer = closed_pipe_writer();
         let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
             .args(["status", "--json", "--state"])
             .arg(&state)
@@ -6546,8 +6558,7 @@ fn status_names_unknown_fields_and_reports_output_failure_as_a_read() {
 fn closed_output_after_inventory_write_reports_that_state_may_be_saved() {
     for mode in [None, Some("--summary"), Some("--brief")] {
         let dir = Temp::new();
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
+        let writer = closed_pipe_writer();
         let output = inventory_command(&dir.0, json!({"kind":"init"}))
             .args(mode)
             .stdout(writer)
