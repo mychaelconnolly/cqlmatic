@@ -1,2 +1,0 @@
-- Discovery kind and value facets now use `count(as=_count)` when grouping a field literally named `events`, avoiding a column-name collision with `count(as=events)`.
-- On Windows, upgrading, checking, or removing earlier `cmd.exe` Codex hooks from a different executable path now also recognizes installer-generated single-executable commands whose old path contained `!`.

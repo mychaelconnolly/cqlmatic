@@ -1,7 +1,7 @@
 use super::*;
 
 const RELEASED_WRITER_KNOWLEDGE_REVISION: &str =
-    "b71fce37fea7286d253252ca224899b70ad35ba0ed84e8a2b2d986a0ad46284a";
+    "7b539e4d1a9e535c1dfa4cd1a6d9996696761647a97607f978d0011c1586ee14";
 
 const RELEASE_PHASES: [&str; 5] = [
     "activated",
