@@ -102,7 +102,7 @@ Explicit session authorization remains valid; do not ask again for an approved a
 
 ## Code review rules
 
-Review the complete change with its callers, public contracts and regressions. Resolve blocking findings, rerun affected checks, and request re-review when behavior changes. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/RELEASING.md](docs/RELEASING.md) for development and release checks.
+Review the complete change with its callers, public contracts and regressions. Resolve blocking findings, rerun affected checks, and request re-review when behavior changes. Resolve every real attention item discovered during testing, verification, or review as part of the current work rather than deferring it as future work, and wait for in-flight verification checks to settle before reporting work complete; when blocked by an environment or access limit, report the blocker and keep the item open rather than closing and deferring it. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/RELEASING.md](docs/RELEASING.md) for development and release checks.
 
 During review, flag query construction bypassing typed lowering, undocumented changes to missing/matching/accuracy/source semantics, promoted grounding claims, and network/storage changes weakening identity binding, budgets, protected-file validation, atomic replacement or cleanup. Require a concrete counterexample and the smallest safe fix.
 

@@ -707,22 +707,32 @@ impl Source {
         self
     }
     fn facet(mut self, field: &str, values: &[(&str, u64)]) -> Self {
+        let count_field = if field == "events" {
+            "_count"
+        } else {
+            "events"
+        };
         self.facets.insert(
             field.into(),
             values
                 .iter()
-                .map(|(value, events)| json!({field:value,"events":events}))
+                .map(|(value, count)| json!({field:value, count_field:count}))
                 .collect(),
         );
         self
     }
     /// The answer to a value search of `field`.
     fn values(mut self, field: &str, values: &[(&str, u64)]) -> Self {
+        let count_field = if field == "events" {
+            "_count"
+        } else {
+            "events"
+        };
         self.values.insert(
             field.into(),
             values
                 .iter()
-                .map(|(value, events)| json!({field:value,"events":events}))
+                .map(|(value, count)| json!({field:value, count_field:count}))
                 .collect(),
         );
         self
@@ -2420,4 +2430,55 @@ fn unbuildable_tag_query_is_refused_by_offline_plan_and_read_only_admission() {
     let error = refused_with(&dir, &action, &[]);
     assert!(!error["message"].as_str().unwrap().is_empty(), "{error}");
     before.check(&dir, &sibling, "oversized tag query");
+}
+
+#[test]
+fn field_named_events_uses_non_colliding_count_alias_for_facets() {
+    let source = Source::live(&["events", "user"])
+        .a(&[("events", 100), ("user", 100)])
+        .w(&[("events", 100), ("user", 100)])
+        .facet("events", &[("alpha", 12), ("beta", 5)])
+        .values("events", &[("alpha", 12), ("beta", 5)]);
+
+    // Searched value-facet on a field named `events` emits count(as=_count) and records its values.
+    let value_only = short(request(&["synthetic"], json!({"value_fields": ["events"]})));
+    let (probes, pack, report) = witness(&value_only, &World::of(&[("synthetic", source.clone())]));
+    let value_probe = probes.iter().find(|p| p.kind == "value-facet").unwrap();
+    assert!(
+        value_probe
+            .query
+            .contains("groupBy([\"events\"], function=count(as=_count), limit=max) | sort(_count, order=desc, limit=25)"),
+        "{}",
+        value_probe.query
+    );
+    let kept: Vec<&str> = sampled(&pack, &report, "events")
+        .into_iter()
+        .map(|(value, _)| value.as_str().unwrap())
+        .collect();
+    assert_eq!(kept, ["alpha", "beta"]);
+
+    // Kind-reused facet on a field named `events` emits count(as=_count) on record-kind-facet and
+    // reuses it for value_fields without a second search.
+    let kind_and_value = short(request(
+        &["synthetic"],
+        json!({"kind_fields": ["events"], "value_fields": ["events"]}),
+    ));
+    let (probes, pack, report) = witness(&kind_and_value, &World::of(&[("synthetic", source)]));
+    assert_eq!(count(&probes, "value-facet"), 0);
+    let kind_probe = probes
+        .iter()
+        .find(|p| p.kind == "record-kind-facet" && p.field.as_deref() == Some("events"))
+        .unwrap();
+    assert!(
+        kind_probe
+            .query
+            .contains("groupBy([\"events\"], function=count(as=_count), limit=max) | sort(_count, order=desc, limit=50)"),
+        "{}",
+        kind_probe.query
+    );
+    let kept: Vec<&str> = sampled(&pack, &report, "events")
+        .into_iter()
+        .map(|(value, _)| value.as_str().unwrap())
+        .collect();
+    assert_eq!(kept, ["alpha", "beta"]);
 }

@@ -1265,7 +1265,43 @@ fn owns_legacy(launch: &Launch, old: &[&str]) -> bool {
             return true;
         }
     }
-    launch.program(command).is_some()
+    launch.program(command).is_some() || legacy_cmd_cqlmatic_executable(launch, command)
+}
+
+/// Earlier Windows `cmd.exe` installers wrote a single double-quoted absolute executable path
+/// ending in `cqlmatic.exe` that could contain `!` (which `literal_words` rejects for general
+/// `cmd.exe` launchers). Recognize only that exact form when upgrading or removing from another
+/// path so relative or `.cmd` wrappers stay manual.
+fn legacy_cmd_cqlmatic_executable(launch: &Launch, command: &str) -> bool {
+    if !matches!(launch.shell, Shell::Cmd) {
+        return false;
+    }
+    let direct = launch.unwrap(command);
+    let Some(prefix) = launch.prefix(&direct) else {
+        return false;
+    };
+    let Some(program) = prefix.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    !program.contains(['"', '%'])
+        && launch.shell.quote(program) == prefix
+        && is_windows_absolute_cqlmatic_exe(program)
+}
+
+fn is_windows_absolute_cqlmatic_exe(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = path
+        .strip_prefix(r"\\")
+        .is_some_and(|rest| !rest.starts_with('\\') && rest.contains('\\'));
+    (drive || unc)
+        && path
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cqlmatic.exe"))
 }
 
 fn is_powershell_quote(c: char) -> bool {
@@ -2730,91 +2766,148 @@ mod tests {
             program: Some(r#""C:\Tools\cqlmatic.exe""#.into()),
             ..new_args.clone()
         };
-        let old_cmd = Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap());
-        let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
-        let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
-        let old_settings = json!({
-            "hooks": {
-                POST_TOOL_USE: [matcher_hook(&capture_matcher, &old_cmd, true)],
-                GUARD_EVENT: [{
-                    "matcher": guard_matcher,
-                    "hooks": [{"type": "command", "command": old_cmd, "timeout": 5}]
-                }]
-            }
-        });
-        fs::write(&settings_path, old_settings.to_string()).unwrap();
+        let old_bang_args = CaptureArgs {
+            program: Some(r#""C:\Tools!\cqlmatic.exe""#.into()),
+            ..new_args.clone()
+        };
+        let old_unc_bang_args = CaptureArgs {
+            program: Some(r#""\\fileserver\tools!\cqlmatic.exe""#.into()),
+            ..new_args.clone()
+        };
+        for old_args in [old_args, old_bang_args, old_unc_bang_args] {
+            let old_cmd = Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap());
+            let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
+            let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
+            let old_settings = json!({
+                "hooks": {
+                    POST_TOOL_USE: [matcher_hook(&capture_matcher, &old_cmd, true)],
+                    GUARD_EVENT: [{
+                        "matcher": guard_matcher,
+                        "hooks": [{"type": "command", "command": old_cmd, "timeout": 5}]
+                    }]
+                }
+            });
+            fs::write(&settings_path, old_settings.to_string()).unwrap();
 
-        assert!(matches!(
-            registered_guard(
-                &settings_path,
+            assert!(matches!(
+                registered_guard(
+                    &settings_path,
+                    &launches,
+                    Some(&legacy),
+                    &ps_installed,
+                    &guard_matcher,
+                    false,
+                ),
+                Err(Health::Unusable)
+            ));
+
+            let managed = |wanted: bool| {
+                vec![
+                    Managed {
+                        name: "capture",
+                        event: POST_TOOL_USE,
+                        entry: matcher_hook(&capture_matcher, &ps_installed, true),
+                        previous_matcher: Some(guard_matcher.clone()),
+                        wanted,
+                    },
+                    Managed {
+                        name: "guard",
+                        event: GUARD_EVENT,
+                        entry: json!({
+                            "matcher": guard_matcher,
+                            "hooks": [{"type": "command", "command": ps_installed, "timeout": GUARD_TIMEOUT_SECONDS}]
+                        }),
+                        previous_matcher: None,
+                        wanted,
+                    },
+                ]
+            };
+
+            let upgraded = edit(
+                old_settings.to_string().as_bytes(),
+                &managed(true),
                 &launches,
                 Some(&legacy),
-                &ps_installed,
-                &guard_matcher,
-                false,
-            ),
-            Err(Health::Unusable)
-        ));
+            )
+            .unwrap();
+            assert!(upgraded.statuses == [Status::Added, Status::Added]);
+            let Edit::Write(bytes) = upgraded.edit else {
+                panic!("Expected legacy cmd.exe entries to upgrade");
+            };
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                saved["hooks"][POST_TOOL_USE][0]["hooks"][0]["command"],
+                ps_installed
+            );
+            assert_eq!(
+                saved["hooks"][GUARD_EVENT][0]["hooks"][0]["command"],
+                ps_installed
+            );
+            assert_eq!(saved["hooks"][POST_TOOL_USE].as_array().unwrap().len(), 1);
+            assert_eq!(saved["hooks"][GUARD_EVENT].as_array().unwrap().len(), 1);
 
-        let managed = |wanted: bool| {
-            vec![
-                Managed {
-                    name: "capture",
-                    event: POST_TOOL_USE,
-                    entry: matcher_hook(&capture_matcher, &ps_installed, true),
-                    previous_matcher: Some(guard_matcher.clone()),
-                    wanted,
-                },
-                Managed {
-                    name: "guard",
-                    event: GUARD_EVENT,
-                    entry: json!({
-                        "matcher": guard_matcher,
-                        "hooks": [{"type": "command", "command": ps_installed, "timeout": GUARD_TIMEOUT_SECONDS}]
-                    }),
-                    previous_matcher: None,
-                    wanted,
-                },
-            ]
-        };
+            let removed = edit(
+                old_settings.to_string().as_bytes(),
+                &managed(false),
+                &launches,
+                Some(&legacy),
+            )
+            .unwrap();
+            assert!(removed.statuses == [Status::Removed, Status::Removed]);
+            let Edit::Write(bytes) = removed.edit else {
+                panic!("Expected legacy cmd.exe entries to be removed");
+            };
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["hooks"][POST_TOOL_USE], json!([]));
+            assert_eq!(saved["hooks"][GUARD_EVENT], json!([]));
+        }
 
-        let upgraded = edit(
-            old_settings.to_string().as_bytes(),
-            &managed(true),
+        // Custom wrappers and relative or .cmd launchers with '!' are not misclassified as an
+        // installer-generated executable: removal preserves them and reports Manual.
+        let wrapper_cmd = format!(
+            r#""C:\Tools!\wrapper.cmd" & "C:\Tools!\cqlmatic.exe"{} 2>nul & exit 0"#,
+            legacy.arguments
+        );
+        assert!(!owns_legacy(&legacy, &[wrapper_cmd.as_str()]));
+        let non_cqlmatic_cmd = format!(
+            r#""C:\Tools!\other.exe"{} 2>nul & exit 0"#,
+            legacy.arguments
+        );
+        assert!(!owns_legacy(&legacy, &[non_cqlmatic_cmd.as_str()]));
+        let relative_cmd_wrapper = format!(
+            r#"".\tools!\cqlmatic.cmd"{} 2>nul & exit 0"#,
+            legacy.arguments
+        );
+        assert!(!owns_legacy(&legacy, &[relative_cmd_wrapper.as_str()]));
+        let relative_settings = json!({
+            "hooks": {
+                POST_TOOL_USE: [matcher_hook(
+                    &format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$"),
+                    &relative_cmd_wrapper,
+                    true,
+                )]
+            }
+        });
+        let removal_plan = edit(
+            relative_settings.to_string().as_bytes(),
+            &[Managed {
+                name: "capture",
+                event: POST_TOOL_USE,
+                entry: matcher_hook(
+                    &format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$"),
+                    &ps_installed,
+                    true,
+                ),
+                previous_matcher: None,
+                wanted: false,
+            }],
             &launches,
             Some(&legacy),
         )
         .unwrap();
-        assert!(upgraded.statuses == [Status::Added, Status::Added]);
-        let Edit::Write(bytes) = upgraded.edit else {
-            panic!("Expected legacy cmd.exe entries to upgrade");
-        };
-        let saved: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            saved["hooks"][POST_TOOL_USE][0]["hooks"][0]["command"],
-            ps_installed
-        );
-        assert_eq!(
-            saved["hooks"][GUARD_EVENT][0]["hooks"][0]["command"],
-            ps_installed
-        );
-        assert_eq!(saved["hooks"][POST_TOOL_USE].as_array().unwrap().len(), 1);
-        assert_eq!(saved["hooks"][GUARD_EVENT].as_array().unwrap().len(), 1);
-
-        let removed = edit(
-            old_settings.to_string().as_bytes(),
-            &managed(false),
-            &launches,
-            Some(&legacy),
-        )
-        .unwrap();
-        assert!(removed.statuses == [Status::Removed, Status::Removed]);
-        let Edit::Write(bytes) = removed.edit else {
-            panic!("Expected legacy cmd.exe entries to be removed");
-        };
-        let saved: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(saved["hooks"][POST_TOOL_USE], json!([]));
-        assert_eq!(saved["hooks"][GUARD_EVENT], json!([]));
+        assert!(removal_plan.statuses == [Status::Manual]);
+        assert!(matches!(removal_plan.edit, Edit::Unchanged));
+        assert!(!removal_plan.others.is_empty());
     }
 
     #[cfg(unix)]

@@ -562,9 +562,19 @@ fn checked_query(query: String) -> Result<String, Diagnostic> {
 fn scoped_query(s: &Scope, suffix: &str) -> Result<String, Diagnostic> {
     checked_query(format!("{} | {suffix}", scope(s)?))
 }
+/// Output column name for facet counts. Uses `_count` when grouping by a field literally named
+/// `events` so the count alias does not collide with the grouped field.
+fn facet_count_field(field: &str) -> &'static str {
+    if field == "events" {
+        "_count"
+    } else {
+        "events"
+    }
+}
 fn facet_suffix(field: &str, limit: usize) -> String {
+    let count = facet_count_field(field);
     format!(
-        "groupBy([{}], function=count(as=events), limit=max) | sort(events, order=desc, limit={limit})",
+        "groupBy([{}], function=count(as={count}), limit=max) | sort({count}, order=desc, limit={limit})",
         quote(field)
     )
 }
@@ -1087,8 +1097,9 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
     }
     let mut values = Vec::new();
     let mut seen = BTreeSet::new();
+    let count_field = facet_count_field(field);
     for row in rows {
-        let count = number(row.get("events"))?;
+        let count = number(row.get(count_field))?;
         let value = row
             .get(field)
             .and_then(Value::as_str)
@@ -1134,11 +1145,12 @@ fn value_facet_rows(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
         return Err(fail("Value facet exceeded its result-row limit."));
     }
     let field = probe.field.as_deref().expect("value probe has a name");
+    let count_field = facet_count_field(field);
     for row in rows {
         row.get(field)
             .filter(|v| !v.is_array() && !v.is_object())
             .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
-        number(row.get("events"))?;
+        number(row.get(count_field))?;
     }
     Ok(())
 }
@@ -2760,9 +2772,10 @@ impl<B: SearchBackend> Run<'_, B> {
                         values,
                         proof,
                     } => {
+                        let count_field = facet_count_field(&field);
                         let rows = values
                             .into_iter()
-                            .map(|(value, events)| json!({field.as_str():value,"events":events}))
+                            .map(|(value, count)| json!({field.as_str():value, count_field:count}))
                             .collect();
                         let capture = self
                             .report
@@ -2786,6 +2799,7 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 let proof = self.provenance(capture);
                 let pid = proof["id"].clone();
+                let count_field = facet_count_field(&f);
                 let mut tags = vec![];
                 let mut recorded = false;
                 for row in rows {
@@ -2793,7 +2807,7 @@ impl<B: SearchBackend> Run<'_, B> {
                         .get(&f)
                         .filter(|v| !v.is_array() && !v.is_object())
                         .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
-                    if number(row.get("events"))? == 0 {
+                    if number(row.get(count_field))? == 0 {
                         continue;
                     }
                     if let Some(tag) = crate::value_shapes::classify(value) {
@@ -3205,5 +3219,82 @@ mod tests {
         );
         assert!(base_measurement("volume", &[json!({"total":"3"})]).is_err());
         assert!(base_measurement("dataset-facet", &[json!({"events":"3"})]).is_err());
+    }
+    #[test]
+    fn value_facet_validation_and_events_field_alias() {
+        assert_eq!(
+            facet_suffix("user", 25),
+            "groupBy([\"user\"], function=count(as=events), limit=max) | sort(events, order=desc, limit=25)"
+        );
+        assert_eq!(
+            facet_suffix("_count", 25),
+            "groupBy([\"_count\"], function=count(as=events), limit=max) | sort(events, order=desc, limit=25)"
+        );
+        assert_eq!(
+            facet_suffix("events", 25),
+            "groupBy([\"events\"], function=count(as=_count), limit=max) | sort(_count, order=desc, limit=25)"
+        );
+
+        let value_probe = |field: &str| Probe {
+            kind: "value-facet".into(),
+            source: Scope {
+                repo: Some("synthetic".into()),
+                ..Scope::default()
+            },
+            query: format!("#repo = \"synthetic\" | {}", facet_suffix(field, 25)),
+            start: "2026-01-01T00:00:00Z".into(),
+            end: "2026-01-01T00:15:00Z".into(),
+            fields: vec![],
+            field: Some(field.into()),
+        };
+
+        let user_probe = value_probe("user");
+        let twenty_five: Vec<Value> = (0..25)
+            .map(|i| json!({"user": format!("u{i}"), "events": i + 1}))
+            .collect();
+        assert!(value_facet_rows(&user_probe, &twenty_five).is_ok());
+        let mut twenty_six = twenty_five;
+        twenty_six.push(json!({"user": "u25", "events": 26}));
+        assert!(value_facet_rows(&user_probe, &twenty_six).is_err());
+
+        for malformed in [
+            vec![json!({"events": 3})],
+            vec![json!({"user": ["a"], "events": 3})],
+            vec![json!({"user": {"nested": 1}, "events": 3})],
+            vec![json!({"user": "alice"})],
+            vec![json!({"user": "alice", "events": "not-a-number"})],
+            vec![json!("not-an-object")],
+        ] {
+            assert!(
+                value_facet_rows(&user_probe, &malformed).is_err(),
+                "{malformed:?}"
+            );
+        }
+
+        let events_probe = value_probe("events");
+        assert!(
+            value_facet_rows(
+                &events_probe,
+                &[
+                    json!({"events": "alpha", "_count": "2"}),
+                    json!({"events": "beta", "_count": 1}),
+                ],
+            )
+            .is_ok()
+        );
+        assert!(value_facet_rows(&events_probe, &[json!({"events": "alpha"})]).is_err());
+        let parsed_kind = kind_facet(
+            &[
+                json!({"events": "alpha", "_count": "2"}),
+                json!({"events": "beta", "_count": "1"}),
+            ],
+            "events",
+            Some(KIND_FACET_LIMIT),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_kind.values,
+            vec![("alpha".into(), 2), ("beta".into(), 1)]
+        );
     }
 }
