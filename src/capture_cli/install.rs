@@ -1268,9 +1268,10 @@ fn owns_legacy(launch: &Launch, old: &[&str]) -> bool {
     launch.program(command).is_some() || legacy_cmd_cqlmatic_executable(launch, command)
 }
 
-/// Earlier Windows `cmd.exe` installers wrote a single double-quoted executable path that could
-/// contain `!` (which `literal_words` rejects for general `cmd.exe` launchers). Recognize that
-/// exact single-executable form when upgrading or removing from another path.
+/// Earlier Windows `cmd.exe` installers wrote a single double-quoted absolute executable path
+/// ending in `cqlmatic.exe` that could contain `!` (which `literal_words` rejects for general
+/// `cmd.exe` launchers). Recognize only that exact form when upgrading or removing from another
+/// path so relative or `.cmd` wrappers stay manual.
 fn legacy_cmd_cqlmatic_executable(launch: &Launch, command: &str) -> bool {
     if !matches!(launch.shell, Shell::Cmd) {
         return false;
@@ -1284,7 +1285,23 @@ fn legacy_cmd_cqlmatic_executable(launch: &Launch, command: &str) -> bool {
     };
     !program.contains(['"', '%'])
         && launch.shell.quote(program) == prefix
-        && cqlmatic_program(Shell::Cmd, &[program.to_owned()])
+        && is_windows_absolute_cqlmatic_exe(program)
+}
+
+fn is_windows_absolute_cqlmatic_exe(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = path
+        .strip_prefix(r"\\")
+        .is_some_and(|rest| !rest.starts_with('\\') && rest.contains('\\'));
+    (drive || unc)
+        && path
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cqlmatic.exe"))
 }
 
 fn is_powershell_quote(c: char) -> bool {
@@ -2753,7 +2770,11 @@ mod tests {
             program: Some(r#""C:\Tools!\cqlmatic.exe""#.into()),
             ..new_args.clone()
         };
-        for old_args in [old_args, old_bang_args] {
+        let old_unc_bang_args = CaptureArgs {
+            program: Some(r#""\\fileserver\tools!\cqlmatic.exe""#.into()),
+            ..new_args.clone()
+        };
+        for old_args in [old_args, old_bang_args, old_unc_bang_args] {
             let old_cmd = Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap());
             let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
             let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
@@ -2841,7 +2862,8 @@ mod tests {
             assert_eq!(saved["hooks"][GUARD_EVENT], json!([]));
         }
 
-        // A custom wrapper with '!' is not misclassified as an installer-generated executable.
+        // Custom wrappers and relative or .cmd launchers with '!' are not misclassified as an
+        // installer-generated executable: removal preserves them and reports Manual.
         let wrapper_cmd = format!(
             r#""C:\Tools!\wrapper.cmd" & "C:\Tools!\cqlmatic.exe"{} 2>nul & exit 0"#,
             legacy.arguments
@@ -2852,6 +2874,40 @@ mod tests {
             legacy.arguments
         );
         assert!(!owns_legacy(&legacy, &[non_cqlmatic_cmd.as_str()]));
+        let relative_cmd_wrapper = format!(
+            r#"".\tools!\cqlmatic.cmd"{} 2>nul & exit 0"#,
+            legacy.arguments
+        );
+        assert!(!owns_legacy(&legacy, &[relative_cmd_wrapper.as_str()]));
+        let relative_settings = json!({
+            "hooks": {
+                POST_TOOL_USE: [matcher_hook(
+                    &format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$"),
+                    &relative_cmd_wrapper,
+                    true,
+                )]
+            }
+        });
+        let removal_plan = edit(
+            relative_settings.to_string().as_bytes(),
+            &[Managed {
+                name: "capture",
+                event: POST_TOOL_USE,
+                entry: matcher_hook(
+                    &format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$"),
+                    &ps_installed,
+                    true,
+                ),
+                previous_matcher: None,
+                wanted: false,
+            }],
+            &launches,
+            Some(&legacy),
+        )
+        .unwrap();
+        assert!(removal_plan.statuses == [Status::Manual]);
+        assert!(matches!(removal_plan.edit, Edit::Unchanged));
+        assert!(!removal_plan.others.is_empty());
     }
 
     #[cfg(unix)]
