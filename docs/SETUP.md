@@ -1,6 +1,6 @@
 # Setup and authentication
 
-With a [supported, patched Node.js release](../README.md#try-v0115) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.15 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
+With a [supported, patched Node.js release](../README.md#try-v0116) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.16 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
 Run `npx` in a foreground terminal. For unattended process supervision, use the native executable directly: npm can add stderr notices, and cancellation directed only at its parent PID may not reach the command. See [input and output rules](../USAGE.md#input-and-output-rules).
 
@@ -12,14 +12,14 @@ Native setup covers **Codex CLI**, **VS Code Local**, **Claude Code**, **GitHub 
 
 ## Install on Windows
 
-Download `cqlmatic-v0.1.15-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.15 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.15). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
+Download `cqlmatic-v0.1.16-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.16 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.16). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
 
-Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.15`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.15` directory contains `cqlmatic.exe`, guides, examples and licenses.
+Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.16`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.16` directory contains `cqlmatic.exe`, guides, examples and licenses.
 
 Run the extracted executable directly:
 
 ```powershell
-$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.15/cqlmatic-v0.1.15/cqlmatic.exe'
+$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.16/cqlmatic-v0.1.16/cqlmatic.exe'
 & $Cqlmatic --version
 & $Cqlmatic --help
 & $Cqlmatic setup
@@ -226,11 +226,11 @@ The guard checks the call's `query_string` and tells the agent what check found.
 | --- | --- |
 | The query is `needs-fix` | The call is denied, with a reason that begins `CQLmatic check blocked this search:` and lists each unanswered blocking warning. Fix the query and search again, or, only when it is right as written, add `// cqlmatic accept CODE: reason` |
 | The query is `invalid` | A note that begins `CQLmatic check expects the search platform to reject this query, but did not block the search.` and lists check's errors, then its warnings |
-| Any other error or warning, such as a part of the query that check does not cover, or a `groupBy` without `limit` | A note that begins `CQLmatic check found the issues below and did not block this search. Wait for the tool result.` |
+| Any other error or warning, such as a part of the query that check does not cover, a `groupBy` without `limit`, or an informational `sort` or `table` without `limit` | A note that begins `CQLmatic check found the issues below and did not block this search. Wait for the tool result.` |
 | Only blocking warnings that the query accepted | A note that begins `CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result.` |
 | Only other informational notes, or nothing | Nothing |
 
-Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: MESSAGE` when check gives no position, without the query. Errors come first, then warnings, then the informational `CQL_GROUPBY_LIMIT` note for a `groupBy` without `limit`, whose documented default is 20,000 groups. When the query accepted blocking warnings with `// cqlmatic accept CODE: reason`, the first line after the heading is `- Accepted blocking warnings in this query: CODE, CODE. Verify each override is intentional.`, naming each accepted code once and leaving out the reasons. A note or a denial reason is kept within 200 lines and 8,000 characters. A longer note leaves out lines from the end, warnings before any error, keeps the accepted-codes line, and ends with `- and N more. Run cqlmatic check on the query to see all.`
+Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: MESSAGE` when check gives no position, without the query. Errors come first, then warnings, then the informational silent-cap notes (`CQL_GROUPBY_LIMIT` for a `groupBy` without `limit`, whose documented default is 20,000 groups, and `CQL_DEFAULT_ROW_LIMIT` for an informational `sort` or `table` without `limit`). When the query accepted blocking warnings with `// cqlmatic accept CODE: reason`, the first line after the heading is `- Accepted blocking warnings in this query: CODE, CODE. Verify each override is intentional.`, naming each accepted code once and leaving out the reasons. A note or a denial reason is kept within 200 lines and 8,000 characters. A longer note leaves out lines from the end, warnings before any error, keeps the accepted-codes line, and ends with `- and N more. Run cqlmatic check on the query to see all.`
 
 The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. Otherwise, or when the inventory cannot be read, it checks the query without a map, so map warnings drop out. It saves no query leads and writes no file.
 
