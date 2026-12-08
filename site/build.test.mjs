@@ -33,8 +33,8 @@ test('only exact source commits and approved, unique documentation routes are ac
   for (const invalid of [undefined, '', 'main', 'v0.1.3', 'a'.repeat(39), 'g'.repeat(40)]) assert.throws(() => requireCommit(invalid), /40-character/);
   assert.equal(requireCommit(COMMIT.toUpperCase()), COMMIT);
   assert.equal(requireCommit('0'.repeat(40)), '0'.repeat(40));
-  assert.equal(DOCUMENTS.length, 29);
-  assert.equal(documentRegistry().sources.size, 29);
+  assert.equal(DOCUMENTS.length, 30);
+  assert.equal(documentRegistry().sources.size, 30);
   assert.throws(() => documentRegistry([DOCUMENTS[0], DOCUMENTS[0]]), /Duplicate/);
   assert.throws(() => documentRegistry([{ source: 'site/UNLISTED.md', route: '/unlisted/' }]), /Unapproved/);
   assert.throws(() => documentRegistry([{ ...DOCUMENTS[0], route: '/changed/' }]), /Unapproved/);
@@ -68,7 +68,7 @@ test('build rebases Markdown and raw HTML, binds GitHub links, and creates deter
   const first = buildSite({ root, commit: COMMIT });
   const dist = join(root, 'site/dist');
   const project = readFileSync(join(dist, 'docs/project/index.html'), 'utf8');
-  assert.equal(first.documentationPages, 29);
+  assert.equal(first.documentationPages, 30);
   assert.match(project, /href="\/setup\/#setup"/);
   assert.match(project, /href="#project-background"/);
   assert.match(project, /src="\/assets\/agentworks-expert-builder-2026.png" width="300" height="300"/);
@@ -89,7 +89,7 @@ test('build rebases Markdown and raw HTML, binds GitHub links, and creates deter
   assert.equal((project.match(/data-theme-icon=/g) || []).length, 3);
   assert.ok(project.indexOf('<script src="/assets/theme.js">') < project.indexOf('<link rel="stylesheet"'));
   assert.doesNotMatch(project, /site\/public\/assets|Not an input/);
-  assert.deepEqual(JSON.parse(readFileSync(join(dist, 'BUILD.json'))), { source_commit: COMMIT, version: '0.1.16', documentation_pages: 29, hosts: HOSTS });
+  assert.deepEqual(JSON.parse(readFileSync(join(dist, 'BUILD.json'))), { source_commit: COMMIT, version: '0.1.16', documentation_pages: 30, hosts: HOSTS });
   assert.deepEqual(readFileSync(join(dist, 'docs/_headers')), readFileSync(join(root, 'site/public/_headers')));
   assert.ok(existsSync(join(dist, 'landing/_redirects')));
   assert.equal(existsSync(join(dist, 'docs/_redirects')), false);

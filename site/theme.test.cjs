@@ -145,8 +145,9 @@ test('opening award credit identifies the agent and keeps documentation discover
   assert.ok(html.indexOf('class="quick-start"') < html.indexOf('class="hero-benchmark"'));
   assert.ok(html.indexOf('class="hero-benchmark"') < html.indexOf('class="recognition"'));
   assert.ok(html.indexOf('class="recognition"') < html.indexOf('class="code-example"'));
-  assert.match(html, /src="\/assets\/cqlmatic-benchmark-dark\.png"/);
-  assert.match(html, /src="\/assets\/cqlmatic-benchmark-light\.png"/);
+  assert.match(html, /src="\/assets\/cqlmatic-benchmark-dark\.png" width="800" height="570"/);
+  assert.match(html, /src="\/assets\/cqlmatic-benchmark-light\.png" width="800" height="570"/);
+  assert.match(html, /href="https:\/\/docs\.cqlmatic\.dev\/benchmarks\/"/);
   assert.match(html, /href="https:\/\/docs\.cqlmatic\.dev\/"/);
   assert.match(readme, /^# CQLmatic\n/);
   const titlePosition = readme.indexOf('# CQLmatic');
@@ -155,6 +156,8 @@ test('opening award credit identifies the agent and keeps documentation discover
   assert.ok(titlePosition >= 0 && titlePosition < chartPosition && chartPosition < subtitlePosition);
   assert.match(readme, /srcset="site\/public\/assets\/cqlmatic-benchmark-dark\.png"/);
   assert.match(readme, /srcset="site\/public\/assets\/cqlmatic-benchmark-light\.png"/);
+  assert.match(readme, /src="site\/public\/assets\/cqlmatic-benchmark-dark\.png" width="800" alt="/);
+  assert.match(readme, /\[Benchmarks\]\(docs\/BENCHMARKS\.md\)/);
   const backgroundPosition = readme.indexOf("CQLmatic's query mechanics");
   const badgePosition = readme.indexOf('src="site/public/assets/agentworks-expert-builder-2026.png"');
   const enginePosition = readme.indexOf('The same engine powers');

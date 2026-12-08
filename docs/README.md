@@ -35,6 +35,7 @@ This manual describes **CQLmatic 0.1.16**, JSON contracts **v1**, and executable
 | [MCP companion](MCP-COMPANION.md) | Exact agent-relayed probes/results, state lifecycle, activation and recovery. |
 | [Result assessment](RESULT-ASSESSMENT.md) | Saved-result checks, caps, nulls, empty/zero, outcomes and limits. |
 | [Coverage](COVERAGE.md) | Implemented profile, assurance boundaries and exclusions. |
+| [Benchmarks](BENCHMARKS.md) | High-level synthetic SIEM benchmark overview and model results. |
 | [Troubleshooting](TROUBLESHOOTING.md) | Diagnostic families and safe next actions. |
 | [Architecture](ARCHITECTURE.md) | Data flow, module ownership, I/O and trust boundaries. |
 | [Development](DEVELOPMENT.md), [contributing](../CONTRIBUTING.md), [releasing](RELEASING.md) | Build, validation, contribution and authorized publication procedures. |

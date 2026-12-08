@@ -23,6 +23,7 @@ export const DOCUMENTS = [
   ['docs/RESULT-ASSESSMENT.md', '/result-assessment/', 'Result assessment', 'Reference'],
   ['docs/CONTRACTS.md', '/contracts/', 'Contracts', 'Reference'],
   ['docs/COVERAGE.md', '/coverage/', 'Coverage and limits', 'Reference'],
+  ['docs/BENCHMARKS.md', '/benchmarks/', 'Benchmarks', 'Reference'],
   ['docs/TROUBLESHOOTING.md', '/troubleshooting/', 'Troubleshooting', 'Reference'],
   ['examples/setup/README.md', '/examples/setup/', 'Setup examples', 'Examples and integrations'],
   ['examples/inventory/README.md', '/examples/inventory/', 'Inventory examples', 'Examples and integrations'],
