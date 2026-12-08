@@ -18,8 +18,9 @@ from pathlib import Path
 
 REPOSITORY = "mychaelconnolly/cqlmatic"
 HOSTS = {"landing": "https://cqlmatic.dev", "docs": "https://docs.cqlmatic.dev"}
-# Retained approved artifacts with this contract must remain usable for rollback.
+# Retained approved artifacts with these contracts must remain usable for rollback.
 SITE_VERSIONS = ("0.1.4", "0.1.5", "0.1.6", "0.1.7", "0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14", "0.1.15", "0.1.16")
+SITE_DOCUMENTATION_PAGES = (29, 30)
 MAX_ARCHIVE = 100 * 1024 * 1024
 MAX_EXPANDED = 200 * 1024 * 1024
 MAX_FILE = 25 * 1024 * 1024
@@ -95,7 +96,7 @@ def check_site(files, source_sha, manifest_sha256):
     require(isinstance(build, dict) and set(build) == {"source_commit", "version", "documentation_pages", "hosts"} and
             build.get("source_commit") == source_sha and
             build.get("version") in SITE_VERSIONS and type(build.get("documentation_pages")) is int and
-            build["documentation_pages"] == 30 and build.get("hosts") == HOSTS,
+            build["documentation_pages"] in SITE_DOCUMENTATION_PAGES and build.get("hosts") == HOSTS,
             "The site build identity does not match.")
     return entries
 
