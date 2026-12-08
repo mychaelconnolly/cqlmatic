@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/public/assets/cqlmatic-benchmark-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="site/public/assets/cqlmatic-benchmark-light.png">
-    <img src="site/public/assets/cqlmatic-benchmark-dark.png" width="960" height="614" alt="CQLmatic benchmark: 95% fewer rejected live searches, 59% fewer wrong queries, and 36% fewer live searches per task across 2,333 live CrowdStrike queries in 480 runs. Correct queries without rejected searches improve from 52% to 98% on Opus 5.5 (medium), 56% to 92% on GPT-6.2 Sol (low), 67% to 90% on Sonnet 5.5 (medium), 56% to 83% on Haiku 5.5 (medium), and 17% to 67% on GPT-5.6 Luna (medium).">
+    <img src="site/public/assets/cqlmatic-benchmark-dark.png" width="800" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
   </picture>
 </p>
 
@@ -28,7 +28,7 @@ CrowdStrike's [November 2, 2026 hackathon winners announcement](https://www.crow
 
 Version `0.1.16` catches more CQL query mistakes (including bare field-to-field comparisons, silent 200-row `sort`/`table` caps, `head`/`tail` discarding `sort`/`table` order across intervening stages, unquoted colon field names, silent drops in `case`/`match`/`regex`, and misplaced `selfJoin`/`neighbor` calls), cuts discovery search counts while improving value and Quick field coverage, adds `env capture --check` to test installed search guards, reuses saved scout captures, and switches Windows Codex hooks to PowerShell. See the [release notes](https://docs.cqlmatic.dev/release-notes/) for upgrade details.
 
-**[Try v0.1.16](#try-v0116)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
+**[Try v0.1.16](#try-v0116)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Benchmarks](docs/BENCHMARKS.md) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
 
 **Quick start:**
 

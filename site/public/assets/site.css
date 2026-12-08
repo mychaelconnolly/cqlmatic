@@ -77,6 +77,7 @@ p code, li > p code { background: var(--soft); padding: 0.1em 0.25em; overflow-w
 .copy-status { color: var(--muted); font-size: 0.8rem; }
 .hero-benchmark { margin-block-start: 1.75rem; }
 .hero-benchmark img { display: block; width: 100%; height: auto; }
+.hero-benchmark figcaption { margin-block-start: 0.45rem; font-size: 0.8rem; color: var(--muted); text-align: right; }
 .hero-benchmark .benchmark-light { display: none; }
 [data-theme="light"] .hero-benchmark .benchmark-dark { display: none; }
 [data-theme="light"] .hero-benchmark .benchmark-light { display: block; }
