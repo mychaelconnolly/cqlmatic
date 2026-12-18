@@ -8,7 +8,7 @@ pub const MAX_QUERY_UTF16: usize = 66_000;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_NODES: usize = 16_384;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Scope {

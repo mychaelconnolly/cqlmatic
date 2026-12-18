@@ -95,6 +95,7 @@ struct Fake {
     start_diagnostic: Option<&'static str>,
     interrupt_poll: bool,
     reuse_job_id: bool,
+    current_retrieval_time: bool,
     answers: std::collections::BTreeMap<String, Vec<Value>>,
 }
 impl Fake {
@@ -202,6 +203,9 @@ impl SearchBackend for Fake {
         Ok(())
     }
     fn observed_at(&self, job: &str) -> Option<String> {
+        if self.current_retrieval_time {
+            return Some(discovery::timestamp());
+        }
         let offset: i64 = job.strip_prefix("native-job-")?.parse().ok()?;
         let base = time::OffsetDateTime::parse(
             "2026-01-01T01:01:00Z",
@@ -230,6 +234,9 @@ fn binding(saved: &Value) -> String {
     if let Some(owner) = saved["session"].get("inventory_owner") {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if saved["discovery_algorithm"] == "bounded-discovery-v6" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
     if saved["discovery_algorithm"] == "bounded-discovery-v5" {
         bytes.extend_from_slice(b"\0bounded-discovery-v5");
@@ -320,42 +327,7 @@ fn native_resume_preserves_origin_and_accepted_captures_without_remote_replay() 
 fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
     let _lock = SIGNAL.lock().unwrap();
     network::CANCELLED.store(false, Ordering::Relaxed);
-    let request: DiscoverRequest =
-        serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
-    let mut answers = std::collections::BTreeMap::new();
-    loop {
-        let probes = discovery::frontier(&request, &answers).unwrap();
-        if probes.is_empty() {
-            break;
-        }
-        for probe in probes {
-            let raw = match (probe.kind.as_str(), probe.field.as_deref()) {
-                ("volume-dataset", _) => include_str!("../examples/mcp/volume-dataset.json"),
-                ("tag-batch", _) => include_str!("../examples/mcp/tags.json"),
-                ("fieldset", _) => include_str!("../examples/mcp/fieldset.json"),
-                ("population", _) => include_str!("../examples/mcp/population.json"),
-                ("value-facet", _) => include_str!("../examples/mcp/value.json"),
-                ("value-sample", _) => include_str!("../examples/mcp/value-sample.json"),
-                ("record-kind-facet", Some("#type")) => include_str!("../examples/mcp/kind.json"),
-                ("record-kind-facet", Some("#event_simpleName")) => {
-                    include_str!("../examples/mcp/simple-name.json")
-                }
-                _ => panic!("Unexpected synthetic probe {probe:?}"),
-            };
-            answers.insert(
-                discovery::probe_id(&request.environment.view, &probe),
-                mcp::normalize(raw.as_bytes())
-                    .unwrap()
-                    .rows
-                    .into_iter()
-                    .map(Value::Object)
-                    .collect(),
-            );
-        }
-    }
-    let run = Run::with_request(Transport::Native, request);
-    let mut backend = Fake::for_run(&run);
-    backend.answers = answers;
+    let (run, mut backend) = full_native_fixture(false);
     backend.cancel_after = Some(4);
     assert_eq!(
         mcp::run_native(&run.state, &mut backend).unwrap().status,
@@ -2722,4 +2694,227 @@ fn cancellation_report_fields_exposes_held_fields_without_host_attestation() {
 
     let native = Run::new(Transport::Native, 2);
     assert!(mcp::cancellation_report_fields(&mcp::inspect_state(&native.state).unwrap()).is_none());
+}
+
+fn full_native_fixture(select_fields: bool) -> (Run, Fake) {
+    let mut request: DiscoverRequest =
+        serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+    if select_fields {
+        request.population_fields.push(discovery::FieldSelection {
+            source: request.sources[0].clone(),
+            fields: vec!["#type".into(), "user".into()],
+        });
+    }
+    let mut answers = std::collections::BTreeMap::new();
+    loop {
+        let probes = discovery::frontier(&request, &answers).unwrap();
+        if probes.is_empty() {
+            break;
+        }
+        for probe in probes {
+            let raw = match (probe.kind.as_str(), probe.field.as_deref()) {
+                ("volume-dataset", _) => include_str!("../examples/mcp/volume-dataset.json"),
+                ("tag-batch", _) => include_str!("../examples/mcp/tags.json"),
+                ("fieldset", _) => include_str!("../examples/mcp/fieldset.json"),
+                ("population", _) => include_str!("../examples/mcp/population.json"),
+                ("value-facet", _) => include_str!("../examples/mcp/value.json"),
+                ("value-sample", _) => include_str!("../examples/mcp/value-sample.json"),
+                ("record-kind-facet", Some("#type")) => include_str!("../examples/mcp/kind.json"),
+                ("record-kind-facet", Some("#event_simpleName")) => {
+                    include_str!("../examples/mcp/simple-name.json")
+                }
+                _ => panic!("Unexpected synthetic probe {probe:?}"),
+            };
+            answers.insert(
+                discovery::probe_id(&request.environment.view, &probe),
+                mcp::normalize(raw.as_bytes())
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(Value::Object)
+                    .collect(),
+            );
+        }
+    }
+    let run = Run::with_request(Transport::Native, request);
+    let mut backend = Fake::for_run(&run);
+    backend.answers = answers;
+    backend.current_retrieval_time = true;
+    (run, backend)
+}
+
+#[test]
+fn native_inventory_adoption_is_offline_idempotent_and_survives_moved_outputs() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let (run, mut backend) = full_native_fixture(true);
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "complete"
+    );
+    let state = run.directory.join("inventory").join("state.json");
+    let action = |action, ok| inventory_action(&run, &state, action, ok);
+    let request = &run.saved()["request"];
+    action(
+        json!({"kind":"confirm-target","environment":request["environment"],"scope":"selected-sources",
+        "expected_sources":request["sources"],"context":"Synthetic native workflow"}),
+        true,
+    );
+    let mut import = json!({"kind":"import-pack","pack_file":run.pack,"mode":"update"});
+    let initial = action(import.clone(), true);
+    assert_eq!(initial["status"]["sources"][0]["measurements"], "unknown");
+    import["native_proof_file"] = json!(run.receipt);
+    let old = fs::read(&state).unwrap();
+    action(import.clone(), false);
+    assert_eq!(fs::read(&state).unwrap(), old);
+    import["native_proof_file"] = json!(run.state);
+    let adopted = action(import.clone(), true);
+    assert_eq!(
+        adopted["status"]["sources"][0]["native_measurement"]["listing_complete"],
+        true
+    );
+    assert_eq!(
+        adopted["status"]["sources"][0]["measurements"], "done",
+        "{adopted}"
+    );
+    let saved = fs::read(&state).unwrap();
+    action(import, true);
+    assert_eq!(fs::read(&state).unwrap(), saved);
+    let snapshot: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(snapshot["native_runs"].as_array().unwrap().len(), 1);
+    for path in [&run.state, &run.pack, &run.receipt] {
+        fs::remove_file(path).unwrap();
+    }
+    let status = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .args(["status", "--json", "--state"])
+            .arg(&state)
+            .output()
+            .unwrap()
+    };
+    let result = status();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["sources"][0]["measurements"],
+        "done"
+    );
+    let proof = snapshot["native_runs"][0]["path"].as_str().unwrap();
+    fs::write(proof, b"{}").unwrap();
+    assert!(!status().status.success());
+    assert_eq!(fs::read(&state).unwrap(), saved);
+}
+
+fn inventory_action(run: &Run, state: &std::path::Path, action: Value, ok: bool) -> Value {
+    let path = run.directory.join("action.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        .env("HOME", &run.directory)
+        .env("USERPROFILE", &run.directory)
+        .args(["env", "inventory", "--json", "--state"])
+        .arg(state)
+        .arg("--request")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.success(), ok, "{output:?}");
+    if !ok {
+        return Value::Null;
+    }
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()
+}
+
+#[test]
+fn native_capped_inventory_converges_across_independent_population_batches() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let mut request: DiscoverRequest = serde_json::from_value(json!({
+        "schema_version":1, "environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"search-all"},
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z",
+        "sources":[{"repo":"wide"}],"max_population_fields_per_source":100,
+        "max_queries":200,"max_seconds":900,"partial_listing":true
+    })).unwrap();
+    let home = Run::new(Transport::Native, 2);
+    let state = home.directory.join("inventory/state.json");
+    let act = |action| inventory_action(&home, &state, action, true);
+    act(
+        json!({"kind":"confirm-target","environment":request.environment,"scope":"selected-sources",
+        "expected_sources":request.sources, "context":"Measure one synthetic source"}),
+    );
+    for (batch, remaining) in [901, 501, 101, 0].into_iter().enumerate() {
+        let run = Run::with_request(Transport::Native, request.clone());
+        let mut backend = Fake::for_run(&run);
+        backend.current_retrieval_time = true;
+        loop {
+            let probes = discovery::frontier(&request, &backend.answers).unwrap();
+            if probes.is_empty() {
+                break;
+            }
+            for probe in probes {
+                let rows = match probe.kind.as_str() {
+                    "volume-dataset" => vec![json!({"total":100})],
+                    "fieldset" => {
+                        assert_eq!(batch, 0);
+                        (0..1001)
+                            .map(|i| json!({"field":format!("metric{i:04}")}))
+                            .collect()
+                    }
+                    "tag-batch" | "population" => {
+                        let mut row = json!({"total":100});
+                        for idx in 0..probe.fields.len() {
+                            row[format!("c{idx}")] =
+                                json!(if probe.kind == "population" { 10 } else { 0 });
+                        }
+                        vec![row]
+                    }
+                    "value-sample" => vec![],
+                    _ => panic!("unexpected probe {}", probe.kind),
+                };
+                backend
+                    .answers
+                    .insert(discovery::probe_id(request.repository(), &probe), rows);
+            }
+        }
+        let result = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(result.status, "complete", "{:?}", result.diagnostics);
+        let import = json!({"kind":"import-pack","mode":"update","pack_file":run.pack,"native_proof_file":run.state});
+        let after = act(import.clone());
+        let source = &after["status"]["sources"][0];
+        assert_eq!(
+            source["field_coverage"]["listing"], "complete",
+            "batch {batch}"
+        );
+        assert_eq!(
+            source["field_coverage"]["counts"]["unmeasured"], remaining,
+            "{:?}",
+            source["field_coverage"]
+        );
+        assert_eq!(
+            source["measurements"],
+            if remaining == 0 { "done" } else { "pending" },
+            "{:?}",
+            source["next_actions"]
+        );
+        let stored = fs::read(&state).unwrap();
+        act(import);
+        assert_eq!(fs::read(&state).unwrap(), stored);
+        let next = act(
+            json!({"kind":"prepare-native-residual","source_id":discovery::source_id(&request.sources[0]),
+            "start":format!("2026-01-0{}T00:00:00Z",batch+2),"end":format!("2026-01-0{}T01:00:00Z",batch+2),
+            "max_fields":400,"max_queries":200,"max_seconds":900}),
+        );
+        assert_eq!(fs::read(&state).unwrap(), stored);
+        if remaining == 0 {
+            assert!(next["action"]["request"].is_null());
+            break;
+        }
+        request = serde_json::from_value(next["action"]["request"].clone()).unwrap();
+        assert_eq!(
+            request.population_fields[0].fields.len(),
+            remaining.min(400)
+        );
+    }
 }

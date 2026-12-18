@@ -5,6 +5,8 @@
 //! always exits 0. Each search it sees is counted by outcome in `tally.json`, in the
 //! `<state file>.captures` folder beside the state. The guard also exits 0; it answers with
 //! one line of JSON, or with nothing to let the search run unremarked.
+pub(crate) mod feedback;
+pub(crate) mod health;
 mod install;
 
 use crate::{inventory_cli, setup_cli};
@@ -79,14 +81,23 @@ pub struct CaptureArgs {
     hooks: Vec<HookName>,
     #[arg(
         long,
+        group = "report_mode",
         conflicts_with_all = ["install", "dry_run", "program", "hooks"],
         help = "Run the installed guard on a synthetic search and report whether it blocks it, writing no CQLmatic file"
     )]
     check: bool,
     #[arg(
         long,
-        requires = "check",
-        help = "Report the check as one line of JSON"
+        group = "report_mode",
+        value_name = "FILE",
+        conflicts_with_all = ["install", "dry_run", "program", "hooks", "check"],
+        help = "Reconcile an explicit cqlmatic-guard-events-v1 JSON/JSONL file read-only for missed guard checks and outcomes"
+    )]
+    guard_events: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "report_mode",
+        help = "Report --check or --guard-events as one line of JSON"
     )]
     json: bool,
 }
@@ -129,6 +140,9 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
     if args.check {
         return install::check(&args);
     }
+    if let Some(events_path) = &args.guard_events {
+        return health::run_cli(&args, events_path);
+    }
     if args.install {
         return install::run(&args);
     }
@@ -164,7 +178,7 @@ fn count_failure(state: Option<PathBuf>, reason: &str) {
         && let Some(directory) = captures_directory(&path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(&directory, reason);
+        let _ = tally(&path, &directory, reason);
     }
 }
 
@@ -234,13 +248,12 @@ fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
     if state.file_name().is_none() || state.is_dir() {
         return None;
     }
-    let analysis = crate::guard_check(query, Some(&state), repository);
+    let (analysis, saved) = crate::guard_check(query, Some(&state), repository);
     if analysis.outcome == Outcome::NeedsFix {
         // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
-        if inventory_cli::load_existing(&state)
-            .ok()
-            .flatten()
-            .is_some_and(|saved| inventory_cli::run_awaiting(&saved, arguments).is_some())
+        if saved
+            .as_ref()
+            .is_some_and(|saved| inventory_cli::run_awaiting(saved, arguments).is_some())
         {
             return None;
         }
@@ -269,7 +282,7 @@ fn deny(analysis: &Analysis) -> String {
         .map(listed)
         .collect();
     let reason = fit(
-        "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason to it, naming that warning's code and why.",
+        "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right to it, naming that warning's code and at least 8 non-space characters explaining why.",
         lines,
         (200, 8_000),
     );
@@ -402,11 +415,17 @@ pub(crate) fn record(state: Option<PathBuf>, call: Call) -> Result<(), Diagnosti
         return Ok(());
     };
     setup_cli::protect_directory(&directory)?;
+    let _in_flight = feedback::begin_capture(&path, &state, &search);
+    let accepted = feedback::evaluate_accepted_fields(&path, &state, environment, &search);
     let outcome = match answer_probe(&path, &directory, &state, &search) {
         Some(outcome) => outcome,
         None => observe(&path, &directory, &state, environment, search),
     };
-    let counted = tally(&directory, outcome);
+    if let Some(mut accepted) = accepted {
+        accepted.capture_outcome = outcome.to_owned();
+        feedback::store_accepted_outcome(&path, accepted);
+    }
+    let counted = tally(&path, &directory, outcome);
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
@@ -481,43 +500,27 @@ fn observe(
     let Ok(hints) = app::inventory_hints(&search.query) else {
         return "query-not-read";
     };
-    if hints.is_empty()
-        && state.sources.iter().any(|known| {
-            known.expected
-                && known.selectors.type_.is_some()
-                && discovery::quiet_census_query(&known.selectors)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(search.query.trim())
-        })
-    {
+    if state.sources.iter().any(|known| {
+        known.expected
+            && known.selectors.type_.is_some()
+            && discovery::quiet_census_query(&known.selectors)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(search.query.trim())
+    }) {
         return "not-creditable";
     }
     let [hint] = hints.as_slice() else {
         return "no-single-source";
     };
     let source = hint.source.clone();
-    if !state
+    let exact_source = state
         .sources
         .iter()
-        .any(|known| known.expected && known.selectors == source)
-    {
-        // A repository-wide search over an expected typed source's repository, such as the
-        // optional type listing shown for a quiet source, is not a new source.
-        if source.type_.is_none()
-            && source.event.is_none()
-            && source.repo.is_some()
-            && parser::parse(&search.query)
-                .is_ok_and(|pipeline| !has_non_repo_source_filter(&pipeline))
-            && state.sources.iter().any(|known| {
-                known.expected
-                    && known.selectors.type_.is_some()
-                    && known.selectors.repo == source.repo
-            })
-        {
-            return "not-creditable";
-        }
+        .any(|known| known.expected && known.selectors == source);
+    let repo_covered = !exact_source && state.allows_observation_scope(&source);
+    if !exact_source && !repo_covered {
         let action = InventoryAction::RecordInventoryHints {
             environment: environment.clone(),
             hints,
@@ -543,6 +546,22 @@ fn observe(
         QueryResultAssertion::ClientHookCapture,
         path.to_string_lossy().into_owned(),
     ) else {
+        // A repository-wide search over an expected typed source's repository is not a new source
+        // unless it explicitly filters a narrower type/sourcetype/event selector.
+        if repo_covered
+            && parser::parse(&search.query)
+                .is_ok_and(|pipeline| has_non_repo_source_filter(&pipeline))
+        {
+            let action = InventoryAction::RecordInventoryHints {
+                environment: environment.clone(),
+                hints,
+            };
+            return match apply(path, action) {
+                Ok(extra) if extra["new_work_revisions"] == 0 => "nothing-new",
+                Ok(_) => "new-source-lead",
+                Err(_) => "not-recorded",
+            };
+        }
         return "not-creditable";
     };
     if state.capture_is_covered(&observation).unwrap_or(false) {
@@ -589,10 +608,7 @@ fn copy_name(retrieved_at: &str, digest: &str) -> String {
 /// state's own folder: aged copies, and aged audit records of its captures, that no saved
 /// observation refers to. Failures are ignored; the next capture tries again.
 fn tidy(path: &Path, directory: &Path) {
-    let (Ok(Some(state)), Ok(directory)) = (
-        inventory_cli::load_existing(path),
-        fs::canonicalize(directory),
-    ) else {
+    let Ok(directory) = fs::canonicalize(directory) else {
         return;
     };
     let aged = |file: &Path| {
@@ -615,6 +631,23 @@ fn tidy(path: &Path, directory: &Path) {
             })
             .collect::<Vec<_>>()
     };
+    let aged_copies = files(&directory, &["json", "cql"])
+        .into_iter()
+        .filter(|file| {
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            stem.rsplit_once('-').is_some_and(|(_, digits)| {
+                digits.len() == 12 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+            })
+        })
+        .collect::<Vec<_>>();
+    let audit_directory = path.with_file_name("query-observations");
+    let audits = files(&audit_directory, &["json"]);
+    if aged_copies.is_empty() && audits.is_empty() {
+        return;
+    }
+    let Ok(Some(state)) = inventory_cli::load_existing(path) else {
+        return;
+    };
     let record = |audit: &Path| {
         fs::File::open(audit)
             .ok()
@@ -629,20 +662,16 @@ fn tidy(path: &Path, directory: &Path) {
 
     // Copies are named `<time>-<twelve digits of the result's hash>`; a current capture's are kept
     // by name alone.
-    let copies = files(&directory, &["json", "cql"])
+    let copies = aged_copies
         .into_iter()
         .filter(|file| {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-            stem.rsplit_once('-').is_some_and(|(_, digits)| {
-                digits.len() == 12 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
-            }) && !state
+            !state
                 .captured_observations
                 .iter()
                 .any(|capture| copy_name(&capture.retrieved_at, &capture.result_sha256) == stem)
         })
         .collect::<Vec<_>>();
-    let audit_directory = path.with_file_name("query-observations");
-    let audits = files(&audit_directory, &["json"]);
     if copies.is_empty() && audits.is_empty() {
         return;
     }
@@ -828,7 +857,7 @@ fn has_non_repo_source_filter(pipeline: &ast::Pipeline) -> bool {
 }
 
 fn apply(path: &Path, action: InventoryAction) -> Result<Value, Diagnostic> {
-    patiently(|| inventory_cli::apply_and_store(path, action.clone())).map(|(_, extra)| extra)
+    patiently(|| inventory_cli::apply_and_store_capture(path, action.clone()))
 }
 
 /// Creates a new owner-only file, leaving nothing behind when it cannot be written in full.
@@ -857,17 +886,35 @@ fn captures_directory(state: &Path) -> Option<PathBuf> {
     Some(state.with_file_name(name))
 }
 
-fn tally(directory: &Path, outcome: &str) -> Result<(), Diagnostic> {
+fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {
     let path = directory.join("tally.json");
     let writer = patiently(|| storage::Writer::acquire(&path))?;
-    let mut counts: BTreeMap<String, u64> = storage::read_bytes(&path, MAX_TALLY_BYTES)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let (existed, mut counts) = match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            (false, BTreeMap::<String, u64>::new())
+        }
+        Err(error) => {
+            return Err(storage::access_error(
+                "CAPTURE_TALLY",
+                "cannot be inspected",
+                &path,
+                &error,
+            ));
+        }
+        Ok(_) => {
+            let bytes = storage::read_bytes(&path, MAX_TALLY_BYTES)?;
+            let counts: BTreeMap<String, u64> = serde_json::from_slice(&bytes).map_err(|_| {
+                Diagnostic::error("CAPTURE_TALLY", "Capture tally is invalid JSON.")
+            })?;
+            (true, counts)
+        }
+    };
     let count = counts.entry(outcome.into()).or_default();
     *count = count.saturating_add(1);
     let bytes = serde_json::to_vec_pretty(&counts).expect("A string-keyed count map serializes");
-    writer.commit_bytes(&bytes, MAX_TALLY_BYTES)
+    writer.commit_bytes(&bytes, MAX_TALLY_BYTES)?;
+    feedback::record_tally_metadata(state_path, outcome, existed);
+    Ok(())
 }
 
 /// One MCP tool call in the form every client's payload is reduced to.

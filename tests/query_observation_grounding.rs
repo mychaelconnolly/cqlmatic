@@ -97,6 +97,7 @@ fn checked(
             query_observations: observations,
             captured_observations: &[],
             capabilities: None,
+            inventory: None,
         }),
     )
 }
@@ -148,6 +149,7 @@ fn exact_direct_field_qualifies_without_a_pack_and_supersedes_an_ordered_older_m
             query_observations: &[observation],
             captured_observations: &[],
             capabilities: None,
+            inventory: None,
         }),
     );
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.grounding);
@@ -195,6 +197,7 @@ fn observation_does_not_qualify_other_fields_sources_targets_or_shapes() {
             query_observations: &[observation],
             captured_observations: &[],
             capabilities: None,
+            inventory: None,
         }),
     );
     assert_eq!(result.outcome, Outcome::NeedsContext);
@@ -735,6 +738,7 @@ fn record_kind_guard_unions_active_and_explicit_evidence_in_both_directions() {
             query_observations: &[observation],
             captured_observations: &[],
             capabilities: None,
+            inventory: None,
         }),
     );
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.grounding);
@@ -850,6 +854,7 @@ fn a_captured_search_grounds_a_field_under_its_own_basis_and_warning() {
             query_observations: &[],
             captured_observations: std::slice::from_ref(&capture),
             capabilities: None,
+            inventory: None,
         }),
     );
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.grounding);
@@ -913,6 +918,7 @@ fn exact_event_filters_select_saved_field_evidence() {
                 query_observations: &[],
                 captured_observations: &[],
                 capabilities: None,
+                inventory: None,
             };
             if assertion == QueryResultAssertion::ClientHookCapture {
                 evidence.captured_observations = &saved;
@@ -1161,7 +1167,15 @@ fn captures_assignments_aggregates_selectors_and_extra_fields_stay_refused() {
             unchanged,
         ),
         (r#"#repo="synthetic" | eval(n=1) | select([aid])"#, derived),
-        (r#"#repo="synthetic" | groupBy([aid])"#, derived),
+        (r#"#repo="synthetic" | count()"#, derived),
+        (
+            r#"#repo="synthetic" | groupBy([aid], function=count(as=aid))"#,
+            derived,
+        ),
+        (
+            r#"#repo="synthetic" | default(field=aid, value="missing") | groupBy([aid])"#,
+            derived,
+        ),
     ] {
         let error = observed(query, rows.clone()).unwrap_err();
         assert_eq!(error.message, message, "{query}");
@@ -1210,6 +1224,7 @@ fn active_inventory_negatives_preserve_basis_and_compare_fields_in_lenient_mode(
                 query_observations: saved_observation.as_slice(),
                 captured_observations: &[],
                 capabilities: None,
+                inventory: None,
             }),
         );
         let basis = &result.grounding.basis[&format!("synthetic:*:{field}")];
@@ -1236,4 +1251,592 @@ fn active_inventory_negatives_preserve_basis_and_compare_fields_in_lenient_mode(
             assert!(warning.unwrap().message.contains(WINDOW), "{result:?}");
         }
     }
+}
+
+#[test]
+fn unchanged_group_by_keys_record_populated_fields_without_shapes_or_aggregates() {
+    let audit = std::env::temp_dir()
+        .join("synthetic-group-by-audit.json")
+        .to_string_lossy()
+        .into_owned();
+    let observe_full = |query: &str, rows: Value| {
+        QueryObservation::from_result(
+            query.as_bytes(),
+            &serde_json::to_vec(&json!({ "result": rows })).unwrap(),
+            environment(),
+            source(),
+            "2026-02-01T00:00:00Z".into(),
+            "2026-02-02T00:00:00Z".into(),
+            "2026-02-03T00:00:00Z".into(),
+            QueryResultAssertion::ClientHookCapture,
+            audit.clone(),
+        )
+    };
+
+    // Unchanged groupBy keys credit populated fields without deriving value shapes or counts.
+    let single = observe_full(
+        r#"#repo="synthetic" | groupBy([aid])"#,
+        json!([{"aid": "192.0.2.10", "_count": "42"}]),
+    )
+    .unwrap();
+    assert_eq!(single.fields.len(), 1);
+    assert_eq!(single.fields[0].field, "aid");
+    assert_eq!(single.fields[0].positive_rows, 1);
+    assert!(single.fields[0].value_shapes.is_empty());
+
+    // Exact replay reproduces the grouped observation and refuses tampered value shapes.
+    let single_result =
+        serde_json::to_vec(&json!({ "result": [{"aid": "192.0.2.10", "_count": "42"}] })).unwrap();
+    let replayed = QueryObservation::from_result_or_replay(
+        br#"#repo="synthetic" | groupBy([aid])"#,
+        &single_result,
+        environment(),
+        source(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        QueryResultAssertion::ClientHookCapture,
+        audit.clone(),
+        Some(&single),
+    )
+    .unwrap();
+    assert_eq!(replayed, single);
+    let mut tampered = single.clone();
+    tampered.fields[0].value_shapes = vec!["bare_ip".into()];
+    assert!(
+        QueryObservation::from_result_or_replay(
+            br#"#repo="synthetic" | groupBy([aid])"#,
+            &single_result,
+            environment(),
+            source(),
+            "2026-02-01T00:00:00Z".into(),
+            "2026-02-02T00:00:00Z".into(),
+            "2026-02-03T00:00:00Z".into(),
+            QueryResultAssertion::ClientHookCapture,
+            audit.clone(),
+            Some(&tampered),
+        )
+        .is_err()
+    );
+
+    // Safe filters, sorting, limiting, projections of retained keys, and non-colliding
+    // aggregate outputs credit only populated unchanged grouping keys.
+    let multi = observe_full(
+        r#"#repo="synthetic" | in(field=env, values=["prod"]) | groupBy([aid, host], function=count(as=events), limit=max) | events > 1 | sort(events, order=desc, limit=25)"#,
+        json!([
+            {"aid": "a1", "host": "", "events": "5"},
+            {"aid": "a2", "host": "h2", "events": "2"},
+            {"aid": null, "host": "   ", "events": "1"}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        multi
+            .fields
+            .iter()
+            .map(|f| (f.field.as_str(), f.positive_rows, f.value_shapes.is_empty()))
+            .collect::<Vec<_>>(),
+        vec![("aid", 2, true), ("host", 1, true)]
+    );
+
+    // Non-colliding aggregate aliases (including count(as=X) and collect([host])) are never credited.
+    let agg_excluded = observe_full(
+        r#"#repo="synthetic" | groupBy([aid], function=[count(as=target_x), min(@timestamp, as=first), collect([host], limit=5)], limit=max) | select([aid, target_x])"#,
+        json!([{"aid": "a1", "target_x": "17"}]),
+    )
+    .unwrap();
+    assert_eq!(
+        agg_excluded
+            .fields
+            .iter()
+            .map(|f| f.field.as_str())
+            .collect::<Vec<_>>(),
+        vec!["aid"]
+    );
+
+    // Table projection after groupBy retains only the surviving key.
+    let tabled = observe_full(
+        r#"#repo="synthetic" | select([aid, host]) | groupBy([aid, host], limit=max) | table([aid, _count], limit=10, sortby=_count, order=desc)"#,
+        json!([{"aid": "a1", "_count": "3"}]),
+    )
+    .unwrap();
+    assert_eq!(
+        tabled
+            .fields
+            .iter()
+            .map(|f| f.field.as_str())
+            .collect::<Vec<_>>(),
+        vec!["aid"]
+    );
+
+    // Empty groups never credit any key.
+    for empty_rows in [
+        json!([{"_count": "5"}]),
+        json!([{"aid": "", "_count": "5"}]),
+        json!([{"aid": "   ", "_count": "5"}]),
+        json!([{"aid": null, "_count": "5"}]),
+    ] {
+        assert!(
+            observe_full(
+                r#"#repo="synthetic" | groupBy([aid], limit=max)"#,
+                empty_rows
+            )
+            .is_err()
+        );
+    }
+
+    // Collisions, derived keys, defaults, joins, subqueries, dropped keys, and unexpected columns fail.
+    for (query, rows) in [
+        (
+            r#"#repo="synthetic" | groupBy([aid], function=count(as=aid))"#,
+            json!([{"aid": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([_count])"#,
+            json!([{"_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid], function=selectLast([aid]))"#,
+            json!([{"aid": "a1"}]),
+        ),
+        (
+            r#"#repo="synthetic" | default(field=aid, value="missing") | groupBy([aid], limit=max)"#,
+            json!([{"aid": "missing", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | aid := "fixed" | groupBy([aid], limit=max)"#,
+            json!([{"aid": "fixed", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | lower(aid, as=low) | groupBy([low], limit=max)"#,
+            json!([{"low": "a1", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | regex("(?<aid>.+)", field=host) | groupBy([aid], limit=max)"#,
+            json!([{"aid": "a1", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | join({#repo="other"}, field=aid) | groupBy([aid], limit=max)"#,
+            json!([{"aid": "a1", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid], function={ aid := "fake" | count() })"#,
+            json!([{"aid": "fake", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid]) | default(field=aid, value="x")"#,
+            json!([{"aid": "x", "_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid]) | select([_count])"#,
+            json!([{"_count": "5"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid], function=count(as=c)) | groupBy([c])"#,
+            json!([{"c": "5", "_count": "1"}]),
+        ),
+        (
+            r#"#repo="synthetic" | select([host]) | groupBy([aid])"#,
+            json!([{"aid": "a1", "_count": "1"}]),
+        ),
+        (
+            r#"groupBy([aid]) | #repo="synthetic""#,
+            json!([{"aid": "a1", "_count": "1"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid])"#,
+            json!([{"aid": "a1", "_count": "5", "extra": "unexpected"}]),
+        ),
+        (
+            r#"#repo="synthetic" | groupBy([aid]) | select([aid])"#,
+            json!([{"aid": "a1", "_count": "5"}]),
+        ),
+    ] {
+        assert!(observe_full(query, rows).is_err(), "{query}");
+    }
+}
+
+#[test]
+fn repo_only_and_typed_observations_respect_scope_strictness_and_negatives() {
+    let env = environment();
+    let audit = std::env::temp_dir()
+        .join("synthetic-scope-obs-audit.json")
+        .to_string_lossy()
+        .into_owned();
+    let alpha_scope = Scope {
+        repo: Some("synthetic".into()),
+        type_: Some("alpha".into()),
+        ..Scope::default()
+    };
+    let beta_scope = Scope {
+        repo: Some("synthetic".into()),
+        type_: Some("beta".into()),
+        ..Scope::default()
+    };
+    let two_type_pack = |created_at: &str, edit: fn(&mut PackData)| {
+        let alpha_id = discovery::source_id(&alpha_scope);
+        let beta_id = discovery::source_id(&beta_scope);
+        let mut d = PackData {
+            sources: vec![
+                json!({
+                    "id": alpha_id, "kind": "source", "name": "alpha",
+                    "inventory_status": "observed-only",
+                    "selectors": {"repo": "synthetic", "type": "alpha"},
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:measurement"]
+                }),
+                json!({
+                    "id": beta_id, "kind": "source", "name": "beta",
+                    "inventory_status": "observed-only",
+                    "selectors": {"repo": "synthetic", "type": "beta"},
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:measurement"]
+                }),
+            ],
+            fields: vec![
+                json!({
+                    "id": "env:field:alpha:user", "source_id": alpha_id, "path": "user",
+                    "data_type": "string", "is_tag": false, "evidence_kind": "observed",
+                    "coverage": {"observed": true}, "provenance_ids": ["prov:measurement"]
+                }),
+                json!({
+                    "id": "env:field:beta:user", "source_id": beta_id, "path": "user",
+                    "data_type": "string", "is_tag": false, "evidence_kind": "observed",
+                    "coverage": {"observed": true}, "provenance_ids": ["prov:measurement"]
+                }),
+                json!({
+                    "id": "env:field:alpha:event", "source_id": alpha_id, "path": "event_simpleName",
+                    "data_type": "string", "is_tag": true, "evidence_kind": "observed",
+                    "coverage": {"observed": true}, "provenance_ids": ["prov:measurement"]
+                }),
+            ],
+            provenance: vec![json!({
+                "id": "prov:measurement", "source_type": "ngsiem-api",
+                "canonical_source": "Synthetic measurement",
+                "retrieved_at": "2026-01-09T00:00:00Z", "redaction_status": "none",
+                "coverage_status": "complete",
+                "observation_window": "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z"
+            })],
+            ..PackData::default()
+        };
+        edit(&mut d);
+        pack(d, created_at)
+    };
+    let active = two_type_pack("2026-01-10T00:00:00Z", |_| {});
+    let run_check = |query: &str, strict: bool, pack_ref: &Pack, captures: &[QueryObservation]| {
+        app::check_with_evidence(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context {
+                    require_observed: strict,
+                    accept_mixed_record_kinds: true,
+                    ..Context::default()
+                },
+            },
+            Some(pack_ref),
+            Some(GroundingEvidence {
+                environment: &env,
+                active_pack: Some(pack_ref),
+                query_observations: &[],
+                captured_observations: captures,
+                capabilities: None,
+                inventory: None,
+            }),
+        )
+    };
+
+    // 1. Repo-only grouped capture informs broad repo checks without crediting any typed source.
+    let repo_capture = QueryObservation::from_result(
+        br#"#repo="synthetic" | groupBy([extra], limit=max)"#,
+        br#"{"result":[{"extra":"seen","_count":"4"}]}"#,
+        env.clone(),
+        source(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        QueryResultAssertion::ClientHookCapture,
+        audit.clone(),
+    )
+    .unwrap();
+    let broad_ordinary = run_check(
+        "#repo=synthetic | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&repo_capture),
+    );
+    assert_eq!(broad_ordinary.outcome, Outcome::Ready, "{broad_ordinary:?}");
+    assert!(
+        !broad_ordinary
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+    let cap_info = broad_ordinary
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_CAPTURED_OBSERVATION")
+        .unwrap();
+    assert_eq!(cap_info.severity, Severity::Info);
+
+    let broad_strict = run_check(
+        "#repo=synthetic | extra=*",
+        true,
+        &active,
+        std::slice::from_ref(&repo_capture),
+    );
+    assert_eq!(broad_strict.outcome, Outcome::Ready, "{broad_strict:?}");
+    let cap_warn = broad_strict
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_CAPTURED_OBSERVATION")
+        .unwrap();
+    assert_eq!(cap_warn.severity, Severity::Warning);
+
+    // No repo -> type inference: narrower typed checks still fail in ordinary and strict modes.
+    for typed_query in [
+        "#repo=synthetic #type=alpha | extra=* | count()",
+        "#repo=synthetic #type=beta | extra=* | count()",
+    ] {
+        let ord = run_check(
+            typed_query,
+            false,
+            &active,
+            std::slice::from_ref(&repo_capture),
+        );
+        assert_eq!(ord.outcome, Outcome::NeedsFix, "{typed_query}: {ord:?}");
+        assert!(
+            ord.diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+        );
+        let strict = run_check(
+            typed_query,
+            true,
+            &active,
+            std::slice::from_ref(&repo_capture),
+        );
+        assert_eq!(
+            strict.outcome,
+            Outcome::NeedsContext,
+            "{typed_query}: {strict:?}"
+        );
+    }
+
+    // 2. Typed direct capture alone grounds its typed scope and ordinary repo-only checks
+    //    without claiming every type has the field or satisfying strict mode / sibling types.
+    let typed_capture = QueryObservation::from_result(
+        br#"#repo="synthetic" #type="alpha" | select([extra]) | head(5)"#,
+        br#"{"result":[{"extra":"seen"}]}"#,
+        env.clone(),
+        alpha_scope.clone(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        QueryResultAssertion::ClientHookCapture,
+        audit.clone(),
+    )
+    .unwrap();
+    let repo_from_typed = run_check(
+        "#repo=synthetic | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(
+        repo_from_typed.outcome,
+        Outcome::Ready,
+        "{repo_from_typed:?}"
+    );
+    let basis = &repo_from_typed.grounding.basis["synthetic:*:extra"];
+    assert!(
+        basis.starts_with("captured search observation;")
+            && basis.contains(r#"observed on #type="alpha" only, not every type"#),
+        "{basis}"
+    );
+    assert!(
+        repo_from_typed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_CAPTURED_OBSERVATION" && d.severity == Severity::Info)
+    );
+    assert!(
+        !repo_from_typed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+
+    // Strict repo-only check and sibling type beta remain ungrounded.
+    let repo_strict = run_check(
+        "#repo=synthetic | extra=*",
+        true,
+        &active,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(
+        repo_strict.outcome,
+        Outcome::NeedsContext,
+        "{repo_strict:?}"
+    );
+    assert!(
+        repo_strict
+            .grounding
+            .missing
+            .iter()
+            .any(|field| field == "synthetic:*:extra"),
+        "{repo_strict:?}"
+    );
+    let sibling_beta = run_check(
+        "#repo=synthetic #type=beta | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(sibling_beta.outcome, Outcome::NeedsFix, "{sibling_beta:?}");
+    assert!(
+        sibling_beta
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+
+    // Relaxed-type filter does not assume the single typed observation covers every selected type.
+    let relaxed = run_check(
+        "#repo=synthetic (#type=alpha OR #type=beta) | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert!(
+        !relaxed.grounding.basis["synthetic:*:extra"].starts_with("captured search observation;"),
+        "{relaxed:?}"
+    );
+
+    // Event-family bound typed observation respects contradicting event-family filters.
+    let family_typed = QueryObservation::from_result(
+        br#"#repo="synthetic" #type="alpha" | #event_simpleName=Process | select([extra])"#,
+        br#"{"result":[{"extra":"seen"}]}"#,
+        env.clone(),
+        alpha_scope.clone(),
+        "2026-02-01T00:00:00Z".into(),
+        "2026-02-02T00:00:00Z".into(),
+        "2026-02-03T00:00:00Z".into(),
+        QueryResultAssertion::ClientHookCapture,
+        audit.clone(),
+    )
+    .unwrap();
+    let wrong_family = run_check(
+        "#repo=synthetic | #event_simpleName=File | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&family_typed),
+    );
+    assert_eq!(wrong_family.outcome, Outcome::NeedsFix, "{wrong_family:?}");
+    let same_family = run_check(
+        "#repo=synthetic | #event_simpleName=Process | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&family_typed),
+    );
+    assert_eq!(same_family.outcome, Outcome::Ready, "{same_family:?}");
+
+    // 3. Negative precedence: later negative on alpha blocks; any negative on sibling beta blocks
+    //    alpha's typed fallback; older ordered negative on alpha alone is superseded.
+    let later_alpha_neg = two_type_pack("2026-03-04T00:00:00Z", |d| {
+        let alpha_id = discovery::source_id(&Scope {
+            repo: Some("synthetic".into()),
+            type_: Some("alpha".into()),
+            ..Scope::default()
+        });
+        d.provenance[0]["retrieved_at"] = json!("2026-03-03T00:00:00Z");
+        d.provenance[0]["observation_window"] = json!("2026-03-01T00:00:00Z/2026-03-02T00:00:00Z");
+        d.fields.push(json!({
+            "id": "env:field:alpha:extra", "source_id": alpha_id, "path": "extra",
+            "data_type": "string", "is_tag": false, "evidence_kind": "observed",
+            "coverage": {"observed": false},
+            "observation_window": "2026-03-01T00:00:00Z/2026-03-02T00:00:00Z",
+            "provenance_ids": ["prov:measurement"]
+        }));
+    });
+    let blocked_later = run_check(
+        "#repo=synthetic | extra=* | count()",
+        false,
+        &later_alpha_neg,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(
+        blocked_later.outcome,
+        Outcome::NeedsFix,
+        "{blocked_later:?}"
+    );
+    assert!(
+        blocked_later
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+
+    let older_beta_neg = two_type_pack("2026-01-10T00:00:00Z", |d| {
+        let beta_id = discovery::source_id(&Scope {
+            repo: Some("synthetic".into()),
+            type_: Some("beta".into()),
+            ..Scope::default()
+        });
+        d.fields.push(json!({
+            "id": "env:field:beta:extra", "source_id": beta_id, "path": "extra",
+            "data_type": "string", "is_tag": false, "evidence_kind": "observed",
+            "coverage": {"observed": false},
+            "observation_window": "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z",
+            "provenance_ids": ["prov:measurement"]
+        }));
+    });
+    let blocked_sibling = run_check(
+        "#repo=synthetic | extra=* | count()",
+        false,
+        &older_beta_neg,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(
+        blocked_sibling.outcome,
+        Outcome::NeedsFix,
+        "{blocked_sibling:?}"
+    );
+    assert!(
+        blocked_sibling
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+
+    let older_alpha_neg = two_type_pack("2026-01-10T00:00:00Z", |d| {
+        let alpha_id = discovery::source_id(&Scope {
+            repo: Some("synthetic".into()),
+            type_: Some("alpha".into()),
+            ..Scope::default()
+        });
+        d.fields.push(json!({
+            "id": "env:field:alpha:extra", "source_id": alpha_id, "path": "extra",
+            "data_type": "string", "is_tag": false, "evidence_kind": "observed",
+            "coverage": {"observed": false},
+            "observation_window": "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z",
+            "provenance_ids": ["prov:measurement"]
+        }));
+    });
+    let superseded_same_type = run_check(
+        "#repo=synthetic | extra=* | count()",
+        false,
+        &older_alpha_neg,
+        std::slice::from_ref(&typed_capture),
+    );
+    assert_eq!(
+        superseded_same_type.outcome,
+        Outcome::Ready,
+        "{superseded_same_type:?}"
+    );
+    assert!(
+        superseded_same_type.grounding.basis["synthetic:*:extra"]
+            .contains(r#"observed on #type="alpha" only, not every type"#)
+    );
 }

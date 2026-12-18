@@ -1,13 +1,40 @@
 //! Pure inventory evidence and reconciliation. Declarations never become observations.
+mod native;
 use crate::{
     contracts::{Diagnostic, EnvironmentId, Scope},
     discovery::{self, DiscoverRequest},
     environment::{self, Pack, ParserContract, RecordKind},
     mcp, sha256_hex,
 };
+pub use native::{NativeCoverage, NativeMeasurementStatus, NativeRun};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod native_scout;
+pub(crate) use native_scout::validate_full_scout_rows;
+pub use native_scout::{NativeScoutProof, NativeScoutProvenance, VerifiedNativeScout};
+
+mod field_coverage;
+pub use field_coverage::{
+    FIELD_COVERAGE_OVERLAP_NOTE, FieldCoverageCounts, FieldListingStatus, InventoryFieldCoverage,
+    ResidualSourceFields, SourceFieldCoverage, canonical_field_name, render_overall_field_coverage,
+    render_source_field_coverage, residual_listed_only_fields, residual_unmeasured_fields,
+};
+mod parsers;
+pub use parsers::{
+    DEFAULT_PARSER_CONTEXT_LINES, DEFAULT_PARSER_LINE_LIMIT, FlaggedParserLine,
+    MAX_PARSER_CONTEXT_LINES, MAX_PARSER_LINE_LIMIT, PARSER_REVIEW_DATA_NOTICE, ParserLineContext,
+    ParserLineRange, ParserLinesPage, ParserReviewResult, SemanticReviewGroup,
+    binding_review_complete, expand_review_groups, parser_review_result, surviving_parser_outputs,
+    surviving_script_outputs,
+};
+
+mod batch_perf;
+pub use batch_perf::{
+    IndexedPacks, ValidatedParsers, VerifiedPack, batch_state_definitely_changed, parse_parser_raw,
+    validate_parser_exclusion_fields, validate_source_review,
+};
 
 pub const COMPLETION_MESSAGE: &str = "Complete full discovery + parser inventory to validate whether your environment has any remaining quiet or inaccessible sources.";
 pub const DISCOVERY_WARNING: &str = "Initial environment discovery is extensive. It examines your selected sources through multiple searches and may take substantial time. Agent-assisted discovery can also consume significant model tokens. Review the scope and limits before starting. Completed discovery is saved and reused for future query writing.";
@@ -147,6 +174,30 @@ pub enum InventoryAction {
         arguments: Option<SearchArguments>,
         retrieved_at: String,
     },
+    PrepareNativeScout {
+        environment: EnvironmentId,
+        start: String,
+        end: String,
+        #[cfg_attr(test, schemars(range(min = 1, max = 600)))]
+        max_seconds: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerun: bool,
+    },
+    ImportNativeScout {
+        proof_file: String,
+    },
+    /// Build one native population request from unmeasured fields, without dispatch.
+    PrepareNativeResidual {
+        source_id: String,
+        start: String,
+        end: String,
+        #[cfg_attr(test, schemars(range(min = 1, max = 4000)))]
+        max_fields: usize,
+        #[cfg_attr(test, schemars(range(min = 1, max = 1000)))]
+        max_queries: u32,
+        #[cfg_attr(test, schemars(range(min = 1, max = 3600)))]
+        max_seconds: u64,
+    },
     ConfirmTarget {
         environment: EnvironmentId,
         scope: TargetScope,
@@ -171,13 +222,41 @@ pub enum InventoryAction {
         max_parsers: u32,
         max_seconds: u64,
     },
+    InspectParserLines {
+        parser_id: String,
+        parser_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, schemars(range(min = 1, max = 100)))]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, schemars(range(min = 0, max = 5)))]
+        context_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        only_unreviewed: bool,
+    },
     BindParser {
         source_id: String,
         parser_id: String,
         parser_sha256: String,
         reviewed_at: String,
         evidence: String,
+        #[serde(default)]
         semantics: Vec<SemanticReview>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        semantic_groups: Vec<SemanticReviewGroup>,
+    },
+    ReviewParserLines {
+        source_id: String,
+        parser_id: String,
+        parser_sha256: String,
+        reviewed_at: String,
+        groups: Vec<SemanticReviewGroup>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_existing: bool,
     },
     ParserNotApplicable {
         source_id: String,
@@ -273,6 +352,9 @@ pub enum InventoryAction {
     },
     ImportPack {
         pack_file: String,
+        /// Activated native checkpoint or a bound one-shot receipt matching this pack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_proof_file: Option<String>,
         #[serde(default)]
         mode: ImportPackMode,
         #[serde(default)]
@@ -328,7 +410,10 @@ pub enum BatchAction {
         parser_sha256: String,
         reviewed_at: String,
         evidence: String,
+        #[serde(default)]
         semantics: Vec<SemanticReview>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        semantic_groups: Vec<SemanticReviewGroup>,
     },
     ExcludeParser {
         parser_id: String,
@@ -375,6 +460,7 @@ impl From<BatchAction> for InventoryAction {
                 reviewed_at,
                 evidence,
                 semantics,
+                semantic_groups,
             } => Self::BindParser {
                 source_id,
                 parser_id,
@@ -382,6 +468,7 @@ impl From<BatchAction> for InventoryAction {
                 reviewed_at,
                 evidence,
                 semantics,
+                semantic_groups,
             },
             BatchAction::ExcludeParser {
                 parser_id,
@@ -762,6 +849,9 @@ pub struct PendingInventoryWork {
     pub fields: Vec<String>,
     pub source_types: Vec<String>,
     pub new_source: bool,
+    /// Target confirmation retires the notice. A later run can still supply its volume proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existence_confirmed_at: Option<String>,
     pub revision: u64,
     pub notified_revision: u64,
     pub deferred: bool,
@@ -842,7 +932,7 @@ impl std::fmt::Display for Progress {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum NativeSourceReason {
@@ -892,7 +982,7 @@ fn deserialize_discovery_answer<'de, D: serde::Deserializer<'de>>(
 }
 
 /// A review records its exact parser snapshot and line. It cannot assert observed presence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SemanticReview {
@@ -901,7 +991,7 @@ pub struct SemanticReview {
     pub evidence: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RawSnapshot {
@@ -918,17 +1008,25 @@ impl RawSnapshot {
         if raw.len() > mcp::MAX_RESULT_BYTES {
             return Err(fail("Evidence exceeds the 8 MiB capture limit."));
         }
-        let mut raw_hex = String::with_capacity(raw.len() * 2);
-        use std::fmt::Write;
-        for byte in raw {
-            write!(raw_hex, "{byte:02x}").expect("writing to String");
-        }
         Ok(Self {
             sha256: sha256_hex(raw),
             retrieved_at: retrieved_at.into(),
-            raw_hex,
+            raw_hex: batch_perf::encode_hex(raw),
             extended_result_framing: false,
         })
+    }
+    pub(super) fn from_verified_parts(
+        sha256: String,
+        retrieved_at: String,
+        raw_hex: String,
+        extended_result_framing: bool,
+    ) -> Self {
+        Self {
+            sha256,
+            retrieved_at,
+            raw_hex,
+            extended_result_framing,
+        }
     }
     pub(crate) fn new_search_result(raw: &[u8], retrieved_at: &str) -> Result<Self, Diagnostic> {
         let mut snapshot = Self::new(raw, retrieved_at)?;
@@ -942,16 +1040,7 @@ impl RawSnapshot {
 
     pub fn bytes(&self) -> Result<Vec<u8>, Diagnostic> {
         environment::parse_time(&self.retrieved_at)?;
-        if self.raw_hex.len() > mcp::MAX_RESULT_BYTES * 2 || !self.raw_hex.len().is_multiple_of(2) {
-            return Err(fail("Invalid snapshot bytes."));
-        }
-        let mut bytes = Vec::with_capacity(self.raw_hex.len() / 2);
-        for pair in self.raw_hex.as_bytes().as_chunks::<2>().0 {
-            let text = std::str::from_utf8(pair).map_err(|_| fail("Invalid snapshot encoding."))?;
-            bytes.push(
-                u8::from_str_radix(text, 16).map_err(|_| fail("Invalid snapshot encoding."))?,
-            );
-        }
+        let bytes = batch_perf::decode_hex(&self.raw_hex)?;
         if sha256_hex(&bytes) != self.sha256 {
             return Err(fail(
                 "Snapshot digest does not match its exact saved bytes.",
@@ -980,6 +1069,8 @@ pub struct ScoutEvidence {
     pub plan: ScoutPlan,
     pub snapshot: RawSnapshot,
     pub rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_proof: Option<NativeScoutProof>,
 }
 
 impl ScoutEvidence {
@@ -989,6 +1080,7 @@ impl ScoutEvidence {
             raw_sha256: self.snapshot.sha256.clone(),
             retrieved_at: self.snapshot.retrieved_at.clone(),
             row_count: self.rows,
+            native_provenance: self.native_proof.as_ref().map(NativeScoutProof::provenance),
         }
     }
 }
@@ -1010,7 +1102,7 @@ pub struct ConfirmedTarget {
     pub confirmed_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceReview {
@@ -1020,7 +1112,7 @@ pub struct SourceReview {
     pub evidence: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ParserBinding {
@@ -1038,7 +1130,7 @@ pub enum ParserBinding {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct InventorySource {
@@ -1050,7 +1142,7 @@ pub struct InventorySource {
     pub binding: Option<ParserBinding>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ParserPage {
@@ -1069,7 +1161,7 @@ pub struct ParserDeclarations {
     pub review_lines: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ParserSnapshot {
@@ -1079,7 +1171,7 @@ pub struct ParserSnapshot {
     pub declarations: ParserDeclarations,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ParserExclusion {
@@ -1174,6 +1266,9 @@ pub struct DiscoveryRun {
     /// order. Written only for runs of the current discovery plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quiet_source_ids: Vec<String>,
+    /// Exact field names covered by this Full relay, retained across pack replacement and pruning.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub measured_fields: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pruned_at: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1247,6 +1342,8 @@ pub struct InventoryState {
     #[serde(default)]
     pub active_pack: Option<PackReference>,
     pub discovery_runs: Vec<DiscoveryRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_runs: Vec<NativeRun>,
     pub parser_runs: Vec<ParserRun>,
     pub failures: Vec<InventoryFailure>,
     pub reconciled_evidence_sha256: Option<String>,
@@ -1275,6 +1372,16 @@ pub struct FieldStatus {
     pub declared: bool,
     pub observed: bool,
     pub measured: bool,
+    /// A population record exists, but no adopted or retained run covers this field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_measurement_proof: bool,
+    /// Present in a field listing without a qualifying population measurement.
+    /// False once the field has a qualifying measurement.
+    #[serde(default)]
+    pub listed_only: bool,
+    /// Measured with a qualifying zero count (`measured && !observed`).
+    #[serde(default)]
+    pub measured_zero: bool,
     pub status: Progress,
     pub values: Progress,
     pub values_requested: bool,
@@ -1313,7 +1420,11 @@ pub struct SourceStatus {
     pub interpretation: Progress,
     pub parser: Progress,
     pub measurements: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_measurement: Option<NativeMeasurementStatus>,
     pub observation: Progress,
+    #[serde(default)]
+    pub field_coverage: SourceFieldCoverage,
     pub fields: Vec<FieldStatus>,
     pub record_kinds: Vec<RecordKind>,
     pub unobserved_declared_fields: Vec<String>,
@@ -1392,6 +1503,8 @@ pub struct ScoutSummary {
     pub raw_sha256: String,
     pub retrieved_at: String,
     pub row_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_provenance: Option<NativeScoutProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1443,6 +1556,8 @@ pub struct InventoryStatus {
     pub suspended_parser_exclusions: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_parser_reviews: Vec<CarriedParserReview>,
+    #[serde(default)]
+    pub field_coverage: InventoryFieldCoverage,
     pub sources: Vec<SourceStatus>,
     pub discovery_runs: Vec<DiscoveryRun>,
     pub parser_runs: Vec<ParserRun>,
@@ -1504,6 +1619,14 @@ pub struct CensusSize {
 }
 
 impl QueryObservation {
+    fn confirms_field(&self, source_id: &str, name: &str) -> bool {
+        self.source_id == source_id
+            && self
+                .fields
+                .iter()
+                .any(|field| field.field == name && field.positive_rows > 0)
+    }
+
     /// Orders captures of one source. A later window start outranks more pack measurements, so
     /// a capture is only ever replaced by one that starts no earlier.
     fn capture_rank(
@@ -1765,6 +1888,90 @@ impl QueryObservation {
             }
             Ok(())
         }
+        fn safe_group_by_call(call: &Call, out: &mut BTreeSet<String>) -> Result<(), Diagnostic> {
+            let err = || {
+                fail(
+                    "Derived, aliased, aggregate, join and synthetic result pipelines cannot establish direct field observations.",
+                )
+            };
+            let Some(resolved) = crate::catalog::resolve(call) else {
+                return Err(err());
+            };
+            if !resolved.diagnostics.is_empty() {
+                return Err(err());
+            }
+            if resolved.function.name == "stats" {
+                if call
+                    .args
+                    .iter()
+                    .any(|arg| !arg.name.as_deref().is_none_or(|name| name == "function"))
+                {
+                    return Err(err());
+                }
+                return match resolved.arguments.get("function") {
+                    Some(nested) => safe_group_by_function(nested, out),
+                    None => {
+                        out.insert("_count".into());
+                        Ok(())
+                    }
+                };
+            }
+            if !matches!(
+                resolved.function.name,
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "percentile"
+                    | "range"
+                    | "stdDev"
+                    | "counterAsRate"
+                    | "collect"
+                    | "selectLast"
+                    | "selectFromMax"
+                    | "selectFromMin"
+            ) {
+                return Err(err());
+            }
+            if call.args.iter().any(|arg| !direct(&arg.value)) {
+                return Err(err());
+            }
+            let Some((outputs, retains)) = crate::catalog::aggregate_outputs(call) else {
+                return Err(err());
+            };
+            if retains || outputs.is_empty() || outputs.iter().any(|field| field.contains('*')) {
+                return Err(err());
+            }
+            for field in &outputs {
+                crate::language::plan::checked_field(field)?;
+            }
+            out.extend(outputs);
+            Ok(())
+        }
+        fn safe_group_by_function(
+            value: &AstValue,
+            out: &mut BTreeSet<String>,
+        ) -> Result<(), Diagnostic> {
+            match value {
+                AstValue::Array(items) => {
+                    if items.is_empty() {
+                        return Err(fail(
+                            "Derived, aliased, aggregate, join and synthetic result pipelines cannot establish direct field observations.",
+                        ));
+                    }
+                    for item in items {
+                        safe_group_by_function(item, out)?;
+                    }
+                    Ok(())
+                }
+                AstValue::Word(name) => safe_group_by_call(&Call::new(name, vec![]), out),
+                AstValue::Call(call) => safe_group_by_call(call, out),
+                _ => Err(fail(
+                    "Derived, aliased, aggregate, join and synthetic result pipelines cannot establish direct field observations.",
+                )),
+            }
+        }
         let semantic_steps: Vec<_> = expected.steps.iter().map(Step::semantic).collect();
         for step in semantic_steps.iter() {
             let step = step.as_ref();
@@ -1781,6 +1988,8 @@ impl QueryObservation {
             !query.contains(&b'?') && retained.is_none_or(|saved| saved.event_family.is_some());
         let mut seen_selectors = BTreeSet::new();
         let mut selected: Option<BTreeSet<String>> = None;
+        let mut non_creditable = BTreeSet::<String>::new();
+        let mut grouped = false;
         let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
         for step in semantic_steps.iter() {
             let step = step.as_ref();
@@ -1802,6 +2011,14 @@ impl QueryObservation {
                         }
                         if !matches!(field, "#repo" | "#type") {
                             continue;
+                        }
+                        if selected
+                            .as_ref()
+                            .is_some_and(|fields| !fields.contains(field))
+                        {
+                            return Err(fail(
+                                "Query source selectors must constrain input events before projection or grouping.",
+                            ));
                         }
                         let value = if field == "#repo" {
                             source.repo.as_deref()
@@ -1827,12 +2044,17 @@ impl QueryObservation {
                         ));
                     }
                 }
-                Step::Call(call) if matches!(call.name.as_str(), "select" | "table") => {
+                Step::Call(call)
+                    if call.name.eq_ignore_ascii_case("select")
+                        || call.name.eq_ignore_ascii_case("table") =>
+                {
                     let list = call
                         .args
                         .iter()
                         .position(|arg| arg.name.as_deref().is_none_or(|name| name == "fields"))
-                        .filter(|_| call.name == "table" || call.args.len() == 1);
+                        .filter(|_| {
+                            call.name.eq_ignore_ascii_case("table") || call.args.len() == 1
+                        });
                     let Some(list) = list else {
                         return Err(fail("Observation select requires one direct field list."));
                     };
@@ -1846,9 +2068,77 @@ impl QueryObservation {
                             "Observation row selection cannot compute or import fields.",
                         ));
                     }
-                    selected = Some(projection(&call.args[list].value, selected.as_ref())?);
+                    if non_creditable.is_empty() {
+                        selected = Some(projection(&call.args[list].value, selected.as_ref())?);
+                    } else {
+                        let allowed: BTreeSet<String> = selected
+                            .as_ref()
+                            .into_iter()
+                            .flatten()
+                            .chain(&non_creditable)
+                            .cloned()
+                            .collect();
+                        let projected = projection(&call.args[list].value, Some(&allowed))?;
+                        let kept = projected
+                            .iter()
+                            .filter(|field| {
+                                selected
+                                    .as_ref()
+                                    .is_none_or(|previous| previous.contains(*field))
+                            })
+                            .cloned()
+                            .collect();
+                        non_creditable.retain(|field| projected.contains(field));
+                        selected = Some(kept);
+                    }
                 }
-                Step::Call(call) if matches!(call.name.as_str(), "head" | "tail" | "sort") => {
+                Step::Call(call) if call.name.eq_ignore_ascii_case("groupBy") => {
+                    let err = || {
+                        fail(
+                            "Derived, aliased, aggregate, join and synthetic result pipelines cannot establish direct field observations.",
+                        )
+                    };
+                    let Some(resolved) = crate::catalog::resolve(call) else {
+                        return Err(err());
+                    };
+                    if resolved.function.name != "groupBy" || !resolved.diagnostics.is_empty() {
+                        return Err(err());
+                    }
+                    if resolved
+                        .arguments
+                        .get("limit")
+                        .is_some_and(|value| !direct(value))
+                    {
+                        return Err(fail(
+                            "Observation row selection cannot compute or import fields.",
+                        ));
+                    }
+                    let Some(field_arg) = resolved.arguments.get("field") else {
+                        return Err(err());
+                    };
+                    let keys = projection(field_arg, selected.as_ref())?;
+                    if keys.is_empty() {
+                        return Err(err());
+                    }
+                    let mut agg_outputs = BTreeSet::new();
+                    match resolved.arguments.get("function") {
+                        Some(function) => safe_group_by_function(function, &mut agg_outputs)?,
+                        None => {
+                            agg_outputs.insert("_count".into());
+                        }
+                    }
+                    if !agg_outputs.is_disjoint(&keys) {
+                        return Err(err());
+                    }
+                    selected = Some(keys);
+                    non_creditable = agg_outputs;
+                    grouped = true;
+                }
+                Step::Call(call)
+                    if call.name.eq_ignore_ascii_case("head")
+                        || call.name.eq_ignore_ascii_case("tail")
+                        || call.name.eq_ignore_ascii_case("sort") =>
+                {
                     if call.args.iter().any(|arg| !direct(&arg.value)) {
                         return Err(fail(
                             "Observation row selection cannot compute or import fields.",
@@ -1884,13 +2174,14 @@ impl QueryObservation {
                 "Empty or cap-sized results cannot establish field observations.",
             ));
         }
-        // A retained observation recorded before value shapes existed replays without them.
-        let record_shapes = retained.is_none_or(|saved| {
-            saved
-                .fields
-                .iter()
-                .any(|field| !field.value_shapes.is_empty())
-        });
+        // Grouped rows never supply value shapes; legacy direct observations replay without them.
+        let record_shapes = !grouped
+            && retained.is_none_or(|saved| {
+                saved
+                    .fields
+                    .iter()
+                    .any(|field| !field.value_shapes.is_empty())
+            });
         let mut fields = BTreeMap::<String, (u64, Vec<String>)>::new();
         for row in normalized.rows {
             if let (Some(family), Some(value)) = (&event_family, row.get("#event_simpleName"))
@@ -1912,6 +2203,9 @@ impl QueryObservation {
                 }
             }
             for (field, value) in row {
+                if non_creditable.contains(&field) {
+                    continue;
+                }
                 if selected
                     .as_ref()
                     .is_some_and(|selected| !selected.contains(&field))
@@ -2000,6 +2294,7 @@ pub fn summary(status: &InventoryStatus) -> Value {
             "discovery_runs":status.discovery_runs.len(),"parser_runs":status.parser_runs.len(),"failures":status.failures.len(),
             "unverified_leads":status.unverified_lead_count,"query_observations":status.query_observation_count,"captured_observations":status.captured_observation_count,
             "pending_inventory":status.pending_inventory.len(),"inventory_notifications":status.inventory_notification_count},
+        "field_coverage":status.field_coverage,
         "refresh_settings":status.refresh_settings,"automatic_refresh_available":status.automatic_refresh_available,
         "refresh_reminder":status.refresh_reminder,"refresh_blocked":status.refresh_blocked,
         "capabilities":status.capabilities,"capability_blocked":status.capability_blocked,
@@ -2010,9 +2305,12 @@ pub fn summary(status: &InventoryStatus) -> Value {
             let mut row = json!({"source_id":source.source_id,"selectors":source.selectors,
             "expected":source.expected,"status":source.status,"interpretation":source.interpretation,"parser":source.parser,
             "measurements":source.measurements,"observation":source.observation,"scouted_events":source.scouted_events,
-            "fields":{"total":source.fields.len(),"declared":source.fields.iter().filter(|f|f.declared).count(),
-                "observed":source.fields.iter().filter(|f|f.observed).count(),"measured":source.fields.iter().filter(|f|f.measured).count(),
-                "unobserved_declared":source.unobserved_declared_fields.len()},"next_actions":source.next_actions});
+            "fields":source.field_coverage.counts,
+            "field_listing":source.field_coverage.listing,
+            "next_actions":source.next_actions});
+            if let Some(residual) = &source.field_coverage.residual_action {
+                row["residual_action"] = json!(residual);
+            }
             if let Some(quiet) = &source.quiet {
                 row["quiet"] = json!(quiet);
             }
@@ -2297,6 +2595,29 @@ fn probe_id_valid(value: &str) -> bool {
     })
 }
 
+fn scout_contains_source(scout: &ScoutEvidence, source_id: &str) -> bool {
+    let Ok(result) = scout.snapshot.normalized_result() else {
+        return false;
+    };
+    result.rows.iter().any(|row| {
+        let selectors = Scope {
+            repo: row
+                .get("#repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            type_: row
+                .get("#type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            event: None,
+        };
+        (selectors.repo.is_some() || selectors.type_.is_some())
+            && discovery::source_id(&selectors) == source_id
+    })
+}
+
 fn inventory_work_run(
     runs: &[DiscoveryRun],
     work: &PendingInventoryWork,
@@ -2438,6 +2759,8 @@ fn fields_shown(shown: &ShownFields, capture: &QueryObservation) -> bool {
     })
 }
 
+type ValidatedCatalog = (bool, BTreeSet<String>, BTreeMap<String, Option<String>>);
+
 impl InventoryState {
     pub fn capability_blocked(&self) -> bool {
         self.capability_runs.iter().any(|run| run.blocked())
@@ -2493,12 +2816,28 @@ impl InventoryState {
         let mut work_ids = BTreeSet::new();
         for work in &self.pending_inventory {
             scope_ok(&work.source)?;
+            if let Some(at) = &work.existence_confirmed_at {
+                environment::parse_time(at)?;
+                if work.new_source
+                    || !work.fields.is_empty()
+                    || !work.source_types.is_empty()
+                    || !(self.sources.iter().any(|s| s.id == work.id)
+                        || self.is_repo_represented(&work.source))
+                {
+                    return Err(fail(
+                        "An existence confirmation requires a tracked source and no outstanding field or type questions.",
+                    ));
+                }
+            }
             if work.id != discovery::source_id(&work.source)
                 || !work_ids.insert(&work.id)
                 || work.revision == 0
                 || work.notified_revision > work.revision
                 || work.after_run > self.discovery_runs.len()
-                || (!work.new_source && work.fields.is_empty() && work.source_types.is_empty())
+                || (work.existence_confirmed_at.is_none()
+                    && !work.new_source
+                    && work.fields.is_empty()
+                    && work.source_types.is_empty())
             {
                 return Err(fail(
                     "Invalid pending inventory identity, revision or coverage boundary.",
@@ -2533,7 +2872,7 @@ impl InventoryState {
                 Some(WorkResolution::Inventoried { run, evidence }) => {
                     validate_inventory_work_proof(&self.discovery_runs, work, run, evidence)?;
                 }
-                _ => {}
+                None => {}
             }
         }
         let mut attempt_ids = BTreeSet::new();
@@ -2690,19 +3029,87 @@ impl InventoryState {
         true
     }
 
+    /// Whether `id` is confirmed as an expected source, excluding a full-environment census
+    /// source first introduced at or after the latest confirmation timestamp.
+    fn is_confirmed_source_id(&self, id: &str) -> bool {
+        if !self.sources.iter().any(|s| s.id == id && s.expected) {
+            return false;
+        }
+        let Some(target) = &self.target else {
+            return false;
+        };
+        if target.scope != TargetScope::FullEnvironment {
+            return true;
+        }
+        let Ok(confirmed_at) = environment::parse_time(&target.confirmed_at) else {
+            return false;
+        };
+        let earliest_scout = self
+            .scouting
+            .iter()
+            .filter(|scout| scout_contains_source(scout, id))
+            .filter_map(|scout| environment::parse_time(&scout.snapshot.retrieved_at).ok())
+            .min();
+        earliest_scout.is_none_or(|at| at < confirmed_at)
+    }
+
+    /// Whether `scope` omits `#type` for a repository that this inventory already represents.
+    pub fn is_repo_represented(&self, scope: &Scope) -> bool {
+        scope.type_.is_none()
+            && scope.event.is_none()
+            && scope.repo.as_deref().is_some_and(|repo| {
+                self.sources.iter().any(|s| {
+                    s.selectors.type_.is_some() && s.selectors.repo.as_deref() == Some(repo)
+                })
+            })
+    }
+
+    fn existence_question_open(&self, work: &PendingInventoryWork) -> bool {
+        work.new_source
+            && !self.is_confirmed_source_id(&work.id)
+            && !self.is_repo_represented(&work.source)
+    }
+
+    /// Projects a saved pending item to its open actionable view, retiring covered existence
+    /// questions on legacy saved leads without mutating stored state during read-only assessment.
+    pub fn open_pending_work(&self, work: &PendingInventoryWork) -> Option<PendingInventoryWork> {
+        if work.resolution.is_some() {
+            return None;
+        }
+        let new_source = self.existence_question_open(work);
+        if !new_source && work.fields.is_empty() && work.source_types.is_empty() {
+            return None;
+        }
+        let mut projected = work.clone();
+        projected.new_source = new_source;
+        Some(projected)
+    }
+
+    pub fn has_open_pending_work(&self, work: &PendingInventoryWork) -> bool {
+        work.resolution.is_none()
+            && (self.existence_question_open(work)
+                || !work.fields.is_empty()
+                || !work.source_types.is_empty())
+    }
+
     pub fn inventory_notifications(&self) -> Vec<PendingInventoryWork> {
         self.pending_inventory
             .iter()
-            .filter(|w| w.resolution.is_none() && w.notified_revision < w.revision)
-            .cloned()
+            .filter_map(|w| self.open_pending_work(w))
+            .filter(|w| w.notified_revision < w.revision)
             .collect()
     }
 
     pub fn notification_snapshot(&self) -> Result<Option<InventoryNoticeSnapshot>, Diagnostic> {
         self.validate()?;
+        let open: Vec<_> = self
+            .pending_inventory
+            .iter()
+            .filter_map(|w| self.open_pending_work(w))
+            .collect();
         inventory_notice_snapshot(
             self.target.as_ref().map(|target| &target.environment),
-            &self.pending_inventory,
+            &open,
         )
     }
 
@@ -2909,7 +3316,8 @@ impl InventoryState {
             for field in &hint.fields {
                 crate::language::plan::checked_field(field)?;
             }
-            let new_source = !candidate.sources.iter().any(|s| s.selectors == hint.source);
+            let new_source = !candidate.sources.iter().any(|s| s.selectors == hint.source)
+                && !candidate.is_repo_represented(&hint.source);
             let id = discovery::source_id(&hint.source);
             let queued =
                 candidate.queue_inventory_work(hint.source, hint.fields, vec![], new_source)?;
@@ -2945,6 +3353,12 @@ impl InventoryState {
             return Ok(false);
         }
         let id = discovery::source_id(&source);
+        let clear_stale_new_source = !new_source
+            && self
+                .pending_inventory
+                .iter()
+                .find(|w| w.id == id)
+                .is_some_and(|w| w.new_source && !self.existence_question_open(w));
         let work = if let Some(index) = self.pending_inventory.iter().position(|w| w.id == id) {
             &mut self.pending_inventory[index]
         } else {
@@ -2959,6 +3373,7 @@ impl InventoryState {
                 fields: vec![],
                 source_types: vec![],
                 new_source: false,
+                existence_confirmed_at: None,
                 revision: 0,
                 notified_revision: 0,
                 deferred: false,
@@ -2985,12 +3400,16 @@ impl InventoryState {
             retained.sort();
         }
         if changed {
+            if clear_stale_new_source {
+                work.new_source = false;
+            }
             work.revision = work
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| fail("Inventory work revision overflow."))?;
             work.deferred = false;
             work.resolution = None;
+            work.existence_confirmed_at = None;
             work.after_run = self.discovery_runs.len();
             work.capture_boundary = None;
         }
@@ -3004,8 +3423,18 @@ impl InventoryState {
     ) -> Result<(), Diagnostic> {
         let mut candidate = self.clone();
         for revision in work {
-            let entry = candidate.pending_inventory.iter_mut().find(|w| w.id == revision.id && w.revision == revision.revision && w.resolution.is_none())
-                .ok_or_else(|| fail("Inventory work changed; inspect its current revision before acknowledging."))?;
+            let index = candidate
+                .pending_inventory
+                .iter()
+                .position(|w| {
+                    w.id == revision.id
+                        && w.revision == revision.revision
+                        && candidate.has_open_pending_work(w)
+                })
+                .ok_or_else(|| {
+                    fail("Inventory work changed; inspect its current revision before acknowledging.")
+                })?;
+            let entry = &mut candidate.pending_inventory[index];
             entry.notified_revision = entry.revision;
             entry.deferred = defer;
         }
@@ -3049,7 +3478,26 @@ impl InventoryState {
         status: &InventoryStatus,
         evidence: &[InventoryRunEvidence],
     ) -> Result<(), Diagnostic> {
-        self.validate()?;
+        self.resolve_inventoried_work_inner(status, evidence, None)?;
+        Ok(())
+    }
+
+    pub fn resolve_inventoried_work_with_evidence_cached(
+        &mut self,
+        status: &InventoryStatus,
+        evidence: &[InventoryRunEvidence],
+        validated: &mut ValidatedParsers<'_>,
+    ) -> Result<bool, Diagnostic> {
+        self.resolve_inventoried_work_inner(status, evidence, Some(validated))
+    }
+
+    fn resolve_inventoried_work_inner(
+        &mut self,
+        status: &InventoryStatus,
+        evidence: &[InventoryRunEvidence],
+        mut validated: Option<&mut ValidatedParsers<'_>>,
+    ) -> Result<bool, Diagnostic> {
+        self.validate_inner(validated.as_deref_mut())?;
         if status.environment.as_ref() != self.target.as_ref().map(|target| &target.environment) {
             return Err(fail(
                 "Inventory work status requires its exact confirmed environment.",
@@ -3057,7 +3505,7 @@ impl InventoryState {
         }
         let Some(environment) = status.environment.as_ref() else {
             return if evidence.is_empty() {
-                Ok(())
+                Ok(false)
             } else {
                 Err(fail("Inventory run evidence requires a confirmed target."))
             };
@@ -3290,13 +3738,17 @@ impl InventoryState {
             validate_inventory_work_proof(&self.discovery_runs, work, &run, &evidence)?;
             resolutions.push((work_index, WorkResolution::Inventoried { run, evidence }));
         }
+        let changed = !resolutions.is_empty();
         for (index, resolution) in resolutions {
             let work = &mut self.pending_inventory[index];
             work.resolution = Some(resolution);
             work.deferred = false;
             work.notified_revision = work.revision;
         }
-        self.validate()
+        if changed {
+            self.validate_inner(validated)?;
+        }
+        Ok(changed)
     }
 
     pub fn prepare_refresh(
@@ -3635,6 +4087,7 @@ impl InventoryState {
             packs: vec![],
             active_pack: None,
             discovery_runs: vec![],
+            native_runs: vec![],
             parser_runs: vec![],
             failures: vec![],
             reconciled_evidence_sha256: None,
@@ -3660,7 +4113,8 @@ impl InventoryState {
         };
         copy.refresh_attempts.clear();
         copy.capability_runs.clear();
-        // Captured searches are not inventory evidence.
+        // Query-only unverified field hints and captured searches are not inventory evidence.
+        copy.unverified_leads.clear();
         copy.captured_observations.clear();
         copy.schema_version =
             copy.field_evidence_schema_version
@@ -3677,6 +4131,8 @@ impl InventoryState {
             reference.cleanup_pending = false;
         }
         for run in &mut copy.discovery_runs {
+            // Derived from the committed snapshot, including when backfilled at pruning.
+            run.measured_fields.clear();
             run.pruned_at = None;
             run.cleanup_pending = false;
         }
@@ -3684,9 +4140,7 @@ impl InventoryState {
             work.notified_revision = 0;
             work.deferred = false;
         }
-        serde_json::to_vec(&copy)
-            .map(|b| sha256_hex(&b))
-            .map_err(|_| fail("Cannot serialize inventory evidence."))
+        environment::json_sha256(&copy).map_err(|_| fail("Cannot serialize inventory evidence."))
     }
     pub fn run_pack_claimants(
         &self,
@@ -3782,6 +4236,83 @@ impl InventoryState {
     }
 
     pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.validate_inner(None)?;
+        Ok(())
+    }
+
+    /// Runs full validation and returns a proof token for the immutable parser snapshots and
+    /// catalog pages so a locked batch can skip re-parsing unchanged parser resources.
+    pub fn validate_and_cache_parsers(&self) -> Result<ValidatedParsers<'_>, Diagnostic> {
+        let (complete, ids, saved_resources) = self.validate_inner_full(None)?;
+        Ok(ValidatedParsers::new_borrowed(
+            &self.parsers,
+            &self.parser_pages,
+            complete,
+            ids,
+            saved_resources,
+        ))
+    }
+
+    /// Validates the entire state, skipping re-parsing of `parsers` and `parser_pages` only when
+    /// they are byte-equal to the previously validated snapshot in `cache`.
+    pub fn validate_using_parser_cache(
+        &self,
+        cache: &mut ValidatedParsers<'_>,
+    ) -> Result<(), Diagnostic> {
+        self.validate_inner(Some(cache))?;
+        Ok(())
+    }
+
+    pub fn import_parser_inventory_cached(
+        &mut self,
+        pages: Vec<ParserPage>,
+        parsers: Vec<ParserSnapshot>,
+        cache: &mut ValidatedParsers<'_>,
+    ) -> Result<ParserReviewCounts, Diagnostic> {
+        let counts = self.import_parser_inventory(pages, parsers)?;
+        cache.refresh_from_validated(self)?;
+        Ok(counts)
+    }
+
+    fn validate_inner(
+        &self,
+        cache: Option<&mut ValidatedParsers<'_>>,
+    ) -> Result<(bool, BTreeSet<String>), Diagnostic> {
+        let (complete, ids, _) = self.validate_inner_full(cache)?;
+        Ok((complete, ids))
+    }
+
+    fn validate_inner_full(
+        &self,
+        parser_cache: Option<&mut ValidatedParsers<'_>>,
+    ) -> Result<ValidatedCatalog, Diagnostic> {
+        self.validate_parser_catalog(self.validate_references()?, parser_cache)
+    }
+
+    /// Validate identities, paths and observation bindings before starting any pack read.
+    /// The independent parser checks must also pass before either result is used.
+    #[doc(hidden)]
+    pub fn validate_with_pack_read<T>(&self, read: impl FnOnce() -> T) -> Result<T, Diagnostic> {
+        let lookup = self.validate_references()?;
+        let validate = || self.validate_parser_catalog(lookup, None).map(|_| ());
+        if self.parsers.is_empty() || self.active_pack.is_none() {
+            validate()?;
+            return Ok(read());
+        }
+        std::thread::scope(|scope| {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, validate) else {
+                self.validate()?;
+                return Ok(read());
+            };
+            let result = read();
+            worker
+                .join()
+                .map_err(|_| fail("Parser validation interrupted."))??;
+            Ok(result)
+        })
+    }
+
+    fn validate_references(&self) -> Result<batch_perf::ParserLookup<'_>, Diagnostic> {
         if self.format != "cqlmatic-inventory-state"
             || !matches!(self.schema_version, 1..=STATE_VERSION)
         {
@@ -3797,6 +4328,7 @@ impl InventoryState {
         }
         self.validate_refresh()?;
         self.validate_prune_markers()?;
+        self.validate_native_runs()?;
         if self.schema_version < 4 && !self.capability_runs.is_empty() {
             return Err(fail(
                 "Legacy inventory states cannot attest capability checks.",
@@ -3852,6 +4384,7 @@ impl InventoryState {
             text(&target.context)?;
             environment::parse_time(&target.confirmed_at)?;
         }
+        let parser_lookup = batch_perf::ParserLookup::build(self);
         let mut ids = BTreeSet::new();
         for source in &self.sources {
             scope_ok(&source.selectors)?;
@@ -3859,16 +4392,25 @@ impl InventoryState {
                 return Err(fail("Inconsistent or duplicate source identity."));
             }
             if let Some(review) = &source.review {
-                text(&review.purpose)?;
-                text(&review.data_model)?;
-                text(&review.evidence)?;
-                environment::parse_time(&review.reviewed_at)?;
+                validate_source_review(review)?;
             }
             if let Some(binding) = &source.binding {
-                self.validate_binding(binding)?;
+                self.validate_binding_with(binding, Some(&parser_lookup))?;
             }
         }
         for run in &self.discovery_runs {
+            if run.measured_fields.iter().any(|(id, fields)| {
+                run.mode != DiscoveryMode::Full
+                    || run.status != "complete"
+                    || !run.source_ids.contains(id)
+                    || run.quiet_source_ids.contains(id)
+                    || fields.is_empty()
+                    || fields.iter().any(String::is_empty)
+            }) {
+                return Err(fail(
+                    "Measured relay fields require a completed Full run for a selected source with events.",
+                ));
+            }
             let mut remaining = run.source_ids.iter();
             let mut seen_quiet = BTreeSet::new();
             if !run
@@ -3887,6 +4429,7 @@ impl InventoryState {
         if let Some(plan) = &self.scout_plan {
             validate_scout_plan(plan)?;
         }
+        let mut native_scouts = BTreeSet::new();
         for scout in &self.scouting {
             validate_scout_plan(&scout.plan)?;
             if let Some(target) = &self.target
@@ -3896,6 +4439,21 @@ impl InventoryState {
             }
             if scout.snapshot.normalized_result()?.rows.len() != scout.rows {
                 return Err(fail("Scouting row count differs from saved evidence."));
+            }
+            if let Some(proof) = &scout.native_proof {
+                proof.validate()?;
+                if !native_scouts.insert(&proof.run_id) {
+                    return Err(fail("A native scout run may be retained only once."));
+                }
+                validate_full_scout_rows(&scout.snapshot.bytes()?)?;
+                if scout.plan.arguments.repository != "search-all"
+                    || environment::parse_time(&scout.snapshot.retrieved_at)?
+                        < environment::parse_time(&scout.plan.arguments.end)?
+                {
+                    return Err(fail(
+                        "Native scout evidence must retain its full census target and window.",
+                    ));
+                }
             }
         }
         if self.unverified_leads.len() > 1000
@@ -3929,7 +4487,7 @@ impl InventoryState {
             if !observations.insert(&observation.id)
                 || (captured
                     && observation.caller_assertion != QueryResultAssertion::ClientHookCapture)
-                || !self.sources.iter().any(|s| s.id == observation.source_id)
+                || !self.allows_observation_source_id(&observation.source_id)
                 || self
                     .target
                     .as_ref()
@@ -3940,19 +4498,36 @@ impl InventoryState {
                 ));
             }
         }
-        let mut parsers = BTreeSet::new();
-        for parser in &self.parsers {
-            let parsed = parse_parser(&parser.id, parser.snapshot.clone())?;
-            if !parsers.insert(&parser.id)
-                || parser.declarations != parsed.declarations
-                || parser.name != parsed.name
-            {
-                return Err(fail(
-                    "Parser declaration extraction differs from its saved snapshot.",
-                ));
+        Ok(parser_lookup)
+    }
+
+    fn validate_parser_catalog(
+        &self,
+        parser_lookup: batch_perf::ParserLookup<'_>,
+        parser_cache: Option<&mut ValidatedParsers<'_>>,
+    ) -> Result<ValidatedCatalog, Diagnostic> {
+        let cache_hit = parser_cache
+            .as_deref()
+            .is_some_and(|cache| cache.matches(self));
+        let (catalog_complete, catalog_ids) = if cache_hit {
+            let cache = parser_cache.as_deref().expect("cache hit");
+            (cache.catalog_complete, cache.catalog_ids.clone())
+        } else {
+            let mut parsers = BTreeSet::new();
+            for parser in &self.parsers {
+                let raw = parser.snapshot.bytes()?;
+                let (name, declarations) = batch_perf::parse_parser_fields(&parser.id, &raw)?;
+                if !parsers.insert(&parser.id)
+                    || parser.declarations != declarations
+                    || parser.name != name
+                {
+                    return Err(fail(
+                        "Parser declaration extraction differs from its saved snapshot.",
+                    ));
+                }
             }
-        }
-        catalog(self)?;
+            catalog(self)?
+        };
         let mut binding_keys: BTreeSet<_> = self
             .sources
             .iter()
@@ -3967,15 +4542,18 @@ impl InventoryState {
                 exclusion.parser_id.as_str(),
                 exclusion.parser_sha256.as_str(),
             );
-            self.parser_version(id, hash)?;
+            if parser_lookup.parser_version(id, hash).is_none() {
+                return Err(fail(
+                    "Binding must identify an exact saved parser ID and SHA-256 snapshot.",
+                ));
+            }
             if !exclusion_ids.insert(id) || active_ids.contains(id) {
                 return Err(fail(
                     "A parser cannot have duplicate exclusions or be both actively bound and excluded.",
                 ));
             }
             exclusion_keys.insert((id, hash));
-            environment::parse_time(&exclusion.reviewed_at)?;
-            text(&exclusion.reason)?;
+            validate_parser_exclusion_fields(&exclusion.reviewed_at, &exclusion.reason)?;
         }
         let mut carried = BTreeSet::new();
         for carry in &self.carried_parser_reviews {
@@ -3986,10 +4564,7 @@ impl InventoryState {
                 || carry.reviewed_sha256 == carry.saved_sha256
                 || !carried.insert(key)
                 || !active_keys.contains(&key)
-                || !self
-                    .parsers
-                    .iter()
-                    .any(|p| p.id == carry.parser_id && p.snapshot.sha256 == carry.saved_sha256)
+                || !parser_lookup.contains_exact(&carry.parser_id, &carry.saved_sha256)
             {
                 return Err(fail(
                     "A carried parser review must match an active review and its saved re-encoded definition.",
@@ -4006,7 +4581,15 @@ impl InventoryState {
         let mut held_bindings = BTreeSet::new();
         let mut held_exclusions = BTreeSet::new();
         let mut held_resources = BTreeMap::new();
-        let mut saved_resources = BTreeMap::new();
+        let mut saved_resources: BTreeMap<String, Option<String>> = if cache_hit {
+            parser_cache
+                .as_deref()
+                .expect("cache hit")
+                .saved_resources
+                .clone()
+        } else {
+            BTreeMap::new()
+        };
         let mut held_sources = BTreeSet::new();
         for held in &self.suspended_parser_reviews {
             let (parser_id, parser_sha256, resource_sha256) = match held {
@@ -4086,11 +4669,13 @@ impl InventoryState {
                     .find(|parser| parser.id == *parser_id)
                     .map(|parser| parser_resource_sha256(&parser.snapshot))
                     .transpose()?;
-                saved_resources.insert(parser_id.as_str(), digest);
+                saved_resources.insert(parser_id.clone(), digest);
             }
             if !parser_digest_valid(parser_sha256)
                 || !parser_digest_valid(resource_sha256)
-                || self.parser_version(parser_id, parser_sha256).is_ok()
+                || parser_lookup
+                    .parser_version(parser_id, parser_sha256)
+                    .is_some()
                 || saved_resources[parser_id.as_str()].as_ref() == Some(resource_sha256)
             {
                 return Err(fail(
@@ -4113,7 +4698,19 @@ impl InventoryState {
                 "A parser definition cannot be both bound and excluded.",
             ));
         }
-        Ok(())
+        if let Some(cache) = parser_cache {
+            if cache_hit {
+                cache.saved_resources = saved_resources.clone();
+            } else {
+                cache.update_owned(
+                    self,
+                    catalog_complete,
+                    catalog_ids.clone(),
+                    saved_resources.clone(),
+                );
+            }
+        }
+        Ok((catalog_complete, catalog_ids, saved_resources))
     }
     pub fn prepare_scout(
         &mut self,
@@ -4263,6 +4860,7 @@ impl InventoryState {
             plan: plan.clone(),
             snapshot: RawSnapshot::new_search_result(raw, retrieved_at)?,
             rows: result.rows.len(),
+            native_proof: None,
         };
         if self.scouting.iter().any(|scout| {
             scout.plan == evidence.plan
@@ -4392,6 +4990,36 @@ impl InventoryState {
                 binding: None,
             });
         }
+        let confirmed_ids: BTreeSet<String> = self
+            .sources
+            .iter()
+            .filter(|s| s.expected)
+            .map(|s| s.id.clone())
+            .collect();
+        let confirmed_repos: BTreeSet<String> = self
+            .sources
+            .iter()
+            .filter(|s| s.expected)
+            .filter_map(|s| s.selectors.repo.clone())
+            .collect();
+        for work in &mut self.pending_inventory {
+            let covered = confirmed_ids.contains(&work.id)
+                || (work.source.type_.is_none()
+                    && work.source.event.is_none()
+                    && work
+                        .source
+                        .repo
+                        .as_ref()
+                        .is_some_and(|repo| confirmed_repos.contains(repo)));
+            if work.resolution.is_none() && work.new_source && covered {
+                work.new_source = false;
+                if work.fields.is_empty() && work.source_types.is_empty() {
+                    work.existence_confirmed_at = Some(now.into());
+                    work.deferred = false;
+                    work.notified_revision = work.revision;
+                }
+            }
+        }
         if self.refresh_reminder.is_none() {
             self.refresh_reminder = Some(RefreshReminder {
                 environment: environment.clone(),
@@ -4460,6 +5088,15 @@ impl InventoryState {
     ) -> Result<(), Diagnostic> {
         let mut candidate = self.clone();
         for lead in leads {
+            let source_id = discovery::source_id(&lead.source);
+            if self
+                .query_observations
+                .iter()
+                .chain(&self.captured_observations)
+                .any(|observation| observation.confirms_field(&source_id, &lead.field))
+            {
+                continue;
+            }
             if !candidate
                 .unverified_leads
                 .iter()
@@ -4534,6 +5171,9 @@ impl InventoryState {
             }
             return Ok(());
         }
+        candidate.unverified_leads.retain(|lead| {
+            !observation.confirms_field(&discovery::source_id(&lead.source), &lead.field)
+        });
         ledger.push(observation);
         if captured {
             candidate.drop_covered_captures()?;
@@ -4541,6 +5181,34 @@ impl InventoryState {
         candidate.validate()?;
         *self = candidate;
         Ok(())
+    }
+    /// Whether an observation at `source` matches an exact confirmed expected source or is a
+    /// repository-only scope covering an expected source in that repository.
+    pub fn allows_observation_scope(&self, source: &Scope) -> bool {
+        let source_id = discovery::source_id(source);
+        self.sources
+            .iter()
+            .any(|known| known.id == source_id && known.expected && known.selectors == *source)
+            || (source.repo.is_some()
+                && source.type_.is_none()
+                && source.event.is_none()
+                && self
+                    .sources
+                    .iter()
+                    .any(|known| known.expected && known.selectors.repo == source.repo))
+    }
+    /// Whether a retained observation's source ID matches a saved source or its repository scope.
+    fn allows_observation_source_id(&self, source_id: &str) -> bool {
+        self.sources.iter().any(|source| {
+            source.id == source_id
+                || source.selectors.repo.as_ref().is_some_and(|repo| {
+                    discovery::source_id(&Scope {
+                        repo: Some(repo.clone()),
+                        type_: None,
+                        event: None,
+                    }) == source_id
+                })
+        })
     }
     pub fn source_mut(&mut self, id: &str) -> Result<&mut InventorySource, Diagnostic> {
         let index = self
@@ -4686,6 +5354,14 @@ impl InventoryState {
             })
     }
     pub fn validate_binding(&self, binding: &ParserBinding) -> Result<(), Diagnostic> {
+        self.validate_binding_with(binding, None)
+    }
+
+    fn validate_binding_with(
+        &self,
+        binding: &ParserBinding,
+        lookup: Option<&batch_perf::ParserLookup<'_>>,
+    ) -> Result<(), Diagnostic> {
         match binding {
             ParserBinding::Parser {
                 parser_id,
@@ -4694,14 +5370,23 @@ impl InventoryState {
                 evidence,
                 semantics,
             } => {
-                let parser = self.parser_version(parser_id, parser_sha256)?;
+                let parser = match lookup {
+                    Some(lookup) => lookup.parser_version(parser_id, parser_sha256).ok_or_else(
+                        || {
+                            fail(
+                                "Binding must identify an exact saved parser ID and SHA-256 snapshot.",
+                            )
+                        },
+                    )?,
+                    None => self.parser_version(parser_id, parser_sha256)?,
+                };
+                let flagged: BTreeSet<u32> =
+                    parser.declarations.review_lines.iter().copied().collect();
                 let mut reviewed = BTreeSet::new();
                 for semantic in semantics {
                     text(&semantic.interpretation)?;
                     text(&semantic.evidence)?;
-                    if !parser.declarations.review_lines.contains(&semantic.line)
-                        || !reviewed.insert(semantic.line)
-                    {
+                    if !flagged.contains(&semantic.line) || !reviewed.insert(semantic.line) {
                         return Err(fail(
                             "Semantic review must refer to distinct pending parser lines.",
                         ));
@@ -4721,6 +5406,56 @@ impl InventoryState {
         }
         Ok(())
     }
+    /// Returns `Some(review_is_complete)` only when `source_id` has an active, exact-snapshot
+    /// explicit parser binding whose script provably produces `field` as an unconditional
+    /// surviving output.
+    pub fn parser_output_advice(&self, source_id: &str, field: &str) -> Option<bool> {
+        parsers::parser_output_advice(self, source_id, field)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_parser_lines(
+        &self,
+        parser_id: &str,
+        parser_sha256: &str,
+        source_id: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        context_lines: Option<usize>,
+        only_unreviewed: bool,
+    ) -> Result<ParserLinesPage, Diagnostic> {
+        parsers::inspect_parser_lines(
+            self,
+            parser_id,
+            parser_sha256,
+            source_id,
+            offset,
+            limit,
+            context_lines,
+            only_unreviewed,
+        )
+    }
+
+    pub fn review_parser_lines(
+        &mut self,
+        source_id: &str,
+        parser_id: &str,
+        parser_sha256: &str,
+        reviewed_at: String,
+        groups: &[SemanticReviewGroup],
+        replace_existing: bool,
+    ) -> Result<ParserReviewResult, Diagnostic> {
+        parsers::apply_review_parser_lines(
+            self,
+            source_id,
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            groups,
+            replace_existing,
+        )
+    }
+
     pub fn import_parser_inventory(
         &mut self,
         pages: Vec<ParserPage>,
@@ -4922,14 +5657,34 @@ impl InventoryState {
             if let Some(ParserBinding::Parser {
                 parser_id,
                 parser_sha256,
+                semantics,
                 ..
             }) = &source.binding
                 && !(self.discovery_mode == DiscoveryMode::Quick
                     && self.quick_depth == QuickDepth::SourcesOnly)
             {
                 let parser = self.parser_version(parser_id, parser_sha256)?;
-                let declaration = &parser.declarations;
-                contracts.push(json!({"source":source.selectors,"contract":ParserContract { source:"Explicit reviewed inventory parser binding".into(), parser:parser.id.clone(), retrieved_at:parser.snapshot.retrieved_at.clone(), source_hash:Some(parser.snapshot.sha256.clone()), declared_fields:declaration.fields.clone(), fields_to_tag:declaration.fields_to_tag.clone(), array_fields:declaration.array_fields.clone(), details:None }}));
+                if parsers::binding_review_complete(parser, semantics) {
+                    let surviving = parsers::surviving_parser_outputs(parser)?;
+                    if !surviving.is_empty() {
+                        let declared_fields: Vec<String> = surviving.iter().cloned().collect();
+                        let fields_to_tag: Vec<String> = parser
+                            .declarations
+                            .fields_to_tag
+                            .iter()
+                            .filter(|tag| {
+                                surviving.contains(&format!("#{}", tag.trim_start_matches('#')))
+                            })
+                            .cloned()
+                            .collect();
+                        let array_fields: Vec<String> = surviving
+                            .iter()
+                            .filter(|field| field.contains("[]"))
+                            .cloned()
+                            .collect();
+                        contracts.push(json!({"source":source.selectors,"contract":ParserContract { source:"Explicit reviewed inventory parser binding".into(), parser:parser.id.clone(), retrieved_at:parser.snapshot.retrieved_at.clone(), source_hash:Some(parser.snapshot.sha256.clone()), declared_fields, fields_to_tag, array_fields, details:None }}));
+                    }
+                }
             }
         }
         if ids
@@ -5311,10 +6066,10 @@ fn catalog(state: &InventoryState) -> Result<(bool, BTreeSet<String>), Diagnosti
             }
         }
     }
+    let parser_ids: std::collections::HashSet<&str> =
+        state.parsers.iter().map(|p| p.id.as_str()).collect();
     complete &= total.is_some_and(|t| t == ids.len() as u64);
-    complete &= ids
-        .iter()
-        .all(|id| state.parsers.iter().any(|p| &p.id == id));
+    complete &= ids.iter().all(|id| parser_ids.contains(id.as_str()));
     if state.parsers.iter().any(|p| !ids.contains(&p.id)) {
         return Err(fail(
             "Parser detail ID is absent from the saved catalog pages.",
@@ -5367,34 +6122,7 @@ fn parser_resource(raw: &[u8]) -> Result<&RawValue, Diagnostic> {
 
 pub fn parse_parser(id: &str, snapshot: RawSnapshot) -> Result<ParserSnapshot, Diagnostic> {
     let raw = snapshot.bytes()?;
-    let resource = parser_resource(&raw)?;
-    let parser: RawJsonObject<'_> = serde_json::from_str(resource.get())
-        .map_err(|_| fail("Native parser resource must be a JSON object."))?;
-    let string = |field| {
-        parser
-            .get(field)
-            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
-    };
-    if string("id").as_deref() != Some(id) {
-        return Err(fail(
-            "Parser detail ID differs from the explicitly requested catalog ID.",
-        ));
-    }
-    let name = string("name").unwrap_or_else(|| id.into());
-    let script = string("script").ok_or_else(|| {
-        fail("Native parser resource needs a script string; unsupported shapes remain pending.")
-    })?;
-    let tags: Vec<String> = parser
-        .get("fields_to_tag")
-        .map(|raw| {
-            serde_json::from_str(raw.get())
-                .map_err(|_| fail("fields_to_tag must be an array of field names."))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let declarations = extract_declarations(&script, &tags)?;
-    // Check the entire resource now, including strings and nesting in unknown fields.
-    canonical_parser_resource(resource)?;
+    let (name, declarations) = batch_perf::parse_parser_fields(id, &raw)?;
     Ok(ParserSnapshot {
         id: id.into(),
         name,
@@ -5664,18 +6392,48 @@ fn assess_inner(
     packs: &[Pack],
     include_quiet_census: bool,
 ) -> Result<InventoryStatus, Diagnostic> {
-    state.validate()?;
-    let target = state.target.as_ref();
+    let (catalog_complete, parser_ids) = state.validate_inner(None)?;
     let verified_packs = verify_packs(state, packs)?;
-    let (catalog_complete, parser_ids) = catalog(state)?;
+    let indexed_packs = IndexedPacks::from_verified_map(state, &verified_packs);
+    assess_inner_indexed(
+        state,
+        &indexed_packs,
+        catalog_complete,
+        &parser_ids,
+        include_quiet_census,
+        None,
+    )
+}
+
+fn assess_inner_indexed(
+    state: &InventoryState,
+    indexed_packs: &IndexedPacks,
+    catalog_complete: bool,
+    parser_ids: &BTreeSet<String>,
+    include_quiet_census: bool,
+    known_evidence_digest: Option<&str>,
+) -> Result<InventoryStatus, Diagnostic> {
+    let target = state.target.as_ref();
+    let bound_ids: std::collections::HashSet<&str> = state
+        .sources
+        .iter()
+        .filter_map(|s| match &s.binding {
+            Some(ParserBinding::Parser { parser_id, .. }) => Some(parser_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let excluded_ids: std::collections::HashSet<&str> = state
+        .parser_exclusions
+        .iter()
+        .map(|e| e.parser_id.as_str())
+        .collect();
     let mut unclassified = Vec::new();
     for id in parser_ids {
-        let bound = state.sources.iter().any(|s| matches!(&s.binding, Some(ParserBinding::Parser { parser_id, .. }) if parser_id == &id));
-        let excluded = state.parser_exclusions.iter().any(|e| e.parser_id == id);
-        if !bound && !excluded {
-            unclassified.push(id);
+        if !bound_ids.contains(id.as_str()) && !excluded_ids.contains(id.as_str()) {
+            unclassified.push(id.clone());
         }
     }
+    let parser_lookup = batch_perf::ParserLookup::build(state);
     let census = if include_quiet_census {
         let needed_repos: BTreeSet<&str> = state
             .sources
@@ -5694,21 +6452,28 @@ fn assess_inner(
     } else {
         QuietCensusIndex::default()
     };
-    let mut sources = Vec::new();
+    let mut sources = Vec::with_capacity(state.sources.len());
     for source in &state.sources {
         sources.push(assess_source(
             state,
             source,
-            &verified_packs,
+            indexed_packs,
+            &parser_lookup,
             include_quiet_census.then_some(&census),
         ));
     }
-    let reconciliation = if state
-        .reconciled_evidence_sha256
-        .as_ref()
-        .is_some_and(|d| state.evidence_digest().is_ok_and(|expected| &expected == d))
-    {
-        Progress::Done
+    let reconciliation = if let Some(expected) = state.reconciled_evidence_sha256.as_deref() {
+        let matches = match known_evidence_digest {
+            Some(digest) => digest == expected,
+            None => state
+                .evidence_digest()
+                .is_ok_and(|digest| digest == expected),
+        };
+        if matches {
+            Progress::Done
+        } else {
+            Progress::Pending
+        }
     } else {
         Progress::Pending
     };
@@ -5744,14 +6509,14 @@ fn assess_inner(
         && state
             .pending_inventory
             .iter()
-            .all(|w| w.resolution.is_some() || !w.new_source && w.source_types.is_empty())
+            .filter_map(|w| state.open_pending_work(w))
+            .all(|w| !w.new_source && w.source_types.is_empty())
         && scoped_complete
         && reconciliation == Progress::Done;
     let pending_inventory: Vec<_> = state
         .pending_inventory
         .iter()
-        .filter(|w| w.resolution.is_none())
-        .cloned()
+        .filter_map(|w| state.open_pending_work(w))
         .collect();
     let open =
         |is_open: fn(&SourceStatus) -> bool| expected_sources.iter().filter(|s| is_open(s)).count();
@@ -5885,6 +6650,7 @@ fn assess_inner(
         )
         .filter(|&count| count > 0),
         carried_parser_reviews: state.carried_parser_reviews.clone(),
+        field_coverage: InventoryFieldCoverage::from_sources(&sources, state.discovery_mode),
         sources,
         discovery_runs: state.discovery_runs.clone(),
         parser_runs: state.parser_runs.clone(),
@@ -5990,7 +6756,10 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     let blocked = !steps.is_empty();
     if !blocked {
         if open.measurements > 0 {
-            steps.push("Expected sources need measurements. Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into());
+            steps.push(field_coverage::global_measurement_step(
+                &status.sources,
+                open.measurements,
+            ));
         }
         let review = format!(
             "{full}Expected sources still need interpretation review. Record each with review-source, then reconcile again."
@@ -6048,7 +6817,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                     }
                 };
                 steps.push(format!(
-                    "{reason} full_map_complete stays false until a census qualifies."
+                    "{reason} A completed native search-all census for the confirmed environment can instead be adopted with import-native-scout and proof_file. Use prepare-native-scout for a matching bounded request. full_map_complete stays false until a census qualifies."
                 ));
             } else if status.sources.is_empty() {
                 steps.push("A full-environment map needs at least one source. Use confirm-target with the expected sources, or capture a non-empty search-all census with prepare-scout and import-scout; full_map_complete stays false until a source is measured.".into());
@@ -6093,11 +6862,13 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     if scope == Some(TargetScope::SelectedSources) {
         notes.push("Selected-source coverage cannot establish a full environment map.".into());
     }
-    if state
-        .pending_inventory
-        .iter()
-        .any(|w| w.resolution.is_none())
+    if !blocked
+        && open.measurements == 0
+        && let Some(gap) = field_coverage::residual_coverage_note(&status.sources)
     {
+        notes.push(gap);
+    }
+    if !status.pending_inventory.is_empty() {
         notes.push("Settings *: review new source, source-type metadata or field work. Deferral preserves it; inventory or explicitly exclude the exact revision.".into());
     }
     if status
@@ -6136,6 +6907,42 @@ pub fn assess_at_options(
     include_quiet_census: bool,
 ) -> Result<InventoryStatus, Diagnostic> {
     let mut status = assess_inner(state, packs, include_quiet_census)?;
+    finish_assess_at(state, &mut status, now)?;
+    Ok(status)
+}
+
+/// Assesses an already-validated state using pre-indexed verified packs and cached parser
+/// catalog proof, avoiding redundant pack validation and parser re-parsing inside a locked batch.
+pub fn assess_at_verified(
+    state: &InventoryState,
+    indexed_packs: &IndexedPacks,
+    validated: &mut ValidatedParsers<'_>,
+    now: &str,
+    include_quiet_census: bool,
+    known_evidence_digest: Option<&str>,
+) -> Result<InventoryStatus, Diagnostic> {
+    let (catalog_complete, parser_ids) = if validated.matches(state) {
+        (validated.catalog_complete, validated.catalog_ids.clone())
+    } else {
+        state.validate_inner(Some(validated))?
+    };
+    let mut status = assess_inner_indexed(
+        state,
+        indexed_packs,
+        catalog_complete,
+        &parser_ids,
+        include_quiet_census,
+        known_evidence_digest,
+    )?;
+    finish_assess_at(state, &mut status, now)?;
+    Ok(status)
+}
+
+fn finish_assess_at(
+    state: &InventoryState,
+    status: &mut InventoryStatus,
+    now: &str,
+) -> Result<(), Diagnostic> {
     status.refresh_reminder = state.refresh_reminder_status(now)?;
     if status
         .refresh_reminder
@@ -6143,15 +6950,95 @@ pub fn assess_at_options(
         .is_some_and(|reminder| reminder.due)
     {
         status.settings_attention = true;
-        advise(state, &mut status, None);
+        advise(state, status, None);
     }
-    Ok(status)
+    Ok(())
+}
+
+impl DiscoveryRun {
+    pub fn record_field_measurements(
+        &mut self,
+        report: &discovery::DiscoverReport,
+    ) -> Result<(), Diagnostic> {
+        if self.mode == DiscoveryMode::Full {
+            for capture in &report.captures {
+                if !matches!(capture.probe.kind.as_str(), "volume" | "volume-dataset") {
+                    continue;
+                }
+                let scope = &capture.probe.source;
+                let id = discovery::source_id(scope);
+                if !self.source_ids.contains(&id) || self.quiet_source_ids.contains(&id) {
+                    continue;
+                }
+                let fields = discovery::field_captures_with_policy(
+                    &report.captures,
+                    scope,
+                    discovery::source_uses_tag_batch_policy(&report.captures, scope),
+                )?;
+                if !fields.is_empty() {
+                    self.measured_fields
+                        .insert(id, fields.into_keys().collect());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The last actual listing, independent of subsequent volume-only and population-only work.
+pub(crate) struct ListingEvidence {
+    pub complete: bool,
+    pub end: time::OffsetDateTime,
+    pub retrieved: time::OffsetDateTime,
+}
+
+impl InventoryState {
+    pub(crate) fn latest_field_listing(&self, id: &str) -> Option<ListingEvidence> {
+        let relay = self.discovery_runs.iter().enumerate().rev().find(|(_, r)| {
+            r.status == "complete"
+                && r.source_ids.iter().any(|s| s == id)
+                && !r.quiet_source_ids.iter().any(|s| s == id)
+                && (r.mode == DiscoveryMode::Full || r.quick_depth == QuickDepth::SourcesAndFields)
+                && self
+                    .packs
+                    .iter()
+                    .any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
+        });
+        let latest = self
+            .native_runs
+            .iter()
+            .filter(|r| relay.is_none_or(|(index, _)| index < r.after_relay))
+            .filter_map(|r| r.sources.get(id))
+            .filter(|c| c.listing.is_some())
+            .max_by_key(|c| c.measurement_key());
+        if let Some(c) = latest {
+            let (end, _, retrieved) = c.measurement_key();
+            let end = end?;
+            return Some(ListingEvidence {
+                complete: c.listing?,
+                end,
+                retrieved: retrieved.unwrap_or(end),
+            });
+        }
+        let (_, run) = relay?;
+        let end = environment::parse_time(&run.end).ok()?;
+        let snapshot = self
+            .packs
+            .iter()
+            .find(|p| p.discovery_run.as_ref() == Some(&run.state_path))?;
+        Some(ListingEvidence {
+            complete: true,
+            end,
+            retrieved: environment::parse_time(&snapshot.imported_at).ok()?,
+        })
+    }
 }
 
 fn assess_source(
     state: &InventoryState,
     source: &InventorySource,
-    packs: &BTreeMap<&String, &Pack>,
+    packs: &IndexedPacks,
+    parsers: &batch_perf::ParserLookup<'_>,
     census: Option<&QuietCensusIndex>,
 ) -> SourceStatus {
     let mut fields = BTreeMap::<String, FieldStatus>::new();
@@ -6170,30 +7057,22 @@ fn assess_source(
                 semantics,
                 ..
             } => {
-                if let Ok(parser) = state.parser_version(parser_id, parser_sha256) {
-                    parser_status = if parser
-                        .declarations
-                        .review_lines
-                        .iter()
-                        .all(|line| semantics.iter().any(|s| s.line == *line))
-                    {
+                if let Some(parser) = parsers.parser_version(parser_id, parser_sha256) {
+                    parser_status = if parsers::binding_review_complete(parser, semantics) {
                         Progress::Done
                     } else {
                         Progress::Review
                     };
-                    for field in &parser.declarations.fields {
-                        let name = if parser.declarations.fields_to_tag.contains(field)
-                            && !field.starts_with('#')
-                        {
-                            format!("#{field}")
-                        } else {
-                            field.clone()
-                        };
-                        let entry = field_entry(&mut fields, &name);
-                        entry.declared = true;
-                        entry
-                            .evidence_dates
-                            .push(parser.snapshot.retrieved_at.clone());
+                    if parser_status == Progress::Done
+                        && let Ok(surviving) = parsers::surviving_parser_outputs(parser)
+                    {
+                        for name in surviving {
+                            let entry = field_entry(&mut fields, &name);
+                            entry.declared = true;
+                            entry
+                                .evidence_dates
+                                .push(parser.snapshot.retrieved_at.clone());
+                        }
                     }
                 }
             }
@@ -6201,32 +7080,14 @@ fn assess_source(
     }
     // The active snapshot already includes prior batches. Historical snapshots must never
     // override its explicit zero or not-reobserved evidence.
-    let mut references: Vec<_> = state
-        .active_pack
-        .as_ref()
-        .map_or_else(|| state.packs.iter().collect(), |active| vec![active]);
-    references.sort_by_key(|r| {
-        packs
-            .get(&r.content_digest)
-            .and_then(|p| environment::parse_time(&p.created_at).ok())
-    });
-    for reference in references {
-        let Some(pack) = packs.get(&reference.content_digest) else {
+    let prior_listing = state.latest_field_listing(&source.id);
+    let mut pack_listing = FieldListingStatus::Unknown;
+    for indexed_pack in packs.ordered() {
+        let Some(indexed_source) = indexed_pack.source(&source.selectors) else {
             continue;
         };
-        let Some(pack_source) = pack
-            .data
-            .sources
-            .iter()
-            .filter_map(|s| environment::source(s).ok())
-            .find(|s| {
-                s.selectors.as_ref().is_some_and(|q| {
-                    q.repo == source.selectors.repo && q.type_ == source.selectors.type_
-                })
-            })
-        else {
-            continue;
-        };
+        let pack_source = &indexed_source.source;
+        let pack = &indexed_source.pack;
         if let Some(selectors) = pack_source.selectors.as_ref() {
             let mut merged = environment::Selectors {
                 repo: source.selectors.repo.clone(),
@@ -6253,53 +7114,16 @@ fn assess_source(
             .as_ref()
             .is_some_and(|e| e.observed == Some(true))
             && !source_evidence_dates(pack, &pack_source.provenance_ids).is_empty();
-        if let Some(relationship) = pack_source.relationship {
-            record_kinds.extend(relationship.record_kinds);
+        if let Some(relationship) = &pack_source.relationship {
+            record_kinds.extend(relationship.record_kinds.clone());
         }
-        for field in pack
-            .data
-            .fields
-            .iter()
-            .filter_map(|f| environment::field(f).ok())
-            .filter(|f| f.source_id == pack_source.id)
-        {
-            let name = if field.is_tag == Some(true) && !field.path.starts_with('#') {
-                format!("#{}", field.path)
-            } else {
-                field.path.clone()
-            };
-            let entry = field_entry(&mut fields, &name);
-            let dates = source_evidence_dates(pack, &field.provenance_ids);
-            // fieldset presence alone is insufficient: population/tag/kind observations must qualify it.
-            entry.not_reobserved = field.refresh_status.as_deref() == Some("not-reobserved");
-            entry.observed = !entry.not_reobserved
-                && field.evidence_kind == "observed"
-                && field
-                    .coverage
-                    .as_ref()
-                    .is_some_and(|c| c.observed == Some(true))
-                && !dates.is_empty();
-            entry.measured = environment::field_measurement(pack, &field).is_some()
-                || !dates.is_empty()
-                    && (entry.observed
-                        || field.coverage.as_ref().is_some_and(|c| {
-                            c.rate.is_some() && (!entry.not_reobserved || c.rate == Some(0.0))
-                        }));
-            entry.declared |= field
-                .coverage
-                .as_ref()
-                .is_some_and(|c| c.declared == Some(true));
-            entry.evidence_dates.extend(dates);
-            if pack
-                .data
-                .values
-                .iter()
-                .any(|v| v["field_id"] == field.id && v["evidence_kind"] == "observed")
-            {
-                entry.values = Progress::Done;
-                entry.values_saved = true;
-            }
-        }
+        pack_listing = field_coverage::apply_pack_source_fields(
+            pack,
+            pack_source,
+            observed_source,
+            prior_listing.as_ref(),
+            &mut fields,
+        );
     }
     let indexed: Vec<_> = state
         .discovery_runs
@@ -6308,10 +7132,40 @@ fn assess_source(
         .filter(|(_, r)| r.source_ids.contains(&source.id))
         .collect();
     let runs: Vec<_> = indexed.iter().map(|(_, r)| *r).collect();
+    let receipts: Vec<_> = state
+        .native_runs
+        .iter()
+        .filter_map(|run| {
+            let coverage = run.sources.get(&source.id)?;
+            Some((run, coverage))
+        })
+        .collect();
+    // A census changes source observations, not the depth of a completed field run.
+    // Import order need not match the order of the measurement windows.
+    let current_native = receipts
+        .iter()
+        .filter(|(run, _)| {
+            indexed
+                .last()
+                .is_none_or(|(index, _)| *index < run.after_relay)
+        })
+        .max_by_key(|(_, c)| {
+            (
+                c.depth == discovery::DiscoveryDepth::Full,
+                c.measurement_key(),
+            )
+        });
+    let native_measurement = current_native.map(|(run, coverage)| NativeMeasurementStatus {
+        run_id: run.run_id.clone(),
+        depth: coverage.depth,
+        bounded_complete: true,
+        listing_complete: prior_listing.as_ref().map(|e| e.complete),
+        end: coverage.end.clone(),
+    });
     // The latest run decides: a zero there leaves the source pending whatever came before.
     let quiet = indexed
         .last()
-        .filter(|(_, r)| r.quiet_source_ids.contains(&source.id))
+        .filter(|(_, r)| current_native.is_none() && r.quiet_source_ids.contains(&source.id))
         .map(|(index, run)| match census {
             Some(census) => quiet_detail(census, state, source, *index, run),
             None => quiet_placeholder(state, *index, run),
@@ -6322,7 +7176,7 @@ fn assess_source(
                 && (r.quick_depth == QuickDepth::SourcesAndFields
                     || state.quick_depth == QuickDepth::SourcesOnly)
         });
-    let measured = runs.last().is_some_and(|r| {
+    let relay_measured = runs.last().is_some_and(|r| {
         r.status == "complete"
             && !r.quiet_source_ids.contains(&source.id)
             && (r.mode == DiscoveryMode::Full || quick_run)
@@ -6363,15 +7217,60 @@ fn assess_source(
     } else {
         Progress::Review
     };
-    let quick = quick_run;
-    let measured = measured
+    let native_fields = native_measurement
+        .as_ref()
+        .is_some_and(|status| status.depth == discovery::DiscoveryDepth::Full);
+    let quick = state.discovery_mode == DiscoveryMode::Quick
+        && (quick_run && relay_measured
+            || native_measurement.as_ref().is_some_and(|status| {
+                state.quick_depth == QuickDepth::SourcesOnly
+                    || native_fields && status.listing_complete.is_some()
+            }));
+    for (_, coverage) in &receipts {
+        for name in &coverage.value_fields {
+            let field = field_entry(&mut fields, name);
+            field.values_requested = true;
+            field.values = Progress::Done;
+        }
+    }
+    let mut listing =
+        field_coverage::resolve_field_listing(pack_listing, native_measurement.as_ref());
+    // Inventory-owned Full discovery always includes a field listing. A later
+    // census or population-only refresh can omit that listing without replacing it.
+    let full_relay = relay_measured && runs.last().is_some_and(|r| r.mode == DiscoveryMode::Full);
+    if listing == FieldListingStatus::Unknown && full_relay {
+        listing = FieldListingStatus::Complete;
+    }
+    // A later import can add fields outside the relay's verified output.
+    let imported_after_relay = full_relay
+        && state
+            .active_pack
+            .as_ref()
+            .is_some_and(|p| p.discovery_run.is_none());
+    if !quick && (native_measurement.is_some() || imported_after_relay) {
+        let mut credited = BTreeSet::new();
+        for (_, coverage) in &receipts {
+            credited.extend(coverage.fields.iter().cloned());
+        }
+        if full_relay && let Some(measured) = packs.relay_fields.get(&source.id) {
+            credited.extend(measured.iter().cloned());
+        }
+        for field in fields.values_mut() {
+            field.needs_measurement_proof = field.measured && !credited.contains(&field.field);
+        }
+    }
+    let measured = (relay_measured
+        || observed_source && (native_fields || quick && current_native.is_some()))
         && (quick
-            || fields
-                .values()
-                .all(|f| f.measured && (!f.values_requested || f.values == Progress::Done)));
+            || listing == FieldListingStatus::Complete
+                && fields.values().all(|f| {
+                    f.measured
+                        && !f.needs_measurement_proof
+                        && (!f.values_requested || f.values == Progress::Done)
+                }));
     let measurements = if measured {
         Progress::Done
-    } else if runs.is_empty() {
+    } else if runs.is_empty() && receipts.is_empty() {
         Progress::Unknown
     } else {
         Progress::Pending
@@ -6407,7 +7306,16 @@ fn assess_source(
     }) {
         next_actions.push(SUSPENDED_SOURCE_BINDING.into());
     }
-    if !measured {
+    let fields_vec: Vec<FieldStatus> = fields.into_values().collect();
+    let field_coverage = field_coverage::summarize_source_coverage(
+        &fields_vec,
+        listing,
+        state.discovery_mode,
+        !runs.is_empty() || !receipts.is_empty(),
+    );
+    if let Some(residual) = &field_coverage.residual_action {
+        next_actions.push(residual.clone());
+    } else if !measured {
         next_actions.push("Complete a finite discovery run for this source; imported pack history alone is unknown.".into());
     }
     if !missing.is_empty() {
@@ -6428,6 +7336,7 @@ fn assess_source(
         interpretation,
         parser: parser_status,
         measurements,
+        native_measurement,
         observation: if quiet.is_some() {
             Progress::Pending
         } else if observed_source {
@@ -6435,7 +7344,8 @@ fn assess_source(
         } else {
             Progress::Unknown
         },
-        fields: fields.into_values().collect(),
+        field_coverage,
+        fields: fields_vec,
         record_kinds,
         unobserved_declared_fields: missing,
         next_actions,
@@ -6689,6 +7599,9 @@ fn field_entry<'a>(
         declared: false,
         observed: false,
         measured: false,
+        needs_measurement_proof: false,
+        listed_only: false,
+        measured_zero: false,
         status: Progress::Unknown,
         values: Progress::NotApplicable,
         values_requested: false,

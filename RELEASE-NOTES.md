@@ -1,51 +1,26 @@
-# CQLmatic v0.1.16
+# CQLmatic v0.1.17
 
-CQLmatic catches more real CQL query mistakes while reducing false warnings, uses fewer searches during environment discovery with better field and value coverage, checks installed search guards in one command, and fixes Codex hooks on Windows by running them in PowerShell.
-
-## Checking
-
-- **Field-to-field comparisons outside `test()`.** `check` warns with the blocking `CQL_FIELD_COMPARE_LITERAL` when a filter such as `a = b` compares a field with an unquoted word that the query or selected map identifies as a field, because CQL matches the right side as literal text. Write `test(a == b)` to compare two fields, or quote `"b"` to match text.
-- **Default 200-row limit on `sort` and `table`.** `check` reports `CQL_DEFAULT_ROW_LIMIT` on a top-level `sort` or `table` without `limit`, which keeps at most 200 rows. It blocks when earlier stages can return more than 200 rows and a later stage computes on the capped rows (such as `groupBy(...) | sort(_count) | count()`), stays informational when the call is last, followed only by display stages, or fed by an unknown row count (such as `bucket` or `timeChart`), and is omitted when earlier stages already keep at most 200 rows or when `CQL_SORT_HEAD` applies.
-- **`head` and `tail` after `sort` or `table`.** `CQL_SORT_HEAD` now covers `tail` after `sort`, `head` or `tail` after `table`, and `head` or `tail` separated from `sort` or `table` by non-aggregating stages (filters, assignments, `case` and `match` statements, and functions such as `select`, `drop`, `eval`, `default` or `match`), because `head` and `tail` pick rows by `@timestamp` rather than the `sort` or `table` order. Move filters before the `sort` or `table` (keeping projections that drop sort fields after it) and pass `limit` directly to `sort` or `table`. `generate` folds a typed `head` into `sort` across typed `select` stages and non-aggregating assignments, and returns no query when `CQL_SORT_HEAD` applies to a typed plan.
-- **Silent-drop and grouping advisories.** `check` adds `CQL_CASE_NO_DEFAULT` (a `case` or `match` statement whose branches set fields lacks a catch-all branch), `CQL_REGEX_STRICT_DEFAULT` (pipeline `regex()` with named captures omits `strict`), and `CQL_MATCH_STRICT_DEFAULT` (column-importing `match()` omits `strict`). These leave a query `ready` and fail `--fail-on-warning`. `CQL_GROUPBY_LIMIT` now states that `groupBy` without `limit` defaults to 20,000 groups and remains informational.
-- **Syntax and placement checks.**
-  - Unquoted colon-bearing field names and aliases outside `eval(...)` targets are rejected with `CQL_FIELD_NAME_COLON`, showing the double-quoted form (`eval(a:b=1)` remains accepted).
-  - Field-like names followed by `exists` in filter stages (including stages with tag filters) are flagged with `CQL_FIELD_EXISTS_TEXT`; write `field=*`.
-  - `selfJoin` and `selfJoinFilter` after an aggregate (such as `groupBy`, `count`, `sort`, `head`, or `tail`) or source (such as `createEvents` or `readFile`) are rejected with `CQL_JOIN_PLACEMENT`.
-  - `neighbor` inside an aggregate's `function` argument (such as `groupBy([aid], function=neighbor(x))`) is rejected with `CQL_NEIGHBOR_ORDER` unless an aggregate or `createEvents` precedes it, and receives `CQL_NEIGHBOR_UNORDERED` when input is unordered.
-  - Named regex capture groups inside `match` arm patterns are rejected with `CQL_MATCH_ARM_CAPTURE` in `check` and typed `generate` plans; use `case` to extract captures. Unnamed `(...)` and non-capturing `(?:...)` groups remain `ready`.
-  - `createEvents()` satisfies the input requirement of `neighbor`, `accumulate`, `slidingWindow`, `slidingTimeWindow`, `partition`, and `reverseDns`.
-- **More accurate `createEvents`, regex, and `percentile` checks.**
-  - `CQL_SYNTHETIC_FIELD_BEFORE_PARSE` tracks fields created after `createEvents` (via regex captures, `parseCsv`, assignments, `eval`, `default`, `rename`, `as=` outputs, or aggregates) instead of false-blocking them and checks every reading stage (`sort`, `groupBy`, `test`, and aggregate `function` filters). A `defineTable(..., include=*)` table built from an unparsed `createEvents` query now has known columns, so reads of other fields after `readFile` report `CQL_DROPPED_FIELD`.
-  - `CQL_STRING_ESCAPE_CONTROL` stops flagging `\t`, `\n`, `\r`, or `\f` in direct regex arguments (`regex`, `replace`, `splitString`, `array:regex`) outside Windows path prefixes, flags every `\b` in those arguments (write `\\b`), and uses parser string spans so strings after division are no longer missed.
-  - Regex character classes read runs of hyphens as one unit (literal before `]`, one range operator between characters) and reject classes starting with a literal `]` that also contain an unescaped `[`.
-  - `percentile` output fields are named from each numeric value rounded to four decimal places without trailing zeros (for example `_50` for `"50.0"`), with `CQL_ALIAS_COLLISION` when two calls write the same output name.
-
-## Grounding
-
-- Deployment fields are compared against the matching source scope, measured-absence warnings are kept when using an active inventory, and skipped field comparisons are explained in grounding output.
-- Case-sensitive literal comparisons that differ only in letter case from a matching sampled field value receive an advisory (`CQL_VALUE_CASE`) that omits the sample values.
-
-## Search guard and Windows hooks
-
-- **Guard health check.** `cqlmatic env capture --client CLIENT --server SERVER --check` (with optional `--json`) runs the installed search guard against a synthetic search and reports whether it blocked the search and whether the inventory map can be read, without writing any CQLmatic file.
-- **Guard notes.** The Claude Code and Codex search guard now forwards informational `CQL_DEFAULT_ROW_LIMIT` notes and omitted-limit `CQL_GROUPBY_LIMIT` advisories to the agent, and when a query uses `// cqlmatic accept`, lists each accepted blocking code once without the reasons.
-- **Windows Codex hooks in PowerShell.** On Windows, `cqlmatic env capture --client codex --install` and `--check` now write and run PowerShell (`Invoke-Expression` fail-open wrapper) instead of `cmd.exe`, matching how Codex executes hooks on Windows. Earlier `cmd.exe` Codex entries (including installer-written paths containing `!`) are flagged as unusable by `--check`, upgraded in place by `--install`, and removed cleanly by `--hooks none`.
+You can now use completed native searches to update an inventory, see which fields still need measuring, and review related parser lines together. Query checks explain when a map is incomplete. Search capture can recognize populated grouping keys and show which accepted fields appeared in the results.
 
 ## Discovery and inventory
 
-- **Fewer discovery searches and better coverage.**
-  - At field depth, one search returns both event count and `#event.dataset` values where 0.1.15 used two. The combined answer is accepted only as a single `{total}` row or one row per `#event.dataset` with matching positive `total` and summed `events` not exceeding `total`.
-  - Quick discovery skips rare-kind field listings when the initial field listing already covers the full request window (saving up to 10 searches). When Quick runs rare-kind listings over a longer window and 1 to 50,000 events lack the chosen discriminator (including a single-value discriminator fallback), one of the 10 slots lists those events with `FIELD != "*" | fieldset()`.
-  - Value facets now group with `limit=max` before `sort(..., order=desc, limit=25)` and reuse complete same-window kind evidence instead of issuing a duplicate search (keeping the top 25 values). Discovery kind and value facets use `count(as=_count)` when grouping a field literally named `events` to avoid colliding with the field name.
-  - With default candidates and no requested value fields, Quick sources + fields now uses 3 to 21 searches per source with events, Full uses at most 210 (each requested value field adds one search to the upper bound, except `#event.dataset` on a same-window path), and sources-only remains 1 search per source.
-- **Retained scout capture reuse.** `prepare-scout` returns `mode: retained-scout-capture` (brief: `outcome: retained`) when a saved census capture already matches the environment and arguments (`max_seconds` excluded), without preparing a duplicate search. Pass `rerun: true` to prepare the same census again.
+- To credit a completed native run, use `import-pack` in `update` mode with `pack_file` and `native_proof_file`. CQLmatic checks the saved evidence offline. A pack alone still carries no proof of a completed inventory run. Use `prepare-native-residual` for the remaining population measurements.
+- A qualifying native search-all census can supply scout evidence through `import-native-scout`. For a census without pack activation, start with `prepare-native-scout`.
+- On a wide source, set `partial_listing: true` to bound the listing or use it with `population_fields` to measure specific names directly. Status separates listed-only, measured, observed, measured-zero and declared fields. An omitted name does not prove absence.
+- On a sources-only census, `skip_conflicts: true` keeps incompatible sources intact and reports them individually. If all sources conflict, the result is `no-change`. Updates also preserve inherited tag aliases and explain when new evidence cannot replace a retained observation.
+- Inspect flagged parser lines and review groups against the same parser snapshot. A declaration alone cannot satisfy an observed-field requirement. Local batches still commit together.
 
-## Upgrading
+## Query checks and hooks
 
-- **Queries that passed in 0.1.15 can now stop or fail.** Queries that trigger the new or broadened blocking checks (such as `CQL_FIELD_COMPARE_LITERAL`, `CQL_DEFAULT_ROW_LIMIT`, expanded `CQL_SORT_HEAD`, `CQL_FIELD_EXISTS_TEXT`, `CQL_SYNTHETIC_FIELD_BEFORE_PARSE` on non-filter stages, `CQL_DROPPED_FIELD` on unparsed `createEvents` tables or raw-spelling `percentile` outputs, `CQL_ALIAS_COLLISION` on equal numeric `percentile` outputs, `\b` in quoted regex arguments, or post-division `CQL_STRING_ESCAPE_CONTROL`) now report `needs-fix` and are denied by the search guard until fixed or accepted with `// cqlmatic accept CODE: reason`. Queries with unquoted colon field names outside `eval(...)` targets, `selfJoin*` after aggregates or sources, `neighbor` inside aggregate functions without a preceding aggregate or `createEvents`, named captures in `match` arms, leading-`]` regex classes with bare `[`, or reversed hyphen-run ranges now report `invalid`.
-- **Windows Codex hooks.** Re-run `cqlmatic env capture --client codex --server SERVER --install` (with the same `--state`) using the 0.1.16 executable to upgrade earlier `cmd.exe` hook entries in place to PowerShell, then verify with `--check`. On macOS, Linux, and Windows Claude Code, re-run `--install` after moving to a new versioned executable path.
-- **Finish, pause, or settle unfinished 0.1.15 discovery runs before upgrading.** Discovery checkpoints from 0.1.15 stay readable (with their original search figures and quiet sources) for status and completed evidence, but continue only with 0.1.15. CQLmatic 0.1.16 can inspect format 2 checkpoints from `0.1.0–0.1.15` and format 3 checkpoints from `0.1.6–0.1.15`.
-- **Packs and rollback.** Packs written by 0.1.15 stay readable, and 0.1.15 can still read packs and inventory `status` after a 0.1.16 run. However, once 0.1.16 has prepared or completed a discovery run in an inventory, 0.1.15 refuses further `prepare-discovery` on that inventory with `MCP_STATE_RESTART`. Keep a copy of your state directory before upgrading if you may need to roll back.
+- Use `check --json --brief` for compact diagnostics. For long field lists, follow the continuation returned by `env inspect` or use `env inspect --source ID --full` to get every matching record.
+- An ordinary inventory check can warn about an unlisted field when the source listing is incomplete. Measured negatives retain their evidence window and suggest a targeted refresh. Query-only hints stay separate from confirmed inventory work.
+- An unused, valid acceptance is advisory. Invalid directives still block. A named regex capture remains visible when the pattern exceeds the conservative repetition limit.
+- A populated, unchanged group key or selected column can inform later checks within its supported scope. A field missing from a sample remains uncertain. Use `status --guard-events FILE` for explicitly recorded hook outcomes. Silent execution alone cannot establish that a guard ran.
 
-See [installation](docs/SETUP.md) for the package for your platform and the [changelog](CHANGELOG.md) for every change.
+## Upgrading and recovering work
+
+Back up the state directory and finish or settle outstanding jobs with their original executable. Version 0.1.17 reads supported 0.1.16 history, including completed native checkpoints. A standalone 0.1.16 receipt lacks the bindings needed for adoption. Use the original version to continue an older checkpoint.
+
+For a saved native start without a job ID, inspect `--cleanup-status` and export a protected lookup with `--write-lookup FILE`. Leave cleanup pending unless you can identify the exact attempt and establish its terminal outcome. The optional `--audit-correlation` flag prefixes new saved native queries with a per-attempt comment for audit lookup. Protected lookups keep the original query digest and separately record tagged query text. On Falcon NG-SIEM, use Audit Query Activity or `audit_view` where available to match the exact attempt, then obtain separate terminal proof. Receipt or zero results alone cannot settle cleanup.
+
+After changing the executable path, reinstall hooks with the original client, server and state settings, then run `env capture --check` for guard installations. See [setup](docs/SETUP.md), [discovery and recovery](docs/ENVIRONMENT.md) and [inventory](docs/INVENTORY.md).

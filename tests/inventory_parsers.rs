@@ -1246,3 +1246,58 @@ fn changed_numeric_metadata_cannot_complete_the_full_map_or_resolve_pending_fiel
         (1, Progress::Pending, false, false),
     );
 }
+
+#[test]
+fn bound_parser_outputs_are_advisory_only_and_never_override_measured_absence() {
+    use cqlmatic::app::{GroundingEvidence, check_with_evidence};
+    let check = |state: &InventoryState, pack: &Pack, field: &str, strict: bool| {
+        let request = serde_json::from_value(json!({"schema_version":1,
+            "query":format!("#repo=synthetic #type=synthetic-type | select([{field}])"),
+            "context":{"require_observed":strict}}))
+        .unwrap();
+        let analysis = check_with_evidence(
+            request,
+            Some(pack),
+            Some(GroundingEvidence {
+                environment: &pack.environment,
+                active_pack: Some(pack),
+                inventory: Some(state),
+                query_observations: &[],
+                captured_observations: &[],
+                capabilities: None,
+            }),
+        );
+        serde_json::to_value(analysis).unwrap()
+    };
+    let code = |v: &Value, code: &str| {
+        v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == code)
+    };
+    for (script, notice) in [
+        ("parseJson() | emitted := \"x\"", "CQL_PARSER_UNREVIEWED"),
+        ("emitted := \"x\"", "CQL_PARSER_DECLARATION"),
+    ] {
+        let (s, p) = full_with_parser(&parser("p1", script));
+        let ordinary = check(&s, &p, "emitted", false);
+        assert!(code(&ordinary, notice), "{ordinary}");
+        assert_eq!(ordinary["outcome"], "ready", "{ordinary}");
+        assert_ne!(check(&s, &p, "emitted", true)["outcome"], "ready");
+        assert!(code(&check(&s, &p, "typo", false), "CQL_UNMAPPED_FIELD"));
+    }
+    let (mut s, mut p) =
+        full_with_parser(&parser("p1", "tmp := \"x\" | drop([tmp]) | user := \"x\""));
+    assert!(code(&check(&s, &p, "tmp", false), "CQL_UNMAPPED_FIELD"));
+    p.data.fields[0]["coverage"]["observed"] = json!(false);
+    p.content_digest = p.digest().unwrap();
+    s.active_pack
+        .as_mut()
+        .unwrap()
+        .content_digest
+        .clone_from(&p.content_digest);
+    let result = check(&s, &p, "user", false);
+    assert!(code(&result, "CQL_UNMAPPED_FIELD"), "{result}");
+    assert!(!code(&result, "CQL_PARSER_UNREVIEWED"));
+}

@@ -2822,6 +2822,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
+        binding.extend_from_slice(b"\0bounded-discovery-v6");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
         binding.extend_from_slice(b"\0bounded-discovery-v5");
     }
@@ -4317,7 +4320,7 @@ fn resume_after_last_paused_answer_promotes_verified_pack_and_resolves_pending_w
     let paused = call(&dir.0, answer);
     assert_eq!(paused["action"]["relay"]["status"], "paused");
     assert!(paused["status"]["active_pack"].is_null());
-    assert_eq!(paused["status"]["settings_attention"], true);
+    assert_eq!(paused["status"]["settings_attention"], false);
     let poll = call(&dir.0, json!({"kind":"next-probe"}));
     assert!(
         poll["action"]["next_action"]
@@ -4357,7 +4360,7 @@ fn resuming_a_later_run_reuses_held_completed_relay_for_pending_work() {
     let resumed = call(&dir.0, json!({"kind":"resume-discovery"}));
     assert_eq!(resumed["status"]["discovery_runs"][0]["status"], "complete");
     assert_eq!(resumed["action"]["relay"]["status"], "needs-probes");
-    assert_eq!(resumed["status"]["settings_attention"], true);
+    assert_eq!(resumed["status"]["settings_attention"], false);
     assert!(resumed["status"]["pending_inventory"][0]["resolution"].is_null());
 }
 

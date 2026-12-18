@@ -3548,32 +3548,45 @@ impl Checker<'_> {
                 false,
             );
         }
-        if let Err((unsupported, msg)) = analysis {
-            let emit = if unsupported {
-                Self::unsupported
-            } else {
-                Self::emit
-            };
-            emit(
-                self,
-                if unsupported {
-                    "CQL_UNSUPPORTED_REGEX"
+        match analysis {
+            Err((unsupported, msg)) => {
+                let emit = if unsupported {
+                    Self::unsupported
                 } else {
-                    "CQL_REGEX_SYNTAX"
-                },
-                msg,
-                c,
-                false,
-            );
-        } else if let Some(escape) = regex_path_escape(pattern) {
-            self.emit(
-                "CQL_REGEX_PATH_ESCAPE",
-                format!(
-                    "Single backslash '\\{escape}' in a Windows-path regex is interpreted as a regex escape rather than a literal backslash. Write \\\\ for a literal backslash in a regex literal (or \\\\\\\\ inside a double-quoted regex string)."
-                ),
-                c,
-                true,
-            );
+                    Self::emit
+                };
+                emit(
+                    self,
+                    if unsupported {
+                        "CQL_UNSUPPORTED_REGEX"
+                    } else {
+                        "CQL_REGEX_SYNTAX"
+                    },
+                    msg,
+                    c,
+                    false,
+                );
+            }
+            Ok(info) if info.repetition_limit_exceeded => {
+                self.unsupported(
+                    "CQL_UNSUPPORTED_REGEX",
+                    REGEX_REPETITION_LIMIT_MESSAGE,
+                    c,
+                    false,
+                );
+            }
+            Ok(_) => {
+                if let Some(escape) = regex_path_escape(pattern) {
+                    self.emit(
+                        "CQL_REGEX_PATH_ESCAPE",
+                        format!(
+                            "Single backslash '\\{escape}' in a Windows-path regex is interpreted as a regex escape rather than a literal backslash. Write \\\\ for a literal backslash in a regex literal (or \\\\\\\\ inside a double-quoted regex string)."
+                        ),
+                        c,
+                        true,
+                    );
+                }
+            }
         }
     }
 }
@@ -3631,7 +3644,7 @@ fn pipeline_writes(pipeline: &Pipeline, output: &str, mut written: bool) -> bool
             Step::Filter(filter)
                 if positive_regexes(filter)
                     .iter()
-                    .any(|p| regex_captures(p).contains(output)) =>
+                    .any(|p| regex_guaranteed_captures(p).contains(output)) =>
             {
                 written = true
             }
@@ -3674,10 +3687,12 @@ fn call_writes(call: &Call, output: &str, initial: bool) -> bool {
         }
         "regex" => {
             initial
-                || args
-                    .get("regex")
-                    .and_then(|v| v.text())
-                    .is_some_and(|p| regex_captures(p).contains(output))
+                || args.get("strict").and_then(|v| v.boolean()) != Some(false)
+                    && args.get("repeat").and_then(|v| v.boolean()) != Some(true)
+                    && args
+                        .get("regex")
+                        .and_then(|v| v.text())
+                        .is_some_and(|p| regex_guaranteed_captures(p).contains(output))
         }
         _ => initial || resolved.function.default_output(args).as_deref() == Some(output),
     }
@@ -3699,6 +3714,12 @@ pub(crate) fn positive_regexes(filter: &Filter) -> Vec<&str> {
 pub fn regex_captures(pattern: &str) -> BTreeSet<String> {
     regex_analysis(pattern)
         .map(|info| info.captures)
+        .unwrap_or_default()
+}
+
+fn regex_guaranteed_captures(pattern: &str) -> BTreeSet<String> {
+    regex_analysis(pattern)
+        .map(|info| info.guaranteed)
         .unwrap_or_default()
 }
 
@@ -5453,7 +5474,7 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
         match step {
             Step::Filter(filter) => {
                 for pattern in positive_regexes(filter) {
-                    for capture in regex_captures(pattern) {
+                    for capture in regex_guaranteed_captures(pattern) {
                         joined.remove(&capture);
                     }
                 }
@@ -5964,15 +5985,26 @@ fn has_capture_marker(f: &Filter) -> bool {
     }
 }
 
+const REGEX_REPETITION_LIMIT: u32 = 1000;
+const REGEX_REPETITION_LIMIT_MESSAGE: &str = "Repetition exceeds the conservative profile limit.";
+
 #[derive(Debug)]
 pub struct RegexAnalysis {
     pub captures: BTreeSet<String>,
-    /// Nonempty captures on every successful path; backend materialization remains scoped evidence.
+    /// Nonempty captures on every successful path within the supported regex profile;
+    /// backend materialization remains scoped evidence.
     pub guaranteed: BTreeSet<String>,
     pub case_insensitive: bool,
+    /// True when the regex parsed completely within the modeled syntax except that a repetition
+    /// count exceeded the conservative profile limit.
+    pub repetition_limit_exceeded: bool,
 }
 pub fn regex_syntax(pattern: &str) -> std::result::Result<(), (bool, String)> {
-    regex_analysis(pattern).map(|_| ())
+    let info = regex_analysis(pattern)?;
+    if info.repetition_limit_exceeded {
+        return Err((true, REGEX_REPETITION_LIMIT_MESSAGE.into()));
+    }
+    Ok(())
 }
 
 /// Parses the qualified syntax and capture paths without running a substitute regex engine.
@@ -6011,6 +6043,7 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
         depth: usize,
         names: BTreeSet<String>,
         case_insensitive: bool,
+        repetition_limit_exceeded: bool,
     }
     impl Rx {
         fn err<T>(&self, unknown: bool, s: &str) -> std::result::Result<T, (bool, String)> {
@@ -6240,12 +6273,13 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                             return self.err(false, "Unclosed regex repetition.");
                         }
                         self.at += 1;
-                        if min > 1000 || max.is_some_and(|n| n > 1000) {
-                            return self
-                                .err(true, "Repetition exceeds the conservative profile limit.");
-                        }
                         if max.is_some_and(|n| n < min) {
                             return self.err(false, "Reversed repetition bounds.");
+                        }
+                        if min > REGEX_REPETITION_LIMIT
+                            || max.is_some_and(|n| n > REGEX_REPETITION_LIMIT)
+                        {
+                            self.repetition_limit_exceeded = true;
                         }
                     }
                     if min == 0 {
@@ -6279,12 +6313,19 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
         depth: 0,
         names: BTreeSet::new(),
         case_insensitive: false,
+        repetition_limit_exceeded: false,
     };
     let facts = rx.group(false)?;
+    let guaranteed = if rx.repetition_limit_exceeded {
+        BTreeSet::new()
+    } else {
+        facts.guaranteed
+    };
     Ok(RegexAnalysis {
         captures: rx.names,
-        guaranteed: facts.guaranteed,
+        guaranteed,
         case_insensitive: rx.case_insensitive,
+        repetition_limit_exceeded: rx.repetition_limit_exceeded,
     })
 }
 
@@ -6384,5 +6425,18 @@ mod tests {
         assert!(regex_syntax("(?=a)").unwrap_err().0);
         assert!(regex_syntax("\\bword").is_ok());
         assert!(regex_syntax("[abc").is_err());
+        assert!(regex_syntax("(?<ctx>a.{0,1000})").is_ok());
+        assert_eq!(
+            regex_syntax("(?<ctx>a.{0,1001})").unwrap_err(),
+            (true, REGEX_REPETITION_LIMIT_MESSAGE.into())
+        );
+        let over = regex_analysis("(?<ctx>a.{0,1001})").unwrap();
+        assert!(over.repetition_limit_exceeded);
+        assert!(over.captures.contains("ctx"));
+        assert!(over.guaranteed.is_empty());
+        assert_eq!(
+            regex_analysis("(?<ctx>a.{2000,1001})").unwrap_err(),
+            (false, "Reversed repetition bounds.".into())
+        );
     }
 }

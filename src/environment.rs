@@ -40,11 +40,12 @@ pub fn compatible_knowledge_revisions() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct PackData {
+#[cfg_attr(test, schemars(rename = "PackData"))]
+pub struct PackData<F = Value> {
     #[cfg_attr(test, schemars(with = "Vec<LegacySource>"))]
     pub sources: Vec<Value>,
     #[cfg_attr(test, schemars(with = "Vec<LegacyField>"))]
-    pub fields: Vec<Value>,
+    pub fields: Vec<F>,
     #[cfg_attr(test, schemars(with = "Vec<LegacyValue>"))]
     pub values: Vec<Value>,
     #[cfg_attr(test, schemars(with = "Vec<LegacyProvenance>"))]
@@ -56,7 +57,8 @@ pub struct PackData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct Pack {
+#[cfg_attr(test, schemars(rename = "Pack"))]
+pub struct Pack<F = Value> {
     pub format_version: u32,
     pub environment: EnvironmentId,
     pub producer_version: String,
@@ -64,7 +66,7 @@ pub struct Pack {
     pub knowledge_revision: String,
     pub created_at: String,
     pub content_digest: String,
-    pub data: PackData,
+    pub data: PackData<F>,
 }
 impl Pack {
     pub fn new(
@@ -102,14 +104,44 @@ impl Pack {
         p.validate()?;
         Ok(p)
     }
+}
+impl<F: Serialize> Pack<F> {
     pub fn digest(&self) -> Result<String, Diagnostic> {
-        let mut copy = self.clone();
-        copy.content_digest.clear();
-        let bytes = serde_json::to_vec(&copy)
-            .map_err(|_| Diagnostic::error("PACK_SERIALIZATION", "Cannot serialize pack."))?;
-        Ok(sha256_hex(&bytes))
+        #[derive(Serialize)]
+        struct DigestView<'a, F> {
+            format_version: u32,
+            environment: &'a EnvironmentId,
+            producer_version: &'a str,
+            profile_id: &'a str,
+            knowledge_revision: &'a str,
+            created_at: &'a str,
+            content_digest: &'static str,
+            data: &'a PackData<F>,
+        }
+        let Self {
+            format_version,
+            environment,
+            producer_version,
+            profile_id,
+            knowledge_revision,
+            created_at,
+            content_digest: _,
+            data,
+        } = self;
+        let view = DigestView {
+            format_version: *format_version,
+            environment,
+            producer_version,
+            profile_id,
+            knowledge_revision,
+            created_at,
+            content_digest: "",
+            data,
+        };
+        json_sha256(&view)
+            .map_err(|_| Diagnostic::error("PACK_SERIALIZATION", "Cannot serialize pack."))
     }
-    pub fn validate(&self) -> Result<(), Diagnostic> {
+    fn validate_header(&self) -> Result<(), Diagnostic> {
         if self.format_version != 1 {
             return Err(Diagnostic::error(
                 "PACK_VERSION",
@@ -128,15 +160,199 @@ impl Pack {
             ));
         }
         parse_time(&self.created_at)?;
+        Ok(())
+    }
+
+    fn with_fields<T>(self, fields: Vec<T>) -> Pack<T> {
+        let PackData {
+            sources,
+            fields: _,
+            values,
+            provenance,
+            annotations,
+        } = self.data;
+        Pack {
+            format_version: self.format_version,
+            environment: self.environment,
+            producer_version: self.producer_version,
+            profile_id: self.profile_id,
+            knowledge_revision: self.knowledge_revision,
+            created_at: self.created_at,
+            content_digest: self.content_digest,
+            data: PackData {
+                sources,
+                fields,
+                values,
+                provenance,
+                annotations,
+            },
+        }
+    }
+}
+
+impl Pack {
+    pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.validate_header()?;
+        // Large inventories spend comparable time hashing and checking the records.
+        // Complete both checks before returning and preserve digest error precedence.
+        if self.data.fields.len() >= 4_000 {
+            return std::thread::scope(|scope| {
+                let Ok(worker) =
+                    std::thread::Builder::new().spawn_scoped(scope, || self.check_digest())
+                else {
+                    self.check_digest()?;
+                    return self.data.validate();
+                };
+                let records = self.data.validate();
+                worker
+                    .join()
+                    .map_err(|_| invalid("Pack digest check interrupted."))??;
+                records
+            });
+        }
+        self.check_digest()?;
+        self.data.validate()
+    }
+
+    fn check_digest(&self) -> Result<(), Diagnostic> {
         if self.content_digest != self.digest()? {
             return Err(Diagnostic::error(
                 "PACK_DIGEST",
                 "Pack content digest does not match.",
             ));
         }
-        self.data.validate()
+        Ok(())
     }
 }
+
+/// A fully validated guard input. Only the checker can access the split representation.
+#[doc(hidden)]
+pub struct GuardPack {
+    pub(crate) pack: Pack,
+    pub(crate) fields: Vec<Vec<LegacyField>>,
+}
+
+impl GuardPack {
+    pub fn identity(&self) -> (&str, &EnvironmentId) {
+        (&self.pack.content_digest, &self.pack.environment)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Diagnostic> {
+        if bytes.len() >= 3_000_000
+            && let Some(guard) = Self::decode_large(bytes)
+        {
+            return Ok(guard);
+        }
+        crate::storage::decode_pack(bytes).map(|pack| Self {
+            pack,
+            fields: Vec::new(),
+        })
+    }
+
+    // Bound the work to this read. Workers release each JSON tree as soon as its
+    // typed field and canonical bytes are ready, in original field order.
+    fn decode_large(input: &[u8]) -> Option<Self> {
+        use serde_json::value::RawValue;
+        use std::borrow::Cow;
+
+        let n = std::thread::available_parallelism().ok()?.get().min(8);
+        if n < 2 {
+            return None;
+        }
+        let raw: Pack<&RawValue> = serde_json::from_slice(input).ok()?;
+        if !(8000..=200_000).contains(&raw.data.fields.len()) {
+            return None;
+        }
+        raw.validate_header().ok()?;
+        let mut typed = Vec::with_capacity(n);
+        let mut canonical = Vec::with_capacity(raw.data.fields.len());
+        std::thread::scope(|s| {
+            let mut workers = Vec::new();
+            for chunk in raw.data.fields.chunks(raw.data.fields.len().div_ceil(n)) {
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, move || {
+                            let mut fields = Vec::with_capacity(chunk.len());
+                            let mut values = Vec::with_capacity(chunk.len());
+                            let mut buf = Vec::new();
+                            for r in chunk {
+                                let val: Value = serde_json::from_str(r.get()).ok()?;
+                                fields.push(field(&val).ok()?);
+                                // Hash exactly the same representation as Pack::digest, including
+                                // absent keys, normalized numbers, and sorted object members.
+                                buf.clear();
+                                serde_json::to_writer(&mut buf, &val).ok()?;
+                                values.push(if buf == r.get().as_bytes() {
+                                    Cow::Borrowed(*r)
+                                } else {
+                                    Cow::Owned(
+                                        RawValue::from_string(
+                                            String::from_utf8(std::mem::take(&mut buf)).ok()?,
+                                        )
+                                        .ok()?,
+                                    )
+                                });
+                            }
+                            Some((fields, values))
+                        })
+                        .ok()?,
+                );
+            }
+            for worker in workers {
+                let (fields, values) = worker.join().ok()??;
+                typed.push(fields);
+                canonical.extend(values);
+            }
+            Some(())
+        })?;
+        let wire = raw.with_fields(canonical);
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || wire.digest())
+                .ok()?;
+            wire.data.validate_records(&[], &typed).ok()?;
+            (worker.join().ok()?.ok()? == wire.content_digest).then_some(())
+        })?;
+        Some(Self {
+            pack: wire.with_fields(Vec::new()),
+            fields: typed,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Sha256Writer(sha2::Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams compact JSON serialization directly into SHA-256 without buffering the full document.
+#[doc(hidden)]
+pub fn json_sha256<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut writer = std::io::BufWriter::with_capacity(16 * 1024, Sha256Writer(Sha256::new()));
+    serde_json::to_writer(&mut writer, value)?;
+    let Sha256Writer(hasher) = writer
+        .into_inner()
+        .expect("in-memory SHA-256 writer cannot fail to flush");
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(hex)
+}
+
 pub fn parse_time(s: &str) -> Result<time::OffsetDateTime, Diagnostic> {
     time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map_err(|_| {
         Diagnostic::error(
@@ -504,12 +720,16 @@ fn deployment_provenance(value: &Value) -> bool {
     )
 }
 
-pub fn linked_stale(pack: &Pack, ids: &[String]) -> bool {
-    pack.data.provenance.iter().any(|value| {
+fn linked_stale_in(provenance: &[Value], ids: &[String]) -> bool {
+    provenance.iter().any(|value| {
         deployment_provenance(value)
             && value["coverage_status"] == "stale"
             && ids.iter().any(|id| value["id"] == *id)
     })
+}
+
+pub fn linked_stale(pack: &Pack, ids: &[String]) -> bool {
+    linked_stale_in(&pack.data.provenance, ids)
 }
 
 type MeasurementKey = (
@@ -518,25 +738,19 @@ type MeasurementKey = (
     time::OffsetDateTime,
 );
 
-fn measurement_key(
-    pack: &Pack,
+fn measurement_key_in(
+    provenance: &[Value],
     created: time::OffsetDateTime,
     provenance_ids: &[String],
     window: &str,
-) -> Option<(
-    time::OffsetDateTime,
-    time::OffsetDateTime,
-    time::OffsetDateTime,
-)> {
+) -> Option<MeasurementKey> {
     let (start, end) = window.split_once('/')?;
     let start = parse_time(start).ok()?;
     let end = parse_time(end).ok()?;
     if start >= end {
         return None;
     }
-    let retrieved = pack
-        .data
-        .provenance
+    let retrieved = provenance
         .iter()
         .filter(|value| {
             deployment_provenance(value)
@@ -551,6 +765,315 @@ fn measurement_key(
         .filter(|retrieved| end <= *retrieved && *retrieved <= created)
         .max()?;
     Some((end, start, retrieved))
+}
+
+fn measurement_key(
+    pack: &Pack,
+    created: time::OffsetDateTime,
+    provenance_ids: &[String],
+    window: &str,
+) -> Option<MeasurementKey> {
+    measurement_key_in(&pack.data.provenance, created, provenance_ids, window)
+}
+
+fn source_stale_in(provenance: &[Value], source: &LegacySource) -> bool {
+    source.inventory_status == "stale" || linked_stale_in(provenance, &source.provenance_ids)
+}
+
+pub fn source_stale(pack: &Pack, source: &LegacySource) -> bool {
+    source_stale_in(&pack.data.provenance, source)
+}
+
+fn source_qualified_measurement_in(
+    provenance: &[Value],
+    source: &LegacySource,
+    created: time::OffsetDateTime,
+) -> Option<MeasurementKey> {
+    if !source_stale_in(provenance, source)
+        && matches!(
+            source.inventory_status.as_str(),
+            "observed-only" | "reconciled"
+        )
+    {
+        let evidence = source.evidence.as_ref()?;
+        evidence.observed?;
+        measurement_key_in(
+            provenance,
+            created,
+            &source.provenance_ids,
+            evidence.observation_window.as_deref()?,
+        )
+    } else {
+        None
+    }
+}
+
+fn source_requires_boundary_in(
+    provenance: &[Value],
+    source: &LegacySource,
+    created: time::OffsetDateTime,
+) -> bool {
+    source_stale_in(provenance, source)
+        || (source.evidence.as_ref().and_then(|e| e.observed) == Some(false)
+            && source_qualified_measurement_in(provenance, source, created).is_none())
+}
+
+/// True when replacing this source requires a qualified positive measurement starting strictly
+/// after its retained evidence boundary (stale status/provenance or undated negative observation).
+pub fn source_requires_boundary(pack: &Pack, source: &LegacySource) -> bool {
+    let Ok(created) = parse_time(&pack.created_at) else {
+        return false;
+    };
+    source_requires_boundary_in(&pack.data.provenance, source, created)
+}
+
+const SOURCE_BOUNDARY_PREFIX: &str = "prov:source-boundary:";
+const SOURCE_BOUNDARY_CANONICAL: &str =
+    "CQLmatic retained source evidence boundary; not a deployment observation";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceBoundaryNote {
+    source_id: String,
+    boundary_at: String,
+    evidence_digest: String,
+}
+
+fn is_source_boundary_record(record: &Value) -> bool {
+    id(record).starts_with(SOURCE_BOUNDARY_PREFIX)
+        && record["source_type"].as_str() == Some("manual-curation")
+        && record["canonical_source"].as_str() == Some(SOURCE_BOUNDARY_CANONICAL)
+        && record["coverage_status"].as_str() == Some("declared-only")
+}
+
+fn source_boundary_id(source_id: &str) -> String {
+    format!(
+        "{SOURCE_BOUNDARY_PREFIX}{}",
+        &sha256_hex(source_id.as_bytes())[..16]
+    )
+}
+
+fn source_evidence_digest(provenance: &[Value], record: &Value) -> String {
+    let mut proofs = Vec::new();
+    for pid in record["provenance_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(proof) = provenance.iter().find(|p| id(p) == pid) {
+            let mut normalized = proof.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.remove("id");
+            }
+            proofs.push(normalized);
+        }
+    }
+    let payload = serde_json::json!({
+        "inventory_status": record.get("inventory_status"),
+        "evidence": record.get("evidence"),
+        "provenance": proofs,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("validated JSON is serializable");
+    sha256_hex(&bytes)
+}
+
+fn source_boundary_record(
+    source_id: &str,
+    boundary_at: &str,
+    evidence_digest: &str,
+) -> Result<Value, Diagnostic> {
+    let notes = serde_json::to_string(&SourceBoundaryNote {
+        source_id: source_id.to_owned(),
+        boundary_at: boundary_at.to_owned(),
+        evidence_digest: evidence_digest.to_owned(),
+    })
+    .map_err(|_| invalid("Cannot serialize source evidence boundary metadata."))?;
+    Ok(serde_json::json!({
+        "id": source_boundary_id(source_id),
+        "source_type": "manual-curation",
+        "canonical_source": SOURCE_BOUNDARY_CANONICAL,
+        "retrieved_at": boundary_at,
+        "redaction_status": "none",
+        "coverage_status": "declared-only",
+        "source_hash": evidence_digest,
+        "notes": notes,
+    }))
+}
+
+fn source_evidence_boundary_at(
+    pack: &Pack,
+    record: &Value,
+    pack_clock: time::OffsetDateTime,
+) -> Result<(time::OffsetDateTime, String), Diagnostic> {
+    let source_id = id(record);
+    let expected_id = source_boundary_id(source_id);
+    let expected_digest = source_evidence_digest(&pack.data.provenance, record);
+    if let Some(proof) = pack
+        .data
+        .provenance
+        .iter()
+        .find(|p| id(p) == expected_id && is_source_boundary_record(p))
+        && proof["source_hash"].as_str() == Some(expected_digest.as_str())
+        && let Some(notes) = proof["notes"].as_str()
+        && let Ok(note) = serde_json::from_str::<SourceBoundaryNote>(notes)
+        && note.source_id == source_id
+        && note.evidence_digest == expected_digest
+        && proof["retrieved_at"].as_str() == Some(note.boundary_at.as_str())
+        && let Ok(ts) = parse_time(&note.boundary_at)
+    {
+        return Ok((ts, note.boundary_at));
+    }
+    Ok((pack_clock, pack.created_at.clone()))
+}
+
+/// Verified per-source evidence boundary for a stale or undated-negative source, falling back
+/// conservatively to the pack creation timestamp (never inferred from free text).
+pub fn source_evidence_boundary(
+    pack: &Pack,
+    source: &LegacySource,
+) -> Result<(time::OffsetDateTime, String), Diagnostic> {
+    let pack_clock = parse_time(&pack.created_at)?;
+    let Some(record) = pack.data.sources.iter().find(|v| id(v) == source.id) else {
+        return Ok((pack_clock, pack.created_at.clone()));
+    };
+    source_evidence_boundary_at(pack, record, pack_clock)
+}
+
+/// Earliest whole-second RFC 3339 UTC timestamp strictly after `boundary`.
+pub fn earliest_follow_up_start(boundary: time::OffsetDateTime) -> Result<String, Diagnostic> {
+    let next = boundary
+        .checked_to_offset(time::UtcOffset::UTC)
+        .and_then(|utc| utc.replace_nanosecond(0).ok())
+        .and_then(|whole| whole.checked_add(time::Duration::seconds(1)))
+        .ok_or_else(|| invalid("Cannot represent the follow-up window start time."))?;
+    next.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| invalid("Cannot format the follow-up window start time."))
+}
+
+/// Feasible follow-up discovery window `(start, end)` wholly after `boundary` and ending at
+/// `end_cap` (clamped to at most 7 days). Returns `None` when `end_cap` is not strictly after the
+/// earliest feasible start.
+pub fn follow_up_window(
+    boundary: time::OffsetDateTime,
+    end_cap: time::OffsetDateTime,
+) -> Result<Option<(String, String)>, Diagnostic> {
+    let earliest_str = earliest_follow_up_start(boundary)?;
+    let earliest = parse_time(&earliest_str)?;
+    let end_utc = end_cap
+        .checked_to_offset(time::UtcOffset::UTC)
+        .ok_or_else(|| invalid("Cannot represent the follow-up window end time."))?;
+    if end_utc <= earliest {
+        return Ok(None);
+    }
+    let seven_days = time::Duration::days(7);
+    let start = match end_utc.checked_sub(seven_days) {
+        Some(window_start) if window_start > earliest => window_start,
+        _ => earliest,
+    };
+    let start_str = start
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| invalid("Cannot format the follow-up window start time."))?;
+    let end_str = end_utc
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| invalid("Cannot format the follow-up window end time."))?;
+    Ok(Some((start_str, end_str)))
+}
+
+fn sync_source_boundaries(
+    data: &mut PackData,
+    new_clock: time::OffsetDateTime,
+    preserved_boundaries: &BTreeMap<String, (time::OffsetDateTime, String)>,
+) -> Result<(), Diagnostic> {
+    let mut desired = BTreeMap::new();
+    for record in &data.sources {
+        let parsed = source(record)?;
+        if !source_requires_boundary_in(&data.provenance, &parsed, new_clock) {
+            continue;
+        }
+        let Some((boundary_ts, boundary_str)) = preserved_boundaries.get(&parsed.id) else {
+            continue;
+        };
+        if *boundary_ts == new_clock {
+            continue;
+        }
+        let digest = source_evidence_digest(&data.provenance, record);
+        let entry = source_boundary_record(&parsed.id, boundary_str, &digest)?;
+        let bid = id(&entry).to_owned();
+        if data
+            .provenance
+            .iter()
+            .any(|prior| id(prior) == bid && !is_source_boundary_record(prior))
+        {
+            return Err(invalid("Conflicting source evidence boundary metadata."));
+        }
+        desired.insert(bid, entry);
+    }
+    data.provenance.retain(|record| {
+        if !is_source_boundary_record(record) {
+            return true;
+        }
+        match desired.get(id(record)) {
+            Some(expected) if expected == record => {
+                desired.remove(id(record));
+                true
+            }
+            _ => false,
+        }
+    });
+    data.provenance.extend(desired.into_values());
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Formatting a structured source-boundary notice needs retained source context and incoming window."
+)]
+fn source_not_applied_notice(
+    source_id: &str,
+    stale: bool,
+    retained_observed: Option<bool>,
+    boundary_str: &str,
+    boundary_ts: time::OffsetDateTime,
+    incoming_end: time::OffsetDateTime,
+    original_window: Option<&str>,
+    quiet_followup: bool,
+) -> Result<Diagnostic, Diagnostic> {
+    let status_label = if retained_observed == Some(false) && !stale {
+        "retained undated negative"
+    } else if stale && retained_observed == Some(true) {
+        "retained stale-linked positive"
+    } else {
+        "retained stale or negative"
+    };
+    let context = original_window
+        .map(|window| format!(" (original window {window} kept as context)"))
+        .unwrap_or_default();
+    let earliest = earliest_follow_up_start(boundary_ts)?;
+    let recovery = match follow_up_window(boundary_ts, incoming_end)? {
+        Some((start, end)) if !quiet_followup && start == earliest => format!(
+            "Run a follow-up discovery over {start}/{end} (wholly after {boundary_str}; fresh positive events there are required to clear retained stale or negative status)."
+        ),
+        Some((start, end)) if !quiet_followup => format!(
+            "Run a follow-up discovery over {start}/{end} (earliest feasible start {earliest}, wholly after {boundary_str}; fresh positive events there are required to clear retained stale or negative status)."
+        ),
+        _ => format!(
+            "Run a follow-up discovery starting at or after {earliest} (wholly after {boundary_str}; fresh positive events there are required to clear retained stale or negative status)."
+        ),
+    };
+    let message = if quiet_followup {
+        format!(
+            "Quiet follow-up measurement for source {source_id}{context} recorded zero events and left {status_label} status unresolved. {recovery}"
+        )
+    } else {
+        format!(
+            "Measurement for source {source_id}{context} did not start strictly after the {status_label} evidence boundary {boundary_str}; retained source evidence was kept while independently eligible fields were evaluated. {recovery}"
+        )
+    };
+    Ok(Diagnostic::warning(
+        "SOURCE_MEASUREMENT_NOT_APPLIED",
+        message,
+    ))
 }
 
 pub fn source_measurement(
@@ -654,7 +1177,7 @@ fn compatible_field_decisions(left: &LegacyField, right: &LegacyField) -> bool {
 }
 
 fn typed<T: serde::de::DeserializeOwned>(v: &Value, kind: &str) -> Result<T, Diagnostic> {
-    serde_json::from_value(v.clone())
+    T::deserialize(v)
         .map_err(|e| Diagnostic::error("PACK_RECORD", format!("Invalid {kind} structure: {e}")))
 }
 fn invalid(s: &str) -> Diagnostic {
@@ -684,8 +1207,19 @@ fn date_prefix(s: &str) -> bool {
 
 impl PackData {
     pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.validate_records(&self.fields, &[])
+    }
+}
+
+impl<F> PackData<F> {
+    fn validate_records(
+        &self,
+        raw: &[Value],
+        decoded: &[Vec<LegacyField>],
+    ) -> Result<(), Diagnostic> {
+        let count = raw.len() + decoded.iter().map(Vec::len).sum::<usize>();
         if self.sources.len()
-            + self.fields.len()
+            + count
             + self.values.len()
             + self.provenance.len()
             + self.annotations.len()
@@ -693,10 +1227,10 @@ impl PackData {
         {
             return Err(invalid("Pack record budget exceeded."));
         }
-        let mut all = BTreeSet::new();
-        for records in [&self.sources, &self.fields, &self.values, &self.provenance] {
+        let mut all = std::collections::HashSet::with_capacity(count);
+        for records in [self.sources.as_slice(), raw, &self.values, &self.provenance] {
             for v in records {
-                if !required_text(id(v)) || !all.insert(id(v).to_string()) {
+                if !required_text(id(v)) || !all.insert(id(v)) {
                     return Err(invalid("Empty or duplicate record ID."));
                 }
             }
@@ -738,7 +1272,7 @@ impl PackData {
             }
             pids.insert(p.id);
         }
-        let mut sids = BTreeSet::new();
+        let mut sids = std::collections::HashSet::new();
         let mut selectors = BTreeSet::new();
         for v in &self.sources {
             let s = source(v)?;
@@ -843,10 +1377,19 @@ impl PackData {
                 return Err(invalid("Dangling source parent."));
             }
         }
-        let mut fids = BTreeSet::new();
-        let mut paths = BTreeSet::new();
-        for v in &self.fields {
-            let f = field(v)?;
+        let mut fids = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::with_capacity(count);
+        let fields = raw
+            .iter()
+            .map(|v| field(v).map(std::borrow::Cow::Owned))
+            .chain(
+                decoded
+                    .iter()
+                    .flatten()
+                    .map(|f| Ok(std::borrow::Cow::Borrowed(f))),
+            );
+        for entry in fields {
+            let f = entry?;
             if !valid_entity_id(&f.id, "env:field:")
                 || !sids.contains(&f.source_id)
                 || !required_text(&f.path)
@@ -871,13 +1414,6 @@ impl PackData {
                     "Invalid field identity, source, path, type or evidence.",
                 ));
             }
-            if !paths.insert((
-                f.source_id.clone(),
-                f.path.clone(),
-                f.is_tag.unwrap_or(false),
-            )) {
-                return Err(invalid("Duplicate field path/namespace within a source."));
-            }
             if f.refresh_status
                 .as_ref()
                 .is_some_and(|s| s != "not-reobserved")
@@ -889,7 +1425,7 @@ impl PackData {
                     "Field value shapes must be distinct known tags in sorted order, at most eight.",
                 ));
             }
-            if let Some(c) = f.coverage
+            if let Some(c) = &f.coverage
                 && c.rate
                     .is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n))
             {
@@ -898,12 +1434,36 @@ impl PackData {
                 ));
             }
             provenance_ids(&f.provenance_ids, &pids)?;
-            fids.insert(f.id);
+            use std::borrow::Cow;
+            let tag = f.is_tag.unwrap_or(false);
+            let (source, path, field_id) = match f {
+                Cow::Owned(f) => (
+                    Cow::Owned(f.source_id),
+                    Cow::Owned(f.path),
+                    Cow::Owned(f.id),
+                ),
+                Cow::Borrowed(f) => {
+                    if !all.insert(&f.id) {
+                        return Err(invalid("Empty or duplicate record ID."));
+                    }
+                    (
+                        Cow::Borrowed(f.source_id.as_str()),
+                        Cow::Borrowed(f.path.as_str()),
+                        Cow::Borrowed(f.id.as_str()),
+                    )
+                }
+            };
+            if !paths.insert((source, path, tag)) {
+                return Err(invalid("Duplicate field path/namespace within a source."));
+            }
+            if !self.values.is_empty() {
+                fids.insert(field_id);
+            }
         }
         for v in &self.values {
             let x: LegacyValue = typed(v, "value")?;
             if !valid_entity_id(&x.id, "env:value:")
-                || !fids.contains(&x.field_id)
+                || !fids.contains(x.field_id.as_str())
                 || x.value.is_array()
                 || x.value.is_object()
                 || !matches!(
@@ -996,11 +1556,38 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
     if data == old.data {
         return Ok(old.clone());
     }
-    let created_at = if parse_time(&candidate.created_at)? > parse_time(&old.created_at)? {
-        candidate.created_at.clone()
+    let old_clock = parse_time(&old.created_at)?;
+    let cand_clock = parse_time(&candidate.created_at)?;
+    let (new_clock, created_at) = if cand_clock > old_clock {
+        (cand_clock, candidate.created_at.clone())
     } else {
-        old.created_at.clone()
+        (old_clock, old.created_at.clone())
     };
+    let mut preserved_boundaries = BTreeMap::new();
+    let old_source_ids: BTreeSet<_> = old.data.sources.iter().map(id).collect();
+    for prior in &old.data.sources {
+        if source_requires_boundary_in(&old.data.provenance, &source(prior)?, old_clock) {
+            preserved_boundaries.insert(
+                id(prior).to_owned(),
+                source_evidence_boundary_at(old, prior, old_clock)?,
+            );
+        }
+    }
+    for cand_src in &candidate.data.sources {
+        if !old_source_ids.contains(id(cand_src))
+            && source_requires_boundary_in(
+                &candidate.data.provenance,
+                &source(cand_src)?,
+                cand_clock,
+            )
+        {
+            preserved_boundaries.insert(
+                id(cand_src).to_owned(),
+                source_evidence_boundary_at(candidate, cand_src, cand_clock)?,
+            );
+        }
+    }
+    sync_source_boundaries(&mut data, new_clock, &preserved_boundaries)?;
     Pack::new(old.environment.clone(), created_at, data)
 }
 
@@ -1082,15 +1669,36 @@ fn scoped(record: &Value) -> bool {
     selector_key(record).is_some_and(|(repo, ty)| repo.is_some() || ty.is_some())
 }
 
+fn duplicate_incoming_field_error(
+    second_id: &str,
+    first_id: &str,
+    target_source: &str,
+    canonical_path: &str,
+    is_tag: bool,
+) -> Diagnostic {
+    let canonical = if is_tag {
+        format!("#{canonical_path}")
+    } else {
+        canonical_path.to_owned()
+    };
+    invalid(&format!(
+        "Duplicate incoming fields {second_id:?} and {first_id:?} for source {target_source:?} (canonical field {canonical:?}, is_tag={is_tag})."
+    ))
+}
+
 pub fn validate_update_input(pack: &Pack) -> Result<(), Diagnostic> {
     let mut identities = BTreeMap::new();
     for record in &pack.data.fields {
         let (source, path, tag) = record_field_parts(record);
-        if let Some(previous) = identities.insert(field_identity(source, path, tag), id(record)) {
-            return Err(invalid(&format!(
-                "Duplicate incoming fields {:?} and {previous:?} for source {source:?}.",
-                id(record)
-            )));
+        let identity = field_identity(source, path, tag);
+        if let Some(previous) = identities.insert(identity, id(record)) {
+            return Err(duplicate_incoming_field_error(
+                id(record),
+                previous,
+                source,
+                identity.1,
+                tag,
+            ));
         }
     }
     Ok(())
@@ -1257,43 +1865,13 @@ fn import_ids<'a>(old: &'a PackData, fresh: &'a PackData) -> Result<ImportIds<'a
         sources.insert(original, target);
     }
 
-    let mut identities = BTreeMap::<_, Vec<usize>>::new();
-    for (index, record) in old.fields.iter().enumerate() {
-        let (source, path, tag) = record_field_parts(record);
-        identities
-            .entry(field_identity(source, path, tag))
-            .or_default()
-            .push(index);
-    }
-    let mut fields = BTreeMap::new();
-    let mut field_matches = BTreeMap::new();
-    for record in &fresh.fields {
-        let original = id(record);
-        let (source, path, tag) = record_field_parts(record);
-        let identity = field_identity(&sources[source], path, tag);
-        let target = if let Some(matches) = identities.get(&identity) {
-            field_matches.insert(original, matches.clone());
-            id(&old.fields[matches[0]]).to_owned()
-        } else if retained_ids.contains(original) {
-            imported_id(
-                "fields",
-                "env:field",
-                record,
-                &mut used,
-                &mut counts.fields,
-                |_| false,
-            )
-        } else {
-            original.to_owned()
-        };
-        fields.insert(original, target);
-    }
-
     let proofs = record_indices(&old.provenance);
     let mut provenance = BTreeMap::new();
     for record in &fresh.provenance {
         let original = id(record);
-        let target = if proofs
+        let target = if is_source_boundary_record(record) {
+            original.to_owned()
+        } else if proofs
             .get(original)
             .is_some_and(|&i| old.provenance[i] != *record)
         {
@@ -1315,6 +1893,91 @@ fn import_ids<'a>(old: &'a PackData, fresh: &'a PackData) -> Result<ImportIds<'a
             original.to_owned()
         };
         provenance.insert(original, target);
+    }
+
+    let mut identities = BTreeMap::<_, Vec<usize>>::new();
+    for (index, record) in old.fields.iter().enumerate() {
+        let (source, path, tag) = record_field_parts(record);
+        identities
+            .entry(field_identity(source, path, tag))
+            .or_default()
+            .push(index);
+    }
+    let mut incoming_groups = BTreeMap::<_, Vec<usize>>::new();
+    for (index, record) in fresh.fields.iter().enumerate() {
+        let (source, path, tag) = record_field_parts(record);
+        let target_source = sources[source].as_str();
+        incoming_groups
+            .entry(field_identity(target_source, path, tag))
+            .or_default()
+            .push(index);
+    }
+    let mut exempt_matches = BTreeMap::<&str, usize>::new();
+    for ((target_source, canonical_path, is_tag), group) in &incoming_groups {
+        if group.len() <= 1 {
+            continue;
+        }
+        let retained_group = identities.get(&(*target_source, *canonical_path, *is_tag));
+        let mut matched_pairs = Vec::with_capacity(group.len());
+        let mut matched_retained = BTreeSet::new();
+        let all_match = retained_group.is_some_and(|retained| retained.len() == group.len())
+            && group.iter().all(|&in_index| {
+                let record = &fresh.fields[in_index];
+                let mut remapped = record.clone();
+                remapped["source_id"] = Value::String((*target_source).into());
+                rewrite_proof(&mut remapped, &provenance);
+                let Some(ret_index) = retained_group.unwrap().iter().copied().find(|&ret_index| {
+                    !matched_retained.contains(&ret_index) && old.fields[ret_index] == remapped
+                }) else {
+                    return false;
+                };
+                matched_retained.insert(ret_index);
+                matched_pairs.push((id(record), ret_index));
+                true
+            });
+        if !all_match {
+            let first_id = id(&fresh.fields[group[0]]);
+            let second_id = id(&fresh.fields[group[1]]);
+            return Err(duplicate_incoming_field_error(
+                second_id,
+                first_id,
+                target_source,
+                canonical_path,
+                *is_tag,
+            ));
+        }
+        for (original, ret_index) in matched_pairs {
+            exempt_matches.insert(original, ret_index);
+        }
+    }
+
+    let mut fields = BTreeMap::new();
+    let mut field_matches = BTreeMap::new();
+    for record in &fresh.fields {
+        let original = id(record);
+        if let Some(&ret_index) = exempt_matches.get(original) {
+            field_matches.insert(original, vec![ret_index]);
+            fields.insert(original, id(&old.fields[ret_index]).to_owned());
+            continue;
+        }
+        let (source, path, tag) = record_field_parts(record);
+        let identity = field_identity(&sources[source], path, tag);
+        let target = if let Some(matches) = identities.get(&identity) {
+            field_matches.insert(original, matches.clone());
+            id(&old.fields[matches[0]]).to_owned()
+        } else if retained_ids.contains(original) {
+            imported_id(
+                "fields",
+                "env:field",
+                record,
+                &mut used,
+                &mut counts.fields,
+                |_| false,
+            )
+        } else {
+            original.to_owned()
+        };
+        fields.insert(original, target);
     }
 
     Ok(ImportIds {
@@ -1513,18 +2176,9 @@ fn update_observation(
     Ok(match kind {
         UpdatedRecord::Source => {
             let record = source(record)?;
-            let stale =
-                record.inventory_status == "stale" || linked_stale(pack, &record.provenance_ids);
+            let stale = source_stale(pack, &record);
             let observed = record.evidence.as_ref().and_then(|e| e.observed);
-            let key = if !stale
-                && matches!(
-                    record.inventory_status.as_str(),
-                    "observed-only" | "reconciled"
-                ) {
-                source_measurement_at(pack, &record, created)
-            } else {
-                None
-            };
+            let key = source_qualified_measurement_in(&pack.data.provenance, &record, created);
             UpdateObservation {
                 key,
                 observed,
@@ -1625,9 +2279,10 @@ fn strip_post_clock_incoming_proofs(
 }
 
 fn keep_observation(
+    kind: UpdatedRecord,
     incoming: &UpdateObservation,
     retained: &UpdateObservation,
-    old_clock: time::OffsetDateTime,
+    boundary: time::OffsetDateTime,
 ) -> Option<&'static str> {
     let Some(key) = incoming.key else {
         return Some("unqualified-incoming");
@@ -1640,7 +2295,17 @@ fn keep_observation(
         };
     }
     if retained.stale || retained.observed == Some(false) {
-        return (key.1 <= old_clock).then_some("unorderable-against-negative");
+        if key.1 <= boundary {
+            return Some(if retained.observed == Some(false) {
+                "unorderable-against-negative"
+            } else {
+                "unorderable-against-stale"
+            });
+        }
+        if matches!(kind, UpdatedRecord::Source) && incoming.observed != Some(true) {
+            return Some("positive-observation-required");
+        }
+        return None;
     }
     (retained.observed == Some(true) && incoming.observed == Some(false))
         .then_some("unorderable-contradiction")
@@ -1673,6 +2338,42 @@ fn union_proof(record: &mut Value, incoming: impl IntoIterator<Item = Value>) {
             ids.push(value);
         }
     }
+}
+
+// A census or targeted population run has no new listing. Keep the prior
+// truncation marker even if every retained name has since been measured.
+fn carry_partial_listing(
+    old: &Pack,
+    prior: &Value,
+    candidate: &Pack,
+    incoming: &LegacySource,
+    merged: &mut Value,
+) {
+    use crate::discovery::{ListingCoverage, PARTIAL_LISTING_METHOD, source_listing_coverage};
+    let sources_only = incoming
+        .evidence
+        .as_ref()
+        .and_then(|e| e.discovery_depth.as_deref())
+        == Some("sources-only");
+    if !sources_only
+        && source_listing_coverage(candidate, &incoming.provenance_ids) != ListingCoverage::Unknown
+    {
+        return;
+    }
+    union_proof(
+        merged,
+        old.data
+            .provenance
+            .iter()
+            .filter(|p| {
+                p["coverage_status"] == "partial"
+                    && p["sampling"]["method"] == PARTIAL_LISTING_METHOD
+                    && prior["provenance_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&p["id"]))
+            })
+            .map(|p| p["id"].clone()),
+    );
 }
 
 fn retained_proof<'a>(
@@ -1845,7 +2546,6 @@ pub fn import_update(
     discovery_measured_sources: &BTreeSet<String>,
 ) -> Result<ImportUpdateResult, Diagnostic> {
     validate_import_pair(old, candidate)?;
-    validate_update_input(candidate)?;
     let retained = &old.data;
     let incoming = &candidate.data;
     let mut ids = import_ids(retained, incoming)?;
@@ -1867,6 +2567,7 @@ pub fn import_update(
     let mut skipped = Vec::new();
     let mut applied = BTreeMap::new();
     let mut additions = Vec::new();
+    let mut added_source_origins = BTreeMap::new();
     let deployment: BTreeSet<_> = retained
         .provenance
         .iter()
@@ -1905,6 +2606,7 @@ pub fn import_update(
                 );
             }
             data.sources.push(fresh);
+            added_source_origins.insert(target.to_owned(), record);
             additions.push((kind, record, target, measurement.key, raw_key, stripped));
             continue;
         };
@@ -1948,12 +2650,14 @@ pub fn import_update(
             copy_key(&mut fresh, metadata, key);
         }
         union_proof(&mut fresh, retained_proof(prior, &deployment));
+        carry_partial_listing(old, prior, candidate, &source(record)?, &mut fresh);
         if fresh == *metadata {
             continue;
         }
         let measurement = update_observation(candidate, kind, record, input_clock)?;
         let previous = update_observation(old, kind, prior, old_clock)?;
-        if let Some(reason) = keep_observation(&measurement, &previous, old_clock) {
+        let source_boundary = source_evidence_boundary_at(old, prior, old_clock)?.0;
+        if let Some(reason) = keep_observation(kind, &measurement, &previous, source_boundary) {
             not_applied(&mut skipped, "sources", original, reason);
         } else {
             strip_post_clock_incoming_proofs(
@@ -2025,7 +2729,7 @@ pub fn import_update(
         let mut reason = None;
         for &index in matches {
             let previous = update_observation(old, kind, &retained.fields[index], old_clock)?;
-            reason = keep_observation(&measurement, &previous, old_clock);
+            reason = keep_observation(kind, &measurement, &previous, old_clock);
             if reason.is_some() {
                 break;
             }
@@ -2249,6 +2953,9 @@ pub fn import_update(
         .collect();
     let old_proofs = record_indices(&retained.provenance);
     for record in &incoming.provenance {
+        if is_source_boundary_record(record) {
+            continue;
+        }
         let target = ids.provenance[id(record)].as_str();
         if referenced.contains(target) && !old_proofs.contains_key(target) {
             let mut proof = record.clone();
@@ -2260,6 +2967,33 @@ pub fn import_update(
     let pack = if data == old.data {
         old.clone()
     } else {
+        let mut preserved_boundaries = BTreeMap::new();
+        for (prior, current) in retained.sources.iter().zip(&data.sources) {
+            if source_evidence_digest(&data.provenance, current)
+                == source_evidence_digest(&retained.provenance, prior)
+                && source_requires_boundary_in(&retained.provenance, &source(prior)?, old_clock)
+            {
+                preserved_boundaries.insert(
+                    id(prior).to_owned(),
+                    source_evidence_boundary_at(old, prior, old_clock)?,
+                );
+            }
+        }
+        for current in &data.sources[retained.sources.len()..] {
+            if let Some(&cand_record) = added_source_origins.get(id(current))
+                && source_requires_boundary_in(
+                    &incoming.provenance,
+                    &source(cand_record)?,
+                    input_clock,
+                )
+            {
+                preserved_boundaries.insert(
+                    id(current).to_owned(),
+                    source_evidence_boundary_at(candidate, cand_record, input_clock)?,
+                );
+            }
+        }
+        sync_source_boundaries(&mut data, clock, &preserved_boundaries)?;
         let created_at = if clock == old_clock {
             old.created_at.clone()
         } else {
@@ -2511,16 +3245,17 @@ fn retain_field_metadata(fresh: &mut Value, matches: &[&Value], provenance: &[Va
 
 /// Replace only fully measured selected sources. Quiet fields retain their original evidence.
 pub fn validate_incoming_fields(candidate: &Pack) -> Result<(), Diagnostic> {
-    let mut incoming_fields = BTreeSet::new();
+    let mut incoming_fields = BTreeMap::new();
     for record in &candidate.data.fields {
         let _ = field(record)?;
         let (source_id, path, is_tag) = record_field_parts(record);
         let identity = FieldMerge::Canonical.identity(source_id, path, is_tag);
-        if !incoming_fields.insert(identity) {
+        if let Some(previous) = incoming_fields.insert(identity, id(record)) {
             let prefix = if is_tag { "#" } else { "" };
             return Err(invalid(&format!(
-                "Duplicate incoming field for source {source_id} field {prefix}{}.",
-                identity.1
+                "Duplicate incoming field for source {source_id} field {prefix}{} ({:?} and {previous:?}).",
+                identity.1,
+                id(record)
             )));
         }
     }
@@ -2579,7 +3314,9 @@ fn merge_fields(
             "Cloud, tenant and searchable target must all match.",
         ));
     }
-    if parse_time(&candidate.created_at)? <= parse_time(&old.created_at)? {
+    let old_clock = parse_time(&old.created_at)?;
+    let cand_clock = parse_time(&candidate.created_at)?;
+    if cand_clock <= old_clock {
         return Err(invalid(
             "An older or same-time snapshot cannot replace current evidence.",
         ));
@@ -2651,6 +3388,8 @@ fn merge_fields(
     }
     let mut field_batches = BTreeMap::new();
     let mut omission_measurements = BTreeMap::new();
+    let mut added_source_origins = BTreeMap::new();
+    let mut notices = Vec::new();
     for ((fresh, f), previous) in candidate
         .data
         .sources
@@ -2689,7 +3428,11 @@ fn merge_fields(
         {
             field_batches.insert(source_id.clone(), BTreeSet::new());
         }
-        let incoming_source = source_measurement(candidate, f);
+        let incoming_source = if field_merge == FieldMerge::Historical {
+            source_measurement(candidate, f)
+        } else {
+            source_qualified_measurement_in(&candidate.data.provenance, f, cand_clock)
+        };
         if let Some(measurement) = incoming_source {
             omission_measurements.insert(source_id.clone(), measurement);
         }
@@ -2703,19 +3446,31 @@ fn merge_fields(
                     retained.id
                 )));
             }
-            let stale =
-                retained.inventory_status == "stale" || linked_stale(old, &retained.provenance_ids);
-            let negative = stale
-                || retained
-                    .evidence
-                    .as_ref()
-                    .and_then(|evidence| evidence.observed)
-                    == Some(false);
+            let stale = source_stale(old, &retained);
+            let retained_observed = retained
+                .evidence
+                .as_ref()
+                .and_then(|evidence| evidence.observed);
+            let negative = stale || retained_observed == Some(false);
             let incoming_observed = f.evidence.as_ref().and_then(|evidence| evidence.observed);
-            let retained_measurement = source_measurement(old, &retained);
-            let ordered_source = if stale || negative && retained_measurement.is_none() {
+            let retained_measurement = if field_merge == FieldMerge::Historical {
+                source_measurement(old, &retained)
+            } else {
+                source_qualified_measurement_in(&old.data.provenance, &retained, old_clock)
+            };
+            let requires_boundary =
+                stale || (retained_observed == Some(false) && retained_measurement.is_none());
+            let (boundary_ts, boundary_str) =
+                if field_merge == FieldMerge::Canonical && requires_boundary {
+                    source_evidence_boundary_at(old, &prior, old_clock)?
+                } else {
+                    (old_clock, old.created_at.clone())
+                };
+            let ordered_source = if requires_boundary {
                 incoming_source.is_some_and(|(_, start, _)| {
-                    parse_time(&old.created_at).is_ok_and(|created| start > created)
+                    start > boundary_ts
+                        && (field_merge == FieldMerge::Historical
+                            || incoming_observed == Some(true))
                 })
             } else {
                 retained_measurement
@@ -2725,18 +3480,56 @@ fn merge_fields(
             let conflicting_source = if negative {
                 incoming_observed != Some(false)
             } else {
-                retained
-                    .evidence
-                    .as_ref()
-                    .and_then(|evidence| evidence.observed)
+                retained_observed
                     .zip(incoming_observed)
                     .is_some_and(|(previous, incoming)| previous != incoming)
             };
+            let mut source_unapplied = false;
             if conflicting_source && !ordered_source {
-                return Err(invalid(&format!(
-                    "Source measurement ordering conflict for source {}: contradictory source evidence cannot replace current evidence without a newer qualifying measurement.",
-                    retained.id
-                )));
+                if field_merge == FieldMerge::Canonical
+                    && requires_boundary
+                    && incoming_observed == Some(true)
+                    && let Some((end, _, _)) = incoming_source
+                {
+                    source_unapplied = true;
+                    notices.push(source_not_applied_notice(
+                        &retained.id,
+                        stale,
+                        retained_observed,
+                        &boundary_str,
+                        boundary_ts,
+                        end,
+                        f.evidence
+                            .as_ref()
+                            .and_then(|e| e.observation_window.as_deref()),
+                        false,
+                    )?);
+                } else {
+                    return Err(invalid(&format!(
+                        "Source measurement ordering conflict for source {}: contradictory source evidence cannot replace current evidence without a newer qualifying measurement.",
+                        retained.id
+                    )));
+                }
+            } else if field_merge == FieldMerge::Canonical
+                && requires_boundary
+                && !ordered_source
+                && incoming_observed == Some(false)
+                && let Some((end, start, _)) = incoming_source
+                && start > boundary_ts
+            {
+                source_unapplied = true;
+                notices.push(source_not_applied_notice(
+                    &retained.id,
+                    stale,
+                    retained_observed,
+                    &boundary_str,
+                    boundary_ts,
+                    end,
+                    f.evidence
+                        .as_ref()
+                        .and_then(|e| e.observation_window.as_deref()),
+                    true,
+                )?);
             }
             let preserve_source = !ordered_source
                 && (negative || incoming_observed.is_none() || retained_measurement.is_some());
@@ -2824,6 +3617,9 @@ fn merge_fields(
                 }
             }
             merged["provenance_ids"] = Value::Array(evidence);
+            if field_merge == FieldMerge::Canonical {
+                carry_partial_listing(old, &prior, candidate, f, &mut merged);
+            }
             if let Some(selectors) = prior.get("selectors").and_then(Value::as_object) {
                 for key in ["event_family", "sourcetype"] {
                     if let Some(v) = selectors.get(key).filter(|value| !value.is_null()) {
@@ -2837,20 +3633,23 @@ fn merge_fields(
                 for key in ["evidence", "inventory_status", "provenance_ids"] {
                     merged[key] = prior[key].clone();
                 }
+                if source_unapplied {
+                    copy_key(&mut merged, &prior, "relationship");
+                }
             }
             data.sources[index] = merged;
         } else {
+            added_source_origins.insert(source_id, fresh);
             data.sources.push(merged);
         }
     }
     let mut fresh_fields = Vec::new();
     let mut field_ids = BTreeMap::new();
     let mut collision_field_sources = BTreeMap::new();
-    let mut incoming_fields = BTreeSet::new();
+    let mut incoming_fields = BTreeMap::new();
     let mut matched_fields = BTreeSet::new();
     let mut no_fold_matches = BTreeMap::new();
     let mut folded_fields = BTreeMap::new();
-    let mut notices = Vec::new();
     let mut retained_fields: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for prior in &old.data.fields {
         let (source, path, is_tag) = record_field_parts(prior);
@@ -2868,10 +3667,13 @@ fn merge_fields(
             let prefix = if is_tag { "#" } else { "" };
             format!("{prefix}{}", identity.1)
         };
-        if field_merge == FieldMerge::Canonical && !incoming_fields.insert(identity) {
+        if field_merge == FieldMerge::Canonical
+            && let Some(previous) = incoming_fields.insert(identity, id(record))
+        {
             return Err(invalid(&format!(
-                "Duplicate incoming field for source {source_id} field {}.",
-                name()
+                "Duplicate incoming field for source {source_id} field {} ({:?} and {previous:?}).",
+                name(),
+                id(record)
             )));
         }
 
@@ -3011,6 +3813,9 @@ fn merge_fields(
         }
     }
     for p in &candidate.data.provenance {
+        if field_merge == FieldMerge::Canonical && is_source_boundary_record(p) {
+            continue;
+        }
         if let Some(prior) = data.provenance.iter().find(|x| id(x) == id(p)) {
             if prior != p {
                 return Err(invalid(
@@ -3135,6 +3940,35 @@ fn merge_fields(
         } else {
             data.provenance.push(lineage);
         }
+    }
+    if field_merge == FieldMerge::Canonical {
+        let mut preserved_boundaries = BTreeMap::new();
+        for (prior, current) in old.data.sources.iter().zip(&data.sources) {
+            if source_evidence_digest(&data.provenance, current)
+                == source_evidence_digest(&old.data.provenance, prior)
+                && source_requires_boundary_in(&old.data.provenance, &source(prior)?, old_clock)
+            {
+                preserved_boundaries.insert(
+                    id(prior).to_owned(),
+                    source_evidence_boundary_at(old, prior, old_clock)?,
+                );
+            }
+        }
+        for current in &data.sources[old.data.sources.len()..] {
+            if let Some(&cand_record) = added_source_origins.get(id(current))
+                && source_requires_boundary_in(
+                    &candidate.data.provenance,
+                    &source(cand_record)?,
+                    cand_clock,
+                )
+            {
+                preserved_boundaries.insert(
+                    id(current).to_owned(),
+                    source_evidence_boundary_at(candidate, cand_record, cand_clock)?,
+                );
+            }
+        }
+        sync_source_boundaries(&mut data, cand_clock, &preserved_boundaries)?;
     }
     let pack = Pack::with_writer(
         old.environment.clone(),

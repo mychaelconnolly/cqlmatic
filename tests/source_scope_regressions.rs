@@ -453,6 +453,7 @@ fn pack_evidence<'a>(primary: &'a Pack, active: Option<&'a Pack>) -> app::Ground
         query_observations: &[],
         captured_observations: &[],
         capabilities: None,
+        inventory: None,
     }
 }
 

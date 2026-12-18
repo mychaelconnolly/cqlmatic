@@ -200,7 +200,7 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
     let expected: Vec<_> = app::BLOCKING_DEFECT_CODES
         .iter()
         .copied()
-        .filter(|code| *code != "CQL_UNUSED_ACCEPT")
+        .filter(|code| *code != "CQL_INVALID_ACCEPT")
         .collect();
     assert_eq!(covered, expected);
     for (code, bad, fixed) in CASES {
@@ -262,7 +262,17 @@ fn commented(comment: &str) -> Analysis {
     check(&format!("{SORT_HEAD}\n{comment}"))
 }
 
-fn unused(result: &Analysis) -> Vec<&str> {
+fn invalid_accepts(result: &Analysis) -> Vec<&str> {
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_INVALID_ACCEPT")
+        .inspect(|d| assert_eq!(d.severity, Severity::Warning))
+        .map(|d| d.message.as_str())
+        .collect()
+}
+
+fn unused_accepts(result: &Analysis) -> Vec<&str> {
     result
         .diagnostics
         .iter()
@@ -273,7 +283,7 @@ fn unused(result: &Analysis) -> Vec<&str> {
 }
 
 #[test]
-fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
+fn an_accept_needs_a_blocking_code_and_a_real_reason_and_separates_invalid_from_redundant() {
     // Exactly eight non-space characters is enough; a different case still names the directive.
     for comment in [
         "// cqlmatic accept CQL_SORT_HEAD: abcd efgh",
@@ -281,23 +291,34 @@ fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
     ] {
         let result = commented(comment);
         assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
-        assert!(unused(&result).is_empty());
+        assert!(invalid_accepts(&result).is_empty());
+        assert!(unused_accepts(&result).is_empty());
+        assert_eq!(result.exit_code(false), 0, "{comment}");
+        assert_eq!(result.exit_code(true), 0, "{comment}");
     }
     for (comment, problem) in [
         (
             "// cqlmatic accept CQL_SORT_HEAD any three will do",
-            "Write it as // cqlmatic accept CODE: reason.",
+            "Write it as // cqlmatic accept CODE: why the query is right (at least 8 non-space characters).",
         ),
         (
             "// cqlmatic accept: any three will do",
-            "Write it as // cqlmatic accept CODE: reason.",
+            "Write it as // cqlmatic accept CODE: why the query is right (at least 8 non-space characters).",
         ),
         (
             "// cqlmatic accept cql_sort_head: any three will do",
-            "Write it as // cqlmatic accept CODE: reason.",
+            "Write it as // cqlmatic accept CODE: why the query is right (at least 8 non-space characters).",
+        ),
+        (
+            "// cqlmatic accept CQL_SORT_HEAD: reason",
+            "The reason for accepting CQL_SORT_HEAD is too short",
         ),
         (
             "// cqlmatic accept CQL_SORT_HEAD: ok fine",
+            "The reason for accepting CQL_SORT_HEAD is too short",
+        ),
+        (
+            "// cqlmatic accept CQL_SORT_HEAD:   a b c d e f g  ",
             "The reason for accepting CQL_SORT_HEAD is too short",
         ),
         (
@@ -313,6 +334,10 @@ fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
             "CQL_MADE_UP is not a blocking warning code",
         ),
         (
+            "// cqlmatic accept CQL_INVALID_ACCEPT: any three will do",
+            "CQL_INVALID_ACCEPT is not a blocking warning code",
+        ),
+        (
             "// cqlmatic accept CQL_UNUSED_ACCEPT: any three will do",
             "CQL_UNUSED_ACCEPT is not a blocking warning code",
         ),
@@ -323,7 +348,7 @@ fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
             warning_codes(&result).contains(&"CQL_SORT_HEAD"),
             "{comment}"
         );
-        let messages = unused(&result);
+        let messages = invalid_accepts(&result);
         assert_eq!(messages.len(), 1, "{comment}: {result:?}");
         assert!(
             messages[0].starts_with(problem),
@@ -331,28 +356,141 @@ fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
             messages[0]
         );
         assert!(messages[0].ends_with("Remove or fix this cqlmatic accept comment."));
+        assert!(unused_accepts(&result).is_empty(), "{comment}: {result:?}");
         let span = result
             .diagnostics
             .iter()
-            .find(|d| d.code == "CQL_UNUSED_ACCEPT")
+            .find(|d| d.code == "CQL_INVALID_ACCEPT")
             .and_then(|d| d.span.as_deref())
             .unwrap();
         assert_eq!((span.line, span.column), (2, 1), "{comment}");
         assert_eq!(result.exit_code(false), 1);
     }
 
-    // The first accept answers the warning; a second for the same code is reported.
+    // The first accept answers the warning; a second for the same code blocks as invalid.
     let result = commented(
         "// cqlmatic accept CQL_SORT_HEAD: any three will do\n// cqlmatic accept CQL_SORT_HEAD: said twice by mistake",
     );
     assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
-    assert_eq!(warning_codes(&result), ["CQL_UNUSED_ACCEPT"]);
-    assert!(unused(&result)[0].starts_with("This repeats an earlier accept for CQL_SORT_HEAD."));
+    assert_eq!(warning_codes(&result), ["CQL_INVALID_ACCEPT"]);
+    assert!(
+        invalid_accepts(&result)[0]
+            .starts_with("This repeats an earlier accept for CQL_SORT_HEAD.")
+    );
+    assert!(unused_accepts(&result).is_empty());
 
-    // An accept with no warning to answer is reported, even on an otherwise ready query.
-    let result = check("kind=a | count() // cqlmatic accept CQL_SORT_HEAD: any three will do");
-    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
-    assert!(unused(&result)[0].starts_with("No CQL_SORT_HEAD warning applies to this query"));
+    // Duplicate accepts on a clean query also remain blocking.
+    let duplicate_clean = check(
+        "kind=a | count()\n// cqlmatic accept CQL_SORT_HEAD: already reviewed\n// cqlmatic accept CQL_SORT_HEAD: repeated a second time",
+    );
+    assert_eq!(
+        duplicate_clean.outcome,
+        Outcome::NeedsFix,
+        "{duplicate_clean:?}"
+    );
+    assert!(
+        warning_codes(&duplicate_clean).contains(&"CQL_INVALID_ACCEPT"),
+        "{duplicate_clean:?}"
+    );
+    assert!(
+        invalid_accepts(&duplicate_clean)[0]
+            .starts_with("This repeats an earlier accept for CQL_SORT_HEAD.")
+    );
+    assert_eq!(duplicate_clean.exit_code(false), 1);
+
+    // A short reason (including literal 6-char `reason` or 7 non-space chars) still blocks even
+    // when the underlying query itself is clean.
+    for short in [
+        "// cqlmatic accept CQL_UNMAPPED_FIELD: reason",
+        "// cqlmatic accept CQL_UNMAPPED_FIELD: abcdefg",
+        "// cqlmatic accept CQL_UNMAPPED_FIELD:   a b c d e f g   ",
+    ] {
+        let result = check(&format!("kind=a | count()\n{short}"));
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{short}: {result:?}");
+        assert_eq!(warning_codes(&result), ["CQL_INVALID_ACCEPT"], "{short}");
+        assert!(
+            invalid_accepts(&result)[0]
+                .starts_with("The reason for accepting CQL_UNMAPPED_FIELD is too short"),
+            "{short}: {result:?}"
+        );
+        assert!(unused_accepts(&result).is_empty(), "{short}");
+        assert_eq!(result.exit_code(false), 1, "{short}");
+    }
+
+    // A valid accept with no matching warning is a non-blocking advisory: the query stays ready,
+    // normal exit is 0, --fail-on-warning exits 1, and the message explains the redundancy.
+    for redundant in [
+        "kind=a | count() // cqlmatic accept CQL_SORT_HEAD: already reviewed",
+        "kind=a | count()\n// cqlmatic accept CQL_UNMAPPED_FIELD: abcd efgh",
+        "kind=a | sort(score)\n// cqlmatic accept CQL_DEFAULT_ROW_LIMIT: already reviewed",
+    ] {
+        let result = check(redundant);
+        assert_eq!(result.outcome, Outcome::Ready, "{redundant}: {result:?}");
+        assert_eq!(warning_codes(&result), ["CQL_UNUSED_ACCEPT"], "{redundant}");
+        assert!(invalid_accepts(&result).is_empty(), "{redundant}");
+        let messages = unused_accepts(&result);
+        assert_eq!(messages.len(), 1, "{redundant}: {result:?}");
+        assert!(
+            messages[0].contains("warning applies to this query, so there is nothing to accept.")
+                && messages[0].contains("redundant"),
+            "{redundant}: {}",
+            messages[0]
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_ANSWER_REQUIRED"),
+            "{redundant}: {result:?}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| !app::is_unanswered_blocking(d)),
+            "{redundant}: {result:?}"
+        );
+        assert_eq!(result.exit_code(false), 0, "{redundant}");
+        assert_eq!(result.exit_code(true), 1, "{redundant}");
+    }
+
+    // A still-needed accept paired with a redundant valid accept keeps the query ready while
+    // warning on the redundant directive.
+    let mixed_ready = commented(
+        "// cqlmatic accept CQL_SORT_HEAD: any three will do\n// cqlmatic accept CQL_DEFAULT_ROW_LIMIT: already reviewed",
+    );
+    assert_eq!(mixed_ready.outcome, Outcome::Ready, "{mixed_ready:?}");
+    assert_eq!(warning_codes(&mixed_ready), ["CQL_UNUSED_ACCEPT"]);
+    assert!(
+        mixed_ready
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SORT_HEAD" && app::is_accepted_blocking(d))
+    );
+    assert_eq!(mixed_ready.exit_code(false), 0);
+    assert_eq!(mixed_ready.exit_code(true), 1);
+
+    // A redundant valid accept does not hide another unaccepted blocking defect.
+    let mixed_blocked = commented("// cqlmatic accept CQL_DEFAULT_ROW_LIMIT: already reviewed");
+    assert_eq!(
+        mixed_blocked.outcome,
+        Outcome::NeedsFix,
+        "{mixed_blocked:?}"
+    );
+    assert_eq!(
+        warning_codes(&mixed_blocked),
+        ["CQL_SORT_HEAD", "CQL_UNUSED_ACCEPT"]
+    );
+    assert_eq!(
+        mixed_blocked
+            .diagnostics
+            .iter()
+            .filter(|d| app::is_unanswered_blocking(d))
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        ["CQL_SORT_HEAD"]
+    );
+    assert_eq!(mixed_blocked.exit_code(false), 1);
 
     // Other comments, including ones that mention CQLmatic, are not directives.
     for comment in [
@@ -363,6 +501,90 @@ fn an_accept_needs_a_blocking_code_a_real_reason_and_a_warning_to_answer() {
         let result = check(&format!("kind=a | count()\n{comment}"));
         assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
     }
+}
+
+#[test]
+fn resolved_field_evidence_turns_repeated_valid_accept_into_non_blocking_advisory() {
+    let source_id = cqlmatic::discovery::source_id(&Scope {
+        type_: Some("synthetic".into()),
+        ..Scope::default()
+    });
+    let with_extra = Pack::new(
+        EnvironmentId {
+            cloud: Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "synthetic-view".into(),
+        },
+        "2026-01-01T00:00:00Z".into(),
+        PackData {
+            sources: vec![
+                json!({"id": source_id, "kind": "source", "name": "synthetic",
+                "inventory_status": "observed-only", "selectors": {"type": "synthetic"},
+                "evidence": {"observed": true}, "provenance_ids": ["prov:synthetic"]}),
+            ],
+            fields: vec![
+                json!({"id": "env:field:synthetic:user", "source_id": source_id,
+                    "path": "user", "data_type": "string", "is_tag": false,
+                    "evidence_kind": "observed", "coverage": {"observed": true},
+                    "provenance_ids": ["prov:synthetic"]}),
+                json!({"id": "env:field:synthetic:extra", "source_id": source_id,
+                    "path": "extra", "data_type": "string", "is_tag": false,
+                    "evidence_kind": "observed", "coverage": {"observed": true},
+                    "provenance_ids": ["prov:synthetic"]}),
+            ],
+            provenance: vec![json!({"id": "prov:synthetic", "source_type": "ngsiem-api",
+                "canonical_source": "Synthetic measurement",
+                "retrieved_at": "2026-01-01T00:00:00Z", "redaction_status": "none",
+                "coverage_status": "complete"})],
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+    let base_pack = pack();
+    let query = "#type=synthetic | extra=* | count()\n// cqlmatic accept CQL_UNMAPPED_FIELD: already reviewed";
+
+    // Before `extra` is mapped, the directive is needed and accepts CQL_UNMAPPED_FIELD cleanly.
+    let before = check_with(query, Some(&base_pack), false);
+    assert_eq!(before.outcome, Outcome::Ready, "{before:?}");
+    assert!(warning_codes(&before).is_empty(), "{before:?}");
+    assert!(
+        before
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD" && app::is_accepted_blocking(d)),
+        "{before:?}"
+    );
+    assert_eq!(before.exit_code(false), 0);
+    assert_eq!(before.exit_code(true), 0);
+
+    // Once `extra` is observed in the map, re-checking the exact same query stays ready with a
+    // non-blocking CQL_UNUSED_ACCEPT advisory instead of blocking.
+    let after = check_with(query, Some(&with_extra), false);
+    assert_eq!(after.outcome, Outcome::Ready, "{after:?}");
+    assert_eq!(warning_codes(&after), ["CQL_UNUSED_ACCEPT"], "{after:?}");
+    assert!(
+        unused_accepts(&after)[0].starts_with("No blocking CQL_UNMAPPED_FIELD warning applies"),
+        "{after:?}"
+    );
+    assert_eq!(after.exit_code(false), 0);
+    assert_eq!(after.exit_code(true), 1);
+
+    // While another field remains unmapped, the same directive stays needed rather than redundant.
+    let partial = check_with(
+        "#type=synthetic | extra=* still_missing=* | count()\n// cqlmatic accept CQL_UNMAPPED_FIELD: already reviewed",
+        Some(&with_extra),
+        false,
+    );
+    assert_eq!(partial.outcome, Outcome::Ready, "{partial:?}");
+    assert!(warning_codes(&partial).is_empty(), "{partial:?}");
+    assert!(
+        partial
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD" && app::is_accepted_blocking(d)),
+        "{partial:?}"
+    );
+    assert_eq!(partial.exit_code(true), 0);
 }
 
 #[test]

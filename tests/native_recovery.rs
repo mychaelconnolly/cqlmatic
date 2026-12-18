@@ -1,0 +1,1531 @@
+use cqlmatic::{
+    contracts::Diagnostic,
+    discovery::{self, DiscoverRequest},
+    environment::Pack,
+    mcp::{
+        self, NativeLookupRecord, NativeSettlementEvidence, NativeSettlementKind,
+        NativeTerminalRecord, NativeTerminalSource, ProviderCorrelation, ProviderCorrelationKind,
+        Transport,
+    },
+    network::{self, DispatchPhase, SearchBackend},
+    sha256_hex, storage,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+type Mutation<T> = (&'static str, Box<dyn Fn(&mut T)>);
+
+static SIGNAL: Mutex<()> = Mutex::new(());
+
+struct Run {
+    directory: PathBuf,
+    state: PathBuf,
+    pack: PathBuf,
+    receipt: PathBuf,
+}
+
+impl Run {
+    fn new(transport: Transport, max_queries: u32) -> Self {
+        let request: DiscoverRequest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {
+                "cloud": "us1",
+                "tenant": "00000000000000000000000000000000",
+                "view": "synthetic_view"
+            },
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "sources": [{"repo": "one"}, {"type": "two"}],
+            "depth": "sources-only",
+            "max_queries": max_queries,
+            "max_seconds": 120
+        }))
+        .unwrap();
+        Self::with_request(transport, request)
+    }
+
+    fn with_request(transport: Transport, request: DiscoverRequest) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "cqlmatic-native-recovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let run = Self {
+            state: directory.join("state.json"),
+            pack: directory.join("pack.json"),
+            receipt: directory.join("receipt.json"),
+            directory,
+        };
+        mcp::init_resumable(request, &run.state, &run.pack, &run.receipt, transport).unwrap();
+        run
+    }
+
+    fn saved(&self) -> Value {
+        serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap()
+    }
+
+    fn save(&self, value: &Value) {
+        storage::Writer::acquire(&self.state)
+            .unwrap()
+            .commit_bytes(&serde_json::to_vec(value).unwrap(), 64 * 1024 * 1024)
+            .unwrap();
+    }
+
+    fn write_evidence(&self, name: &str, evidence: &impl serde::Serialize) -> PathBuf {
+        let path = self.directory.join(name);
+        fs::write(&path, serde_json::to_vec(evidence).unwrap()).unwrap();
+        path
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[derive(Default)]
+struct MockBackend {
+    starts: Vec<String>,
+    audit_keys: Option<Vec<String>>,
+    stops: Vec<String>,
+    fail_on_start_call: Option<usize>,
+    crash_on_start_call: Option<usize>,
+    crash_on_poll_call: Option<usize>,
+    start_error_code: Option<&'static str>,
+    reported_phase: Option<DispatchPhase>,
+    poll_count: usize,
+}
+
+impl SearchBackend for MockBackend {
+    fn stage_audit_key(&mut self, key: &str) -> bool {
+        if let Some(keys) = &mut self.audit_keys {
+            keys.push(key.into());
+            return true;
+        }
+        false
+    }
+
+    fn start(
+        &mut self,
+        view: &str,
+        query: &str,
+        start: &str,
+        end: &str,
+        _: Instant,
+    ) -> Result<String, Diagnostic> {
+        let call = self.starts.len() + 1;
+        self.starts
+            .push(discovery::probe_id_for(view, query, start, end));
+        if self.crash_on_start_call == Some(call) {
+            self.crash_on_start_call = None;
+            panic!("synthetic crash after reserve before POST response");
+        }
+        if self.fail_on_start_call == Some(call) {
+            self.fail_on_start_call = None;
+            let code = self.start_error_code.unwrap_or("HTTP_START_AMBIGUOUS");
+            return Err(Diagnostic::error(code, "synthetic start failure"));
+        }
+        Ok(format!("native-job-{call}"))
+    }
+
+    fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+        self.poll_count += 1;
+        if self.crash_on_poll_call == Some(self.poll_count) {
+            self.crash_on_poll_call = None;
+            panic!("synthetic crash after saved job ID");
+        }
+        Ok(json!({
+            "done": true,
+            "cancelled": false,
+            "metaData": {},
+            "events": [{"events": "10"}]
+        }))
+    }
+
+    fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+        self.stops.push(job.into());
+        Ok(())
+    }
+
+    fn observed_at(&self, job: &str) -> Option<String> {
+        let n: i64 = job.strip_prefix("native-job-")?.parse().ok()?;
+        let base = cqlmatic::environment::parse_time("2026-01-01T01:01:00Z").ok()?;
+        (base + time::Duration::seconds(n))
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    }
+
+    fn start_dispatch_phase(&self) -> Option<DispatchPhase> {
+        self.reported_phase
+    }
+}
+
+fn binding_from_lookup(lookup_path: &Path) -> NativeLookupRecord {
+    serde_json::from_slice(&fs::read(lookup_path).unwrap()).unwrap()
+}
+
+fn external_cleanup_evidence(
+    record: &NativeLookupRecord,
+    correlation_id: &str,
+    job_id: &str,
+    observed_at: &str,
+    recorded_at: &str,
+    record_seed: &[u8],
+) -> NativeSettlementEvidence {
+    let b = &record.settlement_binding;
+    NativeSettlementEvidence {
+        schema_version: b.schema_version,
+        request_sha256: b.request_sha256.clone(),
+        attempt_index: b.attempt_index,
+        probe_id: b.probe_id.clone(),
+        repository: b.repository.clone(),
+        query_sha256: b.query_sha256.clone(),
+        start: b.start.clone(),
+        end: b.end.clone(),
+        dispatched_at: b.dispatched_at.clone(),
+        settlement_kind: NativeSettlementKind::ExternalCleanup,
+        provider_correlation: ProviderCorrelation {
+            kind: ProviderCorrelationKind::ProviderJobRecord,
+            correlation_id: correlation_id.into(),
+            job_id: Some(job_id.into()),
+            observed_at: observed_at.into(),
+            repository: b.repository.clone(),
+            query_sha256: b.query_sha256.clone(),
+            start: b.start.clone(),
+            end: b.end.clone(),
+        },
+        terminal_record: NativeTerminalRecord {
+            source: NativeTerminalSource::ExternalDeleteConfirmation,
+            job_id: Some(job_id.into()),
+            http_status: Some(204),
+            terminal_state: "deleted".into(),
+            recorded_at: recorded_at.into(),
+            provider_record_sha256: sha256_hex(record_seed),
+            summary: "Operator confirmed HTTP 204 DELETE for exact provider query job.".into(),
+        },
+    }
+}
+
+fn not_started_evidence(
+    record: &NativeLookupRecord,
+    correlation_id: &str,
+    observed_at: &str,
+    recorded_at: &str,
+    record_seed: &[u8],
+) -> NativeSettlementEvidence {
+    let b = &record.settlement_binding;
+    NativeSettlementEvidence {
+        schema_version: b.schema_version,
+        request_sha256: b.request_sha256.clone(),
+        attempt_index: b.attempt_index,
+        probe_id: b.probe_id.clone(),
+        repository: b.repository.clone(),
+        query_sha256: b.query_sha256.clone(),
+        start: b.start.clone(),
+        end: b.end.clone(),
+        dispatched_at: b.dispatched_at.clone(),
+        settlement_kind: NativeSettlementKind::NotStarted,
+        provider_correlation: ProviderCorrelation {
+            kind: ProviderCorrelationKind::RequestTraceId,
+            correlation_id: correlation_id.into(),
+            job_id: None,
+            observed_at: observed_at.into(),
+            repository: b.repository.clone(),
+            query_sha256: b.query_sha256.clone(),
+            start: b.start.clone(),
+            end: b.end.clone(),
+        },
+        terminal_record: NativeTerminalRecord {
+            source: NativeTerminalSource::ProviderRejectionRecord,
+            job_id: None,
+            http_status: Some(429),
+            terminal_state: "rejected".into(),
+            recorded_at: recorded_at.into(),
+            provider_record_sha256: sha256_hex(record_seed),
+            summary:
+                "Provider gateway trace confirms POST rejected with HTTP 429 before job creation."
+                    .into(),
+        },
+    }
+}
+
+fn binding_hash(saved: &Value) -> String {
+    let mut bytes = serde_json::to_vec(&(
+        &saved["request_sha256"],
+        &saved["created_at"],
+        &saved["pack"],
+        &saved["receipt"],
+        &saved["session"]["transport"],
+        &saved["session"]["predecessor_sha256"],
+    ))
+    .unwrap();
+    if saved["session"]["sparse_fieldset_fallback"] == true {
+        bytes.extend_from_slice(b"\0sparse-fieldset-fallback-v1");
+    }
+    if let Some(owner) = saved["session"].get("inventory_owner") {
+        bytes.extend_from_slice(b"\0inventory-owner-v1\0");
+        bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    match saved["discovery_algorithm"].as_str().unwrap() {
+        "bounded-discovery-v6" => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
+        "bounded-discovery-v5" => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
+        "bounded-discovery-v4" => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
+        "bounded-discovery-v3" => bytes.extend_from_slice(b"\0bounded-discovery-v3"),
+        _ => {}
+    }
+    sha256_hex(&bytes)
+}
+
+fn age_native_checkpoint(run: &Run, closed_seconds: Option<i64>) {
+    let mut saved = run.saved();
+    let base = cqlmatic::environment::parse_time("2026-01-02T00:00:00Z").unwrap();
+    let at = |seconds: i64| {
+        (base + time::Duration::seconds(seconds))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    saved["created_at"] = json!(at(0));
+    saved["session"]["periods"] = json!([{"start": at(0), "end": closed_seconds.map(at)}]);
+    for (index, attempt) in saved["session"]["attempts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let t = (index as i64) * 10 + 1;
+        attempt["dispatched_at"] = json!(at(t));
+        if attempt
+            .get("dispatch_ended_at")
+            .is_some_and(|v| !v.is_null())
+        {
+            attempt["dispatch_ended_at"] = json!(at(t + 2));
+        }
+    }
+    saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
+    run.save(&saved);
+    mcp::inspect_state(&run.state).unwrap();
+}
+
+#[test]
+fn protected_lookup_distinguishes_a_query_comment_from_an_earlier_metadata_tag() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        audit_keys: Some(vec![]),
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    let mut saved = run.saved();
+    let attempt = &mut saved["session"]["attempts"][0];
+    assert_eq!(
+        attempt
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_query_prefix"),
+        Some(json!(true))
+    );
+    run.save(&saved);
+    assert_eq!(
+        mcp::inspect_state(&run.state).unwrap_err().code,
+        "MCP_STATE_TAMPERED"
+    );
+
+    // Metadata tags used the original, unprefixed key derivation.
+    let dispatched = saved["session"]["attempts"][0]["dispatched_at"]
+        .as_str()
+        .unwrap();
+    let key = sha256_hex(
+        format!(
+            "{}:0:{}:{dispatched}",
+            binding_hash(&saved),
+            backend.starts[0]
+        )
+        .as_bytes(),
+    );
+    saved["session"]["attempts"][0]["audit_key"] = json!(key);
+    run.save(&saved);
+    let output = run.directory.join("metadata-lookup.json");
+    let summary = mcp::write_native_lookup(&run.state, &output).unwrap();
+    let lookup = binding_from_lookup(&output);
+    assert_eq!(lookup.audit_key.as_deref(), Some(key.as_str()));
+    assert!(lookup.dispatched_query.is_none());
+    assert_eq!(lookup.query, lookup.probe.query);
+    assert!(!serde_json::to_string(&summary).unwrap().contains(&key));
+    assert_eq!(backend.starts.len(), 1);
+}
+
+#[test]
+fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credentials() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(backend.poll_count, 0);
+    assert!(backend.stops.is_empty());
+
+    // Capture the CLI's JSON, including the local lookup path, inside the test.
+    let discover = |args: &[&str], exit: i32| -> Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .current_dir(&run.directory)
+            .args(["env", "discover", "--state"])
+            .arg(&run.state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args:?}");
+        if exit == 2 {
+            assert!(output.stdout.is_empty());
+            serde_json::from_slice(&output.stderr).unwrap()
+        } else {
+            assert!(output.stderr.is_empty());
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+    };
+    let lookup = run.directory.join("lookup.json");
+    for args in [
+        &["--mcp", "--cleanup-status"][..],
+        &["--cleanup-status"],
+        &[
+            "--execute",
+            "--cleanup-status",
+            "--credentials-file",
+            "unused-creds",
+        ],
+        &["--execute", "--write-lookup", "lookup.json", "--resume"],
+        &["--execute", "--settle-cancelled", "p-1=unused.json"],
+    ] {
+        assert_eq!(discover(args, 2)["code"], "CLI_INPUT");
+    }
+    assert!(!lookup.exists());
+
+    let status = discover(&["--execute", "--cleanup-status"], 0);
+    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 1);
+    let summary = discover(&["--execute", "--write-lookup", "lookup.json"], 0);
+    assert_eq!(summary["redacted"], true);
+    assert!(Path::new(summary["lookup_file"].as_str().unwrap()) == lookup.canonicalize().unwrap());
+    assert_eq!(
+        summary["lookup_sha256"],
+        sha256_hex(&fs::read(&lookup).unwrap())
+    );
+
+    let record = binding_from_lookup(&lookup);
+    let settlement = external_cleanup_evidence(
+        &record,
+        "trace-cli-001",
+        "provider-job-cli-001",
+        &record.settlement_binding.dispatched_at,
+        &discovery::timestamp(),
+        b"synthetic-delete-204",
+    );
+    run.write_evidence("settlement.json", &settlement);
+    let settle = &["--execute", "--settle-native", "settlement.json"];
+    assert_eq!(discover(settle, 3)["status"], "paused");
+    assert_eq!(discover(settle, 2)["code"], "DISCOVERY_PHASE");
+}
+
+#[test]
+fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recovers_on_resume() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(2),
+        audit_keys: Some(vec![]),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+
+    let output = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(output.status, "cleanup-pending");
+    assert_eq!(output.exit_code(), 3);
+    assert_eq!(output.answered, 1);
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(backend.stops, vec!["native-job-1"]);
+
+    // No implicit redispatch or guessed stop.
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    assert_eq!(
+        mcp::resume(&run.state).unwrap_err().code,
+        "DISCOVERY_CLEANUP_PENDING"
+    );
+    assert_eq!(
+        mcp::recover_native_cleanup(&run.state, &mut backend)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_CLEANUP_PENDING"
+    );
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(backend.stops, vec!["native-job-1"]);
+
+    // Redacted routine cleanup status omits tenant, raw query, and raw job IDs.
+    let status = mcp::native_cleanup_status(&run.state).unwrap();
+    let status_text = serde_json::to_string(&status).unwrap();
+    assert_eq!(status["redacted"], true);
+    assert_eq!(status["cleanup_summary"]["pending_total"], 1);
+    assert_eq!(status["cleanup_summary"]["automatic_cleanup_available"], 0);
+    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 1);
+    assert_eq!(status["cleanup_summary"]["api_confirmed_cleanups"], 1);
+    assert_eq!(
+        status["pending_attempts"][0]["dispatch_phase"],
+        "start-ambiguous"
+    );
+    assert_eq!(
+        status["pending_attempts"][0]["cleanup_state"],
+        "unknown-dispatch-lookup-required"
+    );
+    assert!(!status_text.contains("00000000000000000000000000000000"));
+    assert!(!status_text.contains("native-job-1"));
+
+    // Protected lookup refuses colliding paths and existing files.
+    assert_eq!(
+        mcp::write_native_lookup(&run.state, &run.state)
+            .unwrap_err()
+            .code,
+        "CLI_INPUT"
+    );
+    let lookup_path = run.directory.join("protected-lookup.json");
+    let summary = mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    assert!(summary.redacted);
+    assert_eq!(summary.attempt_index, 1);
+    assert_eq!(summary.dispatch_phase, Some(DispatchPhase::StartAmbiguous));
+    assert_eq!(
+        summary.lookup_sha256,
+        sha256_hex(&fs::read(&lookup_path).unwrap())
+    );
+    // Refuses overwriting existing lookup file.
+    assert_eq!(
+        mcp::write_native_lookup(&run.state, &lookup_path)
+            .unwrap_err()
+            .code,
+        "CLI_INPUT"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&lookup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "lookup record must be protected 0600");
+    }
+
+    let lookup = binding_from_lookup(&lookup_path);
+    assert_eq!(lookup.format, "cqlmatic-native-lookup");
+    assert_eq!(
+        lookup.environment.tenant,
+        "00000000000000000000000000000000"
+    );
+    assert_eq!(lookup.repository, "synthetic_view");
+    assert_eq!(lookup.attempt_index, 1);
+    assert_eq!(lookup.dispatch_phase, Some(DispatchPhase::StartAmbiguous));
+    assert_eq!(lookup.query, lookup.probe.query);
+    assert_eq!(lookup.window.start, "2026-01-01T00:00:00Z");
+    assert_eq!(lookup.window.end, "2026-01-01T01:00:00Z");
+    assert!(!status_text.contains(&lookup.query));
+    let summary_text = serde_json::to_string(&summary).unwrap();
+    assert!(!summary_text.contains("00000000000000000000000000000000"));
+    assert!(!summary_text.contains(&lookup.query));
+
+    // Settle with positively correlated external cleanup evidence; writes once and pauses.
+    let keys = backend.audit_keys.as_ref().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(lookup.audit_key.as_deref(), Some(keys[1].as_str()));
+    let tagged = format!("// cqlmatic-attempt {}\n{}", keys[1], lookup.query);
+    assert_eq!(
+        serde_json::to_value(&lookup).unwrap()["dispatched_query"],
+        tagged
+    );
+    assert_eq!(lookup.query_sha256, sha256_hex(lookup.query.as_bytes()));
+    assert_eq!(lookup.settlement_binding.query_sha256, lookup.query_sha256);
+    assert!(!status_text.contains(&keys[1]));
+    assert!(!summary_text.contains(&keys[1]));
+    assert_eq!(lookup.instructions, summary.instructions);
+    let guidance = lookup.instructions.join(" ");
+    assert!(guidance.contains("audit_key"));
+    assert!(guidance.contains("dataspace.query"));
+    assert!(guidance.contains("audit_view"));
+    assert!(guidance.contains("externalQueryId"));
+    assert!(guidance.contains("separate terminal record"));
+    assert!(guidance.contains("empty audit search cannot prove non-start"));
+    let mut evidence = external_cleanup_evidence(
+        &lookup,
+        &keys[0],
+        "provider-orphaned-job-99",
+        &lookup.dispatched_at,
+        &discovery::timestamp(),
+        b"raw-provider-delete-204-response",
+    );
+    let other = run.write_evidence("different-attempt.json", &evidence);
+    let mismatch = mcp::settle_native(&run.state, &other).unwrap_err();
+    assert_eq!(mismatch.code, "NATIVE_SETTLEMENT_EVIDENCE");
+    assert!(mismatch.message.contains("audit_key"));
+    assert!(!mismatch.message.contains(&keys[0]));
+    assert!(!mismatch.message.contains(&keys[1]));
+    evidence
+        .provider_correlation
+        .correlation_id
+        .clone_from(&keys[1]);
+    let evidence_file = run.write_evidence("settlement.json", &evidence);
+    let settled = mcp::settle_native(&run.state, &evidence_file).unwrap();
+    assert_eq!(settled.status, "paused");
+    assert_eq!(settled.answered, 1);
+    assert_eq!(settled.cost.searches.used, 2);
+
+    // Operator-reported cleanup stays distinct from API-confirmed cleanup; job_id stays None;
+    // zero rows imported from uncertain attempt.
+    let saved = run.saved();
+    let attempt1 = &saved["session"]["attempts"][1];
+    assert_eq!(attempt1["outcome"], "settled-external-cleanup");
+    assert!(attempt1["job_id"].is_null());
+    assert_eq!(
+        attempt1["native_settlement"]["cleanup_source"],
+        "operator-reported"
+    );
+    assert_eq!(
+        attempt1["native_settlement"]["settlement_kind"],
+        "external-cleanup"
+    );
+    assert_eq!(
+        saved["session"]["captures"].as_object().unwrap().len(),
+        1,
+        "settlement must not import rows from an uncertain attempt"
+    );
+
+    // Second settlement attempt is refused and leaves state byte-identical.
+    let before = fs::read(&run.state).unwrap();
+    assert_eq!(
+        mcp::settle_native(&run.state, &evidence_file)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_PHASE"
+    );
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+
+    // Cleanup status distinguishes operator-reported cleanup from API-confirmed cleanup.
+    let post_status = mcp::native_cleanup_status(&run.state).unwrap();
+    assert_eq!(post_status["cleanup_summary"]["pending_total"], 0);
+    assert_eq!(post_status["cleanup_summary"]["api_confirmed_cleanups"], 1);
+    assert_eq!(
+        post_status["cleanup_summary"]["operator_settled_external_cleanups"],
+        1
+    );
+    assert_eq!(
+        post_status["settled_attempts"][0]["cleanup_source"],
+        "operator-reported"
+    );
+    assert!(
+        !serde_json::to_string(&post_status)
+            .unwrap()
+            .contains("provider-orphaned-job-99")
+    );
+
+    // Separate resume reuses probe 1 capture and charges original settled attempt + new dispatch.
+    backend.reported_phase = None;
+    mcp::resume(&run.state).unwrap();
+    let complete = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(complete.status, "complete", "{:?}", complete.diagnostics);
+    assert_eq!(backend.starts.len(), 3);
+    assert_eq!(backend.starts[1], backend.starts[2]);
+    let keys = backend.audit_keys.as_ref().unwrap();
+    assert_ne!(keys[1], keys[2]);
+    assert_ne!(backend.starts[0], backend.starts[2]);
+    assert_eq!(backend.stops, vec!["native-job-1", "native-job-3"]);
+    assert!(run.pack.exists() && run.receipt.exists());
+    mcp::inspect_completed_report(&run.state).unwrap();
+}
+
+#[test]
+fn crash_after_reserve_records_reserved_phase_and_settles_with_not_started_and_completed_without_importing_rows()
+ {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+
+    // Case A: Crash after reserve -> settled with ProviderRejectionRecord (NotStarted) -> resumes cleanly.
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        crash_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_native(&run.state, &mut backend)
+        }))
+        .is_err()
+    );
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["dispatch_phase"],
+        "reserved"
+    );
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["outcome"],
+        "dispatched"
+    );
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    assert_eq!(backend.starts.len(), 1);
+
+    let lookup_path = run.directory.join("crash-lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    let lookup = binding_from_lookup(&lookup_path);
+    assert_eq!(lookup.dispatch_phase, Some(DispatchPhase::Reserved));
+    assert!(
+        serde_json::to_value(&lookup)
+            .unwrap()
+            .get("dispatched_query")
+            .is_none()
+    );
+    assert!(lookup.dispatch_ended_at.is_none());
+
+    let ev = not_started_evidence(
+        &lookup,
+        "req-trace-429-01",
+        &lookup.dispatched_at,
+        &discovery::timestamp(),
+        b"gateway-429-log",
+    );
+    let ev_path = run.write_evidence("not-started.json", &ev);
+    assert_eq!(
+        mcp::settle_native(&run.state, &ev_path).unwrap().status,
+        "paused"
+    );
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["outcome"],
+        "settled-not-started"
+    );
+    assert_eq!(
+        mcp::native_cleanup_status(&run.state).unwrap()["cleanup_summary"]["operator_settled_non_starts"],
+        1
+    );
+
+    mcp::resume(&run.state).unwrap();
+    let done = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(done.status, "complete", "{:?}", done.diagnostics);
+    assert_eq!(backend.starts.len(), 3);
+
+    // Case B: ProviderJobTerminalRecord with terminal_state="completed" settles cleanup without importing rows.
+    let run2 = Run::new(Transport::Native, 4);
+    let mut backend2 = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_TRANSPORT"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run2.state, &mut backend2).unwrap().status,
+        "cleanup-pending"
+    );
+    let lookup2_path = run2.directory.join("lookup2.json");
+    mcp::write_native_lookup(&run2.state, &lookup2_path).unwrap();
+    let lookup2 = binding_from_lookup(&lookup2_path);
+    let mut ev2 = external_cleanup_evidence(
+        &lookup2,
+        "job-audit-completed-01",
+        "provider-finished-job-7",
+        &lookup2.dispatched_at,
+        &discovery::timestamp(),
+        b"provider-job-status-completed",
+    );
+    ev2.terminal_record.source = NativeTerminalSource::ProviderJobTerminalRecord;
+    ev2.terminal_record.http_status = Some(200);
+    ev2.terminal_record.terminal_state = "completed".into();
+    let ev2_path = run2.write_evidence("completed-terminal.json", &ev2);
+    assert_eq!(
+        mcp::settle_native(&run2.state, &ev2_path).unwrap().status,
+        "paused"
+    );
+    assert!(
+        run2.saved()["session"]["captures"]
+            .as_object()
+            .unwrap()
+            .is_empty(),
+        "ProviderJobTerminalRecord(completed) must never import rows"
+    );
+}
+
+#[test]
+fn oauth_pre_post_and_definite_rejections_record_exact_phases_and_are_not_in_flight() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for (code, expected_phase) in [
+        ("AUTH_TRANSPORT", "pre-post-failed"),
+        ("AUTH_RESPONSE", "pre-post-failed"),
+        ("AUTH_REJECTED", "pre-post-failed"),
+        ("HTTP_START_REJECTED", "start-rejected"),
+    ] {
+        let run = Run::new(Transport::Native, 3);
+        let mut backend = MockBackend {
+            fail_on_start_call: Some(1),
+            start_error_code: Some(code),
+            ..Default::default()
+        };
+        let out = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(out.status, "failed", "{code}");
+        let state = mcp::inspect_state(&run.state).unwrap();
+        assert!(!mcp::has_in_flight(&state), "{code}");
+        let attempt = &run.saved()["session"]["attempts"][0];
+        assert_eq!(attempt["dispatch_phase"], expected_phase, "{code}");
+        assert_eq!(attempt["no_start_confirmed"], true, "{code}");
+        assert_eq!(attempt["receipt"]["cleanup"], "not-started", "{code}");
+        let status = mcp::native_cleanup_status(&run.state).unwrap();
+        assert_eq!(status["cleanup_summary"]["pending_total"], 0, "{code}");
+        assert_eq!(
+            status["cleanup_summary"]["definite_non_starts"], 1,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn native_settlement_rejects_bare_assertions_404_202_timers_unrelated_queries_stale_proofs_and_different_jobs()
+ {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 5);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(2),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run, None);
+    let lookup_path = run.directory.join("lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    let lookup = binding_from_lookup(&lookup_path);
+    // Attempt 1 dispatched_at = 2026-01-02T00:00:11Z, dispatch_ended_at = 2026-01-02T00:00:13Z.
+    let valid_observed = "2026-01-02T00:00:12Z";
+    let valid_recorded = "2026-01-02T00:00:20Z";
+    let valid = external_cleanup_evidence(
+        &lookup,
+        "corr-valid-1",
+        "provider-job-900",
+        valid_observed,
+        valid_recorded,
+        b"valid-provider-record",
+    );
+    let before = fs::read(&run.state).unwrap();
+
+    // 1. Bare typed assertion / DelegatedCancellation JSON is rejected.
+    let bare_path = run.write_evidence(
+        "bare.json",
+        &json!({
+            "schema_version": 1,
+            "request_sha256": lookup.request_sha256,
+            "probe_id": lookup.probe_id,
+            "repository": lookup.repository,
+            "query_sha256": lookup.query_sha256,
+            "start": lookup.window.start,
+            "end": lookup.window.end,
+            "dispatched_at": lookup.dispatched_at,
+            "outcome": "cancelled",
+            "cleanup": "confirmed",
+            "caller_assertion": "exact-host-attempt-terminal-cleanup"
+        }),
+    );
+    assert_eq!(
+        mcp::settle_native(&run.state, &bare_path).unwrap_err().code,
+        "NATIVE_SETTLEMENT_EVIDENCE"
+    );
+
+    // 2. Mutations covering every forbidden counterexample.
+    let cases: Vec<Mutation<NativeSettlementEvidence>> = vec![
+        (
+            "bare-404-delete",
+            Box::new(|e| e.terminal_record.http_status = Some(404)),
+        ),
+        (
+            "async-202-delete",
+            Box::new(|e| e.terminal_record.http_status = Some(202)),
+        ),
+        (
+            "bare-404-rejection",
+            Box::new(|e| {
+                e.settlement_kind = NativeSettlementKind::NotStarted;
+                e.provider_correlation.kind = ProviderCorrelationKind::RequestTraceId;
+                e.provider_correlation.job_id = None;
+                e.terminal_record.job_id = None;
+                e.terminal_record.source = NativeTerminalSource::ProviderRejectionRecord;
+                e.terminal_record.http_status = Some(404);
+                e.terminal_record.terminal_state = "rejected".into();
+            }),
+        ),
+        (
+            "elapsed-time-expired",
+            Box::new(|e| {
+                e.terminal_record.source = NativeTerminalSource::ProviderJobTerminalRecord;
+                e.terminal_record.http_status = Some(200);
+                e.terminal_record.terminal_state = "expired".into();
+            }),
+        ),
+        (
+            "unrelated-later-identical-query",
+            Box::new(|e| {
+                // dispatch_ended_at is 00:00:13Z; +15s upper bound is 00:00:28Z.
+                e.provider_correlation.observed_at = "2026-01-02T00:05:00Z".into();
+                e.terminal_record.recorded_at = "2026-01-02T00:05:10Z".into();
+            }),
+        ),
+        (
+            "stale-predating-dispatch",
+            Box::new(|e| {
+                e.provider_correlation.observed_at = "2026-01-02T00:00:10Z".into();
+            }),
+        ),
+        (
+            "future-observed",
+            Box::new(|e| {
+                e.provider_correlation.observed_at = "2099-01-01T00:00:00Z".into();
+                e.terminal_record.recorded_at = "2099-01-01T00:00:01Z".into();
+            }),
+        ),
+        (
+            "recorded-before-observed",
+            Box::new(|e| {
+                e.terminal_record.recorded_at = "2026-01-02T00:00:11Z".into();
+            }),
+        ),
+        (
+            "mismatched-window-start",
+            Box::new(|e| {
+                e.provider_correlation.start = "2026-01-01T00:05:00Z".into();
+            }),
+        ),
+        (
+            "mismatched-dispatched-at",
+            Box::new(|e| {
+                e.dispatched_at = "2026-01-02T00:00:01Z".into();
+            }),
+        ),
+        (
+            "wrong-request-sha",
+            Box::new(|e| {
+                e.request_sha256 = "0".repeat(64);
+            }),
+        ),
+        (
+            "different-job-id-in-terminal",
+            Box::new(|e| {
+                e.terminal_record.job_id = Some("provider-job-other".into());
+            }),
+        ),
+        (
+            "job-id-belonging-to-attempt-0",
+            Box::new(|e| {
+                e.provider_correlation.job_id = Some("native-job-1".into());
+                e.terminal_record.job_id = Some("native-job-1".into());
+            }),
+        ),
+        (
+            "wrong-repository",
+            Box::new(|e| {
+                e.provider_correlation.repository = "other_view".into();
+            }),
+        ),
+        (
+            "wrong-query-digest",
+            Box::new(|e| {
+                e.provider_correlation.query_sha256 = "f".repeat(64);
+            }),
+        ),
+        (
+            "invalid-provider-record-sha",
+            Box::new(|e| {
+                e.terminal_record.provider_record_sha256 = "not-a-sha256".into();
+            }),
+        ),
+        (
+            "blank-summary",
+            Box::new(|e| {
+                e.terminal_record.summary = "   ".into();
+            }),
+        ),
+    ];
+
+    for (name, mutate) in cases {
+        let mut bad = valid.clone();
+        mutate(&mut bad);
+        let path = run.write_evidence(&format!("bad-{name}.json"), &bad);
+        let err = mcp::settle_native(&run.state, &path).unwrap_err();
+        assert_eq!(err.code, "NATIVE_SETTLEMENT_EVIDENCE", "{name}: {err:?}");
+        assert_eq!(fs::read(&run.state).unwrap(), before, "{name}");
+    }
+
+    // Wrong attempt_index (pointing at already-complete attempt 0) -> DISCOVERY_PHASE.
+    let mut wrong_idx = valid.clone();
+    wrong_idx.attempt_index = 0;
+    let wrong_idx_path = run.write_evidence("wrong-idx.json", &wrong_idx);
+    assert_eq!(
+        mcp::settle_native(&run.state, &wrong_idx_path)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_PHASE"
+    );
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+
+    // Now settle attempt 1 validly, then trigger a second ambiguous start on the SAME probe
+    // (attempt 2) and confirm reusing attempt 1's correlation_id / job_id / provider_record_sha256 fails.
+    let valid_path = run.write_evidence("valid-1.json", &valid);
+    assert_eq!(
+        mcp::settle_native(&run.state, &valid_path).unwrap().status,
+        "paused"
+    );
+    // Reset periods to fresh clock so resume succeeds after our aged timestamp check.
+    let mut refreshed = run.saved();
+    refreshed["session"]["periods"] = json!([{
+        "start": "2026-01-02T00:00:00Z",
+        "end": "2026-01-02T00:00:30Z"
+    }]);
+    run.save(&refreshed);
+    mcp::resume(&run.state).unwrap();
+
+    backend.fail_on_start_call = Some(3);
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    let lookup2_path = run.directory.join("lookup-attempt-2.json");
+    mcp::write_native_lookup(&run.state, &lookup2_path).unwrap();
+    let lookup2 = binding_from_lookup(&lookup2_path);
+    assert_eq!(lookup2.attempt_index, 2);
+    assert_eq!(lookup2.probe_id, lookup.probe_id);
+
+    for (name, corr_id, job_id, seed) in [
+        (
+            "reused-corr-id",
+            "corr-valid-1",
+            "provider-job-901",
+            b"fresh-record-1".as_slice(),
+        ),
+        (
+            "reused-job-id",
+            "corr-valid-2",
+            "provider-job-900",
+            b"fresh-record-2".as_slice(),
+        ),
+        (
+            "reused-record-sha",
+            "corr-valid-3",
+            "provider-job-902",
+            b"valid-provider-record".as_slice(),
+        ),
+    ] {
+        let dup = external_cleanup_evidence(
+            &lookup2,
+            corr_id,
+            job_id,
+            &lookup2.dispatched_at,
+            &discovery::timestamp(),
+            seed,
+        );
+        let p = run.write_evidence(&format!("dup-{name}.json"), &dup);
+        assert_eq!(
+            mcp::settle_native(&run.state, &p).unwrap_err().code,
+            "NATIVE_SETTLEMENT_EVIDENCE",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn budget_exhaustion_spent_clock_and_changed_predecessor_block_progress_after_settlement() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+
+    // 1. Exhausted max_queries (2 attempts used: attempt 0 complete, attempt 1 settled) blocks new dispatch
+    // without clobbering attempt 1's settled outcome.
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(2),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    let lookup_path = run.directory.join("lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    let lookup = binding_from_lookup(&lookup_path);
+    let ev = external_cleanup_evidence(
+        &lookup,
+        "corr-budget-1",
+        "provider-job-budget-1",
+        &lookup.dispatched_at,
+        &discovery::timestamp(),
+        b"delete-budget-1",
+    );
+    let ev_path = run.write_evidence("ev-budget.json", &ev);
+    assert_eq!(
+        mcp::settle_native(&run.state, &ev_path).unwrap().status,
+        "paused"
+    );
+    mcp::resume(&run.state).unwrap();
+    let exhausted = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(exhausted.status, "failed");
+    assert_eq!(exhausted.diagnostics[0].code, "DISCOVERY_EVIDENCE");
+    assert_eq!(
+        backend.starts.len(),
+        2,
+        "exhausted budget must not dispatch again"
+    );
+    assert_eq!(
+        run.saved()["session"]["attempts"][1]["outcome"],
+        "settled-external-cleanup",
+        "failed reserve must never clobber the settled attempt"
+    );
+    mcp::inspect_state(&run.state).unwrap();
+
+    // 2. Spent active-time clock blocks resume even after settlement.
+    let run_clock = Run::new(Transport::Native, 4);
+    let mut backend_clock = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run_clock.state, &mut backend_clock)
+            .unwrap()
+            .status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run_clock, None);
+    let lookup_clock_path = run_clock.directory.join("lookup-clock.json");
+    mcp::write_native_lookup(&run_clock.state, &lookup_clock_path).unwrap();
+    let lookup_clock = binding_from_lookup(&lookup_clock_path);
+    let ev_clock = not_started_evidence(
+        &lookup_clock,
+        "corr-clock-1",
+        "2026-01-02T00:00:02Z",
+        "2026-01-02T00:00:05Z",
+        b"clock-rejection",
+    );
+    let ev_clock_path = run_clock.write_evidence("ev-clock.json", &ev_clock);
+    assert_eq!(
+        mcp::settle_native(&run_clock.state, &ev_clock_path)
+            .unwrap()
+            .status,
+        "paused"
+    );
+    assert_eq!(
+        mcp::resume(&run_clock.state).unwrap_err().code,
+        "MCP_DEADLINE"
+    );
+
+    // 3. Changed predecessor pack blocks resume and run_native even after settlement.
+    let run_pred = Run::new(Transport::Native, 4);
+    let mut backend_pred = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run_pred.state, &mut backend_pred)
+            .unwrap()
+            .status,
+        "cleanup-pending"
+    );
+    let req = mcp::resumable_request(&run_pred.state).unwrap();
+    let new_pack = Pack::new(req.environment, discovery::timestamp(), Default::default()).unwrap();
+    storage::Writer::acquire(&run_pred.pack)
+        .unwrap()
+        .commit(&new_pack)
+        .unwrap();
+    let lookup_pred_path = run_pred.directory.join("lookup-pred.json");
+    mcp::write_native_lookup(&run_pred.state, &lookup_pred_path).unwrap();
+    let lookup_pred = binding_from_lookup(&lookup_pred_path);
+    let ev_pred = not_started_evidence(
+        &lookup_pred,
+        "corr-pred-1",
+        &lookup_pred.dispatched_at,
+        &discovery::timestamp(),
+        b"pred-rejection",
+    );
+    let ev_pred_path = run_pred.write_evidence("ev-pred.json", &ev_pred);
+    // Settlement still closes cleanup history, while resume and execution remain blocked.
+    assert_eq!(
+        mcp::settle_native(&run_pred.state, &ev_pred_path)
+            .unwrap()
+            .status,
+        "paused"
+    );
+    assert_eq!(
+        mcp::resume(&run_pred.state).unwrap_err().code,
+        "MCP_ACTIVATION_CONFLICT"
+    );
+    assert_eq!(
+        mcp::run_native(&run_pred.state, &mut backend_pred)
+            .unwrap_err()
+            .code,
+        "MCP_ACTIVATION_CONFLICT"
+    );
+}
+
+#[test]
+fn known_job_id_hosted_settlement_historical_runs_and_oneshot_receipts_keep_strict_boundaries() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+
+    // 1. Saved job ID refuses manual lookup/settlement and uses automatic API cleanup.
+    let known = Run::new(Transport::Native, 4);
+    let mut known_backend = MockBackend {
+        crash_on_poll_call: Some(1),
+        ..Default::default()
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_native(&known.state, &mut known_backend)
+        }))
+        .is_err()
+    );
+    let status = mcp::native_cleanup_status(&known.state).unwrap();
+    assert_eq!(status["cleanup_summary"]["automatic_cleanup_available"], 1);
+    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 0);
+    assert_eq!(
+        mcp::write_native_lookup(&known.state, &known.directory.join("no-lookup.json"))
+            .unwrap_err()
+            .code,
+        "DISCOVERY_PHASE"
+    );
+    let dummy_ev = known.write_evidence(
+        "dummy-ev.json",
+        &json!({
+            "schema_version": 1,
+            "request_sha256": known.saved()["request_sha256"],
+            "attempt_index": 0,
+            "probe_id": "p-unused",
+            "repository": "synthetic_view",
+            "query_sha256": "0".repeat(64),
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "dispatched_at": known.saved()["session"]["attempts"][0]["dispatched_at"],
+            "settlement_kind": "not-started",
+            "provider_correlation": {
+                "kind": "request-trace-id",
+                "correlation_id": "c1",
+                "observed_at": known.saved()["session"]["attempts"][0]["dispatched_at"],
+                "repository": "synthetic_view",
+                "query_sha256": "0".repeat(64),
+                "start": "2026-01-01T00:00:00Z",
+                "end": "2026-01-01T01:00:00Z"
+            },
+            "terminal_record": {
+                "source": "provider-rejection-record",
+                "http_status": 429,
+                "terminal_state": "rejected",
+                "recorded_at": discovery::timestamp(),
+                "provider_record_sha256": "0".repeat(64),
+                "summary": "should fail because job_id is known"
+            }
+        }),
+    );
+    assert_eq!(
+        mcp::settle_native(&known.state, &dummy_ev)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_PHASE"
+    );
+    assert_eq!(
+        mcp::recover_native_cleanup(&known.state, &mut known_backend)
+            .unwrap()
+            .status,
+        "paused"
+    );
+    assert_eq!(known_backend.stops, vec!["native-job-1"]);
+
+    // 2. Hosted MCP checkpoints and native checkpoints stay strictly separate.
+    let hosted = Run::new(Transport::Mcp, 4);
+    assert_eq!(
+        mcp::native_cleanup_status(&hosted.state).unwrap_err().code,
+        "DISCOVERY_TRANSPORT"
+    );
+    assert_eq!(
+        mcp::write_native_lookup(&hosted.state, &hosted.directory.join("hosted-lookup.json"))
+            .unwrap_err()
+            .code,
+        "DISCOVERY_TRANSPORT"
+    );
+    assert_eq!(
+        mcp::settle_native(&hosted.state, &dummy_ev)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_TRANSPORT"
+    );
+    assert_eq!(
+        mcp::settle_cancelled(&known.state, "p-unused", &dummy_ev)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_TRANSPORT"
+    );
+
+    // 3. One-shot native failure receipt is explicit and non-resumable.
+    let oneshot_request = mcp::resumable_request(&known.state).unwrap();
+    let mut oneshot_backend = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    let (candidate, report) = discovery::execute(&oneshot_request, &mut oneshot_backend);
+    assert!(candidate.is_none());
+    assert_eq!(report.status, "error");
+    assert_eq!(report.captures[0].receipt.cleanup, "unknown-job");
+    assert!(!report.captures[0].receipt.cleanup_complete());
+    let oneshot_receipt = known.write_evidence("oneshot-receipt.json", &report);
+    assert!(mcp::inspect_state(&oneshot_receipt).is_err());
+    assert!(mcp::native_cleanup_status(&oneshot_receipt).is_err());
+    assert!(mcp::settle_native(&oneshot_receipt, &dummy_ev).is_err());
+    assert!(mcp::resume(&oneshot_receipt).is_err());
+
+    // 4. Historical producer checkpoint refuses native settlement without modifying bytes.
+    let hist = Run::new(Transport::Native, 3);
+    let mut hist_backend = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    mcp::run_native(&hist.state, &mut hist_backend).unwrap();
+    let mut saved = hist.saved();
+    saved["producer_version"] = json!("0.1.16");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v5");
+    saved["session"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dispatch_phase");
+    saved["session"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dispatch_ended_at");
+    saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
+    hist.save(&saved);
+    let before = fs::read(&hist.state).unwrap();
+    assert_eq!(
+        mcp::native_cleanup_status(&hist.state).unwrap()["resumable_by_this_build"],
+        false
+    );
+    assert_eq!(
+        mcp::settle_native(&hist.state, &dummy_ev).unwrap_err().code,
+        "MCP_STATE_PRODUCER"
+    );
+    assert_eq!(fs::read(&hist.state).unwrap(), before);
+}
+
+#[test]
+fn tampering_with_saved_native_settlement_or_dispatch_phase_fails_closed() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    let lookup_path = run.directory.join("lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    let lookup = binding_from_lookup(&lookup_path);
+    let ev = external_cleanup_evidence(
+        &lookup,
+        "corr-tamper-1",
+        "provider-job-tamper-1",
+        &lookup.dispatched_at,
+        &discovery::timestamp(),
+        b"tamper-record-1",
+    );
+    let ev_path = run.write_evidence("ev-tamper.json", &ev);
+    assert_eq!(
+        mcp::settle_native(&run.state, &ev_path).unwrap().status,
+        "paused"
+    );
+    let settled = run.saved();
+    mcp::inspect_state(&run.state).unwrap();
+
+    let tamper_cases: Vec<Mutation<Value>> = vec![
+        (
+            "drop-native-settlement",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["native_settlement"] = Value::Null;
+            }),
+        ),
+        (
+            "forge-cleanup-source",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["native_settlement"]["cleanup_source"] =
+                    json!("api-confirmed");
+            }),
+        ),
+        (
+            "mismatch-outcome-kind",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["outcome"] = json!("settled-not-started");
+            }),
+        ),
+        (
+            "corrupt-raw-hash",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["native_settlement"]["raw_sha256"] =
+                    json!("0".repeat(64));
+            }),
+        ),
+        (
+            "attach-job-id-to-settled",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["job_id"] = json!("forged-job");
+            }),
+        ),
+        (
+            "set-no-start-confirmed-on-settled",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["no_start_confirmed"] = json!(true);
+            }),
+        ),
+        (
+            "relabel-dispatch-phase-to-started",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["dispatch_phase"] = json!("job-started");
+            }),
+        ),
+        (
+            "relabel-dispatch-phase-to-pre-post-failed",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["dispatch_phase"] = json!("pre-post-failed");
+            }),
+        ),
+        (
+            "dispatch-ended-before-dispatched",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["dispatch_ended_at"] = json!("2020-01-01T00:00:00Z");
+            }),
+        ),
+        (
+            "settled-before-dispatched",
+            Box::new(|v| {
+                v["session"]["attempts"][0]["native_settlement"]["settled_at"] =
+                    json!("2020-01-01T00:00:00Z");
+            }),
+        ),
+        (
+            "historical-producer-with-native-settlement",
+            Box::new(|v| {
+                v["producer_version"] = json!("0.1.16");
+                v["discovery_algorithm"] = json!("bounded-discovery-v5");
+                v["session"]["binding_sha256"] = json!(binding_hash(v));
+            }),
+        ),
+    ];
+
+    for (name, mutate) in tamper_cases {
+        let mut altered = settled.clone();
+        mutate(&mut altered);
+        run.save(&altered);
+        assert_eq!(
+            mcp::inspect_state(&run.state).unwrap_err().code,
+            "MCP_STATE_TAMPERED",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn native_settlement_preserves_terminal_failure_and_refuses_activation_states() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+
+    // Settling an uncertain attempt on a failed run closes cleanup while preserving status="failed".
+    let run = Run::new(Transport::Native, 3);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_AMBIGUOUS"),
+        reported_phase: Some(DispatchPhase::StartAmbiguous),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    let mut failed = run.saved();
+    failed["status"] = json!("failed");
+    failed["failure"] = serde_json::to_value(Diagnostic::error("MCP_DEADLINE", "Expired")).unwrap();
+    run.save(&failed);
+
+    let lookup_path = run.directory.join("failed-lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
+    let lookup = binding_from_lookup(&lookup_path);
+    let ev = not_started_evidence(
+        &lookup,
+        "corr-failed-1",
+        &lookup.dispatched_at,
+        &discovery::timestamp(),
+        b"failed-run-rejection",
+    );
+    let ev_path = run.write_evidence("failed-ev.json", &ev);
+    let out = mcp::settle_native(&run.state, &ev_path).unwrap();
+    assert_eq!(out.status, "failed");
+    assert_eq!(out.diagnostics[0].code, "MCP_DEADLINE");
+    let after = mcp::inspect_state(&run.state).unwrap();
+    assert_eq!(after.status, "failed");
+    assert!(!mcp::has_in_flight(&after));
+
+    // Activated runs refuse native settlement.
+    let complete = Run::new(Transport::Native, 3);
+    let mut ok_backend = MockBackend::default();
+    assert_eq!(
+        mcp::run_native(&complete.state, &mut ok_backend)
+            .unwrap()
+            .status,
+        "complete"
+    );
+    assert_eq!(
+        mcp::settle_native(&complete.state, &ev_path)
+            .unwrap_err()
+            .code,
+        "DISCOVERY_PHASE"
+    );
+}

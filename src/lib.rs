@@ -7,6 +7,7 @@ pub mod app;
 pub mod assess;
 pub mod capability;
 pub mod catalog;
+pub mod census_conflicts;
 pub mod contracts;
 pub mod discovery;
 pub mod environment;

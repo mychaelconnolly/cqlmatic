@@ -303,6 +303,13 @@
         "message"
       ]
     },
+    "DiscoveryDepth": {
+      "type": "string",
+      "enum": [
+        "full",
+        "sources-only"
+      ]
+    },
     "DiscoveryMode": {
       "type": "string",
       "enum": [
@@ -337,6 +344,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "measured_fields": {
+          "description": "Exact field names covered by this Full relay, retained across pack replacement and pruning.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
         },
         "mode": {
           "$ref": "#/$defs/DiscoveryMode",
@@ -423,6 +441,126 @@
         "view"
       ]
     },
+    "FieldCoverageCounts": {
+      "description": "Exact counts of distinct canonical fields within one source, or summed across\nsources overall.",
+      "type": "object",
+      "properties": {
+        "declared": {
+          "description": "Fields declared by a bound parser or pack contract. Can overlap `measured`,\n`observed`, and `listed_only` when a declared field also has evidence.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "declared_and_listed_only": {
+          "description": "Overlap: fields that are both `declared` and `listed_only`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "declared_and_measured": {
+          "description": "Overlap: fields that are both `declared` and `measured`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "declared_and_observed": {
+          "description": "Overlap: fields that are both `declared` and `observed`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "declared_only": {
+          "description": "Subset of `declared` with neither qualifying measurement nor listing-only evidence.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "listed_only": {
+          "description": "Fields present in a field listing without a qualifying population measurement.\nCan overlap `declared` when a listed field is also declared.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "measured": {
+          "description": "Fields with a qualifying population measurement (`observed` plus `measured_zero`,\nor another qualified measurement record).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "measured_zero": {
+          "description": "Subset of `measured`: fields with a qualifying zero-count measurement.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "observed": {
+          "description": "Subset of `measured`: fields with qualifying positive observation evidence.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "total": {
+          "description": "Distinct canonical fields known for this source (or summed across sources overall).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "unmeasured": {
+          "description": "Fields without a qualifying population measurement (`total - measured`),\nequal to `listed_only + declared_only + unmeasured_other`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "unmeasured_other": {
+          "description": "Unmeasured fields that are neither `listed_only` nor `declared_only`\n(for example, legacy undated, stale, incomplete, or not-reobserved records).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "unobserved_declared": {
+          "description": "Fields that are `declared` and not `observed`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "listed_only",
+        "measured",
+        "observed",
+        "measured_zero",
+        "unmeasured",
+        "declared",
+        "declared_only",
+        "declared_and_measured",
+        "declared_and_observed",
+        "declared_and_listed_only",
+        "unobserved_declared",
+        "unmeasured_other"
+      ]
+    },
+    "FieldListingStatus": {
+      "description": "Completeness of a source's field listing, tracked separately from population\nmeasurement coverage.",
+      "oneOf": [
+        {
+          "description": "No field listing evidence is retained for this source (for example,\nbefore discovery, sources-only depth, or targeted-only probes).",
+          "type": "string",
+          "const": "unknown"
+        },
+        {
+          "description": "The retained field listing is partial or capped; omitted field names\nare not proven absent.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "A complete field listing was retained for the source's discovery window.",
+          "type": "string",
+          "const": "complete"
+        }
+      ]
+    },
     "FieldObservation": {
       "type": "object",
       "properties": {
@@ -488,7 +626,21 @@
         "field": {
           "type": "string"
         },
+        "listed_only": {
+          "description": "Present in a field listing without a qualifying population measurement.\nFalse once the field has a qualifying measurement.",
+          "type": "boolean",
+          "default": false
+        },
         "measured": {
+          "type": "boolean"
+        },
+        "measured_zero": {
+          "description": "Measured with a qualifying zero count (`measured && !observed`).",
+          "type": "boolean",
+          "default": false
+        },
+        "needs_measurement_proof": {
+          "description": "A population record exists, but no adopted or retained run covers this field.",
           "type": "boolean"
         },
         "not_reobserved": {
@@ -572,6 +724,54 @@
         "stage",
         "message",
         "recorded_at"
+      ]
+    },
+    "InventoryFieldCoverage": {
+      "description": "Global field coverage summary aggregated across all sources in `InventoryStatus`.",
+      "type": "object",
+      "properties": {
+        "complete_listing_sources": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/FieldCoverageCounts"
+        },
+        "overlap_note": {
+          "type": "string"
+        },
+        "partial_listing_sources": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "residual_action": {
+          "description": "Precise residual action for unmeasured fields or partial listings across expected sources, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources_with_unmeasured_fields": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "unknown_listing_sources": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "counts",
+        "complete_listing_sources",
+        "partial_listing_sources",
+        "unknown_listing_sources",
+        "sources_with_unmeasured_fields",
+        "overlap_note"
       ]
     },
     "InventoryStatus": {
@@ -661,6 +861,31 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/InventoryFailure"
+          }
+        },
+        "field_coverage": {
+          "$ref": "#/$defs/InventoryFieldCoverage",
+          "default": {
+            "complete_listing_sources": 0,
+            "counts": {
+              "declared": 0,
+              "declared_and_listed_only": 0,
+              "declared_and_measured": 0,
+              "declared_and_observed": 0,
+              "declared_only": 0,
+              "listed_only": 0,
+              "measured": 0,
+              "measured_zero": 0,
+              "observed": 0,
+              "total": 0,
+              "unmeasured": 0,
+              "unmeasured_other": 0,
+              "unobserved_declared": 0
+            },
+            "overlap_note": "observed and measured_zero are disjoint subsets of measured; declared can overlap measured, observed, and listed_only; field listing completeness is tracked separately from population measurement coverage.",
+            "partial_listing_sources": 0,
+            "sources_with_unmeasured_fields": 0,
+            "unknown_listing_sources": 0
           }
         },
         "full_map_complete": {
@@ -893,6 +1118,64 @@
         "run",
         "request_sha256",
         "fields"
+      ]
+    },
+    "NativeMeasurementStatus": {
+      "type": "object",
+      "properties": {
+        "bounded_complete": {
+          "type": "boolean"
+        },
+        "depth": {
+          "$ref": "#/$defs/DiscoveryDepth"
+        },
+        "end": {
+          "type": "string"
+        },
+        "listing_complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "depth",
+        "end",
+        "bounded_complete"
+      ]
+    },
+    "NativeScoutProvenance": {
+      "type": "object",
+      "properties": {
+        "cleanup": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "proof_sha256": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "proof_sha256",
+        "run_id",
+        "job_id",
+        "cleanup"
       ]
     },
     "NativeSourceReason": {
@@ -1190,6 +1473,13 @@
         },
         "deferred": {
           "type": "boolean"
+        },
+        "existence_confirmed_at": {
+          "description": "Target confirmation retires the notice. A later run can still supply its volume proof.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "fields": {
           "type": "array",
@@ -1632,6 +1922,16 @@
     "ScoutSummary": {
       "type": "object",
       "properties": {
+        "native_provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeScoutProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "plan": {
           "$ref": "#/$defs/ScoutPlan"
         },
@@ -1710,6 +2010,30 @@
         "info"
       ]
     },
+    "SourceFieldCoverage": {
+      "description": "Per-source field coverage summary computed once in `assess_source`.",
+      "type": "object",
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/FieldCoverageCounts"
+        },
+        "listing": {
+          "$ref": "#/$defs/FieldListingStatus"
+        },
+        "residual_action": {
+          "description": "Precise residual action for unmeasured fields or a partial listing on this source, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "counts",
+        "listing"
+      ]
+    },
     "SourceRestrictions": {
       "type": "object",
       "properties": {
@@ -1774,6 +2098,27 @@
         "expected": {
           "type": "boolean"
         },
+        "field_coverage": {
+          "$ref": "#/$defs/SourceFieldCoverage",
+          "default": {
+            "counts": {
+              "declared": 0,
+              "declared_and_listed_only": 0,
+              "declared_and_measured": 0,
+              "declared_and_observed": 0,
+              "declared_only": 0,
+              "listed_only": 0,
+              "measured": 0,
+              "measured_zero": 0,
+              "observed": 0,
+              "total": 0,
+              "unmeasured": 0,
+              "unmeasured_other": 0,
+              "unobserved_declared": 0
+            },
+            "listing": "unknown"
+          }
+        },
         "fields": {
           "type": "array",
           "items": {
@@ -1785,6 +2130,16 @@
         },
         "measurements": {
           "$ref": "#/$defs/Progress"
+        },
+        "native_measurement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeMeasurementStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "next_actions": {
           "type": "array",

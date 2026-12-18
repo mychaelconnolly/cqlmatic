@@ -856,6 +856,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    census_conflicts,
+    contracts::Severity,
     discovery::{self, DiscoverReport, DiscoverRequest, Origin, Probe},
     environment::{self, MAX_PACK_BYTES, Pack},
     network::SearchBackend,
@@ -863,22 +865,42 @@ use crate::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v5";
+const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
+/// The plan of 0.1.16: combined volume-dataset base searches without bounded partial listings.
+/// Its checkpoints stay readable.
+const PREVIOUS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v5";
 /// The plan of 0.1.15: value samples, with each source's volume and dataset listing in separate
 /// searches. Its checkpoints stay readable.
-const PREVIOUS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v4";
+const SEPARATE_VOLUME_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v4";
 /// The plan of 0.1.14: tag batches and volume-first measurement without value samples. Its
 /// checkpoints stay readable.
 const SAMPLELESS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v3";
 /// The plan of earlier builds: measured each source in turn. Its checkpoints stay readable.
 const EARLIER_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v2";
 /// The only release that wrote the previous plan.
-const PREVIOUS_PRODUCER: &str = "0.1.15";
+const PREVIOUS_PRODUCER: &str = "0.1.16";
+/// The only release that wrote the separate-volume plan.
+const SEPARATE_VOLUME_PRODUCER: &str = "0.1.15";
 /// The only release that wrote the sampleless plan.
 const SAMPLELESS_PRODUCER: &str = "0.1.14";
 
+#[path = "native_proof.rs"]
+mod native_proof;
+#[path = "native_recovery.rs"]
+mod native_recovery;
 #[path = "discovery_session.rs"]
 mod session;
+pub use native_proof::{
+    NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
+    verify_native_census, verify_native_census_identity, verify_native_proof,
+    verify_native_snapshot,
+};
+pub use native_recovery::{
+    NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
+    NativeSettlementEvidence, NativeSettlementKind, NativeTerminalRecord, NativeTerminalSource,
+    ProviderCorrelation, ProviderCorrelationKind, native_cleanup_status, settle_native,
+    write_native_lookup,
+};
 pub use session::has_search_allowance;
 pub use session::{
     DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
@@ -901,12 +923,28 @@ struct ActivationIntent {
     receipt_sha256: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoChangeIntent {
+    request_sha256: String,
+    run_id: String,
+    predecessor_pack_sha256: Option<String>,
+    receipt_bytes: String,
+    receipt_sha256: String,
+}
+
 /// The frozen starting pack, including an explicitly absent predecessor.
 pub fn activation_predecessor(state: &State) -> Option<Option<&str>> {
     state
         .activation
         .as_ref()
         .map(|intent| intent.predecessor_pack_sha256.as_deref())
+        .or_else(|| {
+            state
+                .no_change
+                .as_ref()
+                .map(|intent| intent.predecessor_pack_sha256.as_deref())
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -954,7 +992,26 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation: Option<ActivationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_change: Option<NoChangeIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<session::Session>,
+}
+
+impl State {
+    pub(crate) fn completed_receipt_bytes(&self) -> Option<&str> {
+        self.activation
+            .as_ref()
+            .map(|intent| intent.receipt_bytes.as_str())
+            .or_else(|| {
+                self.no_change
+                    .as_ref()
+                    .map(|intent| intent.receipt_bytes.as_str())
+            })
+    }
+
+    pub fn is_no_change_completion(&self) -> bool {
+        self.status == "activated" && self.no_change.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -1018,7 +1075,7 @@ pub struct StepOutput {
 impl StepOutput {
     pub fn exit_code(&self) -> i32 {
         match self.status {
-            "complete" => 0,
+            "complete" | census_conflicts::NO_CHANGE_STATUS => 0,
             "needs-probes" | "activation-blocked" | "paused" | "cancel-requested"
             | "cleanup-pending" => 3,
             _ => 2,
@@ -1285,55 +1342,23 @@ fn run_id(state: &State) -> String {
         .expect("run identity serializes"),
     )
 }
-fn validate_intent(state: &State, intent: &ActivationIntent) -> Result<(), Diagnostic> {
-    if intent.request_sha256 != state.request_sha256
-        || intent.run_id != run_id(state)
-        || intent.pack_bytes.len() as u64 > MAX_PACK_BYTES
-        || intent.receipt_bytes.len() as u64 > MAX_PACK_BYTES
-        || !intent.pack_bytes.ends_with('\n')
-        || !intent.receipt_bytes.ends_with('\n')
-        || sha256_hex(intent.pack_bytes.as_bytes()) != intent.pack_sha256
-        || sha256_hex(intent.receipt_bytes.as_bytes()) != intent.receipt_sha256
-        || intent.predecessor_pack_sha256.as_ref().is_some_and(|hash| {
-            hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-    {
-        return Err(tampered());
-    }
-    let pack: Pack = serde_json::from_str(&intent.pack_bytes).map_err(|_| tampered())?;
-    pack.validate().map_err(|_| tampered())?;
-    let receipt = parse_unique_json(intent.receipt_bytes.as_bytes(), "Invalid frozen receipt.")
-        .map_err(|_| tampered())?;
-    let report: DiscoverReport = serde_json::from_value(receipt.clone()).map_err(|_| tampered())?;
-    if pack.environment != state.request.environment
-        || report.environment != state.request.environment
-        || report.status != "complete"
-        || !report.active_pack_updated
-        || receipt["mode"]
-            != if state
-                .session
-                .as_ref()
-                .is_some_and(|s| s.transport == Transport::Native)
-            {
-                "native"
-            } else {
-                "mcp"
-            }
-        || receipt["request_sha256"] != state.request_sha256
-        || receipt["run_id"] != intent.run_id
-        || report.captures.len()
-            != state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len())
+fn validate_receipt_captures(
+    state: &State,
+    captures: &[discovery::Capture],
+) -> Result<(), Diagnostic> {
+    if captures.len()
+        != state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len())
     {
         return Err(tampered());
     }
     let mut seen = BTreeSet::new();
-    for capture in report.captures {
-        let id = discovery::probe_id(&state.request.environment.view, &capture.probe);
+    for capture in captures {
+        let id = discovery::probe_id(state.request.repository(), &capture.probe);
         if let Some(session) = &state.session
             && session.transport == Transport::Native
         {
             let saved = session.captures.get(&id).ok_or_else(tampered)?;
-            if !seen.insert(id) || frozen_json(&capture)? != frozen_json(saved)? {
+            if !seen.insert(id) || frozen_json(capture)? != frozen_json(saved)? {
                 return Err(tampered());
             }
             continue;
@@ -1359,6 +1384,170 @@ fn validate_intent(state: &State, intent: &ActivationIntent) -> Result<(), Diagn
         }
     }
     Ok(())
+}
+
+fn validate_skip_notices(
+    diagnostics: &[Diagnostic],
+    require_no_change: bool,
+) -> Result<Vec<String>, Diagnostic> {
+    let mut skipped_ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut no_change_count = 0usize;
+    for diagnostic in diagnostics {
+        if diagnostic.code == census_conflicts::SOURCE_CONFLICT_SKIPPED {
+            let Some(retained_id) = diagnostic
+                .reference
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return Err(tampered());
+            };
+            if diagnostic.severity != Severity::Warning
+                || diagnostic.message.trim().is_empty()
+                || !seen.insert(retained_id.to_owned())
+            {
+                return Err(tampered());
+            }
+            skipped_ids.push(retained_id.to_owned());
+        } else if diagnostic.code == census_conflicts::CENSUS_NO_CHANGE {
+            if diagnostic.severity != Severity::Warning || diagnostic.message.trim().is_empty() {
+                return Err(tampered());
+            }
+            no_change_count += 1;
+        }
+    }
+    if require_no_change {
+        if skipped_ids.is_empty() || no_change_count != 1 {
+            return Err(tampered());
+        }
+    } else if no_change_count != 0 {
+        return Err(tampered());
+    }
+    Ok(skipped_ids)
+}
+
+fn receipt_mode(state: &State) -> &'static str {
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+    {
+        "native"
+    } else {
+        "mcp"
+    }
+}
+
+fn validate_intent(state: &State, intent: &ActivationIntent) -> Result<(), Diagnostic> {
+    if intent.request_sha256 != state.request_sha256
+        || intent.run_id != run_id(state)
+        || intent.pack_bytes.len() as u64 > MAX_PACK_BYTES
+        || intent.receipt_bytes.len() as u64 > MAX_PACK_BYTES
+        || !intent.pack_bytes.ends_with('\n')
+        || !intent.receipt_bytes.ends_with('\n')
+        || sha256_hex(intent.pack_bytes.as_bytes()) != intent.pack_sha256
+        || sha256_hex(intent.receipt_bytes.as_bytes()) != intent.receipt_sha256
+        || intent.predecessor_pack_sha256.as_ref().is_some_and(|hash| {
+            hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Err(tampered());
+    }
+    let pack: Pack = serde_json::from_str(&intent.pack_bytes).map_err(|_| tampered())?;
+    pack.validate().map_err(|_| tampered())?;
+    let receipt = parse_unique_json(intent.receipt_bytes.as_bytes(), "Invalid frozen receipt.")
+        .map_err(|_| tampered())?;
+    let report: DiscoverReport = serde_json::from_value(receipt.clone()).map_err(|_| tampered())?;
+    if pack.environment != state.request.environment
+        || report.environment != state.request.environment
+        || report.status != "complete"
+        || !report.active_pack_updated
+        || receipt["mode"] != receipt_mode(state)
+        || receipt["request_sha256"] != state.request_sha256
+        || receipt["run_id"] != intent.run_id
+    {
+        return Err(tampered());
+    }
+    if !state.request.skip_conflicts {
+        if report
+            .diagnostics
+            .iter()
+            .any(census_conflicts::is_conflict_notice)
+        {
+            return Err(tampered());
+        }
+    } else {
+        let skipped_ids = validate_skip_notices(&report.diagnostics, false)?;
+        for retained_id in skipped_ids {
+            let preserved = pack
+                .data
+                .sources
+                .iter()
+                .filter_map(|record| environment::source(record).ok())
+                .find(|source| source.id == retained_id)
+                .is_some_and(|source| {
+                    !environment::discovery_compatible_restrictions(
+                        &source.selectors.unwrap_or_default(),
+                    )
+                });
+            if !preserved {
+                return Err(tampered());
+            }
+        }
+    }
+    validate_receipt_captures(state, &report.captures)
+}
+
+fn validate_no_change_intent(state: &State, intent: &NoChangeIntent) -> Result<(), Diagnostic> {
+    let valid_predecessor =
+        |hash: &String| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !state.request.census
+        || state.request.depth != discovery::DiscoveryDepth::SourcesOnly
+        || intent.request_sha256 != state.request_sha256
+        || intent.run_id != run_id(state)
+        || intent.receipt_bytes.len() as u64 > MAX_PACK_BYTES
+        || !intent.receipt_bytes.ends_with('\n')
+        || sha256_hex(intent.receipt_bytes.as_bytes()) != intent.receipt_sha256
+        || intent
+            .predecessor_pack_sha256
+            .as_ref()
+            .is_some_and(|hash| !valid_predecessor(hash))
+    {
+        return Err(tampered());
+    }
+    let receipt = parse_unique_json(intent.receipt_bytes.as_bytes(), "Invalid frozen receipt.")
+        .map_err(|_| tampered())?;
+    let report: DiscoverReport = serde_json::from_value(receipt.clone()).map_err(|_| tampered())?;
+    if report.environment != state.request.environment
+        || report.active_pack_updated
+        || receipt["mode"] != receipt_mode(state)
+        || receipt["request_sha256"] != state.request_sha256
+        || receipt["run_id"] != intent.run_id
+    {
+        return Err(tampered());
+    }
+    if state.request.scout_only {
+        if state.request.skip_conflicts
+            || report.status != "complete"
+            || report.captures.len() != 1
+            || report
+                .diagnostics
+                .iter()
+                .any(census_conflicts::is_conflict_notice)
+        {
+            return Err(tampered());
+        }
+    } else if state.request.skip_conflicts {
+        if intent.predecessor_pack_sha256.is_none()
+            || report.status != census_conflicts::NO_CHANGE_STATUS
+        {
+            return Err(tampered());
+        }
+        validate_skip_notices(&report.diagnostics, true)?;
+    } else {
+        return Err(tampered());
+    }
+    validate_receipt_captures(state, &report.captures)
 }
 fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, Diagnostic> {
     match fs::symlink_metadata(path) {
@@ -1421,8 +1610,56 @@ fn inspect_checkpoint(
     leftovers: Option<(&Path, &Path)>,
 ) -> Result<State, Diagnostic> {
     let bytes = storage::read_bytes(path, MAX_PACK_BYTES)?;
-    let header: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| Diagnostic::error("MCP_STATE_TAMPERED", "Cannot decode MCP state."))?;
+    let state = inspect_checkpoint_bytes(&bytes, producer, false)?;
+    if path_identity(&state.pack)? != state.pack || path_identity(&state.receipt)? != state.receipt
+    {
+        return Err(tampered());
+    }
+    distinct_paths(&[path, &state.pack, &state.receipt])?;
+    if state.status == "activated" {
+        if let Some(intent) = state.activation.as_ref() {
+            let expected = state.pack_sha256.as_deref().ok_or_else(tampered)?;
+            let (pack, receipt) = match leftovers {
+                Some((pack, receipt)) => (optional_bytes(pack)?, optional_bytes(receipt)?),
+                None => (
+                    Some(storage::read_bytes(&state.pack, MAX_PACK_BYTES).map_err(|_| tampered())?),
+                    Some(
+                        storage::read_bytes(&state.receipt, MAX_PACK_BYTES)
+                            .map_err(|_| tampered())?,
+                    ),
+                ),
+            };
+            if pack.is_some_and(|committed| expected != sha256_hex(&committed))
+                || receipt.is_some_and(|committed| committed != intent.receipt_bytes.as_bytes())
+            {
+                return Err(tampered());
+            }
+        } else if let Some(intent) = state.no_change.as_ref() {
+            let receipt = match leftovers {
+                Some((_, receipt)) => optional_bytes(receipt)?,
+                None => Some(
+                    storage::read_bytes(&state.receipt, MAX_PACK_BYTES).map_err(|_| tampered())?,
+                ),
+            };
+            if receipt.is_some_and(|committed| committed != intent.receipt_bytes.as_bytes()) {
+                return Err(tampered());
+            }
+        } else {
+            return Err(tampered());
+        }
+    }
+    Ok(state)
+}
+
+fn inspect_checkpoint_bytes(
+    bytes: &[u8],
+    producer: &str,
+    offline: bool,
+) -> Result<State, Diagnostic> {
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return Err(tampered());
+    }
+    let header = parse_unique_json(bytes, "Cannot decode MCP state.").map_err(|_| tampered())?;
     if header.get("format").and_then(Value::as_str) == Some("cqlmatic-mcp-state")
         && ((header.get("schema_version").and_then(Value::as_u64) == Some(3)
             && header.get("session").is_none())
@@ -1437,6 +1674,7 @@ fn inspect_checkpoint(
                     [
                         DISCOVERY_ALGORITHM,
                         PREVIOUS_DISCOVERY_ALGORITHM,
+                        SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
                         SAMPLELESS_DISCOVERY_ALGORITHM,
                         EARLIER_DISCOVERY_ALGORITHM,
                     ]
@@ -1448,7 +1686,7 @@ fn inspect_checkpoint(
             "MCP state uses an incompatible discovery algorithm or schema; restart discovery with new state and receipt paths. Existing packs remain readable.",
         ));
     }
-    let state: State = serde_json::from_slice(&bytes)
+    let state: State = serde_json::from_value(header)
         .map_err(|_| Diagnostic::error("MCP_STATE_TAMPERED", "Cannot decode MCP state."))?;
     // Producer compatibility permits inspection, never cross-version lifecycle changes.
     let compatible_history = match state.schema_version {
@@ -1472,6 +1710,7 @@ fn inspect_checkpoint(
                         | "0.1.13"
                         | "0.1.14"
                         | "0.1.15"
+                        | "0.1.16"
                 )
         }
         3 => matches!(
@@ -1486,21 +1725,25 @@ fn inspect_checkpoint(
                 | "0.1.13"
                 | "0.1.14"
                 | "0.1.15"
+                | "0.1.16"
         ),
         _ => false,
     };
     // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
-    // sampleless one, 0.1.15 the previous one, and only this build the current one.
+    // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, and only this
+    // build the current one.
     let plan_producer = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => state.producer_version == producer,
         PREVIOUS_DISCOVERY_ALGORITHM => state.producer_version == PREVIOUS_PRODUCER,
+        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => state.producer_version == SEPARATE_VOLUME_PRODUCER,
         SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
-        // 0.1.14 and 0.1.15 never wrote the earlier plan; this build's own history may carry it.
+        // 0.1.14, 0.1.15 and 0.1.16 never wrote the earlier plan; this build's own history may
+        // carry it.
         _ => {
             state.producer_version == producer
                 || !matches!(
                     state.producer_version.as_str(),
-                    SAMPLELESS_PRODUCER | PREVIOUS_PRODUCER
+                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
                 )
         }
     };
@@ -1509,6 +1752,11 @@ fn inspect_checkpoint(
         || (state.schema_version == 3) != state.session.is_some()
         || (state.producer_version != producer && !compatible_history)
         || !plan_producer
+        || (state.discovery_algorithm != DISCOVERY_ALGORITHM
+            && (state.request.scout_only
+                || state.request.scout_repository.is_some()
+                || state.request.partial_listing
+                || state.request.skip_conflicts))
         || !matches!(
             state.status.as_str(),
             "needs-probes"
@@ -1526,38 +1774,45 @@ fn inspect_checkpoint(
     {
         return Err(tampered());
     }
-    session::validate(&state, producer)?;
-    if !state.pack.is_absolute() || !state.receipt.is_absolute() {
+    if offline {
+        session::validate_offline(&state, producer)?;
+    } else {
+        session::validate(&state, producer)?;
+    }
+    if !state.pack.is_absolute() || !state.receipt.is_absolute() || state.pack == state.receipt {
         return Err(tampered());
     }
-    if path_identity(&state.pack)? != state.pack || path_identity(&state.receipt)? != state.receipt
-    {
+    if state.activation.is_some() && state.no_change.is_some() {
         return Err(tampered());
     }
-    distinct_paths(&[path, &state.pack, &state.receipt])?;
     if let Some(intent) = &state.activation {
         validate_intent(&state, intent)?;
     }
+    if let Some(intent) = &state.no_change {
+        validate_no_change_intent(&state, intent)?;
+    }
     if state.status == "activated" {
-        let expected = state.pack_sha256.as_deref().ok_or_else(tampered)?;
-        let intent = state.activation.as_ref().ok_or_else(tampered)?;
-        let (pack, receipt) = match leftovers {
-            Some((pack, receipt)) => (optional_bytes(pack)?, optional_bytes(receipt)?),
-            None => (
-                Some(storage::read_bytes(&state.pack, MAX_PACK_BYTES).map_err(|_| tampered())?),
-                Some(storage::read_bytes(&state.receipt, MAX_PACK_BYTES).map_err(|_| tampered())?),
-            ),
-        };
-        if expected != intent.pack_sha256
-            || pack.is_some_and(|committed| expected != sha256_hex(&committed))
-            || receipt.is_some_and(|committed| committed != intent.receipt_bytes.as_bytes())
-            || state.failure.is_some()
-        {
+        if state.failure.is_some() {
             return Err(tampered());
+        }
+        match (&state.activation, &state.no_change) {
+            (Some(intent), None) => {
+                let expected = state.pack_sha256.as_deref().ok_or_else(tampered)?;
+                if expected != intent.pack_sha256 {
+                    return Err(tampered());
+                }
+            }
+            (None, Some(_)) => {
+                if state.pack_sha256.is_some() {
+                    return Err(tampered());
+                }
+            }
+            _ => return Err(tampered()),
         }
     } else if state.pack_sha256.is_some()
         || (state.status == "failed") != state.failure.is_some()
-        || (state.status == "activating") != state.activation.is_some()
+        || (state.status == "activating")
+            != (state.activation.is_some() || state.no_change.is_some())
     {
         return Err(tampered());
     }
@@ -1568,7 +1823,7 @@ fn inspect_checkpoint(
             &answer.start,
             &answer.end,
         ) != *id
-            || answer.repository != state.request.environment.view
+            || answer.repository != state.request.repository()
             || environment::parse_time(&answer.ingested_at).is_err()
         {
             return Err(tampered());
@@ -1614,8 +1869,8 @@ pub fn inspect_completed_report(path: &Path) -> Result<(State, DiscoverReport), 
             "Only an activated discovery run supplies a completed report.",
         ));
     }
-    let intent = state.activation.as_ref().ok_or_else(tampered)?;
-    let report = serde_json::from_str(&intent.receipt_bytes).map_err(|_| tampered())?;
+    let receipt_bytes = state.completed_receipt_bytes().ok_or_else(tampered)?;
+    let report = serde_json::from_str(receipt_bytes).map_err(|_| tampered())?;
     Ok((state, report))
 }
 
@@ -1659,7 +1914,7 @@ fn pending(state: &State) -> Result<Vec<Probe>, Diagnostic> {
     )
 }
 fn wire_probe(state: &State, p: &Probe) -> Value {
-    json!({"probe_id":discovery::probe_id(&state.request.environment.view,p),"kind":p.kind,"source":p.source,"fields":p.fields,"field":p.field,"mcp":{"tool":"falcon_search_ngsiem","arguments":{"query_string":p.query,"start":p.start,"end":p.end,"repository":state.request.environment.view}}})
+    json!({"probe_id":discovery::probe_id(state.request.repository(),p),"kind":p.kind,"source":p.source,"fields":p.fields,"field":p.field,"mcp":{"tool":"falcon_search_ngsiem","arguments":{"query_string":p.query,"start":p.start,"end":p.end,"repository":state.request.repository()}}})
 }
 pub fn cost(state: &State, ready: usize) -> Cost {
     let limit = state.request.max_queries;
@@ -1672,6 +1927,9 @@ pub fn cost(state: &State, ready: usize) -> Cost {
     let (expected_low, minimum_all_live, expected_high) = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => figures(discovery::expected_searches(&state.request)),
         PREVIOUS_DISCOVERY_ALGORITHM => figures(discovery::previous_plan_searches(&state.request)),
+        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => {
+            figures(discovery::separate_volume_plan_searches(&state.request))
+        }
         SAMPLELESS_DISCOVERY_ALGORITHM => {
             figures(discovery::sampleless_plan_searches(&state.request))
         }
@@ -1759,7 +2017,7 @@ fn progress(
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
     let quiet_sources = match state.discovery_algorithm.as_str() {
         EARLIER_DISCOVERY_ALGORITHM => return Ok(None),
-        DISCOVERY_ALGORITHM => discovery::quiet_sources,
+        DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => discovery::quiet_sources,
         _ => discovery::counted_quiet_sources,
     };
     Ok(Some(
@@ -1797,6 +2055,12 @@ pub fn init(
     receipt_path: &Path,
 ) -> Result<StepOutput, Diagnostic> {
     discovery::validate_request(&request)?;
+    if request.scout_only {
+        return Err(Diagnostic::error(
+            "DISCOVERY_TRANSPORT",
+            "Scout-only requests require native discovery; use prepare-scout for an MCP-host census.",
+        ));
+    }
     let request = request.normalize_inputs()?;
     distinct_paths(&[state_path, pack_path, receipt_path])?;
     let state_path = path_identity(state_path)?;
@@ -1843,6 +2107,7 @@ pub fn init(
         failure: None,
         answers: BTreeMap::new(),
         activation: None,
+        no_change: None,
         session: None,
     };
     let probes = pending(&state)?;
@@ -1914,12 +2179,12 @@ fn activate(
             ),
         );
     }
-    let merged = match old {
-        Some(old) => environment::merge_with_notices(&old, &candidate),
-        None => environment::validate_incoming_fields(&candidate).map(|()| (candidate, Vec::new())),
-    };
-    let (merged, notices) = match merged {
-        Ok(merged) => merged,
+    let plan = match census_conflicts::plan_merge(
+        old.as_ref(),
+        &candidate,
+        state.request.skip_conflicts,
+    ) {
+        Ok(plan) => plan,
         Err(d) => return fail_state(writer, state, d),
     };
     let receipt_writer = match storage::Writer::acquire(&state.receipt) {
@@ -1942,35 +2207,49 @@ fn activate(
         );
     }
     let predecessor = optional_bytes(&state.pack)?.map(|bytes| sha256_hex(&bytes));
-    report.active_pack_updated = true;
-    report.diagnostics.extend(notices.iter().cloned());
-    let mut receipt = serde_json::to_value(&report)
-        .map_err(|_| Diagnostic::error("LOCAL_SERIALIZATION", "Cannot serialize MCP receipt."))?;
-    receipt["mode"] = json!(if state
-        .session
-        .as_ref()
-        .is_some_and(|s| s.transport == Transport::Native)
-    {
-        "native"
-    } else {
-        "mcp"
-    });
-    receipt["request_sha256"] = json!(state.request_sha256);
-    receipt["run_id"] = json!(run_id(state));
-    let pack_bytes = frozen_json(&merged)?;
-    let receipt_bytes = frozen_json(&receipt)?;
-    let intent = ActivationIntent {
-        request_sha256: state.request_sha256.clone(),
-        run_id: run_id(state),
-        predecessor_pack_sha256: predecessor,
-        pack_sha256: sha256_hex(pack_bytes.as_bytes()),
-        pack_bytes,
-        receipt_sha256: sha256_hex(receipt_bytes.as_bytes()),
-        receipt_bytes,
-    };
-    validate_intent(state, &intent)?;
+    match plan {
+        census_conflicts::MergePlan::Updated {
+            pack: merged,
+            notices,
+            ..
+        } => {
+            report.active_pack_updated = true;
+            report.diagnostics.extend(notices.iter().cloned());
+            let receipt = bind_receipt(state, &report)?;
+            let pack_bytes = frozen_json(&merged)?;
+            let receipt_bytes = frozen_json(&receipt)?;
+            let intent = ActivationIntent {
+                request_sha256: state.request_sha256.clone(),
+                run_id: run_id(state),
+                predecessor_pack_sha256: predecessor,
+                pack_sha256: sha256_hex(pack_bytes.as_bytes()),
+                pack_bytes,
+                receipt_sha256: sha256_hex(receipt_bytes.as_bytes()),
+                receipt_bytes,
+            };
+            validate_intent(state, &intent)?;
+            state.activation = Some(intent);
+            state.no_change = None;
+        }
+        census_conflicts::MergePlan::NoChange { notices, .. } => {
+            report.status = census_conflicts::NO_CHANGE_STATUS.into();
+            report.active_pack_updated = false;
+            report.diagnostics.extend(notices.iter().cloned());
+            let receipt = bind_receipt(state, &report)?;
+            let receipt_bytes = frozen_json(&receipt)?;
+            let intent = NoChangeIntent {
+                request_sha256: state.request_sha256.clone(),
+                run_id: run_id(state),
+                predecessor_pack_sha256: predecessor,
+                receipt_sha256: sha256_hex(receipt_bytes.as_bytes()),
+                receipt_bytes,
+            };
+            validate_no_change_intent(state, &intent)?;
+            state.activation = None;
+            state.no_change = Some(intent);
+        }
+    }
     state.status = "activating".into();
-    state.activation = Some(intent);
     // Preflight both serialized states before the first activation side effect.
     let intent_bytes = state_bytes(state)?;
     completed_state_bytes(state)?;
@@ -1981,6 +2260,189 @@ fn activate(
     }
     activation_checkpoint("after-intent")?;
     finish_activation(writer, &pack_writer, &receipt_writer, state)
+}
+
+pub(crate) fn activate_no_change(
+    writer: &storage::Writer,
+    state: &mut State,
+    mut report: DiscoverReport,
+) -> Result<StepOutput, Diagnostic> {
+    if !state.request.scout_only || report.status != "complete" {
+        return fail_state(
+            writer,
+            state,
+            Diagnostic::error(
+                "DISCOVERY_EVIDENCE",
+                "Only a completed scout-only census activates without a candidate pack.",
+            ),
+        );
+    }
+    if let Some(session) = state.session.as_mut() {
+        session.pause_clock(&discovery::timestamp())?;
+        store(writer, state)?;
+    }
+    let pack_writer = match storage::Writer::acquire(&state.pack) {
+        Ok(writer) => writer,
+        Err(d) if d.code == "PACK_BUSY" => {
+            state.status = "activation-blocked".into();
+            store(writer, state)?;
+            return Ok(progress(
+                state,
+                "activation-blocked",
+                vec![],
+                false,
+                vec![d],
+            ));
+        }
+        Err(d) => return fail_state(writer, state, d),
+    };
+    let old = match pack_writer.existing() {
+        Ok(old) => old,
+        Err(d) => return fail_state(writer, state, d),
+    };
+    if state.session.is_some()
+        && let Err(d) = session::ensure_predecessor(state)
+    {
+        return fail_state(writer, state, d);
+    }
+    if old
+        .as_ref()
+        .is_some_and(|p| p.environment != state.request.environment)
+    {
+        return fail_state(
+            writer,
+            state,
+            Diagnostic::error(
+                "PACK_ENVIRONMENT_MISMATCH",
+                "Active pack belongs to a different cloud/account/view.",
+            ),
+        );
+    }
+    let receipt_writer = match storage::Writer::acquire(&state.receipt) {
+        Ok(writer) => writer,
+        Err(d) if d.code == "PACK_BUSY" => {
+            state.status = "activation-blocked".into();
+            store(writer, state)?;
+            return Ok(activation_blocked(state, d));
+        }
+        Err(d) => return fail_state(writer, state, d),
+    };
+    if optional_bytes(&state.receipt)?.is_some() {
+        return fail_state(
+            writer,
+            state,
+            Diagnostic::error(
+                "LOCAL_IO",
+                "MCP receipt path must remain absent before activation.",
+            ),
+        );
+    }
+    let predecessor = optional_bytes(&state.pack)?.map(|bytes| sha256_hex(&bytes));
+    report.active_pack_updated = false;
+    let receipt = bind_receipt(state, &report)?;
+    let receipt_bytes = frozen_json(&receipt)?;
+    let intent = NoChangeIntent {
+        request_sha256: state.request_sha256.clone(),
+        run_id: run_id(state),
+        predecessor_pack_sha256: predecessor,
+        receipt_sha256: sha256_hex(receipt_bytes.as_bytes()),
+        receipt_bytes,
+    };
+    validate_no_change_intent(state, &intent)?;
+    state.activation = None;
+    state.no_change = Some(intent);
+    state.status = "activating".into();
+    // Preflight both serialized states before the first activation side effect.
+    let intent_bytes = state_bytes(state)?;
+    completed_state_bytes(state)?;
+    activation_checkpoint("before-intent")?;
+    if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
+        // A visible intent with unconfirmed directory durability must never authorize a receipt write.
+        return Ok(activation_blocked(state, d));
+    }
+    activation_checkpoint("after-intent")?;
+    finish_activation(writer, &pack_writer, &receipt_writer, state)
+}
+
+fn bind_receipt(state: &State, report: &DiscoverReport) -> Result<Value, Diagnostic> {
+    let mut receipt = serde_json::to_value(report)
+        .map_err(|_| Diagnostic::error("LOCAL_SERIALIZATION", "Cannot serialize MCP receipt."))?;
+    receipt["mode"] = json!(receipt_mode(state));
+    receipt["request_sha256"] = json!(state.request_sha256);
+    receipt["run_id"] = json!(run_id(state));
+    Ok(receipt)
+}
+
+/// Apply a completed one-shot discovery merge with predecessor verification and the durability
+/// error contract. Returns the committed pack when updated, or `None` on no-change or error.
+pub fn apply_one_shot_merge(
+    writer: &storage::Writer,
+    pack_path: &Path,
+    old: Option<&Pack>,
+    predecessor_sha256: Option<&str>,
+    candidate: &Pack,
+    skip_conflicts: bool,
+    report: &mut DiscoverReport,
+) -> Option<Pack> {
+    let current_hash = match optional_bytes(pack_path) {
+        Ok(bytes) => bytes.map(|raw| sha256_hex(&raw)),
+        Err(d) => {
+            report.active_pack_updated = false;
+            report.status = "error".into();
+            report.diagnostics.push(d);
+            return None;
+        }
+    };
+    if current_hash.as_deref() != predecessor_sha256 {
+        report.active_pack_updated = false;
+        report.status = "error".into();
+        report.diagnostics.push(Diagnostic::error(
+            "MCP_ACTIVATION_CONFLICT",
+            ACTIVATION_PACK_CONFLICT,
+        ));
+        return None;
+    }
+    match census_conflicts::plan_merge(old, candidate, skip_conflicts) {
+        Ok(census_conflicts::MergePlan::Updated { pack, notices, .. }) => {
+            let pack = *pack;
+            report.diagnostics.extend(notices);
+            if report.native_proof.is_some() {
+                report.active_pack_updated = true;
+                if let Err(d) =
+                    bind_native_one_shot(report, predecessor_sha256.map(str::to_owned), Some(&pack))
+                {
+                    report.active_pack_updated = false;
+                    report.status = "error".into();
+                    report.diagnostics.push(d);
+                    return None;
+                }
+            }
+            match writer.commit(&pack) {
+                Ok(()) => {
+                    report.active_pack_updated = true;
+                    Some(pack)
+                }
+                Err(d) => {
+                    report.active_pack_updated = d.code == "PACK_DURABILITY";
+                    report.status = "error".into();
+                    report.diagnostics.push(d);
+                    None
+                }
+            }
+        }
+        Ok(census_conflicts::MergePlan::NoChange { notices, .. }) => {
+            report.active_pack_updated = false;
+            report.status = census_conflicts::NO_CHANGE_STATUS.into();
+            report.diagnostics.extend(notices);
+            None
+        }
+        Err(d) => {
+            report.active_pack_updated = false;
+            report.status = "error".into();
+            report.diagnostics.push(d);
+            None
+        }
+    }
 }
 fn frozen_json(value: &impl Serialize) -> Result<String, Diagnostic> {
     let mut bytes = serde_json::to_string_pretty(value).map_err(|_| {
@@ -1999,14 +2461,13 @@ fn frozen_json(value: &impl Serialize) -> Result<String, Diagnostic> {
     Ok(bytes)
 }
 fn completed_state_bytes(state: &mut State) -> Result<Vec<u8>, Diagnostic> {
-    let target = state
-        .activation
-        .as_ref()
-        .ok_or_else(tampered)?
-        .pack_sha256
-        .clone();
+    let target = match (&state.activation, &state.no_change) {
+        (Some(intent), None) => Some(intent.pack_sha256.clone()),
+        (None, Some(_)) => None,
+        _ => return Err(tampered()),
+    };
     let prior_status = std::mem::replace(&mut state.status, "activated".into());
-    let prior_hash = state.pack_sha256.replace(target);
+    let prior_hash = std::mem::replace(&mut state.pack_sha256, target);
     let bytes = state_bytes(state);
     state.status = prior_status;
     state.pack_sha256 = prior_hash;
@@ -2092,10 +2553,37 @@ fn activation_artifacts(
     Ok((target_visible, receipt.is_some()))
 }
 
+fn no_change_artifacts(state: &State, intent: &NoChangeIntent) -> Result<bool, Diagnostic> {
+    if state.status != "activated" {
+        let current_pack = optional_bytes(&state.pack)?;
+        let current_hash = current_pack.as_ref().map(|bytes| sha256_hex(bytes));
+        if current_hash != intent.predecessor_pack_sha256 {
+            return Err(Diagnostic::error(
+                "MCP_ACTIVATION_CONFLICT",
+                ACTIVATION_PACK_CONFLICT,
+            ));
+        }
+    }
+    let receipt = optional_bytes(&state.receipt)?;
+    if receipt
+        .as_ref()
+        .is_some_and(|bytes| bytes != intent.receipt_bytes.as_bytes())
+    {
+        return Err(Diagnostic::error(
+            "MCP_ACTIVATION_CONFLICT",
+            ACTIVATION_RECEIPT_CONFLICT,
+        ));
+    }
+    Ok(receipt.is_some())
+}
+
 /// Verify that the on-disk pack and receipt agree with the frozen activation, or that an
 /// activation-blocked run without frozen intent has no stale receipt blocking recovery.
 pub fn inspect_activation_artifacts(state: &State) -> Result<(), Diagnostic> {
-    if state.status == "activation-blocked" && state.activation.is_none() {
+    if state.status == "activation-blocked"
+        && state.activation.is_none()
+        && state.no_change.is_none()
+    {
         if optional_bytes(&state.receipt)?.is_some() {
             return Err(Diagnostic::error(
                 "LOCAL_IO",
@@ -2104,7 +2592,18 @@ pub fn inspect_activation_artifacts(state: &State) -> Result<(), Diagnostic> {
         }
         return Ok(());
     }
-    let intent = state.activation.as_ref().ok_or_else(tampered)?;
+    if let Some(intent) = state.activation.as_ref() {
+        if let Some(session) = &state.session
+            && intent.predecessor_pack_sha256 != session.predecessor_sha256
+        {
+            return Err(Diagnostic::error(
+                "MCP_ACTIVATION_CONFLICT",
+                "Frozen activation predecessor disagrees with the bound session predecessor.",
+            ));
+        }
+        return activation_artifacts(state, intent).map(|_| ());
+    }
+    let intent = state.no_change.as_ref().ok_or_else(tampered)?;
     if let Some(session) = &state.session
         && intent.predecessor_pack_sha256 != session.predecessor_sha256
     {
@@ -2113,7 +2612,7 @@ pub fn inspect_activation_artifacts(state: &State) -> Result<(), Diagnostic> {
             "Frozen activation predecessor disagrees with the bound session predecessor.",
         ));
     }
-    activation_artifacts(state, intent).map(|_| ())
+    no_change_artifacts(state, intent).map(|_| ())
 }
 
 /// Report a current conflict with the frozen activation artifacts without attempting promotion.
@@ -2121,16 +2620,24 @@ pub fn pending_activation_conflict(state: &State) -> Option<Diagnostic> {
     if state.status != "activating" {
         return None;
     }
-    activation_artifacts(state, state.activation.as_ref()?)
-        .err()
-        .filter(|error| error.code == "MCP_ACTIVATION_CONFLICT")
+    if let Some(intent) = state.activation.as_ref() {
+        activation_artifacts(state, intent)
+            .err()
+            .filter(|error| error.code == "MCP_ACTIVATION_CONFLICT")
+    } else if let Some(intent) = state.no_change.as_ref() {
+        no_change_artifacts(state, intent)
+            .err()
+            .filter(|error| error.code == "MCP_ACTIVATION_CONFLICT")
+    } else {
+        None
+    }
 }
 
 fn receipt_notices(state: &State) -> Vec<Diagnostic> {
-    let Some(intent) = state.activation.as_ref() else {
+    let Some(receipt_bytes) = state.completed_receipt_bytes() else {
         return Vec::new();
     };
-    let Ok(receipt) = serde_json::from_str::<Value>(&intent.receipt_bytes) else {
+    let Ok(receipt) = serde_json::from_str::<Value>(receipt_bytes) else {
         return Vec::new();
     };
     receipt
@@ -2139,7 +2646,15 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
         .into_iter()
         .flatten()
         .filter_map(|item| serde_json::from_value::<Diagnostic>(item.clone()).ok())
-        .filter(|diagnostic| diagnostic.code == "FIELD_MEASUREMENT_NOT_APPLIED")
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "FIELD_MEASUREMENT_NOT_APPLIED"
+                    | "SOURCE_MEASUREMENT_NOT_APPLIED"
+                    | "DISCOVERY_PARTIAL_LISTING"
+                    | "DISCOVERY_LISTING_UNKNOWN"
+            ) || census_conflicts::is_conflict_notice(diagnostic)
+        })
         .collect()
 }
 
@@ -2150,6 +2665,39 @@ fn finish_activation(
     state: &mut State,
 ) -> Result<StepOutput, Diagnostic> {
     let completed_bytes = completed_state_bytes(state)?;
+    if let Some(intent) = state.no_change.as_ref() {
+        let receipt_exists = match no_change_artifacts(state, intent) {
+            Ok(exists) => exists,
+            Err(d) if d.code == "MCP_ACTIVATION_CONFLICT" => {
+                return Ok(activation_conflict(state, &d.message));
+            }
+            Err(d) => return Err(d),
+        };
+        activation_checkpoint("before-receipt")?;
+        let committed = if receipt_exists {
+            receipt_writer.confirm_durable()
+        } else {
+            receipt_writer.commit_frozen_bytes(intent.receipt_bytes.as_bytes(), MAX_PACK_BYTES)
+        };
+        if let Err(d) = committed {
+            return Ok(activation_blocked(state, d));
+        }
+        activation_checkpoint("after-receipt")?;
+        activation_checkpoint("before-activated")?;
+        state.pack_sha256 = None;
+        state.status = "activated".into();
+        if let Err(d) = writer.commit_bytes(&completed_bytes, MAX_PACK_BYTES) {
+            return Ok(activation_blocked(state, d));
+        }
+        activation_checkpoint("after-activated")?;
+        return Ok(progress(
+            state,
+            census_conflicts::NO_CHANGE_STATUS,
+            vec![],
+            false,
+            receipt_notices(state),
+        ));
+    }
     let intent = state.activation.as_ref().ok_or_else(tampered)?;
     let (target_visible, receipt_exists) = match activation_artifacts(state, intent) {
         Ok(status) => status,
@@ -2235,9 +2783,11 @@ pub fn has_discovery_work_after_resume(state: &State) -> bool {
         session.attempts_len() < state.request.max_queries as usize
             || (state.discovery_algorithm == DISCOVERY_ALGORITHM
                 && session.transport == Transport::Mcp
-                && replay_mcp(state, Duration::from_secs(state.request.max_seconds))
-                    .0
-                    .is_some())
+                && {
+                    let (candidate, report) =
+                        replay_mcp(state, Duration::from_secs(state.request.max_seconds));
+                    candidate.is_some() || (state.request.scout_only && report.status == "complete")
+                })
     })
 }
 
@@ -2246,11 +2796,16 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
         if let Err(d) = writer.confirm_durable() {
             return Ok(activation_blocked(state, d));
         }
+        let no_change = state.no_change.is_some();
         return Ok(progress(
             state,
-            "complete",
+            if no_change {
+                census_conflicts::NO_CHANGE_STATUS
+            } else {
+                "complete"
+            },
             vec![],
-            true,
+            !no_change,
             receipt_notices(state),
         ));
     }
@@ -2281,6 +2836,9 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     let (candidate, report) = replay_mcp(state, remaining);
     if let Some(candidate) = candidate {
         return activate(writer, state, candidate, report);
+    }
+    if state.request.scout_only && report.status == "complete" {
+        return activate_no_change(writer, state, report);
     }
     let diagnostic = report
         .diagnostics
@@ -2336,7 +2894,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
     }
     let allowed = pending(&state)?
         .iter()
-        .map(|p| discovery::probe_id(&state.request.environment.view, p))
+        .map(|p| discovery::probe_id(state.request.repository(), p))
         .collect::<BTreeSet<_>>();
     let mut seen = BTreeSet::new();
     for (id, _) in answers {
@@ -2357,7 +2915,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
     for (id, path) in answers {
         let probe = probes
             .iter()
-            .find(|p| discovery::probe_id(&state.request.environment.view, p) == *id)
+            .find(|p| discovery::probe_id(state.request.repository(), p) == *id)
             .expect("allowed probe exists");
         let raw = storage::read_bytes(path, MAX_CAPTURE_BYTES as u64)?;
         let ingested_at = discovery::timestamp();
@@ -2392,7 +2950,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
                 query: probe.query.clone(),
                 start: probe.start.clone(),
                 end: probe.end.clone(),
-                repository: state.request.environment.view.clone(),
+                repository: state.request.repository().to_owned(),
                 outcome,
                 trace_id,
                 extended_result_framing: extended,
@@ -2508,11 +3066,12 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// The plan a release wrote: the previous plan for 0.1.15, the sampleless plan for 0.1.14,
-    /// the earlier plan before it.
+    /// The plan a release wrote: the previous plan for 0.1.16, the separate-volume plan for
+    /// 0.1.15, the sampleless plan for 0.1.14, the earlier plan before it.
     fn released_plan(producer: &str) -> &'static str {
         match producer {
             PREVIOUS_PRODUCER => PREVIOUS_DISCOVERY_ALGORITHM,
+            SEPARATE_VOLUME_PRODUCER => SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
             SAMPLELESS_PRODUCER => SAMPLELESS_DISCOVERY_ALGORITHM,
             _ => EARLIER_DISCOVERY_ALGORITHM,
         }
@@ -2771,6 +3330,7 @@ mod recovery_tests {
             ("0.1.13", "0.1.14"),
             ("0.1.14", "0.1.15"),
             ("0.1.15", "0.1.16"),
+            ("0.1.16", "0.1.17"),
         ] {
             for resumable in [false, true] {
                 let run = ready_kind(false, resumable);
@@ -2855,7 +3415,7 @@ mod recovery_tests {
     #[test]
     fn released_ended_attempts_revalidate_retained_bytes_without_remeasuring_lists() {
         for writer_version in ["0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13"] {
-            assert_ended_attempt_history(writer_version, "0.1.16");
+            assert_ended_attempt_history(writer_version, "0.1.17");
         }
     }
 
@@ -2936,7 +3496,8 @@ mod recovery_tests {
     fn retained_plan_ended_attempts_keep_their_measurement_rules_for_a_later_reader() {
         for (producer, reader) in [
             (SAMPLELESS_PRODUCER, "0.1.15"),
-            (PREVIOUS_PRODUCER, "0.1.16"),
+            (SEPARATE_VOLUME_PRODUCER, "0.1.16"),
+            (PREVIOUS_PRODUCER, "0.1.17"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -2964,7 +3525,7 @@ mod recovery_tests {
                 fs::write(&run.state, serde_json::to_vec(&saved).unwrap()).unwrap();
             };
             // A later reader admits its ended attempts; an unusable list must still fail today's
-            // measurement, because 0.1.14 and 0.1.15 measured by the same rules.
+            // measurement, because 0.1.14, 0.1.15 and 0.1.16 measured by the same rules.
             for (label, raw) in HOSTED_ENDINGS
                 .into_iter()
                 .chain([("completed-unusable", b"{\"result\":[]}".as_slice())])
@@ -3009,29 +3570,61 @@ mod recovery_tests {
                 json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
             fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
         };
-        // Only the reading build writes the current plan, under its own version: 0.1.15 until
-        // the package version moves on, then 0.1.16.
+        // Only the reading build writes the current plan, under its own version: 0.1.16 until
+        // the package version moves on, then 0.1.17.
         for (producer, plan, reader, admitted) in [
-            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.15", true),
             ("0.1.16", DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.15", false),
-            ("0.1.13", DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.15", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.15", true),
-            ("0.1.15", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.14", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", false),
+            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.16", DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.13", DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", true),
+            ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.15", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.17", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            (
+                "0.1.15",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.16",
+                true,
+            ),
+            (
+                "0.1.15",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.17",
+                true,
+            ),
+            (
+                "0.1.14",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.17",
+                false,
+            ),
+            (
+                "0.1.16",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.17",
+                false,
+            ),
+            (
+                "0.1.17",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.17",
+                false,
+            ),
             ("0.1.14", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.15", true),
-            ("0.1.14", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.13", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.15", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.15", false),
-            ("0.1.15", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.16", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.13", EARLIER_DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.14", EARLIER_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.15", EARLIER_DISCOVERY_ALGORITHM, "0.1.16", false),
-            ("0.1.15", EARLIER_DISCOVERY_ALGORITHM, "0.1.15", true),
+            ("0.1.14", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.13", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.15", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.16", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.17", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.13", EARLIER_DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.14", EARLIER_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.15", EARLIER_DISCOVERY_ALGORITHM, "0.1.17", false),
+            ("0.1.16", EARLIER_DISCOVERY_ALGORITHM, "0.1.17", false),
             ("0.1.16", EARLIER_DISCOVERY_ALGORITHM, "0.1.16", true),
+            ("0.1.17", EARLIER_DISCOVERY_ALGORITHM, "0.1.17", true),
         ] {
             relabel(producer, plan);
             let before = fs::read(&run.state).unwrap();
@@ -3053,51 +3646,57 @@ mod recovery_tests {
     }
 
     #[test]
+    #[ignore = "Set CQLMATIC_V0116_BINARY to the unmodified release executable"]
+    fn genuine_version_0116_ended_attempts_are_readable_by_a_later_producer() {
+        assert_genuine_ended_attempt_history("CQLMATIC_V0116_BINARY", "0.1.16", "0.1.17");
+    }
+
+    #[test]
     #[ignore = "Set CQLMATIC_V0115_BINARY to the unmodified release executable"]
     fn genuine_version_0115_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0115_BINARY", "0.1.15", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0115_BINARY", "0.1.15", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0114_BINARY to the unmodified release executable"]
     fn genuine_version_0114_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0114_BINARY", "0.1.14", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0114_BINARY", "0.1.14", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V018_BINARY to the unmodified release executable"]
     fn genuine_version_018_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V018_BINARY", "0.1.8", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V018_BINARY", "0.1.8", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V019_BINARY to the unmodified release executable"]
     fn genuine_version_019_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V019_BINARY", "0.1.9", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V019_BINARY", "0.1.9", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0110_BINARY to the unmodified release executable"]
     fn genuine_version_0110_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0110_BINARY", "0.1.10", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0110_BINARY", "0.1.10", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0111_BINARY to the unmodified release executable"]
     fn genuine_version_0111_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0111_BINARY", "0.1.11", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0111_BINARY", "0.1.11", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0112_BINARY to the unmodified release executable"]
     fn genuine_version_0112_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0112_BINARY", "0.1.12", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0112_BINARY", "0.1.12", "0.1.17");
     }
 
     #[test]
     #[ignore = "Set CQLMATIC_V0113_BINARY to the unmodified release executable"]
     fn genuine_version_0113_ended_attempts_are_readable_by_a_later_producer() {
-        assert_genuine_ended_attempt_history("CQLMATIC_V0113_BINARY", "0.1.13", "0.1.16");
+        assert_genuine_ended_attempt_history("CQLMATIC_V0113_BINARY", "0.1.13", "0.1.17");
     }
 
     fn assert_genuine_ended_attempt_history(
@@ -3220,6 +3819,7 @@ mod recovery_tests {
             status: "cleanup-pending".into(),
             mode: DiscoveryMode::Full,
             quick_depth: QuickDepth::SourcesOnly,
+            measured_fields: Default::default(),
             quiet_source_ids: vec![],
         });
         let path = run.directory.join("inventory.json");
@@ -3885,5 +4485,382 @@ mod recovery_tests {
             elapsed(&state, "2026-01-01T00:00:02Z").unwrap_err().code,
             "MCP_DEADLINE"
         );
+    }
+
+    fn restricted_pack(env: &crate::contracts::EnvironmentId) -> Pack {
+        Pack::new(
+            env.clone(),
+            "2026-01-01T02:00:00Z".into(),
+            environment::PackData {
+                sources: vec![json!({
+                    "id": "env:repo:restricted",
+                    "kind": "repo",
+                    "name": "Restricted auth",
+                    "inventory_status": "observed-only",
+                    "selectors": {"repo": "alpha", "type": "auth_log", "event_family": "login"},
+                    "relationship": {"datasets": []},
+                    "evidence": {
+                        "declared": false,
+                        "observed": true,
+                        "observation_window": "2025-12-01T00:00:00Z/2025-12-01T01:00:00Z",
+                        "discovery_depth": "sources-only"
+                    },
+                    "provenance_ids": ["prov:old:restricted"]
+                })],
+                provenance: vec![json!({
+                    "id": "prov:old:restricted",
+                    "source_type": "ngsiem-api",
+                    "canonical_source": "Synthetic predecessor",
+                    "retrieved_at": "2026-01-01T02:00:00Z",
+                    "redaction_status": "none",
+                    "coverage_status": "complete",
+                    "observation_window": "2025-12-01T00:00:00Z/2025-12-01T01:00:00Z"
+                })],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn ready_skip_conflicts(mixed: bool) -> (Run, Vec<u8>) {
+        let run = empty_run();
+        let request: DiscoverRequest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {
+                "cloud": "us1",
+                "tenant": "00000000000000000000000000000000",
+                "view": "search-all"
+            },
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "census": true,
+            "depth": "sources-only",
+            "skip_conflicts": true,
+            "max_queries": 10,
+            "max_seconds": 300
+        }))
+        .unwrap();
+        let old = restricted_pack(&request.environment);
+        storage::Writer::acquire(&run.pack)
+            .unwrap()
+            .commit(&old)
+            .unwrap();
+        let before = fs::read(&run.pack).unwrap();
+        let mut output =
+            init_resumable(request, &run.state, &run.pack, &run.receipt, Transport::Mcp).unwrap();
+        let held = storage::Writer::acquire(&run.pack).unwrap();
+        let mut idx = 0usize;
+        while output.status == "needs-probes" {
+            let probe = &output.probes[0];
+            let pid = probe["probe_id"].as_str().unwrap().to_string();
+            let rows = if probe["kind"] == "census" {
+                if mixed {
+                    json!([
+                        {"#repo": "alpha", "#type": "auth_log", "events": "5"},
+                        {"#repo": "beta", "#type": "dns_log", "events": "4"}
+                    ])
+                } else {
+                    json!([{"#repo": "alpha", "#type": "auth_log", "events": "5"}])
+                }
+            } else {
+                json!([{"events": "4"}])
+            };
+            idx += 1;
+            let path = run.directory.join(format!("census-{idx}.json"));
+            fs::write(&path, serde_json::to_vec(&json!({"result": rows})).unwrap()).unwrap();
+            dispatch(&run.state, &pid).unwrap();
+            output = step(&run.state, &[(pid, path)]).unwrap();
+        }
+        assert_eq!(output.status, "activation-blocked");
+        drop(held);
+        (run, before)
+    }
+
+    #[test]
+    fn skip_conflicts_mixed_crash_recovery_and_concurrent_predecessor_change() {
+        for stage in [
+            "before-intent",
+            "after-intent",
+            "before-pack",
+            "after-pack",
+            "before-receipt",
+            "after-receipt",
+            "before-activated",
+        ] {
+            let (run, _) = ready_skip_conflicts(true);
+            interrupt(&run, stage);
+            let recovered = step(&run.state, &[]).unwrap();
+            assert_eq!(recovered.status, "complete", "{stage}");
+            assert!(recovered.active_pack_updated, "{stage}");
+            assert_eq!(recovered.diagnostics.len(), 1, "{stage}");
+            assert_eq!(
+                recovered.diagnostics[0].code,
+                census_conflicts::SOURCE_CONFLICT_SKIPPED,
+                "{stage}"
+            );
+            let pack = storage::read_pack(&run.pack).unwrap();
+            assert_eq!(pack.data.sources.len(), 2, "{stage}");
+            assert!(
+                pack.data.sources.iter().any(|s| {
+                    s["id"] == "env:repo:restricted"
+                        && s["selectors"]["event_family"] == json!("login")
+                }),
+                "{stage}"
+            );
+        }
+
+        // Concurrent predecessor change during activating refuses to overwrite.
+        let (run, _) = ready_skip_conflicts(true);
+        interrupt(&run, "after-intent");
+        fs::write(&run.pack, b"external concurrent replacement").unwrap();
+        let conflict = step(&run.state, &[]).unwrap();
+        assert_eq!(conflict.status, "failed");
+        assert!(!conflict.active_pack_updated);
+        assert_eq!(conflict.diagnostics[0].code, "MCP_ACTIVATION_CONFLICT");
+        assert_eq!(
+            fs::read(&run.pack).unwrap(),
+            b"external concurrent replacement"
+        );
+        assert!(!run.receipt.exists());
+    }
+
+    #[test]
+    fn skip_conflicts_all_skipped_crash_recovery_durability_and_concurrent_predecessor_change() {
+        for stage in [
+            "before-intent",
+            "after-intent",
+            "before-receipt",
+            "after-receipt",
+            "before-activated",
+        ] {
+            let (run, before) = ready_skip_conflicts(false);
+            interrupt(&run, stage);
+            let recovered = step(&run.state, &[]).unwrap();
+            assert_eq!(
+                recovered.status,
+                census_conflicts::NO_CHANGE_STATUS,
+                "{stage}"
+            );
+            assert!(!recovered.active_pack_updated, "{stage}");
+            assert!(recovered.completion.is_none(), "{stage}");
+            assert_eq!(recovered.exit_code(), 0, "{stage}");
+            assert_eq!(recovered.diagnostics.len(), 2, "{stage}");
+            assert_eq!(fs::read(&run.pack).unwrap(), before, "{stage}");
+            assert!(run.receipt.exists(), "{stage}");
+        }
+
+        // Snapshot faults on receipt and state remain recoverable without touching pack.
+        for target in ["receipt", "state"] {
+            for stage in ["before-rename", "directory-sync"] {
+                let (run, before) = ready_skip_conflicts(false);
+                interrupt(&run, "after-intent");
+                let saved = read_state(&run.state).unwrap();
+                let path = if target == "receipt" {
+                    &saved.receipt
+                } else {
+                    &run.state
+                };
+                storage::inject_snapshot_fault(path, stage);
+                let blocked = step(&run.state, &[]).unwrap();
+                assert_eq!(blocked.status, "activation-blocked", "{target} {stage}");
+                assert!(!blocked.active_pack_updated, "{target} {stage}");
+                assert_eq!(fs::read(&run.pack).unwrap(), before, "{target} {stage}");
+                if stage == "directory-sync" {
+                    assert_eq!(blocked.diagnostics[0].code, "PACK_DURABILITY");
+                }
+                let recovered = step(&run.state, &[]).unwrap();
+                assert_eq!(
+                    recovered.status,
+                    census_conflicts::NO_CHANGE_STATUS,
+                    "{target} {stage}"
+                );
+                assert!(!recovered.active_pack_updated);
+                assert_eq!(fs::read(&run.pack).unwrap(), before);
+            }
+        }
+
+        // Concurrent predecessor change during no-change activating refuses receipt commit.
+        let (run, _) = ready_skip_conflicts(false);
+        interrupt(&run, "after-intent");
+        fs::write(&run.pack, b"concurrent pack edit").unwrap();
+        let conflict = step(&run.state, &[]).unwrap();
+        assert_eq!(conflict.status, "failed");
+        assert!(!conflict.active_pack_updated);
+        assert_eq!(conflict.diagnostics[0].code, "MCP_ACTIVATION_CONFLICT");
+        assert!(!run.receipt.exists());
+        assert_eq!(read_state(&run.state).unwrap().status, "activating");
+    }
+
+    #[test]
+    fn skip_conflicts_tampered_intents_and_policy_binding_are_rejected() {
+        // 1. Tampering no-change checkpoint (fabricated pack_sha256, stripped notices, or active_pack_updated=true).
+        let (run, _) = ready_skip_conflicts(false);
+        assert_eq!(
+            step(&run.state, &[]).unwrap().status,
+            census_conflicts::NO_CHANGE_STATUS
+        );
+        let original = fs::read(&run.state).unwrap();
+
+        // Fabricating pack_sha256 on a no-change completion is rejected.
+        let mut fabricated: Value = serde_json::from_slice(&original).unwrap();
+        fabricated["pack_sha256"] = json!("0".repeat(64));
+        fs::write(&run.state, serde_json::to_vec(&fabricated).unwrap()).unwrap();
+        assert_eq!(
+            inspect_state(&run.state).unwrap_err().code,
+            "MCP_STATE_TAMPERED"
+        );
+
+        // Stripping skip notices from the frozen no-change receipt is rejected even after rehashing.
+        fs::write(&run.state, &original).unwrap();
+        let mut state = read_state(&run.state).unwrap();
+        let intent = state.no_change.as_mut().unwrap();
+        let mut receipt: Value = serde_json::from_str(&intent.receipt_bytes).unwrap();
+        receipt["diagnostics"] = json!([]);
+        intent.receipt_bytes = frozen_json(&receipt).unwrap();
+        intent.receipt_sha256 = sha256_hex(intent.receipt_bytes.as_bytes());
+        fs::write(&run.state, state_bytes(&state).unwrap()).unwrap();
+        assert_eq!(
+            inspect_state(&run.state).unwrap_err().code,
+            "MCP_STATE_TAMPERED"
+        );
+
+        // 2. Mixed activation: removing the retained restriction from frozen pack_bytes is rejected.
+        let (mixed, _) = ready_skip_conflicts(true);
+        interrupt(&mixed, "after-intent");
+        let mut state = read_state(&mixed.state).unwrap();
+        let intent = state.activation.as_mut().unwrap();
+        let mut pack: Pack = serde_json::from_str(&intent.pack_bytes).unwrap();
+        let restricted = pack
+            .data
+            .sources
+            .iter_mut()
+            .find(|s| s["id"] == "env:repo:restricted")
+            .unwrap();
+        restricted["selectors"]
+            .as_object_mut()
+            .unwrap()
+            .remove("event_family");
+        pack.content_digest = pack.digest().unwrap();
+        intent.pack_bytes = frozen_json(&pack).unwrap();
+        intent.pack_sha256 = sha256_hex(intent.pack_bytes.as_bytes());
+        fs::write(&mixed.state, state_bytes(&state).unwrap()).unwrap();
+        assert_eq!(
+            inspect_state(&mixed.state).unwrap_err().code,
+            "MCP_STATE_TAMPERED"
+        );
+    }
+
+    #[test]
+    fn one_shot_merge_durability_error_contract_for_mixed_and_no_change() {
+        let env = crate::contracts::EnvironmentId {
+            cloud: crate::contracts::Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "search-all".into(),
+        };
+        let old = restricted_pack(&env);
+        let candidate = Pack::new(
+            env.clone(),
+            "2026-01-01T03:00:00Z".into(),
+            environment::PackData {
+                sources: vec![
+                    json!({
+                        "id": "env:repo:cand-restricted",
+                        "kind": "repo",
+                        "name": "alpha",
+                        "inventory_status": "observed-only",
+                        "selectors": {"repo": "alpha", "type": "auth_log"},
+                        "relationship": {"datasets": []},
+                        "evidence": {
+                            "declared": false,
+                            "observed": true,
+                            "observation_window": "2026-01-01T00:00:00Z/2026-01-01T01:00:00Z",
+                            "discovery_depth": "sources-only"
+                        },
+                        "provenance_ids": ["prov:cand:1"]
+                    }),
+                    json!({
+                        "id": "env:repo:cand-peer",
+                        "kind": "repo",
+                        "name": "beta",
+                        "inventory_status": "observed-only",
+                        "selectors": {"repo": "beta", "type": "dns_log"},
+                        "relationship": {"datasets": []},
+                        "evidence": {
+                            "declared": false,
+                            "observed": true,
+                            "observation_window": "2026-01-01T00:00:00Z/2026-01-01T01:00:00Z",
+                            "discovery_depth": "sources-only"
+                        },
+                        "provenance_ids": ["prov:cand:2"]
+                    }),
+                ],
+                provenance: vec![
+                    json!({
+                        "id": "prov:cand:1",
+                        "source_type": "ngsiem-api",
+                        "canonical_source": "Synthetic candidate",
+                        "retrieved_at": "2026-01-01T03:00:00Z",
+                        "redaction_status": "none",
+                        "coverage_status": "complete",
+                        "observation_window": "2026-01-01T00:00:00Z/2026-01-01T01:00:00Z"
+                    }),
+                    json!({
+                        "id": "prov:cand:2",
+                        "source_type": "ngsiem-api",
+                        "canonical_source": "Synthetic candidate",
+                        "retrieved_at": "2026-01-01T03:00:00Z",
+                        "redaction_status": "none",
+                        "coverage_status": "complete",
+                        "observation_window": "2026-01-01T00:00:00Z/2026-01-01T01:00:00Z"
+                    }),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for (stage, expected_updated, expected_code) in [
+            ("before-rename", false, "TEST_INTERRUPTED"),
+            ("directory-sync", true, "PACK_DURABILITY"),
+        ] {
+            let run = empty_run();
+            let writer = storage::Writer::acquire(&run.pack).unwrap();
+            writer.commit(&old).unwrap();
+            let pred = sha256_hex(&fs::read(&run.pack).unwrap());
+            let mut report = DiscoverReport {
+                schema_version: 1,
+                environment: env.clone(),
+                status: "complete".into(),
+                active_pack_updated: false,
+                captures: vec![],
+                diagnostics: vec![],
+                native_proof: None,
+            };
+            storage::inject_snapshot_fault(&run.pack, stage);
+            let committed = apply_one_shot_merge(
+                &writer,
+                &run.pack,
+                Some(&old),
+                Some(&pred),
+                &candidate,
+                true,
+                &mut report,
+            );
+            assert!(committed.is_none(), "{stage}");
+            assert_eq!(report.status, "error", "{stage}");
+            assert_eq!(report.active_pack_updated, expected_updated, "{stage}");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == census_conflicts::SOURCE_CONFLICT_SKIPPED),
+                "{stage}"
+            );
+            assert_eq!(
+                report.diagnostics.last().unwrap().code,
+                expected_code,
+                "{stage}"
+            );
+        }
     }
 }

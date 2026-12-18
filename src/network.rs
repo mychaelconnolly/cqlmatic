@@ -225,23 +225,83 @@ pub fn cloud_for_url(s: &str) -> Option<Cloud> {
         _ => None,
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DispatchPhase {
+    /// Attempt reserved locally before the search start request has a known outcome.
+    Reserved,
+    /// Failed before the search POST was sent (for example OAuth failure or local preflight).
+    PrePostFailed,
+    /// Search POST returned a definite non-start rejection status.
+    StartRejected,
+    /// Search POST outcome is uncertain without a usable job ID.
+    StartAmbiguous,
+    /// Search POST returned a usable API job ID.
+    JobStarted,
+}
+
+pub fn classify_start_error(diagnostic: &Diagnostic) -> DispatchPhase {
+    match diagnostic.code.as_str() {
+        "HTTP_START_AMBIGUOUS" | "HTTP_TRANSPORT" | "HTTP_STATUS" => DispatchPhase::StartAmbiguous,
+        "HTTP_START_REJECTED" => DispatchPhase::StartRejected,
+        _ => DispatchPhase::PrePostFailed,
+    }
+}
+
+pub(crate) fn resolved_start_error_phase(
+    reported: Option<DispatchPhase>,
+    diagnostic: &Diagnostic,
+) -> DispatchPhase {
+    let classified = classify_start_error(diagnostic);
+    if classified == DispatchPhase::StartAmbiguous
+        || matches!(
+            reported,
+            Some(DispatchPhase::StartAmbiguous | DispatchPhase::Reserved)
+        )
+    {
+        return DispatchPhase::StartAmbiguous;
+    }
+    match reported {
+        Some(DispatchPhase::PrePostFailed) => DispatchPhase::PrePostFailed,
+        Some(DispatchPhase::StartRejected) => DispatchPhase::StartRejected,
+        _ => classified,
+    }
+}
+
 pub struct FalconClient {
     http: Client,
     base: Url,
     credentials: Credentials,
     token: Option<(String, Instant)>,
+    last_start_phase: Option<DispatchPhase>,
+    audit_correlation: bool,
+    next_audit_key: Option<String>,
 }
-fn transport(stage: &str, error: reqwest::Error) -> Diagnostic {
-    let reason = if error.is_timeout() {
+fn transport_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
         "timeout"
     } else if error.is_connect() {
         "connection failed"
     } else {
         "HTTP transport failed"
-    };
+    }
+}
+fn transport(stage: &str, error: reqwest::Error) -> Diagnostic {
     Diagnostic::error(
         "HTTP_TRANSPORT",
-        format!("{stage}: {reason}. Authentication payloads are withheld."),
+        format!(
+            "{stage}: {}. Authentication payloads are withheld.",
+            transport_reason(&error)
+        ),
+    )
+}
+fn auth_transport(error: reqwest::Error) -> Diagnostic {
+    Diagnostic::error(
+        "AUTH_TRANSPORT",
+        format!(
+            "OAuth: {}. Authentication payloads are withheld.",
+            transport_reason(&error)
+        ),
     )
 }
 fn remaining(deadline: Instant) -> Result<Duration, Diagnostic> {
@@ -371,8 +431,36 @@ impl FalconClient {
             base: Url::parse(base).expect("fixed cloud URL"),
             credentials,
             token: None,
+            last_start_phase: None,
+            audit_correlation: false,
+            next_audit_key: None,
         })
     }
+    #[cfg(test)]
+    fn new_for_test(base: Url, credentials: Credentials, timeout: Duration) -> Self {
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .user_agent(concat!("cqlmatic/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("test HTTP client builds");
+        Self {
+            http,
+            base,
+            credentials,
+            token: None,
+            last_start_phase: None,
+            audit_correlation: false,
+            next_audit_key: None,
+        }
+    }
+    /// Prefix opted-in saved query jobs with an opaque audit comment.
+    pub fn enable_audit_correlation(&mut self) {
+        self.audit_correlation = true;
+    }
+
     fn token(&mut self, deadline: Instant) -> Result<String, Diagnostic> {
         if let Some((token, expires)) = &self.token
             && *expires > Instant::now() + Duration::from_secs(15)
@@ -393,7 +481,7 @@ impl FalconClient {
             .timeout(remaining(deadline)?)
             .form(&form)
             .send()
-            .map_err(|e| transport("OAuth", e))?;
+            .map_err(auth_transport)?;
         if !response.status().is_success() {
             return Err(Diagnostic::error(
                 "AUTH_REJECTED",
@@ -403,7 +491,12 @@ impl FalconClient {
                 ),
             ));
         }
-        let value = response_json(response)?;
+        let value = response_json(response).map_err(|d| {
+            Diagnostic::error(
+                "AUTH_RESPONSE",
+                format!("OAuth response was unreadable ({}).", d.code),
+            )
+        })?;
         let token = value
             .get("access_token")
             .and_then(Value::as_str)
@@ -442,11 +535,28 @@ impl FalconClient {
         let mut retry = 0;
         let mut reauthenticated = false;
         loop {
-            let token = self.token(deadline)?;
+            let token = match self.token(deadline) {
+                Ok(token) => token,
+                Err(diagnostic) => {
+                    if method == Method::POST {
+                        self.last_start_phase = Some(DispatchPhase::PrePostFailed);
+                    }
+                    return Err(diagnostic);
+                }
+            };
+            let timeout = match remaining(deadline) {
+                Ok(timeout) => timeout,
+                Err(diagnostic) => {
+                    if method == Method::POST {
+                        self.last_start_phase = Some(DispatchPhase::PrePostFailed);
+                    }
+                    return Err(diagnostic);
+                }
+            };
             let mut request = self
                 .http
                 .request(method.clone(), url.clone())
-                .timeout(remaining(deadline)?)
+                .timeout(timeout)
                 .bearer_auth(token);
             if let Some(body) = body {
                 request = request.json(body);
@@ -458,6 +568,9 @@ impl FalconClient {
                         retry += 1;
                         wait(Duration::from_millis(250 * retry), deadline)?;
                         continue;
+                    }
+                    if method == Method::POST {
+                        self.last_start_phase = Some(DispatchPhase::StartAmbiguous);
                     }
                     return Err(transport(
                         if method == Method::POST {
@@ -535,10 +648,27 @@ impl FalconClient {
                                     .collect::<String>()
                             })
                             .unwrap_or_default();
-                        return Err(http_status_error(&method, status, &detail));
+                        let diagnostic = http_status_error(
+                            &method,
+                            status,
+                            if self.audit_correlation { "" } else { &detail },
+                        );
+                        if method == Method::POST {
+                            self.last_start_phase =
+                                Some(if diagnostic.code == "HTTP_START_REJECTED" {
+                                    DispatchPhase::StartRejected
+                                } else {
+                                    DispatchPhase::StartAmbiguous
+                                });
+                        }
+                        return Err(diagnostic);
                     }
                     let content_length = response.content_length();
-                    return response_body(response, content_length, method == Method::POST);
+                    let parsed = response_body(response, content_length, method == Method::POST);
+                    if parsed.is_err() && method == Method::POST {
+                        self.last_start_phase = Some(DispatchPhase::StartAmbiguous);
+                    }
+                    return parsed;
                 }
             }
         }
@@ -609,6 +739,10 @@ impl FalconClient {
     }
 }
 pub trait SearchBackend {
+    /// Opt in to an opaque correlation key for the next saved native dispatch.
+    fn stage_audit_key(&mut self, _key: &str) -> bool {
+        false
+    }
     fn start(
         &mut self,
         view: &str,
@@ -633,8 +767,36 @@ pub trait SearchBackend {
     ) -> Result<(), Diagnostic> {
         Ok(())
     }
+    fn start_dispatch_phase(&self) -> Option<DispatchPhase> {
+        None
+    }
 }
+pub(crate) fn audit_query(query: &str, key: &str) -> Result<String, Diagnostic> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Diagnostic::error(
+            "AUDIT_KEY",
+            "Audit correlation keys must contain exactly 64 lowercase hexadecimal characters.",
+        ));
+    }
+    Ok(format!("// cqlmatic-attempt {key}\n{query}"))
+}
+
+fn job_body(query: &str, start: i64, end: i64) -> Value {
+    json!({"queryString":query,"start":start,"end":end,"isLive":false,"allowEventSkipping":false,"useIngestTime":false,"timeZone":"UTC"})
+}
+
 impl SearchBackend for FalconClient {
+    fn stage_audit_key(&mut self, key: &str) -> bool {
+        if self.audit_correlation {
+            self.next_audit_key = Some(key.into());
+        }
+        self.audit_correlation
+    }
+
     fn start(
         &mut self,
         view: &str,
@@ -643,22 +805,52 @@ impl SearchBackend for FalconClient {
         end: &str,
         deadline: Instant,
     ) -> Result<String, Diagnostic> {
+        self.last_start_phase = None;
+        let wire_query = match self.next_audit_key.take() {
+            Some(key) => match audit_query(query, &key) {
+                Ok(query) => Some(query),
+                Err(diagnostic) => {
+                    self.last_start_phase = Some(DispatchPhase::PrePostFailed);
+                    return Err(diagnostic);
+                }
+            },
+            None => None,
+        };
         let url = self.endpoint(&["humio", "api", "v1", "repositories", view, "queryjobs"]);
-        let start_ms = epoch_millis(start)?;
-        let end_ms = epoch_millis(end)?;
-        let body = json!({"queryString":query,"start":start_ms,"end":end_ms,"isLive":false,"allowEventSkipping":false,"useIngestTime":false,"timeZone":"UTC"});
+        let start_ms = match epoch_millis(start) {
+            Ok(ms) => ms,
+            Err(d) => {
+                self.last_start_phase = Some(DispatchPhase::PrePostFailed);
+                return Err(d);
+            }
+        };
+        let end_ms = match epoch_millis(end) {
+            Ok(ms) => ms,
+            Err(d) => {
+                self.last_start_phase = Some(DispatchPhase::PrePostFailed);
+                return Err(d);
+            }
+        };
+        let body = job_body(wire_query.as_deref().unwrap_or(query), start_ms, end_ms);
         let value: Value = self.request(Method::POST, url, Some(&body), deadline, false)?;
-        value
+        match value
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
             .map(str::to_string)
-            .ok_or_else(|| {
-                Diagnostic::error(
+        {
+            Some(job_id) => {
+                self.last_start_phase = Some(DispatchPhase::JobStarted);
+                Ok(job_id)
+            }
+            None => {
+                self.last_start_phase = Some(DispatchPhase::StartAmbiguous);
+                Err(Diagnostic::error(
                     "HTTP_START_AMBIGUOUS",
                     "Start response did not contain a usable job ID; the start was not retried.",
-                )
-            })
+                ))
+            }
+        }
     }
     fn poll(&mut self, view: &str, job: &str, deadline: Instant) -> Result<Value, Diagnostic> {
         let url = self.endpoint(&["humio", "api", "v1", "repositories", view, "queryjobs", job]);
@@ -668,6 +860,9 @@ impl SearchBackend for FalconClient {
         let url = self.endpoint(&["humio", "api", "v1", "repositories", view, "queryjobs", job]);
         self.request::<Value>(Method::DELETE, url, None, deadline, false)
             .map(|_| ())
+    }
+    fn start_dispatch_phase(&self) -> Option<DispatchPhase> {
+        self.last_start_phase
     }
 }
 
@@ -730,6 +925,34 @@ impl JobReceipt {
             _ => false,
         }
     }
+}
+
+/// Recheck an API-owned completed result without consulting its original job or process.
+pub(crate) fn validate_complete_native_receipt(receipt: &JobReceipt) -> Result<(), Diagnostic> {
+    let metadata = receipt.metadata.as_ref().filter(|value| value.is_object());
+    if receipt.completion != "complete"
+        || receipt.cleanup != "confirmed"
+        || receipt.job_id.as_ref().is_none_or(|job| {
+            job.is_empty() || job.len() > 256 || job.chars().any(char::is_control)
+        })
+        || receipt.polls == 0
+        || receipt.polls > 360
+        || receipt.diagnostic.is_some()
+        || !receipt.issues.is_empty()
+        || receipt.events.len() >= 10_000
+        || receipt.events.iter().any(|event| !event.is_object())
+        || metadata.is_none_or(|metadata| {
+            flagged(metadata)
+                || nonempty(metadata.get("errors"))
+                || metadata.pointer("/filterQuery/isLive").is_some_and(truth)
+        })
+    {
+        return Err(Diagnostic::error(
+            "DISCOVERY_EVIDENCE",
+            "Native capture is incomplete or has unconfirmed cleanup.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn run_job(
@@ -940,10 +1163,8 @@ pub(crate) fn run_job_with_bounds(
         }
         .into();
     } else if receipt.diagnostic.as_ref().is_some_and(|d| {
-        matches!(
-            d.code.as_str(),
-            "HTTP_START_AMBIGUOUS" | "HTTP_TRANSPORT" | "HTTP_STATUS"
-        )
+        resolved_start_error_phase(backend.start_dispatch_phase(), d)
+            == DispatchPhase::StartAmbiguous
     }) {
         receipt.cleanup = "unknown-job".into();
     }
@@ -1036,6 +1257,216 @@ mod tests {
         let raw: Box<RawValue> =
             response_body(&input[..], Some(input.len() as u64), false).unwrap();
         assert_eq!(raw.get().as_bytes(), input);
+    }
+
+    #[test]
+    fn saved_job_audit_fields_are_opt_in_and_leave_the_typed_query_unchanged() {
+        let query = "#repo=example | count()";
+        let plain = job_body(query, 100, 200);
+        let key = "a".repeat(64);
+        let mut tagged = job_body(&audit_query(query, &key).unwrap(), 100, 200);
+        assert!(plain.get("extraLogFields").is_none());
+        assert!(tagged.get("extraLogFields").is_none());
+        assert_eq!(
+            tagged["queryString"],
+            format!("// cqlmatic-attempt {key}\n{query}")
+        );
+        tagged["queryString"] = json!(query);
+        assert_eq!(tagged, plain);
+    }
+
+    #[test]
+    fn saved_start_prefix_is_exact_and_used_once_on_the_wire() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let (body_start, body_len) =
+                    loop {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                        if request.ends_with(b"\r\n\r\n") {
+                            let head = String::from_utf8(request.clone()).unwrap();
+                            assert!(head.starts_with(
+                                "POST /humio/api/v1/repositories/search-all/queryjobs "
+                            ));
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            break (request.len(), len);
+                        }
+                    };
+                request.resize(body_start + body_len, 0);
+                stream.read_exact(&mut request[body_start..]).unwrap();
+                bodies.push(serde_json::from_slice::<Value>(&request[body_start..]).unwrap());
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"id\":\"job\"}").unwrap();
+            }
+            bodies
+        });
+        let key = "0123456789abcdef".repeat(4);
+        let query = "#repo=example | count()";
+        let mut client =
+            FalconClient::new_for_test(base.clone(), test_credentials(), Duration::from_secs(2));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        client.enable_audit_correlation();
+        assert!(client.stage_audit_key(&key));
+        for _ in 0..2 {
+            client
+                .start(
+                    "search-all",
+                    query,
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:01:00Z",
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+        }
+        let mut plain =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+        plain.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        assert!(!plain.stage_audit_key(&key));
+        plain
+            .start(
+                "search-all",
+                query,
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let bodies = server.join().unwrap();
+        assert_eq!(
+            bodies[0]["queryString"],
+            format!("// cqlmatic-attempt {key}\n{query}")
+        );
+        assert_eq!(bodies[1]["queryString"], query);
+        assert_eq!(bodies[2], bodies[1]);
+        assert!(
+            bodies
+                .iter()
+                .all(|body| body.get("extraLogFields").is_none())
+        );
+    }
+
+    #[test]
+    fn invalid_audit_keys_fail_before_any_post_and_are_consumed() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        for key in [
+            "".into(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            format!("{}\ncount()", "a".repeat(64)),
+            "é".repeat(32),
+            "g".repeat(64),
+        ] {
+            let mut client = FalconClient::new_for_test(
+                base.clone(),
+                test_credentials(),
+                Duration::from_secs(2),
+            );
+            client.enable_audit_correlation();
+            assert!(client.stage_audit_key(&key));
+            let diagnostic = client
+                .start(
+                    "search-all",
+                    "count()",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:01:00Z",
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap_err();
+            assert_eq!(diagnostic.code, "AUDIT_KEY");
+            assert_eq!(
+                client.start_dispatch_phase(),
+                Some(DispatchPhase::PrePostFailed)
+            );
+            assert!(client.next_audit_key.is_none());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn provider_error_echo_is_withheld_only_for_audit_clients() {
+        let key = "a".repeat(64);
+        for enabled in [false, true] {
+            for method in [Method::POST, Method::GET, Method::DELETE] {
+                let (base, _, handle) = run_loopback_mock(vec![MockReply::Json(
+                    400,
+                    json!({"errors":[{"message":format!("query // cqlmatic-attempt {key}\ncount()") }]}),
+                )]);
+                let mut client =
+                    FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+                client.token = Some((
+                    "synthetic-token".into(),
+                    Instant::now() + Duration::from_secs(3600),
+                ));
+                if enabled {
+                    client.enable_audit_correlation();
+                }
+                let url = client.endpoint(&[
+                    "humio",
+                    "api",
+                    "v1",
+                    "repositories",
+                    "search-all",
+                    "queryjobs",
+                ]);
+                let diagnostic = client
+                    .request::<Value>(
+                        method.clone(),
+                        url,
+                        None,
+                        Instant::now() + Duration::from_secs(2),
+                        false,
+                    )
+                    .unwrap_err();
+                handle.join().unwrap();
+                assert_eq!(
+                    diagnostic.code,
+                    if method == Method::POST {
+                        "HTTP_START_REJECTED"
+                    } else if method == Method::DELETE {
+                        "HTTP_CLEANUP"
+                    } else {
+                        "HTTP_STATUS"
+                    }
+                );
+                assert_eq!(
+                    diagnostic.message.contains(&key),
+                    !enabled && method != Method::DELETE
+                );
+                if method != Method::DELETE {
+                    assert!(diagnostic.message.contains("400"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1413,6 +1844,289 @@ mod tests {
             "https://api.crowdstrike.com/?x=y",
         ] {
             assert_eq!(cloud_for_url(url), None);
+        }
+    }
+
+    enum MockReply {
+        DropConnection,
+        Raw(&'static [u8]),
+        Json(u16, Value),
+    }
+
+    fn run_loopback_mock(
+        replies: Vec<MockReply>,
+    ) -> (
+        Url,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if let Some(first_line) = head.lines().next() {
+                    recorded.lock().unwrap().push(first_line.to_string());
+                }
+                match reply {
+                    MockReply::DropConnection => {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    MockReply::Json(status, value) => {
+                        let body = value.to_string();
+                        let response = format!(
+                            "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    MockReply::Raw(bytes) => {
+                        let _ = stream.write_all(bytes);
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        (base, paths, handle)
+    }
+
+    fn test_credentials() -> Credentials {
+        Credentials::from_bytes(b"client_id=synthetic-id\nclient_secret=synthetic-secret").unwrap()
+    }
+
+    #[test]
+    fn oauth_transport_and_decode_failures_before_post_confirm_non_start_with_zero_job_posts() {
+        let cases: Vec<(&str, MockReply, &str)> = vec![
+            ("oauth-drop", MockReply::DropConnection, "AUTH_TRANSPORT"),
+            (
+                "oauth-bad-json",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{",
+                ),
+                "AUTH_RESPONSE",
+            ),
+            (
+                "oauth-truncated",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"access_token\":\"abc",
+                ),
+                "AUTH_RESPONSE",
+            ),
+            (
+                "oauth-missing-token",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"expires_in\":60}",
+                ),
+                "AUTH_RESPONSE",
+            ),
+            (
+                "oauth-rejected",
+                MockReply::Raw(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                ),
+                "AUTH_REJECTED",
+            ),
+        ];
+        for (name, reply, expected_code) in cases {
+            let (base, paths, handle) = run_loopback_mock(vec![reply]);
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+            let receipt = run_job(
+                &mut client,
+                "search-all",
+                "count()",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                &JobPolicy {
+                    timeout: Duration::from_secs(2),
+                    poll_interval: Duration::ZERO,
+                    max_polls: 2,
+                },
+            );
+            handle.join().unwrap();
+            let recorded = paths.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "{name}: {recorded:?}");
+            assert!(
+                recorded[0].starts_with("POST /oauth2/token "),
+                "{name}: {recorded:?}"
+            );
+            assert!(
+                !recorded.iter().any(|line| line.contains("/queryjobs")),
+                "{name}: zero queryjobs POSTs expected, got {recorded:?}"
+            );
+            assert_eq!(
+                client.start_dispatch_phase(),
+                Some(DispatchPhase::PrePostFailed),
+                "{name}"
+            );
+            assert_eq!(
+                receipt.diagnostic.as_ref().unwrap().code,
+                expected_code,
+                "{name}"
+            );
+            assert_eq!(receipt.cleanup, "not-started", "{name}");
+            assert!(receipt.cleanup_complete(), "{name}");
+            assert!(receipt.job_id.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn reauth_oauth_failure_after_401_post_rejection_remains_confirmed_non_start() {
+        let token_ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"access_token\":\"tok-1\",\"expires_in\":3600}";
+        let post_401 =
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        for (name, reauth_reply, expected_code) in [
+            ("reauth-drop", MockReply::DropConnection, "AUTH_TRANSPORT"),
+            (
+                "reauth-bad-json",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{",
+                ),
+                "AUTH_RESPONSE",
+            ),
+        ] {
+            let (base, paths, handle) = run_loopback_mock(vec![
+                MockReply::Raw(token_ok),
+                MockReply::Raw(post_401),
+                reauth_reply,
+            ]);
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+            let receipt = run_job(
+                &mut client,
+                "search-all",
+                "count()",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                &JobPolicy {
+                    timeout: Duration::from_secs(2),
+                    poll_interval: Duration::ZERO,
+                    max_polls: 2,
+                },
+            );
+            handle.join().unwrap();
+            let recorded = paths.lock().unwrap();
+            assert_eq!(recorded.len(), 3, "{name}: {recorded:?}");
+            assert_eq!(
+                recorded.iter().filter(|l| l.contains("/queryjobs")).count(),
+                1,
+                "{name}: only the 401-rejected POST may occur"
+            );
+            assert_eq!(
+                client.start_dispatch_phase(),
+                Some(DispatchPhase::PrePostFailed),
+                "{name}"
+            );
+            assert_eq!(
+                receipt.diagnostic.as_ref().unwrap().code,
+                expected_code,
+                "{name}"
+            );
+            assert_eq!(receipt.cleanup, "not-started", "{name}");
+            assert!(receipt.cleanup_complete(), "{name}");
+        }
+    }
+
+    #[test]
+    fn post_rejection_and_lost_post_response_keep_exact_dispatch_phases_without_retry() {
+        let token_ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"access_token\":\"tok-1\",\"expires_in\":3600}";
+        let cases: Vec<(&str, MockReply, DispatchPhase, &str, &str, bool)> = vec![
+            (
+                "post-400",
+                MockReply::Raw(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                ),
+                DispatchPhase::StartRejected,
+                "HTTP_START_REJECTED",
+                "not-started",
+                true,
+            ),
+            (
+                "post-dropped",
+                MockReply::DropConnection,
+                DispatchPhase::StartAmbiguous,
+                "HTTP_TRANSPORT",
+                "unknown-job",
+                false,
+            ),
+            (
+                "post-504",
+                MockReply::Raw(
+                    b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                ),
+                DispatchPhase::StartAmbiguous,
+                "HTTP_START_AMBIGUOUS",
+                "unknown-job",
+                false,
+            ),
+            (
+                "post-200-truncated",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{\"id\":\"cut",
+                ),
+                DispatchPhase::StartAmbiguous,
+                "HTTP_START_AMBIGUOUS",
+                "unknown-job",
+                false,
+            ),
+            (
+                "post-200-no-id",
+                MockReply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                ),
+                DispatchPhase::StartAmbiguous,
+                "HTTP_START_AMBIGUOUS",
+                "unknown-job",
+                false,
+            ),
+        ];
+        for (name, post_reply, expected_phase, expected_code, expected_cleanup, complete) in cases {
+            let (base, paths, handle) =
+                run_loopback_mock(vec![MockReply::Raw(token_ok), post_reply]);
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+            let receipt = run_job(
+                &mut client,
+                "search-all",
+                "count()",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                &JobPolicy {
+                    timeout: Duration::from_secs(2),
+                    poll_interval: Duration::ZERO,
+                    max_polls: 2,
+                },
+            );
+            handle.join().unwrap();
+            let recorded = paths.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "{name}: {recorded:?}");
+            assert!(
+                recorded[1].starts_with("POST /humio/api/v1/repositories/search-all/queryjobs "),
+                "{name}: {recorded:?}"
+            );
+            assert_eq!(
+                client.start_dispatch_phase(),
+                Some(expected_phase),
+                "{name}"
+            );
+            assert_eq!(
+                receipt.diagnostic.as_ref().unwrap().code,
+                expected_code,
+                "{name}"
+            );
+            assert_eq!(receipt.cleanup, expected_cleanup, "{name}");
+            assert_eq!(receipt.cleanup_complete(), complete, "{name}");
         }
     }
 }

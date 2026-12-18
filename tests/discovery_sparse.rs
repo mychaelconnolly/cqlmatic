@@ -227,6 +227,9 @@ impl Saved {
             v["session"]["predecessor_sha256"]
         ]))
         .unwrap();
+        if v["discovery_algorithm"] == "bounded-discovery-v6" {
+            binding.extend_from_slice(b"\0bounded-discovery-v6");
+        }
         if v["discovery_algorithm"] == "bounded-discovery-v5" {
             binding.extend_from_slice(b"\0bounded-discovery-v5");
         }

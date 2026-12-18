@@ -231,7 +231,6 @@ fn source_only_activation_recovers_an_undated_negative_only_after_its_snapshot()
             .unwrap()
             .commit(&old)
             .unwrap();
-        let before = fs::read(&pack).unwrap();
         let initial = mcp::init(r, &state, &pack, &receipt).unwrap();
         assert_eq!(initial.probes.len(), 1);
         assert_eq!(initial.probes[0]["kind"], "volume");
@@ -247,15 +246,20 @@ fn source_only_activation_recovers_an_undated_negative_only_after_its_snapshot()
             );
             assert!(receipt.exists());
         } else {
-            assert_eq!(output.status, "failed");
+            assert_eq!(output.status, "complete");
             assert!(
-                output.diagnostics[0]
-                    .message
-                    .starts_with("Source measurement ordering conflict")
+                output
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "SOURCE_MEASUREMENT_NOT_APPLIED"),
+                "{output:?}"
             );
-            assert!(!output.active_pack_updated);
-            assert_eq!(fs::read(&pack).unwrap(), before);
-            assert!(!receipt.exists());
+            let retained = storage::read_pack(&pack).unwrap();
+            assert_eq!(
+                retained.data.sources[0]["evidence"],
+                old.data.sources[0]["evidence"]
+            );
+            assert!(receipt.exists());
         }
     }
 }

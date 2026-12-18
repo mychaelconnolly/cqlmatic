@@ -107,6 +107,7 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
     for run in 0..=index {
         let raw = read(&checkpoint(dir, run));
         assert_eq!(raw["producer_version"], PREVIOUS_PRODUCER);
+        assert_eq!(raw["discovery_algorithm"], "bounded-discovery-v5");
         assert_eq!(raw["schema_version"], 3);
         assert!(raw["session"]["inventory_owner"].is_string());
     }
@@ -197,6 +198,7 @@ fn release_migrated(dir: &Path, retained: &[(PathBuf, Vec<u8>)]) {
     for (path, _) in &retained[1..] {
         let raw = read(path);
         assert_eq!(raw["producer_version"], PREVIOUS_PRODUCER);
+        assert_eq!(raw["discovery_algorithm"], "bounded-discovery-v5");
         assert_eq!(raw["schema_version"], 3);
         assert!(raw["session"]["inventory_owner"].is_string());
     }
@@ -406,6 +408,7 @@ fn genuine_previous_release_rejects_duplicate_completed_retry() {
     let retained = snapshot(&dir.0);
     let original = read(&path);
     assert_eq!(original["producer_version"], PREVIOUS_PRODUCER);
+    assert_eq!(original["discovery_algorithm"], "bounded-discovery-v5");
     assert_eq!(original["schema_version"], 3);
     assert_eq!(original["status"], "activated");
     assert_eq!(original["request"]["max_queries"], 4);

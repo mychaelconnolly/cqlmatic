@@ -21,7 +21,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{self, Stdio},
     sync::mpsc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
@@ -96,7 +96,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         } else {
             let shell = Shell::for_client(client);
             let direct = command(args, name.get_name(), shell)?;
-            let command = shell.fail_open(&direct);
+            let command = shell.fail_open(&direct, args.program.is_none());
             let launches = vec![Launch::new(args, name.get_name(), shell, &direct)?];
             let legacy = legacy_launch(args, client, name.get_name());
             let server = super::codex_server(client, &args.server);
@@ -446,11 +446,11 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         &path,
         &launches,
         legacy.as_ref(),
-        &shell.fail_open(&direct),
+        &shell.fail_open(&direct, true),
         &matcher("mcp__", &server, "__.*"),
         cfg!(windows) && client == Client::ClaudeCode,
     );
-    let (guard, timeout_seconds) = match &registered {
+    let (guard, timeout_seconds, elapsed_ms) = match &registered {
         Ok((command, timeout_seconds)) => {
             let payload = json!({
                 "hook_event_name": GUARD_EVENT,
@@ -459,11 +459,13 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 "tool_name": format!("mcp__{server}__{SEARCH_TOOL}"),
                 "tool_input": {"repository": CHECK_REPOSITORY, "query_string": CHECK_QUERY},
             });
+            let started = Instant::now();
             let health = run_registered(command, payload.to_string().as_bytes(), *timeout_seconds)
                 .map_or_else(|health| health, |answer| judge(&answer));
-            (health, *timeout_seconds)
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            (health, *timeout_seconds, Some(elapsed_ms))
         }
-        Err(health) => (*health, GUARD_TIMEOUT_SECONDS),
+        Err(health) => (*health, GUARD_TIMEOUT_SECONDS, None),
     };
     let map = match setup_cli::private_input_exists(&state) {
         Ok(false) => MapHealth::None,
@@ -483,6 +485,9 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 "map": map,
                 "client": name.get_name(),
                 "command": registered.as_ref().ok().map(|(command, _)| command.as_str()),
+                "invocation": registered.as_ref().ok().map(|(command, _)| invocation_kind(shell, command)),
+                "timeout_seconds": registered.as_ref().ok().map(|(_, seconds)| *seconds),
+                "elapsed_ms": elapsed_ms,
                 "settings_path": path,
                 "state_path": state,
             })
@@ -1008,9 +1013,31 @@ impl Shell {
 
     /// Runs `command` so that every failure, including one to start it, ends with exit status
     /// 0 and nothing printed: a client refuses the tool call on exit status 2.
-    fn fail_open(self, command: &str) -> String {
+    ///
+    /// When `direct_executable` is true, `command` was assembled from CQLmatic's own quoted
+    /// executable path and arguments, avoiding extra nested shell / `Invoke-Expression` hops
+    /// while keeping fail-open semantics. Custom `--program` prefixes keep the nested wrapper
+    /// so syntax errors inside the prefix still fail open.
+    fn fail_open(self, command: &str, direct_executable: bool) -> String {
+        if direct_executable && let Some((before, after)) = self.direct_fail_open_parts() {
+            return format!("{before}{command}{after}");
+        }
         let (before, after) = self.fail_open_parts();
         format!("{before}{}{after}", self.escape(command))
+    }
+
+    fn direct_fail_open_parts(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Bash => Some((
+                "if out=$(",
+                r#" 2>/dev/null) && [ -n "$out" ]; then printf '%s\n' "$out"; fi; exit 0"#,
+            )),
+            Self::PowerShell => Some((
+                "try { $o = ",
+                " 2>$null; if ($LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
+            )),
+            Self::Cmd => None,
+        }
     }
 
     fn fail_open_parts(self) -> (String, &'static str) {
@@ -1084,6 +1111,13 @@ impl Launch {
     }
 
     fn unwrap<'a>(&self, command: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some((head, tail)) = self.shell.direct_fail_open_parts()
+            && let Some(inner) = command
+                .strip_prefix(head)
+                .and_then(|text| text.strip_suffix(tail))
+        {
+            return inner.into();
+        }
         let (head, tail) = self.shell.fail_open_parts();
         let Some(inner) = command
             .strip_prefix(&head)
@@ -1255,12 +1289,26 @@ fn owns_commands(launches: &[Launch], current: &[&str], old: &[&str]) -> bool {
     programs.is_some_and(|programs| programs.len() == 1 || programs[0] == programs[1])
 }
 
+fn invocation_kind(shell: Shell, command: &str) -> &'static str {
+    if let Some((head, tail)) = shell.direct_fail_open_parts()
+        && command.starts_with(head)
+        && command.ends_with(tail)
+    {
+        return "direct";
+    }
+    let (head, tail) = shell.fail_open_parts();
+    if command.starts_with(&head) && command.ends_with(tail) {
+        return "wrapped";
+    }
+    "bare"
+}
+
 fn owns_legacy(launch: &Launch, old: &[&str]) -> bool {
     let [command] = old else {
         return false;
     };
     if let Some(direct) = launch.direct.as_deref() {
-        let installed = launch.shell.fail_open(direct);
+        let installed = launch.shell.fail_open(direct, false);
         if owns_commands(std::slice::from_ref(launch), &[installed.as_str()], old) {
             return true;
         }
@@ -1309,7 +1357,7 @@ fn is_powershell_quote(c: char) -> bool {
 }
 
 fn cqlmatic_program(shell: Shell, words: &[String]) -> bool {
-    let windows = cfg!(windows) || matches!(shell, Shell::Cmd);
+    let windows = cfg!(windows) || matches!(shell, Shell::Cmd | Shell::PowerShell);
     let basename = |word: &str| {
         let name = if windows {
             word.rsplit(['/', '\\'])
@@ -1529,7 +1577,7 @@ struct Snapshot {
     bytes: Vec<u8>,
     stamp: Stamp,
     // Keep the inode alive until the final comparison so its identity cannot be reused.
-    _file: fs::File,
+    file: fs::File,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1543,10 +1591,6 @@ struct Stamp {
 }
 
 impl Snapshot {
-    fn matches(&self, other: &Self) -> bool {
-        self.stamp == other.stamp && self.bytes == other.bytes
-    }
-
     fn read_only(&self) -> bool {
         if cfg!(unix) {
             self.stamp.mode & 0o200 == 0
@@ -1824,11 +1868,7 @@ fn read_settings(path: &Path, user: &User) -> Result<Settings, Diagnostic> {
     if bytes.len() as u64 != stamp.length {
         return Err(settings_changed());
     }
-    Ok(Settings::File(Snapshot {
-        bytes,
-        stamp,
-        _file: file,
-    }))
+    Ok(Settings::File(Snapshot { bytes, stamp, file }))
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -2269,26 +2309,43 @@ fn replace(
     let commit = (|| {
         write_candidate(path, file, snapshot.as_ref().map(|s| &s.stamp), bytes)?;
         if let Some(original) = snapshot {
-            // The client can still save after this check and before the rename.
-            let current = read_settings(path, user).map_err(|error| {
-                if error.code == "LOCAL_SIZE" {
-                    settings_changed()
-                } else {
-                    error
+            let mut handle = Some(original.file);
+            let mut delays = [10, 20, 40, 80, 160].into_iter();
+            loop {
+                // The client can still save after this check and before the rename.
+                let current = read_settings(path, user).map_err(|error| {
+                    if error.code == "LOCAL_SIZE" {
+                        settings_changed()
+                    } else {
+                        error
+                    }
+                })?;
+                if !matches!(current, Settings::File(ref s) if s.stamp == original.stamp && s.bytes == original.bytes)
+                {
+                    return Err(settings_changed());
                 }
-            })?;
-            if !matches!(current, Settings::File(ref current) if original.matches(current)) {
-                return Err(settings_changed());
+                drop(current);
+                drop(handle.take());
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The hook installer synced the candidate and rechecked that the client settings still match their original snapshot."
+                )]
+                match fs::rename(&temporary, path) {
+                    Ok(()) => return Ok(None),
+                    Err(error) => {
+                        // A Windows reader can briefly deny delete sharing. Recheck the
+                        // original bytes and identity before every replacement attempt.
+                        if cfg!(windows)
+                            && matches!(error.raw_os_error(), Some(5 | 32))
+                            && let Some(delay) = delays.next()
+                        {
+                            std::thread::sleep(Duration::from_millis(delay));
+                            continue;
+                        }
+                        return Err(io_error(path, "Cannot replace settings", error));
+                    }
+                }
             }
-            drop(current);
-            drop(original);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "The hook installer synced the candidate and rechecked that the client settings still match their original snapshot."
-            )]
-            fs::rename(&temporary, path)
-                .map_err(|e| io_error(path, "Cannot replace settings", e))?;
-            Ok(None)
         } else {
             fs::hard_link(&temporary, path).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(path).is_ok() {
@@ -2462,6 +2519,7 @@ mod tests {
                 program: Some("launcher".into()),
                 hooks: Vec::new(),
                 check: false,
+                guard_events: None,
                 json: false,
             };
             command(&args, "codex", shell)
@@ -2491,6 +2549,7 @@ mod tests {
                 program: Some(program.into()),
                 hooks: Vec::new(),
                 check: false,
+                guard_events: None,
                 json: false,
             };
             command(&args, "codex", shell)
@@ -2517,12 +2576,13 @@ mod tests {
             program: Some(r#""C:\Tools With A Bang!\cqlmatic.exe""#.into()),
             hooks: Vec::new(),
             check: false,
+            guard_events: None,
             json: false,
         };
         let direct = command(&args, "codex", shell).unwrap();
         let launch = Launch::new(&args, "codex", shell, &direct).unwrap();
         let launches = [launch];
-        for command in [shell.fail_open(&direct), direct] {
+        for command in [shell.fail_open(&direct, false), direct] {
             let mut hook = Managed {
                 name: "capture",
                 event: POST_TOOL_USE,
@@ -2564,9 +2624,10 @@ mod tests {
             program: Some(r#""C:\Tools With A Bang!\cqlmatic.exe""#.into()),
             hooks: Vec::new(),
             check: false,
+            guard_events: None,
             json: false,
         };
-        let old = shell.fail_open(&command(&args, "codex", shell).unwrap());
+        let old = shell.fail_open(&command(&args, "codex", shell).unwrap(), false);
         let settings = json!({"hooks": {POST_TOOL_USE: [matcher_hook(".*", &old, true)]}});
         #[cfg(windows)]
         let alias = directory.join("STATE.JSON");
@@ -2581,7 +2642,7 @@ mod tests {
         let mut hook = Managed {
             name: "capture",
             event: POST_TOOL_USE,
-            entry: matcher_hook(".*", &shell.fail_open(&direct), true),
+            entry: matcher_hook(".*", &shell.fail_open(&direct, false), true),
             previous_matcher: None,
             wanted: true,
         };
@@ -2622,14 +2683,15 @@ mod tests {
             program: Some("launcher".into()),
             hooks: Vec::new(),
             check: false,
+            guard_events: None,
             json: false,
         };
         let ps_direct = command(&args, "codex", Shell::PowerShell).unwrap();
-        let ps_installed = Shell::PowerShell.fail_open(&ps_direct);
+        let ps_installed = Shell::PowerShell.fail_open(&ps_direct, false);
         let launches = [Launch::new(&args, "codex", Shell::PowerShell, &ps_direct).unwrap()];
 
         let cmd_direct = command(&args, "codex", Shell::Cmd).unwrap();
-        let cmd_installed = Shell::Cmd.fail_open(&cmd_direct);
+        let cmd_installed = Shell::Cmd.fail_open(&cmd_direct, false);
         let legacy = Launch::new(&args, "codex", Shell::Cmd, &cmd_direct).unwrap();
 
         let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
@@ -2752,10 +2814,11 @@ mod tests {
             program: Some(r#"& 'C:\Tools\100%\cqlmatic.exe'"#.into()),
             hooks: Vec::new(),
             check: false,
+            guard_events: None,
             json: false,
         };
         let ps_direct = command(&new_args, "codex", Shell::PowerShell).unwrap();
-        let ps_installed = Shell::PowerShell.fail_open(&ps_direct);
+        let ps_installed = Shell::PowerShell.fail_open(&ps_direct, false);
         let launches = [Launch::new(&new_args, "codex", Shell::PowerShell, &ps_direct).unwrap()];
 
         // Mirrors a new executable path containing '%', where cmd.exe rejects current_exe()
@@ -2775,7 +2838,8 @@ mod tests {
             ..new_args.clone()
         };
         for old_args in [old_args, old_bang_args, old_unc_bang_args] {
-            let old_cmd = Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap());
+            let old_cmd =
+                Shell::Cmd.fail_open(&command(&old_args, "codex", Shell::Cmd).unwrap(), false);
             let guard_matcher = matcher("mcp__", "synthetic_server", "__.*");
             let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
             let old_settings = json!({
@@ -3032,6 +3096,43 @@ mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_settings_replace_waits_for_a_reader_and_preserves_concurrent_edits() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let temp = Temp::new("reader");
+        let path = temp.0.join("hooks.json");
+        let user = current_user().unwrap();
+        for edit in [false, true] {
+            fs::write(&path, b"{}").unwrap();
+            let original = read_settings(&path, &user).unwrap();
+            let mut reader = fs::File::options()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                if edit {
+                    reader.write_all(br#"{"client":true}"#).unwrap();
+                }
+                drop(reader);
+            });
+            let result = replace(&path, original, &user, br#"{"hook":true}"#);
+            release.join().unwrap();
+            if edit {
+                assert_eq!(result.unwrap_err().message, settings_changed().message);
+                assert_eq!(fs::read(&path).unwrap(), br#"{"client":true}"#);
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), br#"{"hook":true}"#);
+            }
+            assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_check_stops_a_stalled_command_and_every_program_it_started() {
@@ -3039,7 +3140,11 @@ mod tests {
         let pid = temp.0.join("pid");
         let stalled = format!("echo $$ > '{}'; exec sleep 30", pid.display());
         assert!(matches!(
-            run_registered(&Shell::Bash.fail_open(&stalled), b"", GUARD_TIMEOUT_SECONDS),
+            run_registered(
+                &Shell::Bash.fail_open(&stalled, false),
+                b"",
+                GUARD_TIMEOUT_SECONDS
+            ),
             Err(Health::Timeout)
         ));
         let pid = fs::read_to_string(&pid).unwrap();
@@ -3057,5 +3162,201 @@ mod tests {
             gone
         });
         assert!(gone, "process {} outlived the timeout", pid.trim());
+    }
+
+    #[test]
+    fn direct_and_wrapped_fail_open_upgrade_remove_and_preserve_manual_entries() {
+        let temp = Temp::new("direct-wrapped-migration");
+        let state = temp.0.join("folder's $data").join("state.json");
+        let settings_path = temp.0.join("settings.json");
+
+        for (shell, client, client_name, old_prog, new_prog, manual_prog) in [
+            (
+                Shell::Bash,
+                Client::ClaudeCode,
+                "claude-code",
+                "'/opt/old/cqlmatic'",
+                "'/opt/new/cqlmatic'",
+                "'/opt/custom/my-wrapper'",
+            ),
+            (
+                Shell::PowerShell,
+                Client::Codex,
+                "codex",
+                r"& 'C:\Tools\old\cqlmatic.exe'",
+                r"& 'C:\Tools\new\cqlmatic.exe'",
+                r"& 'C:\Tools\custom\wrapper.ps1'",
+            ),
+        ] {
+            let old_args = CaptureArgs {
+                client,
+                server: "synthetic-server".into(),
+                state: Some(state.clone()),
+                install: true,
+                dry_run: true,
+                program: Some(old_prog.into()),
+                hooks: Vec::new(),
+                check: false,
+                guard_events: None,
+                json: false,
+            };
+            let new_args = CaptureArgs {
+                program: Some(new_prog.into()),
+                ..old_args.clone()
+            };
+            let manual_args = CaptureArgs {
+                program: Some(manual_prog.into()),
+                ..old_args.clone()
+            };
+
+            let old_direct = command(&old_args, client_name, shell).unwrap();
+            let old_wrapped = shell.fail_open(&old_direct, false);
+            assert_eq!(invocation_kind(shell, &old_wrapped), "wrapped");
+
+            let new_direct = command(&new_args, client_name, shell).unwrap();
+            let new_streamlined = shell.fail_open(&new_direct, true);
+            assert_eq!(invocation_kind(shell, &new_streamlined), "direct");
+            assert!(!new_streamlined.contains("Invoke-Expression"));
+            assert!(!new_streamlined.contains("/bin/sh -c"));
+
+            let launches = [Launch::new(&new_args, client_name, shell, &new_direct).unwrap()];
+            let server = super::super::codex_server(client, &new_args.server);
+            let guard_matcher = matcher("mcp__", &server, "__.*");
+            let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
+
+            // Pre-existing 0.1.16 wrapped hook + unrelated user hook.
+            let existing = json!({
+                "hooks": {
+                    POST_TOOL_USE: [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]},
+                        matcher_hook(&capture_matcher, &old_wrapped, true)
+                    ],
+                    GUARD_EVENT: [{
+                        "matcher": guard_matcher,
+                        "hooks": [{"type": "command", "command": old_wrapped, "timeout": 9}]
+                    }]
+                }
+            });
+            fs::write(&settings_path, existing.to_string()).unwrap();
+
+            // --check still recognizes the pre-upgrade wrapped hook as usable.
+            let (found_cmd, timeout) = registered_guard(
+                &settings_path,
+                &launches,
+                None,
+                &new_streamlined,
+                &guard_matcher,
+                false,
+            )
+            .ok()
+            .expect("Wrapped guard should stay recognized by --check");
+            assert_eq!(found_cmd, old_wrapped);
+            assert_eq!(invocation_kind(shell, &found_cmd), "wrapped");
+            assert_eq!(timeout, GUARD_TIMEOUT_SECONDS);
+
+            let managed = |wanted: bool| {
+                vec![
+                    Managed {
+                        name: "capture",
+                        event: POST_TOOL_USE,
+                        entry: matcher_hook(&capture_matcher, &new_streamlined, true),
+                        previous_matcher: Some(guard_matcher.clone()),
+                        wanted,
+                    },
+                    Managed {
+                        name: "guard",
+                        event: GUARD_EVENT,
+                        entry: json!({
+                            "matcher": guard_matcher,
+                            "hooks": [{"type": "command", "command": new_streamlined, "timeout": GUARD_TIMEOUT_SECONDS}]
+                        }),
+                        previous_matcher: None,
+                        wanted,
+                    },
+                ]
+            };
+
+            // Upgrading migrates wrapped -> direct in place, keeps custom timeout and unrelated hook.
+            let upgraded = edit(
+                existing.to_string().as_bytes(),
+                &managed(true),
+                &launches,
+                None,
+            )
+            .unwrap();
+            assert!(upgraded.statuses == [Status::Present, Status::Present]);
+            assert!(upgraded.others.is_empty(), "{:?}", upgraded.others);
+            let Edit::Write(bytes) = upgraded.edit else {
+                panic!("Expected wrapped -> direct migration write");
+            };
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["hooks"][POST_TOOL_USE].as_array().unwrap().len(), 2);
+            assert_eq!(
+                saved["hooks"][POST_TOOL_USE][0]["hooks"][0]["command"],
+                "echo keep"
+            );
+            assert_eq!(
+                saved["hooks"][POST_TOOL_USE][1]["hooks"][0]["command"],
+                new_streamlined
+            );
+            assert_eq!(
+                saved["hooks"][GUARD_EVENT][0]["hooks"][0]["command"],
+                new_streamlined
+            );
+            assert_eq!(saved["hooks"][GUARD_EVENT][0]["hooks"][0]["timeout"], 9);
+
+            // Second install is idempotent.
+            let repeat = edit(&bytes, &managed(true), &launches, None).unwrap();
+            assert!(matches!(repeat.edit, Edit::Unchanged));
+
+            // --check recognizes the upgraded direct hook.
+            fs::write(&settings_path, &bytes).unwrap();
+            let (found_cmd, _) = registered_guard(
+                &settings_path,
+                &launches,
+                None,
+                &new_streamlined,
+                &guard_matcher,
+                false,
+            )
+            .ok()
+            .expect("Upgraded direct guard should be recognized");
+            assert_eq!(invocation_kind(shell, &found_cmd), "direct");
+
+            // --hooks none removes the direct hook and preserves the unrelated hook.
+            let removed = edit(&bytes, &managed(false), &launches, None).unwrap();
+            assert!(removed.statuses == [Status::Removed, Status::Removed]);
+            let Edit::Write(removed_bytes) = removed.edit else {
+                panic!("Expected removal write");
+            };
+            let removed_json: Value = serde_json::from_slice(&removed_bytes).unwrap();
+            assert_eq!(
+                removed_json["hooks"][POST_TOOL_USE],
+                json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}])
+            );
+            assert_eq!(removed_json["hooks"][GUARD_EVENT], json!([]));
+
+            // A custom manual wrapper that runs CQLmatic arguments stays Manual and untouched.
+            let manual_cmd =
+                shell.fail_open(&command(&manual_args, client_name, shell).unwrap(), true);
+            let manual_settings = json!({
+                "hooks": {
+                    GUARD_EVENT: [{
+                        "matcher": guard_matcher,
+                        "hooks": [{"type": "command", "command": manual_cmd, "timeout": 5}]
+                    }]
+                }
+            });
+            let manual_plan = edit(
+                manual_settings.to_string().as_bytes(),
+                &[managed(false).pop().unwrap()],
+                &launches,
+                None,
+            )
+            .unwrap();
+            assert!(manual_plan.statuses == [Status::Manual]);
+            assert!(matches!(manual_plan.edit, Edit::Unchanged));
+            assert!(!manual_plan.others.is_empty());
+        }
     }
 }

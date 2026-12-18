@@ -772,6 +772,7 @@ fn checked_with_capability(
                 execution_context_id: Some("synthetic-auth"),
                 now,
             }),
+            inventory: None,
         }),
     )
 }
@@ -976,6 +977,7 @@ fn check_and_generate_change_only_a_matching_prerequisite_to_a_dated_notice() {
                 execution_context_id: Some("synthetic-auth"),
                 now: TWO,
             }),
+            inventory: None,
         }),
     );
     assert_eq!(

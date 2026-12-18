@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 mod capture_cli;
+mod check_brief;
+mod inspect_paging;
 mod inventory_cli;
 mod pass_through_cli;
 mod setup_cli;
@@ -167,6 +169,11 @@ struct GenerateArgs {
 struct CheckArgs {
     #[command(flatten)]
     common: Common,
+    #[arg(
+        long,
+        help = "Emit compact JSON check output with bounded shared notices and no tenant identifier; requires --json or --jsonl"
+    )]
+    brief: bool,
     #[arg(value_name = "QUERY", help = "CQL text, or '-' to read stdin")]
     query: Option<String>,
     #[arg(long, value_name = "FILE", help = "Read CQL from a file")]
@@ -251,6 +258,9 @@ enum EnvCommand {
         credentials_file: Option<PathBuf>,
     },
     /// Read a snapshot, never credentials or the network.
+    #[command(
+        after_help = "Examples:\n  cqlmatic env inspect --summary\n  cqlmatic env inspect --source <id> --limit 100 --offset 0\n  cqlmatic env inspect --source <id> --full\n\nCompact filtered views (--source / --field) return 1-100 fields per page under fields[]/values[] with stable ordering, source_pack_digest, next_offset, and continuation (pass --offset N --continuation TOKEN to continue on the same snapshot and filters).\nFiltered --full (for example `cqlmatic env inspect --source <id> --full`) returns all matching records without the 100-field limit in the pack layout under data.sources, data.fields, data.values, data.provenance, and data.annotations with filtered: true, source_pack_digest, and no content_digest."
+    )]
     Inspect {
         #[arg(
             conflicts_with = "state",
@@ -268,14 +278,39 @@ enum EnvCommand {
             help = "Emit compact source and count overview; use detail flags to narrow"
         )]
         summary: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Emit all matching records without the 100-field limit (pack layout under data.*, not compact fields[]/values[]); e.g. env inspect --source <id> --full"
+        )]
         full: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Filter fields by case-sensitive path substring; returns compact paged fields[]/values[] unless --full is set"
+        )]
         field: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Filter by exact source ID, display name, or repository selector; combine with --full for all fields of a wide source"
+        )]
         source: Option<String>,
-        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u32).range(1..=100))]
+        #[arg(
+            long,
+            default_value_t = 20,
+            value_parser = inspect_paging::parse_limit,
+            help = "Page size (1-100) for compact filtered output; page further with --offset/--continuation or use --source <id> --full"
+        )]
         limit: u32,
+        #[arg(
+            long,
+            help = "Zero-based field offset for compact filtered paging; values > 0 require --continuation TOKEN from the previous page"
+        )]
+        offset: Option<usize>,
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            help = "Continuation token from the previous filtered page, binding the same snapshot digest and filters"
+        )]
+        continuation: Option<String>,
     },
     /// Validate and import native JSON or pinned legacy JSONL; source files are untouched.
     Import {
@@ -332,6 +367,28 @@ enum EnvCommand {
             help = "Import bound host terminal cleanup evidence for a cancelled MCP attempt"
         )]
         settle_cancelled: Option<String>,
+        #[arg(
+            long,
+            help = "Print redacted cleanup status for a saved native --execute --state checkpoint"
+        )]
+        cleanup_status: bool,
+        #[arg(
+            long,
+            help = "Prefix new saved native job queries with a per-attempt comment for audit lookup"
+        )]
+        audit_correlation: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Write a protected local lookup record for a pending native attempt with no saved job ID"
+        )]
+        write_lookup: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Settle a pending native attempt without a saved job ID using positively correlated provider evidence"
+        )]
+        settle_native: Option<PathBuf>,
         #[arg(long)]
         pack: Option<PathBuf>,
         #[arg(long)]
@@ -680,6 +737,16 @@ fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
 }
 
 fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> {
+    load_bound_pack(state, storage::decode_pack, |p| {
+        (&p.content_digest, &p.environment)
+    })
+}
+
+fn load_bound_pack<T>(
+    state: &InventoryState,
+    decode: impl FnOnce(&[u8]) -> Result<T, Diagnostic>,
+    identity: impl FnOnce(&T) -> (&str, &EnvironmentId),
+) -> Result<Option<T>, Diagnostic> {
     if state.active_pack.is_none() && !state.packs.is_empty() {
         return Err(input_error(
             "Inventory has retained packs but no active pack for evidence checks.",
@@ -693,12 +760,13 @@ fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> 
             if !setup_cli::private_input_exists(file)? {
                 return Err(input_error("Active inventory pack does not exist."));
             }
-            let pack = storage::read_pack(file)?;
-            if pack.content_digest != reference.content_digest
+            let pack = decode(&storage::read_bytes(file, environment::MAX_PACK_BYTES)?)?;
+            let (digest, environment) = identity(&pack);
+            if digest != reference.content_digest
                 || state
                     .target
                     .as_ref()
-                    .is_none_or(|target| pack.environment != target.environment)
+                    .is_none_or(|target| environment != &target.environment)
             {
                 return Err(input_error(
                     "Active pack differs from its protected inventory reference.",
@@ -761,6 +829,8 @@ fn derived_value_shapes(
     let Some(state) = state else {
         return shapes;
     };
+    // Grouped observations carry no value shapes, and repository-only observations never cross
+    // into typed pack sources because matching requires the same exact whole-source ID.
     let mut seen = BTreeMap::<(&str, &str, bool), Vec<String>>::new();
     for observation in state
         .query_observations
@@ -769,6 +839,9 @@ fn derived_value_shapes(
         .filter(|observation| observation.environment == pack.environment)
     {
         for field in &observation.fields {
+            if field.value_shapes.is_empty() {
+                continue;
+            }
             let (path, is_tag) = environment::measured_field_identity(&field.field);
             let key = environment::field_identity(&observation.source_id, path, is_tag);
             value_shapes::union(seen.entry(key).or_default(), &field.value_shapes);
@@ -860,20 +933,22 @@ fn save_inventory_hints(
         ));
     }
     let active = load_active_pack(&current)?;
-    let before = current.unverified_leads.len();
-    if current.discovery_mode == DiscoveryMode::Quick {
-        current.add_unverified_leads(leads)?;
-    }
-    let added = current.unverified_leads.len() - before;
     let target = current
         .target
         .as_ref()
         .expect("confirmed inventory")
         .environment
         .clone();
+    let before = current.unverified_leads.len();
+    if current.discovery_mode == DiscoveryMode::Quick {
+        current.add_unverified_leads(leads)?;
+    }
+    let added = current.unverified_leads.len() - before;
+    // Query-only field names are recorded as unverified hints rather than actionable pending work.
+    let mut query_field_leads = Vec::new();
     for hint in &mut hints {
-        hint.fields.retain(|name| {
-            !active.as_ref().is_some_and(|pack| {
+        for name in std::mem::take(&mut hint.fields) {
+            let known_in_pack = active.as_ref().is_some_and(|pack| {
                 pack.data
                     .fields
                     .iter()
@@ -884,7 +959,7 @@ fn save_inventory_hints(
                             Some(false) => field.path.clone(),
                             None => return false,
                         };
-                        field_name == *name
+                        field_name == name
                             && pack
                                 .data
                                 .sources
@@ -898,24 +973,24 @@ fn save_inventory_hints(
                                         })
                                 })
                     })
-            }) && !current
-                .query_observations
-                .iter()
-                .chain(&current.captured_observations)
-                .any(|observation| {
-                    observation.environment == target
-                        && observation.source_id == discovery::source_id(&hint.source)
-                        && observation
-                            .fields
-                            .iter()
-                            .any(|field| field.field == *name && field.positive_rows > 0)
-                })
-        });
+            });
+            if !known_in_pack {
+                query_field_leads.push(UnverifiedFieldLead {
+                    source: hint.source.clone(),
+                    field: name,
+                });
+            }
+        }
     }
+    let before_hint_leads = current.unverified_leads.len();
+    if !query_field_leads.is_empty() {
+        current.add_unverified_leads(query_field_leads)?;
+    }
+    let hint_leads_added = current.unverified_leads.len() - before_hint_leads;
     let (boundary, _checkpoint_guard) = inventory_cli::inventory_capture_boundary(&current);
     let changed = current.record_inventory_hints_with_boundary(&target, hints, boundary)?;
     let notifications = current.inventory_notifications();
-    if added == 0 && changed == 0 {
+    if added == 0 && hint_leads_added == 0 && changed == 0 {
         return Ok((0, notifications.len()));
     }
     if current.schema_version < inventory::STATE_VERSION {
@@ -1066,27 +1141,13 @@ fn analyze_generate(
     };
     let capability_now = discovery::timestamp();
     let capability_context = request.context.execution_context_id.clone();
-    let evidence = quick.as_ref().map(|quick| app::GroundingEvidence {
-        environment: &quick
-            .state
-            .target
-            .as_ref()
-            .expect("confirmed target")
-            .environment,
-        active_pack: quick.active_pack.as_ref(),
-        query_observations: &quick.state.query_observations,
-        captured_observations: &quick.state.captured_observations,
-        capabilities: Some(cqlmatic::capability::CapabilityEvidence {
-            runs: &quick.state.capability_runs,
-            environment: &quick
-                .state
-                .target
-                .as_ref()
-                .expect("confirmed target")
-                .environment,
-            execution_context_id: capability_context.as_deref(),
-            now: &capability_now,
-        }),
+    let evidence = quick.as_ref().map(|quick| {
+        check_evidence(
+            &quick.state,
+            quick.active_pack.as_ref(),
+            capability_context.as_deref(),
+            &capability_now,
+        )
     });
     let primary = pack.or_else(|| quick.as_ref().and_then(|quick| quick.active_pack.as_ref()));
     let result = app::generate_with_evidence(request, primary, evidence);
@@ -1111,23 +1172,67 @@ fn analyze_generate(
 
 fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>) -> Analysis {
     request.context = context(request.context, common);
-    let (quick, target_applied, notice) = match select_inventory(
-        common.inventory_state.as_deref(),
-        &mut request.context,
-        pack,
-    ) {
-        Ok((quick, applied)) => (quick, applied, None),
-        Err(d) => (None, false, Some(inventory_notice(d))),
-    };
-    let capability_now = discovery::timestamp();
-    let capability_context = request.context.execution_context_id.clone();
-    let evidence = quick
-        .as_ref()
-        .map(|quick| check_evidence(quick, capability_context.as_deref(), &capability_now));
+    let base_context = request.context.clone();
     let query = request.query.clone();
-    let primary = pack.or_else(|| quick.as_ref().and_then(|quick| quick.active_pack.as_ref()));
-    let result = app::check_with_evidence(request, primary, evidence);
-    inventory_result(
+    let explicit_view = base_context.environment.as_ref().map(|e| e.view.as_str());
+    let mut capture_wait = capture_cli::feedback::wait_before_check(
+        common.inventory_state.as_deref(),
+        &query,
+        explicit_view,
+    );
+    let eval = |base: &Context| {
+        let mut req = CheckRequest {
+            schema_version: request.schema_version,
+            id: request.id.clone(),
+            query: query.clone(),
+            context: base.clone(),
+        };
+        let (quick, target_applied, notice) =
+            match select_inventory(common.inventory_state.as_deref(), &mut req.context, pack) {
+                Ok((quick, applied)) => (quick, applied, None),
+                Err(d) => (None, false, Some(inventory_notice(d))),
+            };
+        let fingerprint = quick
+            .as_ref()
+            .map(|quick| capture_cli::feedback::SnapshotFingerprint::capture(&quick.path));
+        let capability_now = discovery::timestamp();
+        let capability_context = req.context.execution_context_id.clone();
+        let evidence = quick.as_ref().map(|quick| {
+            check_evidence(
+                &quick.state,
+                quick.active_pack.as_ref(),
+                capability_context.as_deref(),
+                &capability_now,
+            )
+        });
+        let primary = pack.or_else(|| quick.as_ref().and_then(|quick| quick.active_pack.as_ref()));
+        let result = app::check_with_evidence(req, primary, evidence);
+        (quick, target_applied, notice, fingerprint, result)
+    };
+    let (mut quick, mut target_applied, mut notice, fingerprint, mut result) = eval(&base_context);
+    if let (Some(loaded), Some(fp)) = (quick.as_ref(), fingerprint.as_ref()) {
+        let view = loaded
+            .state
+            .target
+            .as_ref()
+            .map(|target| target.environment.view.as_str());
+        if capture_cli::feedback::should_reload_before_hints(
+            &mut capture_wait,
+            &loaded.path,
+            &query,
+            view,
+            fp,
+        ) {
+            let (reloaded_quick, reloaded_target, reloaded_notice, _, reloaded_result) =
+                eval(&base_context);
+            quick = reloaded_quick;
+            target_applied = reloaded_target;
+            notice = reloaded_notice;
+            result = reloaded_result;
+        }
+    }
+    let save_hints = !capture_wait.timed_out;
+    let mut result = inventory_result(
         result,
         quick.as_ref(),
         target_applied,
@@ -1135,63 +1240,129 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             .as_ref()
             .is_some_and(|quick| quick.state.discovery_mode == DiscoveryMode::Quick),
         notice,
-        Some(query),
-    )
+        save_hints.then(|| query.clone()),
+    );
+    if let Some(quick) = quick.as_ref() {
+        capture_cli::feedback::record_check_acceptance(&quick.path, &quick.state, &query, &result);
+        capture_cli::feedback::append_check_feedback(
+            &quick.path,
+            &quick.state,
+            &query,
+            &capture_wait,
+            &mut result,
+        );
+    }
+    result
 }
 
 fn check_evidence<'a>(
-    quick: &'a SavedInventory,
+    state: &'a InventoryState,
+    active_pack: Option<&'a Pack>,
     execution_context_id: Option<&'a str>,
     now: &'a str,
 ) -> app::GroundingEvidence<'a> {
-    let environment = &quick
-        .state
-        .target
-        .as_ref()
-        .expect("confirmed target")
-        .environment;
+    let environment = &state.target.as_ref().expect("confirmed target").environment;
     app::GroundingEvidence {
         environment,
-        active_pack: quick.active_pack.as_ref(),
-        query_observations: &quick.state.query_observations,
-        captured_observations: &quick.state.captured_observations,
+        active_pack,
+        query_observations: &state.query_observations,
+        captured_observations: &state.captured_observations,
         capabilities: Some(cqlmatic::capability::CapabilityEvidence {
-            runs: &quick.state.capability_runs,
+            runs: &state.capability_runs,
             environment,
             execution_context_id,
             now,
         }),
+        inventory: Some(state),
     }
 }
 
-pub(crate) fn guard_check(query: String, state: Option<&Path>, repository: &str) -> Analysis {
+struct GuardInventory {
+    state: InventoryState,
+    pack: Option<environment::GuardPack>,
+}
+
+fn load_guard_inventory(
+    selected_path: &Path,
+    repository: &str,
+    context: &mut Context,
+) -> (Option<GuardInventory>, Option<InventoryState>) {
+    let Ok(path) = std::path::absolute(selected_path) else {
+        return (None, None);
+    };
+    if !setup_cli::private_input_exists(&path).unwrap_or(false) {
+        return (None, None);
+    }
+    let mut saved_state = None;
+    let loaded = inventory_cli::read_consistent(&path, |data| {
+        saved_state = None;
+        let state: InventoryState = serde_json::from_slice(data)
+            .map_err(|_| input_error("Inventory state is invalid JSON."))?;
+        let use_for_grounding = state
+            .target
+            .as_ref()
+            .is_some_and(|target| target.environment.view == repository)
+            && (state.active_pack.is_some() || state.packs.is_empty());
+        let active_pack = if use_for_grounding {
+            state.validate_with_pack_read(|| {
+                load_bound_pack(
+                    &state,
+                    environment::GuardPack::decode,
+                    environment::GuardPack::identity,
+                )
+            })?
+        } else {
+            state.validate()?;
+            Ok(None)
+        };
+        // Keep a valid state for the outstanding-probe exemption even if the pack is unavailable.
+        saved_state = Some(state);
+        active_pack.map(|pack| (use_for_grounding, pack))
+    });
+    match loaded {
+        Ok((true, active_pack)) => {
+            let state = saved_state.expect("validated state stored");
+            let target = &state
+                .target
+                .as_ref()
+                .expect("guard inventory has a confirmed target")
+                .environment;
+            context.environment = Some(target.clone());
+            (
+                Some(GuardInventory {
+                    state,
+                    pack: active_pack,
+                }),
+                None,
+            )
+        }
+        Ok((false, _)) | Err(_) => (None, saved_state),
+    }
+}
+
+pub(crate) fn guard_check(
+    query: String,
+    state: Option<&Path>,
+    repository: &str,
+) -> (Analysis, Option<InventoryState>) {
     let mut request = CheckRequest {
         schema_version: 1,
         id: None,
         query,
         context: Context::default(),
     };
-    let quick = match state.map(|state| select_inventory(Some(state), &mut request.context, None)) {
-        Some(Ok((Some(quick), _)))
-            if quick
-                .state
-                .target
-                .as_ref()
-                .is_some_and(|target| target.environment.view == repository) =>
-        {
-            Some(quick)
-        }
-        _ => {
-            request.context = Context::default();
-            None
-        }
+    let (quick, fallback_state) = match state {
+        Some(path) => load_guard_inventory(path, repository, &mut request.context),
+        None => (None, None),
     };
     let now = discovery::timestamp();
     let evidence = quick
         .as_ref()
-        .map(|quick| check_evidence(quick, None, &now));
-    let primary = quick.as_ref().and_then(|quick| quick.active_pack.as_ref());
-    app::check_with_evidence(request, primary, evidence)
+        .map(|quick| check_evidence(&quick.state, None, None, &now));
+    let primary = quick.as_ref().and_then(|quick| quick.pack.as_ref());
+    let analysis = app::check_with_prevalidated_evidence(request, primary, evidence);
+    let saved_state = quick.map(|quick| quick.state).or(fallback_state);
+    (analysis, saved_state)
 }
 
 /// Bounded line reader drains oversized records before continuing to the next request.
@@ -1225,6 +1396,7 @@ fn jsonl<T: serde::de::DeserializeOwned>(
     common: &Common,
     mut analyze: impl FnMut(T) -> Analysis,
     generated: bool,
+    mut brief: Option<&mut check_brief::BriefStream>,
 ) -> Result<i32, Diagnostic> {
     let mut reader = io::stdin().lock();
     let mut exit = 0;
@@ -1252,7 +1424,14 @@ fn jsonl<T: serde::de::DeserializeOwned>(
                 ),
             }
         };
-        exit = exit.max(emit_analysis(&result, common, generated)?);
+        let row_exit = if let Some(stream) = brief.as_deref_mut() {
+            let compact = stream.render(&result);
+            output(&compact, false)?;
+            result.exit_code(common.fail_on_warning)
+        } else {
+            emit_analysis(&result, common, generated)?
+        };
+        exit = exit.max(row_exit);
     }
     Ok(exit)
 }
@@ -1283,6 +1462,7 @@ fn generate(args: GenerateArgs) -> Result<i32, Diagnostic> {
             &args.common,
             |r: GenerateRequest| analyze_generate(r, &args.common, p.as_ref()),
             true,
+            None,
         );
     }
     let request = if let Some(path) = &args.request {
@@ -1323,6 +1503,9 @@ fn generate(args: GenerateArgs) -> Result<i32, Diagnostic> {
     )
 }
 fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
+    if args.brief && !args.common.json && !args.common.jsonl {
+        return Err(input_error("--brief requires --json or --jsonl."));
+    }
     let modes = usize::from(args.request.is_some())
         + usize::from(args.file.is_some())
         + usize::from(args.query.is_some())
@@ -1334,10 +1517,12 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
     }
     let p = pack(&args.common)?;
     if args.common.jsonl {
+        let mut stream = args.brief.then(|| check_brief::BriefStream::new(true));
         return jsonl(
             &args.common,
             |r: CheckRequest| analyze_check(r, &args.common, p.as_ref()),
             false,
+            stream.as_mut(),
         );
     }
     let request = if let Some(path) = args.request {
@@ -1362,11 +1547,14 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
             context: Context::default(),
         }
     };
-    emit_analysis(
-        &analyze_check(request, &args.common, p.as_ref()),
-        &args.common,
-        false,
-    )
+    let analysis = analyze_check(request, &args.common, p.as_ref());
+    if args.brief {
+        let compact = check_brief::BriefStream::new(false).render(&analysis);
+        output(&compact, false)?;
+        Ok(analysis.exit_code(args.common.fail_on_warning))
+    } else {
+        emit_analysis(&analysis, &args.common, false)
+    }
 }
 fn emit_assessment(result: &AssessResult, json: bool) -> Result<i32, Diagnostic> {
     if json {
@@ -1746,7 +1934,17 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             field,
             source,
             limit,
+            offset,
+            continuation,
         } => {
+            inspect_paging::validate_flags(&inspect_paging::InspectPagingFlags {
+                summary,
+                full,
+                source: source.as_deref(),
+                field: field.as_deref(),
+                offset,
+                continuation: continuation.as_deref(),
+            })?;
             // An explicit pack is read alone; otherwise the inventory's saved observations
             // add the value shapes they saw.
             let (state, mut p) = match file {
@@ -1893,72 +2091,17 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 }
                 output(&p, true)?;
             } else if field.is_some() || source.is_some() {
-                let ids: BTreeSet<_> = p
-                    .data
-                    .sources
-                    .iter()
-                    .filter(|row| source_matches(row))
-                    .filter_map(|row| row["id"].as_str())
-                    .collect();
-                let matched: Vec<_> = p
-                    .data
-                    .fields
-                    .iter()
-                    .filter(|row| {
-                        row["source_id"].as_str().is_some_and(|id| ids.contains(id))
-                            && field_matches(row)
-                    })
-                    .collect();
-                let matched_sources = if source.is_some() {
-                    ids.len()
-                } else {
-                    matched
-                        .iter()
-                        .filter_map(|row| row["source_id"].as_str())
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                };
-                let fields = &matched[..matched.len().min(limit as usize)];
                 let shapes = shapes();
-                let shaped = fields
-                    .iter()
-                    .map(|row| {
-                        let mut row = (*row).clone();
-                        row["value_shapes"] = json!(
-                            row["id"]
-                                .as_str()
-                                .and_then(|id| shapes.get(id))
-                                .cloned()
-                                .unwrap_or_default()
-                        );
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                let field_ids = |rows: &[&Value]| {
-                    rows.iter()
-                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-                        .collect::<BTreeSet<_>>()
-                };
-                let matched_ids = field_ids(&matched);
-                let returned_ids = field_ids(fields);
-                let mut matched_values = 0;
-                let mut values = Vec::new();
-                for value in &p.data.values {
-                    if let Some(id) = value["field_id"].as_str()
-                        && matched_ids.contains(id)
-                    {
-                        matched_values += 1;
-                        if values.len() < limit as usize && returned_ids.contains(id) {
-                            values.push(value);
-                        }
-                    }
-                }
-                output(
-                    &json!({"environment":p.environment,"pack_id":p.content_digest,"fields":shaped,"values":values,
-                        "matched_sources":matched_sources,"matched_fields":matched.len(),
-                        "omitted_fields":matched.len() - fields.len(),"omitted_values":matched_values - values.len()}),
-                    true,
+                let view = inspect_paging::build_filtered_page(
+                    &p,
+                    &shapes,
+                    source.as_deref(),
+                    field.as_deref(),
+                    limit,
+                    offset.unwrap_or(0),
+                    continuation.as_deref(),
                 )?;
+                output(&view, true)?;
             } else {
                 for row in &mut p.data.sources {
                     add_inventory_source_id(row);
@@ -2016,6 +2159,10 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             resume,
             dispatch,
             settle_cancelled,
+            cleanup_status,
+            audit_correlation,
+            write_lookup,
+            settle_native,
             pack,
             credentials_file,
             receipt,
@@ -2023,7 +2170,17 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             let controls = usize::from(cancel)
                 + usize::from(resume)
                 + usize::from(dispatch.is_some())
-                + usize::from(settle_cancelled.is_some());
+                + usize::from(settle_cancelled.is_some())
+                + usize::from(cleanup_status)
+                + usize::from(write_lookup.is_some())
+                + usize::from(settle_native.is_some());
+            if audit_correlation
+                && (!execute || state.is_none() || mcp_mode || controls > usize::from(resume))
+            {
+                return Err(input_error(
+                    "Use --audit-correlation only for native --execute --state jobs on a supporting host.",
+                ));
+            }
             if controls > 1
                 || (controls > 0
                     && (request.is_some()
@@ -2034,6 +2191,36 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 return Err(input_error(
                     "Use one discovery control with an existing --state, without initialization or answers.",
                 ));
+            }
+            if cleanup_status || write_lookup.is_some() || settle_native.is_some() {
+                if !execute || mcp_mode {
+                    return Err(input_error(
+                        "Native cleanup status, protected lookup, and native settlement require --execute --state PATH (never --mcp).",
+                    ));
+                }
+                if credentials_file.is_some() {
+                    return Err(input_error(
+                        "Offline native cleanup status, lookup export, and settlement do not contact the API or accept --credentials-file.",
+                    ));
+                }
+                let path = state
+                    .as_deref()
+                    .ok_or_else(|| input_error("Discovery controls require --state PATH."))?;
+                if cleanup_status {
+                    let report = mcp::native_cleanup_status(path)?;
+                    output(&report, false)?;
+                    return Ok(0);
+                }
+                if let Some(out) = write_lookup {
+                    let summary = mcp::write_native_lookup(path, &out)?;
+                    output(&summary, false)?;
+                    return Ok(0);
+                }
+                let file = settle_native.expect("control checked");
+                let result = mcp::settle_native(path, &file)?;
+                let code = result.exit_code();
+                output(&result, false)?;
+                return Ok(code);
             }
             if cancel || dispatch.is_some() || settle_cancelled.is_some() || (resume && mcp_mode) {
                 if mcp_mode == execute || (mcp_mode && credentials_file.is_some()) {
@@ -2063,7 +2250,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 } else {
                     if !mcp_mode {
                         return Err(input_error(
-                            "Native cleanup recovery requires --execute --resume.",
+                            "--settle-cancelled is for hosted --mcp checkpoints; native runs use --execute --resume for saved job IDs or --settle-native FILE for unknown dispatches.",
                         ));
                     }
                     let pair = settle_cancelled.expect("control checked");
@@ -2160,6 +2347,9 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 let credentials =
                     network::Credentials::load(credentials_file.as_deref(), &request.environment)?;
                 let mut client = network::FalconClient::new(&request.environment, credentials)?;
+                if audit_correlation {
+                    client.enable_audit_correlation();
+                }
                 if resume {
                     if info["in_flight"] == true {
                         mcp::recover_native_cleanup(&state, &mut client)?;
@@ -2199,6 +2389,13 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             }
             let writer = storage::Writer::acquire(&path)?;
             let old = writer.existing()?;
+            let predecessor_pack_sha256 = old
+                .as_ref()
+                .map(|_| {
+                    storage::read_bytes(&path, environment::MAX_PACK_BYTES)
+                        .map(|bytes| sha256_hex(&bytes))
+                })
+                .transpose()?;
             if old.as_ref().is_some_and(|p| p.environment != r.environment) {
                 return Err(input_error(
                     "Active pack belongs to a different cloud/account/view.",
@@ -2222,30 +2419,34 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     network::Credentials::load(credentials_file.as_deref(), &r.environment)?;
                 network::FalconClient::new(&r.environment, credentials)
             })?;
-            let (candidate, mut report) = discovery::execute(&r, &mut client);
+            let (candidate, mut report) = mcp::execute_native_one_shot(&r, &mut client);
+            let mut proof_output = None;
             if let Some(candidate) = candidate {
-                let merged = if let Some(old) = old {
-                    environment::merge_with_notices(&old, &candidate)
-                } else {
-                    environment::validate_incoming_fields(&candidate)
-                        .map(|()| (candidate, Vec::new()))
-                };
-                match merged.and_then(|(pack, notices)| {
-                    report.diagnostics.extend(notices);
-                    writer.commit(&pack)
-                }) {
-                    Ok(()) => report.active_pack_updated = true,
-                    Err(d) => {
-                        report.active_pack_updated = d.code == "PACK_DURABILITY";
-                        report.status = "error".into();
-                        report.diagnostics.push(d);
-                    }
-                }
+                proof_output = mcp::apply_one_shot_merge(
+                    &writer,
+                    &path,
+                    old.as_ref(),
+                    predecessor_pack_sha256.as_deref(),
+                    &candidate,
+                    r.skip_conflicts,
+                    &mut report,
+                );
+            }
+            if let Err(diagnostic) = mcp::bind_native_one_shot(
+                &mut report,
+                predecessor_pack_sha256,
+                proof_output.as_ref(),
+            ) {
+                report.status = "error".into();
+                report.diagnostics.push(diagnostic);
             }
             persist_discovery(receipt_file, &mut report);
             output(&report, false).map_err(|_|Diagnostic::error("OUTPUT_IO",format!("Cannot emit discovery report; active_pack_updated={}. Inspect the reserved receipt path for persisted evidence.",report.active_pack_updated)))?;
             Ok(
-                if report.active_pack_updated && report.status == "complete" {
+                if (report.active_pack_updated && report.status == "complete")
+                    || report.status == cqlmatic::census_conflicts::NO_CHANGE_STATUS
+                    || (r.scout_only && report.status == "complete")
+                {
                     0
                 } else {
                     2
@@ -2419,6 +2620,7 @@ mod tests {
             active_pack_updated: true,
             captures: vec![],
             diagnostics: vec![],
+            native_proof: None,
         };
         persist_discovery(file, &mut report);
         assert!(report.active_pack_updated);
@@ -2482,6 +2684,10 @@ mod tests {
             resume: false,
             dispatch: None,
             settle_cancelled: None,
+            cleanup_status: false,
+            audit_correlation: false,
+            write_lookup: None,
+            settle_native: None,
             pack: Some(pack.clone()),
             credentials_file: None,
             receipt: Some(receipt.clone()),
@@ -2501,6 +2707,10 @@ mod tests {
             resume: false,
             dispatch: None,
             settle_cancelled: None,
+            cleanup_status: false,
+            audit_correlation: false,
+            write_lookup: None,
+            settle_native: None,
             pack: None,
             credentials_file: None,
             receipt: None,

@@ -1196,11 +1196,103 @@ pub fn all_columns(value: &Value) -> bool {
     matches!(value, Value::String(s) | Value::Word(s) if s == "*")
 }
 
+pub(crate) fn static_field_name(value: &Value) -> Option<&str> {
+    match value {
+        Value::Word(s) | Value::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Read a literal field or list without silently dropping unresolved entries.
+pub fn static_field_list(value: &Value) -> Option<Vec<&str>> {
+    match value {
+        Value::Array(items) => items.iter().map(static_field_name).collect(),
+        other => Some(vec![static_field_name(other)?]),
+    }
+}
+
+/// Match a whole field name, with '*' for any sequence and '?' for one character.
+pub fn field_pattern_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star = None;
+    let mut match_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(star_idx) = star {
+            pi = star_idx + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub fn fields(value: &Value) -> BTreeSet<String> {
     match value {
         Value::String(s) | Value::Word(s) => BTreeSet::from([s.clone()]),
         Value::Array(xs) => xs.iter().flat_map(fields).collect(),
         _ => BTreeSet::new(),
+    }
+}
+
+fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
+    let mut outputs = BTreeSet::new();
+    let default = if args.contains_key("sum") {
+        "_sum"
+    } else if args.contains_key("max") {
+        "_max"
+    } else {
+        "_count"
+    };
+    outputs.insert(
+        args.get("as")
+            .and_then(|v| v.text())
+            .unwrap_or(default)
+            .into(),
+    );
+    if args.get("percent").and_then(|v| v.boolean()) == Some(true) {
+        outputs.insert("percent".into());
+    }
+    outputs
+}
+
+/// Columns that can shadow original keys in a grouped result. Unknown
+/// subquery output cannot establish that a key survives unchanged.
+pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
+    let resolved = resolve(call)?;
+    if !resolved.diagnostics.is_empty()
+        || call
+            .args
+            .iter()
+            .any(|arg| crate::language::validate::has_parameter(&arg.value))
+    {
+        return None;
+    }
+    match resolved.function.name {
+        "top" => Some(top_value_fields(&resolved.arguments)),
+        "groupBy" => {
+            // Collision detection alone skips unknown outputs. Require a known
+            // result first, then allow selectors that only copy the grouping key.
+            aggregate_outputs(call)?;
+            Some(duplicate_aggregate_outputs(call))
+        }
+        _ => None,
     }
 }
 
@@ -1324,22 +1416,7 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
         }
         "top" => {
             outputs = argument_fields("field");
-            let default = if args.contains_key("sum") {
-                "_sum"
-            } else if args.contains_key("max") {
-                "_max"
-            } else {
-                "_count"
-            };
-            outputs.insert(
-                args.get("as")
-                    .and_then(|v| v.text())
-                    .unwrap_or(default)
-                    .into(),
-            );
-            if args.get("percent").and_then(|v| v.boolean()) == Some(true) {
-                outputs.insert("percent".into());
-            }
+            outputs.extend(top_value_fields(args));
         }
         "count" | "sum" | "avg" | "min" | "max" => {
             outputs.insert(

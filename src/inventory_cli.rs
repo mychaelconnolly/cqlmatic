@@ -1,4 +1,5 @@
 //! Inventory CLI I/O. The pure inventory module never reads files or credentials.
+mod native;
 use clap::Args;
 use cqlmatic::{
     contracts::{Diagnostic, Severity},
@@ -15,6 +16,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+mod native_scout;
+mod parsers;
 
 #[derive(Debug, Args)]
 pub struct InventoryArgs {
@@ -90,6 +94,26 @@ pub struct StatusArgs {
         help = "Emit a notification/status view of at most 4096 bytes; no executable arguments"
     )]
     pub brief: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Opt-in read-only path to an explicit cqlmatic-guard-events-v1 JSON/JSONL file for guard accounting"
+    )]
+    pub guard_events: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "guard_events",
+        value_enum,
+        help = "Optional client filter for --guard-events (claude-code, codex, pass-through)"
+    )]
+    pub guard_client: Option<crate::capture_cli::health::GuardEventClient>,
+    #[arg(
+        long,
+        requires = "guard_events",
+        value_name = "NAME",
+        help = "Optional MCP server filter for --guard-events"
+    )]
+    pub guard_server: Option<String>,
 }
 
 fn fail(message: &str) -> Diagnostic {
@@ -273,6 +297,27 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             "INVENTORY_EVIDENCE",
             "Binding must identify an exact saved parser ID and SHA-256 snapshot.",
         ) => "The saved parser version did not match.",
+        (
+            "INVENTORY_EVIDENCE",
+            "Semantic review must refer to distinct pending parser lines."
+            | "Parser line range start must not exceed end."
+            | "Each parser review group must select at least one flagged line."
+            | "Provide at least one parser review group."
+            | "This parser snapshot has no flagged lines requiring semantic review.",
+        ) => "The parser line review selection is invalid.",
+        (
+            "INVENTORY_EVIDENCE",
+            "Parser line page limit must be between 1 and 100."
+            | "Parser context_lines must be between 0 and 5."
+            | "only_unreviewed requires source_id.",
+        ) => "The parser line inspection request is invalid.",
+        (
+            "INVENTORY_EVIDENCE",
+            "Bind this source to an exact parser snapshot with bind-parser before reviewing parser lines."
+            | "This source's parser binding is suspended; restore the exact snapshot or rebind with bind-parser before reviewing lines."
+            | "This source is marked parser-not-applicable; bind an exact parser snapshot before reviewing parser lines."
+            | "Source is bound to a different parser snapshot; pass the exact bound parser_id and parser_sha256.",
+        ) => "The source does not have a matching active parser binding.",
         (
             "INVENTORY_EVIDENCE",
             "Inventory work changed; inspect its current revision before acknowledging.",
@@ -601,11 +646,21 @@ pub(crate) fn read_with_pack_reload<S, P>(
     mut prepare: impl FnMut(&[u8]) -> Result<S, Diagnostic>,
     mut read_packs: impl FnMut(&S) -> Result<P, Diagnostic>,
 ) -> Result<(S, P), Diagnostic> {
+    read_consistent(path, |bytes| {
+        let state = prepare(bytes)?;
+        let packs = read_packs(&state)?;
+        Ok((state, packs))
+    })
+}
+
+pub(crate) fn read_consistent<T>(
+    path: &Path,
+    mut read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
     let mut bytes = storage::read_bytes(path, MAX_STATE_BYTES)?;
     for retries in 0..=3 {
-        let state = prepare(&bytes)?;
-        match read_packs(&state) {
-            Ok(packs) => return Ok((state, packs)),
+        match read(&bytes) {
+            Ok(result) => return Ok(result),
             Err(error) => {
                 if retries == 3 {
                     return Err(error);
@@ -647,7 +702,16 @@ fn read_status(
     Ok((state, report))
 }
 
-fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
+fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
+    native_scout::validate_snapshots(state)?;
+    native::verify(state)
+}
+
+fn load_packs<T>(
+    state: &InventoryState,
+    read: impl Fn(&Path) -> Result<T, Diagnostic>,
+) -> Result<Vec<T>, Diagnostic> {
+    verify_native_snapshots(state)?;
     state
         .packs
         .iter()
@@ -657,10 +721,15 @@ fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
             if !crate::setup_cli::private_input_exists(path)? {
                 return Err(fail("Retained inventory snapshot does not exist."));
             }
-            storage::read_pack(path)
+            read(path)
         })
         .collect()
 }
+
+fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
+    load_packs(state, storage::read_pack)
+}
+
 fn protect_state(path: &Path) -> Result<(), Diagnostic> {
     let parent = path
         .parent()
@@ -846,6 +915,13 @@ fn promote_discovery(
         diagnostic.code = "DISCOVERY_SUPERSEDED".into();
         return Ok(Some(diagnostic));
     }
+    let measurements = if run.mode == DiscoveryMode::Full {
+        let (relay, report) = mcp::inspect_completed_report(Path::new(&run.state_path))?;
+        verify_run_reference(state, run, &relay)?;
+        Some(report)
+    } else {
+        None
+    };
     let reference = PackReference {
         pruned_at: None,
         cleanup_pending: false,
@@ -855,6 +931,9 @@ fn promote_discovery(
         imported_at: now.into(),
         discovery_run: Some(run.state_path.clone()),
     };
+    if let Some(report) = measurements {
+        state.discovery_runs[run_index].record_field_measurements(&report)?;
+    }
     state.active_pack = Some(reference.clone());
     state.packs.push(reference);
     Ok(None)
@@ -972,6 +1051,9 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
     if let Some(count) = status.suspended_parser_exclusions {
         writeln!(out, "Suspended parser exclusions: {count}").map_err(|_| fail(OUTPUT_FAILED))?;
     }
+    for line in inventory::render_overall_field_coverage(&status.field_coverage) {
+        writeln!(out, "{line}").map_err(|_| fail(OUTPUT_FAILED))?;
+    }
     for source in &status.sources {
         let selectors = [
             source
@@ -1006,13 +1088,12 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
         }
         writeln!(
             out,
-            "{} [{selectors}]: {}; parser {}; measurements {}; observed {} / {} fields{restrictions}",
+            "{} [{selectors}]: {}; parser {}; measurements {}; {}{restrictions}",
             source.source_id,
             source.status,
             source.parser,
             source.measurements,
-            source.fields.iter().filter(|f| f.observed).count(),
-            source.fields.len()
+            inventory::render_source_field_coverage(&source.field_coverage),
         )
         .map_err(|_| fail(OUTPUT_FAILED))?;
         if let Some(quiet) = &source.quiet {
@@ -1169,20 +1250,64 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     if !args.brief {
         note_status_row_limit(&state, &mut report);
     }
+    let guard_health = args
+        .guard_events
+        .as_deref()
+        .map(|events_path| {
+            crate::capture_cli::health::inspect_for_status(
+                events_path,
+                args.guard_client,
+                args.guard_server.as_deref(),
+                Some(&path),
+            )
+        })
+        .transpose()?;
+    let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
     if args.json {
         if args.brief {
-            read_output(output_brief(status_brief(
-                &state,
-                &report,
-                session_id.as_deref(),
-            )))?;
+            let mut brief = status_brief(&state, &report, session_id.as_deref());
+            if let Some(capture) = crate::capture_cli::feedback::status_brief_json(&capture_status)
+            {
+                brief["capture"] = capture;
+            }
+            if let Some(guard) = &guard_health {
+                brief["guard_health"] = guard.brief_value();
+            }
+            read_output(output_brief(brief))?;
         } else if args.summary {
-            read_output(output(&inventory::summary(&report)))?;
+            let mut value = serde_json::to_value(inventory::summary(&report))
+                .map_err(|_| fail(READ_OUTPUT_FAILED))?;
+            value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
+            if let Some(guard) = &guard_health {
+                value["guard_health"] = json!(guard);
+            }
+            read_output(output(&value))?;
         } else {
-            read_output(output(&report))?;
+            let mut value = serde_json::to_value(&report).map_err(|_| fail(READ_OUTPUT_FAILED))?;
+            value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
+            if let Some(guard) = &guard_health {
+                value["guard_health"] = json!(guard);
+            }
+            read_output(output(&value))?;
         }
     } else {
         read_output(render(&report))?;
+        {
+            let mut out = io::stdout().lock();
+            read_output(
+                crate::capture_cli::feedback::render_text(&mut out, &capture_status)
+                    .and_then(|()| out.flush())
+                    .map_err(|_| fail(READ_OUTPUT_FAILED)),
+            )?;
+        }
+        if let Some(guard) = &guard_health {
+            let mut out = io::stdout().lock();
+            read_output(
+                crate::capture_cli::health::render_status_section(&mut out, guard)
+                    .and_then(|()| out.flush())
+                    .map_err(|_| fail(READ_OUTPUT_FAILED)),
+            )?;
+        }
     }
     Ok(0)
 }
@@ -1195,16 +1320,35 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             note_status_row_limit(&state, &mut report);
         }
         if args.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
             if args.json {
                 if args.brief {
-                    read_output(output_brief(status_brief(&state, &report, None)))?;
+                    let mut brief = status_brief(&state, &report, None);
+                    if let Some(capture) =
+                        crate::capture_cli::feedback::status_brief_json(&capture_status)
+                    {
+                        brief["capture"] = capture;
+                    }
+                    read_output(output_brief(brief))?;
                 } else if args.summary {
-                    read_output(output(&inventory::summary(&report)))?;
+                    let mut value = serde_json::to_value(inventory::summary(&report))
+                        .map_err(|_| fail(READ_OUTPUT_FAILED))?;
+                    value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
+                    read_output(output(&value))?;
                 } else {
-                    read_output(output(&report))?;
+                    let mut value =
+                        serde_json::to_value(&report).map_err(|_| fail(READ_OUTPUT_FAILED))?;
+                    value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
+                    read_output(output(&value))?;
                 }
             } else {
                 read_output(render(&report))?;
+                let mut out = io::stdout().lock();
+                read_output(
+                    crate::capture_cli::feedback::render_text(&mut out, &capture_status)
+                        .and_then(|()| out.flush())
+                        .map_err(|_| fail(READ_OUTPUT_FAILED)),
+                )?;
             }
             return Ok(0);
         }
@@ -1229,6 +1373,72 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     };
     if request.schema_version != 1 {
         return Err(fail("Unsupported inventory request version."));
+    }
+    if let InventoryAction::PrepareNativeResidual {
+        source_id,
+        start,
+        end,
+        max_fields,
+        max_queries,
+        max_seconds,
+    } = request.action
+    {
+        if !args.json || args.brief {
+            return Err(fail(
+                "Use --json without --brief for the complete native request.",
+            ));
+        }
+        let (state, status) = read_status(&path, false)?;
+        let mut follow_up = state.next_residual_discovery_request(
+            &status,
+            start,
+            end,
+            &[source_id],
+            max_fields,
+            max_queries,
+            max_seconds,
+        )?;
+        if let Some(request) = &mut follow_up {
+            // Only the requested fields are needed. Repeating a wide listing can fail
+            // before the first population query.
+            request.partial_listing = true;
+            discovery::validate_request(request)?;
+            let now = discovery::timestamp();
+            discovery::admit(request, None, &now)?;
+            check_retained_searches(&state, Some(request), None, &now)?;
+            if state.refresh_blocked() || state.capability_blocked() {
+                return Err(fail(
+                    "Resolve outstanding inventory searches before preparing discovery.",
+                ));
+            }
+        }
+        output(&json!({"schema_version":1, "action":{
+            "request":follow_up, "executes_searches":false, "authorization_required":follow_up.is_some()
+        }}))?;
+        return Ok(0);
+    }
+    if let InventoryAction::InspectParserLines {
+        parser_id,
+        parser_sha256,
+        source_id,
+        offset,
+        limit,
+        context_lines,
+        only_unreviewed,
+    } = request.action
+    {
+        return parsers::inspect_lines(
+            &path,
+            &parser_id,
+            &parser_sha256,
+            source_id.as_deref(),
+            offset,
+            limit,
+            context_lines,
+            only_unreviewed,
+            args.json,
+            args.brief,
+        );
     }
     if let InventoryAction::NextProbe { run_index, answer } = request.action {
         let mut action = next_probe(&path, run_index, answer, args.brief)?;
@@ -1776,7 +1986,7 @@ pub(crate) fn answer_outstanding_probe(
         probe_id: probe_id.clone(),
         result_file: save()?,
     };
-    apply_locked(
+    apply_locked_options(
         path,
         InventoryAction::DiscoveryStep {
             run_index: Some(index),
@@ -1784,6 +1994,8 @@ pub(crate) fn answer_outstanding_probe(
         },
         MAX_STATE_BYTES,
         &writer,
+        false,
+        false,
     )?;
     let run = inspect_next_probe_run(path, Some(index), &writer)?;
     Ok(Some(
@@ -2145,9 +2357,7 @@ fn upgrade_state(state: &mut InventoryState) {
 }
 
 fn state_fingerprint(state: &InventoryState) -> Result<String, Diagnostic> {
-    serde_json::to_vec(state)
-        .map(|bytes| cqlmatic::sha256_hex(&bytes))
-        .map_err(|_| fail("Cannot serialize inventory state."))
+    cqlmatic::environment::json_sha256(state).map_err(|_| fail("Cannot serialize inventory state."))
 }
 
 pub(crate) fn apply_and_store(
@@ -2155,6 +2365,18 @@ pub(crate) fn apply_and_store(
     action: InventoryAction,
 ) -> Result<(InventoryStatus, Value), Diagnostic> {
     apply_and_store_with_work_budget(path, action, MAX_STATE_BYTES)
+}
+
+/// Applies a capture hook action without building a discarded status report or rewriting an
+/// unchanged inventory state.
+pub(crate) fn apply_and_store_capture(
+    path: &Path,
+    action: InventoryAction,
+) -> Result<Value, Diagnostic> {
+    let writer = inventory_writer(path)?;
+    let (_, extra, _) =
+        apply_locked_with_capture(path, action, MAX_STATE_BYTES, &writer, false, false, true)?;
+    Ok(extra)
 }
 
 fn apply_and_store_with_work_budget(
@@ -2365,11 +2587,18 @@ fn recorded_inventory_paths(state: &InventoryState) -> impl Iterator<Item = &Pat
         .iter()
         .chain(state.active_pack.iter())
         .map(|pack| Path::new(&pack.path))
+        .chain(state.native_runs.iter().map(|run| Path::new(&run.path)))
         .chain(
             state.discovery_runs.iter().flat_map(|run| {
                 [&run.pack_path, &run.receipt_path, &run.state_path].map(Path::new)
             }),
         )
+        .chain(state.scouting.iter().filter_map(|scout| {
+            scout
+                .native_proof
+                .as_ref()
+                .map(|proof| Path::new(&proof.path))
+        }))
 }
 
 fn managed_prune_directory(
@@ -2552,6 +2781,14 @@ fn prune_siblings(owner: &Path, fold_case: bool) -> Result<PruneSiblings, Diagno
                                 [&run.pack_path, &run.receipt_path, &run.state_path].map(Path::new)
                             }),
                     );
+                let live = live
+                    .chain(state.native_runs.iter().map(|run| Path::new(&run.path)))
+                    .chain(state.scouting.iter().filter_map(|scout| {
+                        scout
+                            .native_proof
+                            .as_ref()
+                            .map(|proof| Path::new(&proof.path))
+                    }));
                 siblings
                     .directories
                     .extend(live.filter_map(|path| normalized_directory(path, fold_case)));
@@ -2716,6 +2953,7 @@ struct PruneInventory<'a> {
 
 impl<'a> PruneInventory<'a> {
     fn new(state: &'a InventoryState, path: &'a Path, now: &'a str) -> Result<Self, Diagnostic> {
+        verify_native_snapshots(state)?;
         let owner = storage::path_identity(path)?;
         let fold_case = owner.parent().is_some_and(directory_is_case_insensitive);
         let siblings = prune_siblings(&owner, fold_case)?;
@@ -3319,6 +3557,20 @@ fn prune_inventory(
         if marked > 0 {
             upgrade_state(&mut state);
             for unit in units.iter().filter(|unit| !unit.pending) {
+                // Older relays depend on their original snapshot for field attribution.
+                // Save the verified names in the same commit that authorizes deletion.
+                if let PruneEntry::Run(index) = unit.entry
+                    && unit.reference.is_some()
+                    && let run = &state.discovery_runs[index]
+                    && run.mode == DiscoveryMode::Full
+                    && run.status == "complete"
+                    && run.measured_fields.is_empty()
+                {
+                    let (relay, report) =
+                        mcp::inspect_completed_report(Path::new(&run.state_path))?;
+                    verify_run_reference(&state, run, &relay)?;
+                    state.discovery_runs[index].record_field_measurements(&report)?;
+                }
                 unit.update_markers(&mut state, &now, true);
             }
             commit_prune_state(writer, &mut state, &now)?;
@@ -3414,17 +3666,6 @@ fn inventory_writer(path: &Path) -> Result<storage::Writer, Diagnostic> {
     Ok(writer)
 }
 
-fn apply_locked(
-    path: &Path,
-    action: InventoryAction,
-    work_budget: u64,
-    writer: &storage::Writer,
-) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
-    let (report, extra, state) =
-        apply_locked_options(path, action, work_budget, writer, true, true)?;
-    Ok((report.expect("apply_locked requests report"), extra, state))
-}
-
 fn apply_locked_options(
     path: &Path,
     action: InventoryAction,
@@ -3432,6 +3673,26 @@ fn apply_locked_options(
     writer: &storage::Writer,
     include_quiet_census: bool,
     need_report: bool,
+) -> Result<(Option<InventoryStatus>, Value, InventoryState), Diagnostic> {
+    apply_locked_with_capture(
+        path,
+        action,
+        work_budget,
+        writer,
+        include_quiet_census,
+        need_report,
+        false,
+    )
+}
+
+fn apply_locked_with_capture(
+    path: &Path,
+    action: InventoryAction,
+    work_budget: u64,
+    writer: &storage::Writer,
+    include_quiet_census: bool,
+    need_report: bool,
+    capture_mode: bool,
 ) -> Result<(Option<InventoryStatus>, Value, InventoryState), Diagnostic> {
     if let InventoryAction::Batch { actions } = action {
         let (report, extra, state) =
@@ -3465,6 +3726,7 @@ fn apply_locked_options(
             | InventoryAction::PrepareDiscovery { .. }
             | InventoryAction::PrepareRefresh { .. }
             | InventoryAction::PrepareScout { .. }
+            | InventoryAction::PrepareNativeScout { .. }
             | InventoryAction::DispatchDiscovery { .. }
             | InventoryAction::ResumeDiscovery { .. } => state.discovery_runs.len(),
             _ => 0,
@@ -3652,7 +3914,14 @@ fn apply_locked_options(
             }
         }
         let importing_pack = matches!(&action, InventoryAction::ImportPack { .. });
-        if !importing_pack {
+        let capture_light = capture_mode
+            && !need_report
+            && matches!(
+                &action,
+                InventoryAction::RecordInventoryHints { .. }
+                    | InventoryAction::ImportQueryObservations { .. }
+            );
+        if !importing_pack && !capture_light {
             upgrade_state(&mut state);
         }
         let resolve_work = matches!(
@@ -3660,6 +3929,7 @@ fn apply_locked_options(
             InventoryAction::ConfirmTarget { .. }
                 | InventoryAction::ReviewSource { .. }
                 | InventoryAction::BindParser { .. }
+                | InventoryAction::ReviewParserLines { .. }
                 | InventoryAction::ParserNotApplicable { .. }
                 | InventoryAction::ImportParsers { .. }
                 | InventoryAction::FetchParsers { .. }
@@ -3700,7 +3970,8 @@ fn apply_locked_options(
                 &relay_guards,
             )?
         };
-        if importing_pack && extra["pack_updated"] == true {
+        if importing_pack && (extra["pack_updated"] == true || extra["native_proof_added"] == true)
+        {
             upgrade_state(&mut state);
         }
         if let Some(index) = selected_run {
@@ -3716,6 +3987,25 @@ fn apply_locked_options(
                     extra["quiet_source_count"] = json!(count);
                 }
             }
+        }
+        if capture_light {
+            let unchanged = match &before {
+                Some(before) => *before == state_fingerprint(&state)?,
+                None => false,
+            };
+            if !notices.is_empty() {
+                extra["notices"] = json!(notices);
+            }
+            if unchanged {
+                return Ok((None, extra, state));
+            }
+            upgrade_state(&mut state);
+            state.validate()?;
+            state.updated_at = now;
+            let bytes = serde_json::to_vec_pretty(&state)
+                .map_err(|_| fail("Cannot serialize inventory state."))?;
+            writer.commit_bytes(&bytes, MAX_STATE_BYTES)?;
+            return Ok((None, extra, state));
         }
         state.validate()?;
         let loaded = packs(&state)?;
@@ -3861,6 +4151,197 @@ fn batch_shape(actions: &[BatchAction]) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+fn packs_verified(state: &InventoryState) -> Result<Vec<VerifiedPack>, Diagnostic> {
+    load_packs(state, |path| {
+        let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
+        let pack: Pack = serde_json::from_slice(&data)
+            .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
+        VerifiedPack::new(pack)
+    })
+}
+
+fn live_status_verified(
+    state: &InventoryState,
+    indexed_packs: &IndexedPacks,
+    validated: &mut ValidatedParsers<'_>,
+    now: &str,
+    include_quiet_census: bool,
+) -> Result<InventoryStatus, Diagnostic> {
+    let mut report = inventory::assess_at_verified(
+        state,
+        indexed_packs,
+        validated,
+        now,
+        include_quiet_census,
+        None,
+    )?;
+    inventory::advise(state, &mut report, retained_blocker(state, now));
+    Ok(report)
+}
+
+fn serialize_state_bounded(state: &InventoryState, limit: u64) -> Result<Vec<u8>, Diagnostic> {
+    struct BoundedVec {
+        buf: Vec<u8>,
+        max_len: usize,
+        overflowed: bool,
+    }
+    impl Write for BoundedVec {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.buf.len().saturating_add(data.len()) > self.max_len {
+                self.overflowed = true;
+                return Err(io::Error::other("state byte budget exceeded"));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = BoundedVec {
+        buf: Vec::new(),
+        // commit_bytes writes one trailing newline and checks `bytes.len() + 1 <= limit`.
+        max_len: usize::try_from(limit.saturating_sub(1)).unwrap_or(usize::MAX),
+        overflowed: false,
+    };
+    match serde_json::to_writer_pretty(&mut out, state) {
+        Ok(()) => Ok(out.buf),
+        Err(_) if out.overflowed => Err(Diagnostic::error(
+            "LOCAL_SIZE",
+            "State exceeds its byte budget.",
+        )),
+        Err(_) => Err(fail("Cannot serialize inventory state.")),
+    }
+}
+
+/// Applies one batch action to the private candidate and validates its affected invariants at
+/// its original index, without re-parsing immutable parser snapshots on every item.
+fn apply_batch_item(
+    path: &Path,
+    state: &mut InventoryState,
+    action: BatchAction,
+    now: &str,
+    writer: &storage::Writer,
+    validated_parsers: &mut ValidatedParsers<'_>,
+) -> Result<(), Diagnostic> {
+    match action {
+        BatchAction::ReviewSource {
+            source_id,
+            purpose,
+            data_model,
+            reviewed_at,
+            evidence,
+        } => {
+            let source = state.source_mut(&source_id)?;
+            source.review = Some(SourceReview {
+                purpose,
+                data_model,
+                reviewed_at,
+                evidence,
+            });
+            validate_source_review(source.review.as_ref().expect("review just assigned"))?;
+            Ok(())
+        }
+        BatchAction::BindParser {
+            source_id,
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            evidence,
+            semantics,
+            semantic_groups,
+        } => {
+            // The batch already mutates a private candidate, so validate and apply directly
+            // without cloning the full inventory state on every binding item.
+            let parser = state.parser_version(&parser_id, &parser_sha256)?;
+            let expanded = inventory::expand_review_groups(parser, semantics, &semantic_groups)?;
+            let binding = ParserBinding::Parser {
+                parser_id: parser_id.clone(),
+                parser_sha256,
+                reviewed_at,
+                evidence,
+                semantics: expanded,
+            };
+            state.validate_binding(&binding)?;
+            state.remove_parser_exclusion(&parser_id);
+            state.set_binding(&source_id, binding)?;
+            Ok(())
+        }
+        BatchAction::ParserNotApplicable { .. } | BatchAction::Reconcile { .. } => {
+            apply(path, state, action.into(), now, None, writer, &[])?;
+            Ok(())
+        }
+        BatchAction::ExcludeParser {
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            reason,
+        } => {
+            apply(
+                path,
+                state,
+                InventoryAction::ExcludeParser {
+                    parser_id,
+                    parser_sha256,
+                    reviewed_at: reviewed_at.clone(),
+                    reason: reason.clone(),
+                },
+                now,
+                None,
+                writer,
+                &[],
+            )?;
+            validate_parser_exclusion_fields(&reviewed_at, &reason)?;
+            Ok(())
+        }
+        BatchAction::ImportParsers {
+            pages,
+            details,
+            retrieved_at,
+        } => {
+            if pages.len() > 100 || details.len() > 10_000 {
+                return Err(fail(
+                    "Saved parser import exceeds 100 pages / 10000 parser details.",
+                ));
+            }
+            let mut captured_pages = Vec::with_capacity(pages.len());
+            let mut captured_details = Vec::with_capacity(details.len());
+            for page in pages {
+                distinct_from_state(path, Path::new(&page.result_file))?;
+                let raw = storage::read_bytes(
+                    Path::new(&page.result_file),
+                    mcp::MAX_RESULT_BYTES as u64,
+                )?;
+                captured_pages.push(ParserPage {
+                    offset: page.offset,
+                    limit: page.limit,
+                    snapshot: RawSnapshot::new(&raw, &retrieved_at)?,
+                });
+            }
+            for detail in details {
+                distinct_from_state(path, Path::new(&detail.result_file))?;
+                let raw = storage::read_bytes(
+                    Path::new(&detail.result_file),
+                    mcp::MAX_RESULT_BYTES as u64,
+                )?;
+                captured_details.push(parse_parser_raw(&detail.parser_id, &raw, &retrieved_at)?);
+            }
+            state.import_parser_inventory_cached(
+                captured_pages,
+                captured_details,
+                validated_parsers,
+            )?;
+            Ok(())
+        }
+        #[allow(unreachable_patterns)]
+        other => {
+            apply(path, state, other.into(), now, None, writer, &[])?;
+            state.validate_using_parser_cache(validated_parsers)?;
+            Ok(())
+        }
+    }
+}
+
 /// Applies the items in order to one private candidate, each with the checks its single action
 /// makes, then resolves pending work, reconciles, assesses and writes once. A failed batch
 /// leaves the saved inventory as it was, and its status describes what is saved.
@@ -3871,17 +4352,41 @@ fn apply_batch_locked(
     writer: &storage::Writer,
     include_quiet_census: bool,
 ) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
-    let stored = load_existing(path)?;
-    let before = stored.as_ref().map(state_fingerprint).transpose()?;
+    apply_batch_locked_with_limit(
+        path,
+        actions,
+        work_budget,
+        writer,
+        include_quiet_census,
+        MAX_STATE_BYTES,
+    )
+}
+
+fn apply_batch_locked_with_limit(
+    path: &Path,
+    actions: Vec<BatchAction>,
+    work_budget: u64,
+    writer: &storage::Writer,
+    include_quiet_census: bool,
+    state_byte_limit: u64,
+) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
+    let stored = if crate::setup_cli::private_input_exists(path)? {
+        Some(read_json::<InventoryState>(path)?)
+    } else {
+        None
+    };
     let now = discovery::timestamp();
+    let had_stored = stored.is_some();
     let saved = match stored {
         Some(state) => state,
         None => InventoryState::new(&now)?,
     };
+    // Validate the saved state and immutable parser snapshots once for the whole locked batch.
+    let mut saved_parsers = saved.validate_and_cache_parsers()?;
     // These actions change no retained pack, discovery run or pending work item, so the
-    // packs are read once for the whole batch, and the completed-run evidence once after
-    // every item has applied.
-    let loaded = packs(&saved)?;
+    // packs are read and validated once for the whole batch, and the completed-run evidence
+    // once after every item has applied.
+    let verified_packs = packs_verified(&saved)?;
     let resolve_work = actions
         .iter()
         .any(|action| !matches!(action, BatchAction::ExcludeParser { .. }));
@@ -3892,16 +4397,30 @@ fn apply_batch_locked(
     let count = actions.len();
     let mut state = saved.clone();
     upgrade_state(&mut state);
+    let mut candidate_parsers = saved_parsers.clone();
     let failed = actions.into_iter().enumerate().find_map(|(index, action)| {
-        apply(path, &mut state, action.into(), &now, None, writer, &[])
-            .and_then(|_| state.validate())
-            .err()
-            .map(|diagnostic| (index, diagnostic))
+        apply_batch_item(
+            path,
+            &mut state,
+            action,
+            &now,
+            writer,
+            &mut candidate_parsers,
+        )
+        .err()
+        .map(|diagnostic| (index, diagnostic))
     });
-    let rolled_back = |item: Option<(usize, Diagnostic)>,
-                       diagnostic: Option<Diagnostic>|
+    let mut rolled_back = |item: Option<(usize, Diagnostic)>,
+                           diagnostic: Option<Diagnostic>|
      -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
-        let report = live_status_options(&saved, &loaded, &now, include_quiet_census)?;
+        let indexed = IndexedPacks::build(&saved, &verified_packs)?;
+        let report = live_status_verified(
+            &saved,
+            &indexed,
+            &mut saved_parsers,
+            &now,
+            include_quiet_census,
+        )?;
         Ok((
             report,
             batch_reply("rolled-back", count, item, diagnostic),
@@ -3911,8 +4430,13 @@ fn apply_batch_locked(
     if failed.is_some() {
         return rolled_back(failed, None);
     }
+    let has_pending_work = resolve_work
+        && state
+            .pending_inventory
+            .iter()
+            .any(|w| w.resolution.is_none());
     // The evidence locks are held through the write.
-    let (evidence, _evidence_guards, evidence_limited) = if resolve_work {
+    let (evidence, _evidence_guards, evidence_limited) = if has_pending_work {
         match inventory_run_evidence(&state, work_budget, &[]) {
             Ok(evidence) => evidence,
             Err(diagnostic) => return rolled_back(None, Some(diagnostic)),
@@ -3921,33 +4445,73 @@ fn apply_batch_locked(
         (vec![], vec![], false)
     };
     let settled = (|| -> Result<(InventoryStatus, Option<Vec<u8>>), Diagnostic> {
-        let mut report = inventory::assess_at_options(
-            &state,
-            &loaded,
-            &now,
-            include_quiet_census && !resolve_work,
-        )?;
-        if resolve_work {
-            state.resolve_inventoried_work_with_evidence(&report, &evidence)?;
+        state.validate_using_parser_cache(&mut candidate_parsers)?;
+        let indexed = IndexedPacks::build(&state, &verified_packs)?;
+        let mut known_digest = None;
+        let mut report = if has_pending_work {
+            let initial = inventory::assess_at_verified(
+                &state,
+                &indexed,
+                &mut candidate_parsers,
+                &now,
+                false,
+                None,
+            )?;
+            let resolved = state.resolve_inventoried_work_with_evidence_cached(
+                &initial,
+                &evidence,
+                &mut candidate_parsers,
+            )?;
             if let Some(reviewed_at) = reconcile_at {
-                state.reconciled_evidence_sha256 = Some(state.evidence_digest()?);
+                let digest = state.evidence_digest()?;
+                state.reconciled_evidence_sha256 = Some(digest.clone());
                 state.reconciled_at = Some(reviewed_at);
+                known_digest = Some(digest);
             }
-            report = inventory::assess_at_options(&state, &loaded, &now, include_quiet_census)?;
-        }
+            if resolved || known_digest.is_some() {
+                state.validate_using_parser_cache(&mut candidate_parsers)?;
+            }
+            if resolved || known_digest.is_some() || include_quiet_census {
+                inventory::assess_at_verified(
+                    &state,
+                    &indexed,
+                    &mut candidate_parsers,
+                    &now,
+                    include_quiet_census,
+                    known_digest.as_deref(),
+                )?
+            } else {
+                initial
+            }
+        } else {
+            if let Some(reviewed_at) = reconcile_at {
+                let digest = state.evidence_digest()?;
+                state.reconciled_evidence_sha256 = Some(digest.clone());
+                state.reconciled_at = Some(reviewed_at);
+                known_digest = Some(digest);
+                state.validate_using_parser_cache(&mut candidate_parsers)?;
+            }
+            inventory::assess_at_verified(
+                &state,
+                &indexed,
+                &mut candidate_parsers,
+                &now,
+                include_quiet_census,
+                known_digest.as_deref(),
+            )?
+        };
         inventory::advise(&state, &mut report, retained_blocker(&state, &now));
-        let unchanged = match &before {
-            Some(before) => *before == state_fingerprint(&state)?,
-            None => false,
+        let unchanged = if had_stored {
+            !batch_state_definitely_changed(&saved, &state)
+                && state_fingerprint(&saved)? == state_fingerprint(&state)?
+        } else {
+            false
         };
         let bytes = if unchanged {
             None
         } else {
             state.updated_at = now.clone();
-            Some(
-                serde_json::to_vec_pretty(&state)
-                    .map_err(|_| fail("Cannot serialize inventory state."))?,
-            )
+            Some(serialize_state_bounded(&state, state_byte_limit)?)
         };
         Ok((report, bytes))
     })();
@@ -3957,7 +4521,7 @@ fn apply_batch_locked(
     };
     let written = match &bytes {
         None => writer.confirm_parent_durable(),
-        Some(bytes) => writer.commit_bytes(bytes, MAX_STATE_BYTES),
+        Some(bytes) => writer.commit_bytes(bytes, state_byte_limit),
     };
     let mut action = match written {
         Ok(()) => batch_reply(
@@ -4292,7 +4856,13 @@ fn action_brief(action: &Value) -> Value {
     }
     // An execution descriptor never enters a brief; say where the full one is.
     if action.get("arguments").is_some() && action.get("search_budget").is_some() {
-        compact["next_action"] = json!(SCOUT_BRIEF_POINTER);
+        compact["next_action"] = if action["mode"] == "native-scout" {
+            json!(
+                "This brief omits the native scout request and budget. Send the same prepare-native-scout request with --json and without --brief to read them; preparing again runs no search."
+            )
+        } else {
+            json!(SCOUT_BRIEF_POINTER)
+        };
     }
     if action["mode"] == RETAINED_SCOUT_MODE {
         let captured = &action["captured"];
@@ -4326,10 +4896,17 @@ fn action_brief(action: &Value) -> Value {
         "inventory_work_evidence_limited",
         "run_index",
         "quiet_source_count",
+        "total_flagged",
+        "reviewed_count",
+        "uncovered_count",
+        "added_lines",
     ] {
         if let Some(value) = action.get(key).filter(|v| v.is_boolean() || v.is_u64()) {
             compact[key] = value.clone();
         }
+    }
+    if let Some(status @ ("review" | "done")) = action["parser_status"].as_str() {
+        compact["parser_status"] = json!(status);
     }
     if let Some(phase) = action["phase"].as_str().filter(|phase| {
         matches!(
@@ -4663,13 +5240,9 @@ fn import_query_observations(
     // The bound spelling is part of retained observation audit paths.
     let environment = target.environment.clone();
     let source_id = discovery::source_id(&source);
-    if !state
-        .sources
-        .iter()
-        .any(|s| s.id == source_id && s.expected && s.selectors == source)
-    {
+    if !state.allows_observation_scope(&source) {
         return Err(fail(
-            "Query observations require an exact confirmed expected source.",
+            "Query observations require an exact confirmed expected source or a repository covering one.",
         ));
     }
     let parent = path
@@ -5319,8 +5892,6 @@ fn preflight_prepare_discovery(
             prior: None,
         }));
     };
-    let created = environment::parse_time(&prior.created_at)?;
-
     let mut retained = BTreeMap::new();
     for record in &prior.data.sources {
         let source = environment::source(record)?;
@@ -5371,24 +5942,47 @@ fn preflight_prepare_discovery(
         )));
     }
 
-    if environment::parse_time(&request.start)? <= created {
-        let blocked: Vec<_> = selected
-            .iter()
-            .filter(|(_, record)| {
-                record.inventory_status == "stale"
-                    || environment::linked_stale(&prior, &record.provenance_ids)
-                    || (record.evidence.as_ref().and_then(|e| e.observed) == Some(false)
-                        && environment::source_measurement(&prior, record).is_none())
-            })
-            .map(|(id, record)| format!("source {id:?}, retained record {:?}", record.id))
-            .collect();
-        if !blocked.is_empty() {
-            return Err(fail(&format!(
-                "{STALE_SOURCE_PREFIX} {}. Use a window starting strictly after {}.",
-                blocked.join("; "),
-                prior.created_at
-            )));
+    let request_start = environment::parse_time(&request.start)?;
+    let request_end = environment::parse_time(&request.end)?;
+    let now_ts = environment::parse_time(now)?;
+    let mut blocked = Vec::new();
+    let mut latest_boundary: Option<(time::OffsetDateTime, String)> = None;
+    for (id, record) in &selected {
+        if !environment::source_requires_boundary(&prior, record) {
+            continue;
         }
+        let (boundary_ts, boundary_str) = environment::source_evidence_boundary(&prior, record)?;
+        if request_start <= boundary_ts {
+            blocked.push(format!(
+                "source {id:?}, retained record {:?} (boundary {boundary_str})",
+                record.id
+            ));
+            if latest_boundary
+                .as_ref()
+                .is_none_or(|(current, _)| boundary_ts > *current)
+            {
+                latest_boundary = Some((boundary_ts, boundary_str));
+            }
+        }
+    }
+    if let Some((boundary_ts, boundary_str)) = latest_boundary {
+        let earliest = environment::earliest_follow_up_start(boundary_ts)?;
+        let follow_up = environment::follow_up_window(boundary_ts, request_end)?
+            .or(environment::follow_up_window(boundary_ts, now_ts)?);
+        let guidance = match follow_up {
+            Some((fu_start, fu_end)) => format!(
+                "Use a window starting strictly after {boundary_str} (for example start={fu_start}, end={fu_end}; original window {}/{} kept as context).",
+                request.start, request.end
+            ),
+            None => format!(
+                "Use a window starting strictly after {boundary_str} (earliest start {earliest}, once current time is after that; original window {}/{} kept as context).",
+                request.start, request.end
+            ),
+        };
+        return Err(fail(&format!(
+            "{STALE_SOURCE_PREFIX} {}. {guidance}",
+            blocked.join("; "),
+        )));
     }
     Ok(Some(PreparedDiscovery {
         request,
@@ -5434,6 +6028,7 @@ fn prepare_discovery(
         status: output.status.into(),
         mode: state.discovery_mode,
         quick_depth: state.quick_depth,
+        measured_fields: Default::default(),
         quiet_source_ids: output.quiet_source_ids.clone().unwrap_or_default(),
     });
     let index = state.discovery_runs.len() - 1;
@@ -5998,6 +6593,16 @@ fn apply(
             state.import_scout(arguments, &raw, &retrieved_at)?;
             Ok(Value::Null)
         }
+        InventoryAction::PrepareNativeScout {
+            environment,
+            start,
+            end,
+            max_seconds,
+            rerun,
+        } => native_scout::prepare(state, environment, start, end, max_seconds, rerun, now),
+        InventoryAction::ImportNativeScout { proof_file } => {
+            native_scout::adopt(path, state, Path::new(&proof_file))
+        }
         InventoryAction::ConfirmTarget {
             environment,
             scope,
@@ -6087,6 +6692,10 @@ fn apply(
             let outcome = fetch_parsers(&mut client, max_pages, max_parsers, max_seconds)?;
             apply_parser_fetch(state, outcome, now)
         }
+        InventoryAction::InspectParserLines { .. }
+        | InventoryAction::PrepareNativeResidual { .. } => {
+            unreachable!("handled read-only before acquiring writer lock")
+        }
         InventoryAction::BindParser {
             source_id,
             parser_id,
@@ -6094,19 +6703,33 @@ fn apply(
             reviewed_at,
             evidence,
             semantics,
-        } => {
-            let binding = ParserBinding::Parser {
-                parser_id: parser_id.clone(),
-                parser_sha256,
-                reviewed_at,
-                evidence,
-                semantics,
-            };
-            state.validate_binding(&binding)?;
-            state.remove_parser_exclusion(&parser_id);
-            state.set_binding(&source_id, binding)?;
-            Ok(Value::Null)
-        }
+            semantic_groups,
+        } => parsers::bind_parser(
+            state,
+            source_id,
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            evidence,
+            semantics,
+            semantic_groups,
+        ),
+        InventoryAction::ReviewParserLines {
+            source_id,
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            groups,
+            replace_existing,
+        } => parsers::review_lines(
+            state,
+            source_id,
+            parser_id,
+            parser_sha256,
+            reviewed_at,
+            groups,
+            replace_existing,
+        ),
         InventoryAction::ParserNotApplicable {
             source_id,
             reason,
@@ -6495,6 +7118,7 @@ fn apply(
         }
         InventoryAction::ImportPack {
             pack_file,
+            native_proof_file,
             mode,
             supersede_runs,
         } => import_pack(
@@ -6502,6 +7126,7 @@ fn apply(
             owner,
             state,
             Path::new(&pack_file),
+            native_proof_file.as_deref().map(Path::new),
             mode,
             supersede_runs,
             now,
@@ -6710,11 +7335,13 @@ fn guard_import_runs(
     Ok((blockers, guards))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_pack(
     path: &Path,
     inventory_writer: &storage::Writer,
     state: &mut InventoryState,
     pack_file: &Path,
+    native_proof_file: Option<&Path>,
     mode: ImportPackMode,
     supersede_runs: bool,
     now: &str,
@@ -6734,6 +7361,9 @@ fn import_pack(
         ));
     }
     let append = mode == ImportPackMode::Append;
+    if append && native_proof_file.is_some() {
+        return Err(fail("Native proof requires import-pack mode update."));
+    }
     if append
         && state.packs.iter().any(|entry| {
             entry.discovery_run.is_none()
@@ -6782,6 +7412,12 @@ fn import_pack(
                         .filter(|id| !run.quiet_source_ids.contains(*id))
                         .cloned()
                 })
+                .chain(
+                    state
+                        .native_runs
+                        .iter()
+                        .flat_map(|r| r.sources.keys().cloned()),
+                )
                 .collect();
             environment::import_update(previous, &pack, &measured)?
         }
@@ -6805,15 +7441,32 @@ fn import_pack(
     let changed = previous.as_ref().is_none_or(|p| cumulative.data != p.data);
     let mut reply = json!({"history":"unknown","mode":mode,"pack_updated":changed,
         "counts":result.counts,"not_applied":result.not_applied,"sources_registered":state.sources.len()});
-    if !changed {
+    let proof = native_proof_file
+        .map(|proof| native::prepare(path, state, proof, &pack, &cumulative, &mut reply))
+        .transpose()?
+        .flatten();
+    if !changed && proof.is_none() {
         if append {
             reply["already_imported"] = json!(true);
         }
         return Ok(reply);
     }
 
-    let (superseded, guards) =
-        guard_import_runs(state, inventory_writer, &mut history, now, supersede_runs)?;
+    let (superseded, guards) = guard_import_runs(
+        state,
+        inventory_writer,
+        &mut history,
+        now,
+        changed && supersede_runs,
+    )?;
+    if let Some((run, bytes)) = proof {
+        storage::Writer::acquire(Path::new(&run.path))?
+            .create_new_frozen_bytes(&bytes, MAX_STATE_BYTES)?;
+        state.native_runs.push(run);
+        if !changed {
+            return Ok(reply);
+        }
+    }
     let directory = snapshot_directory(path, state, "import", state.packs.len() + 1)?;
     let destination = directory.join("pack.json");
     let bytes = cumulative_pack_bytes(&cumulative)?;
@@ -6836,9 +7489,11 @@ fn import_pack(
     if !superseded.is_empty() {
         reply["superseded_runs"] = json!(superseded);
     }
-    reply["note"] = json!(
-        "Imported packs remain usable; their missing workflow history cannot establish full-map completion."
-    );
+    if native_proof_file.is_none() {
+        reply["note"] = json!(
+            "A pack alone has no verified discovery history. For native credit, run env discover --execute with --state and pass that checkpoint as native_proof_file in import-pack mode update."
+        );
+    }
     Ok(reply)
 }
 
@@ -7211,6 +7866,7 @@ fn bind_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
         reviewed_at,
         evidence,
         semantics,
+        semantic_groups: vec![],
     })
 }
 fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
@@ -7372,7 +8028,7 @@ fn settings_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
             let pending: Vec<_> = state
                 .pending_inventory
                 .iter()
-                .filter(|w| w.resolution.is_none())
+                .filter_map(|w| state.open_pending_work(w))
                 .collect();
             if pending.is_empty() {
                 return Err(fail("No unresolved inventory work remains."));
@@ -8219,12 +8875,9 @@ mod tests {
         );
         assert_eq!(stored.failures.len(), 0);
         assert!(!stored.refresh_blocked());
-        assert!(
-            stored
-                .pending_inventory
-                .iter()
-                .all(|work| !work.deferred && work.notified_revision == 0)
-        );
+        assert!(stored.pending_inventory.iter().all(|work| !work.deferred
+            && work.existence_confirmed_at.is_some()
+            && work.notified_revision == work.revision));
 
         let (evidence, guards, limited) =
             inventory_run_evidence(&stored, MAX_STATE_BYTES, &[]).unwrap();
@@ -8542,6 +9195,69 @@ mod tests {
             brief["action"]["notices"][0]["code"],
             "INVENTORY_WORK_EVIDENCE_LIMITED"
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn batch_exceeding_state_byte_budget_rolls_back_atomically() {
+        let directory =
+            std::env::temp_dir().join(format!("cqlmatic-batch-size-limit-{}", std::process::id()));
+        crate::setup_cli::protect_directory(&directory).unwrap();
+        let path = directory.join("state.json");
+        let environment = json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"});
+        work_action(
+            &path,
+            json!({"kind":"set-discovery-mode","mode":"full"}),
+            MAX_STATE_BYTES,
+        );
+        work_action(
+            &path,
+            json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+                "context":"Synthetic size-bound target","expected_sources":[{"type":"first"}]}),
+            MAX_STATE_BYTES,
+        );
+        let source_id = discovery::source_id(&cqlmatic::contracts::Scope {
+            type_: Some("first".into()),
+            ..Default::default()
+        });
+        let before = std::fs::read(&path).unwrap();
+        let writer = inventory_writer(&path).unwrap();
+        let actions = vec![
+            BatchAction::ReviewSource {
+                source_id: source_id.clone(),
+                purpose: "Synthetic purpose that pushes state past tight limit".into(),
+                data_model: "Synthetic records".into(),
+                reviewed_at: "2026-01-02T00:00:00Z".into(),
+                evidence: "Synthetic evidence".into(),
+            },
+            BatchAction::Reconcile {
+                reviewed_at: "2026-01-02T00:00:00Z".into(),
+            },
+        ];
+        // Limit smaller than the serialized candidate state must refuse atomically.
+        let (report, action, returned) = apply_batch_locked_with_limit(
+            &path,
+            actions,
+            MAX_STATE_BYTES,
+            &writer,
+            true,
+            before.len() as u64 + 16,
+        )
+        .unwrap();
+        assert_eq!(action["commit"], "rolled-back");
+        assert_eq!(action["diagnostic"]["code"], "LOCAL_SIZE");
+        assert_eq!(action["results"][0]["outcome"], "rolled-back");
+        assert_eq!(action["results"][1]["outcome"], "rolled-back");
+        assert!(report.sources[0].review.is_none());
+        assert!(returned.sources[0].review.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(writer);
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
