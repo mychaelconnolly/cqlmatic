@@ -376,6 +376,83 @@ fn protected_lookup_distinguishes_a_query_comment_from_an_earlier_metadata_tag()
 }
 
 #[test]
+fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credentials() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(backend.poll_count, 0);
+    assert!(backend.stops.is_empty());
+
+    // Capture the CLI's JSON, including the local lookup path, inside the test.
+    let discover = |args: &[&str], exit: i32| -> Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .current_dir(&run.directory)
+            .args(["env", "discover", "--state"])
+            .arg(&run.state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args:?}");
+        if exit == 2 {
+            assert!(output.stdout.is_empty());
+            serde_json::from_slice(&output.stderr).unwrap()
+        } else {
+            assert!(output.stderr.is_empty());
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+    };
+    let lookup = run.directory.join("lookup.json");
+    for args in [
+        &["--mcp", "--cleanup-status"][..],
+        &["--cleanup-status"],
+        &[
+            "--execute",
+            "--cleanup-status",
+            "--credentials-file",
+            "unused-creds",
+        ],
+        &["--execute", "--write-lookup", "lookup.json", "--resume"],
+        &["--execute", "--settle-cancelled", "p-1=unused.json"],
+    ] {
+        assert_eq!(discover(args, 2)["code"], "CLI_INPUT");
+    }
+    assert!(!lookup.exists());
+
+    let status = discover(&["--execute", "--cleanup-status"], 0);
+    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 1);
+    let summary = discover(&["--execute", "--write-lookup", "lookup.json"], 0);
+    assert_eq!(summary["redacted"], true);
+    assert!(Path::new(summary["lookup_file"].as_str().unwrap()) == lookup.canonicalize().unwrap());
+    assert_eq!(
+        summary["lookup_sha256"],
+        sha256_hex(&fs::read(&lookup).unwrap())
+    );
+
+    let record = binding_from_lookup(&lookup);
+    let settlement = external_cleanup_evidence(
+        &record,
+        "trace-cli-001",
+        "provider-job-cli-001",
+        &record.settlement_binding.dispatched_at,
+        &discovery::timestamp(),
+        b"synthetic-delete-204",
+    );
+    run.write_evidence("settlement.json", &settlement);
+    let settle = &["--execute", "--settle-native", "settlement.json"];
+    assert_eq!(discover(settle, 3)["status"], "paused");
+    assert_eq!(discover(settle, 2)["code"], "DISCOVERY_PHASE");
+}
+
+#[test]
 fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recovers_on_resume() {
     let _lock = SIGNAL.lock().unwrap();
     network::CANCELLED.store(false, Ordering::Relaxed);
