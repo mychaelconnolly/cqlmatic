@@ -803,6 +803,59 @@ fn matched_check_record_reports_each_accepted_field_separately_and_keeps_raw_val
 }
 
 #[test]
+fn pair_renames_do_not_credit_source_field_samples() {
+    for pipeline in [
+        "table([foo, bar, keep]) | rename([[bar, foo]])",
+        "foo=* | rename([[bar, foo]]) | table([foo, keep])",
+        "table([foo, bar, keep]) | rename(field=[[\"bar\", \"foo\"], [keep, other]])",
+        "table([foo, bar, keep]) | rename(bar, as=foo)",
+    ] {
+        let dir = Temp::new();
+        dir.confirm_with_pack();
+        let query = format!(
+            "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect requested columns\n#type=synthetic | {pipeline}"
+        );
+        let (code, initial) = dir.check_json(&query);
+        assert_eq!(code, 0, "{initial}");
+        dir.capture_silent(post_search(
+            &query,
+            rows_body(json!([{"foo": "renamed", "keep": "original", "other": "renamed"}])),
+        ));
+        let status = dir.status_json(&[]);
+        let entry = &status["capture"]["accepted_field_outcomes"][0];
+        let fields = entry["fields"].as_array().unwrap();
+        let foo = fields.iter().find(|field| field["field"] == "foo").unwrap();
+        assert_eq!(foo["status"], "indeterminate", "{pipeline}: {entry}");
+        assert_eq!(foo["reason"], "field-modified-or-aliased", "{entry}");
+        let bar = fields.iter().find(|field| field["field"] == "bar").unwrap();
+        assert_eq!(bar["status"], "indeterminate", "{entry}");
+        assert_eq!(bar["reason"], "outside-output-projection", "{entry}");
+        let keep = fields
+            .iter()
+            .find(|field| field["field"] == "keep")
+            .unwrap();
+        if pipeline.contains("[keep, other]") {
+            assert_eq!(keep["status"], "indeterminate", "{entry}");
+        } else {
+            assert_eq!(keep["status"], "populated", "{entry}");
+        }
+        let (_, check) = dir.check_json("#type=synthetic | table([foo, bar, keep])");
+        let samples = check["diagnostics"].as_array().unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && d["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Accepted field foo")
+                            && m.contains("indeterminate")
+                            && m.contains("modified"))),
+            "{check}"
+        );
+    }
+}
+
+#[test]
 fn groupby_without_check_record_and_changed_evidence_and_indeterminate_cases() {
     let dir = Temp::new();
     dir.confirm_with_pack();

@@ -29,21 +29,25 @@ impl Temp {
     }
 
     fn action(&self, action: Value) -> Value {
+        let output = self.send(action);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn send(&self, action: Value) -> std::process::Output {
         let request = self.0.join("request.json");
         fs::write(
             &request,
             serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.0.join("inventory/state.json"))
             .arg("--request")
             .arg(request)
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+            .unwrap()
     }
 
     fn status(&self) -> std::process::Output {
@@ -438,6 +442,64 @@ fn a_completed_native_census_is_adopted_offline_and_survives_scratch_removal() {
     let corrupt = dir.status();
     assert_eq!(corrupt.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("native scout snapshot digest"));
+}
+
+#[test]
+fn batch_rejects_missing_retained_native_scout_proof_atomically() {
+    assert_batch_rejects_invalid_native_scout_proof(true);
+}
+
+#[test]
+fn batch_rejects_truncated_retained_native_scout_proof_atomically() {
+    assert_batch_rejects_invalid_native_scout_proof(false);
+}
+
+fn assert_batch_rejects_invalid_native_scout_proof(missing: bool) {
+    let dir = Temp::new();
+    let request = scout_request();
+    let environment = serde_json::to_value(&request.environment).unwrap();
+    let checkpoint = native_checkpoint(&dir, request, census_rows(1));
+    dir.action(json!({"kind":"confirm-target","environment":environment,
+        "scope":"full-environment","context":"Synthetic inventory","expected_sources":[]}));
+    let imported = dir.action(json!({"kind":"import-native-scout","proof_file":checkpoint}));
+    let review = |purpose: &str| {
+        json!({"kind":"review-source",
+        "source_id":imported["status"]["sources"][0]["source_id"],
+        "purpose":purpose,"data_model":"Synthetic records",
+        "reviewed_at":"2026-01-03T00:00:00Z","evidence":"Synthetic review"})
+    };
+    let reconcile = json!({"kind":"reconcile","reviewed_at":"2026-01-03T00:00:00Z"});
+    let control = dir.action(json!({"kind":"batch","actions":[review("Control"),reconcile]}));
+    assert_eq!(control["action"]["commit"], "committed");
+    assert_eq!(control["status"]["scouting"], "done");
+    let state = dir.0.join("inventory/state.json");
+    let before = fs::read(&state).unwrap();
+    let saved: Value = serde_json::from_slice(&before).unwrap();
+    let proof = saved["scouting"][0]["native_proof"]["path"]
+        .as_str()
+        .unwrap();
+    if missing {
+        fs::remove_file(proof).unwrap();
+    } else {
+        fs::write(proof, b"{").unwrap();
+    }
+    let single = dir.send(review("Updated"));
+    let status = dir.status();
+    assert_eq!(single.status.code(), Some(2), "{single:?}");
+    assert_eq!(status.status.code(), Some(2), "{status:?}");
+    let diagnostic: Value = serde_json::from_slice(&single.stderr).unwrap();
+    let status_diagnostic: Value = serde_json::from_slice(&status.stderr).unwrap();
+    assert_eq!(diagnostic, status_diagnostic);
+    let output = dir.send(json!({"kind":"batch","actions":[review("Updated"),reconcile]}));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "batch must reject invalid retained proof"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let batch_diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(batch_diagnostic, diagnostic);
+    assert_eq!(fs::read(&state).unwrap(), before);
 }
 
 #[test]

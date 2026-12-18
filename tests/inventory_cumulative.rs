@@ -91,18 +91,21 @@ impl Workspace {
     }
 
     fn call(&self, action: Value) -> Value {
+        let output = self.send(action.clone());
+        assert!(output.status.success(), "{action}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn send(&self, action: Value) -> Output {
         let request = self.root.join("request.json");
         write_json(&request, &json!({"schema_version": 1, "action": action}));
-        let output: Output = self
-            .command()
+        self.command()
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
             .arg(&request)
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{action}: {output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+            .unwrap()
     }
 
     fn confirm_full_selected(&self) {
@@ -539,6 +542,63 @@ fn unproven_pack_with_measured_field(start_day: u32, end_day: u32, field_name: &
         },
     )
     .unwrap()
+}
+
+#[test]
+fn batch_rejects_missing_retained_native_measurement_proof_atomically() {
+    assert_batch_rejects_invalid_native_measurement_proof(true);
+}
+
+#[test]
+fn batch_rejects_truncated_retained_native_measurement_proof_atomically() {
+    assert_batch_rejects_invalid_native_measurement_proof(false);
+}
+
+fn assert_batch_rejects_invalid_native_measurement_proof(missing: bool) {
+    let ws = Workspace::new("batch-native-proof");
+    ws.confirm_full_selected();
+    let run = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+    let imported = ws.import_native(&run);
+    let review = |purpose: &str| {
+        json!({"kind":"review-source",
+        "source_id":imported["status"]["sources"][0]["source_id"],
+        "purpose":purpose,"data_model":"Synthetic records",
+        "reviewed_at":day(3),"evidence":"Synthetic review"})
+    };
+    let reconcile = json!({"kind":"reconcile","reviewed_at":day(3)});
+    let control = ws.call(json!({"kind":"batch","actions":[review("Control"),reconcile]}));
+    assert_eq!(control["action"]["commit"], "committed");
+    assert_eq!(control["status"]["sources"][0]["measurements"], "done");
+    let before = fs::read(ws.state()).unwrap();
+    let saved: Value = serde_json::from_slice(&before).unwrap();
+    let proof = saved["native_runs"][0]["path"].as_str().unwrap();
+    if missing {
+        fs::remove_file(proof).unwrap();
+    } else {
+        fs::write(proof, b"{").unwrap();
+    }
+    let single = ws.send(review("Updated"));
+    let status = ws
+        .command()
+        .args(["status", "--json", "--state"])
+        .arg(ws.state())
+        .output()
+        .unwrap();
+    assert_eq!(single.status.code(), Some(2), "{single:?}");
+    assert_eq!(status.status.code(), Some(2), "{status:?}");
+    let diagnostic: Value = serde_json::from_slice(&single.stderr).unwrap();
+    let status_diagnostic: Value = serde_json::from_slice(&status.stderr).unwrap();
+    assert_eq!(diagnostic, status_diagnostic);
+    let output = ws.send(json!({"kind":"batch","actions":[review("Updated"),reconcile]}));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "batch must reject invalid retained proof"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let batch_diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(batch_diagnostic, diagnostic);
+    assert_eq!(fs::read(ws.state()).unwrap(), before);
 }
 
 #[test]

@@ -1227,24 +1227,34 @@ fn analyze_output_projection(pipeline: &ast::Pipeline) -> ProjectionAnalysis {
                         }
                     }
                     "rename" => {
-                        if let Some(src) = resolved.arguments.get("field") {
-                            for field in direct_field_list(src) {
-                                match &mut analysis.shape {
-                                    OutputShape::RawEvents { dropped } => {
-                                        dropped.insert(field);
-                                    }
-                                    OutputShape::Projected(columns) => {
-                                        columns.remove(&field);
-                                    }
-                                    OutputShape::Opaque => {}
-                                }
-                            }
+                        let bindings = catalog::rename_bindings(&resolved.arguments);
+                        let expected = match resolved.arguments.get("field") {
+                            Some(ast::Value::Array(pairs)) => pairs.len(),
+                            _ => 1,
+                        };
+                        if bindings.is_empty()
+                            || bindings.len() != expected
+                            || bindings.iter().any(|(source, target)| {
+                                [source, target].iter().any(|field| {
+                                    field.contains('*') || plan::checked_field(field).is_err()
+                                })
+                            })
+                        {
+                            analysis.shape = OutputShape::Opaque;
+                            continue;
                         }
-                        if let Some(target) = resolved.arguments.get("as").and_then(|v| v.text()) {
-                            analysis.mutated.insert(target.to_owned());
-                            if let OutputShape::Projected(columns) = &mut analysis.shape {
-                                columns.remove(target);
+                        for (source, target) in bindings {
+                            match &mut analysis.shape {
+                                OutputShape::RawEvents { dropped } => {
+                                    dropped.insert(source.to_owned());
+                                }
+                                OutputShape::Projected(columns) => {
+                                    columns.remove(source);
+                                    columns.remove(target);
+                                }
+                                OutputShape::Opaque => {}
                             }
+                            analysis.mutated.insert(target.to_owned());
                         }
                     }
                     "drop" => {
@@ -2341,6 +2351,29 @@ mod tests {
             regex_capture.classify_field("B"),
             FieldOutputRelation::ModifiedOrAliased
         );
+    }
+
+    #[test]
+    fn projection_analysis_does_not_assume_unknown_rename_pairs_preserve_fields() {
+        for query in [
+            "table([foo, keep]) | rename([[bar, foo], unknown])",
+            "table([foo, keep]) | rename([[bar, foo], [keep, other, extra]])",
+            "table([foo, keep]) | rename([[bar, foo], [\"keep*\", other]])",
+            "table([foo, keep]) | rename([])",
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline);
+            assert_eq!(
+                analysis.classify_field("foo"),
+                FieldOutputRelation::OpaquePipeline,
+                "{query}"
+            );
+            assert_eq!(
+                analysis.classify_field("keep"),
+                FieldOutputRelation::OpaquePipeline,
+                "{query}"
+            );
+        }
     }
 
     #[test]

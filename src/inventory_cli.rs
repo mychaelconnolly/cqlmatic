@@ -702,9 +702,16 @@ fn read_status(
     Ok((state, report))
 }
 
-fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
+fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
     native_scout::validate_snapshots(state)?;
-    native::verify(state)?;
+    native::verify(state)
+}
+
+fn load_packs<T>(
+    state: &InventoryState,
+    read: impl Fn(&Path) -> Result<T, Diagnostic>,
+) -> Result<Vec<T>, Diagnostic> {
+    verify_native_snapshots(state)?;
     state
         .packs
         .iter()
@@ -714,10 +721,15 @@ fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
             if !crate::setup_cli::private_input_exists(path)? {
                 return Err(fail("Retained inventory snapshot does not exist."));
             }
-            storage::read_pack(path)
+            read(path)
         })
         .collect()
 }
+
+fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
+    load_packs(state, storage::read_pack)
+}
+
 fn protect_state(path: &Path) -> Result<(), Diagnostic> {
     let parent = path
         .parent()
@@ -2941,8 +2953,7 @@ struct PruneInventory<'a> {
 
 impl<'a> PruneInventory<'a> {
     fn new(state: &'a InventoryState, path: &'a Path, now: &'a str) -> Result<Self, Diagnostic> {
-        native_scout::validate_snapshots(state)?;
-        native::verify(state)?;
+        verify_native_snapshots(state)?;
         let owner = storage::path_identity(path)?;
         let fold_case = owner.parent().is_some_and(directory_is_case_insensitive);
         let siblings = prune_siblings(&owner, fold_case)?;
@@ -4141,21 +4152,12 @@ fn batch_shape(actions: &[BatchAction]) -> Result<(), Diagnostic> {
 }
 
 fn packs_verified(state: &InventoryState) -> Result<Vec<VerifiedPack>, Diagnostic> {
-    state
-        .packs
-        .iter()
-        .filter(|p| p.pruned_at.is_none())
-        .map(|p| {
-            let path = Path::new(&p.path);
-            if !crate::setup_cli::private_input_exists(path)? {
-                return Err(fail("Retained inventory snapshot does not exist."));
-            }
-            let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
-            let pack: Pack = serde_json::from_slice(&data)
-                .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
-            VerifiedPack::new(pack)
-        })
-        .collect()
+    load_packs(state, |path| {
+        let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
+        let pack: Pack = serde_json::from_slice(&data)
+            .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
+        VerifiedPack::new(pack)
+    })
 }
 
 fn live_status_verified(
