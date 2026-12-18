@@ -19,6 +19,7 @@ use cqlmatic::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
@@ -1113,6 +1114,36 @@ fn is_safe_filter_call(name: &str) -> bool {
     )
 }
 
+// An assigned rename removes its input just like the explicit `as` form.
+fn feedback_step(step: &ast::Step) -> Cow<'_, ast::Step> {
+    if let ast::Step::Assign { field, value } = step
+        && let Some(call) = catalog::aliased_call(field, value)
+        && call.name.eq_ignore_ascii_case("rename")
+    {
+        return Cow::Owned(ast::Step::Call(call));
+    }
+    step.semantic()
+}
+
+fn static_renames<'a>(
+    call: &ast::Call,
+    resolved: &catalog::ResolvedCall<'a>,
+) -> Option<Vec<(&'a str, &'a str)>> {
+    if !direct_args_only(call) {
+        return None;
+    }
+    let bindings = catalog::rename_bindings(&resolved.arguments);
+    let expected = match resolved.arguments.get("field") {
+        Some(ast::Value::Array(pairs)) => pairs.len(),
+        _ => 1,
+    };
+    let valid = |field: &str| !field.contains('*') && plan::checked_field(field).is_ok();
+    (expected > 0
+        && bindings.len() == expected
+        && bindings.iter().all(|(src, dst)| valid(src) && valid(dst)))
+    .then_some(bindings)
+}
+
 /// Analyzes whether each source field survives unmodified in the pipeline's output rows.
 fn analyze_output_projection(pipeline: &ast::Pipeline) -> ProjectionAnalysis {
     let mut analysis = ProjectionAnalysis {
@@ -1122,7 +1153,7 @@ fn analyze_output_projection(pipeline: &ast::Pipeline) -> ProjectionAnalysis {
         mutated: BTreeSet::new(),
     };
     for step in &pipeline.steps {
-        match step.semantic().as_ref() {
+        match feedback_step(step).as_ref() {
             ast::Step::Filter(filter) => {
                 collect_regex_captures_from_filter(filter, &mut analysis.mutated);
             }
@@ -1227,22 +1258,10 @@ fn analyze_output_projection(pipeline: &ast::Pipeline) -> ProjectionAnalysis {
                         }
                     }
                     "rename" => {
-                        let bindings = catalog::rename_bindings(&resolved.arguments);
-                        let expected = match resolved.arguments.get("field") {
-                            Some(ast::Value::Array(pairs)) => pairs.len(),
-                            _ => 1,
-                        };
-                        if bindings.is_empty()
-                            || bindings.len() != expected
-                            || bindings.iter().any(|(source, target)| {
-                                [source, target].iter().any(|field| {
-                                    field.contains('*') || plan::checked_field(field).is_err()
-                                })
-                            })
-                        {
+                        let Some(bindings) = static_renames(call, &resolved) else {
                             analysis.shape = OutputShape::Opaque;
                             continue;
-                        }
+                        };
                         for (source, target) in bindings {
                             match &mut analysis.shape {
                                 OutputShape::RawEvents { dropped } => {
@@ -1308,19 +1327,20 @@ fn collect_direct_fields_from_filter(
                 out.insert(field.clone());
             }
         }
-        ast::Filter::Call(call) => collect_direct_fields_from_call(call, mutated, out),
+        ast::Filter::Call(call) => {
+            if let Some(resolved) = catalog::resolve(call) {
+                collect_direct_fields_from_call(&resolved, mutated, out);
+            }
+        }
         ast::Filter::Text(_) | ast::Filter::Bool(_) => {}
     }
 }
 
 fn collect_direct_fields_from_call(
-    call: &ast::Call,
+    resolved: &catalog::ResolvedCall<'_>,
     mutated: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) {
-    let Some(resolved) = catalog::resolve(call) else {
-        return;
-    };
     for key in ["field", "fields", "string"] {
         if let Some(arg) = resolved.arguments.get(key) {
             for name in direct_field_list(arg) {
@@ -1348,7 +1368,7 @@ fn direct_requested_fields(query: &str, pipeline: &ast::Pipeline) -> Vec<String>
     }
     let mut mutated = BTreeSet::new();
     for step in &pipeline.steps {
-        match step.semantic().as_ref() {
+        match feedback_step(step).as_ref() {
             ast::Step::Filter(filter) => {
                 collect_direct_fields_from_filter(filter, &mutated, &mut fields);
                 collect_regex_captures_from_filter(filter, &mut mutated);
@@ -1357,8 +1377,20 @@ fn direct_requested_fields(query: &str, pipeline: &ast::Pipeline) -> Vec<String>
                 mutated.insert(field.clone());
             }
             ast::Step::Call(call) => {
-                collect_direct_fields_from_call(call, &mutated, &mut fields);
                 if let Some(resolved) = catalog::resolve(call) {
+                    if resolved.function.name == "rename" {
+                        if let Some(bindings) = static_renames(call, &resolved) {
+                            for &(source, _) in &bindings {
+                                if !is_builtin_field(source) && !mutated.contains(source) {
+                                    fields.insert(source.to_owned());
+                                }
+                            }
+                            mutated
+                                .extend(bindings.into_iter().map(|(_, target)| target.to_owned()));
+                        }
+                        continue;
+                    }
+                    collect_direct_fields_from_call(&resolved, &mutated, &mut fields);
                     if resolved.function.name == "regex"
                         && let Some(pattern) =
                             resolved.arguments.get("regex").and_then(|v| v.text())
@@ -2286,6 +2318,11 @@ mod tests {
             let (pipeline, _) = parser::parse_with_line_comments(q).unwrap();
             analyze_output_projection(&pipeline)
         };
+        let renamed = analyze("foo := rename(bar) | head(10)");
+        assert_eq!(
+            renamed.classify_field("bar"),
+            FieldOutputRelation::OutsideProjection
+        );
         let table = analyze("#type=synthetic B=* | table([A, C]) | head(10)");
         assert_eq!(
             table.classify_field("A"),
@@ -2354,11 +2391,28 @@ mod tests {
     }
 
     #[test]
+    fn rename_candidates_are_inputs_even_without_a_source_selector() {
+        for query in [
+            "rename([[bar, foo]]) | table([foo, keep])",
+            "foo := rename(bar) | table([foo, keep])",
+            "rename(bar, as=foo) | rename([[foo, other]]) | table([other, keep])",
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            assert_eq!(
+                direct_requested_fields(query, &pipeline),
+                ["bar", "keep"],
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn projection_analysis_does_not_assume_unknown_rename_pairs_preserve_fields() {
         for query in [
             "table([foo, keep]) | rename([[bar, foo], unknown])",
             "table([foo, keep]) | rename([[bar, foo], [keep, other, extra]])",
             "table([foo, keep]) | rename([[bar, foo], [\"keep*\", other]])",
+            "table([foo, keep]) | rename([[bar, ?target]])",
             "table([foo, keep]) | rename([])",
         ] {
             let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();

@@ -809,6 +809,7 @@ fn pair_renames_do_not_credit_source_field_samples() {
         "foo=* | rename([[bar, foo]]) | table([foo, keep])",
         "table([foo, bar, keep]) | rename(field=[[\"bar\", \"foo\"], [keep, other]])",
         "table([foo, bar, keep]) | rename(bar, as=foo)",
+        "table([foo, bar, keep]) | foo := rename(bar)",
     ] {
         let dir = Temp::new();
         dir.confirm_with_pack();
@@ -816,7 +817,7 @@ fn pair_renames_do_not_credit_source_field_samples() {
             "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect requested columns\n#type=synthetic | {pipeline}"
         );
         let (code, initial) = dir.check_json(&query);
-        assert_eq!(code, 0, "{initial}");
+        assert_eq!(code, 0, "{pipeline}: {initial}");
         dir.capture_silent(post_search(
             &query,
             rows_body(json!([{"foo": "renamed", "keep": "original", "other": "renamed"}])),
@@ -828,8 +829,11 @@ fn pair_renames_do_not_credit_source_field_samples() {
         assert_eq!(foo["status"], "indeterminate", "{pipeline}: {entry}");
         assert_eq!(foo["reason"], "field-modified-or-aliased", "{entry}");
         let bar = fields.iter().find(|field| field["field"] == "bar").unwrap();
-        assert_eq!(bar["status"], "indeterminate", "{entry}");
-        assert_eq!(bar["reason"], "outside-output-projection", "{entry}");
+        assert_eq!(bar["status"], "indeterminate", "{pipeline}: {entry}");
+        assert_eq!(
+            bar["reason"], "outside-output-projection",
+            "{pipeline}: {entry}"
+        );
         let keep = fields
             .iter()
             .find(|field| field["field"] == "keep")
@@ -850,9 +854,71 @@ fn pair_renames_do_not_credit_source_field_samples() {
                         .is_some_and(|m| m.contains("Accepted field foo")
                             && m.contains("indeterminate")
                             && m.contains("modified"))),
-            "{check}"
+            "{pipeline}: {check}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && d["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Accepted field bar")
+                            && m.contains("indeterminate")
+                            && m.contains("outside the query's output projection"))),
+            "{pipeline}: {check}"
         );
     }
+}
+
+#[test]
+fn pair_rename_query_candidates_exclude_target_alias() {
+    let dir = Temp::new();
+    dir.confirm_with_pack();
+
+    // Without a prior check, the query itself identifies the source inputs.
+    let query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect renamed columns\n#type=synthetic | rename([[bar, foo]]) | table([foo, keep])";
+    dir.capture_silent(post_search(
+        query,
+        rows_body(json!([{"foo": "renamed", "keep": "original"}])),
+    ));
+    let status = dir.status_json(&[]);
+    let entry = &status["capture"]["accepted_field_outcomes"][0];
+    assert_eq!(entry["field_source"], "query-candidates", "{entry}");
+    let fields = entry["fields"].as_array().unwrap();
+    let field_names: Vec<&str> = fields
+        .iter()
+        .map(|field| field["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(field_names, ["bar", "keep"], "{entry}");
+    let bar = &fields[0];
+    assert_eq!(bar["status"], "indeterminate", "{entry}");
+    assert_eq!(bar["reason"], "outside-output-projection", "{entry}");
+    let keep = &fields[1];
+    assert_eq!(keep["status"], "populated", "{entry}");
+    assert_eq!(keep["populated_rows"], 1, "{entry}");
+
+    // Even if a separate accepted search sampled source field `foo`, a later query using
+    // `foo` only as a pair-rename target must not inherit `foo`'s sample.
+    let source_foo_query =
+        "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect source foo\n#type=synthetic | table([foo])";
+    dir.capture_silent(post_search(
+        source_foo_query,
+        rows_body(json!([{"known": "k"}])),
+    ));
+    let has_foo_sample = |query: &str| {
+        let (code, check) = dir.check_json(query);
+        assert_eq!(code, 1, "{check}");
+        check["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("field foo"))
+        })
+    };
+    assert!(has_foo_sample("#type=synthetic | table([foo])"));
+    assert!(!has_foo_sample(
+        "#type=synthetic | rename([[baz, foo]]) | table([foo])"
+    ));
 }
 
 #[test]
