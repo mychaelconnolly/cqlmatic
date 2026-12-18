@@ -1082,3 +1082,80 @@ fn groupby_without_check_record_and_changed_evidence_and_indeterminate_cases() {
         "empty-in-sample"
     );
 }
+
+#[test]
+fn wildcard_drop_marks_accepted_fields_outside_output_projection() {
+    for (pipeline, row) in [
+        (
+            r#"table([foo, bar]) | drop("foo*")"#,
+            json!({"bar": "kept"}),
+        ),
+        (
+            r#"foo=* bar=* | drop("foo*") | head(5)"#,
+            json!({"bar": "kept"}),
+        ),
+        (
+            r#"foo=* | drop(["foo*"]) | table([foo, bar])"#,
+            json!({"bar": "kept"}),
+        ),
+        (
+            r#"foo=* | drop("foo*") | select([foo, bar])"#,
+            json!({"bar": "kept"}),
+        ),
+        (
+            r#"foo=* | drop(["foo*"]) | groupBy([foo, bar], limit=max)"#,
+            json!({"bar": "kept", "_count": 1}),
+        ),
+    ] {
+        let dir = Temp::new();
+        dir.confirm_with_pack();
+        let query = format!(
+            "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect wildcard drop\n#type=synthetic | {pipeline}"
+        );
+        let (code, initial) = dir.check_json(&query);
+        assert_eq!(code, 0, "{pipeline}: {initial}");
+        dir.capture_silent(post_search(&query, rows_body(json!([row]))));
+
+        let status = dir.status_json(&[]);
+        let entry = &status["capture"]["accepted_field_outcomes"][0];
+        assert_eq!(entry["field_source"], "check-record", "{pipeline}: {entry}");
+        let fields = entry["fields"].as_array().unwrap();
+        let foo = fields.iter().find(|field| field["field"] == "foo").unwrap();
+        assert_eq!(foo["status"], "indeterminate", "{pipeline}: {entry}");
+        assert_eq!(
+            foo["reason"], "outside-output-projection",
+            "{pipeline}: {entry}"
+        );
+        assert!(foo["populated_rows"].is_null(), "{pipeline}: {entry}");
+
+        let bar = fields.iter().find(|field| field["field"] == "bar").unwrap();
+        assert_eq!(bar["status"], "populated", "{pipeline}: {entry}");
+        assert_eq!(bar["populated_rows"], 1, "{pipeline}: {entry}");
+        assert_eq!(bar["sample_rows"], 1, "{pipeline}: {entry}");
+
+        let (follow_up_code, follow_up) = dir.check_json("#type=synthetic | table([foo, bar])");
+        assert_eq!(follow_up_code, 1, "{pipeline}: {follow_up}");
+        let diagnostics = follow_up["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics.iter().any(|d| {
+                d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && d["message"].as_str().is_some_and(|m| {
+                        m.contains("Accepted field foo")
+                            && m.contains("indeterminate")
+                            && m.contains("outside the query's output projection")
+                            && !m.contains("empty in the returned sample")
+                    })
+            }),
+            "{pipeline}: {follow_up}"
+        );
+        assert!(
+            diagnostics.iter().any(|d| {
+                d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && d["message"].as_str().is_some_and(|m| {
+                        m.contains("Accepted field bar") && m.contains("populated in 1/1")
+                    })
+            }),
+            "{pipeline}: {follow_up}"
+        );
+    }
+}

@@ -638,6 +638,8 @@ Inspect `status --json` under `capture` for the tally path, counting period, rec
 
 After an accepted warning, look for `CQL_CAPTURE_FIELD_SAMPLE` on the next matching check or inspect `capture.accepted_field_outcomes`. A field may be populated, empty in the sample, or indeterminate. Without a matching check record, the field is labelled a query candidate. A missing column, a count or an empty sample cannot prove absence across the source.
 
+Sample counts apply only to original fields that survive the query unchanged. For example, after `table([user, host]) | drop("user*")`, feedback marks `user` as indeterminate and can still count populated `host` values. Renaming a field or supplying a default also makes its original value indeterminate.
+
 Captured observations are as unverified as imported ones: the payload is taken as the client supplied it. `state.json.captures/tally.json` holds the counts by outcome.
 
 See [setup](SETUP.md), [MCP relay details](MCP-COMPANION.md), [application flow](FLOW.md), and [troubleshooting](TROUBLESHOOTING.md).

@@ -1186,6 +1186,11 @@ pub(crate) fn array_covers(array: &str, field: &str) -> bool {
     }
 }
 
+/// A change to a structured field or array can also affect its members.
+pub fn field_change_covers(name: &str, field: &str) -> bool {
+    path_contains(name, field) || array_covers(name, field)
+}
+
 fn fields_of(v: &Value) -> Vec<String> {
     crate::catalog::fields(v).into_iter().collect()
 }

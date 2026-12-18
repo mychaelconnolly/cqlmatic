@@ -4,7 +4,7 @@ use super::{
     text,
 };
 use crate::{
-    catalog::{self, Effect},
+    catalog::{self, Effect, field_pattern_matches, static_field_list, static_field_name},
     contracts::{Diagnostic, MAX_QUERY_UTF16},
     environment,
     language::{
@@ -711,7 +711,7 @@ impl SurvivalState {
 
     fn remove_pattern(&mut self, pattern: &str) {
         if pattern.contains(['*', '?']) {
-            self.fields.retain(|f| !glob_matches(pattern, f));
+            self.fields.retain(|f| !field_pattern_matches(pattern, f));
             return;
         }
         let base = pattern.strip_suffix("[]").unwrap_or(pattern);
@@ -931,20 +931,6 @@ fn is_field_removing_transform(name: &str) -> bool {
     )
 }
 
-fn static_field_name(value: &Value) -> Option<&str> {
-    match value {
-        Value::Word(s) | Value::String(s) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn static_field_list(value: &Value) -> Option<Vec<&str>> {
-    match value {
-        Value::Array(items) => items.iter().map(static_field_name).collect(),
-        other => Some(vec![static_field_name(other)?]),
-    }
-}
-
 fn static_rename_pairs<'a>(args: &BTreeMap<String, &'a Value>) -> Option<Vec<(&'a str, &'a str)>> {
     match args.get("field").copied() {
         Some(Value::Array(pairs)) => {
@@ -1020,13 +1006,9 @@ fn analyze_call(call: &Call, state: &mut SurvivalState, allow_new_writes: bool) 
                 return;
             };
             state.fields.retain(|existing| {
-                fields.iter().any(|pat| {
-                    if pat.contains(['*', '?']) {
-                        glob_matches(pat, existing)
-                    } else {
-                        existing == pat
-                    }
-                })
+                fields
+                    .iter()
+                    .any(|pat| field_pattern_matches(pat, existing))
             });
         }
         "array:drop" | "array:filter" => {
@@ -1084,7 +1066,7 @@ fn analyze_call(call: &Call, state: &mut SurvivalState, allow_new_writes: bool) 
                     if pat.contains(['*', '?']) {
                         state
                             .fields
-                            .retain(|f| !glob_matches(pat, f) || f.to_lowercase() == *f);
+                            .retain(|f| !field_pattern_matches(pat, f) || f.to_lowercase() == *f);
                     } else {
                         let lowered = pat.to_lowercase();
                         if lowered != pat {
@@ -1110,34 +1092,6 @@ fn analyze_call(call: &Call, state: &mut SurvivalState, allow_new_writes: bool) 
             }
         }
     }
-}
-
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star = None;
-    let mut match_ti = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            pi += 1;
-            match_ti = ti;
-        } else if let Some(star_idx) = star {
-            pi = star_idx + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn is_trivia_only(chunk: &str) -> bool {

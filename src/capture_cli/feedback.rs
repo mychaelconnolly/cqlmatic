@@ -937,19 +937,8 @@ fn find_check_record(
         .find(|record| record.query_sha256 == query_sha256 && record.repository == repository)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OutputShape {
-    /// Raw event rows (every unmodified, non-dropped source field survives).
-    RawEvents { dropped: BTreeSet<String> },
-    /// Explicitly projected columns or unmodified `groupBy` / `top` keys.
-    Projected(BTreeSet<String>),
-    /// Aggregate or transforming stage where unmodified source columns cannot be guaranteed.
-    Opaque,
-}
-
-#[derive(Clone, Debug)]
-struct ProjectionAnalysis {
-    shape: OutputShape,
+struct ProjectionAnalysis<'a> {
+    surviving: Option<BTreeSet<&'a str>>,
     mutated: BTreeSet<String>,
 }
 
@@ -961,54 +950,37 @@ enum FieldOutputRelation {
     OpaquePipeline,
 }
 
-impl ProjectionAnalysis {
+impl ProjectionAnalysis<'_> {
     fn classify_field(&self, field: &str) -> FieldOutputRelation {
-        if self.mutated.contains(field) {
+        if self
+            .mutated
+            .iter()
+            .any(|name| app::field_change_covers(name, field))
+        {
             return FieldOutputRelation::ModifiedOrAliased;
         }
-        match &self.shape {
-            OutputShape::RawEvents { dropped } => {
-                if dropped.contains(field) {
-                    FieldOutputRelation::OutsideProjection
-                } else {
-                    FieldOutputRelation::UnmodifiedOutput
-                }
-            }
-            OutputShape::Projected(columns) => {
-                if columns.contains(field) {
-                    FieldOutputRelation::UnmodifiedOutput
-                } else {
-                    FieldOutputRelation::OutsideProjection
-                }
-            }
-            OutputShape::Opaque => FieldOutputRelation::OpaquePipeline,
-        }
-    }
-
-    fn currently_available(&self, field: &str) -> bool {
-        if self.mutated.contains(field) {
-            return false;
-        }
-        match &self.shape {
-            OutputShape::RawEvents { dropped } => !dropped.contains(field),
-            OutputShape::Projected(columns) => columns.contains(field),
-            OutputShape::Opaque => false,
+        match &self.surviving {
+            Some(columns) if !columns.contains(field) => FieldOutputRelation::OutsideProjection,
+            // An array selector is not a literal key in an indexed result row.
+            Some(_) if field.contains("[]") => FieldOutputRelation::OpaquePipeline,
+            Some(_) => FieldOutputRelation::UnmodifiedOutput,
+            None => FieldOutputRelation::OpaquePipeline,
         }
     }
 }
 
-fn direct_field_list(value: &ast::Value) -> Vec<String> {
+fn direct_field_list(value: &ast::Value) -> BTreeSet<String> {
     let values = match value {
         ast::Value::Array(items) => items.as_slice(),
         other => std::slice::from_ref(other),
     };
-    let mut fields = Vec::new();
+    let mut fields = BTreeSet::new();
     for item in values {
         if let ast::Value::Word(name) | ast::Value::String(name) = item
             && !name.contains('*')
             && plan::checked_field(name).is_ok()
         {
-            fields.push(name.clone());
+            fields.insert(name.clone());
         }
     }
     fields
@@ -1052,49 +1024,6 @@ fn collect_regex_captures_from_filter(filter: &ast::Filter, mutated: &mut BTreeS
             }
         }
         ast::Filter::Compare { .. } | ast::Filter::Text(_) | ast::Filter::Bool(_) => {}
-    }
-}
-
-fn collect_groupby_function_outputs(value: &ast::Value, outputs: &mut BTreeSet<String>) -> bool {
-    match value {
-        ast::Value::Array(items) => items
-            .iter()
-            .all(|item| collect_groupby_function_outputs(item, outputs)),
-        ast::Value::Call(call) => {
-            if let Some(resolved) = catalog::resolve(call) {
-                if let Some(as_name) = resolved.arguments.get("as").and_then(|v| v.text()) {
-                    outputs.insert(as_name.to_owned());
-                } else if let Some((named, _)) =
-                    resolved.function.named_outputs(&resolved.arguments)
-                {
-                    outputs.extend(named);
-                } else {
-                    outputs.insert(format!("_{}", resolved.function.name));
-                }
-                true
-            } else {
-                false
-            }
-        }
-        ast::Value::Query { pipeline, .. } => {
-            let mut ok = true;
-            for step in &pipeline.steps {
-                match step.semantic().as_ref() {
-                    ast::Step::Call(call) => {
-                        ok &= collect_groupby_function_outputs(
-                            &ast::Value::Call(call.clone()),
-                            outputs,
-                        );
-                    }
-                    ast::Step::Assign { field, .. } => {
-                        outputs.insert(field.clone());
-                    }
-                    _ => ok = false,
-                }
-            }
-            ok
-        }
-        _ => false,
     }
 }
 
@@ -1144,166 +1073,86 @@ fn static_renames<'a>(
     .then_some(bindings)
 }
 
-/// Analyzes whether each source field survives unmodified in the pipeline's output rows.
-fn analyze_output_projection(pipeline: &ast::Pipeline) -> ProjectionAnalysis {
-    let mut analysis = ProjectionAnalysis {
-        shape: OutputShape::RawEvents {
-            dropped: BTreeSet::new(),
-        },
-        mutated: BTreeSet::new(),
-    };
+/// Start with just the bounded set of sample candidates. Once a source column is
+/// removed, a later projection cannot restore evidence for its original value.
+fn analyze_output_projection<'a>(
+    pipeline: &ast::Pipeline,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> ProjectionAnalysis<'a> {
+    let mut mutated = BTreeSet::new();
+    let surviving = surviving_columns(pipeline, candidates.into_iter().collect(), &mut mutated);
+    ProjectionAnalysis { surviving, mutated }
+}
+
+fn surviving_columns<'a>(
+    pipeline: &ast::Pipeline,
+    mut columns: BTreeSet<&'a str>,
+    mutated: &mut BTreeSet<String>,
+) -> Option<BTreeSet<&'a str>> {
     for step in &pipeline.steps {
         match feedback_step(step).as_ref() {
-            ast::Step::Filter(filter) => {
-                collect_regex_captures_from_filter(filter, &mut analysis.mutated);
-            }
-            ast::Step::Assign { field, .. } => {
-                analysis.mutated.insert(field.clone());
-                if let OutputShape::Projected(columns) = &mut analysis.shape {
-                    columns.remove(field);
+            ast::Step::Filter(filter) => collect_regex_captures_from_filter(filter, mutated),
+            ast::Step::Assign { field, value } => {
+                if catalog::assigned_aggregate(value).is_some() {
+                    return None;
                 }
+                mutated.insert(field.clone());
             }
             ast::Step::Call(call) => {
-                let Some(resolved) = catalog::resolve(call) else {
-                    analysis.shape = OutputShape::Opaque;
-                    continue;
-                };
+                let resolved = catalog::resolve(call)?;
+                let args = &resolved.arguments;
                 match resolved.function.name {
                     name if is_safe_filter_call(name) => {
                         if name == "regex"
-                            && let Some(pattern) =
-                                resolved.arguments.get("regex").and_then(|v| v.text())
+                            && let Some(pattern) = args.get("regex").and_then(|v| v.text())
                         {
-                            for capture in validate::regex_captures(pattern) {
-                                analysis.mutated.insert(capture.clone());
-                                if let OutputShape::Projected(columns) = &mut analysis.shape {
-                                    columns.remove(&capture);
-                                }
-                            }
+                            mutated.extend(validate::regex_captures(pattern));
                         }
                     }
                     "head" | "tail" | "sort" if direct_args_only(call) => {}
                     "table" | "select" => {
-                        let Some(fields_arg) = resolved.arguments.get("fields") else {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        };
-                        let requested = direct_field_list(fields_arg);
-                        let mut kept = BTreeSet::new();
-                        for field in requested {
-                            if analysis.currently_available(&field) {
-                                kept.insert(field);
-                            }
-                        }
-                        analysis.shape = OutputShape::Projected(kept);
+                        let fields = direct_field_list(args.get("fields")?);
+                        columns.retain(|field| fields.contains(*field));
                     }
-                    "groupBy" => {
-                        let Some(keys_arg) = resolved.arguments.get("field") else {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        };
-                        let keys = direct_field_list(keys_arg);
-                        let mut fn_outputs = catalog::duplicate_aggregate_outputs(call);
-                        let fn_ok = resolved.arguments.get("function").is_none_or(|value| {
-                            collect_groupby_function_outputs(value, &mut fn_outputs)
+                    "groupBy" | "top" if !args.contains_key("rest") => {
+                        let keys = direct_field_list(args.get("field")?);
+                        let outputs = catalog::grouped_overwrites(call)?;
+                        columns.retain(|field| keys.contains(*field));
+                        mutated.extend(outputs);
+                    }
+                    "default" | "drop" => {
+                        let is_drop = resolved.function.name == "drop";
+                        let arg = if is_drop { "fields" } else { "field" };
+                        let patterns = catalog::static_field_list(args.get(arg)?)?;
+                        if patterns.is_empty()
+                            || patterns.iter().any(|p| plan::checked_field(p).is_err())
+                        {
+                            return None;
+                        }
+                        columns.retain(|field| {
+                            let matched = patterns.iter().any(|p| {
+                                catalog::field_pattern_matches(p, field)
+                                    || app::field_change_covers(p, field)
+                            });
+                            if matched && !is_drop {
+                                mutated.insert((*field).to_owned());
+                            }
+                            !matched
                         });
-                        if !fn_ok {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        }
-                        let mut kept = BTreeSet::new();
-                        for key in keys {
-                            if fn_outputs.contains(&key) {
-                                analysis.mutated.insert(key);
-                            } else if analysis.currently_available(&key) {
-                                kept.insert(key);
-                            }
-                        }
-                        analysis.shape = OutputShape::Projected(kept);
-                    }
-                    "top" => {
-                        if resolved.arguments.contains_key("rest") {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        }
-                        let Some(keys_arg) = resolved.arguments.get("field") else {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        };
-                        let count_col = resolved
-                            .arguments
-                            .get("as")
-                            .and_then(|v| v.text())
-                            .unwrap_or("_count");
-                        let mut kept = BTreeSet::new();
-                        for key in direct_field_list(keys_arg) {
-                            if key == count_col {
-                                analysis.mutated.insert(key);
-                            } else if analysis.currently_available(&key) {
-                                kept.insert(key);
-                            }
-                        }
-                        analysis.shape = OutputShape::Projected(kept);
-                    }
-                    "default" => {
-                        if let Some(fields_arg) = resolved.arguments.get("field") {
-                            for field in direct_field_list(fields_arg) {
-                                analysis.mutated.insert(field.clone());
-                                if let OutputShape::Projected(columns) = &mut analysis.shape {
-                                    columns.remove(&field);
-                                }
-                            }
-                        } else {
-                            analysis.shape = OutputShape::Opaque;
-                        }
                     }
                     "rename" => {
-                        let Some(bindings) = static_renames(call, &resolved) else {
-                            analysis.shape = OutputShape::Opaque;
-                            continue;
-                        };
-                        for (source, target) in bindings {
-                            match &mut analysis.shape {
-                                OutputShape::RawEvents { dropped } => {
-                                    dropped.insert(source.to_owned());
-                                }
-                                OutputShape::Projected(columns) => {
-                                    columns.remove(source);
-                                    columns.remove(target);
-                                }
-                                OutputShape::Opaque => {}
-                            }
-                            analysis.mutated.insert(target.to_owned());
+                        for (source, target) in static_renames(call, &resolved)? {
+                            columns.remove(source);
+                            mutated.insert(target.to_owned());
                         }
                     }
-                    "drop" => {
-                        if let Some(fields_arg) = resolved.arguments.get("fields") {
-                            for field in direct_field_list(fields_arg) {
-                                match &mut analysis.shape {
-                                    OutputShape::RawEvents { dropped } => {
-                                        dropped.insert(field);
-                                    }
-                                    OutputShape::Projected(columns) => {
-                                        columns.remove(&field);
-                                    }
-                                    OutputShape::Opaque => {}
-                                }
-                            }
-                        } else {
-                            analysis.shape = OutputShape::Opaque;
-                        }
-                    }
-                    _ => {
-                        analysis.shape = OutputShape::Opaque;
-                    }
+                    _ => return None,
                 }
             }
-            ast::Step::Case(_) | ast::Step::Match { .. } | ast::Step::Link { .. } => {
-                analysis.shape = OutputShape::Opaque;
-            }
+            ast::Step::Case(_) | ast::Step::Match { .. } | ast::Step::Link { .. } => return None,
         }
     }
-    analysis
+    Some(columns)
 }
 
 fn collect_direct_fields_from_filter(
@@ -1584,7 +1433,8 @@ pub(super) fn evaluate_accepted_fields(
             Ok(normalized) => {
                 let total = normalized.rows.len() as u64;
                 let (pipeline, _) = parsed.as_ref().expect("checked parsed is Some");
-                let projection = analyze_output_projection(pipeline);
+                let projection =
+                    analyze_output_projection(pipeline, target_fields.iter().map(String::as_str));
                 let mut evaluated = Vec::with_capacity(target_fields.len());
                 for field in &target_fields {
                     match projection.classify_field(field) {
@@ -2316,7 +2166,7 @@ mod tests {
     fn projection_analysis_distinguishes_unmodified_projected_modified_and_opaque() {
         let analyze = |q: &str| {
             let (pipeline, _) = parser::parse_with_line_comments(q).unwrap();
-            analyze_output_projection(&pipeline)
+            analyze_output_projection(&pipeline, ["A", "B", "C", "bar"])
         };
         let renamed = analyze("foo := rename(bar) | head(10)");
         assert_eq!(
@@ -2391,6 +2241,133 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_drops_exclude_matching_inputs_across_projection_stages() {
+        for query in [
+            r#"drop("foo*")"#,
+            r#"drop(["foo*", other]) | select([foo, foobar, myfoo])"#,
+            r#"table([foo, foobar, myfoo]) | drop(fields=["foo", "f*bar"])"#,
+            r#"groupBy([foo, foobar, myfoo]) | drop("foo*") | head(1)"#,
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, ["foo", "foobar", "myfoo"]);
+            for field in ["foo", "foobar"] {
+                assert_eq!(
+                    analysis.classify_field(field),
+                    FieldOutputRelation::OutsideProjection,
+                    "{query}: {field}"
+                );
+            }
+            assert_eq!(
+                analysis.classify_field("myfoo"),
+                FieldOutputRelation::UnmodifiedOutput,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_defaults_cannot_supply_original_field_samples() {
+        let (pipeline, _) = parser::parse_with_line_comments(
+            r#"table([foo, keep]) | default(field="foo*", value="unknown")"#,
+        )
+        .unwrap();
+        let analysis = analyze_output_projection(&pipeline, ["foo", "keep"]);
+        assert_eq!(
+            analysis.classify_field("foo"),
+            FieldOutputRelation::ModifiedOrAliased
+        );
+        assert_eq!(
+            analysis.classify_field("keep"),
+            FieldOutputRelation::UnmodifiedOutput
+        );
+    }
+
+    #[test]
+    fn unresolved_drop_selectors_do_not_preserve_sample_evidence() {
+        for query in ["drop(?fields)", "table([foo, bar]) | drop([bar, ?field])"] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, ["foo", "keep"]);
+            assert_eq!(
+                analysis.classify_field("foo"),
+                FieldOutputRelation::OpaquePipeline,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_outputs_are_not_samples_of_their_inputs() {
+        for (query, field) in [
+            ("foo=bar | n := count()", "foo"),
+            ("table([foo, bar]) | n := sum(foo)", "foo"),
+            (
+                "groupBy([foo, bar], function={ drop([foo]) | tail(1) })",
+                "foo",
+            ),
+            ("groupBy([foo], function=count(as=?out))", "foo"),
+            ("top(percent, percent=true)", "percent"),
+            ("top(_sum, sum=bytes)", "_sum"),
+            ("top(_max, max=bytes)", "_max"),
+            ("top(foo, as=?col)", "foo"),
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, [field]);
+            assert_ne!(
+                analysis.classify_field(field),
+                FieldOutputRelation::UnmodifiedOutput,
+                "{query}"
+            );
+        }
+
+        let (copied, _) =
+            parser::parse_with_line_comments("groupBy(foo, function=selectLast(foo), limit=max)")
+                .unwrap();
+        assert_eq!(
+            analyze_output_projection(&copied, ["foo"]).classify_field("foo"),
+            FieldOutputRelation::UnmodifiedOutput
+        );
+
+        let (pipeline, _) =
+            parser::parse_with_line_comments("top([foo, percent], percent=true)").unwrap();
+        let analysis = analyze_output_projection(&pipeline, ["foo", "percent"]);
+        assert_eq!(
+            analysis.classify_field("foo"),
+            FieldOutputRelation::UnmodifiedOutput
+        );
+        assert_eq!(
+            analysis.classify_field("percent"),
+            FieldOutputRelation::ModifiedOrAliased
+        );
+    }
+
+    #[test]
+    fn indexed_and_generated_fields_do_not_supply_original_samples() {
+        for (query, field) in [
+            (r#"table(["a[0]", keep]) | drop("a[]")"#, "a[0]"),
+            (r#"table(["a[]", keep])"#, "a[]"),
+            (
+                r#"regex("(?<foo>\\w+)", field=@rawstring, repeat=true)"#,
+                "foo[0]",
+            ),
+            ("u := parseUrl(raw)", "u.host"),
+            (r#"parts := splitString(raw, by=",")"#, "parts[0]"),
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, [field, "keep"]);
+            assert_ne!(
+                analysis.classify_field(field),
+                FieldOutputRelation::UnmodifiedOutput,
+                "{query}"
+            );
+            assert_eq!(
+                analysis.classify_field("keep"),
+                FieldOutputRelation::UnmodifiedOutput,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn rename_candidates_are_inputs_even_without_a_source_selector() {
         for query in [
             "rename([[bar, foo]]) | table([foo, keep])",
@@ -2416,7 +2393,7 @@ mod tests {
             "table([foo, keep]) | rename([])",
         ] {
             let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
-            let analysis = analyze_output_projection(&pipeline);
+            let analysis = analyze_output_projection(&pipeline, ["foo", "keep"]);
             assert_eq!(
                 analysis.classify_field("foo"),
                 FieldOutputRelation::OpaquePipeline,
