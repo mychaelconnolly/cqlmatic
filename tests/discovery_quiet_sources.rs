@@ -567,6 +567,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v6");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
         bytes.extend_from_slice(b"\0bounded-discovery-v5");
     }
@@ -863,13 +866,56 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
         json!(quiet)
     );
 
-    // The current plan's first search of a field run also lists datasets, so the same answers
-    // under its label name no quiet source: each plan is read by its own volume search.
-    let current = as_plan("bounded-discovery-v5", env!("CARGO_PKG_VERSION"));
+    // Both 0.1.16 (v5) and the current plan (v6) list datasets in a field run's first search,
+    // so separate volume-only answers under either label name no quiet source: each plan is
+    // read by its own volume search.
+    for (plan, producer) in [
+        ("bounded-discovery-v5", "0.1.16"),
+        ("bounded-discovery-v6", env!("CARGO_PKG_VERSION")),
+    ] {
+        let inspected = as_plan(plan, producer);
+        assert_eq!(
+            cqlmatic::mcp::quiet_source_ids(&inspected).unwrap(),
+            Some(vec![]),
+            "{plan}"
+        );
+    }
+
+    // Conversely, a retained 0.1.16 (v5) field run whose first searches are volume-dataset
+    // keeps its quiet sources under v5 and reports none if relabelled as v4.
+    let dir = Temp::new();
+    confirm(&dir, Depth::QuickFields, &["alpha", "bravo"]);
+    prepare(&dir, 10, &[], &[]);
+    let run = drive(&dir, &World::new(&[("alpha", 0), ("bravo", 0)]), None);
+    assert_eq!(run.searches, ["alpha:volume", "bravo:volume"]);
+    assert_eq!(last_run(&dir)["status"], "failed");
+    assert_eq!(last_run(&dir)["quiet_source_ids"], json!(quiet));
+    let checkpoint = relay_state(&dir, 0);
+    let mut saved = read(&checkpoint);
+    saved["discovery_algorithm"] = json!("bounded-discovery-v5");
+    saved["producer_version"] = json!("0.1.16");
+    saved["session"]["binding_sha256"] = json!(binding(&saved));
+    write(&checkpoint, &saved);
+    let v5 = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();
     assert_eq!(
-        cqlmatic::mcp::quiet_source_ids(&current).unwrap(),
-        Some(vec![])
+        cqlmatic::mcp::quiet_source_ids(&v5).unwrap(),
+        Some(quiet.clone())
     );
+    let report = status(&dir);
+    assert_eq!(report["discovery_runs"][0]["status"], "failed", "{report}");
+    assert_eq!(
+        report["discovery_runs"][0]["quiet_source_ids"],
+        json!(quiet)
+    );
+    for name in ["alpha", "bravo"] {
+        assert_eq!(source_status(&report, &id(name))["quiet"]["events"], 0);
+    }
+    saved["discovery_algorithm"] = json!("bounded-discovery-v4");
+    saved["producer_version"] = json!("0.1.15");
+    saved["session"]["binding_sha256"] = json!(binding(&saved));
+    write(&checkpoint, &saved);
+    let v4 = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();
+    assert_eq!(cqlmatic::mcp::quiet_source_ids(&v4).unwrap(), Some(vec![]));
 }
 
 fn work(dir: &Temp, name: &str) -> Value {
@@ -1846,6 +1892,7 @@ fn many_quiet_sources_with_ceiling_scout_stay_fast() {
         max_seconds: 60,
         value_fields: vec![],
         source_ids: source_ids.clone(),
+        measured_fields: Default::default(),
         quiet_source_ids: source_ids[..49].to_vec(),
         status: "failed".into(),
         answered: 49,

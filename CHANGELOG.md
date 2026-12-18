@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.17
+
+- Import completed native discovery evidence alongside a pack, adopt a search-all census separately and prepare follow-up population measurements. Inventory status separates listed, measured, observed and declared fields.
+- Bound field listings on wide sources, skip conflicting census sources on request and inspect an uncertain native start before settling it. Pack updates preserve inherited tag aliases and report retained source evidence.
+- Inspect parser lines with context, review groups against a saved parser hash and see parser declarations in ordinary checks. Local batches reuse validation while retaining atomic writes.
+- Capture populated direct grouping keys and repository-scoped projections. Check sample feedback, distinguish query suggestions from pending inventory work and reconcile explicit guard events.
+- Use compact check output and paged field inspection. Valid redundant accepts are advisory. Named regex captures remain visible when only the repetition limit exceeds the supported profile.
+
 ## 0.1.16
 
 - Discovery takes fewer searches and improves value and Quick field coverage. At field depth, one search returns a source's event count and its `#event.dataset` values, where it took two. A Quick source takes no rare-kind field listings when its field listing already covers the whole request window, because the window is 15 minutes or less or the run fell back to a full-window listing; that saves up to ten searches. When Quick runs rare-kind listings over a longer window and 1 to 50,000 events lack the chosen discriminator (including a single-value discriminator when no candidate has more than one value), one of the ten rare-kind slots lists those events with `FIELD != "*" | fieldset()` over the full window. Value facets now group with `limit=max` before `sort(events, order=desc, limit=25)` instead of capping `groupBy` at 25 groups, and a requested value field takes no search of its own when the run already holds complete kind evidence for it over the same window (keeping the 25 most frequent values). With default candidates and no requested value fields, Quick sources + fields now needs 3 to 21 searches per source with events, and Full at most 210 (each requested value field adds one search to the upper bound, except `#event.dataset` on a same-window path). Sources-only discovery still takes one count search per source.

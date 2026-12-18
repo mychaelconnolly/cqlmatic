@@ -341,7 +341,14 @@ impl Writer {
         self.commit_bytes_with(bytes, |_| Ok(()), sync_directory)
     }
     pub fn create_new_bytes(&self, bytes: &[u8], limit: u64) -> Result<(), Diagnostic> {
-        if bytes.len().saturating_add(1) as u64 > limit {
+        self.create_snapshot(bytes, b"\n", limit)
+    }
+    /// Retain a completed proof exactly, including any original trailing newline.
+    pub fn create_new_frozen_bytes(&self, bytes: &[u8], limit: u64) -> Result<(), Diagnostic> {
+        self.create_snapshot(bytes, b"", limit)
+    }
+    fn create_snapshot(&self, bytes: &[u8], suffix: &[u8], limit: u64) -> Result<(), Diagnostic> {
+        if bytes.len().saturating_add(suffix.len()) as u64 > limit {
             return Err(Diagnostic::error(
                 "LOCAL_SIZE",
                 "State exceeds its byte budget.",
@@ -356,7 +363,7 @@ impl Writer {
             .map_err(|e| io("Cannot create new state", e))?;
         let result = file
             .write_all(bytes)
-            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.write_all(suffix))
             .and_then(|_| file.sync_all())
             .and_then(|_| sync_directory(&self.parent))
             .map_err(|e| io("Cannot durably initialize state", e));

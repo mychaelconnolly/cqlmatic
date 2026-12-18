@@ -843,6 +843,10 @@ fn saved_query_observations_keep_only_direct_positive_fields_with_exact_binding(
         .add_unverified_leads(vec![
             UnverifiedFieldLead {
                 source: source(),
+                field: "present".into(),
+            },
+            UnverifiedFieldLead {
+                source: source(),
                 field: "lead".into(),
             },
             UnverifiedFieldLead {
@@ -852,6 +856,7 @@ fn saved_query_observations_keep_only_direct_positive_fields_with_exact_binding(
         ])
         .unwrap();
     assert_eq!(state.unverified_leads.len(), 1);
+    assert_eq!(state.unverified_leads[0].field, "lead");
     let full = assess(&state, &[]).unwrap();
     assert_eq!(full.unverified_leads.len(), 1);
     assert_eq!(full.query_observations.len(), 1);

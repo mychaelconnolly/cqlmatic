@@ -365,7 +365,7 @@ fn both_modes_queue_source_only_hints_once_without_promoting_grounding() {
 }
 
 #[test]
-fn deferred_on_use_work_keeps_settings_attention_after_restart_and_new_fields_notify_again() {
+fn deferred_on_use_work_survives_restart_without_renotifying_for_query_only_names() {
     for mode in [DiscoveryMode::Full, DiscoveryMode::Quick] {
         let dir = Temp::new();
         let path = dir.default_state();
@@ -400,20 +400,26 @@ fn deferred_on_use_work_keeps_settings_attention_after_restart_and_new_fields_no
 
         let (_, novel) = dir.one(&["check", "#repo=unseen | new_field=* | count()", "--json"]);
         assert!(
-            diagnostic(&novel, "CQL_INVENTORY_PENDING", "info"),
+            !diagnostic(&novel, "CQL_INVENTORY_PENDING", "info"),
             "{novel}"
         );
         let saved: InventoryState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.pending_inventory[0].revision, 2);
+        assert_eq!(saved.pending_inventory[0].revision, 1);
         assert_eq!(saved.pending_inventory[0].notified_revision, 1);
-        assert_eq!(saved.pending_inventory[0].fields, ["new_field"]);
-        assert!(!saved.pending_inventory[0].deferred);
+        assert!(saved.pending_inventory[0].fields.is_empty());
+        assert!(
+            saved
+                .unverified_leads
+                .iter()
+                .any(|lead| lead.field == "new_field")
+        );
+        assert!(saved.pending_inventory[0].deferred);
         assert!(saved.query_observations.is_empty());
         assert!(saved.packs.is_empty());
-        assert_eq!(saved.inventory_notifications().len(), 1);
+        assert!(saved.inventory_notifications().is_empty());
         let before = fs::read(&path).unwrap();
         let (_, replay) = dir.one(&["check", "#repo=unseen | new_field=* | count()", "--json"]);
-        assert!(diagnostic(&replay, "CQL_INVENTORY_PENDING", "info"));
+        assert!(!diagnostic(&replay, "CQL_INVENTORY_PENDING", "info"));
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 }
@@ -1748,4 +1754,90 @@ fn catalog_exact_function_name_ranks_first_in_knowledge() {
             );
         }
     }
+}
+
+#[test]
+fn packaged_help_and_installed_skill_surface_inspect_paging_full_and_check_brief() {
+    let temp = Temp::new();
+
+    let inspect_help = temp
+        .binary()
+        .args(["env", "inspect", "--help"])
+        .output()
+        .unwrap();
+    assert!(inspect_help.status.success());
+    let inspect_help_text = String::from_utf8(inspect_help.stdout).unwrap();
+    assert!(
+        inspect_help_text.contains("env inspect --source <id> --full"),
+        "{inspect_help_text}"
+    );
+    assert!(
+        inspect_help_text.contains("--offset"),
+        "{inspect_help_text}"
+    );
+    assert!(
+        inspect_help_text.contains("--continuation"),
+        "{inspect_help_text}"
+    );
+    assert!(inspect_help_text.contains("data."), "{inspect_help_text}");
+
+    let check_help = temp.binary().args(["check", "--help"]).output().unwrap();
+    assert!(check_help.status.success());
+    let check_help_text = String::from_utf8(check_help.stdout).unwrap();
+    assert!(check_help_text.contains("--brief"), "{check_help_text}");
+
+    let skill_dir = temp.0.join("installed-skills");
+    let installed = temp
+        .binary()
+        .args(["skill", "install", "--dir"])
+        .arg(&skill_dir)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let root = skill_dir.join("cqlmatic-companion");
+    let skill = fs::read_to_string(root.join("SKILL.md")).unwrap();
+    let env_ref = fs::read_to_string(root.join("references/ENVIRONMENT.md")).unwrap();
+    let mcp_ref = fs::read_to_string(root.join("references/MCP-COMPANION.md")).unwrap();
+
+    // First `cqlmatic check` example in SKILL.md uses `--json --brief`.
+    let first_check_pos = skill
+        .find("cqlmatic check ")
+        .expect("check example in SKILL.md");
+    assert!(
+        skill[first_check_pos..]
+            .starts_with("cqlmatic check --file .local/query.cql --json --brief"),
+        "expected compact check first in SKILL.md: {}",
+        &skill[first_check_pos..skill.len().min(first_check_pos + 120)]
+    );
+    assert!(skill.contains("--source ID --full"), "{skill}");
+    assert!(skill.contains("--offset N --continuation TOKEN"), "{skill}");
+    assert!(skill.contains("data.fields"), "{skill}");
+
+    assert!(env_ref.contains("--source SOURCE_ID --full"), "{env_ref}");
+    assert!(
+        env_ref.contains("--offset N --continuation TOKEN"),
+        "{env_ref}"
+    );
+    assert!(
+        !env_ref.contains("reserve --full for tasks that need the entire snapshot"),
+        "{env_ref}"
+    );
+
+    assert!(mcp_ref.contains("--source ID --full"), "{mcp_ref}");
+    assert!(
+        mcp_ref.contains("--offset N --continuation TOKEN"),
+        "{mcp_ref}"
+    );
+    assert!(
+        mcp_ref.contains("cqlmatic check --file .local/query.cql --json --brief"),
+        "{mcp_ref}"
+    );
+    assert!(
+        !mcp_ref.contains("reserve --full for a specific need"),
+        "{mcp_ref}"
+    );
 }

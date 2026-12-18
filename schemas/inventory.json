@@ -103,8 +103,15 @@
             "reviewed_at": {
               "type": "string"
             },
+            "semantic_groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SemanticReviewGroup"
+              }
+            },
             "semantics": {
               "type": "array",
+              "default": [],
               "items": {
                 "$ref": "#/$defs/SemanticReview"
               }
@@ -120,8 +127,7 @@
             "parser_id",
             "parser_sha256",
             "reviewed_at",
-            "evidence",
-            "semantics"
+            "evidence"
           ]
         },
         {
@@ -540,6 +546,13 @@
         "result_file"
       ]
     },
+    "DiscoveryDepth": {
+      "type": "string",
+      "enum": [
+        "full",
+        "sources-only"
+      ]
+    },
     "DiscoveryMode": {
       "type": "string",
       "enum": [
@@ -574,6 +587,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "measured_fields": {
+          "description": "Exact field names covered by this Full relay, retained across pack replacement and pruning.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
         },
         "mode": {
           "$ref": "#/$defs/DiscoveryMode",
@@ -1149,6 +1173,105 @@
         {
           "type": "object",
           "properties": {
+            "end": {
+              "type": "string"
+            },
+            "environment": {
+              "$ref": "#/$defs/EnvironmentId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "prepare-native-scout"
+            },
+            "max_seconds": {
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 600,
+              "minimum": 1
+            },
+            "rerun": {
+              "type": "boolean"
+            },
+            "start": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "environment",
+            "start",
+            "end",
+            "max_seconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "import-native-scout"
+            },
+            "proof_file": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof_file"
+          ]
+        },
+        {
+          "description": "Build one native population request from unmeasured fields, without dispatch.",
+          "type": "object",
+          "properties": {
+            "end": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "prepare-native-residual"
+            },
+            "max_fields": {
+              "type": "integer",
+              "format": "uint",
+              "maximum": 4000,
+              "minimum": 1
+            },
+            "max_queries": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 1000,
+              "minimum": 1
+            },
+            "max_seconds": {
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1
+            },
+            "source_id": {
+              "type": "string"
+            },
+            "start": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "start",
+            "end",
+            "max_fields",
+            "max_queries",
+            "max_seconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "context": {
               "type": "string"
             },
@@ -1280,6 +1403,60 @@
         {
           "type": "object",
           "properties": {
+            "context_lines": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "maximum": 5,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "inspect-parser-lines"
+            },
+            "limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "offset": {
+              "type": "integer",
+              "format": "uint",
+              "default": 0,
+              "minimum": 0
+            },
+            "only_unreviewed": {
+              "type": "boolean"
+            },
+            "parser_id": {
+              "type": "string"
+            },
+            "parser_sha256": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parser_id",
+            "parser_sha256"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "evidence": {
               "type": "string"
             },
@@ -1296,8 +1473,15 @@
             "reviewed_at": {
               "type": "string"
             },
+            "semantic_groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SemanticReviewGroup"
+              }
+            },
             "semantics": {
               "type": "array",
+              "default": [],
               "items": {
                 "$ref": "#/$defs/SemanticReview"
               }
@@ -1313,8 +1497,46 @@
             "parser_id",
             "parser_sha256",
             "reviewed_at",
-            "evidence",
-            "semantics"
+            "evidence"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SemanticReviewGroup"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "review-parser-lines"
+            },
+            "parser_id": {
+              "type": "string"
+            },
+            "parser_sha256": {
+              "type": "string"
+            },
+            "replace_existing": {
+              "type": "boolean"
+            },
+            "reviewed_at": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "parser_id",
+            "parser_sha256",
+            "reviewed_at",
+            "groups"
           ]
         },
         {
@@ -1745,6 +1967,13 @@
             "mode": {
               "$ref": "#/$defs/ImportPackMode",
               "default": "append"
+            },
+            "native_proof_file": {
+              "description": "Activated native checkpoint or a bound one-shot receipt matching this pack.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "pack_file": {
               "type": "string"
@@ -2870,6 +3099,12 @@
         "format": {
           "type": "string"
         },
+        "native_runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeRun"
+          }
+        },
         "packs": {
           "type": "array",
           "items": {
@@ -3065,6 +3300,118 @@
         "fields"
       ]
     },
+    "NativeCoverage": {
+      "type": "object",
+      "properties": {
+        "depth": {
+          "$ref": "#/$defs/DiscoveryDepth"
+        },
+        "end": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "listing": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "retrieved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value_fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end",
+        "depth",
+        "fields",
+        "value_fields"
+      ]
+    },
+    "NativeRun": {
+      "type": "object",
+      "properties": {
+        "after_relay": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "binding_sha256": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "proof_sha256": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/NativeCoverage"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "proof_sha256",
+        "run_id",
+        "after_relay",
+        "sources",
+        "binding_sha256"
+      ]
+    },
+    "NativeScoutProof": {
+      "description": "Inventory-managed immutable evidence for a completed native census.",
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "run_id",
+        "job_id"
+      ]
+    },
     "NativeSourceReason": {
       "type": "string",
       "enum": [
@@ -3256,6 +3603,26 @@
         "reason"
       ]
     },
+    "ParserLineRange": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
+      ]
+    },
     "ParserPage": {
       "type": "object",
       "properties": {
@@ -3405,6 +3772,13 @@
         },
         "deferred": {
           "type": "boolean"
+        },
+        "existence_confirmed_at": {
+          "description": "Target confirmation retires the notice. A later run can still supply its volume proof.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "fields": {
           "type": "array",
@@ -3858,6 +4232,16 @@
     "ScoutEvidence": {
       "type": "object",
       "properties": {
+        "native_proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeScoutProof"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "plan": {
           "$ref": "#/$defs/ScoutPlan"
         },
@@ -3949,6 +4333,37 @@
       "additionalProperties": false,
       "required": [
         "line",
+        "interpretation",
+        "evidence"
+      ]
+    },
+    "SemanticReviewGroup": {
+      "description": "Bulk review selection for explicit flagged lines sharing one interpretation and evidence.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "type": "string"
+        },
+        "interpretation": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ParserLineRange"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
         "interpretation",
         "evidence"
       ]

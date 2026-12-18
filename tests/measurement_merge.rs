@@ -1,10 +1,12 @@
 use cqlmatic::{
     app,
     contracts::{CheckRequest, Cloud, Context, EnvironmentId, Outcome, Scope},
+    discovery::{self, DiscoverRequest},
     environment::{self, Pack, PackData},
     inventory::{self, InventoryState, PackReference, TargetScope},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 fn pack(end: &str, retrieved: &str, created: &str, observed: bool, rate: Option<f64>) -> Pack {
     let window = format!("2026-01-01T00:00:00Z/{end}");
@@ -246,12 +248,28 @@ fn opposite_unorderable_source_decisions_fail_in_both_directions() {
             }
             old.validate().unwrap();
             candidate.validate().unwrap();
-            assert!(
-                environment::merge(&old, &candidate)
-                    .unwrap_err()
-                    .message
-                    .starts_with("Source measurement ordering conflict")
-            );
+            if !previous && incoming && missing_window == "retained" {
+                // Qualified positive before/straddling an undated negative keeps the retained source
+                // with a structured non-application notice in canonical merge, while historical replay
+                // stays strict.
+                let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+                assert_eq!(merged.data.sources[0], old.data.sources[0]);
+                assert_eq!(notices.len(), 1);
+                assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+                assert!(
+                    environment::merge_historical(&old, &candidate)
+                        .unwrap_err()
+                        .message
+                        .starts_with("Source measurement ordering conflict")
+                );
+            } else {
+                assert!(
+                    environment::merge(&old, &candidate)
+                        .unwrap_err()
+                        .message
+                        .starts_with("Source measurement ordering conflict")
+                );
+            }
         }
     }
 }
@@ -621,8 +639,9 @@ fn an_undated_source_negative_requires_qualified_post_snapshot_measurement() {
         old.validate().unwrap();
         candidate.validate().unwrap();
         if start == "2026-07-01T00:00:00Z" && proof == "qualified" {
-            let merged = environment::merge(&old, &candidate).unwrap();
+            let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
             merged.validate().unwrap();
+            assert!(notices.is_empty(), "{notices:?}");
             assert_eq!(merged.data.sources[0], candidate.data.sources[0]);
             assert_eq!(field(&merged), field(&candidate));
             let result = app::check(
@@ -638,6 +657,38 @@ fn an_undated_source_negative_requires_qualified_post_snapshot_measurement() {
                 Some(&merged),
             );
             assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.grounding);
+        } else if proof == "qualified" {
+            // Qualified straddling/earlier positive keeps the undated negative source, emits a
+            // structured notice, and still applies independently eligible fields.
+            let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+            merged.validate().unwrap();
+            assert_eq!(merged.data.sources[0], old.data.sources[0]);
+            assert_eq!(field(&merged), field(&candidate));
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+            assert!(notices[0].message.contains("2026-06-01T00:00:00Z"));
+            assert!(notices[0].message.contains("2026-06-01T00:00:01Z"));
+            let result = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: "#repo=events | key=* | count()".into(),
+                    context: Context {
+                        require_observed: true,
+                        ..Context::default()
+                    },
+                },
+                Some(&merged),
+            );
+            assert_eq!(result.outcome, Outcome::NeedsContext);
+            let error = environment::merge_historical(&old, &candidate).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .starts_with("Source measurement ordering conflict"),
+                "{start} {proof}: {}",
+                error.message
+            );
         } else {
             let error = environment::merge(&old, &candidate).unwrap_err();
             assert!(
@@ -825,8 +876,14 @@ fn stale_source_marker_dates_cannot_be_replaced_by_an_older_window_repacked_late
         true,
         None,
     );
+    let (kept, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(kept.data.sources[0], old.data.sources[0]);
+    assert_eq!(field(&kept), field(&candidate));
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+    assert!(notices[0].message.contains("2026-06-01T00:00:00Z"));
     assert!(
-        environment::merge(&old, &candidate)
+        environment::merge_historical(&old, &candidate)
             .unwrap_err()
             .message
             .contains("Source measurement ordering")
@@ -839,7 +896,8 @@ fn stale_source_marker_dates_cannot_be_replaced_by_an_older_window_repacked_late
         None,
     );
     set_start(&mut candidate, "2026-07-01T00:00:00Z");
-    let merged = environment::merge(&old, &candidate).unwrap();
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(
         merged.data.sources[0]["provenance_ids"],
         candidate.data.sources[0]["provenance_ids"]
@@ -850,6 +908,18 @@ fn stale_source_marker_dates_cannot_be_replaced_by_an_older_window_repacked_late
             .provenance
             .iter()
             .any(|proof| proof["coverage_status"] == "stale")
+    );
+    // The follow-up also replaces stale source evidence when applied after the kept merge whose
+    // snapshot clock advanced, because the source's boundary stayed frozen at 2026-06-01.
+    let mut after_kept = candidate;
+    after_kept.created_at = "2026-07-04T00:00:00Z".into();
+    after_kept.content_digest = after_kept.digest().unwrap();
+    let (cleared, notices) = environment::merge_with_notices(&kept, &after_kept).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(cleared.data.sources[0]["inventory_status"], "observed-only");
+    assert_eq!(
+        cleared.data.sources[0]["provenance_ids"],
+        after_kept.data.sources[0]["provenance_ids"]
     );
 }
 
@@ -1036,5 +1106,714 @@ fn qualified_post_snapshot_zero_and_positive_measurements_can_clear_historical_m
         let merged = environment::merge(&old, &candidate).unwrap();
         assert_eq!(field(&merged), field(&candidate));
         assert!(field(&merged)["refresh_status"].is_null());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dated_source_pack(
+    source_id: &str,
+    repo: &str,
+    start: &str,
+    end: &str,
+    retrieved: &str,
+    created: &str,
+    observed: bool,
+    with_field: bool,
+) -> Pack {
+    let window = format!("{start}/{end}");
+    let proof_id = format!("prov:{repo}:{start}:{end}:{retrieved}");
+    let mut evidence = json!({"observed":observed,"observation_window":window});
+    let mut fields = Vec::new();
+    if with_field {
+        if observed {
+            evidence["measured_fields"] = json!(["key"]);
+        }
+        fields.push(json!({
+            "id": format!("env:field:{repo}:key"),
+            "source_id": source_id,
+            "path": "key",
+            "data_type": "string",
+            "is_tag": false,
+            "evidence_kind": "observed",
+            "observation_window": window,
+            "coverage": {"observed": observed},
+            "provenance_ids": [proof_id]
+        }));
+    }
+    Pack::new(
+        EnvironmentId {
+            cloud: Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "search-all".into(),
+        },
+        created.into(),
+        PackData {
+            sources: vec![json!({
+                "id": source_id,
+                "kind": "repo",
+                "name": repo,
+                "inventory_status": "observed-only",
+                "selectors": {"repo": repo},
+                "evidence": evidence,
+                "provenance_ids": [proof_id]
+            })],
+            fields,
+            provenance: vec![json!({
+                "id": proof_id,
+                "source_type": "mcp-observation",
+                "canonical_source": "Synthetic measurement",
+                "retrieved_at": retrieved,
+                "observation_window": window,
+                "redaction_status": "none",
+                "coverage_status": "observed-only"
+            })],
+            ..PackData::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn discovery_merge_does_not_generate_duplicate_equivalent_tag_record() {
+    let mut old = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        true,
+        None,
+    );
+    let proof = old.data.fields[0]["provenance_ids"][0].clone();
+    old.data.sources[0]["evidence"]["measured_fields"] = json!(["#Cps.version"]);
+    old.data.fields = vec![
+        json!({"id":"env:field:events:Cps-version","source_id":"env:repo:events",
+            "path":"#Cps.version","data_type":"string","is_tag":true,"evidence_kind":"observed",
+            "observation_window":"2026-01-01T00:00:00Z/2026-01-02T00:00:00Z",
+            "coverage":{"observed":true},"provenance_ids":[proof]}),
+        json!({"id":"env:field:events:Cps-hyphen-tag","source_id":"env:repo:events",
+            "path":"Cps-version","data_type":"string","is_tag":true,"evidence_kind":"observed",
+            "observation_window":"2026-01-01T00:00:00Z/2026-01-02T00:00:00Z",
+            "coverage":{"observed":true},"provenance_ids":[proof]}),
+        json!({"id":"env:field:events:Cps-dot-data","source_id":"env:repo:events",
+            "path":"Cps.version","data_type":"string","is_tag":false,"evidence_kind":"observed",
+            "observation_window":"2026-01-01T00:00:00Z/2026-01-02T00:00:00Z",
+            "coverage":{"observed":true},"provenance_ids":[proof]}),
+    ];
+    old.content_digest = old.digest().unwrap();
+    old.validate().unwrap();
+
+    let mut fresh = pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        true,
+        None,
+    );
+    fresh.data.sources[0]["evidence"]["measured_fields"] = json!(["#Cps.version"]);
+    fresh.data.fields[0]["id"] = json!("env:field:deadbeef12345678:#Cps.version");
+    fresh.data.fields[0]["path"] = json!("Cps.version");
+    fresh.data.fields[0]["is_tag"] = json!(true);
+    fresh.content_digest = fresh.digest().unwrap();
+    fresh.validate().unwrap();
+
+    let merged = environment::merge(&old, &fresh).unwrap();
+    let tag_cps: Vec<_> = merged
+        .data
+        .fields
+        .iter()
+        .filter(|f| {
+            environment::field_identity(
+                f["source_id"].as_str().unwrap(),
+                f["path"].as_str().unwrap(),
+                f["is_tag"].as_bool().unwrap_or(false),
+            ) == ("env:repo:events", "Cps.version", true)
+        })
+        .collect();
+    assert_eq!(tag_cps.len(), 1, "{tag_cps:?}");
+    assert_eq!(tag_cps[0]["id"], "env:field:events:Cps-version");
+    assert_eq!(tag_cps[0]["path"], "Cps.version");
+    assert!(
+        merged
+            .data
+            .fields
+            .iter()
+            .any(|f| f["path"] == "Cps-version" && f["is_tag"] == true)
+    );
+    assert!(
+        merged
+            .data
+            .fields
+            .iter()
+            .any(|f| f["path"] == "Cps.version" && f["is_tag"] == false)
+    );
+
+    // When the retained tag is an undated negative, discovery merge still avoids generating a
+    // second equivalent record and emits FIELD_MEASUREMENT_NOT_APPLIED.
+    let mut undated_neg = old.clone();
+    undated_neg.created_at = "2026-01-04T12:00:00Z".into();
+    undated_neg.data.fields[0]["observation_window"] = Value::Null;
+    undated_neg.data.fields[0]["coverage"]["observed"] = json!(false);
+    undated_neg.content_digest = undated_neg.digest().unwrap();
+    let (kept, notices) = environment::merge_with_notices(&undated_neg, &fresh).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, "FIELD_MEASUREMENT_NOT_APPLIED");
+    assert_eq!(kept.data.fields.len(), 3);
+    assert_eq!(kept.data.fields[0]["id"], "env:field:events:Cps-version");
+
+    // Incoming duplicate canonical spellings are refused with both competing IDs named.
+    let mut dup_fresh = fresh.clone();
+    let mut second = fresh.data.fields[0].clone();
+    second["id"] = json!("env:field:events:Cps-version");
+    second["path"] = json!("#Cps.version");
+    dup_fresh.data.fields.push(second);
+    dup_fresh.content_digest = dup_fresh.digest().unwrap();
+    let err = environment::merge(&old, &dup_fresh).unwrap_err();
+    assert_eq!(err.code, "PACK_INTEGRITY");
+    assert!(
+        err.message
+            .contains("env:field:deadbeef12345678:#Cps.version")
+            && err.message.contains("env:field:events:Cps-version"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn stale_linked_positive_and_undated_negative_straddling_windows_keep_source_and_suggest_same_day_followup()
+ {
+    let import_time = "2026-01-05T10:00:00Z";
+    for case in [
+        "stale-linked-positive",
+        "stale-status-positive",
+        "undated-negative",
+        "inventoried-negative",
+    ] {
+        for (label, start, end, created) in [
+            (
+                "day-one-24h",
+                "2026-01-04T14:00:00Z",
+                "2026-01-05T14:00:00Z",
+                "2026-01-05T14:01:00Z",
+            ),
+            (
+                "seven-day-straddle",
+                "2025-12-31T10:00:00Z",
+                "2026-01-07T10:00:00Z",
+                "2026-01-07T10:01:00Z",
+            ),
+        ] {
+            let mut old = dated_source_pack(
+                "env:repo:events",
+                "events",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                import_time,
+                true,
+                true,
+            );
+            // Free text in observation_window must never be parsed as a date boundary.
+            match case {
+                "stale-linked-positive" => {
+                    old.data.sources[0]["evidence"] = json!({
+                        "observed": true,
+                        "observation_window": "2026-01-01 to 2026-01-04"
+                    });
+                    old.data.provenance[0]["coverage_status"] = json!("stale");
+                    // Keep the field on a separate non-stale dated proof so it is independently eligible.
+                    old.data.provenance.push(json!({
+                        "id": "prov:field-dated",
+                        "source_type": "mcp-observation",
+                        "canonical_source": "Synthetic measurement",
+                        "retrieved_at": "2026-01-02T00:00:00Z",
+                        "observation_window": "2026-01-01T00:00:00Z/2026-01-02T00:00:00Z",
+                        "redaction_status": "none",
+                        "coverage_status": "observed-only"
+                    }));
+                    old.data.fields[0]["provenance_ids"] = json!(["prov:field-dated"]);
+                }
+                "stale-status-positive" => {
+                    old.data.sources[0]["inventory_status"] = json!("stale");
+                    old.data.sources[0]["evidence"] = json!({
+                        "observed": true,
+                        "observation_window": "2026-01-01 to 2026-01-04"
+                    });
+                }
+                "undated-negative" => {
+                    old.data.sources[0]["evidence"] = json!({
+                        "observed": false,
+                        "observation_window": "2026-01-01 to 2026-01-04"
+                    });
+                }
+                "inventoried-negative" => {
+                    old.data.sources[0]["inventory_status"] = json!("inventoried");
+                    old.data.sources[0]["evidence"] = json!({
+                        "observed": false,
+                        "observation_window": "2026-01-01T00:00:00Z/2026-01-02T00:00:00Z"
+                    });
+                }
+                _ => unreachable!(),
+            }
+            old.content_digest = old.digest().unwrap();
+            old.validate().unwrap();
+
+            let straddling = dated_source_pack(
+                "env:repo:events",
+                "events",
+                start,
+                end,
+                end,
+                created,
+                true,
+                true,
+            );
+            let (kept, notices) = environment::merge_with_notices(&old, &straddling).unwrap();
+            kept.validate().unwrap();
+            assert_eq!(kept.data.sources[0], old.data.sources[0], "{case}/{label}");
+            assert_eq!(field(&kept), field(&straddling), "{case}/{label}");
+            assert_eq!(notices.len(), 1, "{case}/{label}: {notices:?}");
+            assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+            assert!(
+                notices[0].message.contains("env:repo:events")
+                    && notices[0].message.contains(import_time)
+                    && notices[0]
+                        .message
+                        .contains(&format!("2026-01-05T10:00:01Z/{end}"))
+                    && notices[0].message.contains(&format!("{start}/{end}")),
+                "{case}/{label}: {}",
+                notices[0].message
+            );
+            let strict_after_straddle = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: "#repo=events | key=* | count()".into(),
+                    context: Context {
+                        require_observed: true,
+                        ..Context::default()
+                    },
+                },
+                Some(&kept),
+            );
+            assert_eq!(
+                strict_after_straddle.outcome,
+                Outcome::NeedsContext,
+                "{case}/{label}"
+            );
+
+            // A quiet follow-up over the exact suggested window leaves stale/negative unresolved.
+            let quiet_created = if label == "day-one-24h" {
+                "2026-01-05T14:02:00Z"
+            } else {
+                "2026-01-07T10:02:00Z"
+            };
+            let quiet = dated_source_pack(
+                "env:repo:events",
+                "events",
+                "2026-01-05T10:00:01Z",
+                end,
+                end,
+                quiet_created,
+                false,
+                false,
+            );
+            let (still_unresolved, quiet_notices) =
+                environment::merge_with_notices(&kept, &quiet).unwrap();
+            assert_eq!(
+                still_unresolved.data.sources[0], old.data.sources[0],
+                "{case}/{label}"
+            );
+            assert_eq!(quiet_notices.len(), 1, "{case}/{label}: {quiet_notices:?}");
+            assert_eq!(quiet_notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+            assert!(
+                quiet_notices[0].message.contains("zero events")
+                    && quiet_notices[0].message.contains("fresh positive events"),
+                "{case}/{label}: {}",
+                quiet_notices[0].message
+            );
+
+            // A positive control over the exact suggested same-day follow-up window replaces the
+            // stale/negative source even though previous merges moved pack.created_at forward.
+            let positive_created = if label == "day-one-24h" {
+                "2026-01-05T14:03:00Z"
+            } else {
+                "2026-01-07T10:03:00Z"
+            };
+            let positive = dated_source_pack(
+                "env:repo:events",
+                "events",
+                "2026-01-05T10:00:01Z",
+                end,
+                end,
+                positive_created,
+                true,
+                true,
+            );
+            let (cleared, cleared_notices) =
+                environment::merge_with_notices(&still_unresolved, &positive).unwrap();
+            cleared.validate().unwrap();
+            assert!(
+                cleared_notices.is_empty(),
+                "{case}/{label}: {cleared_notices:?}"
+            );
+            assert_eq!(cleared.data.sources[0]["inventory_status"], "observed-only");
+            assert_eq!(cleared.data.sources[0]["evidence"]["observed"], true);
+            let strict_cleared = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: "#repo=events | key=* | count()".into(),
+                    context: Context {
+                        require_observed: true,
+                        ..Context::default()
+                    },
+                },
+                Some(&cleared),
+            );
+            assert_eq!(
+                strict_cleared.outcome,
+                Outcome::Ready,
+                "{case}/{label}: {:?}",
+                strict_cleared.grounding
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_updates_preserve_sparse_source_frozen_boundary_across_merge_and_update() {
+    let mut initial = dated_source_pack(
+        "env:repo:sparse",
+        "sparse",
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-05T10:00:00Z",
+        true,
+        false,
+    );
+    initial.data.sources[0]["inventory_status"] = json!("stale");
+    initial.data.sources[0]["evidence"] = json!({"observed": true});
+    initial.data.provenance[0]["coverage_status"] = json!("stale");
+    let busy = dated_source_pack(
+        "env:repo:busy",
+        "busy",
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-05T10:00:00Z",
+        true,
+        true,
+    );
+    initial.data.sources.push(busy.data.sources[0].clone());
+    initial.data.fields.push(busy.data.fields[0].clone());
+    initial
+        .data
+        .provenance
+        .push(busy.data.provenance[0].clone());
+    initial.data.annotations.push(json!({
+        "source_id": "env:repo:sparse",
+        "reviewed_at": "2026-01-05T00:00:00Z",
+        "notes": "Retained sparse review"
+    }));
+    initial.content_digest = initial.digest().unwrap();
+    initial.validate().unwrap();
+
+    // Advance pack.created_at through three unrelated updates to `busy` via both merge and update.
+    let mut via_merge = initial.clone();
+    let mut via_update = initial.clone();
+    for day in ["2026-01-06", "2026-01-07", "2026-01-08"] {
+        let busy_refresh = dated_source_pack(
+            "env:repo:busy",
+            "busy",
+            &format!("{day}T00:00:00Z"),
+            &format!("{day}T12:00:00Z"),
+            &format!("{day}T12:00:00Z"),
+            &format!("{day}T12:05:00Z"),
+            true,
+            true,
+        );
+        via_merge = environment::merge(&via_merge, &busy_refresh).unwrap();
+        via_update = environment::import_update(&via_update, &busy_refresh, &BTreeSet::new())
+            .unwrap()
+            .pack;
+    }
+
+    for (label, current) in [("merge", &via_merge), ("update", &via_update)] {
+        let sparse = environment::source(&current.data.sources[0]).unwrap();
+        assert!(environment::source_requires_boundary(current, &sparse));
+        let (_, boundary) = environment::source_evidence_boundary(current, &sparse).unwrap();
+        assert_eq!(boundary, "2026-01-05T10:00:00Z", "{label}");
+        assert_eq!(
+            current.data.annotations, initial.data.annotations,
+            "{label}"
+        );
+    }
+
+    // A window starting before the frozen Day-5 boundary still does not clear `sparse`.
+    let before_boundary = dated_source_pack(
+        "env:repo:sparse",
+        "sparse",
+        "2026-01-05T09:00:00Z",
+        "2026-01-06T12:00:00Z",
+        "2026-01-09T00:00:00Z",
+        "2026-01-09T00:01:00Z",
+        true,
+        true,
+    );
+    let (kept_merge, notices) =
+        environment::merge_with_notices(&via_merge, &before_boundary).unwrap();
+    assert_eq!(kept_merge.data.sources[0]["inventory_status"], "stale");
+    assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+    let kept_update =
+        environment::import_update(&via_update, &before_boundary, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        kept_update.pack.data.sources[0]["inventory_status"],
+        "stale"
+    );
+    assert_eq!(
+        kept_update.not_applied[0].reason,
+        "unorderable-against-stale"
+    );
+
+    // Once `sparse` receives its first event after its frozen Day-5 boundary (even before Day 8's
+    // pack.created_at), both merge and update replace it cleanly and preserve `busy` and reviews.
+    let first_event = dated_source_pack(
+        "env:repo:sparse",
+        "sparse",
+        "2026-01-05T10:00:01Z",
+        "2026-01-06T12:00:00Z",
+        "2026-01-06T12:00:00Z",
+        "2026-01-09T00:05:00Z",
+        true,
+        true,
+    );
+    let (cleared_merge, notices) =
+        environment::merge_with_notices(&via_merge, &first_event).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(
+        cleared_merge.data.sources[0]["inventory_status"],
+        "observed-only"
+    );
+    assert_eq!(cleared_merge.data.sources[0]["evidence"]["observed"], true);
+    assert_eq!(cleared_merge.data.sources[1], via_merge.data.sources[1]);
+    assert_eq!(cleared_merge.data.annotations, initial.data.annotations);
+
+    let cleared_update =
+        environment::import_update(&via_update, &first_event, &BTreeSet::new()).unwrap();
+    assert!(
+        cleared_update.not_applied.is_empty(),
+        "{:?}",
+        cleared_update.not_applied
+    );
+    assert_eq!(
+        cleared_update.pack.data.sources[0]["inventory_status"],
+        "observed-only"
+    );
+    assert_eq!(
+        cleared_update.pack.data.sources[0]["evidence"]["observed"],
+        true
+    );
+    assert_eq!(
+        cleared_update.pack.data.sources[1],
+        via_update.data.sources[1]
+    );
+    assert_eq!(
+        cleared_update.pack.data.annotations,
+        initial.data.annotations
+    );
+}
+
+#[test]
+fn source_precedence_matrix_matches_between_direct_merge_and_empty_pack_update() {
+    // All four dated (old_observed, new_observed) combinations: newer wins identically on merge
+    // and update; older/equal never replace stronger evidence.
+    for old_obs in [true, false] {
+        for new_obs in [true, false] {
+            let old = dated_source_pack(
+                "env:repo:events",
+                "events",
+                "2026-01-02T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+                "2026-01-03T01:00:00Z",
+                old_obs,
+                false,
+            );
+            let newer = dated_source_pack(
+                "env:repo:events",
+                "events",
+                "2026-01-03T00:00:00Z",
+                "2026-01-04T00:00:00Z",
+                "2026-01-04T00:00:00Z",
+                "2026-01-05T00:00:00Z",
+                new_obs,
+                false,
+            );
+            let merged = environment::merge(&old, &newer).unwrap();
+            let updated = environment::import_update(&old, &newer, &BTreeSet::new()).unwrap();
+            assert!(updated.not_applied.is_empty());
+            assert_eq!(merged.data.sources[0], newer.data.sources[0]);
+            assert_eq!(updated.pack.data.sources[0], newer.data.sources[0]);
+
+            // Older or equal window never replaces.
+            for (end, expected_reason) in [
+                ("2026-01-02T12:00:00Z", "older-observation"),
+                ("2026-01-03T00:00:00Z", "tied-observation"),
+            ] {
+                let mut candidate = dated_source_pack(
+                    "env:repo:events",
+                    "events",
+                    "2026-01-02T00:00:00Z",
+                    end,
+                    if expected_reason == "tied-observation" {
+                        "2026-01-03T00:00:00Z"
+                    } else {
+                        "2026-01-04T00:00:00Z"
+                    },
+                    "2026-01-05T00:00:00Z",
+                    new_obs,
+                    false,
+                );
+                // Distinct proof ID ensures a tied same-direction observation is evaluated as a
+                // competing observation rather than an identical record replay.
+                let distinct_proof = format!("prov:distinct:{expected_reason}:{new_obs}");
+                candidate.data.sources[0]["provenance_ids"] = json!([distinct_proof]);
+                candidate.data.provenance[0]["id"] = json!(distinct_proof);
+                candidate.content_digest = candidate.digest().unwrap();
+                candidate.validate().unwrap();
+                let updated =
+                    environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
+                assert_eq!(updated.pack.data.sources[0], old.data.sources[0]);
+                assert_eq!(updated.not_applied[0].reason, expected_reason);
+                if old_obs == new_obs {
+                    let merged = environment::merge(&old, &candidate).unwrap();
+                    assert_eq!(merged.data.sources[0], old.data.sources[0]);
+                } else {
+                    assert!(environment::merge(&old, &candidate).is_err());
+                }
+            }
+        }
+    }
+
+    // Undated positive (including free-text observation_window) is replaced identically by a
+    // qualified positive on both direct merge and update, and rejects a negative contradiction.
+    let mut undated_pos = dated_source_pack(
+        "env:repo:events",
+        "events",
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2026-01-05T10:00:00Z",
+        true,
+        false,
+    );
+    undated_pos.data.sources[0]["evidence"]["observation_window"] = json!("last 7 days");
+    undated_pos.content_digest = undated_pos.digest().unwrap();
+    let fresh_pos = dated_source_pack(
+        "env:repo:events",
+        "events",
+        "2026-01-04T10:00:00Z",
+        "2026-01-05T14:00:00Z",
+        "2026-01-05T14:00:00Z",
+        "2026-01-05T14:05:00Z",
+        true,
+        false,
+    );
+    assert_eq!(
+        environment::merge(&undated_pos, &fresh_pos)
+            .unwrap()
+            .data
+            .sources[0],
+        fresh_pos.data.sources[0]
+    );
+    assert_eq!(
+        environment::import_update(&undated_pos, &fresh_pos, &BTreeSet::new())
+            .unwrap()
+            .pack
+            .data
+            .sources[0],
+        fresh_pos.data.sources[0]
+    );
+
+    let fresh_neg = dated_source_pack(
+        "env:repo:events",
+        "events",
+        "2026-01-05T10:00:01Z",
+        "2026-01-05T14:00:00Z",
+        "2026-01-05T14:00:00Z",
+        "2026-01-05T14:05:00Z",
+        false,
+        false,
+    );
+    assert!(environment::merge(&undated_pos, &fresh_neg).is_err());
+    let neg_update =
+        environment::import_update(&undated_pos, &fresh_neg, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        neg_update.not_applied[0].reason,
+        "unorderable-contradiction"
+    );
+    assert_eq!(neg_update.pack.data.sources[0], undated_pos.data.sources[0]);
+}
+
+#[test]
+fn follow_up_window_respects_earliest_start_and_seven_day_admission() {
+    let boundary = environment::parse_time("2026-01-05T10:00:00.750Z").unwrap();
+    assert_eq!(
+        environment::earliest_follow_up_start(boundary).unwrap(),
+        "2026-01-05T10:00:01Z"
+    );
+    let offset_boundary = environment::parse_time("2026-01-05T05:00:00-05:00").unwrap();
+    assert_eq!(
+        environment::earliest_follow_up_start(offset_boundary).unwrap(),
+        "2026-01-05T10:00:01Z"
+    );
+    // Unfeasible end at or before earliest start returns None.
+    assert_eq!(
+        environment::follow_up_window(
+            boundary,
+            environment::parse_time("2026-01-05T10:00:01Z").unwrap()
+        )
+        .unwrap(),
+        None
+    );
+    // Same-day and >7-day windows are always valid for discovery validation and admission.
+    for (end_cap, expected_start, expected_end) in [
+        (
+            "2026-01-05T14:00:00Z",
+            "2026-01-05T10:00:01Z",
+            "2026-01-05T14:00:00Z",
+        ),
+        (
+            "2026-01-20T14:00:00Z",
+            "2026-01-13T14:00:00Z",
+            "2026-01-20T14:00:00Z",
+        ),
+    ] {
+        let end_ts = environment::parse_time(end_cap).unwrap();
+        let (start, end) = environment::follow_up_window(boundary, end_ts)
+            .unwrap()
+            .expect("feasible window");
+        assert_eq!(
+            (start.as_str(), end.as_str()),
+            (expected_start, expected_end)
+        );
+        let req: DiscoverRequest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {
+                "cloud": "us1",
+                "tenant": "0".repeat(32),
+                "view": "search-all"
+            },
+            "start": start,
+            "end": end,
+            "census": false,
+            "depth": "sources-only",
+            "sources": [{"repo": "events"}],
+            "max_queries": 10,
+            "max_seconds": 60
+        }))
+        .unwrap();
+        discovery::validate_request(&req).unwrap();
+        discovery::admit(&req, Some("2026-01-05T10:00:00Z"), end_cap).unwrap();
     }
 }

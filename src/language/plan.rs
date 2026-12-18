@@ -508,7 +508,7 @@ fn match_pattern(pattern: &MatchPattern) -> Result<Pattern> {
                     "Regex literal flags must be g, m, i, d or F.",
                 ));
             }
-            if let Err((unknown, message)) = super::validate::regex_analysis(pattern) {
+            if let Err((unknown, message)) = super::validate::regex_syntax(pattern) {
                 return Err(if unknown {
                     Diagnostic::unsupported("CQL_UNSUPPORTED_REGEX", message)
                 } else {

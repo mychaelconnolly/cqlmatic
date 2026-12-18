@@ -19,11 +19,20 @@ const SAMPLELESS_PLAN: &str = "bounded-discovery-v3";
 /// The only release that wrote the sampleless plan.
 const SAMPLELESS_PRODUCER: &str = "0.1.14";
 /// The plan of 0.1.15, before the volume search listed datasets.
-const PREVIOUS_PLAN: &str = "bounded-discovery-v4";
+const SEPARATE_VOLUME_PLAN: &str = "bounded-discovery-v4";
+/// The only release that wrote the separate-volume plan.
+const SEPARATE_VOLUME_PRODUCER: &str = "0.1.15";
+/// The plan of 0.1.16, before bounded partial listings.
+const PREVIOUS_PLAN: &str = "bounded-discovery-v5";
 /// The only release that wrote the previous plan.
-const PREVIOUS_PRODUCER: &str = "0.1.15";
-const PLAN: &str = "bounded-discovery-v5";
-const EARLIER_PLANS: [&str; 3] = [EARLIER_PLAN, SAMPLELESS_PLAN, PREVIOUS_PLAN];
+const PREVIOUS_PRODUCER: &str = "0.1.16";
+const PLAN: &str = "bounded-discovery-v6";
+const EARLIER_PLANS: [&str; 4] = [
+    EARLIER_PLAN,
+    SAMPLELESS_PLAN,
+    SEPARATE_VOLUME_PLAN,
+    PREVIOUS_PLAN,
+];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
 
 struct Temp(PathBuf);
@@ -147,6 +156,7 @@ fn runs(dir: &Path) -> usize {
 fn producer(plan: &str) -> Option<&'static str> {
     match plan {
         SAMPLELESS_PLAN => Some(SAMPLELESS_PRODUCER),
+        SEPARATE_VOLUME_PLAN => Some(SEPARATE_VOLUME_PRODUCER),
         PREVIOUS_PLAN => Some(PREVIOUS_PRODUCER),
         _ => None,
     }
@@ -184,9 +194,12 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     if checkpoint["discovery_algorithm"] == PLAN {
-        bytes.extend_from_slice(b"\0bounded-discovery-v5");
+        bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
     if checkpoint["discovery_algorithm"] == PREVIOUS_PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v5");
+    }
+    if checkpoint["discovery_algorithm"] == SEPARATE_VOLUME_PLAN {
         bytes.extend_from_slice(b"\0bounded-discovery-v4");
     }
     if checkpoint["discovery_algorithm"] == SAMPLELESS_PLAN {
@@ -428,7 +441,13 @@ fn activated_plan_evidence_resolves_open_work(plan: &str) {
 
 #[test]
 fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
-    let plans = [EARLIER_PLAN, SAMPLELESS_PLAN, PREVIOUS_PLAN, PLAN];
+    let plans = [
+        EARLIER_PLAN,
+        SAMPLELESS_PLAN,
+        SEPARATE_VOLUME_PLAN,
+        PREVIOUS_PLAN,
+        PLAN,
+    ];
     for (from, to) in plans
         .into_iter()
         .flat_map(|from| plans.map(|to| (from, to)))
@@ -457,7 +476,7 @@ fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
     let mut saved = read(&path);
-    saved["discovery_algorithm"] = json!("bounded-discovery-v6");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v7");
     write(&path, &saved);
     assert_eq!(
         mcp::inspect_state(&path).unwrap_err().code,
@@ -481,11 +500,20 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
     for (producer, plan) in [
         ("0.1.12", SAMPLELESS_PLAN),
         ("0.1.13", SAMPLELESS_PLAN),
+        ("0.1.13", SEPARATE_VOLUME_PLAN),
         ("0.1.13", PREVIOUS_PLAN),
+        (SAMPLELESS_PRODUCER, SEPARATE_VOLUME_PLAN),
         (SAMPLELESS_PRODUCER, PREVIOUS_PLAN),
         (SAMPLELESS_PRODUCER, PLAN),
+        (SEPARATE_VOLUME_PRODUCER, SAMPLELESS_PLAN),
+        (SEPARATE_VOLUME_PRODUCER, PREVIOUS_PLAN),
+        (SEPARATE_VOLUME_PRODUCER, PLAN),
         (PREVIOUS_PRODUCER, SAMPLELESS_PLAN),
+        (PREVIOUS_PRODUCER, SEPARATE_VOLUME_PLAN),
+        (PREVIOUS_PRODUCER, PLAN),
         (env!("CARGO_PKG_VERSION"), SAMPLELESS_PLAN),
+        (env!("CARGO_PKG_VERSION"), SEPARATE_VOLUME_PLAN),
+        (env!("CARGO_PKG_VERSION"), PREVIOUS_PLAN),
     ] {
         let mut claimed = saved.clone();
         claimed["producer_version"] = json!(producer);

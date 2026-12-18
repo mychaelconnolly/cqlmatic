@@ -201,6 +201,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v6");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v5" {
         bytes.extend_from_slice(b"\0bounded-discovery-v5");
     }
@@ -526,9 +529,10 @@ fn as_plan_request(dir: &Temp, index: usize, plan: &str, change: impl Fn(&mut Va
     saved["request_sha256"] = json!(sha256_hex(&serde_json::to_vec(&typed).unwrap()));
     saved["request"] = serde_json::to_value(&typed).unwrap();
     saved["discovery_algorithm"] = json!(plan);
-    // Only 0.1.15 wrote the plan before this one and only 0.1.14 the sampleless plan; the
-    // earlier plan here is this build's own history.
+    // Only 0.1.16 wrote v5, 0.1.15 wrote v4, and 0.1.14 wrote the sampleless plan; the earlier
+    // plan here is this build's own history.
     saved["producer_version"] = json!(match plan {
+        "bounded-discovery-v5" => "0.1.16",
         "bounded-discovery-v4" => "0.1.15",
         "bounded-discovery-v3" => "0.1.14",
         _ => env!("CARGO_PKG_VERSION"),
@@ -588,9 +592,13 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
             (None, None)
         );
         status(&dir);
-        // The same history as the plan of 0.1.15 or the sampleless plan keeps that plan's own
-        // unclipped figures; the sampleless plan took no value sample.
-        for (plan, most) in [("bounded-discovery-v4", 21), ("bounded-discovery-v3", 20)] {
+        // The same history as the plans of 0.1.16, 0.1.15 or 0.1.14 keeps each plan's own
+        // unclipped figures; 0.1.16 combined volume and dataset, 0.1.14 took no value sample.
+        for (plan, low, most) in [
+            ("bounded-discovery-v5", 3, 20),
+            ("bounded-discovery-v4", 4, 21),
+            ("bounded-discovery-v3", 4, 20),
+        ] {
             let retained = as_plan_request(&dir, 0, plan, |_| {});
             let inspected = mcp::inspect_state(&retained).unwrap();
             let cost = mcp::cost(&inspected, 0).searches;
@@ -598,7 +606,7 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
                 (Some(2), Some(2), Some(2), Some(false))
             } else {
                 // A literal type selector answers its #type facet from the volume.
-                (Some(4), Some(4), Some(most), Some(true))
+                (Some(low), Some(low), Some(most), Some(true))
             };
             assert_eq!(
                 (
@@ -628,8 +636,8 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         );
     }
 
-    // A repository source: the sampleless plan keeps Quick's (4, 4, 21) and the plan of 0.1.15,
-    // with its value sample, (4, 4, 22); the current plan lists datasets with the volume,
+    // A repository source: the sampleless plan keeps Quick's (4, 4, 21), 0.1.15 with its value
+    // sample keeps (4, 4, 22), and 0.1.16 plus the current plan list datasets with the volume,
     // (3, 3, 21).
     let dir = Temp::new();
     confirm(
@@ -643,6 +651,8 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         let cost = mcp::cost(&mcp::inspect_state(path).unwrap(), 0).searches;
         (cost.expected_low, cost.minimum_all_live, cost.expected_high)
     };
+    assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
+    as_plan_request(&dir, 0, "bounded-discovery-v5", |_| {});
     assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
     as_plan_request(&dir, 0, "bounded-discovery-v4", |_| {});
     assert_eq!(figures(&path), (Some(4), Some(4), Some(22)));

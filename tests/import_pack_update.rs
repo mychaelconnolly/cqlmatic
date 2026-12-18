@@ -1492,3 +1492,386 @@ fn folded_field_matches_exact_id_value_correction_in_place() {
     );
     assert_eq!(r["action"]["counts"]["values_added"], 0);
 }
+
+#[test]
+fn unchanged_retained_duplicate_tag_group_reimports_idempotently_and_preserves_additions() {
+    let source2 = "env:repo:second";
+    let selectors2 = json!({"repo":"second_repo","type":"second_type"});
+    let mut legacy_tag = field(
+        "env:field:example:Cps-version",
+        "#Cps.version",
+        SOURCE,
+        LEGACY,
+    );
+    legacy_tag["is_tag"] = json!(true);
+    legacy_tag["description"] = json!("Legacy tag spelling");
+    legacy_tag["observation_window"] = json!(window(4));
+
+    let mut discovered_tag = field(
+        "env:field:deadbeef12345678:#Cps.version",
+        "Cps.version",
+        SOURCE,
+        "prov:disc-old",
+    );
+    discovered_tag["is_tag"] = json!(true);
+    discovered_tag["observation_window"] = json!(window(4));
+
+    let mut hyphen_tag = field(
+        "env:field:example:Cps-hyphen",
+        "Cps-version",
+        SOURCE,
+        LEGACY,
+    );
+    hyphen_tag["is_tag"] = json!(true);
+    let data_dot = field("env:field:example:Cps-data", "Cps.version", SOURCE, LEGACY);
+    let data_hash = field(
+        "env:field:example:Cps-hash-data",
+        "#Cps.version",
+        SOURCE,
+        LEGACY,
+    );
+
+    let mut src2 = source(source2, selectors2.clone(), LEGACY);
+    src2["evidence"] = json!({"observed":true,"observation_window":window(4)});
+    let mut src2_field = field("env:field:second:host", "host", source2, LEGACY);
+    src2_field["observation_window"] = json!(window(4));
+
+    let old = pack(
+        5,
+        PackData {
+            sources: vec![source(SOURCE, selectors(), LEGACY), src2],
+            fields: vec![
+                legacy_tag.clone(),
+                discovered_tag.clone(),
+                hyphen_tag.clone(),
+                data_dot.clone(),
+                data_hash.clone(),
+                src2_field,
+            ],
+            values: vec![
+                sample(
+                    "env:value:cps-legacy",
+                    "env:field:example:Cps-version",
+                    "sample",
+                    json!("1.0"),
+                    LEGACY,
+                ),
+                sample(
+                    "env:value:cps-disc",
+                    "env:field:deadbeef12345678:#Cps.version",
+                    "sample",
+                    json!("2.0"),
+                    "prov:disc-old",
+                ),
+            ],
+            provenance: vec![proof(LEGACY, 4), proof("prov:disc-old", 4)],
+            annotations: vec![annotation(SOURCE, "Retained source review")],
+        },
+    );
+
+    // Copy the active pack, refresh the second source via discovery merge, and add an unrelated
+    // field on the first source; update mode must exempt the unchanged retained duplicate group.
+    let mut s2_discovery_src = source(source2, selectors2, "prov:s2-fresh");
+    s2_discovery_src["evidence"] = json!({"observed":true,"observation_window":window(7)});
+    let mut s2_discovery_field = field("env:field:second:host", "host", source2, "prov:s2-fresh");
+    s2_discovery_field["observation_window"] = json!(window(7));
+    let s2_discovery = pack(
+        8,
+        PackData {
+            sources: vec![s2_discovery_src],
+            fields: vec![s2_discovery_field],
+            provenance: vec![proof("prov:s2-fresh", 7)],
+            ..PackData::default()
+        },
+    );
+    let mut copied = environment::merge(&old, &s2_discovery).unwrap();
+    let mut unrelated = field("env:field:example:extra", "extra", SOURCE, "prov:s2-fresh");
+    unrelated["observation_window"] = json!(window(7));
+    copied.data.fields.push(unrelated.clone());
+    reseal(&mut copied);
+
+    let first = update(&old, &copied);
+    assert!(first.not_applied.is_empty(), "{:?}", first.not_applied);
+    assert_eq!(first.counts.reidentified.fields, 0);
+    assert_eq!(first.counts.reidentified.values, 0);
+    assert_eq!(first.counts.fields_added, 1);
+    assert_eq!(first.counts.fields_updated, 1);
+    assert_eq!(first.counts.fields_unchanged, 5);
+    assert_eq!(
+        by_id(&first.pack.data.fields, "env:field:example:Cps-version"),
+        &legacy_tag
+    );
+    assert_eq!(
+        by_id(
+            &first.pack.data.fields,
+            "env:field:deadbeef12345678:#Cps.version"
+        ),
+        &discovered_tag
+    );
+    assert_eq!(
+        by_id(&first.pack.data.fields, "env:field:example:Cps-hyphen"),
+        &hyphen_tag
+    );
+    assert_eq!(
+        by_id(&first.pack.data.fields, "env:field:example:Cps-data"),
+        &data_dot
+    );
+    assert_eq!(
+        by_id(&first.pack.data.fields, "env:field:example:Cps-hash-data"),
+        &data_hash
+    );
+    assert_eq!(
+        by_id(&first.pack.data.fields, "env:field:example:extra"),
+        &unrelated
+    );
+    assert_eq!(
+        by_id(&first.pack.data.values, "env:value:cps-legacy")["field_id"],
+        "env:field:example:Cps-version"
+    );
+    assert_eq!(
+        by_id(&first.pack.data.values, "env:value:cps-disc")["field_id"],
+        "env:field:deadbeef12345678:#Cps.version"
+    );
+    assert_eq!(first.pack.data.annotations, old.data.annotations);
+
+    // Repeating the update makes no semantic changes and keeps the exact content digest.
+    let second = update(&first.pack, &copied);
+    assert!(second.not_applied.is_empty());
+    assert_eq!(second.pack.content_digest, first.pack.content_digest);
+    assert_eq!(second.pack.data, first.pack.data);
+
+    // Reimporting the active pack itself is a no-op.
+    let self_import = update(&first.pack, &first.pack);
+    assert_eq!(self_import.pack.content_digest, first.pack.content_digest);
+    assert_eq!(
+        self_import.counts.fields_unchanged,
+        first.pack.data.fields.len()
+    );
+
+    // Source ID remapping still recognizes the unchanged retained duplicate group cleanly.
+    let mut remapped = copied.clone();
+    remapped.data.sources[0]["id"] = json!("env:repo:remapped-alias");
+    for f in &mut remapped.data.fields {
+        if f["source_id"] == SOURCE {
+            f["source_id"] = json!("env:repo:remapped-alias");
+        }
+    }
+    remapped.data.annotations[0]["source_id"] = json!("env:repo:remapped-alias");
+    reseal(&mut remapped);
+    let after_remap = update(&first.pack, &remapped);
+    assert_eq!(after_remap.pack.content_digest, first.pack.content_digest);
+    assert_eq!(after_remap.pack.data, first.pack.data);
+}
+
+#[test]
+fn new_or_modified_duplicate_tag_groups_are_refused_with_competing_identities() {
+    let mut f1 = field(
+        "env:field:example:Cps-version",
+        "#Cps.version",
+        SOURCE,
+        LEGACY,
+    );
+    f1["is_tag"] = json!(true);
+    let mut f2 = field(
+        "env:field:deadbeef12345678:#Cps.version",
+        "Cps.version",
+        SOURCE,
+        LEGACY,
+    );
+    f2["is_tag"] = json!(true);
+
+    // Case 1: Brand-new duplicate group when retained pack has neither.
+    let base = simple();
+    let mut new_dup = base.clone();
+    new_dup.data.fields.push(f1.clone());
+    new_dup.data.fields.push(f2.clone());
+    reseal(&mut new_dup);
+    let err = environment::import_update(&base, &new_dup, &BTreeSet::new()).unwrap_err();
+    assert_eq!(err.code, "PACK_INTEGRITY");
+    for expected in [
+        "env:field:example:Cps-version",
+        "env:field:deadbeef12345678:#Cps.version",
+        SOURCE,
+        "#Cps.version",
+        "is_tag=true",
+    ] {
+        assert!(err.message.contains(expected), "{}", err.message);
+    }
+
+    // Case 2: Retained pack has only one of the pair; incoming sends both.
+    let mut one_retained = base.clone();
+    one_retained.data.fields.push(f1.clone());
+    reseal(&mut one_retained);
+    let err = environment::import_update(&one_retained, &new_dup, &BTreeSet::new()).unwrap_err();
+    assert_eq!(err.code, "PACK_INTEGRITY");
+    assert!(
+        err.message.contains("env:field:example:Cps-version")
+            && err
+                .message
+                .contains("env:field:deadbeef12345678:#Cps.version"),
+        "{}",
+        err.message
+    );
+
+    // Case 3: Retained pack has both, but incoming modifies one member (description, coverage,
+    // provenance body, or field ID).
+    let both_retained = new_dup.clone();
+    for mutation in ["description", "coverage", "provenance", "id"] {
+        let mut modified = both_retained.clone();
+        match mutation {
+            "description" => modified.data.fields[1]["description"] = json!("Modified"),
+            "coverage" => modified.data.fields[2]["coverage"]["observed"] = json!(false),
+            "provenance" => modified.data.provenance[0]["notes"] = json!("Changed provenance"),
+            "id" => modified.data.fields[2]["id"] = json!("env:field:other:#Cps.version"),
+            _ => unreachable!(),
+        }
+        reseal(&mut modified);
+        let err =
+            environment::import_update(&both_retained, &modified, &BTreeSet::new()).unwrap_err();
+        assert_eq!(err.code, "PACK_INTEGRITY", "{mutation}");
+        assert!(
+            err.message.contains("env:field:example:Cps-version")
+                && err.message.contains("#Cps.version")
+                && err.message.contains(SOURCE),
+            "{mutation}: {}",
+            err.message
+        );
+    }
+
+    // Case 4: Append mode (import_history) still preserves strict conflict rejection.
+    let mut conflicting = both_retained.clone();
+    conflicting.data.fields[1]["description"] = json!("Append conflict");
+    reseal(&mut conflicting);
+    assert!(environment::import_history(&both_retained, &conflicting).is_err());
+    assert_eq!(
+        environment::import_history(&both_retained, &both_retained)
+            .unwrap()
+            .content_digest,
+        both_retained.content_digest
+    );
+}
+
+#[test]
+fn sparse_source_boundary_survives_unrelated_updates_and_quiet_followup_stays_unresolved() {
+    let sparse_id = "env:repo:sparse";
+    let busy_id = "env:repo:busy";
+    let sparse_sel = json!({"repo":"sparse_repo","type":"sparse_type"});
+    let busy_sel = json!({"repo":"busy_repo","type":"busy_type"});
+
+    let mut sparse = source(sparse_id, sparse_sel.clone(), "prov:stale-sparse");
+    sparse["inventory_status"] = json!("stale");
+    sparse["evidence"] = json!({"observed":true,"observation_window":"2026-01-01 to 2026-01-04"});
+    let mut stale_proof = proof("prov:stale-sparse", 4);
+    stale_proof["coverage_status"] = json!("stale");
+
+    let mut busy = source(busy_id, busy_sel.clone(), LEGACY);
+    busy["evidence"] = json!({"observed":true,"observation_window":window(4)});
+
+    let old = pack(
+        5,
+        PackData {
+            sources: vec![sparse, busy],
+            provenance: vec![stale_proof, proof(LEGACY, 4)],
+            ..PackData::default()
+        },
+    );
+
+    // Unrelated updates to `busy` advance pack.created_at from day 5 to day 9.
+    let mut current = old.clone();
+    for d in [7, 9] {
+        let mut busy_upd = source(busy_id, busy_sel.clone(), &format!("prov:busy-{d}"));
+        busy_upd["evidence"] = json!({"observed":true,"observation_window":window(d)});
+        let incoming = pack(
+            d,
+            PackData {
+                sources: vec![busy_upd],
+                provenance: vec![proof(&format!("prov:busy-{d}"), d)],
+                ..PackData::default()
+            },
+        );
+        let res = update(&current, &incoming);
+        assert!(res.not_applied.is_empty());
+        current = res.pack;
+    }
+    assert_eq!(current.created_at, day(9));
+    // Replaying the day-9 update is idempotent (frozen boundary does not churn the pack).
+    let mut busy_day9 = source(busy_id, busy_sel, "prov:busy-9");
+    busy_day9["evidence"] = json!({"observed":true,"observation_window":window(9)});
+    let day9_pack = pack(
+        9,
+        PackData {
+            sources: vec![busy_day9],
+            provenance: vec![proof("prov:busy-9", 9)],
+            ..PackData::default()
+        },
+    );
+    assert_eq!(
+        update(&current, &day9_pack).pack.content_digest,
+        current.content_digest
+    );
+
+    // A straddling positive on `sparse` (day 4..6) is skipped with a clear reason while an
+    // independently eligible field still applies.
+    let mut straddling_src = source(sparse_id, sparse_sel.clone(), "prov:straddle");
+    straddling_src["evidence"] =
+        json!({"observed":true,"observation_window":format!("{}/{}", day(4), day(6))});
+    let mut straddle_proof = proof("prov:straddle", 6);
+    straddle_proof["observation_window"] = json!(format!("{}/{}", day(4), day(6)));
+    let mut new_field = field("env:field:sparse:evt", "evt", sparse_id, "prov:straddle");
+    new_field["observation_window"] = json!(format!("{}/{}", day(4), day(6)));
+    let straddling = pack(
+        9,
+        PackData {
+            sources: vec![straddling_src],
+            fields: vec![new_field],
+            provenance: vec![straddle_proof],
+            ..PackData::default()
+        },
+    );
+    let skipped = update(&current, &straddling);
+    assert_eq!(skipped.not_applied.len(), 1);
+    assert_eq!(skipped.not_applied[0].reason, "unorderable-against-stale");
+    assert_eq!(skipped.pack.data.sources[0]["inventory_status"], "stale");
+    assert_eq!(skipped.pack.data.fields.len(), 1);
+    current = skipped.pack;
+
+    // A quiet follow-up wholly after the frozen day-5 boundary (day 6..7, observed=false) still
+    // leaves `sparse` unresolved with `positive-observation-required`.
+    let mut quiet_src = source(sparse_id, sparse_sel.clone(), "prov:quiet-7");
+    quiet_src["evidence"] = json!({"observed":false,"observation_window":window(7)});
+    let quiet = pack(
+        9,
+        PackData {
+            sources: vec![quiet_src],
+            provenance: vec![proof("prov:quiet-7", 7)],
+            ..PackData::default()
+        },
+    );
+    let quiet_res = update(&current, &quiet);
+    assert_eq!(quiet_res.not_applied.len(), 1);
+    assert_eq!(
+        quiet_res.not_applied[0].reason,
+        "positive-observation-required"
+    );
+    assert_eq!(quiet_res.pack.data.sources[0]["inventory_status"], "stale");
+
+    // A positive follow-up starting day 6 (> frozen day-5 boundary, even though pack.created_at is
+    // day 9!) clears `sparse` and removes its frozen boundary.
+    let mut fresh_src = source(sparse_id, sparse_sel, "prov:fresh-7");
+    fresh_src["evidence"] = json!({"observed":true,"observation_window":window(7)});
+    let fresh = pack(
+        9,
+        PackData {
+            sources: vec![fresh_src],
+            provenance: vec![proof("prov:fresh-7", 7)],
+            ..PackData::default()
+        },
+    );
+    let cleared = update(&current, &fresh);
+    assert!(cleared.not_applied.is_empty(), "{:?}", cleared.not_applied);
+    assert_eq!(
+        cleared.pack.data.sources[0]["inventory_status"],
+        "observed-only"
+    );
+    assert_eq!(cleared.pack.data.sources[0]["evidence"]["observed"], true);
+}

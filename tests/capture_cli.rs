@@ -2913,7 +2913,7 @@ const NOTE_HEADING: &str = "CQLmatic check found the issues below and did not bl
 const ACCEPTED_HEADING: &str =
     "CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result.";
 const ACCEPTED_SORT_HEAD: &str = "- Accepted blocking warnings in this query: CQL_SORT_HEAD. Verify each override is intentional.";
-const DENY_HEADING: &str = "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: reason to it, naming that warning's code and why.";
+const DENY_HEADING: &str = "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right to it, naming that warning's code and at least 8 non-space characters explaining why.";
 const SORT_HEAD: &str =
     "#type=synthetic | groupBy([alpha_field], limit=max) | sort(_count) | head(3)";
 
@@ -3432,15 +3432,19 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
         for (query, codes) in [
             (
                 format!("{SORT_HEAD}\n// cqlmatic accept CQL_SORT_HEAD: ok"),
-                vec!["CQL_SORT_HEAD", "CQL_UNUSED_ACCEPT"],
+                vec!["CQL_SORT_HEAD", "CQL_INVALID_ACCEPT"],
+            ),
+            (
+                "#type=synthetic | head(5)\n// cqlmatic accept CQL_SORT_HEAD: reason".into(),
+                vec!["CQL_INVALID_ACCEPT"],
             ),
             (
                 format!("#type=synthetic | x := \"{accept}\" | {}", &SORT_HEAD[18..]),
                 vec!["CQL_SORT_HEAD"],
             ),
             (
-                format!("#type=synthetic | head(5)\n{accept}"),
-                vec!["CQL_UNUSED_ACCEPT"],
+                format!("{SORT_HEAD}\n// cqlmatic accept CQL_DEFAULT_ROW_LIMIT: already reviewed"),
+                vec!["CQL_SORT_HEAD"],
             ),
         ] {
             let reason = denial(dir.ask(client, false, "third-party", &query));
@@ -3451,6 +3455,31 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
                 .collect();
             assert_eq!(listed, codes, "{reason}");
         }
+        // A valid redundant accept runs with an advisory note instead of denying the search.
+        assert_eq!(
+            note(dir.ask(
+                client,
+                false,
+                "third-party",
+                &format!("#type=synthetic | head(5)\n{accept}")
+            )),
+            format!(
+                "{NOTE_HEADING}\n- CQL_UNUSED_ACCEPT at line 2, column 1: No blocking CQL_SORT_HEAD warning applies to this query, so there is nothing to accept. This accept comment is redundant and can be removed."
+            )
+        );
+        assert_eq!(
+            note(dir.ask(
+                client,
+                false,
+                "third-party",
+                &format!(
+                    "{SORT_HEAD}\n{accept}\n// cqlmatic accept CQL_DEFAULT_ROW_LIMIT: already reviewed"
+                )
+            )),
+            format!(
+                "{NOTE_HEADING}\n{ACCEPTED_SORT_HEAD}\n- CQL_UNUSED_ACCEPT at line 3, column 1: No blocking CQL_DEFAULT_ROW_LIMIT warning applies to this query, so there is nothing to accept. This accept comment is redundant and can be removed."
+            )
+        );
     }
 }
 
@@ -4941,7 +4970,7 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
         preview["command"]
             .as_str()
             .unwrap()
-            .starts_with("try { Invoke-Expression '"),
+            .starts_with("try { $o = & '"),
         "{preview}"
     );
 

@@ -55,6 +55,9 @@ const SOURCE_FILES = new Set([
   'site/theme.test.cjs', 'site/quick-start.test.cjs', 'site/examples.test.cjs',
   'site/wrangler.jsonc', 'site/wrangler.docs.jsonc',
 ]);
+const COMPATIBILITY_ANCHORS = new Map([
+  ['README.md', new Map([['try-v0117', ['try-v0116']]])],
+]);
 const HTML_TAG = /<[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
 const escape = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 const decode = value => value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, code) => {
@@ -115,12 +118,14 @@ export function renderMarkdown(source, markdown) {
   const baseCode = renderer.code;
   const baseTable = renderer.table;
   const headings = [];
+  const compatibility = COMPATIBILITY_ANCHORS.get(source);
   renderer.heading = function ({ tokens, depth }) {
     textRenderer.parser = this.parser;
     const text = decode(this.parser.parseInline(tokens, textRenderer));
     const id = slugger.slug(text);
     headings.push({ text, id, depth });
-    return `<h${depth} id="${escape(id)}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
+    const anchors = (compatibility?.get(id) || []).map(alias => `<a id="${escape(alias)}"></a>`).join('');
+    return `<h${depth} id="${escape(id)}">${anchors}${this.parser.parseInline(tokens)}</h${depth}>\n`;
   };
   renderer.code = function (token) { return baseCode.call(this, token).replace('<pre>', '<pre tabindex="0">'); };
   renderer.table = function (token) { return `<div class="docs-table" role="region" aria-label="Reference table" tabindex="0">${baseTable.call(this, token)}</div>\n`; };
@@ -258,7 +263,7 @@ function shell({ title, description, route, content, navigation: nav = '', foote
     ${nav ? `<aside class="docs-sidebar">${nav}</aside>` : ''}
     <main id="main" class="docs-main" tabindex="-1">${content}${footer}</main>
   </div>
-  <footer class="site-footer wrap"><p>CQLmatic <span>v0.1.16 documentation</span></p><p><a href="${HOSTS.landing}/">Project home</a> · <a href="${REPOSITORY}">GitHub</a></p></footer>
+  <footer class="site-footer wrap"><p>CQLmatic <span>v0.1.17 documentation</span></p><p><a href="${HOSTS.landing}/">Project home</a> · <a href="${REPOSITORY}">GitHub</a></p></footer>
 </body>
 </html>
 `;
@@ -283,7 +288,7 @@ export function buildSite({ root = ROOT, commit } = {}) {
     for (const document of documents) {
       const content = rewriteHtml(document.html, (href, kind) => resolveLink(root, registry, landing, commit, document, href, kind, assets));
       const html = host === 'landing' ? content : shell({
-        title: document.title, description: `${document.label} for CQLmatic 0.1.16.`, route: document.route,
+        title: document.title, description: `${document.label} for CQLmatic 0.1.17.`, route: document.route,
         navigation: navigation(document.source), content: `<article class="docs-article">${content}</article>`,
         footer: `<p class="docs-source"><a href="${github(commit, document.source)}">View Markdown source</a> · <a href="${github(commit, '', true)}">Source ${commit.slice(0, 12)}</a></p>`,
       });
@@ -294,7 +299,7 @@ export function buildSite({ root = ROOT, commit } = {}) {
   }
   output.set('landing/_redirects', read(root, 'site/public/_redirects'));
   output.set('docs/404.html', Buffer.from(stamp(shell({ title: 'Page not found', description: 'This documentation page could not be found. Return to the CQLmatic documentation index.', route: '/404.html', notFound: true, content: '<article class="docs-article docs-not-found"><h1>That page isn’t here.</h1><p>The address may have changed or the page may not exist.</p><p><a href="/">Return to the documentation index</a></p></article>' }))));
-  output.set('BUILD.json', Buffer.from(`${JSON.stringify({ source_commit: commit, version: '0.1.16', documentation_pages: DOCUMENTS.length, hosts: HOSTS }, null, 2)}\n`));
+  output.set('BUILD.json', Buffer.from(`${JSON.stringify({ source_commit: commit, version: '0.1.17', documentation_pages: DOCUMENTS.length, hosts: HOSTS }, null, 2)}\n`));
   const sums = [...output.keys()].sort().map(path => `${sha256(output.get(path))}  ${path}\n`).join('');
   output.set('SITE-SHA256SUMS', Buffer.from(sums));
   const dist = join(root, 'site/dist');

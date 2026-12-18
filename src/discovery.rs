@@ -42,6 +42,15 @@ const TAG_CANDIDATES: [&str; 9] = [
     "#event.kind",
 ];
 const MAX_FIELDS_PER_SOURCE: usize = 4000;
+const PARTIAL_FIELDSET_LIMIT: usize = MAX_FIELDS_PER_SOURCE + 1;
+/// Provenance sampling method emitted when a bounded field listing (`fieldset() | head(4001)`) runs.
+pub const PARTIAL_LISTING_METHOD: &str = "bounded-fieldset-head";
+/// Provenance sampling budget emitted for a bounded field listing.
+pub const PARTIAL_LISTING_BUDGET: &str = "4000-retained/4001-sentinel";
+/// Provenance sampling method emitted when targeted `population_fields` runs without a field listing.
+pub const TARGETED_LISTING_OMITTED_METHOD: &str = "targeted-population-only";
+/// Provenance sampling budget emitted when targeted `population_fields` omits a field listing.
+pub const TARGETED_LISTING_OMITTED_BUDGET: &str = "listing-omitted";
 const MAX_SOURCES: usize = 100;
 const MAX_QUERIES: u32 = 1000;
 const POPULATION_CHUNK: usize = 20;
@@ -113,6 +122,49 @@ impl DiscoveryDepth {
     }
 }
 
+/// Listing coverage recorded on a source's provenance in a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingCoverage {
+    /// No partial or omitted listing signal is attached to the source.
+    Complete,
+    /// A bounded field listing hit the 4,001-row sentinel and retained at most 4,000 names.
+    Partial,
+    /// Targeted `population_fields` discovery ran without a field listing.
+    Unknown,
+}
+
+/// Inspect a source's linked provenance records for bounded/partial or omitted field listing coverage.
+pub fn source_listing_coverage(pack: &Pack, provenance_ids: &[String]) -> ListingCoverage {
+    let mut unknown = false;
+    for evidence in &pack.data.provenance {
+        let Some(id) = evidence["id"].as_str() else {
+            continue;
+        };
+        if !provenance_ids.iter().any(|candidate| candidate == id)
+            || !matches!(
+                evidence["source_type"].as_str(),
+                Some("ngsiem-api" | "mcp-observation" | "console-export")
+            )
+        {
+            continue;
+        }
+        let method = evidence["sampling"]["method"].as_str();
+        if evidence["coverage_status"] == "partial" && method == Some(PARTIAL_LISTING_METHOD) {
+            return ListingCoverage::Partial;
+        }
+        if evidence["coverage_status"] == "incomplete"
+            && method == Some(TARGETED_LISTING_OMITTED_METHOD)
+        {
+            unknown = true;
+        }
+    }
+    if unknown {
+        ListingCoverage::Unknown
+    } else {
+        ListingCoverage::Complete
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -123,8 +175,21 @@ pub struct DiscoverRequest {
     pub end: String,
     #[serde(default)]
     pub census: bool,
+    /// Run only the explicitly authorized environment-wide source census.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scout_only: bool,
+    /// The scout execution target, independent of the environment's default view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scout_repository: Option<String>,
+    /// Allow wide sources to use bounded 4,001-row sentinel listings and let targeted
+    /// `population_fields` run without an unbounded listing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_listing: bool,
     #[serde(default, skip_serializing_if = "DiscoveryDepth::is_full")]
     pub depth: DiscoveryDepth,
+    /// Skip sources-only census updates that conflict with narrower retained selector restrictions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_conflicts: bool,
     #[serde(default)]
     pub sources: Vec<Scope>,
     #[serde(default)]
@@ -144,6 +209,12 @@ pub struct DiscoverRequest {
     pub max_seconds: u64,
 }
 impl DiscoverRequest {
+    pub fn repository(&self) -> &str {
+        self.scout_repository
+            .as_deref()
+            .unwrap_or(&self.environment.view)
+    }
+
     pub fn normalize_inputs(mut self) -> Result<Self, Diagnostic> {
         self.environment = environment::normalize_identity(self.environment)?;
         self.start = environment::normalize_request_time(&self.start)?;
@@ -231,6 +302,8 @@ pub struct DiscoverReport {
     pub active_pack_updated: bool,
     pub captures: Vec<Capture>,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_proof: Option<crate::mcp::NativeProof>,
 }
 fn fail(msg: &str) -> Diagnostic {
     Diagnostic::error("DISCOVERY_EVIDENCE", msg)
@@ -264,6 +337,23 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
     if r.max_queries == 0 || r.max_queries > 1000 || r.max_seconds == 0 || r.max_seconds > 3600 {
         return Err(fail("Budgets are 1..1000 queries and 1..3600 seconds."));
     }
+    if r.scout_only {
+        if !r.census
+            || r.depth != DiscoveryDepth::SourcesOnly
+            || !r.sources.is_empty()
+            || r.scout_repository.as_deref() != Some("search-all")
+            || r.max_queries != 1
+            || r.max_seconds > 600
+        {
+            return Err(fail(
+                "Native scout-only requests require census=true, sources-only depth, no selected sources, search-all, one query and 1..600 seconds.",
+            ));
+        }
+    } else if r.scout_repository.is_some() {
+        return Err(fail(
+            "A separate scout repository is supported only by an explicit scout-only request.",
+        ));
+    }
     if r.max_population_fields_per_source
         .is_some_and(|limit| !(1..=MAX_FIELDS_PER_SOURCE).contains(&limit))
     {
@@ -274,10 +364,16 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
             || !r.kind_fields.is_empty()
             || !r.population_fields.is_empty()
             || !r.contracts.is_empty()
-            || r.max_population_fields_per_source.is_some())
+            || r.max_population_fields_per_source.is_some()
+            || r.partial_listing)
     {
         return Err(fail(
             "Sources-only discovery does not measure fields, values or parser declarations.",
+        ));
+    }
+    if r.skip_conflicts && (!r.census || r.depth != DiscoveryDepth::SourcesOnly || r.scout_only) {
+        return Err(fail(
+            "Skip-conflicts mode requires census=true with sources-only depth and cannot be combined with scout_only.",
         ));
     }
     if r.sources.is_empty() && !r.census {
@@ -335,6 +431,7 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
             ));
         }
     }
+    validate_partial_mandatory_cap(r)?;
     Ok(())
 }
 fn validate_scope(s: &Scope) -> Result<(), Diagnostic> {
@@ -624,6 +721,7 @@ pub fn admit(
             "The active pack was created at {created_at}, after the current time {now}, so no new discovery pack can follow it yet. Prepare discovery after that time."
         )));
     }
+    validate_partial_mandatory_cap(r)?;
     if let Some(expected) = try_expected_searches(r)? {
         if expected.minimum_all_live > MAX_QUERIES {
             return Err(fail(&format!(
@@ -654,21 +752,52 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             .map(|s| volume_probe(r, s))
             .collect::<Result<Vec<_>, _>>()?
     };
-    let listings = "fieldset for every source with events, after every source's combined volume and dataset search";
+    let all_targeted = r.partial_listing
+        && !r.census
+        && !r.sources.is_empty()
+        && r.sources.iter().all(|s| field_selection(r, s).is_some());
+    let listings = if all_targeted {
+        "field listing omitted for targeted population_fields sources; listing coverage is reported as unknown"
+    } else if r.partial_listing {
+        "bounded fieldset (head 4001 sentinel, at most 4000 retained names) for every source without targeted population_fields, after every source's combined volume and dataset search"
+    } else {
+        "fieldset for every source with events, after every source's combined volume and dataset search"
+    };
     let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window",VALUE_SAMPLE_STAGE,VALUE_STAGE],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
+    if r.scout_only {
+        result["scout_only"] = json!(true);
+        result["repository"] = json!(r.repository());
+        result["deferred_stages"] = json!([]);
+        result["depth"] = json!(r.depth);
+        result["searches"] = json!({"expected_low":1,"minimum_all_live":1,"expected_high":1,"limit":1,"below_expected_high":false});
+        return Ok(result);
+    }
+    if r.partial_listing {
+        result["partial_listing"] = json!(true);
+    }
     if r.depth == DiscoveryDepth::SourcesOnly {
         result["depth"] = json!(r.depth);
         result["deferred_stages"] =
             json!(["source volume checks for sources found by explicit census"]);
     }
+    if r.skip_conflicts {
+        result["skip_conflicts"] = json!(true);
+    }
     if let Some(limit) = r.max_population_fields_per_source {
         result["max_population_fields_per_source"] = json!(limit);
+        let rare_stage = if all_targeted {
+            "rare-kind fieldsets skipped when targeted population_fields omit the field listing"
+        } else if r.partial_listing {
+            "up to ten bounded rare-kind fieldsets (head 4001 sentinel) over the full request window (including events without the chosen discriminator), when the field listing covered only the shorter sample window"
+        } else {
+            "up to ten rare-kind fieldsets over the full request window (including events without the chosen discriminator), when the field listing covered only the shorter sample window"
+        };
         result["deferred_stages"] = json!([
             "base measurements for sources found by explicit census",
             listings,
             TAG_STAGE,
             "record-kind facets over the full request window",
-            "up to ten rare-kind fieldsets over the full request window (including events without the chosen discriminator), when the field listing covered only the shorter sample window",
+            rare_stage,
             "capped population fields: requested, newly discovered, then sampled",
             VALUE_SAMPLE_STAGE,
             VALUE_STAGE
@@ -681,9 +810,11 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
         } else {
             3
         };
-        result["deferred_stages"][stage] = json!(
+        result["deferred_stages"][stage] = json!(if r.partial_listing {
+            "source-bound explicit population batches over the full request window without a field listing"
+        } else {
             "source-bound explicit population batches; sampled fields use the sample window and unsampled fields use the full request window"
-        );
+        });
     }
     if r.census && !r.sources.is_empty() {
         result["deferred_stages"]
@@ -698,8 +829,16 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
         // The query limit always applies; below the high figure a run can exhaust it.
         result["searches"] = json!({"expected_low":expected.low,"minimum_all_live":expected.minimum_all_live,"expected_high":expected.high,"limit":r.max_queries,"below_expected_high":r.max_queries < expected.high});
     }
-    if r.depth.is_full() {
-        result["deferred_stages"].as_array_mut().expect("stages are an array").push(json!("one source-bound full-window fieldset fallback when positive source volume has an empty recent sample; affected population, tag and value probes use that full window"));
+    if r.depth.is_full() && !all_targeted {
+        let fallback_stage = if r.partial_listing {
+            "one source-bound full-window bounded fieldset fallback (head 4001 sentinel) when positive source volume has an empty recent sample; affected population, tag and value probes use that full window"
+        } else {
+            "one source-bound full-window fieldset fallback when positive source volume has an empty recent sample; affected population, tag and value probes use that full window"
+        };
+        result["deferred_stages"]
+            .as_array_mut()
+            .expect("stages are an array")
+            .push(json!(fallback_stage));
     }
     Ok(result)
 }
@@ -745,8 +884,51 @@ fn fieldset_name(row: &Value) -> Option<&str> {
         .find_map(|key| row.get(key).and_then(Value::as_str))
 }
 
-fn fieldset_fields(rows: &[Value]) -> Result<Vec<String>, Diagnostic> {
-    let mut fields = Vec::new();
+struct FieldListing {
+    fields: Vec<String>,
+    partial: bool,
+}
+
+fn is_bounded_fieldset_probe(probe: &Probe) -> bool {
+    matches!(probe.kind.as_str(), "fieldset" | "kind-fieldset")
+        && probe
+            .query
+            .ends_with(&format!(" | fieldset() | head({PARTIAL_FIELDSET_LIMIT})"))
+}
+
+fn is_partial_fieldset_capture(capture: &Capture) -> bool {
+    is_bounded_fieldset_probe(&capture.probe)
+        && capture.receipt.events.len() == PARTIAL_FIELDSET_LIMIT
+}
+
+fn targeted_listing_skipped(r: &DiscoverRequest, s: &Scope) -> bool {
+    r.partial_listing && field_selection(r, s).is_some()
+}
+
+fn bounded_fieldset_query(s: &Scope, filters: Vec<Predicate>) -> Result<String, Diagnostic> {
+    let query = plan::lower(&Plan {
+        source: s.clone(),
+        filters,
+        steps: vec![
+            Stage::Call {
+                function: "fieldset".into(),
+                args: vec![],
+            },
+            Stage::Head {
+                limit: PARTIAL_FIELDSET_LIMIT as u32,
+            },
+        ],
+    })?
+    .render();
+    checked_query(query)
+}
+
+fn fieldset_listing(rows: &[Value], bounded: bool) -> Result<FieldListing, Diagnostic> {
+    if bounded && rows.len() > PARTIAL_FIELDSET_LIMIT {
+        return Err(fail("Bounded field listing exceeded its 4001-row limit."));
+    }
+    let partial = bounded && rows.len() == PARTIAL_FIELDSET_LIMIT;
+    let mut fields = Vec::with_capacity(rows.len().min(PARTIAL_FIELDSET_LIMIT));
     for row in rows {
         let name = fieldset_name(row).ok_or_else(|| fail("Unrecognized fieldset result shape."))?;
         plan::checked_field(name)?;
@@ -754,10 +936,12 @@ fn fieldset_fields(rows: &[Value]) -> Result<Vec<String>, Diagnostic> {
     }
     fields.sort();
     fields.dedup();
-    if fields.len() > MAX_FIELDS_PER_SOURCE {
+    if bounded {
+        fields.truncate(MAX_FIELDS_PER_SOURCE);
+    } else if fields.len() > MAX_FIELDS_PER_SOURCE {
         return Err(fail("Field budget exceeded; narrow the selected source."));
     }
-    Ok(fields)
+    Ok(FieldListing { fields, partial })
 }
 fn field_selection<'a>(r: &'a DiscoverRequest, s: &Scope) -> Option<&'a [String]> {
     r.population_fields
@@ -857,22 +1041,32 @@ fn tag_counts(
 ) -> Result<Option<Counts>, Diagnostic> {
     let mut counts = BTreeMap::new();
     for p in probes {
-        let Some(rows) = answered.get(&probe_id(&r.environment.view, p)) else {
+        let Some(rows) = answered.get(&probe_id(r.repository(), p)) else {
             return Ok(None);
         };
         population_counts(p, rows, &mut counts)?;
     }
     Ok(Some(counts))
 }
-/// Record-kind candidates the run measures: listed by the source or positive in its tag batch. A
+/// Record-kind candidates the run measures: listed by the source, positive in its tag batch,
+/// or explicitly requested in `kind_fields` when listing coverage is partial or omitted. A
 /// capped run takes its dataset facet from the base measurement.
-fn eligible_kinds<'a>(r: &'a DiscoverRequest, fields: &[String], tags: &Counts) -> Vec<&'a str> {
+fn eligible_kinds<'a>(
+    r: &'a DiscoverRequest,
+    fields: &[String],
+    tags: &Counts,
+    listing_incomplete: bool,
+    full_window: bool,
+) -> Vec<&'a str> {
     record_kind_candidates(r)
         .into_iter()
         .filter(|field| r.max_population_fields_per_source.is_none() || *field != "#event.dataset")
         .filter(|field| {
             fields.iter().any(|name| name == field)
                 || tags.get(*field).is_some_and(|(count, _)| *count > 0)
+                || (listing_incomplete
+                    && r.kind_fields.iter().any(|name| name == field)
+                    && !(full_window && tags.contains_key(*field)))
         })
         .collect()
 }
@@ -909,7 +1103,7 @@ fn base_facet(
     // Every facet follows the answered base measurement of its source.
     let base = volume_probe(r, s)?;
     let (events, mut datasets) =
-        base_measurement(&base.kind, &answered[&probe_id(&r.environment.view, &base)])?;
+        base_measurement(&base.kind, &answered[&probe_id(r.repository(), &base)])?;
     let values = match literal {
         Some(value) => vec![(value.into(), events)],
         None if datasets.len() < KIND_FACET_LIMIT => {
@@ -930,9 +1124,11 @@ fn record_kind_probes(
     fields: &[String],
     tags: &Counts,
     answered: &BTreeMap<String, Vec<Value>>,
+    listing_incomplete: bool,
+    full_window: bool,
 ) -> Result<Vec<Probe>, Diagnostic> {
     let mut probes = Vec::new();
-    for field in eligible_kinds(r, fields, tags) {
+    for field in eligible_kinds(r, fields, tags, listing_incomplete, full_window) {
         if base_facet(r, s, field, answered)?.is_none() {
             probes.push(kind_probe(r, s, field)?);
         }
@@ -947,13 +1143,15 @@ fn kind_facets(
     fields: &[String],
     tags: &Counts,
     answered: &BTreeMap<String, Vec<Value>>,
+    listing_incomplete: bool,
+    full_window: bool,
 ) -> Result<Vec<KindFacet>, Diagnostic> {
-    eligible_kinds(r, fields, tags)
+    eligible_kinds(r, fields, tags, listing_incomplete, full_window)
         .into_iter()
         .map(|field| match base_facet(r, s, field, answered)? {
             Some(facet) => Ok(facet),
             None => kind_facet(
-                &answered[&probe_id(&r.environment.view, &kind_probe(r, s, field)?)],
+                &answered[&probe_id(r.repository(), &kind_probe(r, s, field)?)],
                 field,
                 Some(KIND_FACET_LIMIT),
             ),
@@ -982,11 +1180,12 @@ fn value_sources(
     listing: &[String],
     tags: &Counts,
     full_window: bool,
+    listing_incomplete: bool,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Vec<ValueSource>, Diagnostic> {
-    let id = |p: &Probe| probe_id(&r.environment.view, p);
+    let id = |p: &Probe| probe_id(r.repository(), p);
     let same_window = full_window || window(r, true)? == window(r, false)?;
-    let kinds = eligible_kinds(r, listing, tags);
+    let kinds = eligible_kinds(r, listing, tags, listing_incomplete, full_window);
     let mut sources = Vec::new();
     for field in &r.value_fields {
         // The base listing is complete at any size, and a searched facet below its row limit.
@@ -1039,15 +1238,24 @@ fn value_probes(
     listing: &[String],
     tags: &Counts,
     full_window: bool,
+    listing_incomplete: bool,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Vec<Probe>, Diagnostic> {
-    Ok(value_sources(r, s, listing, tags, full_window, answered)?
-        .into_iter()
-        .filter_map(|source| match source {
-            ValueSource::Search(probe) => Some(probe),
-            ValueSource::Kind { .. } => None,
-        })
-        .collect())
+    Ok(value_sources(
+        r,
+        s,
+        listing,
+        tags,
+        full_window,
+        listing_incomplete,
+        answered,
+    )?
+    .into_iter()
+    .filter_map(|source| match source {
+        ValueSource::Search(probe) => Some(probe),
+        ValueSource::Kind { .. } => None,
+    })
+    .collect())
 }
 
 struct KindFacet {
@@ -1160,7 +1368,9 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
         "tag-detect" => count_row(rows).map(|_| ()),
         "tag-batch" => population_counts(probe, rows, &mut BTreeMap::new()),
         "dataset-facet" => kind_facet(rows, "#event.dataset", None).map(|_| ()),
-        "fieldset" | "kind-fieldset" => fieldset_fields(rows).map(|_| ()),
+        "fieldset" | "kind-fieldset" => {
+            fieldset_listing(rows, is_bounded_fieldset_probe(probe)).map(|_| ())
+        }
         "record-kind-facet" => kind_facet(
             rows,
             probe.field.as_deref().expect("kind probe has a field"),
@@ -1180,7 +1390,7 @@ fn unanswered(
 ) -> Vec<Probe> {
     probes
         .iter()
-        .filter(|p| !answered.contains_key(&probe_id(&r.environment.view, p)))
+        .filter(|p| !answered.contains_key(&probe_id(r.repository(), p)))
         .cloned()
         .collect()
 }
@@ -1196,6 +1406,7 @@ struct SourceMeasurements {
     record_kinds: Vec<Value>,
     full_fields: BTreeSet<String>,
     kind_fields: BTreeSet<String>,
+    listing_partial: bool,
 }
 
 fn capture_key(
@@ -1277,11 +1488,13 @@ fn field_captures_for(
             .filter(|capture| &capture.probe.source == source)
             .map(|capture| {
                 Ok(match capture.probe.kind.as_str() {
-                    "fieldset" => capture
-                        .receipt
-                        .events
-                        .iter()
-                        .any(|row| fieldset_name(row) == Some("#type")),
+                    "fieldset" => fieldset_listing(
+                        &capture.receipt.events,
+                        is_bounded_fieldset_probe(&capture.probe),
+                    )?
+                    .fields
+                    .iter()
+                    .any(|field| field == "#type"),
                     "tag-batch" => {
                         let mut counts = BTreeMap::new();
                         population_counts(&capture.probe, &capture.receipt.events, &mut counts)?;
@@ -1526,20 +1739,38 @@ fn sampled_measurements(
     s: &Scope,
     fields: Vec<String>,
     full_window: bool,
-) -> SourceMeasurements {
+    listing_partial: bool,
+) -> Result<SourceMeasurements, Diagnostic> {
     let fieldset_seen = fields.iter().cloned().collect::<BTreeSet<_>>();
-    let selected = field_selection(r, s).unwrap_or(&fields).to_vec();
+    let selected = match field_selection(r, s) {
+        Some(selected) => selected.to_vec(),
+        None if listing_partial => {
+            let mandatory = validate_mandatory_population(r, s, &fieldset_seen, true)?;
+            let extra = fields
+                .iter()
+                .filter(|field| !mandatory.contains(*field))
+                .cloned();
+            mandatory
+                .iter()
+                .cloned()
+                .chain(extra)
+                .take(MAX_FIELDS_PER_SOURCE)
+                .collect()
+        }
+        None => fields,
+    };
     let full_fields = selected
         .iter()
         .filter(|field| full_window || !fieldset_seen.contains(*field))
         .cloned()
         .collect();
-    SourceMeasurements {
+    Ok(SourceMeasurements {
         fields: selected,
         fieldset_seen,
         full_fields,
+        listing_partial,
         ..SourceMeasurements::default()
-    }
+    })
 }
 enum SourceProgress {
     Pending(Vec<Probe>),
@@ -1548,17 +1779,21 @@ enum SourceProgress {
 
 // Both relay planning and execution follow this dependency graph:
 // base -> tag batch -> kind facets -> rare-kind fieldsets -> selected population -> values.
+#[allow(clippy::too_many_arguments)]
 fn stratified_source(
     r: &DiscoverRequest,
     s: &Scope,
     sampled: &[String],
     full_window: bool,
+    listing_partial: bool,
+    listing_skipped: bool,
     datasets: &[(String, u64)],
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<SourceProgress, Diagnostic> {
     let limit = r
         .max_population_fields_per_source
         .expect("stratified discovery has a population cap");
+    let initial_incomplete = listing_partial || listing_skipped;
     let tags = tag_probes(r, s, full_window)?;
     let Some(tag_counts) = tag_counts(r, &tags, answered)? else {
         return Ok(SourceProgress::Pending(unanswered(r, &tags, answered)));
@@ -1566,6 +1801,7 @@ fn stratified_source(
     let mut measured = SourceMeasurements {
         tags: tag_counts,
         tag_window: Some(window(r, !full_window)?),
+        listing_partial,
         ..SourceMeasurements::default()
     };
     let mut early_observed: BTreeSet<String> = sampled.iter().cloned().collect();
@@ -1581,16 +1817,32 @@ fn stratified_source(
             .filter(|(_, (count, _))| *count > 0)
             .map(|(field, _)| field.clone()),
     );
-    validate_mandatory_population(r, s, &early_observed)?;
-    let kinds = record_kind_probes(r, s, sampled, &measured.tags, answered)?;
+    validate_mandatory_population(r, s, &early_observed, listing_partial)?;
+    let kinds = record_kind_probes(
+        r,
+        s,
+        sampled,
+        &measured.tags,
+        answered,
+        initial_incomplete,
+        full_window,
+    )?;
     let pending = unanswered(r, &kinds, answered);
     if !pending.is_empty() {
         return Ok(SourceProgress::Pending(pending));
     }
-    let mut facets = kind_facets(r, s, sampled, &measured.tags, answered)?
-        .into_iter()
-        .map(|facet| (facet.field.clone(), facet))
-        .collect::<BTreeMap<_, _>>();
+    let mut facets = kind_facets(
+        r,
+        s,
+        sampled,
+        &measured.tags,
+        answered,
+        initial_incomplete,
+        full_window,
+    )?
+    .into_iter()
+    .map(|facet| (facet.field.clone(), facet))
+    .collect::<BTreeMap<_, _>>();
     facets.insert(
         "#event.dataset".into(),
         KindFacet {
@@ -1606,7 +1858,7 @@ fn stratified_source(
     if !listed {
         let base = volume_probe(r, s)?;
         let (volume, _) =
-            base_measurement(&base.kind, &answered[&probe_id(&r.environment.view, &base)])?;
+            base_measurement(&base.kind, &answered[&probe_id(r.repository(), &base)])?;
         let missing_of = |facet: &KindFacet| {
             let covered = facet
                 .values
@@ -1632,15 +1884,7 @@ fn stratified_source(
         if let Some(facet) = chosen {
             let include_missing = (1..=RARE_KIND_EVENTS).contains(&missing_of(facet));
             if include_missing {
-                rare_probes.push(probe(
-                    r,
-                    s,
-                    "kind-fieldset",
-                    &format!("{} | fieldset()", missing_filter(&facet.field)?),
-                    false,
-                    vec![],
-                    Some(facet.field.clone()),
-                )?);
+                rare_probes.push(kind_fieldset_probe(r, s, &facet.field, None)?);
             }
             let mut values = facet
                 .values
@@ -1652,15 +1896,7 @@ fn stratified_source(
                 .into_iter()
                 .take(RARE_KIND_LIMIT - usize::from(include_missing))
             {
-                rare_probes.push(probe(
-                    r,
-                    s,
-                    "kind-fieldset",
-                    &format!("{} | fieldset()", literal_filter(&facet.field, value)?),
-                    false,
-                    vec![],
-                    Some(facet.field.clone()),
-                )?);
+                rare_probes.push(kind_fieldset_probe(r, s, &facet.field, Some(value))?);
             }
         }
     }
@@ -1669,14 +1905,38 @@ fn stratified_source(
         return Ok(SourceProgress::Pending(pending));
     }
     let mut rare_fields = BTreeSet::new();
+    let mut any_partial = listing_partial;
     if full_window {
         rare_fields.extend(sampled.iter().cloned());
     }
     for p in rare_probes {
-        rare_fields.extend(fieldset_fields(
-            &answered[&probe_id(&r.environment.view, &p)],
-        )?);
+        let parsed = fieldset_listing(&answered[&probe_id(r.repository(), &p)], r.partial_listing)?;
+        any_partial |= parsed.partial;
+        rare_fields.extend(parsed.fields);
     }
+    // If a rare-kind listing turned partial after a non-partial sample listing, run any
+    // newly eligible explicitly requested kind facets before computing mandatory population.
+    if any_partial && !initial_incomplete {
+        let extra_kinds =
+            record_kind_probes(r, s, sampled, &measured.tags, answered, true, full_window)?;
+        let pending = unanswered(r, &extra_kinds, answered);
+        if !pending.is_empty() {
+            return Ok(SourceProgress::Pending(pending));
+        }
+        facets = kind_facets(r, s, sampled, &measured.tags, answered, true, full_window)?
+            .into_iter()
+            .map(|facet| (facet.field.clone(), facet))
+            .collect::<BTreeMap<_, _>>();
+        facets.insert(
+            "#event.dataset".into(),
+            KindFacet {
+                field: "#event.dataset".into(),
+                values: datasets.to_vec(),
+                truncated: false,
+            },
+        );
+    }
+    measured.listing_partial = any_partial;
     for field in record_kind_candidates(r) {
         if let Some(facet) = facets.get(field) {
             if facet.values.iter().any(|(_, count)| *count > 0) {
@@ -1704,7 +1964,7 @@ fn stratified_source(
             .filter(|(_, (count, _))| *count > 0)
             .map(|(field, _)| field.clone()),
     );
-    let mandatory = validate_mandatory_population(r, s, &observed)?;
+    let mandatory = validate_mandatory_population(r, s, &observed, any_partial)?;
     measured.fields = match field_selection(r, s) {
         Some(fields) => fields.to_vec(),
         None => {
@@ -1752,7 +2012,7 @@ fn stratified_source(
     for p in population {
         population_counts(
             &p,
-            &answered[&probe_id(&r.environment.view, &p)],
+            &answered[&probe_id(r.repository(), &p)],
             &mut measured.population,
         )?;
     }
@@ -1777,10 +2037,16 @@ pub fn expected_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
     try_expected_searches(r).ok().flatten()
 }
 
-/// The figures of a checkpoint of the plan of 0.1.15 (`bounded-discovery-v4`). That graph is not
+/// The figures of a checkpoint of the plan of 0.1.16 (`bounded-discovery-v5`). That graph is not
 /// executed.
 pub(crate) fn previous_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
     searches_with(r, Graph::Previous).ok().flatten()
+}
+
+/// The figures of a checkpoint of the plan of 0.1.15 (`bounded-discovery-v4`). That graph is not
+/// executed.
+pub(crate) fn separate_volume_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
+    searches_with(r, Graph::SeparateVolume).ok().flatten()
 }
 
 /// The figures of a checkpoint of the plan before automatic value samples
@@ -1801,9 +2067,11 @@ enum Graph {
     /// value sample.
     Sampleless,
     /// `bounded-discovery-v4`: the sampleless graph with one value sample.
+    SeparateVolume,
+    /// `bounded-discovery-v5`: two base searches, rare-kind listings only beside a shorter sample
+    /// listing, and value fields that complete kind evidence over the same window can answer.
     Previous,
-    /// Two base searches, rare-kind listings only beside a shorter sample listing, and value
-    /// fields that complete kind evidence over the same window can answer.
+    /// `bounded-discovery-v6`: the current measurement graph.
     Current,
 }
 
@@ -1811,6 +2079,13 @@ fn searches_with(
     r: &DiscoverRequest,
     graph: Graph,
 ) -> Result<Option<ExpectedSearches>, Diagnostic> {
+    if r.scout_only {
+        return Ok(Some(ExpectedSearches {
+            low: 1,
+            minimum_all_live: 1,
+            high: 1,
+        }));
+    }
     if r.census || r.sources.is_empty() {
         return Ok(None);
     }
@@ -1845,11 +2120,12 @@ fn live_source_searches(
     if r.depth == DiscoveryDepth::SourcesOnly {
         return Ok((1, 1));
     }
-    let current = graph == Graph::Current;
+    let combined_volume = matches!(graph, Graph::Previous | Graph::Current);
+    let partial_listing = graph == Graph::Current && r.partial_listing;
     let value_sample = graph != Graph::Sampleless;
     let tags = tag_probes(r, s, false)?;
     // The volume, the dataset listing unless the volume search carries it, and the field listing.
-    let base = if current { 2 } else { 3 };
+    let base = if combined_volume { 2 } else { 3 };
     let fixed = base + tags.len() + r.value_fields.len();
     let tagged: BTreeSet<&str> = tags
         .iter()
@@ -1884,7 +2160,7 @@ fn live_source_searches(
     // Requested value fields the base measurement answers when the value sample covers the
     // request window: the dataset listing at any size, and the single type of a literal type
     // selector when measured.
-    let dataset_values = if current {
+    let dataset_values = if combined_volume {
         r.value_fields
             .iter()
             .filter(|field| *field == "#event.dataset")
@@ -1892,7 +2168,7 @@ fn live_source_searches(
     } else {
         0
     };
-    let reusable = if current {
+    let reusable = if combined_volume {
         r.value_fields
             .iter()
             .filter(|field| {
@@ -1903,10 +2179,18 @@ fn live_source_searches(
         0
     };
     // Rare-kind listings on a path where the base listing covers the request window.
-    let listed_rare = |rare: usize| if current { 0 } else { rare };
+    let listed_rare = |rare: usize| if combined_volume { 0 } else { rare };
     // The fixed searches of a same-window path: at its cheapest, and with `#event.dataset` reused.
     let reused = fixed - reusable;
     let same_window_fixed = fixed - dataset_values;
+    if partial_listing
+        && selection.is_none()
+        && mandatory.len() > capped.unwrap_or(MAX_FIELDS_PER_SOURCE)
+    {
+        return Err(fail(
+            "Population cap cannot include all requested kind/value fields under partial listing.",
+        ));
+    }
     let (fewest, most) = match selection {
         // The listing decides the fields: one non-kind tag listed alone costs nothing more.
         None => {
@@ -1932,6 +2216,7 @@ fn live_source_searches(
                 let eligible_facet = facets.iter().any(|field| {
                     mandatory.contains(*field) && !tagged.contains(*field) && sample_eligible(field)
                 });
+                let mandatory_eligible = mandatory.iter().any(|field| sample_eligible(field));
                 // With `reserve`, one slot holds an eligible data field: an eligible requested
                 // plain kind when there is one, otherwise an ordinary field. The chunk count
                 // still covers the whole cap.
@@ -1952,9 +2237,10 @@ fn live_source_searches(
                 };
                 // On a split window without fallback, listed plain fields use the sample window
                 // and unlisted fields (including unlisted mandatory tags) use the full window.
-                // Only rare-kind listings name an unlisted data field.
+                // Only rare-kind listings name an unlisted data field, unless partial listing
+                // reserves unlisted mandatory slots directly.
                 let split_direct = |reserve: bool| {
-                    (0..=cap)
+                    let strict = (0..=cap)
                         .filter(|_| split)
                         .flat_map(|listed| {
                             let unlisted = cap - listed;
@@ -1980,7 +2266,32 @@ fn live_source_searches(
                                         + chunks(unlisted)
                                 })
                         })
-                        .max()
+                        .max();
+                    let partial_split = if partial_listing
+                        && split
+                        && (!reserve || mandatory_eligible || mandatory.len() < cap)
+                    {
+                        let max_unlisted = if rare > 0 {
+                            cap
+                        } else {
+                            mandatory.len().min(cap)
+                        };
+                        (0..=max_unlisted)
+                            .map(|unlisted| {
+                                let listed = cap - unlisted;
+                                fixed
+                                    + optional_facets
+                                    + mandatory_plain
+                                    + mandatory_tagged
+                                    + rare
+                                    + chunks(listed)
+                                    + chunks(unlisted)
+                            })
+                            .max()
+                    } else {
+                        None
+                    };
+                    strict.max(partial_split)
                 };
                 let most = |reserve: bool| same_window(reserve).max(split_direct(reserve));
                 let without = most(false).unwrap_or(same_window_fixed);
@@ -1988,6 +2299,19 @@ fn live_source_searches(
                     Some(with) => without.max(with + 1),
                     None => without,
                 }
+            } else if partial_listing && split && !mandatory.is_empty() {
+                let max_unlisted = mandatory.len().min(MAX_FIELDS_PER_SOURCE);
+                let split_chunks = (0..=max_unlisted)
+                    .map(|unlisted| chunks(MAX_FIELDS_PER_SOURCE - unlisted) + chunks(unlisted))
+                    .max()
+                    .unwrap_or(chunks(MAX_FIELDS_PER_SOURCE));
+                let split_most = fixed + facets.len() + split_chunks + usize::from(value_sample);
+                let same_most = same_window_fixed
+                    + usize::from(split)
+                    + facets.len()
+                    + chunks(MAX_FIELDS_PER_SOURCE)
+                    + usize::from(value_sample);
+                split_most.max(same_most)
             } else {
                 // A busy listing can include an eligible data field.
                 let path_fixed =
@@ -2000,6 +2324,55 @@ fn live_source_searches(
             // Over a split window only a fallback, at the cost of its listing, covers the
             // request window.
             let fewest = if split { fixed.min(reused + 1) } else { reused };
+            (fewest, most)
+        }
+        Some(selected) if partial_listing => {
+            let sel_plain_count = selected
+                .iter()
+                .filter(|field| !tagged.contains(field.as_str()))
+                .count();
+            let legal_tagged_facets = facets
+                .iter()
+                .filter(|field| tagged.contains(**field) && legal(field))
+                .count();
+            let requested_plain_facets = facets
+                .iter()
+                .filter(|field| {
+                    !tagged.contains(**field) && r.kind_fields.iter().any(|name| name == **field)
+                })
+                .count();
+            let reused_plain_values = facets
+                .iter()
+                .filter(|field| {
+                    !tagged.contains(**field)
+                        && r.kind_fields.iter().any(|name| name == **field)
+                        && r.value_fields.iter().any(|name| name == **field)
+                })
+                .count();
+            let illegal_plain_values = facets
+                .iter()
+                .filter(|field| {
+                    !tagged.contains(**field)
+                        && !legal(field)
+                        && r.kind_fields.iter().any(|name| name == **field)
+                        && r.value_fields.iter().any(|name| name == **field)
+                })
+                .count();
+            let reusable_type = usize::from(
+                singleton && r.value_fields.iter().any(|field| field == "#type") && legal("#type"),
+            );
+            let sample =
+                usize::from(value_sample && selected.iter().any(|field| sample_eligible(field)));
+            let targeted_fixed = 1 + tags.len() + r.value_fields.len() - dataset_values;
+            let fewest = targeted_fixed - reusable_type - reused_plain_values
+                + requested_plain_facets
+                + chunks(sel_plain_count)
+                + sample;
+            let most = targeted_fixed - illegal_plain_values
+                + requested_plain_facets
+                + legal_tagged_facets
+                + chunks(sel_plain_count)
+                + sample;
             (fewest, most)
         }
         Some(selected) => {
@@ -2178,7 +2551,7 @@ fn quiet_sources_by(
 ) -> Result<Vec<Scope>, Diagnostic> {
     let mut sources = r.sources.clone();
     if r.census {
-        let Some(rows) = answered.get(&probe_id(&r.environment.view, &census_probe(r)?)) else {
+        let Some(rows) = answered.get(&probe_id(r.repository(), &census_probe(r)?)) else {
             return Ok(vec![]);
         };
         census_sources(rows, &mut sources)?;
@@ -2186,7 +2559,7 @@ fn quiet_sources_by(
     let mut quiet = Vec::new();
     for s in sources {
         let p = first_search(r, &s)?;
-        if let Some(rows) = answered.get(&probe_id(&r.environment.view, &p))
+        if let Some(rows) = answered.get(&probe_id(r.repository(), &p))
             && base_measurement(&p.kind, rows)?.0 == 0
         {
             quiet.push(s);
@@ -2201,13 +2574,17 @@ pub(crate) fn frontier_with_policy(
     sparse_fieldset_fallback: bool,
 ) -> Result<Vec<Probe>, Diagnostic> {
     validate_request(r)?;
-    let id = |p: &Probe| probe_id(&r.environment.view, p);
+    let id = |p: &Probe| probe_id(r.repository(), p);
     let mut sources = r.sources.clone();
     if r.census {
         let p = census_probe(r)?;
         let Some(rows) = answered.get(&id(&p)) else {
             return Ok(vec![p]);
         };
+        if r.scout_only {
+            validate_scout_rows(rows)?;
+            return Ok(vec![]);
+        }
         census_sources(rows, &mut sources)?;
     }
     if sources.len() > 100 {
@@ -2243,43 +2620,65 @@ pub(crate) fn frontier_with_policy(
     // Then every live source's listing, so an empty one fails before dependent searches.
     let mut listed = Vec::new();
     for (s, datasets) in live {
-        let listing = fieldset_probe(r, s)?;
-        let Some(mut fields) = answered
-            .get(&id(&listing))
-            .map(|rows| fieldset_fields(rows))
-            .transpose()?
-        else {
-            pending.push(listing);
-            continue;
-        };
-        let mut full_window = false;
-        if sparse_fieldset_fallback && fields.is_empty() {
-            let fallback = sparse_fieldset_probe(r, s)?;
-            let Some(rows) = answered.get(&id(&fallback)) else {
-                pending.push(fallback);
-                continue;
+        let (fields, full_window, listing_partial, listing_skipped) =
+            if targeted_listing_skipped(r, s) {
+                (Vec::new(), true, false, true)
+            } else {
+                let listing = fieldset_probe(r, s)?;
+                let Some(mut parsed) = answered
+                    .get(&id(&listing))
+                    .map(|rows| fieldset_listing(rows, r.partial_listing))
+                    .transpose()?
+                else {
+                    pending.push(listing);
+                    continue;
+                };
+                let mut full_window = false;
+                if sparse_fieldset_fallback && parsed.fields.is_empty() {
+                    let fallback = sparse_fieldset_probe(r, s)?;
+                    let Some(rows) = answered.get(&id(&fallback)) else {
+                        pending.push(fallback);
+                        continue;
+                    };
+                    parsed = fieldset_listing(rows, r.partial_listing)?;
+                    full_window = true;
+                }
+                if parsed.fields.is_empty() {
+                    return Err(fail(EMPTY_FIELD_LISTING));
+                }
+                (parsed.fields, full_window, parsed.partial, false)
             };
-            fields = fieldset_fields(rows)?;
-            full_window = true;
-        }
-        if fields.is_empty() {
-            return Err(fail(EMPTY_FIELD_LISTING));
-        }
         let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
         if record_kind_candidates(r).contains(&"#event.dataset")
             && datasets.iter().any(|(_, count)| *count > 0)
         {
             known_observed.insert("#event.dataset".into());
         }
-        validate_mandatory_population(r, s, &known_observed)?;
-        listed.push((s, datasets, fields, full_window));
+        validate_mandatory_population(r, s, &known_observed, listing_partial)?;
+        listed.push((
+            s,
+            datasets,
+            fields,
+            full_window,
+            listing_partial,
+            listing_skipped,
+        ));
     }
     if !pending.is_empty() {
         return Ok(pending);
     }
-    for (s, datasets, fields, full_window) in listed {
+    for (s, datasets, fields, full_window, listing_partial, listing_skipped) in listed {
         if r.max_population_fields_per_source.is_some() {
-            match stratified_source(r, s, &fields, full_window, &datasets, answered)? {
+            match stratified_source(
+                r,
+                s,
+                &fields,
+                full_window,
+                listing_partial,
+                listing_skipped,
+                &datasets,
+                answered,
+            )? {
                 SourceProgress::Pending(probes) => pending.extend(probes),
                 SourceProgress::Complete(measured) => {
                     let mut values =
@@ -2290,6 +2689,7 @@ pub(crate) fn frontier_with_policy(
                         &fields,
                         &measured.tags,
                         full_window,
+                        measured.listing_partial || listing_skipped,
                         answered,
                     )?);
                     pending.extend(unanswered(r, &values, answered));
@@ -2297,18 +2697,28 @@ pub(crate) fn frontier_with_policy(
             }
             continue;
         }
+        let listing_incomplete = listing_partial || listing_skipped;
         // The tag batch answers before population, so no tag column is counted twice.
         let tags = tag_probes(r, s, full_window)?;
         let Some(tag_counts) = tag_counts(r, &tags, answered)? else {
             pending.extend(unanswered(r, &tags, answered));
             continue;
         };
-        let mut measured = sampled_measurements(r, s, fields.clone(), full_window);
+        let mut measured =
+            sampled_measurements(r, s, fields.clone(), full_window, listing_partial)?;
         measured.tags = tag_counts;
         measured.tag_window = Some(window(r, !full_window)?);
         let pop_probes = selected_population_probes(r, s, &measured)?;
         let mut dependent = pop_probes.clone();
-        dependent.extend(record_kind_probes(r, s, &fields, &measured.tags, answered)?);
+        dependent.extend(record_kind_probes(
+            r,
+            s,
+            &fields,
+            &measured.tags,
+            answered,
+            listing_incomplete,
+            full_window,
+        )?);
         if unanswered(r, &pop_probes, answered).is_empty() {
             dependent.extend(value_sample_probe(r, s, &measured.fields, full_window)?);
             dependent.extend(value_probes(
@@ -2317,6 +2727,7 @@ pub(crate) fn frontier_with_policy(
                 &fields,
                 &measured.tags,
                 full_window,
+                listing_incomplete,
                 answered,
             )?);
         }
@@ -2325,22 +2736,51 @@ pub(crate) fn frontier_with_policy(
     Ok(pending)
 }
 
+fn requested_kind_and_value_fields(r: &DiscoverRequest) -> BTreeSet<String> {
+    r.kind_fields
+        .iter()
+        .chain(&r.value_fields)
+        .cloned()
+        .collect()
+}
+
+fn validate_partial_mandatory_cap(r: &DiscoverRequest) -> Result<(), Diagnostic> {
+    if !r.partial_listing {
+        return Ok(());
+    }
+    let mandatory_count = requested_kind_and_value_fields(r).len();
+    let limit = r
+        .max_population_fields_per_source
+        .unwrap_or(MAX_FIELDS_PER_SOURCE);
+    let has_unselected = r.census || r.sources.iter().any(|s| field_selection(r, s).is_none());
+    if has_unselected && mandatory_count > limit {
+        return Err(fail(
+            "Population cap cannot include all requested kind/value fields under partial listing.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_mandatory_population(
     r: &DiscoverRequest,
     s: &Scope,
     observed: &BTreeSet<String>,
+    listing_partial: bool,
 ) -> Result<BTreeSet<String>, Diagnostic> {
-    let Some(limit) = r.max_population_fields_per_source else {
-        return Ok(BTreeSet::new());
+    let unselected = field_selection(r, s).is_none();
+    let limit = match r.max_population_fields_per_source {
+        Some(limit) => limit,
+        None if listing_partial && unselected => MAX_FIELDS_PER_SOURCE,
+        None => return Ok(BTreeSet::new()),
     };
     let mandatory = r
         .kind_fields
         .iter()
         .chain(&r.value_fields)
-        .filter(|field| observed.contains(*field))
+        .filter(|field| observed.contains(*field) || (listing_partial && unselected))
         .cloned()
         .collect::<BTreeSet<_>>();
-    if field_selection(r, s).is_none() && mandatory.len() > limit {
+    if unselected && mandatory.len() > limit {
         return Err(fail(
             "Population cap cannot include all observed requested kind/value fields.",
         ));
@@ -2361,7 +2801,19 @@ fn sparse_fieldset_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagno
     {
         return Err(fail(EMPTY_FIELD_LISTING));
     }
-    probe(r, s, "fieldset", "fieldset()", false, vec![], None)
+    if r.partial_listing {
+        checked_probe(
+            r,
+            s,
+            "fieldset",
+            bounded_fieldset_query(s, vec![])?,
+            false,
+            vec![],
+            None,
+        )
+    } else {
+        probe(r, s, "fieldset", "fieldset()", false, vec![], None)
+    }
 }
 /// The first search of a source, over the request window: its event count alone at sources-only
 /// depth, otherwise the count and the `#event.dataset` listing in one answer.
@@ -2386,12 +2838,69 @@ fn count_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
 }
 /// The field listing of a source over the sample window.
 fn fieldset_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
-    probe(r, s, "fieldset", "fieldset()", true, vec![], None)
+    if r.partial_listing {
+        checked_probe(
+            r,
+            s,
+            "fieldset",
+            bounded_fieldset_query(s, vec![])?,
+            true,
+            vec![],
+            None,
+        )
+    } else {
+        probe(r, s, "fieldset", "fieldset()", true, vec![], None)
+    }
+}
+/// A rare-kind field listing over the full request window; bounded with a sentinel row when
+/// `partial_listing` is enabled.
+fn kind_fieldset_probe(
+    r: &DiscoverRequest,
+    s: &Scope,
+    field: &str,
+    value: Option<&str>,
+) -> Result<Probe, Diagnostic> {
+    if r.partial_listing {
+        let filter = match value {
+            Some(value) => Predicate::Eq {
+                field: field.into(),
+                value: Scalar::Text(value.into()),
+            },
+            None => Predicate::Exists {
+                field: field.into(),
+                present: false,
+            },
+        };
+        checked_probe(
+            r,
+            s,
+            "kind-fieldset",
+            bounded_fieldset_query(s, vec![filter])?,
+            false,
+            vec![],
+            Some(field.into()),
+        )
+    } else {
+        let filter = match value {
+            Some(value) => literal_filter(field, value)?,
+            None => missing_filter(field)?,
+        };
+        probe(
+            r,
+            s,
+            "kind-fieldset",
+            &format!("{filter} | fieldset()"),
+            false,
+            vec![],
+            Some(field.into()),
+        )
+    }
 }
 struct Run<'a, B> {
     backend: &'a mut B,
     request: &'a DiscoverRequest,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    saved_captures: Option<&'a BTreeMap<String, Capture>>,
     origin: Origin,
     sparse_fieldset_fallback: bool,
     report: DiscoverReport,
@@ -2400,18 +2909,54 @@ impl<B: SearchBackend> Run<'_, B> {
     fn provenance(&self, index: usize) -> Value {
         let capture = &self.report.captures[index];
         let source = source_id(&capture.probe.source);
-        json!({
+        let bounded = is_bounded_fieldset_probe(&capture.probe);
+        let partial = is_partial_fieldset_capture(capture);
+        let mut record = json!({
             "id":format!("{}{}:{}:{}:{index}", self.origin.id_prefix(), compact(&capture.retrieved_at), source.trim_start_matches("env:repo:"), capture.probe.kind),
             "source_type":self.origin.source_type(), "canonical_source":self.origin.canonical_source(),
-            "retrieved_at":capture.retrieved_at,"redaction_status":"none","coverage_status":self.origin.coverage(),
-            "observation_window":format!("{}/{}",capture.probe.start,capture.probe.end),"notes":self.origin.notes()
-        })
+            "retrieved_at":capture.retrieved_at,"redaction_status":"none",
+            "coverage_status": if partial { "partial" } else { self.origin.coverage() },
+            "observation_window":format!("{}/{}",capture.probe.start,capture.probe.end),
+            "notes": if partial {
+                format!(
+                    "{} Bounded field listing reached the {PARTIAL_FIELDSET_LIMIT}-row sentinel and retained at most {MAX_FIELDS_PER_SOURCE} sorted distinct names; omitted fields are not proven absent.",
+                    self.origin.notes()
+                )
+            } else {
+                self.origin.notes().to_string()
+            }
+        });
+        if bounded {
+            record["sampling"] = json!({
+                "method": PARTIAL_LISTING_METHOD,
+                "budget": PARTIAL_LISTING_BUDGET
+            });
+        }
+        record
     }
 
     fn execute(&mut self, probe: Probe) -> Result<Vec<Value>, Diagnostic> {
-        if self.report.captures.len() >= self.request.max_queries as usize
-            || Instant::now() >= self.deadline
-        {
+        if self.report.captures.len() >= self.request.max_queries as usize {
+            return Err(fail(
+                "Discovery budget exhausted; the working pack must remain unchanged.",
+            ));
+        }
+        if let Some(captures) = self.saved_captures {
+            let id = probe_id(self.request.repository(), &probe);
+            let capture = captures
+                .get(&id)
+                .ok_or_else(|| fail("The next native measurement has no saved capture."))?;
+            if capture.probe != probe {
+                return Err(fail("Saved native capture differs from its issued probe."));
+            }
+            crate::network::validate_complete_native_receipt(&capture.receipt)?;
+            check_measurement(&probe, &capture.receipt.events)?;
+            capture_key(capture)?;
+            self.report.captures.push(capture.clone());
+            return Ok(capture.receipt.events.clone());
+        }
+        let deadline = self.deadline.expect("live execution has a deadline");
+        if Instant::now() >= deadline {
             return Err(fail(
                 "Discovery budget exhausted; the working pack must remain unchanged.",
             ));
@@ -2419,13 +2964,12 @@ impl<B: SearchBackend> Run<'_, B> {
         if CANCELLED.load(Ordering::Relaxed) {
             return Err(Diagnostic::error("CANCELLED", "Discovery cancelled."));
         }
-        let timeout = self
-            .deadline
+        let timeout = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(180));
         let receipt = run_job_with_bounds(
             self.backend,
-            &self.request.environment.view,
+            self.request.repository(),
             &probe.query,
             &probe.start,
             &probe.end,
@@ -2445,11 +2989,8 @@ impl<B: SearchBackend> Run<'_, B> {
             receipt,
         });
         let receipt = &capture.receipt;
-        self.backend.checkpoint(
-            &self.request.environment.view,
-            receipt,
-            &capture.retrieved_at,
-        )?;
+        self.backend
+            .checkpoint(self.request.repository(), receipt, &capture.retrieved_at)?;
         if receipt.completion == "complete" && receipt.cleanup_complete() {
             check_measurement(&capture.probe, &receipt.events)?;
             capture_key(capture)?;
@@ -2463,11 +3004,14 @@ impl<B: SearchBackend> Run<'_, B> {
     }
     /// Measure a listed source, adding each answer its later measurements depend on to
     /// `answered`.
+    #[allow(clippy::too_many_arguments)]
     fn measure_source(
         &mut self,
         source: &Scope,
         fields: Vec<String>,
         full_window: bool,
+        listing_partial: bool,
+        listing_skipped: bool,
         datasets: &[(String, u64)],
         answered: &mut BTreeMap<String, Vec<Value>>,
     ) -> Result<SourceMeasurements, Diagnostic> {
@@ -2478,13 +3022,15 @@ impl<B: SearchBackend> Run<'_, B> {
                     source,
                     &fields,
                     full_window,
+                    listing_partial,
+                    listing_skipped,
                     datasets,
                     answered,
                 )? {
                     SourceProgress::Complete(measured) => return Ok(*measured),
                     SourceProgress::Pending(probes) => {
                         for p in probes {
-                            let id = probe_id(&self.request.environment.view, &p);
+                            let id = probe_id(self.request.repository(), &p);
                             let rows = self.execute(p)?;
                             answered.insert(id, rows);
                         }
@@ -2492,7 +3038,9 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
             }
         }
-        let mut measured = sampled_measurements(self.request, source, fields, full_window);
+        let listing_incomplete = listing_partial || listing_skipped;
+        let mut measured =
+            sampled_measurements(self.request, source, fields, full_window, listing_partial)?;
         for p in tag_probes(self.request, source, full_window)? {
             let rows = self.execute(p.clone())?;
             population_counts(&p, &rows, &mut measured.tags)?;
@@ -2504,13 +3052,31 @@ impl<B: SearchBackend> Run<'_, B> {
         }
         reuse_tag_counts(self.request, &mut measured)?;
         let sampled = measured.fieldset_seen.iter().cloned().collect::<Vec<_>>();
-        for p in record_kind_probes(self.request, source, &sampled, &measured.tags, answered)? {
-            let id = probe_id(&self.request.environment.view, &p);
+        for p in record_kind_probes(
+            self.request,
+            source,
+            &sampled,
+            &measured.tags,
+            answered,
+            listing_incomplete,
+            full_window,
+        )? {
+            let id = probe_id(self.request.repository(), &p);
             let rows = self.execute(p)?;
             answered.insert(id, rows);
         }
-        for facet in kind_facets(self.request, source, &sampled, &measured.tags, answered)? {
-            measured.record_kinds.push(facet.metadata());
+        for facet in kind_facets(
+            self.request,
+            source,
+            &sampled,
+            &measured.tags,
+            answered,
+            listing_incomplete,
+            full_window,
+        )? {
+            if !listing_incomplete || !facet.values.is_empty() {
+                measured.record_kinds.push(facet.metadata());
+            }
         }
         Ok(measured)
     }
@@ -2535,7 +3101,7 @@ impl<B: SearchBackend> Run<'_, B> {
         for s in &sources {
             validate_scope(s)?;
             let p = volume_probe(self.request, s)?;
-            let id = probe_id(&self.request.environment.view, &p);
+            let id = probe_id(self.request.repository(), &p);
             let kind = p.kind.clone();
             let rows = self.execute(p)?;
             let (volume, datasets) = base_measurement(&kind, &rows)?;
@@ -2553,41 +3119,53 @@ impl<B: SearchBackend> Run<'_, B> {
         for (s, (base, rows, datasets)) in sources.iter().zip(bases) {
             let mut fields = Vec::new();
             let mut answered = BTreeMap::from([(base, rows)]);
-            if self.request.depth != DiscoveryDepth::SourcesOnly {
-                let p = fieldset_probe(self.request, s)?;
-                let id = probe_id(&self.request.environment.view, &p);
-                let rows = self.execute(p)?;
-                fields = fieldset_fields(&rows)?;
-                answered.insert(id, rows);
-            }
             let mut full_window = false;
-            if self.sparse_fieldset_fallback
-                && fields.is_empty()
-                && self.request.depth != DiscoveryDepth::SourcesOnly
-            {
-                let p = sparse_fieldset_probe(self.request, s)?;
-                let id = probe_id(&self.request.environment.view, &p);
-                let rows = self.execute(p)?;
-                fields = fieldset_fields(&rows)?;
-                answered.insert(id, rows);
-                full_window = true;
-            }
-            if fields.is_empty() && self.request.depth != DiscoveryDepth::SourcesOnly {
-                return Err(fail(EMPTY_FIELD_LISTING));
-            }
+            let mut listing_partial = false;
+            let mut listing_skipped = false;
             if self.request.depth != DiscoveryDepth::SourcesOnly {
+                if targeted_listing_skipped(self.request, s) {
+                    full_window = true;
+                    listing_skipped = true;
+                } else {
+                    let p = fieldset_probe(self.request, s)?;
+                    let id = probe_id(self.request.repository(), &p);
+                    let rows = self.execute(p)?;
+                    let mut parsed = fieldset_listing(&rows, self.request.partial_listing)?;
+                    answered.insert(id, rows);
+                    if self.sparse_fieldset_fallback && parsed.fields.is_empty() {
+                        let p = sparse_fieldset_probe(self.request, s)?;
+                        let id = probe_id(self.request.repository(), &p);
+                        let rows = self.execute(p)?;
+                        parsed = fieldset_listing(&rows, self.request.partial_listing)?;
+                        answered.insert(id, rows);
+                        full_window = true;
+                    }
+                    if parsed.fields.is_empty() {
+                        return Err(fail(EMPTY_FIELD_LISTING));
+                    }
+                    fields = parsed.fields;
+                    listing_partial = parsed.partial;
+                }
                 let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
                 if datasets.iter().any(|(_, count)| *count > 0)
                     && record_kind_candidates(self.request).contains(&"#event.dataset")
                 {
                     known_observed.insert("#event.dataset".into());
                 }
-                validate_mandatory_population(self.request, s, &known_observed)?;
+                validate_mandatory_population(self.request, s, &known_observed, listing_partial)?;
             }
-            listings.push((datasets, fields, full_window, answered));
+            listings.push((
+                datasets,
+                fields,
+                full_window,
+                listing_partial,
+                listing_skipped,
+                answered,
+            ));
         }
         let mut data = PackData::default();
-        for (s, (datasets, listing, full_window, mut answered)) in sources.into_iter().zip(listings)
+        for (s, (datasets, listing, full_window, listing_partial, listing_skipped, mut answered)) in
+            sources.into_iter().zip(listings)
         {
             let SourceMeasurements {
                 fields,
@@ -2595,12 +3173,22 @@ impl<B: SearchBackend> Run<'_, B> {
                 population,
                 record_kinds,
                 tags,
+                listing_partial: measured_partial,
                 ..
             } = if self.request.depth == DiscoveryDepth::SourcesOnly {
-                sampled_measurements(self.request, &s, vec![], false)
+                sampled_measurements(self.request, &s, vec![], false, false)?
             } else {
-                self.measure_source(&s, listing.clone(), full_window, &datasets, &mut answered)?
+                self.measure_source(
+                    &s,
+                    listing.clone(),
+                    full_window,
+                    listing_partial,
+                    listing_skipped,
+                    &datasets,
+                    &mut answered,
+                )?
             };
+            let listing_incomplete = measured_partial || listing_skipped;
             let datasets = datasets
                 .into_iter()
                 .map(|(value, _)| value)
@@ -2626,14 +3214,19 @@ impl<B: SearchBackend> Run<'_, B> {
                 .expect("completed source has a volume capture");
             let source_provenance = self.provenance(volume);
             let source_pid = source_provenance["id"].clone();
-            for (index, _) in self
+            let mut partial_pids = Vec::new();
+            for (index, capture) in self
                 .report
                 .captures
                 .iter()
                 .enumerate()
                 .filter(|(_, capture)| capture.probe.source == s)
             {
-                data.provenance.push(self.provenance(index));
+                let proof = self.provenance(index);
+                if is_partial_fieldset_capture(capture) {
+                    partial_pids.push(proof["id"].clone());
+                }
+                data.provenance.push(proof);
             }
             let contract = self
                 .request
@@ -2655,6 +3248,38 @@ impl<B: SearchBackend> Run<'_, B> {
                 data.provenance.push(json!({"id":cpid,"source_type":"manual-curation","canonical_source":"Explicit parser contract supplied by the operator","retrieved_at":c.retrieved_at,"source_hash":c.source_hash,"redaction_status":"none","coverage_status":"declared-only","notes":"Declaration evidence retains its original date; search observations do not re-review it."}));
             }
             let mut source = json!({"id":sid,"kind":if s.repo.is_some(){"repo"}else{"source"},"name":s.type_.as_ref().or(s.repo.as_ref()).unwrap(),"inventory_status":"observed-only","selectors":{"repo":s.repo,"type":s.type_},"relationship":{"datasets":datasets},"evidence":{"declared":contract.is_some(),"observed":true,"observation_window":source_window},"provenance_ids":[source_pid]});
+            for pid in &partial_pids {
+                let ids = source["provenance_ids"].as_array_mut().unwrap();
+                if !ids.contains(pid) {
+                    ids.push(pid.clone());
+                }
+            }
+            if listing_skipped {
+                let omitted_pid = format!(
+                    "{}{}:{}:fieldset-omitted:{volume}",
+                    self.origin.id_prefix(),
+                    compact(&self.report.captures[volume].retrieved_at),
+                    sid.trim_start_matches("env:repo:"),
+                );
+                data.provenance.push(json!({
+                    "id": omitted_pid,
+                    "source_type": self.origin.source_type(),
+                    "canonical_source": self.origin.canonical_source(),
+                    "retrieved_at": self.report.captures[volume].retrieved_at,
+                    "redaction_status": "none",
+                    "coverage_status": "incomplete",
+                    "observation_window": source_window,
+                    "sampling": {
+                        "method": TARGETED_LISTING_OMITTED_METHOD,
+                        "budget": TARGETED_LISTING_OMITTED_BUDGET
+                    },
+                    "notes": "Targeted population discovery ran without a field listing; listing coverage for this source is unknown and omitted fields are not proven absent."
+                }));
+                source["provenance_ids"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(omitted_pid));
+            }
             if self.request.depth == DiscoveryDepth::SourcesOnly {
                 source["evidence"]["discovery_depth"] = json!("sources-only");
             }
@@ -2674,6 +3299,26 @@ impl<B: SearchBackend> Run<'_, B> {
                     .push(json!(contract_pid));
             }
             data.sources.push(source);
+            let mut listing_capture = BTreeMap::new();
+            for (index, capture) in
+                self.report
+                    .captures
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, capture)| {
+                        capture.probe.source == s
+                            && matches!(capture.probe.kind.as_str(), "fieldset" | "kind-fieldset")
+                    })
+            {
+                for field in fieldset_listing(
+                    &capture.receipt.events,
+                    is_bounded_fieldset_probe(&capture.probe),
+                )?
+                .fields
+                {
+                    listing_capture.entry(field).or_insert(index);
+                }
+            }
             let mut namespace_fields: BTreeSet<(String, bool)> = fields
                 .iter()
                 .chain(&fieldset_seen)
@@ -2708,23 +3353,8 @@ impl<B: SearchBackend> Run<'_, B> {
                 let rate = measurement.and_then(|(_, _, rate)| *rate);
                 let seen = fieldset_seen.contains(&original);
                 let capture = measurement.map(|(index, _, _)| *index).or_else(|| {
-                    self.report
-                        .captures
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, capture)| {
-                            (capture.probe.source == s
-                                && matches!(
-                                    capture.probe.kind.as_str(),
-                                    "fieldset" | "kind-fieldset"
-                                )
-                                && capture
-                                    .receipt
-                                    .events
-                                    .iter()
-                                    .any(|row| fieldset_name(row) == Some(original.as_str())))
-                            .then_some(index)
-                        })
+                    seen.then(|| listing_capture.get(&original).copied())
+                        .flatten()
                 });
                 let field_window = capture.map(|index| {
                     format!(
@@ -2758,8 +3388,15 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 data.fields.push(record);
             }
-            for sample in value_sources(self.request, &s, &listing, &tags, full_window, &answered)?
-            {
+            for sample in value_sources(
+                self.request,
+                &s,
+                &listing,
+                &tags,
+                full_window,
+                listing_incomplete,
+                &answered,
+            )? {
                 // Reused kind evidence already has its capture among the source's provenance.
                 let (f, rows, capture, searched) = match sample {
                     ValueSource::Search(p) => {
@@ -2792,11 +3429,14 @@ impl<B: SearchBackend> Run<'_, B> {
                 if rows.is_empty() {
                     continue;
                 }
-                if !data.fields.iter().any(|v| v["id"] == fid) {
+                let Some(field_record) = data.fields.iter().find(|v| v["id"] == fid) else {
                     return Err(fail(
                         "Requested value field was not observed or declared in this source.",
                     ));
-                }
+                };
+                let field_allows_values = field_record["coverage"]["observed"]
+                    != Value::Bool(false)
+                    || field_record["coverage"]["declared"] == Value::Bool(true);
                 let proof = self.provenance(capture);
                 let pid = proof["id"].clone();
                 let count_field = facet_count_field(&f);
@@ -2809,6 +3449,11 @@ impl<B: SearchBackend> Run<'_, B> {
                         .ok_or_else(|| fail("Value facet omitted its typed scalar field."))?;
                     if number(row.get(count_field))? == 0 {
                         continue;
+                    }
+                    if !field_allows_values {
+                        return Err(fail(
+                            "Requested value field was not observed or declared in this source.",
+                        ));
                     }
                     if let Some(tag) = crate::value_shapes::classify(value) {
                         crate::value_shapes::insert(&mut tags, tag);
@@ -2824,8 +3469,65 @@ impl<B: SearchBackend> Run<'_, B> {
                     add_value_shapes(record, &tags);
                 }
             }
+            if !partial_pids.is_empty() {
+                let requested = requested_kind_and_value_fields(self.request);
+                let out_of_sample: Vec<&str> = requested
+                    .iter()
+                    .filter(|field| !fieldset_seen.contains(*field))
+                    .map(String::as_str)
+                    .collect();
+                let unobserved: Vec<&str> = requested
+                    .iter()
+                    .filter(|field| {
+                        measurements
+                            .get(*field)
+                            .is_some_and(|(_, observed, _)| !*observed)
+                    })
+                    .map(String::as_str)
+                    .collect();
+                let mut details = vec![format!(
+                    "Source {sid} bounded field listing hit the {PARTIAL_FIELDSET_LIMIT}-row sentinel; retained {} listed names and measured {} fields.",
+                    fieldset_seen.len(),
+                    population.len()
+                )];
+                if !out_of_sample.is_empty() {
+                    details.push(format!(
+                        "Requested fields measured outside the retained listing: {}.",
+                        out_of_sample.join(", ")
+                    ));
+                }
+                if !unobserved.is_empty() {
+                    details.push(format!(
+                        "Requested fields unobserved in the window: {}.",
+                        unobserved.join(", ")
+                    ));
+                }
+                details.push("Omitted fields are not proven absent.".into());
+                self.report.diagnostics.push(Diagnostic::warning(
+                    "DISCOVERY_PARTIAL_LISTING",
+                    details.join(" "),
+                ));
+            } else if listing_skipped {
+                self.report.diagnostics.push(Diagnostic::warning(
+                    "DISCOVERY_LISTING_UNKNOWN",
+                    format!(
+                        "Source {sid} ran targeted population measurements for {} fields without a field listing; listing coverage is unknown and omitted fields are not proven absent.",
+                        population.len()
+                    ),
+                ));
+            }
         }
-        let pack = Pack::new(self.request.environment.clone(), timestamp(), data)?;
+        let created_at = if self.saved_captures.is_some() {
+            self.report
+                .captures
+                .last()
+                .ok_or_else(|| fail("Native replay has no captures."))?
+                .retrieved_at
+                .clone()
+        } else {
+            timestamp()
+        };
+        let pack = Pack::new(self.request.environment.clone(), created_at, data)?;
         if pack
             .data
             .fields
@@ -2883,9 +3585,28 @@ pub fn execute_with_origin(
                 active_pack_updated: false,
                 captures: vec![],
                 diagnostics: vec![diagnostic],
+                native_proof: None,
             },
         ),
     }
+}
+
+pub(crate) fn execute_v5_with_policy(
+    request: &DiscoverRequest,
+    backend: &mut impl SearchBackend,
+    origin: Origin,
+    remaining: Duration,
+    sparse_fieldset_fallback: bool,
+) -> (Option<Pack>, DiscoverReport) {
+    // Historical captures must be consumed with their original probe sequence.
+    execute_graph(
+        request,
+        backend,
+        origin,
+        remaining,
+        sparse_fieldset_fallback,
+        Graph::Previous,
+    )
 }
 
 pub(crate) fn execute_with_policy(
@@ -2895,10 +3616,72 @@ pub(crate) fn execute_with_policy(
     remaining: Duration,
     sparse_fieldset_fallback: bool,
 ) -> (Option<Pack>, DiscoverReport) {
+    execute_graph(
+        request,
+        backend,
+        origin,
+        remaining,
+        sparse_fieldset_fallback,
+        Graph::Current,
+    )
+}
+
+fn execute_graph(
+    request: &DiscoverRequest,
+    backend: &mut impl SearchBackend,
+    origin: Origin,
+    remaining: Duration,
+    sparse_fieldset_fallback: bool,
+    graph: Graph,
+) -> (Option<Pack>, DiscoverReport) {
+    execute_graph_with_captures(
+        request,
+        backend,
+        origin,
+        remaining,
+        sparse_fieldset_fallback,
+        graph,
+        None,
+    )
+}
+
+pub(crate) fn replay_native_captures(
+    request: &DiscoverRequest,
+    backend: &mut impl SearchBackend,
+    captures: &BTreeMap<String, Capture>,
+    sparse_fieldset_fallback: bool,
+    previous: bool,
+) -> (Option<Pack>, DiscoverReport) {
+    let graph = if previous {
+        Graph::Previous
+    } else {
+        Graph::Current
+    };
+    execute_graph_with_captures(
+        request,
+        backend,
+        Origin::Api,
+        Duration::ZERO,
+        sparse_fieldset_fallback,
+        graph,
+        Some(captures),
+    )
+}
+
+fn execute_graph_with_captures<'a>(
+    request: &'a DiscoverRequest,
+    backend: &'a mut impl SearchBackend,
+    origin: Origin,
+    remaining: Duration,
+    sparse_fieldset_fallback: bool,
+    graph: Graph,
+    saved_captures: Option<&'a BTreeMap<String, Capture>>,
+) -> (Option<Pack>, DiscoverReport) {
     let mut run = Run {
         backend,
         request,
-        deadline: Instant::now() + remaining,
+        deadline: saved_captures.is_none().then(|| Instant::now() + remaining),
+        saved_captures,
         origin,
         sparse_fieldset_fallback,
         report: DiscoverReport {
@@ -2908,8 +3691,27 @@ pub(crate) fn execute_with_policy(
             active_pack_updated: false,
             captures: vec![],
             diagnostics: vec![],
+            native_proof: None,
         },
     };
+    if graph == Graph::Previous
+        && (request.scout_only || request.scout_repository.is_some() || request.partial_listing)
+    {
+        run.report
+            .diagnostics
+            .push(fail("This request requires a newer discovery plan."));
+        return (None, run.report);
+    }
+    if request.scout_only {
+        let result = validate_request(request)
+            .and_then(|_| run.execute(census_probe(request)?))
+            .and_then(|rows| validate_scout_rows(&rows));
+        match result {
+            Ok(()) => run.report.status = "complete".into(),
+            Err(diagnostic) => run.report.diagnostics.push(diagnostic),
+        }
+        return (None, run.report);
+    }
     let result = validate_request(request).and_then(|_| run.measure());
     match result {
         Ok(pack) => {
@@ -2921,6 +3723,13 @@ pub(crate) fn execute_with_policy(
             (None, run.report)
         }
     }
+}
+
+/// Validate a census without expanding it into per-source discovery work.
+fn validate_scout_rows(rows: &[Value]) -> Result<(), Diagnostic> {
+    let raw = serde_json::to_vec(&json!({"result":rows}))
+        .map_err(|_| fail("Cannot encode native census rows."))?;
+    crate::inventory::validate_full_scout_rows(&raw).map(|_| ())
 }
 fn number(v: Option<&Value>) -> Result<u64, Diagnostic> {
     v.and_then(|v| {
@@ -3009,7 +3818,11 @@ mod tests {
             start: "2026-01-01T00:00:00Z".into(),
             end: "2026-01-01T01:00:00Z".into(),
             census: false,
+            scout_only: false,
+            scout_repository: None,
+            partial_listing: false,
             depth: DiscoveryDepth::Full,
+            skip_conflicts: false,
             sources: vec![Scope {
                 repo: Some("literal*repo".into()),
                 ..Scope::default()
@@ -3134,7 +3947,11 @@ mod tests {
             start: "2026-01-01T00:00:00Z".into(),
             end: "2026-01-01T01:00:00Z".into(),
             census: false,
+            scout_only: false,
+            scout_repository: None,
+            partial_listing: false,
             depth: DiscoveryDepth::Full,
+            skip_conflicts: false,
             sources: vec![source.clone()],
             value_fields: vec![],
             kind_fields: vec![],
@@ -3296,5 +4113,61 @@ mod tests {
             parsed_kind.values,
             vec![("alpha".into(), 2), ("beta".into(), 1)]
         );
+    }
+    #[test]
+    fn bounded_fieldset_query_and_sentinel_measurement_validation() {
+        let source = Scope {
+            repo: Some("literal*repo".into()),
+            type_: Some("wide".into()),
+            event: None,
+        };
+        let query = bounded_fieldset_query(&source, vec![]).unwrap();
+        assert!(query.ends_with(" | fieldset() | head(4001)"), "{query}");
+        assert!(query.contains("\\Aliteral\\*repo\\z"), "{query}");
+        let kind_query = bounded_fieldset_query(
+            &source,
+            vec![Predicate::Eq {
+                field: "#type".into(),
+                value: Scalar::Text("rare*kind".into()),
+            }],
+        )
+        .unwrap();
+        assert!(
+            kind_query.ends_with(" | fieldset() | head(4001)"),
+            "{kind_query}"
+        );
+        let bounded_probe = Probe {
+            kind: "fieldset".into(),
+            source: source.clone(),
+            query,
+            start: "2026-01-01T00:00:00Z".into(),
+            end: "2026-01-01T00:15:00Z".into(),
+            fields: vec![],
+            field: None,
+        };
+        let strict_probe = Probe {
+            query: "#repo = \"wide\" | fieldset()".into(),
+            ..bounded_probe.clone()
+        };
+        let rows = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"field": format!("f_{i:05}")}))
+                .collect()
+        };
+        let exact = fieldset_listing(&rows(4000), true).unwrap();
+        assert!(!exact.partial);
+        assert_eq!(exact.fields.len(), 4000);
+        let sentinel = fieldset_listing(&rows(4001), true).unwrap();
+        assert!(sentinel.partial);
+        assert_eq!(sentinel.fields.len(), 4000);
+        let mut duped = rows(3999);
+        duped.push(json!({"field": "f_00000"}));
+        duped.push(json!({"field": "f_00001"}));
+        let duped_parsed = fieldset_listing(&duped, true).unwrap();
+        assert!(duped_parsed.partial);
+        assert_eq!(duped_parsed.fields.len(), 3999);
+        assert!(check_measurement(&bounded_probe, &rows(4001)).is_ok());
+        assert!(check_measurement(&bounded_probe, &rows(4002)).is_err());
+        assert!(check_measurement(&strict_probe, &rows(4001)).is_err());
     }
 }

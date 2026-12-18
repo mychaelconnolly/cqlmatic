@@ -19,15 +19,25 @@ struct ActivePeriod {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Attempt {
-    probe: Probe,
-    dispatched_at: String,
-    job_id: Option<String>,
-    outcome: String,
-    receipt: Option<JobReceipt>,
-    terminal: Option<TerminalEvidence>,
+pub(super) struct Attempt {
+    pub(super) probe: Probe,
+    pub(super) dispatched_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) audit_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) audit_query_prefix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dispatch_phase: Option<network::DispatchPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dispatch_ended_at: Option<String>,
+    pub(super) job_id: Option<String>,
+    pub(super) outcome: String,
+    pub(super) receipt: Option<JobReceipt>,
+    pub(super) terminal: Option<TerminalEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_settlement: Option<native_recovery::NativeSettlementRecord>,
     #[serde(default)]
-    no_start_confirmed: bool,
+    pub(super) no_start_confirmed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rejected_results: Vec<RejectedResult>,
 }
@@ -41,7 +51,7 @@ struct RejectedResult {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TerminalEvidence {
+pub(super) struct TerminalEvidence {
     file: PathBuf,
     raw_hex: String,
     raw_sha256: String,
@@ -68,7 +78,7 @@ pub struct Session {
     binding_sha256: String,
     pub(crate) predecessor_sha256: Option<String>,
     periods: Vec<ActivePeriod>,
-    attempts: Vec<Attempt>,
+    pub(super) attempts: Vec<Attempt>,
     pub(crate) captures: BTreeMap<String, discovery::Capture>,
     capture_sha256: BTreeMap<String, String>,
 }
@@ -101,8 +111,9 @@ pub(super) fn binding(state: &State, session: &Session) -> Result<String, Diagno
     // Each plan keeps its own binding, so relabelling a checkpoint as another plan reads as
     // tampered. The earlier plan appends nothing.
     match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
-        PREVIOUS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
+        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
+        PREVIOUS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
+        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
         SAMPLELESS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v3"),
         _ => {}
     }
@@ -177,7 +188,7 @@ impl Session {
         Ok(total)
     }
 
-    fn active_millis(&self, now: &str) -> Result<u64, Diagnostic> {
+    pub(super) fn active_millis(&self, now: &str) -> Result<u64, Diagnostic> {
         Ok(self.active_nanos(now)? / 1_000_000)
     }
 
@@ -254,7 +265,7 @@ pub fn outstanding_refusal(state: &State) -> Option<&Diagnostic> {
 
 pub fn outstanding_probe_id(state: &State) -> Option<String> {
     outstanding_attempt(state)
-        .map(|attempt| discovery::probe_id(&state.request.environment.view, &attempt.probe))
+        .map(|attempt| discovery::probe_id(state.request.repository(), &attempt.probe))
 }
 
 fn ended(outcome: &str) -> bool {
@@ -277,10 +288,7 @@ fn reused_evidence(state: &State, before: usize, hash: &str, body: Option<&RawVa
                 || (a.outcome == "complete"
                     && state
                         .answers
-                        .get(&discovery::probe_id(
-                            &state.request.environment.view,
-                            &a.probe,
-                        ))
+                        .get(&discovery::probe_id(state.request.repository(), &a.probe))
                         .is_some_and(|answer| matches_capture(&answer.raw_hex, &answer.raw_sha256)))
         })
     })
@@ -342,7 +350,7 @@ fn attempt_ending(raw: &[u8], probe: &Probe, framing: ResultFraming) -> Option<&
     })
 }
 
-fn attempt_uncertain(transport: Transport, attempt: &Attempt) -> bool {
+pub(super) fn attempt_uncertain(transport: Transport, attempt: &Attempt) -> bool {
     if matches!(
         attempt.outcome.as_str(),
         "dispatched" | "started" | "cleanup-pending" | "ambiguous"
@@ -357,30 +365,43 @@ fn attempt_uncertain(transport: Transport, attempt: &Attempt) -> bool {
         }
         Transport::Native => match attempt.outcome.as_str() {
             "cancelled" => !native_cleanup_confirmed(attempt),
+            "settled-not-started" | "settled-external-cleanup" => {
+                attempt.job_id.is_some() || attempt.native_settlement.is_none()
+            }
             "failed" if attempt.job_id.is_some() => !native_cleanup_confirmed(attempt),
-            "failed" => attempt.receipt.as_ref().is_none_or(|receipt| {
-                receipt.cleanup != "not-started"
-                    || receipt.completion == "complete"
-                    || receipt.diagnostic.as_ref().is_none_or(|d| {
-                        matches!(
-                            d.code.as_str(),
-                            "HTTP_START_AMBIGUOUS" | "HTTP_TRANSPORT" | "HTTP_STATUS"
-                        ) || (!attempt.no_start_confirmed
-                            && !matches!(
+            "failed" => {
+                matches!(
+                    attempt.dispatch_phase,
+                    Some(
+                        network::DispatchPhase::Reserved
+                            | network::DispatchPhase::StartAmbiguous
+                            | network::DispatchPhase::JobStarted
+                    )
+                ) || attempt.receipt.as_ref().is_none_or(|receipt| {
+                    receipt.cleanup != "not-started"
+                        || receipt.completion == "complete"
+                        || receipt.diagnostic.as_ref().is_none_or(|d| {
+                            matches!(
                                 d.code.as_str(),
-                                "HTTP_START_REJECTED"
-                                    | "AUTH_REJECTED"
-                                    | "AUTH_RESPONSE"
-                                    | "HTTP_DEADLINE"
-                            ))
-                    })
-            }),
+                                "HTTP_START_AMBIGUOUS" | "HTTP_TRANSPORT" | "HTTP_STATUS"
+                            ) || (!attempt.no_start_confirmed
+                                && !matches!(
+                                    d.code.as_str(),
+                                    "HTTP_START_REJECTED"
+                                        | "AUTH_REJECTED"
+                                        | "AUTH_RESPONSE"
+                                        | "AUTH_TRANSPORT"
+                                        | "HTTP_DEADLINE"
+                                ))
+                        })
+                })
+            }
             _ => false,
         },
     }
 }
 
-fn native_cleanup_confirmed(attempt: &Attempt) -> bool {
+pub(super) fn native_cleanup_confirmed(attempt: &Attempt) -> bool {
     attempt.job_id.is_some()
         && attempt.receipt.as_ref().is_some_and(|receipt| {
             receipt.job_id == attempt.job_id
@@ -433,11 +454,25 @@ pub fn resumable_info(path: &Path) -> Result<Value, Diagnostic> {
         "max_queries":state.request.max_queries,"active_milliseconds":session.active_millis(&now)?,
         "max_seconds":state.request.max_seconds,"in_flight":has_in_flight(&state),
         "request_sha256":state.request_sha256,
-        "current_attempt":session.attempts.last().map(|a| json!({"probe_id":discovery::probe_id(&state.request.environment.view,&a.probe),"dispatched_at":a.dispatched_at,"outcome":a.outcome,"repository":state.request.environment.view,"query_sha256":sha256_hex(a.probe.query.as_bytes()),"start":a.probe.start,"end":a.probe.end,"known_job":a.job_id.is_some()}))}),
+        "current_attempt":session.attempts.last().map(|a| json!({"probe_id":discovery::probe_id(state.request.repository(),&a.probe),"dispatched_at":a.dispatched_at,"outcome":a.outcome,"repository":state.request.repository(),"query_sha256":sha256_hex(a.probe.query.as_bytes()),"start":a.probe.start,"end":a.probe.end,"known_job":a.job_id.is_some()}))}),
     )
 }
 
 pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> {
+    validate_at(state, producer, &discovery::timestamp())
+}
+
+pub(super) fn validate_offline(state: &State, producer: &str) -> Result<(), Diagnostic> {
+    let finished = state
+        .session
+        .as_ref()
+        .and_then(|session| session.periods.last())
+        .and_then(|period| period.end.as_deref())
+        .ok_or_else(tampered)?;
+    validate_at(state, producer, finished)
+}
+
+fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnostic> {
     let Some(session) = &state.session else {
         return if matches!(
             state.status.as_str(),
@@ -464,7 +499,7 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
         return Err(tampered());
     }
     let mut previous = environment::parse_time(&state.created_at)?;
-    let now = environment::parse_time(&discovery::timestamp())?;
+    let now = environment::parse_time(now)?;
     for (index, period) in session.periods.iter().enumerate() {
         let start = environment::parse_time(&period.start)?;
         let end = period
@@ -490,13 +525,41 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
     let mut last_dispatch = environment::parse_time(&state.created_at)?;
     let historical_ended_attempts = matches!(
         state.producer_version.as_str(),
-        "0.1.8" | "0.1.9" | "0.1.10" | "0.1.11" | "0.1.12" | "0.1.13" | "0.1.14" | "0.1.15"
+        "0.1.8"
+            | "0.1.9"
+            | "0.1.10"
+            | "0.1.11"
+            | "0.1.12"
+            | "0.1.13"
+            | "0.1.14"
+            | "0.1.15"
+            | "0.1.16"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
     let earlier_measurements = historical_ended_attempts
-        && !matches!(state.producer_version.as_str(), "0.1.14" | "0.1.15");
+        && !matches!(
+            state.producer_version.as_str(),
+            "0.1.14" | "0.1.15" | "0.1.16"
+        );
     for (index, attempt) in session.attempts.iter().enumerate() {
-        let id = discovery::probe_id(&state.request.environment.view, &attempt.probe);
+        let id = discovery::probe_id(state.request.repository(), &attempt.probe);
+        if attempt.audit_query_prefix && attempt.audit_key.is_none() {
+            return Err(tampered());
+        }
+        if let Some(key) = &attempt.audit_key
+            && (session.transport != Transport::Native
+                || state.discovery_algorithm != DISCOVERY_ALGORITHM
+                || *key
+                    != audit_key(
+                        session,
+                        index,
+                        &id,
+                        &attempt.dispatched_at,
+                        attempt.audit_query_prefix,
+                    ))
+        {
+            return Err(tampered());
+        }
         if !matches!(
             attempt.outcome.as_str(),
             "timed-out"
@@ -511,6 +574,8 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
                 | "failed"
                 | "cleanup-pending"
                 | "ambiguous"
+                | "settled-not-started"
+                | "settled-external-cleanup"
         ) || environment::parse_time(&attempt.dispatched_at)? < last_dispatch
             || environment::parse_time(&attempt.dispatched_at)? > now
             || (attempt.outcome == "started" && attempt.job_id.is_none())
@@ -548,9 +613,100 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
         if session.transport == Transport::Mcp
             && (attempt.job_id.is_some()
                 || attempt.receipt.is_some()
-                || matches!(attempt.outcome.as_str(), "failed" | "ambiguous")
+                || attempt.dispatch_phase.is_some()
+                || attempt.dispatch_ended_at.is_some()
+                || attempt.native_settlement.is_some()
+                || matches!(
+                    attempt.outcome.as_str(),
+                    "failed" | "ambiguous" | "settled-not-started" | "settled-external-cleanup"
+                )
                 || (attempt.outcome == "cancelled" && attempt.terminal.is_none()))
         {
+            return Err(tampered());
+        }
+        if state.producer_version != producer
+            && (attempt.dispatch_phase.is_some()
+                || attempt.dispatch_ended_at.is_some()
+                || attempt.native_settlement.is_some()
+                || matches!(
+                    attempt.outcome.as_str(),
+                    "settled-not-started" | "settled-external-cleanup"
+                ))
+        {
+            return Err(tampered());
+        }
+        if let Some(phase) = attempt.dispatch_phase {
+            let phase_valid = match phase {
+                network::DispatchPhase::JobStarted => {
+                    !attempt.no_start_confirmed
+                        && !matches!(
+                            attempt.outcome.as_str(),
+                            "settled-not-started" | "settled-external-cleanup"
+                        )
+                        && (attempt.job_id.is_some()
+                            || matches!(attempt.outcome.as_str(), "failed" | "cleanup-pending"))
+                }
+                network::DispatchPhase::Reserved | network::DispatchPhase::StartAmbiguous => {
+                    attempt.job_id.is_none()
+                        && !attempt.no_start_confirmed
+                        && !matches!(attempt.outcome.as_str(), "started" | "complete")
+                }
+                network::DispatchPhase::PrePostFailed | network::DispatchPhase::StartRejected => {
+                    attempt.job_id.is_none()
+                        && !matches!(
+                            attempt.outcome.as_str(),
+                            "started"
+                                | "complete"
+                                | "settled-not-started"
+                                | "settled-external-cleanup"
+                        )
+                }
+            };
+            if !phase_valid {
+                return Err(tampered());
+            }
+        }
+        if let Some(ended) = &attempt.dispatch_ended_at {
+            let ended_at = environment::parse_time(ended)?;
+            if attempt.job_id.is_some()
+                || ended_at < environment::parse_time(&attempt.dispatched_at)?
+                || ended_at > now
+            {
+                return Err(tampered());
+            }
+        }
+        if let Some(record) = &attempt.native_settlement {
+            if session.transport != Transport::Native
+                || attempt.job_id.is_some()
+                || attempt.no_start_confirmed
+                || attempt.terminal.is_some()
+                || record.cleanup_source != native_recovery::OPERATOR_CLEANUP_SOURCE
+                || attempt.outcome != record.settlement_kind.outcome_label()
+                || record.file.as_os_str().is_empty()
+            {
+                return Err(tampered());
+            }
+            let settled_at = environment::parse_time(&record.settled_at)?;
+            if settled_at < environment::parse_time(&attempt.dispatched_at)? || settled_at > now {
+                return Err(tampered());
+            }
+            let raw = capture_bytes(&record.raw_hex, &record.raw_sha256)?;
+            let verified = native_recovery::validate_native_settlement(
+                state,
+                session,
+                index,
+                attempt,
+                &raw,
+                &record.settled_at,
+            )
+            .map_err(|_| tampered())?;
+            if verified.settlement_kind != record.settlement_kind {
+                return Err(tampered());
+            }
+        } else if matches!(
+            attempt.outcome.as_str(),
+            "settled-not-started" | "settled-external-cleanup"
+        ) {
             return Err(tampered());
         }
         if let Some(receipt) = &attempt.receipt
@@ -633,7 +789,7 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
         let ingested = environment::parse_time(&answer.ingested_at)?;
         if !session.attempts.iter().any(|attempt| {
             attempt.outcome == "complete"
-                && discovery::probe_id(&state.request.environment.view, &attempt.probe) == *id
+                && discovery::probe_id(state.request.repository(), &attempt.probe) == *id
                 && environment::parse_time(&attempt.dispatched_at)
                     .is_ok_and(|time| time <= ingested)
         }) || !session.periods.iter().any(|period| {
@@ -647,7 +803,7 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
         }
     }
     for (id, capture) in &session.captures {
-        if *id != discovery::probe_id(&state.request.environment.view, &capture.probe)
+        if *id != discovery::probe_id(state.request.repository(), &capture.probe)
             || session.capture_sha256.get(id)
                 != Some(&sha256_hex(
                     &serde_json::to_vec(capture).map_err(|_| tampered())?,
@@ -662,7 +818,7 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
                 < environment::parse_time(&capture.probe.end)?
             || !session.attempts.iter().any(|attempt| {
                 attempt.outcome == "complete"
-                    && discovery::probe_id(&state.request.environment.view, &attempt.probe) == *id
+                    && discovery::probe_id(state.request.repository(), &attempt.probe) == *id
                     && attempt.job_id == capture.receipt.job_id
             })
         {
@@ -673,8 +829,80 @@ pub(crate) fn validate(state: &State, producer: &str) -> Result<(), Diagnostic> 
     Ok(())
 }
 
+pub(super) fn validate_native_completion(
+    state: &State,
+    report: &DiscoverReport,
+) -> Result<(), Diagnostic> {
+    let session = state.session.as_ref().ok_or_else(tampered)?;
+    if session.transport != Transport::Native
+        || has_in_flight(state)
+        || session.periods.iter().any(|period| period.end.is_none())
+        || session.captures.len() != report.captures.len()
+        || session.attempts.len() > state.request.max_queries as usize
+    {
+        return Err(tampered());
+    }
+    let during_active_period = |at: &str| -> Result<(), Diagnostic> {
+        let at = environment::parse_time(at)?;
+        if !session.periods.iter().any(|period| {
+            environment::parse_time(&period.start).is_ok_and(|start| start <= at)
+                && period
+                    .end
+                    .as_deref()
+                    .is_some_and(|end| environment::parse_time(end).is_ok_and(|end| at <= end))
+        }) {
+            return Err(tampered());
+        }
+        Ok(())
+    };
+    let mut completed = 0;
+    for (index, attempt) in session.attempts.iter().enumerate() {
+        let expected = report.captures.get(completed).ok_or_else(tampered)?;
+        if attempt.probe != expected.probe {
+            return Err(tampered());
+        }
+        during_active_period(&attempt.dispatched_at)?;
+        session
+            .remaining(state, &attempt.dispatched_at)
+            .map_err(|_| tampered())?;
+        if attempt.outcome != "complete" {
+            if !matches!(
+                attempt.outcome.as_str(),
+                "failed" | "cancelled" | "settled-not-started" | "settled-external-cleanup"
+            ) {
+                return Err(tampered());
+            }
+            continue;
+        }
+        let received = environment::parse_time(&expected.retrieved_at)?;
+        let dispatched = environment::parse_time(&attempt.dispatched_at)?;
+        let next = session
+            .attempts
+            .get(index + 1)
+            .map(|next| environment::parse_time(&next.dispatched_at))
+            .transpose()?;
+        if received < dispatched
+            || next.is_some_and(|next| received > next)
+            || attempt.receipt.as_ref().is_none_or(|receipt| {
+                serde_json::to_value(receipt).ok() != serde_json::to_value(&expected.receipt).ok()
+            })
+        {
+            return Err(tampered());
+        }
+        during_active_period(&expected.retrieved_at)?;
+        session
+            .remaining(state, &expected.retrieved_at)
+            .map_err(|_| tampered())?;
+        completed += 1;
+    }
+    if completed != report.captures.len() {
+        return Err(tampered());
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_predecessor(state: &State) -> Result<(), Diagnostic> {
-    if state.activation.is_some() || state.status == "activated" {
+    if state.activation.is_some() || state.no_change.is_some() || state.status == "activated" {
         return Ok(());
     }
     let session = state.session.as_ref().ok_or_else(tampered)?;
@@ -725,6 +953,12 @@ fn init_resumable_with_owner(
 ) -> Result<StepOutput, Diagnostic> {
     // Hold the state lock throughout initialization; a partially initialized run is never exposed.
     discovery::validate_request(&request)?;
+    if request.scout_only && transport != Transport::Native {
+        return Err(error(
+            "DISCOVERY_TRANSPORT",
+            "Scout-only requests require native discovery; use prepare-scout for an MCP-host census.",
+        ));
+    }
     let request = request.normalize_inputs()?;
     distinct_paths(&[state_path, pack_path, receipt_path])?;
     let state_path = path_identity(state_path)?;
@@ -764,6 +998,7 @@ fn init_resumable_with_owner(
         failure: None,
         answers: BTreeMap::new(),
         activation: None,
+        no_change: None,
         session: None,
     };
     let mut session = Session {
@@ -797,12 +1032,39 @@ pub(super) fn accepted_rows(state: &State) -> Result<BTreeMap<String, Vec<Value>
     Ok(rows)
 }
 
+fn audit_key(
+    session: &Session,
+    index: usize,
+    id: &str,
+    dispatched_at: &str,
+    query_prefix: bool,
+) -> String {
+    // Bind the wire format too. Earlier attempts sent their key outside the query.
+    let domain = if query_prefix {
+        "query-comment-v1:"
+    } else {
+        ""
+    };
+    sha256_hex(
+        format!(
+            "{domain}{}:{index}:{id}:{dispatched_at}",
+            session.binding_sha256
+        )
+        .as_bytes(),
+    )
+}
+
 fn reserve(
     writer: &storage::Writer,
     state: &mut State,
     id: &str,
-    transport: Transport,
+    native_backend: Option<&mut dyn SearchBackend>,
 ) -> Result<(), Diagnostic> {
+    let transport = if native_backend.is_some() {
+        Transport::Native
+    } else {
+        Transport::Mcp
+    };
     ensure_predecessor(state)?;
     if state.status != "needs-probes" || has_in_flight(state) {
         return Err(error(
@@ -831,13 +1093,17 @@ fn reserve(
         session.sparse_fieldset_fallback,
     )?
     .into_iter()
-    .find(|probe| discovery::probe_id(&state.request.environment.view, probe) == id)
+    .find(|probe| discovery::probe_id(state.request.repository(), probe) == id)
     .ok_or_else(|| {
         error(
             "MCP_UNKNOWN_PROBE",
             "The probe is not outstanding in this checkpoint.",
         )
     })?;
+    let audit_key = native_backend.and_then(|backend| {
+        let key = audit_key(session, session.attempts.len(), id, &now, true);
+        backend.stage_audit_key(&key).then_some(key)
+    });
     state
         .session
         .as_mut()
@@ -846,17 +1112,23 @@ fn reserve(
         .push(Attempt {
             probe,
             dispatched_at: now,
+            audit_query_prefix: audit_key.is_some(),
+            audit_key,
+            dispatch_phase: (transport == Transport::Native)
+                .then_some(network::DispatchPhase::Reserved),
+            dispatch_ended_at: None,
             job_id: None,
             outcome: "dispatched".into(),
             receipt: None,
             terminal: None,
+            native_settlement: None,
             no_start_confirmed: false,
             rejected_results: vec![],
         });
     store(writer, state)
 }
 
-fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
+pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
     let status = match state.status.as_str() {
         "paused" => "paused",
         "cancel-requested" => "cancel-requested",
@@ -877,7 +1149,11 @@ fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
         )],
         "cleanup-pending" => vec![error(
             "DISCOVERY_CLEANUP_PENDING",
-            "The outstanding job must have bound terminal cleanup evidence before another attempt can start.",
+            if native_recovery::has_unknown_job_in_flight(state) {
+                "The outstanding native attempt has no saved job ID; automatic cleanup or retry is unsafe. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, stop the exact job outside CQLmatic if it started, and attach bound provider settlement evidence with --settle-native FILE."
+            } else {
+                "The outstanding job must have bound terminal cleanup evidence before another attempt can start."
+            },
         )],
         _ => vec![],
     };
@@ -908,7 +1184,7 @@ pub fn dispatch(path: &Path, probe_id: &str) -> Result<StepOutput, Diagnostic> {
     let writer = storage::Writer::acquire(path)?;
     let mut state = read_state(path)?;
     require_standalone(&state)?;
-    reserve(&writer, &mut state, probe_id, Transport::Mcp)?;
+    reserve(&writer, &mut state, probe_id, None)?;
     current_output(&state)
 }
 
@@ -1036,7 +1312,7 @@ pub fn dispatch_inventory(
 ) -> Result<StepOutput, Diagnostic> {
     let mut state = read_state(&writer.identity()?)?;
     require_inventory(&state, owner)?;
-    reserve(writer, &mut state, probe_id, Transport::Mcp)?;
+    reserve(writer, &mut state, probe_id, None)?;
     current_output(&state)
 }
 
@@ -1110,6 +1386,9 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
     if state.status == "paused" {
         if state.session.as_ref().expect("session checked").transport == Transport::Native {
             let (candidate, report) = replay_native(state);
+            if state.request.scout_only && report.status == "complete" {
+                return activate_no_change(writer, state, report);
+            }
             if let Some(candidate) = candidate {
                 return activate(writer, state, candidate, report);
             }
@@ -1240,7 +1519,7 @@ pub fn step_resumable(
                     "Dispatch the exact probe before supplying its original result.",
                 )
             })?;
-        if discovery::probe_id(&state.request.environment.view, &attempt.probe) != *id {
+        if discovery::probe_id(state.request.repository(), &attempt.probe) != *id {
             return Err(error(
                 "MCP_UNKNOWN_PROBE",
                 "The result does not match the dispatched probe.",
@@ -1365,7 +1644,7 @@ pub fn step_resumable(
                 query: probe.query,
                 start: probe.start,
                 end: probe.end,
-                repository: state.request.environment.view.clone(),
+                repository: state.request.repository().to_owned(),
                 outcome: "complete".into(),
                 trace_id: result.trace_id,
                 raw_hex: raw_hex(&raw),
@@ -1442,8 +1721,8 @@ pub fn cancellation_report_fields(state: &State) -> Option<Value> {
     Some(json!({
         "schema_version": 1,
         "request_sha256": state.request_sha256,
-        "probe_id": discovery::probe_id(&state.request.environment.view, &attempt.probe),
-        "repository": state.request.environment.view,
+        "probe_id": discovery::probe_id(state.request.repository(), &attempt.probe),
+        "repository": state.request.repository(),
         "query_sha256": sha256_hex(attempt.probe.query.as_bytes()),
         "start": attempt.probe.start,
         "end": attempt.probe.end,
@@ -1471,11 +1750,11 @@ fn validate_cancellation(
         ),
         (
             evidence.probe_id == probe_id
-                && discovery::probe_id(&state.request.environment.view, &attempt.probe) == probe_id,
+                && discovery::probe_id(state.request.repository(), &attempt.probe) == probe_id,
             "probe_id",
         ),
         (
-            evidence.repository == state.request.environment.view,
+            evidence.repository == state.request.repository(),
             "repository",
         ),
         (
@@ -1555,6 +1834,7 @@ struct NativeBackend<'a, B> {
     state: &'a mut State,
     backend: &'a mut B,
     replay: Option<String>,
+    reserved_attempt: Option<usize>,
 }
 
 struct CapturedBackend<'a>(&'a BTreeMap<String, discovery::Capture>);
@@ -1592,23 +1872,80 @@ impl SearchBackend for CapturedBackend<'_> {
     }
 }
 
-fn replay_native(state: &State) -> (Option<Pack>, DiscoverReport) {
+pub(super) fn replay_native(state: &State) -> (Option<Pack>, DiscoverReport) {
     let session = state.session.as_ref().expect("native session checked");
-    let (candidate, mut report) = discovery::execute_with_policy(
+    replay_captures_for_plan(
         &state.request,
-        &mut CapturedBackend(&session.captures),
-        Origin::Api,
-        Duration::from_secs(state.request.max_seconds),
+        &session.captures,
         session.sparse_fieldset_fallback,
-    );
-    if candidate.is_some() {
+        state.discovery_algorithm == PREVIOUS_DISCOVERY_ALGORITHM,
+        false,
+    )
+}
+
+pub(super) fn replay_native_offline(state: &State) -> (Option<Pack>, DiscoverReport) {
+    let session = state.session.as_ref().expect("native session checked");
+    replay_captures_for_plan(
+        &state.request,
+        &session.captures,
+        session.sparse_fieldset_fallback,
+        state.discovery_algorithm == PREVIOUS_DISCOVERY_ALGORITHM,
+        true,
+    )
+}
+
+pub(super) fn replay_captures(
+    request: &DiscoverRequest,
+    captures: &BTreeMap<String, discovery::Capture>,
+    sparse_fieldset_fallback: bool,
+) -> (Option<Pack>, DiscoverReport) {
+    replay_captures_for_plan(request, captures, sparse_fieldset_fallback, false, true)
+}
+
+fn replay_captures_for_plan(
+    request: &DiscoverRequest,
+    captures: &BTreeMap<String, discovery::Capture>,
+    sparse_fieldset_fallback: bool,
+    previous: bool,
+    offline: bool,
+) -> (Option<Pack>, DiscoverReport) {
+    let (candidate, mut report) = if offline {
+        discovery::replay_native_captures(
+            request,
+            &mut CapturedBackend(captures),
+            captures,
+            sparse_fieldset_fallback,
+            previous,
+        )
+    } else if previous {
+        discovery::execute_v5_with_policy(
+            request,
+            &mut CapturedBackend(captures),
+            Origin::Api,
+            Duration::from_secs(request.max_seconds),
+            sparse_fieldset_fallback,
+        )
+    } else {
+        discovery::execute_with_policy(
+            request,
+            &mut CapturedBackend(captures),
+            Origin::Api,
+            Duration::from_secs(request.max_seconds),
+            sparse_fieldset_fallback,
+        )
+    };
+    if report.status == "complete" {
         for capture in &mut report.captures {
-            let id = discovery::probe_id(&state.request.environment.view, &capture.probe);
-            *capture = session
-                .captures
+            let id = discovery::probe_id(request.repository(), &capture.probe);
+            let saved = captures
                 .get(&id)
-                .expect("capture-only replay uses accepted probes")
-                .clone();
+                .expect("capture-only replay uses accepted probes");
+            if saved.probe != capture.probe {
+                report.status = "error".into();
+                report.diagnostics.push(tampered());
+                return (None, report);
+            }
+            *capture = saved.clone();
         }
     }
     (candidate, report)
@@ -1624,6 +1961,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         deadline: std::time::Instant,
     ) -> Result<String, Diagnostic> {
         let id = discovery::probe_id_for(view, query, start, end);
+        self.reserved_attempt = None;
         if let Some(capture) = self
             .state
             .session
@@ -1636,7 +1974,16 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             return capture.receipt.job_id.clone().ok_or_else(tampered);
         }
         self.replay = None;
-        reserve(self.writer, self.state, &id, Transport::Native)?;
+        reserve(self.writer, self.state, &id, Some(self.backend))?;
+        self.reserved_attempt = Some(
+            self.state
+                .session
+                .as_ref()
+                .expect("session checked")
+                .attempts
+                .len()
+                - 1,
+        );
         match self.backend.start(view, query, start, end, deadline) {
             Ok(job) => {
                 let attempt = self
@@ -1648,6 +1995,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                     .last_mut()
                     .expect("reserved");
                 attempt.job_id = Some(job.clone());
+                attempt.dispatch_phase = Some(network::DispatchPhase::JobStarted);
                 attempt.outcome = "started".into();
                 if let Err(d) = store(self.writer, self.state) {
                     let cleanup = self.backend.stop(
@@ -1678,6 +2026,9 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 Ok(job)
             }
             Err(d) => {
+                let phase =
+                    network::resolved_start_error_phase(self.backend.start_dispatch_phase(), &d);
+                let ended_at = discovery::timestamp();
                 let attempt = self
                     .state
                     .session
@@ -1686,10 +2037,9 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                     .attempts
                     .last_mut()
                     .expect("reserved");
-                attempt.outcome = if matches!(
-                    d.code.as_str(),
-                    "HTTP_START_AMBIGUOUS" | "HTTP_TRANSPORT" | "HTTP_STATUS"
-                ) {
+                attempt.dispatch_phase = Some(phase);
+                attempt.dispatch_ended_at = Some(ended_at);
+                attempt.outcome = if phase == network::DispatchPhase::StartAmbiguous {
                     "ambiguous"
                 } else {
                     attempt.no_start_confirmed = true;
@@ -1768,6 +2118,9 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         receipt: &JobReceipt,
         retrieved_at: &str,
     ) -> Result<(), Diagnostic> {
+        let Some(attempt_index) = self.reserved_attempt.take() else {
+            return Ok(());
+        };
         let id = discovery::probe_id_for(view, &receipt.query, &receipt.start, &receipt.end);
         if self
             .state
@@ -1779,21 +2132,12 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         {
             return Ok(());
         }
-        if receipt.job_id.is_none()
-            && self
-                .state
-                .session
-                .as_ref()
-                .expect("session checked")
-                .attempts
-                .last()
-                .is_none_or(|attempt| discovery::probe_id(view, &attempt.probe) != id)
-        {
-            return Ok(());
-        }
         let budget = elapsed(self.state, &discovery::timestamp());
         let session = self.state.session.as_mut().expect("session checked");
-        let attempt = session.attempts.last_mut().ok_or_else(tampered)?;
+        let attempt = session
+            .attempts
+            .get_mut(attempt_index)
+            .ok_or_else(tampered)?;
         if discovery::probe_id(view, &attempt.probe) != id {
             return Err(tampered());
         }
@@ -1837,6 +2181,13 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             attempt.outcome = "failed".into();
         }
         store(self.writer, self.state)
+    }
+    fn start_dispatch_phase(&self) -> Option<network::DispatchPhase> {
+        if self.replay.is_some() {
+            Some(network::DispatchPhase::JobStarted)
+        } else {
+            self.backend.start_dispatch_phase()
+        }
     }
 }
 
@@ -1887,7 +2238,7 @@ pub fn recover_native_cleanup(
         };
         attempted_cleanup = true;
         let result = backend.stop(
-            &state.request.environment.view,
+            state.request.repository(),
             &job,
             std::time::Instant::now() + Duration::from_secs(5),
         );
@@ -1923,7 +2274,7 @@ pub fn recover_native_cleanup(
     if !attempted_cleanup {
         return Err(error(
             "DISCOVERY_CLEANUP_PENDING",
-            "The start outcome has no known job ID; automatic cleanup or retry is unsafe.",
+            "The start outcome has no known job ID; automatic cleanup or retry is unsafe. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, and settle with bound provider evidence via --settle-native FILE.",
         ));
     }
     if let Some(diagnostic) = persistence_error {
@@ -1967,6 +2318,9 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
         return current_output(&state);
     }
     let (candidate, report) = replay_native(&state);
+    if state.request.scout_only && report.status == "complete" {
+        return activate_no_change(&writer, &mut state, report);
+    }
     if let Some(candidate) = candidate {
         return activate(&writer, &mut state, candidate, report);
     }
@@ -1987,6 +2341,7 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             state: &mut state,
             backend,
             replay: None,
+            reserved_attempt: None,
         };
         let sparse_fieldset_fallback = checkpoint
             .state
@@ -2017,9 +2372,9 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
         store(&writer, &state)?;
         return current_output(&state);
     }
-    if let Some(candidate) = candidate {
+    if candidate.is_some() || request.scout_only && report.status == "complete" {
         for capture in &mut report.captures {
-            let id = discovery::probe_id(&request.environment.view, &capture.probe);
+            let id = discovery::probe_id(request.repository(), &capture.probe);
             *capture = state
                 .session
                 .as_ref()
@@ -2030,7 +2385,10 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
                 .clone();
         }
         ensure_predecessor(&state)?;
-        return activate(&writer, &mut state, candidate, report);
+        return match candidate {
+            Some(pack) => activate(&writer, &mut state, pack, report),
+            None => activate_no_change(&writer, &mut state, report),
+        };
     }
     let diagnostic = report
         .diagnostics
@@ -2136,6 +2494,7 @@ mod tests {
             failure: None,
             answers: BTreeMap::new(),
             activation: None,
+            no_change: None,
             session: None,
         };
         let mut session = Session {
