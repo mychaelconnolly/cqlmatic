@@ -84,17 +84,17 @@
             <div class="example-step">
               <p class="code-label analyst-request"><strong>Analyst request</strong><br>“Over the past 14 days, did a POST to a <code>.php</code> or upload path returning 500–503 precede a PHP worker OOM or signal-11 crash and a <code>php-fpm</code>, <code>apache2</code>, or <code>httpd</code> shell spawn within 10 minutes? Also count any <code>.php</code> writes under <code>/var/www/</code> right after.”</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate <code>web-edge</code> 5xx POSTs with <code>linux-syslog</code> PHP OOM/SIGSEGV faults and <code>endpoints-prod</code> <code>auditd</code> shell/downloader spawns in order within 10m by <code>host.name</code>, plus a 10m <code>/var/www/*.php</code> write count.</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/php2shell-correlate.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/php2shell-correlate.plan.json</code></pre>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Generated CQL</p>
               <pre tabindex="0" aria-label="Generated CQL"><code><span class="code-function">correlate</span>(
@@ -133,17 +133,17 @@
             <div class="example-step">
               <p class="code-label analyst-request"><strong>Analyst request</strong><br>“Over the past 7 days, separate noisy Brotli scanners from hosts actually crashing: which sources sent <code>Content-Encoding: br</code> requests causing 3+ HTTP 5xx errors against hosts whose <code>node</code>, <code>bun</code>, or <code>envoy</code> workers logged a SIGSEGV, coredump, or decompression fault?”</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Build a <code>runtime_crashes</code> table from <code>linux-syslog</code> (<code>node</code>, <code>bun</code>, <code>envoy</code> faults). Aggregate <code>web-edge</code> Brotli requests by host, source IP, and path; compute <code>fault_rate</code>; <code>match</code> strictly onto crashed hosts; rank top 20.</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/node2shell-brotli.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-brotli.plan.json</code></pre>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Generated CQL</p>
               <pre tabindex="0" aria-label="Generated CQL"><code><span class="code-function">defineTable</span>(query={
@@ -181,17 +181,17 @@
             <div class="example-step">
               <p class="code-label analyst-request"><strong>Analyst request</strong><br>“Patching stops new PHP2Shell and Node2Shell exploits, not existing footholds. Over the past 30 days on <code>WEB-*</code> and <code>API-*</code> hosts, which <code>php-fpm</code>, <code>apache2</code>, <code>httpd</code>, <code>node</code>, or <code>bun</code> workers spawned a shell or downloader and connected to public IPs?”</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Filter <code>ProcessRollup2</code> on <code>WEB-*</code>/<code>API-*</code> for web/runtime parents spawning shells or downloaders. Inner-join <code>NetworkConnectIP4</code> on <code>aid</code> and process ID, excluding RFC 1918 ranges with <code>!cidr()</code>, with exact distinct IP counts.</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/runtime-shell-c2.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/runtime-shell-c2.plan.json</code></pre>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Generated CQL</p>
               <pre tabindex="0" aria-label="Generated CQL"><code>#repo = <span class="code-string">"endpoints-prod"</span>
@@ -233,17 +233,17 @@
             <div class="example-step">
               <p class="code-label analyst-request"><strong>Analyst request</strong><br>“Node2Shell also hits outbound HTTP clients. Over the past 14 days, did any host receive an external <code>Content-Encoding: br</code> response, then have <code>node</code>, <code>bun</code>, or <code>python3</code> spawn a shell and read <code>.env</code>, <code>.aws/credentials</code>, or <code>/etc/shadow</code> within 5 minutes? Count external requests for 10 minutes after.”</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate external <code>egress-proxy</code> Brotli responses (<code>!cidr()</code> RFC 1918) with <code>auditd</code> runtime shell spawns and secret-file reads in sequence within 5m by <code>host.name</code>, plus a 10m post-shell external request count.</p>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/node2shell-outbound.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-outbound.plan.json</code></pre>
             </div>
-            <svg class="flow-arrow example-arrow" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true" focusable="false"><path d="M7 1v19m-4.5-4.5L7 20l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
               <p class="code-label">Generated CQL</p>
               <pre tabindex="0" aria-label="Generated CQL"><code><span class="code-function">correlate</span>(
@@ -308,11 +308,20 @@
       </div>
       <div class="workflow-body">
         <figure class="workflow-flow" role="img" aria-label="Setup, then discovery, then query writing.">
-          <span class="flow-node">Setup</span>
-          <svg class="flow-arrow" width="16" height="28" viewBox="0 0 16 28" aria-hidden="true" focusable="false"><path d="M8 1v24m-5-5 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="flow-node">Discovery</span>
-          <svg class="flow-arrow" width="16" height="28" viewBox="0 0 16 28" aria-hidden="true" focusable="false"><path d="M8 1v24m-5-5 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="flow-node">Query writing</span>
+          <span class="flow-node">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 8H18V11A6 6 0 0 1 6 11ZM9 4V8M15 4V8M12 17V21"/></svg>
+            Setup
+          </span>
+          <svg class="flow-arrow" width="26" height="28" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
+          <span class="flow-node">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5" opacity=".65"/><path d="M12 12L19 5" stroke-width="2.1"/><circle cx="12" cy="12" r="1"/></svg>
+            Discovery
+          </span>
+          <svg class="flow-arrow" width="26" height="28" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
+          <span class="flow-node">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>
+            Query writing
+          </span>
         </figure>
         <ol class="steps">
         <li>

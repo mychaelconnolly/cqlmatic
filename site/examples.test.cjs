@@ -43,7 +43,8 @@ function makeElement(dataset = {}) {
   };
 }
 
-function load({ reducedMotion = false } = {}) {
+function load({ reducedMotion = false, IntersectionObserver } = {}) {
+  const workflow = makeElement();
   const slides = ['PHP2Shell', 'Node2Shell', 'Post-exploit', 'Outbound'].map((label, i) => {
     const el = makeElement({ exampleLabel: label });
     el.offsetHeight = 600 + i * 20;
@@ -63,7 +64,7 @@ function load({ reducedMotion = false } = {}) {
   const docListeners = {};
   const doc = {
     hidden: false,
-    querySelector: sel => sel === '.code-example' ? container : null,
+    querySelector: sel => sel === '.code-example' ? container : sel === '.workflow-flow' ? workflow : null,
     createElement: () => makeElement(),
     addEventListener: (name, cb) => { docListeners[name] = cb; },
   };
@@ -71,7 +72,7 @@ function load({ reducedMotion = false } = {}) {
 
   runInNewContext(source, {
     document: doc,
-    window: { matchMedia: () => motion },
+    window: { matchMedia: () => motion, IntersectionObserver },
     setTimeout: (fn, ms) => {
       const id = nextTimerId++;
       timers.set(id, { fn, ms });
@@ -89,8 +90,27 @@ function load({ reducedMotion = false } = {}) {
     return true;
   }
 
-  return { container, slides, controls, progress, doc, docListeners, timers, flush };
+  return { container, slides, controls, progress, workflow, doc, docListeners, timers, flush };
 }
+
+test('workflow chevrons animate once on first view unless motion is reduced', () => {
+  let observed;
+  let onChange;
+  class IntersectionObserver {
+    constructor(callback) { onChange = callback; }
+    observe(element) { observed = element; }
+    disconnect() { observed = null; }
+  }
+  const { workflow } = load({ IntersectionObserver });
+  assert.equal(observed, workflow);
+  onChange([{ isIntersecting: false }]);
+  assert.equal(workflow.classList.contains('is-visible'), false);
+  onChange([{ isIntersecting: true }]);
+  assert.equal(workflow.classList.contains('is-visible'), true);
+  assert.equal(observed, null);
+  load({ IntersectionObserver, reducedMotion: true });
+  assert.equal(observed, null);
+});
 
 test('initializes rotating tabs, exposes first slide, and cross-dissolves on advance', () => {
   const page = load();
