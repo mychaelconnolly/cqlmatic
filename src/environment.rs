@@ -399,10 +399,9 @@ pub fn normalize_request_time(s: &str) -> Result<String, Diagnostic> {
     Ok(format!("{}{}Z", &utc[..17], &s[17..s.len() - offset_len]))
 }
 
-pub fn validate_identity(e: &EnvironmentId) -> Result<(), Diagnostic> {
-    let cid = falcon_cid(&e.tenant).is_some();
-    let client = e
-        .tenant
+pub fn validate_tenant(tenant: &str) -> Result<(), Diagnostic> {
+    let cid = falcon_cid(tenant).is_some();
+    let client = tenant
         .strip_prefix("api-client:")
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()));
     if !cid && !client {
@@ -411,6 +410,11 @@ pub fn validate_identity(e: &EnvironmentId) -> Result<(), Diagnostic> {
             "Supply a Falcon CID of 32 hexadecimal digits with an optional two-digit hexadecimal checksum suffix (-XX), or an api-client:<SHA-256> fingerprint.",
         ));
     }
+    Ok(())
+}
+
+pub fn validate_identity(e: &EnvironmentId) -> Result<(), Diagnostic> {
+    validate_tenant(&e.tenant)?;
     if e.view.trim().is_empty() || e.view.len() > 256 || e.view.chars().any(char::is_control) {
         return Err(Diagnostic::error(
             "ENV_VIEW",

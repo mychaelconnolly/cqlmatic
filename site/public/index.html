@@ -45,20 +45,33 @@
         <h1 id="hero-title">Map your environment.<br>Write CQL that fits your data.</h1>
         <p class="lead">A local CLI companion for analysts and AI assistants using CrowdStrike Next-Gen SIEM.</p>
         <p>Your assistant interprets the question. CQLmatic supplies query mechanics and checks immediately, then builds a reusable map of your sources and fields as you inventory them.</p>
-        <p><strong>CQLmatic is available for testing. Feedback is welcome.</strong></p>
+        <p>Send your agent this link and say “Install this.” <a href="https://docs.cqlmatic.dev/setup/#install-with-an-agent">Agent install steps</a></p>
         <div class="actions">
           <a class="button" href="https://github.com/mychaelconnolly/cqlmatic/releases/latest">Latest release</a>
           <a class="text-action" href="#workflow">See the workflow</a>
         </div>
         <section class="quick-start" aria-labelledby="quick-start-title">
-          <h2 id="quick-start-title">Quick start:</h2>
-          <div class="quick-start-panel">
-            <pre tabindex="0"><code id="quick-start-command">npx cqlmatic@latest setup</code></pre>
-            <button class="copy-command" type="button" hidden aria-label="Copy quick start command" title="Copy quick start command">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
-            </button>
-          </div>
-          <p class="copy-status" role="status" aria-live="polite"></p>
+          <h2 id="quick-start-title">Optional connections</h2>
+          <p>If npm still shows an older version, <a href="https://docs.cqlmatic.dev/setup/#install-from-github">install v0.1.18 from GitHub</a>.</p>
+          <ul>
+            <li>
+              <h3>Connect to CrowdStrike's MCP server</h3>
+              <p>Search data for Quick or Full discovery.</p>
+              <div class="quick-start-panel">
+                <pre tabindex="0"><code id="quick-start-command">npx cqlmatic@latest setup</code></pre>
+                <button class="copy-command" type="button" hidden aria-label="Copy MCP setup command" title="Copy MCP setup command">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+                </button>
+              </div>
+              <p class="copy-status" role="status" aria-live="polite"></p>
+            </li>
+            <li>
+              <h3>Set up the CrowdStrike API</h3>
+              <p>Read parsers for Full discovery. <a href="https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection">Save a key on this device or use it once</a>, or use saved files.</p>
+            </li>
+          </ul>
+          <p>See saved checks with <code>npx cqlmatic@latest status --connections</code>.</p>
+          <p class="code-label">Use <code>npx</code> outside a CQLmatic checkout on macOS Apple silicon or Linux x86_64. It installs no global <code>cqlmatic</code> command. On Windows x86_64, <a href="https://docs.cqlmatic.dev/setup/#install-on-windows">verify the ZIP and run <code>cqlmatic.exe</code></a>.</p>
         </section>
         <figure class="hero-benchmark">
           <img class="benchmark-dark" src="/assets/cqlmatic-benchmark-dark.png" width="800" height="570" decoding="async" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
@@ -90,7 +103,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/php2shell-correlate.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.18/examples/php2shell-correlate.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/php2shell-correlate.plan.json</code></pre>
             </div>
@@ -139,7 +152,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/node2shell-brotli.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.18/examples/node2shell-brotli.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-brotli.plan.json</code></pre>
             </div>
@@ -187,7 +200,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/runtime-shell-c2.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.18/examples/runtime-shell-c2.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/runtime-shell-c2.plan.json</code></pre>
             </div>
@@ -239,7 +252,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.17/examples/node2shell-outbound.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.18/examples/node2shell-outbound.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-outbound.plan.json</code></pre>
             </div>
@@ -304,7 +317,7 @@
     <section id="workflow" class="workflow" aria-labelledby="workflow-title">
       <div class="section-heading">
         <h2 id="workflow-title">From setup to your first query.</h2>
-        <p>Use your assistant alongside the CLI.</p>
+        <p>Use your assistant alongside the CLI. Substitute your executable path for <code>npx cqlmatic@latest</code> on Windows or with a standalone install.</p>
       </div>
       <div class="workflow-body">
         <figure class="workflow-flow" role="img" aria-label="Setup, then discovery, then query writing.">
@@ -325,23 +338,29 @@
         </figure>
         <ol class="steps">
         <li>
-          <h3>Connect your client</h3>
-          <code class="command">cqlmatic setup</code>
-          <p>Guided setup for CrowdStrike MCP. Complete the required consent and Falcon permissions with your administrator.</p>
+          <h3>Install the skill</h3>
+          <code class="command">npx cqlmatic@latest skill install --client CLIENT</code>
+          <p>Use <a href="https://docs.cqlmatic.dev/setup/#install-the-agent-skill">your client name</a>, then start a new session or reload skills. You can write queries offline.</p>
         </li>
         <li>
-          <h3>Choose inventory depth</h3>
-          <code class="command">cqlmatic env inventory</code>
-          <p>Quick inventory scouts selected sources with an authorized target and budget. Full inventory adds parser review and broader measurement. Saved progress can be resumed.</p>
+          <h3>Connect to CrowdStrike's MCP server</h3>
+          <code class="command">npx cqlmatic@latest setup</code>
+          <p>Search data for Quick or Full discovery.</p>
         </li>
         <li>
-          <h3>Check context, then write</h3>
-          <code class="command">cqlmatic status</code>
-          <p>Basic <code>generate</code> and <code>check</code> work without discovery. Both inventory modes reuse their matching saved map automatically for writing and result assessment. Use <code>status --json --summary</code> to inspect the target and evidence.</p>
+          <h3>Set up the CrowdStrike API</h3>
+          <p>Read parsers for Full discovery with a separate <code>NGSIEM Parsers: READ</code> client. <a href="https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection">Save a key on this device or use it once</a>, or use saved files.</p>
+        </li>
+        <li>
+          <h3>Map your sources, then write</h3>
+          <code class="command">npx cqlmatic@latest env inventory</code>
+          <p>Ask your assistant to guide inventory or use the menu. <strong>Quick</strong> uses your authorized view with no parser key. <strong>Full</strong> scouting needs explicit permission for <code>search-all</code>.</p>
+          <code class="command">npx cqlmatic@latest status</code>
+          <p>Confirm the target and review gaps in the saved map. Your assistant can use it locally for writing and assessing results. Basic <code>generate</code> and <code>check</code> work offline without discovery.</p>
         </li>
         </ol>
       </div>
-      <p class="workflow-note">Reading the map requires its location and local access. Discovery does not automatically populate agent context or persistent memory. Bundled CQL and CPS/ECS references are also searchable offline.</p>
+      <p class="workflow-note"><a href="https://docs.cqlmatic.dev/setup/#check-each-search-before-it-runs">Optional hooks for Claude Code and Codex</a> need a permanent install. They capture results and include a guard that can block searches by default. Use <code>--hooks capture</code> for capture alone.</p>
     </section>
 
     <section id="requirements" class="requirements section-grid" aria-labelledby="requirements-title">
@@ -351,7 +370,7 @@
       </div>
       <ul class="requirements-list">
         <li><strong>A local execution path.</strong> An assistant must be able to run the binary. A web chat with only a remote MCP connection cannot do that.</li>
-        <li><strong>Authorized discovery access.</strong> MCP handles scouting and search. Parser inventory uses a separate Falcon API connection with <code>NGSIEM Parsers: READ</code>.</li>
+        <li><strong>Authorized discovery access.</strong> Your MCP connection handles searches. A complete Full map also needs the parser catalog and review.</li>
         <li><strong>Time for deeper mapping.</strong> Basic query writing needs no discovery. Full inventory can run many searches and consume substantial time and model tokens. Review scope and limits first.</li>
         <li><strong>Live confirmation when it matters.</strong> A local <code>ready</code> result means construction and checking passed. It does not prove vendor compilation, execution, complete results or unrestricted-English accuracy.</li>
       </ul>
@@ -377,7 +396,7 @@
         <li><a href="https://github.com/mychaelconnolly/cqlmatic/releases/latest">Latest release</a><small>Downloads</small></li>
         <li><a href="https://docs.cqlmatic.dev/">Documentation</a><small>Setup, discovery and query guides</small></li>
         <li><a href="https://github.com/mychaelconnolly/cqlmatic">Source</a><small>GitHub</small></li>
-        <li><a href="https://github.com/mychaelconnolly/cqlmatic/issues">Share feedback</a><small>GitHub Issues</small></li>
+        <li><a href="https://github.com/mychaelconnolly/cqlmatic/issues">Share feedback</a><small>CQLmatic is available for testing.</small></li>
       </ul>
     </section>
   </main>

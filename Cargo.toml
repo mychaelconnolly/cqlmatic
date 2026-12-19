@@ -1,6 +1,6 @@
 [package]
 name = "cqlmatic"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -21,9 +21,17 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
 sha2 = "0.11"
 ctrlc = { version = "3", features = ["termination"] }
+keyring-core = "1.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-native-keyring-store = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Console"] }
 
 [dev-dependencies]
 proptest = "1"

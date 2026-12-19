@@ -1,6 +1,6 @@
 {
   "name": "cqlmatic",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Deterministic local CQL construction and environment discovery CLI",
   "license": "Apache-2.0",
   "homepage": "https://cqlmatic.dev",
@@ -47,6 +47,8 @@
     "src/catalog.rs",
     ".github/workflows/ci.yml",
     "site/public/assets/agentworks-expert-builder-2026.png",
+    "site/public/assets/cqlmatic-benchmark-dark.png",
+    "site/public/assets/cqlmatic-benchmark-light.png",
     "site/public/assets/setup-discovery-query.png",
     "site/public/assets/github-mark.svg",
     "site/public/assets/github-mark.LICENSE.txt"

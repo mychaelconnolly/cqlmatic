@@ -534,12 +534,13 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             | "0.1.14"
             | "0.1.15"
             | "0.1.16"
+            | "0.1.17"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
     let earlier_measurements = historical_ended_attempts
         && !matches!(
             state.producer_version.as_str(),
-            "0.1.14" | "0.1.15" | "0.1.16"
+            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17"
         );
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(state.request.repository(), &attempt.probe);
@@ -625,6 +626,9 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             return Err(tampered());
         }
         if state.producer_version != producer
+            && !(state.producer_version == "0.1.17"
+                && state.discovery_algorithm == DISCOVERY_ALGORITHM
+                && session.transport == Transport::Native)
             && (attempt.dispatch_phase.is_some()
                 || attempt.dispatch_ended_at.is_some()
                 || attempt.native_settlement.is_some()
@@ -2472,6 +2476,115 @@ mod tests {
                 .inventory_owner,
             Some(unicode_owner.identity().unwrap())
         );
+    }
+
+    #[test]
+    fn native_dispatch_history_keeps_version_plan_and_transport_guards() {
+        struct Native;
+        impl SearchBackend for Native {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: std::time::Instant,
+            ) -> Result<String, Diagnostic> {
+                Ok("synthetic-history-job".into())
+            }
+            fn poll(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: std::time::Instant,
+            ) -> Result<Value, Diagnostic> {
+                Ok(
+                    serde_json::json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":"10"}]}),
+                )
+            }
+            fn stop(&mut self, _: &str, _: &str, _: std::time::Instant) -> Result<(), Diagnostic> {
+                Ok(())
+            }
+        }
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Directory(
+            std::env::temp_dir().join(format!("cqlmatic-native-history-{}", std::process::id())),
+        );
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("state.json");
+        let request: DiscoverRequest = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic_view"},
+            "start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z",
+            "sources":[{"repo":"synthetic"}],"depth":"sources-only","max_queries":1,"max_seconds":120
+        })).unwrap();
+        init_resumable(
+            request,
+            &path,
+            &directory.0.join("pack.json"),
+            &directory.0.join("receipt.json"),
+            Transport::Native,
+        )
+        .unwrap();
+        assert_eq!(run_native(&path, &mut Native).unwrap().status, "complete");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved["producer_version"] = serde_json::json!("0.1.17");
+        assert_eq!(
+            saved["session"]["attempts"][0]["dispatch_phase"],
+            "job-started"
+        );
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let history = inspect_state_for_producer(&path, "0.1.18").unwrap();
+        assert_eq!(history.status, "activated");
+        assert!(!has_in_flight(&history));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            require_current_producer(&history).is_err(),
+            env!("CARGO_PKG_VERSION") != "0.1.17"
+        );
+
+        for case in [
+            "earlier-producer",
+            "earlier-plan",
+            "mcp",
+            "missing-job",
+            "bad-ended-time",
+            "bad-capture",
+        ] {
+            let mut altered = saved.clone();
+            match case {
+                "earlier-producer" => altered["producer_version"] = serde_json::json!("0.1.16"),
+                "earlier-plan" => {
+                    altered["discovery_algorithm"] = serde_json::json!(PREVIOUS_DISCOVERY_ALGORITHM)
+                }
+                "mcp" => altered["session"]["transport"] = serde_json::json!("mcp"),
+                "missing-job" => altered["session"]["attempts"][0]["job_id"] = Value::Null,
+                "bad-ended-time" => {
+                    altered["session"]["attempts"][0]["dispatch_ended_at"] =
+                        serde_json::json!("2025-01-01T00:00:00Z")
+                }
+                "bad-capture" => altered["session"]["capture_sha256"] = serde_json::json!({}),
+                _ => unreachable!(),
+            }
+            let state: State = serde_json::from_value(altered.clone()).unwrap();
+            altered["session"]["binding_sha256"] =
+                serde_json::json!(binding(&state, state.session.as_ref().unwrap()).unwrap());
+            fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+            let before = fs::read(&path).unwrap();
+            assert_eq!(
+                inspect_state_for_producer(&path, "0.1.18")
+                    .unwrap_err()
+                    .code,
+                "MCP_STATE_TAMPERED",
+                "{case}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

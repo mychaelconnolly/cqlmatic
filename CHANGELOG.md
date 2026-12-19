@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.18
+
+- Ask your agent to install CQLmatic from a project link. The companion skill includes eight guides and points to the documentation site for more help.
+- Setup shows separate checks for CrowdStrike MCP search and parser API access. Run `status --connections` to see the saved checks without making a live request.
+- Choose Quick for selected sources or Full for all sources. Numbered menus guide you through importing results, confirming sources, reviewing parsers and setting search limits.
+- Enter a parser key privately with `env inventory --setup-key`. Save it in the operating system’s credential store, use it for one approved read or skip setup. You can still import saved parser files.
+- Setup checks client support before registration. The hook installer detects temporary npx paths and asks for a stable command.
+- Reopen supported 0.1.17 discovery history and inventories with saved native measurements or scout results. Use the original version to resume outstanding work.
+
 ## 0.1.17
 
 - Import completed native discovery evidence alongside a pack, adopt a search-all census separately and prepare follow-up population measurements. Inventory status separates listed, measured, observed and declared fields.

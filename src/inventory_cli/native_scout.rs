@@ -9,7 +9,7 @@ pub(super) fn validate_snapshots(state: &InventoryState) -> Result<(), Diagnosti
                     "Retained native scout snapshot digest does not match its saved evidence.",
                 ));
             }
-            VerifiedNativeScout::verify(&raw)?.verify_reference(scout)?;
+            VerifiedNativeScout::verify_saved_reference(&raw, scout)?;
         }
     }
     Ok(())

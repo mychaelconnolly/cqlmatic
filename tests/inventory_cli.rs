@@ -133,7 +133,7 @@ fn due_reminders_are_read_only_in_status_json_and_noninteractive_inventory() {
                 let text = String::from_utf8(output.stdout).unwrap();
                 assert!(text.contains("Inventory refresh: manual only (due)"));
                 assert!(!text.contains("Choose refresh in the inventory menu"));
-                assert!(!text.contains("Action ["));
+                assert!(!text.contains("Choose: "));
             } else {
                 if flags.contains(&"--brief") {
                     assert!(output.stdout.len() <= 4096);

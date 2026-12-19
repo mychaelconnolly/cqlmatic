@@ -52,7 +52,7 @@ pub const TARGETED_LISTING_OMITTED_METHOD: &str = "targeted-population-only";
 /// Provenance sampling budget emitted when targeted `population_fields` omits a field listing.
 pub const TARGETED_LISTING_OMITTED_BUDGET: &str = "listing-omitted";
 const MAX_SOURCES: usize = 100;
-const MAX_QUERIES: u32 = 1000;
+pub const MAX_QUERIES: u32 = 1000;
 const POPULATION_CHUNK: usize = 20;
 const KIND_FACET_LIMIT: usize = 50;
 /// A value sample keeps at most this many values of one field.
@@ -334,7 +334,11 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
             "Use increasing absolute UTC windows of at most seven days.",
         ));
     }
-    if r.max_queries == 0 || r.max_queries > 1000 || r.max_seconds == 0 || r.max_seconds > 3600 {
+    if r.max_queries == 0
+        || r.max_queries > MAX_QUERIES
+        || r.max_seconds == 0
+        || r.max_seconds > 3600
+    {
         return Err(fail("Budgets are 1..1000 queries and 1..3600 seconds."));
     }
     if r.scout_only {

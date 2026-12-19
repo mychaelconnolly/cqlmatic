@@ -35,7 +35,7 @@ OLD_IDS = {"cqlmatic-docs": "11111111-1111-1111-1111-111111111111", "cqlmatic": 
 NEW_IDS = {"cqlmatic-docs": "33333333-3333-3333-3333-333333333333", "cqlmatic": "44444444-4444-4444-4444-444444444444"}
 
 
-def site_files(source=SOURCE, version="0.1.17", documentation_pages=30):
+def site_files(source=SOURCE, version="0.1.18", documentation_pages=30):
     files = {"landing/index.html": b"<h1>CQLmatic</h1>", "docs/index.html": b"<h1>Documentation</h1>",
              "landing/404.html": b"<h1>Not found</h1>", "docs/404.html": b"<h1>Not found</h1>",
              "landing/_headers": b"/*\n  X-Content-Type-Options: nosniff\n",
@@ -94,7 +94,7 @@ class SiteArtifactTests(unittest.TestCase):
             self.assertEqual(verify.check_directory(out / "site/dist", SOURCE, digest), files)
 
     def test_previous_release_rollback_preserves_identity_checks(self):
-        for version, pages in (("0.1.4", 29), ("0.1.16", 29), ("0.1.16", 30)):
+        for version, pages in (("0.1.4", 29), ("0.1.16", 29), ("0.1.16", 30), ("0.1.17", 30)):
             with self.subTest(version=version, documentation_pages=pages):
                 files, digest = site_files(OLD_SOURCE, version=version, documentation_pages=pages)
                 raw = archive(files)

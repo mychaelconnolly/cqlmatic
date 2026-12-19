@@ -1,37 +1,92 @@
 # Setup and authentication
 
-With a [supported, patched Node.js release](../README.md#try-v0117) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.17 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
+## Install with an agent
+
+If the user shares the GitHub, website or npm link and says “install this,” install the CLI and skill for the client they are using. No Falcon account or API key is needed.
+
+1. Check the user's OS, CPU and client. Ask which client only if unclear. Run on the user's machine. If you only have a remote chat, explain that limit and give the matching local steps.
+2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-v0118). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
+
+   ```sh
+   npx cqlmatic@0.1.18 --version
+   npx cqlmatic@0.1.18 skill install --client CLIENT
+   ```
+
+   If npm cannot find this version, [install from GitHub](#install-from-github) and use the local command for the rest of setup.
+
+   The pinned `npx` command runs the CLI on demand. The skill stays installed. On Windows x86_64, [verify and extract the ZIP](#install-on-windows) and use `& $Cqlmatic` in place of the `npx` command. For other systems, check [source build requirements](DEVELOPMENT.md).
+3. Check the version and the installer result. Read `SKILL.md` in the reported folder and verify the eight guides under `references/`. Reload skills or start a new session for automatic use. Report which client and version you installed.
+4. Run `cqlmatic status --connections`. If the user has already chosen a task, continue with it. Otherwise ask **What next?** Use the client's picker or a numbered list and wait.
+
+   - **Write a query** — Works offline.
+   - **Connect to CrowdStrike's MCP server** — Search data for Quick or Full discovery.
+   - **Set up the CrowdStrike API** — [Read parsers for Full discovery](#parser-inventory-is-a-separate-connection). You can use saved files instead.
+   - **Done**
+
+Show ✅ on each completed connection for this client, cloud and inventory. Keep it visible as status and skip its setup prompt. Once MCP is ready, offer **Map my environment** with [Quick or Full](#saved-host-tool-discovery-report). Skip API prompts during Quick. Either connection can come first. Ask before changing accounts, installing hooks or making live requests.
+
+The checks use saved evidence. MCP needs a host report with the search tool available. The API needs a successful parser read. Saving a key or importing files alone earns no API check. If the latest read failed, the check clears. The command never opens a key file, signs in or tests a connection. For separate files, use `status --connections --setup-state SETUP_FILE --state INVENTORY_FILE`.
+
+`setup --json` only reads saved MCP setup. Exit code `1` means setup is incomplete. You can still work offline.
+
+## Connect to CrowdStrike's MCP server
+
+The MCP server handles searches. Connecting runs no search. It needs no parser API key.
+
+With a [supported, patched Node.js release](../README.md#try-v0118) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.18 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
 Run `npx` in a foreground terminal. For unattended process supervision, use the native executable directly: npm can add stderr notices, and cancellation directed only at its parent PID may not reach the command. See [input and output rules](../USAGE.md#input-and-output-rules).
 
-Run `cqlmatic setup` in a terminal. Choose an agent and Falcon cloud. The named native adapters preview the exact host configuration action when they can perform it safely and ask for confirmation. Codex, VS Code Local and Claude Code require local executable detection; the shared Copilot configuration adapter does not. The `external` selection tracks a guided path for other capable agents. Rerun to resume. `cqlmatic setup --json` reads saved status without prompting, probing clients, reading client configuration, or creating state. Automation uses `--request FILE --json` and `cqlmatic --schema setup`; see [contracts](CONTRACTS.md) and [setup examples](../examples/setup/README.md).
+Run `cqlmatic setup` in a terminal. Choose **2** to connect your agent and select a Falcon cloud. Press **k** for the optional parser key in your default inventory, **?** for help, **a** for all actions or **h** for the full agent handoff. Press **q** to quit and resume later.
+
+The named native adapters preview the exact host configuration action when they can perform it safely and ask for confirmation. Codex, VS Code Local and Claude Code require local executable detection; the shared Copilot configuration adapter does not. The `external` selection tracks a guided path for other capable agents. Rerun to resume. `cqlmatic setup --json` reads saved status without prompting, probing clients, reading client configuration, or creating state. Automation uses `--request FILE --json` and `cqlmatic --schema setup`; see [contracts](CONTRACTS.md) and [setup examples](../examples/setup/README.md).
 
 Invalid selections, unsupported host capabilities, stale confirmations and rejected report files return to the interactive menu after reporting the action error. State protection, state integrity, persistence and terminal I/O failures stop the wizard. A failed native action still requires inspection when its saved phase is `command-pending`.
 
 Native setup covers **Codex CLI**, **VS Code Local**, **Claude Code**, **GitHub Copilot CLI**, **GitHub Copilot app**, and the **VS Code Copilot harness**. [Codex desktop, CLI and IDE share MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) when running in the same environment. Copilot CLI, app and VS Code Copilot share a Copilot user configuration when running in the same environment. The selected host still owns OAuth, consent, tool selection and saved results. CQLmatic does not install an agent or grant Falcon permissions.
 
+## Install from GitHub
+
+On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-v0118).
+
+1. Download `cqlmatic-0.1.18.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.18) into a new folder you plan to keep.
+2. In that folder, run `shasum -a 256 cqlmatic-0.1.18.tgz` on macOS or `sha256sum cqlmatic-0.1.18.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
+3. Replace `CLIENT` with [your client name](#install-the-agent-skill) and run the following commands.
+
+   ```sh
+   npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./cli ./cqlmatic-0.1.18.tgz
+   ./cli/node_modules/.bin/cqlmatic --version
+   ./cli/node_modules/.bin/cqlmatic skill install --client CLIENT
+   ```
+
+Use the full path to `cli/node_modules/.bin/cqlmatic` in place of `npx cqlmatic@0.1.18` or `npx cqlmatic@latest` in other commands.
+
 ## Install on Windows
 
-Download `cqlmatic-v0.1.17-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.17 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.17). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
+Download `cqlmatic-v0.1.18-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.18 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.18). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
 
-Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.17`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.17` directory contains `cqlmatic.exe`, guides, examples and licenses.
+Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.18`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.18` directory contains `cqlmatic.exe`, guides, examples and licenses.
 
-Run the extracted executable directly:
+Replace `CLIENT` with the [client name](#install-the-agent-skill). Run the extracted executable directly. To connect to CrowdStrike's MCP server later, run `& $Cqlmatic setup`.
 
 ```powershell
-$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.17/cqlmatic-v0.1.17/cqlmatic.exe'
+$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.18/cqlmatic-v0.1.18/cqlmatic.exe'
 & $Cqlmatic --version
 & $Cqlmatic --help
-& $Cqlmatic setup
+& $Cqlmatic skill install --client CLIENT
 ```
 
 An agent installing the release should verify the OS/architecture, exact official release URL, checksum and executable version before continuing. Installation does not need administrator access or a global PATH change. Keep authentication and client configuration in the reviewed setup flow below. The Windows executable is unsigned; use the official release and verify its checksum rather than treating a download warning as proof of authenticity.
 
 ## Choose a connection
 
+**Already signed in?** Use [host-managed registration](#use-a-server-the-client-already-has) with the actual client and existing server. For a new connection, first check the [required roles](#permissions-and-verification). The wizard checks the selected native adapter before asking for registration details. If your client is missing or unsupported, install or update it before asking an administrator to register it.
+
+**Need the callback or metadata URL?** Check the installed client's version, its MCP sign-in settings and the [host-specific documentation](#native-hosts-and-effective-configuration). For an existing registration, check the matching application in Falcon MCP Client Management. If your approved client exposes the OAuth authorization request, read only the decoded `redirect_uri` locally and compare it with the registered callback, including scheme, host, port and path. For CIMD, the effective `client_id` is the metadata URL. Never share a sign-in URL, state, code or token. If the client does not expose these values, ask its administrator for the supported registration for that version. Do not guess a port or reuse another client's callback.
+
 1. **Claude Code CIMD.** Claude Code can discover its Client ID Metadata Document for CrowdStrike MCP. Confirm that Falcon currently allows the exact `https://claude.ai/oauth/claude-code-client-metadata` identity before choosing this mode. Setup configures the HTTP server without a client ID; Claude handles browser sign-in and consent. Setup does not invoke login or force Claude's OAuth registration choice. If the effective session uses another identity or attempts DCR, leave setup pending and inspect the host.
 2. **Manual MCP registration for the other named hosts.** Register the AI application in Falcon for the host's actual callback behavior and supply its nonsecret client ID to setup. The native adapter places that ID in Codex, VS Code Local, or a new Copilot user configuration before connection. For an existing Copilot file, add the exact entry through the host's configuration flow and let setup verify it; setup will not replace a file that Copilot may update concurrently. The `callback_url` selection field records the operator's expected callback; these adapters do not set a callback override. Confirm the redirect used by the installed host/version in Falcon and complete browser consent there. If a confidential client needs a secret, enter it only through the host's protected flow. Do not put it in setup requests, command arguments, or state. An unconfigured ID can trigger unsupported DCR.
-3. **Advanced service/API-client connection.** Follow the selected client's supported bearer-token or gateway flow. This branch remains pending when the native adapter cannot perform it safely. API client credentials differ from MCP OAuth application registration. CQLmatic does not install a general MCP bearer-token service for you.
+3. **Advanced MCP service connection (`api-client`).** This is for an MCP service plugin. For parser access, use [parser API setup](#parser-inventory-is-a-separate-connection). Follow the selected client's supported bearer-token or gateway flow. This branch remains pending when the native adapter cannot perform it safely. API client credentials differ from MCP OAuth application registration. CQLmatic does not install a general MCP bearer-token service for you. After configuring the service in your host, select the same client, cloud and server again with `host-managed`. Import the signed-in host's report under that selection. An `advanced-pending` selection cannot import a report. If you only need the parser catalog, keep your MCP registration and use [parser inventory](#parser-inventory-is-a-separate-connection).
 
 | Falcon cloud | Remote MCP endpoint |
 | --- | --- |
@@ -108,10 +163,10 @@ For user OAuth, assign the appropriate CrowdStrike MCP role (for example `CrowdS
 Setup distinguishes:
 
 - **Configured:** a named native adapter observed its expected local entry, or an imported host-managed report states a connected server. This does not prove that a running session selected that entry.
-- **Authenticated:** a bound saved report states that the chosen host authenticated. New Claude/Copilot reports must also state the selected session's effective OAuth client ID and configuration source; both remain caller-supplied evidence. User confirmation alone leaves verification pending.
+- **Authenticated:** a bound saved report states that the chosen host authenticated. Native Claude/Copilot registrations require the selected session’s effective OAuth client ID and configuration source. Both fields are optional for host-managed reports. User confirmation alone leaves verification pending.
 - **Tool discovery verified:** a bound authenticated report includes exact available `falcon_search_ngsiem`. This is caller-supplied evidence with a recorded hash, not an independent transport, OAuth, permission or telemetry check.
 
-After consent, ask the chosen host to refresh its MCP tools and save its tool-discovery report in the shape of the `host_tool_discovery` property of `cqlmatic --schema setup`; the examples below are synthetic instances. Import that report through setup. A configured server may still need authentication or a client restart. A host-managed report, for `external` or a named client, is accepted without local configuration inspection. For named native hosts, setup checks that the selected entry remains present; Claude and Copilot checks fingerprint that entry rather than unrelated settings in the same file.
+After consent, ask the chosen host to refresh its MCP tools and save its tool-discovery report in the shape of the `host_tool_discovery` property of `cqlmatic --schema setup`; the examples below are synthetic instances. Import that report through setup. A configured server may still need authentication or a client restart. A host-managed report, for `external` or a named client, is accepted without local configuration inspection. For native registration, setup checks that the selected entry remains present; Claude and Copilot checks fingerprint that entry rather than unrelated settings in the same file.
 
 Native commands may open a browser. Some Codex versions start OAuth during server registration; review that side effect in the preview. Applying a plan containing an interactive command requires a terminal and non-JSON mode. Applying that plan with `--json`, or without a terminal, returns the global `SETUP_INTERACTIVE_REQUIRED` error and exit 2 before running the command; it does not produce a successful pending setup result. Noninteractive commands can be applied through JSON requests when the adapter emits them.
 
@@ -121,12 +176,12 @@ Codex's native list/get output may hide OAuth registration details. An existing 
 
 ## Actions and resumable state
 
-Each strict v1 request contains `schema_version: 1`, optional `id`, and `action.type`. Unknown fields are rejected, including secret and caller-selected executable fields. A setup result contains `state`, `next_actions`, a host-agent `handoff` when a client is selected, source references, and diagnostics. Read the phase and evidence rather than inferring success from the presence of a handoff.
+Each strict v1 request contains `schema_version: 1`, optional `id`, and `action.type`. Unknown fields are rejected, including secret and caller-selected executable fields. A setup result contains `state`, `next_actions`, an optional host-agent `handoff` for the current phase, source references, and diagnostics. Read the phase and evidence rather than inferring success from the presence of a handoff.
 
 | Action | Inputs and effect |
 | --- | --- |
 | `status` | No action fields. Reports saved state through the request path. Unlike no-request `setup --json`, a status **request** uses the protected writer path and can create/save state. |
-| `detect` | No action fields. Probes Codex CLI, VS Code Local and Claude Code and records executable/capability fingerprints. A failed client probe or fingerprint does not discard other detected clients. Copilot configuration needs no executable probe. Installs nothing and does not demote `external`. |
+| `detect` | No action fields. Probes Codex CLI, VS Code Local and Claude Code and records executable/capability fingerprints. A failed client probe or fingerprint does not discard other detected clients. Copilot configuration needs no executable probe. Installs nothing. A missing executable leaves host-managed and advanced service selections in their current phase. |
 | `select` | `selection` contains `client` (`codex`, `vs-code`, `claude-code`, `copilot-cli`, `copilot-app`, `copilot-vscode`, or `external`), `cloud` (`us1`, `us2`, `eu1`), `server_name`, and `registration`. `external` alone requires `host_id` (1–64 ASCII identifier). A changed selection clears the prior plan, configuration assertion, and authentication/discovery evidence. Submitting the current selection again keeps any configuration assertion and saved report evidence and restores the corresponding phase after cancellation. |
 | `preview` | Named native adapters only, not `host-managed`. `operation` is `configure`, `authenticate`, or the narrowly scoped `recover` flow below. Inspects the current baseline and derives the command or new Copilot file creation, backup, and confirmation hash without connecting. An existing Copilot file without the selected entry returns `SETUP_EXISTING_CONFIG` for host-side addition. |
 | `apply` | Named native adapters only, not `host-managed`. `confirmation_sha256` must match the reviewed preview. Rechecks executable/capabilities where needed and configuration before the command or atomic write. |
@@ -176,23 +231,28 @@ Import records the saved bytes' SHA-256 and `saved-host-tool-discovery` authenti
 
 Additional available tools produce an advisory to review host permissions and restrict unneeded tools. Their names do not establish read or write behavior, and their presence does not change whether the exact search tool satisfies setup discovery.
 
-The handoff asks you to choose persistent **Quick** or **Full** discovery in inventory **Settings**. Quick limits coverage to selected sources, a window and a chosen depth. Full remains the default and adds broader field and parser review, which can consume substantial time and model tokens.
+After verification, install and reload the [agent skill](#install-the-agent-skill) before pasting the inventory handoff. If you want optional hooks, [review their effects](#check-each-search-before-it-runs) and install them with the client closed before restarting it. For a new map, the handoff and skill tell the agent to ask **What should I check?** Your agent may show buttons or a numbered list in chat. Installing the skill alone opens no prompt.
+
+- **Quick** checks the sources you pick. You can include fields. No API key is needed.
+- **Full** checks all sources and their parsers. It takes longer and needs `search-all` permission. If you have no parser key, ask for setup help, use saved files, switch to Quick or decide later.
+
+The agent saves your choice. You can also use **Change mode** in the terminal. Full is the default. Choosing a mode does not approve a search.
 
 For Quick, choose the searchable target and depth before starting:
 
 | Choice | Impact |
 | --- | --- |
 | Chosen view or explicit `search-all` | The chosen view keeps its visibility boundary; `search-all` widens the visible-source census and needs separate authorization. |
-| Sources only | Checks source presence without field inventory. |
-| Sources + field samples | Adds bounded field observations; other fields and parser reviews remain pending. |
+| Sources only | See which sources have data. |
+| Sources and fields | Also see a sample of fields from each source. |
 
 Confirm the cloud/CID, source IDs, exact target/view, absolute UTC window, finite query/time budgets and authorization before any search. `search-all` is an explicit choice, never automatic authorization. Full scouting emits that target regardless of the saved environment view; without permission for it, use an authorized Quick or selected-source workflow and leave full-map coverage pending. Later query execution must retain its confirmed target and view.
 
-Settings can switch to Full later without discarding saved evidence. Quick evidence alone does not establish Full completion. See [inventory modes and completion](INVENTORY.md#full-and-quick-discovery).
+**Change mode → Full** lets you switch later without discarding saved evidence. Quick evidence alone does not establish Full completion. See [inventory modes and completion](INVENTORY.md#full-and-quick-discovery).
 
 ## Install the agent skill
 
-The agent skill tells your assistant how to work with CQLmatic: which commands to run, how to hand search results back, and what the saved evidence does and does not show. Install it once per client after setup:
+The agent skill tells your assistant how to work with CQLmatic: which commands to run, how to hand search results back, and what the saved evidence does and does not show. Install it once per client. You can do this before connecting Falcon.
 
 ```sh
 cqlmatic skill install --client CLIENT
@@ -206,13 +266,22 @@ cqlmatic skill install --client CLIENT
 
 For another host, pass its user-level skill directory with `cqlmatic skill install --dir DIR`. A verified setup names the command for the selected client in its next actions.
 
-The command writes `cqlmatic-companion/SKILL.md` and, under `cqlmatic-companion/references/`, every guide the skill links to. Links to other documentation point at this release in the public repository. After an upgrade, run the command again: it replaces those files with the current release's copies and leaves other files in the folder alone. It refuses to write over a link or anything that is not a regular file.
+The command writes `cqlmatic-companion/SKILL.md` and eight guides in `cqlmatic-companion/references/`, including setup and inventory. If local guidance is incomplete, the skill directs the agent to [public documentation](https://docs.cqlmatic.dev/) when available. Check online guidance against the installed version and keep private details out of documentation requests. Links to other documentation point at this release in the public repository. After an upgrade, run the command again: it replaces those files with the current release's copies and leaves other files in the folder alone. It refuses to write over a link or anything that is not a regular file.
 
 Installing the skill makes no network call, changes no client configuration and grants no search authorization. Start a new agent session, or use the client's skill reload command, so the client reads it.
 
 ## Check each search before it runs
 
-In Claude Code and Codex, CQLmatic can check every NG-SIEM search the agent makes before the client runs it, whether or not the agent used CQLmatic for the query. Close the client, then install the hooks for the CrowdStrike MCP server:
+In Claude Code and Codex, CQLmatic can check every NG-SIEM search the agent makes before the client runs it, whether or not the agent used CQLmatic for the query. **The default installs both capture and a guard that can deny a search.** For results alone, append `--hooks capture`. Preview with `--dry-run`. The hooks are optional and the assistant can relay saved results without them.
+
+**Using npx?** For persistent hooks, run the install command from a stable installation, such as an extracted native release. For a user-local npm install on a supported platform, use the following from outside the source checkout. Keep this directory in place. The on-demand npx cache can disappear, so the installer refuses to register its executable unless you supply a trusted stable `--program` command instead.
+
+```sh
+npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@0.1.18
+"$HOME/.local/share/cqlmatic-tools/node_modules/.bin/cqlmatic" --version
+```
+
+Use that same full command path in place of `cqlmatic` below. Close the client, then install the hooks for the CrowdStrike MCP server:
 
 ```sh
 cqlmatic env capture --client claude-code --server SERVER --install
@@ -315,21 +384,50 @@ The wrapper always marks coverage incomplete. It cannot observe a host that neve
 
 ## Parser inventory is a separate connection
 
-CQLmatic's MCP search workflow does not retrieve the parser catalog. Create a Falcon API client with **NGSIEM Parsers: READ** for catalog and definition/template reads. Parser write permissions are unnecessary. This client supplements MCP scouting and field measurement.
+Signing in to the MCP server lets you search. To read parsers for Full discovery, ask your Falcon admin for an API client with **NGSIEM Parsers: READ** in the same account and cloud. If authorized, create it in **API clients and keys**. You only need read access.
+
+**Set up a key** in your own terminal. Choose **Parser setup → Set up an API key** or run:
+
+```sh
+cqlmatic env inventory --setup-key
+```
+
+Use the same `--state FILE` as your inventory when you use a custom location. Run the command as the same local user as your agent. The terminal offers:
+
+- **Save on this device** — Store the key in macOS Keychain, Windows Credential Manager or Linux Secret Service. Replacing a saved key requires confirmation.
+- **Use once** — Enter the key for one approved parser read in this terminal, after confirming the target and limits. Only the parser results and run details are saved.
+- **Later** — Leave parser setup pending.
+
+Enter the client ID, client secret and API base URL only at the hidden terminal prompts. You can type `us1`, `us2` or `eu1` for the URL. If your client requires a member CID, skip these prompts. Choose **Parser setup → Use an existing key file** with the matching `member_cid` instead. Ctrl+C cancels. Never put the ID or secret in chat, a command or a request.
+
+Use the same inventory path each time. The key is tied to the selected account when saved, or on its first approved read if you saved it before choosing an account. Check that the client belongs to that account. A matching cloud alone cannot verify ownership. Saving creates no credential file and changes no persistent environment variables. Existing key files stay in place. If the OS vault is unavailable or locked, setup reports the problem with no silent fallback. Choose **Use once**, unlock the vault or return later.
+
+After saving, tell your agent **Done**. Never send credential values. Saving alone makes no API request and earns no green check. A later read needs separate approval: submit `fetch-parsers-with-saved-key` with `max_pages`, `max_parsers` and `max_seconds` to the same inventory, without a credentials path. For example, after approving these limits:
+
+```json
+{"schema_version":1,"action":{"kind":"fetch-parsers-with-saved-key","max_pages":10,"max_parsers":100,"max_seconds":30}}
+```
+
+Use `cqlmatic env inventory --request REQUEST_FILE --json` (and the same `--state FILE` when selected). A successful parser read earns the API check. Check that the catalog is complete before binding parsers; an incomplete replacement can reopen previous reviews. Keep original imported files.
+
+Without a client, choose **Change mode → Quick** for selected sources through MCP, or use **Parser setup → Import saved files** with approved saved catalog pages and exact-ID definitions from the same environment. Partial Full work can continue, but full-map completion needs a complete catalog and review. A later parser binding can add fields to measure.
 
 Inventory reads catalog pages and exact-ID definitions. For an individual native YAML template, the lower-level `cqlmatic env parsers --environment PATH_TO_PRIVATE_STATE/environment.json --credentials-file PATH_TO_PROTECTED_CREDENTIALS.json --id PARSER_ID --template` command is also available. Keep its output private. Template retrieval alone does not establish a source binding or measured field presence.
 
-Store credentials in a protected local file outside repositories and shared/synced delivery folders. CQLmatic accepts JSON or supported labeled text:
+**Can't access a saved key from your agent?** Open a local terminal where you signed in, run `cqlmatic env inventory` with the same inventory path, then choose **Parser setup → Read parsers with saved key**. Review the limits before approving. A [Windows network logon](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw) has no credential set. A Linux session needs an available Secret Service.
+
+**Already have a key file?** Keep it outside projects and shared or synced folders. CQLmatic accepts labeled text or JSON in this form.
 
 ```json
 {
   "client_id": "YOUR_API_CLIENT_ID",
   "client_secret": "YOUR_API_CLIENT_SECRET",
-  "base_url": "https://api.crowdstrike.com"
+  "base_url": "https://api.crowdstrike.com",
+  "member_cid": "OPTIONAL_MATCHING_MEMBER_CID"
 }
 ```
 
-API base URLs: `https://api.crowdstrike.com` (US-1), `https://api.us-2.crowdstrike.com` (US-2), or `https://api.eu-1.crowdstrike.com` (EU-1). Use mode `0600` on Unix and a private user ACL on Windows. Put only the credential **file path** in inventory requests. Lower-level API commands also support environment variables; see [environment details](ENVIRONMENT.md). Keep secrets out of chat, logs, saved requests, and committed config.
+API base URLs: `https://api.crowdstrike.com` (US-1), `https://api.us-2.crowdstrike.com` (US-2), or `https://api.eu-1.crowdstrike.com` (EU-1). Use mode `0600` on Unix and a private user ACL on Windows. Existing files remain supported with `fetch-parsers`: put only the protected `credentials_file` path and explicit `max_pages`, `max_parsers` and `max_seconds` limits in the request. Omit `member_cid` unless needed for your multi-tenant client. Lower-level API commands also support environment variables; see [environment details](ENVIRONMENT.md). Keep secrets out of chat, logs, saved requests, and committed config.
 
 MCP user identity and parser API identity must describe the same tenant/cloud/view. `cqlmatic env identity --cloud us1 --view search-all --credentials-file PATH_TO_PROTECTED_CREDENTIALS.json` derives a local API-client fingerprint without authenticating. Do not substitute that fingerprint for a real CID in an existing MCP target. Multi-tenant use requires an explicitly matching member CID; confirm it with your administrator.
 

@@ -13,9 +13,10 @@ const SKILL_SOURCE: &str = "integrations/agent";
 const SKILL: &str = include_str!("../integrations/agent/SKILL.md");
 const REFERENCES_SOURCE: &str = "docs";
 /// Every guide `SKILL.md` links to, installed beside it under `references/`.
-const REFERENCES: [(&str, &str); 6] = [
+const REFERENCES: [(&str, &str); 8] = [
     ("CONTRACTS.md", include_str!("../docs/CONTRACTS.md")),
     ("ENVIRONMENT.md", include_str!("../docs/ENVIRONMENT.md")),
+    ("INVENTORY.md", include_str!("../docs/INVENTORY.md")),
     ("MCP-COMPANION.md", include_str!("../docs/MCP-COMPANION.md")),
     (
         "QUERY-REFERENCE.md",
@@ -25,6 +26,7 @@ const REFERENCES: [(&str, &str); 6] = [
         "RESULT-ASSESSMENT.md",
         include_str!("../docs/RESULT-ASSESSMENT.md"),
     ),
+    ("SETUP.md", include_str!("../docs/SETUP.md")),
     (
         "TROUBLESHOOTING.md",
         include_str!("../docs/TROUBLESHOOTING.md"),
@@ -83,7 +85,7 @@ pub fn run(command: SkillCommand) -> Result<i32, Diagnostic> {
         .map_err(|_| err("SKILL_TARGET", "Cannot resolve the skill directory."))?;
     let written = install(&root)?;
     println!(
-        "Installed agent skill {NAME} at {}\n{} created, {} updated, {} unchanged.\nStart a new agent session or reload skills to use it. Installing the skill grants no search authorization.",
+        "Installed agent skill {NAME} at {}\n{} created, {} updated, {} unchanged.\nRead SKILL.md in that folder now. Reload skills or start a new session for automatic use.\nNo search permission granted.",
         root.join(NAME).display(),
         written.created,
         written.updated,
@@ -339,6 +341,11 @@ mod tests {
             env!("CARGO_PKG_REPOSITORY"),
             env!("CARGO_PKG_VERSION")
         );
+        let release_tag = format!(
+            "{}/releases/tag/v{}",
+            env!("CARGO_PKG_REPOSITORY"),
+            env!("CARGO_PKG_VERSION")
+        );
         for (name, text) in REFERENCES {
             for target in targets(&installed(REFERENCES_SOURCE, text)) {
                 let path = target.split('#').next().unwrap();
@@ -349,7 +356,9 @@ mod tests {
                     "{name} keeps an unresolved link: {target}"
                 );
                 assert!(
-                    !path.starts_with(env!("CARGO_PKG_REPOSITORY")) || path.starts_with(&release),
+                    !path.starts_with(env!("CARGO_PKG_REPOSITORY"))
+                        || path.starts_with(&release)
+                        || path == release_tag,
                     "{name} links outside this release: {target}"
                 );
             }
@@ -372,11 +381,7 @@ mod tests {
             (
                 REFERENCES_SOURCE,
                 "INVENTORY.md#actions",
-                Some(format!(
-                    "{}/blob/v{}/docs/INVENTORY.md#actions",
-                    env!("CARGO_PKG_REPOSITORY"),
-                    env!("CARGO_PKG_VERSION")
-                )),
+                Some("INVENTORY.md#actions".to_string()),
             ),
             (
                 REFERENCES_SOURCE,

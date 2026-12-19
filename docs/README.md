@@ -4,15 +4,18 @@ CQLmatic maps a CrowdStrike NG-SIEM environment into a reusable local snapshot a
 
 Read these guides at [docs.cqlmatic.dev](https://docs.cqlmatic.dev/), visit the [project page](https://cqlmatic.dev/), or use the Markdown files offline with a release archive.
 
-This manual describes **CQLmatic 0.1.17**, JSON contracts **v1**, and executable profile **`cqlmatic-ngsiem-core-v3`**. Earlier packages retain their shipped behavior and installation links. Use `cqlmatic catalog --profile` and command-specific help for the running binary's profile, knowledge revision and limits. The catalog covers 194 Query candidate names with bounded contracts; these identifiers do not attest to a tenant, execution, completeness, or unrestricted-English accuracy.
+This manual describes **CQLmatic 0.1.18**, JSON contracts **v1**, and executable profile **`cqlmatic-ngsiem-core-v3`**. Earlier packages retain their shipped behavior and installation links. Use `cqlmatic catalog --profile` and command-specific help for the running binary's profile, knowledge revision and limits. The catalog covers 194 Query candidate names with bounded contracts; these identifiers do not attest to a tenant, execution, completeness, or unrestricted-English accuracy.
+
+Got a link and an “install this” request? Start with [Install with an agent](SETUP.md#install-with-an-agent).
 
 ## Start as an operator
 
 1. Read [the project README](../README.md) for prerequisites and executable/source-build instructions, then [setup and authentication](SETUP.md).
-2. Follow [inventory and status](INVENTORY.md): scout visible sources, confirm the target/context, inventory and review parsers, measure fields, and reconcile evidence. Review costs and budgets first. Function capability checks are a separate optional phase after a field pack is active; leaving them unselected preserves the map.
-3. Read [environment packs](ENVIRONMENT.md) to inspect/import/refresh evidence and understand its limits.
-4. Use [query construction](QUERY-REFERENCE.md), [the command reference](../USAGE.md), and [result assessment](RESULT-ASSESSMENT.md) for the question at hand.
-5. Use [troubleshooting](TROUBLESHOOTING.md) to decide whether to fix input, resume, or start a new bounded run.
+2. For an assistant, [install and reload the skill](SETUP.md#install-the-agent-skill) before using the inventory handoff.
+3. Open [inventory and status](INVENTORY.md#first-inventory-in-the-terminal) and review scope and budgets first. Quick can use an authorized view without parser credentials. A Full scout requires explicit permission for `search-all`. For Full mapping, [fetch or import parser evidence](SETUP.md#parser-inventory-is-a-separate-connection) before measuring fields. Function capability checks are a separate optional phase after a field pack is active; leaving them unselected preserves the map.
+4. Read [environment packs](ENVIRONMENT.md) to inspect/import/refresh evidence and understand its limits.
+5. Use [query construction](QUERY-REFERENCE.md), [the command reference](../USAGE.md), and [result assessment](RESULT-ASSESSMENT.md) for the question at hand.
+6. Use [troubleshooting](TROUBLESHOOTING.md) to decide whether to fix input, resume, or start a new bounded run.
 
 ## Start as an agent integrator
 

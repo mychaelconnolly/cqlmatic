@@ -218,6 +218,24 @@ pub enum InventoryAction {
     },
     FetchParsers {
         credentials_file: String,
+        #[cfg_attr(test, schemars(range(min = 1, max = 100)))]
+        max_pages: u32,
+        #[cfg_attr(test, schemars(range(min = 1, max = 10000)))]
+        max_parsers: u32,
+        #[cfg_attr(test, schemars(range(min = 1, max = 900)))]
+        max_seconds: u64,
+    },
+    FetchParsersWithSavedKey {
+        #[cfg_attr(test, schemars(range(min = 1, max = 100)))]
+        max_pages: u32,
+        #[cfg_attr(test, schemars(range(min = 1, max = 10000)))]
+        max_parsers: u32,
+        #[cfg_attr(test, schemars(range(min = 1, max = 900)))]
+        max_seconds: u64,
+    },
+    /// Only the interactive terminal can request private input.
+    #[serde(skip)]
+    FetchParsersOnce {
         max_pages: u32,
         max_parsers: u32,
         max_seconds: u64,
@@ -6680,8 +6698,8 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
     (census, qualifies)
 }
 
-/// Sets the next steps that status and reconcile share. Steps come in one order: the target,
-/// then blockers, then the work the confirmed mode and scope require. While a blocker is open
+/// Status and reconcile settle blockers and guide initial scouting before asking for
+/// the expected sources. Full review informs field selection. While a blocker is open
 /// only blockers are listed, so no step prepares or runs another search. Steps are fixed text;
 /// notes with recorded detail follow them.
 pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Option<RetainedRun>) {
@@ -6718,9 +6736,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         .any(|a| matches!(a.phase, RefreshPhase::Dispatched | RefreshPhase::Unresolved));
 
     let mut steps: Vec<String> = Vec::new();
-    if state.target.is_none() {
-        steps.push("Use confirm-target to record the CID, cloud, searchable view, target scope and context before continuing inventory work.".into());
-    } else if quick && scope == Some(TargetScope::FullEnvironment) {
+    if quick && scope == Some(TargetScope::FullEnvironment) {
         steps.push("Quick discovery covers selected sources only. Use confirm-target with scope selected-sources before Quick discovery, or set-discovery-mode full to keep the full-environment target.".into());
     }
     if state.capability_blocked() {
@@ -6735,7 +6751,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         steps.push("A manual refresh is prepared and reserved. Dispatch it only from that exact verified session, or use settle-refresh with not-started after confirming it never ran.".into());
     }
     match retained {
-        Some(RetainedRun::Settle(index)) => steps.push(format!("Discovery run_index {index} must be continued or paused before another search. Use discovery-step with run_index {index} for its saved answer, or pause-discovery with run_index {index} and settle any outstanding attempt.")),
+        Some(RetainedRun::Settle(index)) => steps.push(format!("Discovery run_index {index} must be continued or paused before another search. Use discovery-step with run_index {index} (probe in the menu) for its saved answer, or pause-discovery with run_index {index} and settle any outstanding attempt.")),
         Some(RetainedRun::Unreadable(index)) => steps.push(format!("The checkpoint of discovery run_index {index} is missing or cannot be read, so the run cannot be continued or paused. Restore that file at the state_path shown in full status, then reconcile again.")),
         Some(RetainedRun::ProducerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} was written by a different CQLmatic release, so this executable cannot continue or pause it. Preserve the inventory and checkpoint files and settle the run with its producing release before another search.")),
         None => {}
@@ -6753,22 +6769,38 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             "Import any saved response with import-scout first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
         });
     }
+    if steps.is_empty() && state.target.is_none() {
+        steps.push(if !state.scouting.is_empty() {
+            "Use confirm-target (confirm in the menu) to select saved sources. Use expected for known quiet or missing sources, including when the census returned no rows."
+        } else if quick {
+            "Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu) for that view, then import-scout before confirm-target. Relay only with explicit authorization."
+        } else {
+            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget before prepare-scout (scout in the menu)."
+        }.into());
+    }
     let blocked = !steps.is_empty();
     if !blocked {
-        if open.measurements > 0 {
-            steps.push(field_coverage::global_measurement_step(
-                &status.sources,
-                open.measurements,
-            ));
-        }
+        // A partial pack can already have a precise recovery step, including a warning
+        // against repeating a capped listing. Keep that ahead of general review advice.
+        let residual = status
+            .field_coverage
+            .residual_action
+            .as_ref()
+            .filter(|_| status.active_pack.is_some() && open.measurements > 0);
+        steps.extend(residual.cloned());
+        let measure_after_review = || {
+            (open.measurements > 0 && residual.is_none()).then(|| {
+                field_coverage::global_measurement_step(&status.sources, open.measurements)
+            })
+        };
         let review = format!(
-            "{full}Expected sources still need interpretation review. Record each with review-source, then reconcile again."
+            "{full}Expected sources still need interpretation review. Record each with review-source (review in the menu) before measuring fields."
         );
         let parser = format!(
             "{full}Use parser-not-applicable for a supported native source. For others, import any missing parser evidence and use bind-parser with the required line reviews."
         );
         let catalog = format!(
-            "{map}Capture the native parser catalog: save its complete pages and exact parser details with import-parsers, or use fetch-parsers with API credentials in the supplied protected file."
+            "{map}Capture the native parser catalog. Choose Parser setup or run env inventory --setup-key for NGSIEM Parsers: READ. Use fetch-parsers-with-saved-key after approval, fetch-parsers for an existing key file, or import-parsers for saved pages and exact-ID definitions."
         );
         let unclassified = format!(
             "{map}Bind or explicitly exclude every unclassified parser snapshot; parser-name similarity is not evidence."
@@ -6784,6 +6816,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             if !quick && open.parser_review_or_binding > 0 {
                 steps.push(parser.clone());
             }
+            steps.extend(measure_after_review());
             if !reconciled {
                 steps.push(reconcile.into());
             }
@@ -6820,7 +6853,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                     "{reason} A completed native search-all census for the confirmed environment can instead be adopted with import-native-scout and proof_file. Use prepare-native-scout for a matching bounded request. full_map_complete stays false until a census qualifies."
                 ));
             } else if status.sources.is_empty() {
-                steps.push("A full-environment map needs at least one source. Use confirm-target with the expected sources, or capture a non-empty search-all census with prepare-scout and import-scout; full_map_complete stays false until a source is measured.".into());
+                steps.push("A full-environment map needs at least one source. Use confirm-target with the expected sources (expected in the menu), or capture a non-empty search-all census with prepare-scout and import-scout; full_map_complete stays false until a source is measured.".into());
             }
             if !detail.parser_catalog_captured {
                 steps.push(catalog);
@@ -6834,6 +6867,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             if status.sources.iter().any(|s| !s.expected) {
                 steps.push("Use confirm-target to confirm the known source selectors within the target scope before completing a full environment map.".into());
             }
+            steps.extend(measure_after_review());
             if !reconciled {
                 steps.push(reconcile.into());
             }

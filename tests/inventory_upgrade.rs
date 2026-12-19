@@ -15,7 +15,7 @@ use std::{
 #[path = "support/inventory_release.rs"]
 mod released;
 
-const PREVIOUS_PRODUCER: &str = "0.1.16";
+const PREVIOUS_PRODUCER: &str = "0.1.17";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -454,75 +454,9 @@ fn command_with_flag(binary: &Path, dir: &Path, action: Value, flag: Option<&str
     if let Some(flag) = flag {
         command.arg(flag);
     }
-    as_writer_ran(
-        binary,
-        || retained_checkpoints(dir),
-        || command.output().unwrap(),
-    )
+    command.output().unwrap()
 }
 
-/// The relabelled writer runs this checkout, which writes the current discovery plan, but the
-/// release it stands for wrote bounded-discovery-v5. Its checkpoints are kept on disk as that
-/// release wrote them and carry the current plan only while the relabelled writer runs.
-fn as_writer_ran<T>(
-    binary: &Path,
-    checkpoints: impl Fn() -> Vec<PathBuf>,
-    run: impl FnOnce() -> T,
-) -> T {
-    let relabelled = env!("CARGO_PKG_VERSION") != PREVIOUS_PRODUCER
-        && binary.starts_with(build_directory(
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-            PREVIOUS_PRODUCER,
-            "writer",
-        ));
-    if relabelled {
-        relabel_plan(
-            &checkpoints(),
-            "bounded-discovery-v5",
-            "bounded-discovery-v6",
-        );
-    }
-    let result = run();
-    if relabelled {
-        relabel_plan(
-            &checkpoints(),
-            "bounded-discovery-v6",
-            "bounded-discovery-v5",
-        );
-    }
-    result
-}
-fn relabel_plan(checkpoints: &[PathBuf], from: &str, to: &str) {
-    for path in checkpoints {
-        let Ok(bytes) = fs::read(path) else {
-            continue;
-        };
-        let mut checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
-        if checkpoint["producer_version"] != PREVIOUS_PRODUCER
-            || checkpoint["discovery_algorithm"] != from
-        {
-            continue;
-        }
-        checkpoint["discovery_algorithm"] = json!(to);
-        if checkpoint.get("session").is_some() {
-            save_checkpoint(path, &mut checkpoint);
-        } else {
-            write(path, &checkpoint);
-        }
-    }
-}
-fn retained_checkpoints(dir: &Path) -> Vec<PathBuf> {
-    let Ok(bytes) = fs::read(state(dir)) else {
-        return vec![];
-    };
-    let inventory: Value = serde_json::from_slice(&bytes).unwrap();
-    inventory["discovery_runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|run| run["state_path"].as_str().map(PathBuf::from))
-        .collect()
-}
 fn call(binary: &Path, dir: &Path, action: Value) -> Value {
     let output = command(binary, dir, action);
     assert!(output.status.success(), "{output:?}");
@@ -902,6 +836,38 @@ fn genuine_version_0116_timed_out_attempt_allows_unrelated_scout() {
     let saved: Value = serde_json::from_slice(&retained).unwrap();
     assert_eq!(saved["producer_version"], "0.1.16");
     assert_eq!(saved["discovery_algorithm"], "bounded-discovery-v5");
+    assert_eq!(saved["session"]["attempts"][0]["outcome"], "timed-out");
+
+    call(reader, &dir.0, scout());
+    assert_eq!(fs::read(path).unwrap(), retained);
+    reject(
+        reader,
+        &dir.0,
+        json!({"kind":"resume-discovery","run_index":0}),
+        "MCP_STATE_PRODUCER",
+    );
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0117_BINARY to the unmodified release executable and run with CQLmatic 0.1.18 or later"]
+fn genuine_version_0117_timed_out_attempt_allows_unrelated_scout() {
+    let writer = PathBuf::from(
+        std::env::var_os("CQLMATIC_V0117_BINARY")
+            .expect("Set CQLMATIC_V0117_BINARY to the unmodified CQLmatic 0.1.17 executable"),
+    );
+    verify_binary(&writer, "0.1.17");
+    let reader = current_binary();
+    let dir = Temp::new();
+    setup_with(&writer, &dir.0);
+    let prepared = prepare(&writer, &dir.0, 4);
+    let response = serde_json::from_str(include_str!("fixtures/mcp/hosted-timeout.json")).unwrap();
+    let paused = answer(&writer, &dir.0, &prepared, response);
+    assert_eq!(paused["action"]["relay"]["status"], "paused");
+    let path = checkpoint(&dir.0, 0);
+    let retained = fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(saved["producer_version"], "0.1.17");
+    assert_eq!(saved["discovery_algorithm"], "bounded-discovery-v6");
     assert_eq!(saved["session"]["attempts"][0]["outcome"], "timed-out");
 
     call(reader, &dir.0, scout());
@@ -1625,18 +1591,12 @@ fn release_binary(variable: &str, version: &str) -> PathBuf {
 }
 
 fn standalone_command(binary: &Path, path: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Output {
-    as_writer_ran(
-        binary,
-        || vec![path.to_path_buf()],
-        || {
-            Command::new(binary)
-                .args(["env", "discover", "--mcp", "--state"])
-                .arg(path)
-                .args(args)
-                .output()
-                .unwrap()
-        },
-    )
+    Command::new(binary)
+        .args(["env", "discover", "--mcp", "--state"])
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]

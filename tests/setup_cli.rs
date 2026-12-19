@@ -58,6 +58,138 @@ impl Drop for Temp {
     }
 }
 #[test]
+fn saved_connections_are_independent_read_only_and_scoped() {
+    use cqlmatic::{
+        contracts::{Cloud, Diagnostic, EnvironmentId},
+        inventory::{InventoryState, ParserRun, TargetScope},
+    };
+    let temp = Temp::new();
+    let inventory = temp.0.join("inventory.json");
+    let read = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            .args(["status", "--connections", "--setup-state"])
+            .arg(temp.state())
+            .arg("--state")
+            .arg(&inventory)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .contains("CrowdStrike MCP server"),
+            "{text}"
+        );
+        assert!(
+            text.lines().last().unwrap().contains("CrowdStrike API"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("private-host") && !text.contains("deliberately omitted"),
+            "{text}"
+        );
+        text
+    };
+    let fresh = read();
+    assert!(!fresh.contains('✅') && fresh.contains("Quick or Full"));
+    assert!(fresh.contains("Read parsers for Full (optional - recommended)"));
+    assert!(!temp.state().exists() && !inventory.exists());
+    let now = "2026-01-01T00:00:00Z";
+    let mut state = InventoryState::new(now).unwrap();
+    state
+        .confirm(
+            EnvironmentId {
+                tenant: "0".repeat(32),
+                cloud: Cloud::Us1,
+                view: "search-all".into(),
+            },
+            TargetScope::FullEnvironment,
+            "Test".into(),
+            vec![],
+            now,
+        )
+        .unwrap();
+    let run = ParserRun {
+        started_at: now.into(),
+        max_pages: 1,
+        max_parsers: 1,
+        max_seconds: 5,
+        pages_completed: 1,
+        parsers_completed: 0,
+        elapsed_seconds: 0.1,
+        failure: None,
+    };
+    let save =
+        |state: &InventoryState| fs::write(&inventory, serde_json::to_vec(state).unwrap()).unwrap();
+    state.parser_runs.push(run.clone());
+    save(&state);
+    let api = read();
+    assert!(
+        !api.contains("✅ CrowdStrike MCP")
+            && api.contains("✅ CrowdStrike API")
+            && api.contains("US-1"),
+        "{api}"
+    );
+
+    let select = |cloud| {
+        temp.run(Some(json!({"schema_version":1,"action":{"type":"select","selection":{"client":"external","host_id":"private-host","cloud":cloud,"server_name":"cs-mcp","registration":{"mode":"host-managed"}}}})))
+    };
+    assert_eq!(select("us1").status.code(), Some(1));
+    let file = temp.0.join("report.json");
+    let verify = |available, endpoint| {
+        let report = json!({"schema_version":1,"client":"external","host_id":"private-host","server_name":"cs-mcp","endpoint":endpoint,"authenticated":true,"tools":[{"name":"falcon_search_ngsiem","available":available}]});
+        fs::write(&file, serde_json::to_vec(&report).unwrap()).unwrap();
+        temp.run(Some(
+            json!({"schema_version":1,"action":{"type":"import-discovery","file":file}}),
+        ))
+        .status
+        .code()
+    };
+    assert_eq!(verify(false, "https://mcp.crowdstrike.com/v1"), Some(1));
+    assert!(!read().contains("✅ CrowdStrike MCP"));
+    assert_eq!(verify(true, "https://mcp.crowdstrike.com/v1"), Some(0));
+    let before = fs::read(temp.state()).unwrap();
+    assert_eq!(read().matches('✅').count(), 2);
+    assert_eq!(before, fs::read(temp.state()).unwrap());
+    assert_eq!(
+        fs::read(&inventory).unwrap(),
+        serde_json::to_vec(&state).unwrap()
+    );
+
+    state.parser_runs.push(ParserRun {
+        failure: Some(Diagnostic::error("TEST", "deliberately omitted")),
+        ..run
+    });
+    save(&state);
+    let mcp = read();
+    assert!(
+        mcp.contains("✅ CrowdStrike MCP")
+            && !mcp.contains("✅ CrowdStrike API")
+            && mcp.contains("failed"),
+        "{mcp}"
+    );
+    state.parser_runs.pop();
+    save(&state);
+    assert_eq!(select("eu1").status.code(), Some(1));
+    assert!(!read().contains("✅ CrowdStrike MCP"));
+    assert_eq!(verify(true, "https://mcp.eu-1.crowdstrike.com/v1"), Some(0));
+    let mismatch = read();
+    assert!(
+        !mismatch.contains("✅ CrowdStrike MCP") && mismatch.contains("different cloud"),
+        "{mismatch}"
+    );
+    fs::write(temp.state(), b"invalid").unwrap();
+    let broken = read();
+    assert!(
+        broken.contains("unavailable") && broken.contains("✅ CrowdStrike API"),
+        "{broken}"
+    );
+}
+
+#[test]
 fn noninteractive_fresh_status_never_prompts_or_creates_state() {
     let temp = Temp::new();
     let output = temp.run(None);
@@ -157,12 +289,20 @@ fn selection_resumes_without_installing_or_reading_credential_reference() {
     let resumed: Value = serde_json::from_slice(&resumed.stdout).unwrap();
     assert_eq!(resumed["state"]["selection"]["cloud"], "eu1");
     assert_eq!(resumed["state"]["phase"], "advanced-pending");
-    assert!(
-        resumed["handoff"]
-            .as_str()
-            .unwrap()
-            .contains("cqlmatic env inventory")
-    );
+    assert!(resumed["handoff"].is_null());
+    assert!(resumed["next_actions"].to_string().contains("host-managed"));
+    let detected = temp.run(Some(json!({"schema_version":1,"action":{"type":"detect"}})));
+    let detected: Value = serde_json::from_slice(&detected.stdout).unwrap();
+    assert_eq!(detected["state"]["phase"], "advanced-pending");
+    for action in [
+        json!({"type":"import-discovery", "file":temp.0.join("absent-report.json")}),
+        json!({"type":"preview", "operation":"configure"}),
+        json!({"type":"confirm-authentication"}),
+    ] {
+        let rejected = temp.run(Some(json!({"schema_version":1,"action":action})));
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("SETUP_ADVANCED_PENDING"));
+    }
 }
 #[test]
 fn host_managed_selections_resume_without_native_configuration() {
@@ -359,4 +499,307 @@ fn copilot_adoption_inspects_disabled_and_search_excluding_entries() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+impl Temp {
+    /// Drive `cqlmatic setup` in a real PTY, feeding one line per `> ` prompt and
+    /// returning `(exit_code, chunks_before_each_prompt_plus_trailing)`.
+    fn run_pty(&self, steps: &[&str]) -> (i32, Vec<String>) {
+        let script = r#"
+import json, os, pty, select, subprocess, sys, time
+bin_path, state_path, root_path, steps_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+steps = json.loads(steps_json)
+child_env = dict(os.environ)
+child_env.pop('LOCALAPPDATA', None)
+child_env.update({
+    'PATH': root_path,
+    'CODEX_HOME': os.path.join(root_path, 'synthetic-codex'),
+    'COPILOT_HOME': os.path.join(root_path, 'synthetic-copilot'),
+    'CLAUDE_CONFIG_DIR': os.path.join(root_path, 'synthetic-claude'),
+    'APPDATA': os.path.join(root_path, 'synthetic-appdata'),
+    'XDG_STATE_HOME': os.path.join(root_path, 'synthetic-state'),
+    'XDG_DATA_HOME': os.path.join(root_path, 'synthetic-data'),
+    'HOME': root_path,
+    'USERPROFILE': root_path,
+    'TERM': 'xterm-256color',
+    'NO_COLOR': '1',
+})
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    [bin_path, 'setup', '--state', state_path],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=child_env,
+    close_fds=True,
+)
+os.close(slave)
+chunks = []
+buf = bytearray()
+def read_until_prompt(timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if buf.endswith(b'Choose: '):
+            chunk = bytes(buf)
+            buf.clear()
+            return chunk.decode('utf-8', 'replace')
+        if buf.endswith(b'> ') or b'\n> ' in buf:
+            idx = buf.rfind(b'> ')
+            end = idx + 2
+            chunk = bytes(buf[:end])
+            del buf[:end]
+            return chunk.decode('utf-8', 'replace')
+        ready, _, _ = select.select([master], [], [], 0.05)
+        if ready:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            buf.extend(data)
+        elif proc.poll() is not None:
+            break
+    out = bytes(buf).decode('utf-8', 'replace')
+    buf.clear()
+    return out
+try:
+    for step in steps:
+        chunks.append(read_until_prompt())
+        if proc.poll() is None:
+            os.write(master, (step + '\n').encode('utf-8'))
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.05)
+        if ready:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            buf.extend(data)
+        elif proc.poll() is not None:
+            break
+    chunks.append(bytes(buf).decode('utf-8', 'replace'))
+    if proc.poll() is None:
+        proc.kill()
+    rc = proc.wait(timeout=5)
+finally:
+    os.close(master)
+sys.stdout.write(json.dumps({'rc': rc, 'chunks': chunks}))
+"#;
+        let output = Command::new("python3")
+            .args(["-c", script])
+            .arg(env!("CARGO_BIN_EXE_cqlmatic"))
+            .arg(self.state())
+            .arg(&self.0)
+            .arg(serde_json::to_string(steps).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "PTY harness failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rc = parsed["rc"].as_i64().unwrap() as i32;
+        let chunks = parsed["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().replace("\r\n", "\n"))
+            .collect();
+        (rc, chunks)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_first_use_is_compact_clarifies_parser_key_and_supports_on_demand_help_and_advanced()
+{
+    let temp = Temp::new();
+    let (rc, chunks) = temp.run_pty(&["q"]);
+    assert_eq!(rc, 1, "{chunks:?}");
+    assert!(
+        !temp.state().exists(),
+        "quitting fresh setup must not write state"
+    );
+    let first = &chunks[0];
+    for required in [
+        "CQLmatic v",
+        "CrowdStrike MCP server",
+        "CrowdStrike API",
+        "Connect to CrowdStrike's MCP server",
+        "Set up the CrowdStrike API (optional - recommended)",
+        "discovery",
+        "2",
+        "1",
+        "?",
+        "a",
+        "q",
+    ] {
+        assert!(
+            first.contains(required),
+            "Missing {required:?} in:\n{first}"
+        );
+    }
+    for unwanted in [
+        "CQLmatic setup: New",
+        "Authentication evidence: None",
+        "DCR",
+        "OS keyring",
+        "preview CIMD recovery",
+        "acknowledge inspected pending command",
+        "confirm sign-in",
+        "Installing for a user?",
+    ] {
+        assert!(
+            !first.contains(unwanted),
+            "Unexpected {unwanted:?} in:\n{first}"
+        );
+    }
+    assert!(
+        first.lines().count() <= 24,
+        "First screen too long ({} lines):\n{first}",
+        first.lines().count()
+    );
+
+    let (rc, chunks) = temp.run_pty(&["k", "3", "q"]);
+    assert_eq!(rc, 1, "{chunks:?}");
+    assert!(
+        chunks[1].contains("Use once") && chunks[2].contains("Nothing saved."),
+        "{chunks:?}"
+    );
+    assert!(!temp.state().exists());
+
+    let (rc, chunks) = temp.run_pty(&["?", "a", "h", "8"]);
+    assert_eq!(rc, 1, "{chunks:?}");
+    assert!(
+        !temp.state().exists(),
+        "help/advanced/quit must not write state"
+    );
+    let help_turn = &chunks[1];
+    assert!(
+        help_turn.contains("https://docs.cqlmatic.dev/setup/")
+            && help_turn.contains("env inventory --setup-key"),
+        "Help output missing expected guidance:\n{help_turn}"
+    );
+    let advanced_turn = &chunks[2];
+    for action in [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "CIMD recovery",
+    ] {
+        assert!(
+            advanced_turn.contains(action),
+            "Advanced menu missing {action:?}:\n{advanced_turn}"
+        );
+    }
+    let handoff_turn = &chunks[3];
+    assert!(
+        !handoff_turn.contains("Choose a listed step"),
+        "h should explain handoff availability instead of failing:\n{handoff_turn}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_verified_state_hides_handoff_until_requested_and_exits_zero() {
+    let temp = Temp::new();
+    let selected = temp.run(Some(json!({"schema_version":1,"action":{"type":"select","selection":{"client":"external","host_id":"synthetic-host","cloud":"us1","server_name":"cs-mcp","registration":{"mode":"host-managed"}}}})));
+    assert_eq!(selected.status.code(), Some(1));
+    let report_path = temp.0.join("host-report.json");
+    let report = json!({"schema_version":1,"client":"external","host_id":"synthetic-host","server_name":"cs-mcp","endpoint":"https://mcp.crowdstrike.com/v1","authenticated":true,"tools":[{"name":"falcon_search_ngsiem","available":true}]});
+    fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    let verified = temp.run(Some(
+        json!({"schema_version":1,"action":{"type":"import-discovery","file":report_path}}),
+    ));
+    assert_eq!(verified.status.code(), Some(0));
+
+    let (rc, chunks) = temp.run_pty(&["h", "q"]);
+    assert_eq!(rc, 0, "{chunks:?}");
+    let initial = &chunks[0];
+    assert!(
+        initial.contains("✅ CrowdStrike MCP server") && initial.contains("CrowdStrike API"),
+        "Verified screen missing two status lines:\n{initial}"
+    );
+    assert!(
+        initial.contains("handoff"),
+        "Verified screen should offer explicit handoff access:\n{initial}"
+    );
+    for hidden in [
+        "Ready-to-send host agent handoff:",
+        "set search_started_at to the answer's arrival time",
+        "preview CIMD recovery",
+        "CQLmatic setup: ToolDiscoveryVerified",
+    ] {
+        assert!(
+            !initial.contains(hidden),
+            "Verified initial screen should stay short (found {hidden:?}):\n{initial}"
+        );
+    }
+
+    let handoff_turn = &chunks[1];
+    for expected in [
+        "search-all",
+        "set search_started_at to the answer's arrival time",
+        "recorded_at is at least the retained provider lifetime later",
+    ] {
+        assert!(
+            handoff_turn.contains(expected),
+            "Explicit h handoff missing {expected:?}:\n{handoff_turn}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_preserves_exact_plan_preview_numeric_shortcuts_and_resume() {
+    let temp = Temp::new();
+    let selected = temp.run(Some(json!({"schema_version":1,"action":{"type":"select","selection":{"client":"copilot-cli","cloud":"us1","server_name":"cs-mcp","registration":{"mode":"manual","client_id":"synthetic-copilot-id","callback_url":"http://127.0.0.1:1234/callback"}}}})));
+    assert_eq!(selected.status.code(), Some(1));
+
+    let (rc, chunks) = temp.run_pty(&["3", "8"]);
+    assert_eq!(rc, 1, "{chunks:?}");
+    let initial = &chunks[0];
+    assert!(
+        initial.contains("3"),
+        "Selected screen should offer 3:\n{initial}"
+    );
+    assert!(
+        !initial.contains("preview CIMD recovery"),
+        "Selected screen should not dump recovery option:\n{initial}"
+    );
+    let preview_turn = &chunks[1];
+    for expected in [
+        "Review local changes:",
+        "Copilot config write SHA256:",
+        "Confirmation SHA256:",
+        "5",
+    ] {
+        assert!(
+            preview_turn.contains(expected),
+            "Preview screen missing {expected:?}:\n{preview_turn}"
+        );
+    }
+
+    let (rc, resumed) = temp.run_pty(&["q"]);
+    assert_eq!(rc, 1, "{resumed:?}");
+    let screen = &resumed[0];
+    assert!(
+        screen.contains("Review local changes:")
+            && screen.contains("Confirmation SHA256:")
+            && screen.contains("5"),
+        "Resumed session should keep exact plan preview visible:\n{screen}"
+    );
 }
