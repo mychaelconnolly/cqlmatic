@@ -592,53 +592,36 @@ fn in_flight_wait_reloads_on_commit_expires_with_retry_and_recovers_crash_marker
         1
     );
 
-    // 3. Synchronized before-write commit: check waits briefly, capture commits A, check reloads and sees A!
+    // Prepare the real capture outside the check's wait budget. Only the atomic
+    // publication of its snapshot needs to happen while the check is waiting.
+    let before = fs::read(dir.state()).unwrap();
+    dir.capture_silent(post_search(query, rows_body(json!([{"A": "observed"}]))));
+    let captured = fs::read(dir.state()).unwrap();
+    let state = Writer::acquire(&dir.state()).unwrap();
+    state.commit_bytes(&before, MAX_STATE_BYTES).unwrap();
+
     let (live_writer, _, live_marker) = write_live_in_flight_marker(&dir.state(), query);
-    let gate = Arc::new(Barrier::new(2));
-    let gate_bg = Arc::clone(&gate);
-    let home_bg = dir.0.clone();
-    let state_bg = dir.state();
-    let in_flight_bg = in_flight_dir.clone();
-    let bg = thread::spawn(move || {
-        gate_bg.wait();
-        thread::sleep(Duration::from_millis(120));
-        // Run actual capture to credit field A while check is waiting.
-        let payload = post_search(query, rows_body(json!([{"A": "observed"}]))).to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &home_bg)
-            .args([
-                "env",
-                "capture",
-                "--client",
-                "claude-code",
-                "--server",
-                SERVER,
-                "--state",
-            ])
-            .arg(&state_bg)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(0));
-        // Release the synthetic live marker after commit completes.
-        let _ = cqlmatic::storage::remove_in(&in_flight_bg, &live_marker);
+    let (code, settled) = thread::scope(|scope| {
+        let check = scope.spawn(|| dir.check_json(query));
+        // Each poll clears stale markers before counting live ones. Creating
+        // the second only after the first disappears proves the check waited.
+        for name in ["first.json", "second.json"] {
+            let stale = in_flight_dir.join(name);
+            fs::write(&stale, b"{}").unwrap();
+            // A pending Windows deletion can briefly deny access.
+            while !matches!(stale.try_exists(), Ok(false)) {
+                assert!(!check.is_finished(), "check stopped before clearing {name}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        state.commit_bytes(&captured, MAX_STATE_BYTES).unwrap();
+        drop(state);
+        cqlmatic::storage::remove_in(&in_flight_dir, &live_marker).unwrap();
         #[cfg(unix)]
-        let _ = live_writer.unlink_lock();
-        #[cfg(not(unix))]
+        live_writer.unlink_lock().unwrap();
         drop(live_writer);
+        check.join().unwrap()
     });
-    gate.wait();
-    let (code, settled) = dir.check_json(query);
-    bg.join().unwrap();
     assert_eq!(code, 0, "{settled}");
     assert_eq!(settled["outcome"], "ready", "{settled}");
     assert!(

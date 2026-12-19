@@ -2300,6 +2300,13 @@ fn insertion(bytes: &[u8], raw: &RawValue, nonempty: bool, text: &str) -> (usize
     )
 }
 
+#[cfg(windows)]
+fn guard_settings_for_comparison(path: &Path) -> io::Result<fs::File> {
+    read_options()
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(path)
+}
+
 /// Publishes the new settings. A returned warning does not undo the installation.
 fn replace(
     path: &Path,
@@ -2325,8 +2332,28 @@ fn replace(
         if let Some(original) = snapshot {
             let mut handle = Some(original.file);
             let mut delays = [10, 20, 40, 80, 160].into_iter();
+            let mut retry = |error: &io::Error| {
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32))
+                    && let Some(delay) = delays.next()
+                {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    return true;
+                }
+                false
+            };
             loop {
-                // The client can still save after this check and before the rename.
+                // Wait for an open writer before checking the bytes. Otherwise it
+                // can finish saving and release its handle just before rename.
+                #[cfg(windows)]
+                let guard = match guard_settings_for_comparison(path) {
+                    Ok(file) => file,
+                    Err(error) if retry(&error) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(settings_changed());
+                    }
+                    Err(error) => return Err(io_error(path, "Cannot open settings", error)),
+                };
                 let current = read_settings(path, user).map_err(|error| {
                     if error.code == "LOCAL_SIZE" {
                         settings_changed()
@@ -2340,24 +2367,18 @@ fn replace(
                 }
                 drop(current);
                 drop(handle.take());
+                // Windows requires closing the destination before replacement.
+                // A new client save can still race the rename.
+                #[cfg(windows)]
+                drop(guard);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "The hook installer synced the candidate and rechecked that the client settings still match their original snapshot."
                 )]
                 match fs::rename(&temporary, path) {
                     Ok(()) => return Ok(None),
-                    Err(error) => {
-                        // A Windows reader can briefly deny delete sharing. Recheck the
-                        // original bytes and identity before every replacement attempt.
-                        if cfg!(windows)
-                            && matches!(error.raw_os_error(), Some(5 | 32))
-                            && let Some(delay) = delays.next()
-                        {
-                            std::thread::sleep(Duration::from_millis(delay));
-                            continue;
-                        }
-                        return Err(io_error(path, "Cannot replace settings", error));
-                    }
+                    Err(error) if retry(&error) => continue,
+                    Err(error) => return Err(io_error(path, "Cannot replace settings", error)),
                 }
             }
         } else {
@@ -3112,6 +3133,32 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_settings_replace_leaves_an_open_writer_and_its_file_intact() {
+        let temp = Temp::new("writer");
+        let path = temp.0.join("hooks.json");
+        let user = current_user().unwrap();
+        fs::write(&path, b"{}").unwrap();
+        let original = read_settings(&path, &user).unwrap();
+        let mut writer = fs::File::options().write(true).open(&path).unwrap();
+        assert_eq!(
+            guard_settings_for_comparison(&path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        let result = replace(&path, original, &user, br#"{"hook":true}"#);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        writer.write_all(br#"{"client":true}"#).unwrap();
+        drop(writer);
+        let _guard = guard_settings_for_comparison(&path).unwrap();
+        assert!(fs::File::options().write(true).open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"client":true}"#);
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_settings_replace_waits_for_a_reader_and_preserves_concurrent_edits() {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
@@ -3123,7 +3170,7 @@ mod tests {
             let original = read_settings(&path, &user).unwrap();
             let mut reader = fs::File::options()
                 .read(true)
-                .write(true)
+                .write(edit)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .open(&path)
                 .unwrap();
