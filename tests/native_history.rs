@@ -10,6 +10,7 @@ use std::{
 const FIXTURE_ENV: &str = "CQLMATIC_NATIVE_HISTORY_DIR";
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 const PREVIOUS_ALGORITHM: &str = "bounded-discovery-v5";
+const RELEASE_0117_FIXTURE_ENV: &str = "CQLMATIC_V0117_NATIVE_HISTORY_DIR";
 
 struct Temp(PathBuf);
 
@@ -31,8 +32,12 @@ impl Temp {
     }
 
     fn cli(&self, args: &[&str]) -> Output {
+        self.cli_binary(Path::new(env!("CARGO_BIN_EXE_cqlmatic")), args)
+    }
+
+    fn cli_binary(&self, binary: &Path, args: &[&str]) -> Output {
         let home = self.0.join("home");
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        Command::new(binary)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("LOCALAPPDATA", &home)
@@ -44,6 +49,10 @@ impl Temp {
     }
 
     fn inventory_raw(&self, action: Value) -> Output {
+        self.inventory_binary(Path::new(env!("CARGO_BIN_EXE_cqlmatic")), action)
+    }
+
+    fn inventory_binary(&self, binary: &Path, action: Value) -> Output {
         let request = self.0.join("request.json");
         fs::write(
             &request,
@@ -51,15 +60,18 @@ impl Temp {
         )
         .unwrap();
         let state = self.state();
-        self.cli(&[
-            "env",
-            "inventory",
-            "--json",
-            "--state",
-            state.to_str().unwrap(),
-            "--request",
-            request.to_str().unwrap(),
-        ])
+        self.cli_binary(
+            binary,
+            &[
+                "env",
+                "inventory",
+                "--json",
+                "--state",
+                state.to_str().unwrap(),
+                "--request",
+                request.to_str().unwrap(),
+            ],
+        )
     }
 
     fn inventory(&self, action: Value) -> Value {
@@ -96,11 +108,15 @@ struct ExternalFixture {
     saved_state: Value,
 }
 
-fn load_fixture(temp: &Temp) -> ExternalFixture {
-    let source = PathBuf::from(
-        std::env::var_os(FIXTURE_ENV)
-            .expect("Set CQLMATIC_NATIVE_HISTORY_DIR to a genuine 0.1.16 native fixture directory"),
-    );
+fn load_fixture(
+    temp: &Temp,
+    fixture_env: &str,
+    producer: &str,
+    algorithm: &str,
+) -> ExternalFixture {
+    let source = PathBuf::from(std::env::var_os(fixture_env).unwrap_or_else(|| {
+        panic!("Set {fixture_env} to a genuine {producer} native fixture directory")
+    }));
     let external = temp.0.join("external");
     fs::create_dir(&external).unwrap();
     for name in ["state.json", "pack.json", "receipt.json"] {
@@ -115,8 +131,8 @@ fn load_fixture(temp: &Temp) -> ExternalFixture {
 
     assert_eq!(saved_state["format"], "cqlmatic-mcp-state");
     assert_eq!(saved_state["schema_version"], 3);
-    assert_eq!(saved_state["producer_version"], PREVIOUS_PRODUCER);
-    assert_eq!(saved_state["discovery_algorithm"], PREVIOUS_ALGORITHM);
+    assert_eq!(saved_state["producer_version"], producer);
+    assert_eq!(saved_state["discovery_algorithm"], algorithm);
     assert_eq!(saved_state["status"], "activated");
     assert_eq!(saved_state["session"]["transport"], "native");
     assert!(
@@ -125,7 +141,7 @@ fn load_fixture(temp: &Temp) -> ExternalFixture {
             .is_none_or(|depth| depth == "full"),
         "Fixture must be a full native discovery run"
     );
-    assert_eq!(saved_pack["producer_version"], PREVIOUS_PRODUCER);
+    assert_eq!(saved_pack["producer_version"], producer);
     assert!(saved_receipt.get("native_proof").is_none());
 
     // Original scratch output paths bound inside the checkpoint must already be gone so
@@ -179,8 +195,18 @@ fn reject_resume(temp: &Temp, flag: &str, checkpoint: &Path, expected_code: &str
 #[test]
 #[ignore = "Set CQLMATIC_NATIVE_HISTORY_DIR to a directory with genuine 0.1.16 activated native outputs (state.json, pack.json, receipt.json)"]
 fn genuine_version_0116_native_full_checkpoint_adoption() {
+    checkpoint_adoption(FIXTURE_ENV, PREVIOUS_PRODUCER, PREVIOUS_ALGORITHM);
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0117_NATIVE_HISTORY_DIR to genuine 0.1.17 activated native outputs (state.json, pack.json, receipt.json)"]
+fn genuine_version_0117_native_full_checkpoint_adoption() {
+    checkpoint_adoption(RELEASE_0117_FIXTURE_ENV, "0.1.17", "bounded-discovery-v6");
+}
+
+fn checkpoint_adoption(fixture_env: &str, producer: &str, algorithm: &str) {
     let temp = Temp::new();
-    let fixture = load_fixture(&temp);
+    let fixture = load_fixture(&temp, fixture_env, producer, algorithm);
     let request = &fixture.saved_state["request"];
     confirm_target(&temp, request);
 
@@ -207,7 +233,7 @@ fn genuine_version_0116_native_full_checkpoint_adoption() {
     );
     assert_eq!(before_adopt["discovery_runs"], json!([]));
 
-    // 2. Submitting the genuine 0.1.16 native checkpoint credits the already-imported pack.
+    // 2. Submitting the genuine previous-release native checkpoint credits the already-imported pack.
     let external_checkpoint_bytes = fs::read(&fixture.state).unwrap();
     let adopted = temp.inventory(json!({
         "kind": "import-pack",
@@ -236,8 +262,8 @@ fn genuine_version_0116_native_full_checkpoint_adoption() {
         external_checkpoint_bytes
     );
     let retained_json = read_json(&retained_proof);
-    assert_eq!(retained_json["producer_version"], PREVIOUS_PRODUCER);
-    assert_eq!(retained_json["discovery_algorithm"], PREVIOUS_ALGORITHM);
+    assert_eq!(retained_json["producer_version"], producer);
+    assert_eq!(retained_json["discovery_algorithm"], algorithm);
 
     // 3. Re-importing the exact same checkpoint is idempotent.
     let repeated = temp.inventory(json!({
@@ -303,8 +329,19 @@ fn genuine_version_0116_native_full_checkpoint_adoption() {
 #[test]
 #[ignore = "Set CQLMATIC_NATIVE_HISTORY_DIR to a directory with genuine 0.1.16 activated native outputs (state.json, pack.json, receipt.json)"]
 fn genuine_version_0116_native_proof_negative_controls() {
+    negative_controls(FIXTURE_ENV, PREVIOUS_PRODUCER, PREVIOUS_ALGORITHM);
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0117_NATIVE_HISTORY_DIR to genuine 0.1.17 activated native outputs (state.json, pack.json, receipt.json)"]
+fn genuine_version_0117_native_proof_negative_controls() {
+    negative_controls(RELEASE_0117_FIXTURE_ENV, "0.1.17", "bounded-discovery-v6");
+}
+
+fn negative_controls(fixture_env: &str, producer: &str, algorithm: &str) {
+    assert_ne!(producer, env!("CARGO_PKG_VERSION"));
     let temp = Temp::new();
-    let fixture = load_fixture(&temp);
+    let fixture = load_fixture(&temp, fixture_env, producer, algorithm);
     let request = &fixture.saved_state["request"];
     confirm_target(&temp, request);
 
@@ -316,7 +353,7 @@ fn genuine_version_0116_native_proof_negative_controls() {
     assert_eq!(plain["status"]["sources"][0]["measurements"], "unknown");
     let baseline = fs::read(temp.state()).unwrap();
 
-    // 1. Standalone 0.1.16 receipt lacks bound execution proof.
+    // 1. Standalone checkpoint receipt lacks bound execution proof.
     temp.reject_inventory(
         json!({
             "kind": "import-pack",
@@ -366,7 +403,7 @@ fn genuine_version_0116_native_proof_negative_controls() {
         &baseline,
     );
 
-    // 4. Non-activated paused 0.1.16 checkpoint is rejected for adoption and cannot be resumed
+    // 4. Non-activated paused previous-release checkpoint is rejected for adoption and cannot be resumed
     // by the current producer.
     let mut paused = fixture.saved_state.clone();
     paused["status"] = json!("paused");
@@ -391,10 +428,19 @@ fn genuine_version_0116_native_proof_negative_controls() {
     type Mutation = fn(&mut Value);
     let tampered_cases: [(&str, Mutation); 6] = [
         ("relabel-algorithm", |state| {
-            state["discovery_algorithm"] = json!("bounded-discovery-v6");
+            state["discovery_algorithm"] = if state["discovery_algorithm"] == "bounded-discovery-v6"
+            {
+                json!("bounded-discovery-v5")
+            } else {
+                json!("bounded-discovery-v6")
+            };
         }),
         ("relabel-producer", |state| {
-            state["producer_version"] = json!(env!("CARGO_PKG_VERSION"));
+            state["producer_version"] = if state["producer_version"] == "0.1.17" {
+                json!("999.0.0")
+            } else {
+                json!(env!("CARGO_PKG_VERSION"))
+            };
         }),
         ("tamper-pack-sha256", |state| {
             state["pack_sha256"] = json!("0".repeat(64));
@@ -443,4 +489,68 @@ fn genuine_version_0116_native_proof_negative_controls() {
     assert_eq!(adopted["action"]["history"], "verified-native");
     assert_eq!(adopted["action"]["native_proof_added"], true);
     assert_eq!(adopted["status"]["sources"][0]["measurements"], "done");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0117_NATIVE_HISTORY_DIR and CQLMATIC_V0117_BINARY to genuine 0.1.17 fixtures and executable"]
+fn genuine_version_0117_retained_one_shot_inventory_survives_upgrade() {
+    let source = PathBuf::from(std::env::var_os(RELEASE_0117_FIXTURE_ENV).unwrap());
+    let binary = PathBuf::from(std::env::var_os("CQLMATIC_V0117_BINARY").unwrap());
+    assert_eq!(
+        String::from_utf8(
+            Command::new(&binary)
+                .arg("--version")
+                .output()
+                .unwrap()
+                .stdout
+        )
+        .unwrap()
+        .trim(),
+        "cqlmatic 0.1.17"
+    );
+    for scout in [false, true] {
+        let temp = Temp::new();
+        let receipt = source.join(if scout {
+            "scout-receipt.json"
+        } else {
+            "oneshot-receipt.json"
+        });
+        let report = read_json(&receipt);
+        assert_eq!(report["native_proof"]["producer_version"], "0.1.17");
+        let request = &report["native_proof"]["request"];
+        let confirmed = temp.inventory_binary(
+            &binary,
+            json!({
+                "kind":"confirm-target", "environment":request["environment"],
+                "scope":if scout { "full-environment" } else { "selected-sources" },
+                "expected_sources":request["sources"].as_array().cloned().unwrap_or_default(),
+                "context":"Synthetic release compatibility check"
+            }),
+        );
+        assert!(confirmed.status.success(), "{confirmed:?}");
+        let action = if scout {
+            json!({"kind":"import-native-scout", "proof_file":receipt})
+        } else {
+            json!({"kind":"import-pack", "mode":"update", "pack_file":source.join("oneshot-pack.json"), "native_proof_file":receipt})
+        };
+        let imported = temp.inventory_binary(&binary, action.clone());
+        assert!(imported.status.success(), "{imported:?}");
+        let before = fs::read(temp.state()).unwrap();
+        let current = temp.status();
+        assert!(current.status.success(), "scout={scout}: {current:?}");
+        assert_eq!(fs::read(temp.state()).unwrap(), before);
+        let rejected = temp.inventory_raw(action);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert_eq!(fs::read(temp.state()).unwrap(), before);
+        let saved: Value = serde_json::from_slice(&before).unwrap();
+        let snapshot = if scout {
+            &saved["scouting"][0]["native_proof"]["path"]
+        } else {
+            &saved["native_runs"][0]["path"]
+        };
+        let snapshot = PathBuf::from(snapshot.as_str().unwrap());
+        fs::write(snapshot, b"{}").unwrap();
+        assert_eq!(temp.status().status.code(), Some(2));
+        assert_eq!(fs::read(temp.state()).unwrap(), before);
+    }
 }

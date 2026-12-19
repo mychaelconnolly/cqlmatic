@@ -2,6 +2,10 @@
 
 Maintain the deterministic Rust CLI and its trust boundaries. Read [README.md](README.md) for the product and [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow. These instructions apply throughout the repository; read more specific instructions before editing their directory.
 
+## Installing for a user
+
+For “install this,” follow [Install with an agent](docs/SETUP.md#install-with-an-agent). Verify the CLI and install the skill for the active client. Falcon sign-in, hooks and searches are separate choices.
+
 ## Commands
 
 Run from the repository root with Rust **1.99.1**, edition **2024**. `./dev` uses a project-local Cargo cache without changing global toolchain settings.

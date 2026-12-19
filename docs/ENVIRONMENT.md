@@ -242,7 +242,7 @@ A valid, complete original MCP response received after the active-time budget ex
 
 Native activation can replay a complete set of accepted captures locally after the search budget expires, including after an explicit resume. This performs no new searches and renews no allowance. Missing captures still require the original remaining budget; changed activation artifacts or inventory predecessors remain blocked.
 
-Valid format-2 and format-3 checkpoints from versions `0.1.0` through `0.1.16` (across earlier discovery plans `bounded-discovery-v2` through `bounded-discovery-v5`) remain readable as history when their target, saved captures, activation intent, pack and receipt still validate. Unfinished or incompatible history blocks new inventory searches. Executing or resuming any checkpoint still requires its producing executable version and plan.
+You can inspect format-2 checkpoints from `0.1.0` through `0.1.17` and format-3 checkpoints from `0.1.6` through `0.1.17` as history. The original discovery plan (`bounded-discovery-v2` through `bounded-discovery-v6`), target, saved captures, activation intent, pack and receipt must still validate. Unfinished or incompatible history blocks new inventory searches. Executing or resuming any checkpoint still requires its producing executable version and plan.
 
 ## Declarations and observations
 

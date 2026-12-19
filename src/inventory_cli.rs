@@ -1,4 +1,5 @@
 //! Inventory CLI I/O. The pure inventory module never reads files or credentials.
+pub(crate) mod connections;
 mod native;
 use clap::Args;
 use cqlmatic::{
@@ -22,6 +23,12 @@ mod parsers;
 
 #[derive(Debug, Args)]
 pub struct InventoryArgs {
+    #[arg(
+        long,
+        conflicts_with_all = ["request", "json", "next_probe"],
+        help = "Save a parser API key securely or use it once in your own terminal"
+    )]
+    pub setup_key: bool,
     #[arg(
         long,
         value_name = "FILE",
@@ -71,6 +78,19 @@ pub struct InventoryArgs {
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
+    #[arg(
+        long,
+        conflicts_with_all = ["request", "json", "guard_events"],
+        help = "Show saved MCP search and parser API checks without connecting"
+    )]
+    pub connections: bool,
+    #[arg(
+        long,
+        requires = "connections",
+        value_name = "FILE",
+        help = "Use a separate MCP setup state for the connection checks"
+    )]
+    pub setup_state: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Optional versioned status request")]
     pub request: Option<PathBuf>,
     #[arg(
@@ -596,6 +616,10 @@ fn read_inventory_request(path: &Path) -> Result<InventoryRequest, Diagnostic> {
 }
 
 pub fn default_state_path() -> Result<PathBuf, Diagnostic> {
+    Ok(local_data_dir()?.join("inventory/state.json"))
+}
+
+fn local_data_dir() -> Result<PathBuf, Diagnostic> {
     // An empty or relative value names no folder. Treat it as unset, so the inventory never
     // lands in whatever directory the command was started from.
     let folder = |name| {
@@ -604,17 +628,17 @@ pub fn default_state_path() -> Result<PathBuf, Diagnostic> {
             .filter(|path| path.is_absolute())
     };
     if let Some(local) = folder("LOCALAPPDATA").or_else(|| folder("XDG_DATA_HOME")) {
-        return Ok(local.join("cqlmatic/inventory/state.json"));
+        return Ok(local.join("cqlmatic"));
     }
     let home = folder("HOME")
         .ok_or_else(|| fail("Cannot locate local data directory; supply --state FILE."))?;
     #[cfg(target_os = "macos")]
     {
-        Ok(home.join("Library/Application Support/cqlmatic/inventory/state.json"))
+        Ok(home.join("Library/Application Support/cqlmatic"))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(home.join(".local/share/cqlmatic/inventory/state.json"))
+        Ok(home.join(".local/share/cqlmatic"))
     }
 }
 
@@ -1232,6 +1256,11 @@ fn read_output(result: Result<(), Diagnostic>) -> Result<(), Diagnostic> {
 }
 
 pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
+    if args.connections {
+        let checks = connections::ParserAccess::read(args.state).with_saved_setup(args.setup_state);
+        read_output(notice(&checks))?;
+        return Ok(0);
+    }
     let request: Option<StatusRequest> = args.request.as_ref().map(|p| read_json(p)).transpose()?;
     if request.as_ref().is_some_and(|r| r.schema_version != 1) {
         return Err(fail("Unsupported status request version."));
@@ -1312,8 +1341,29 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     Ok(0)
 }
 
+fn interactive_result(result: Result<i32, Diagnostic>) -> Result<i32, Diagnostic> {
+    match result {
+        Err(error)
+            if io::stderr().is_terminal()
+                && error.pointer.is_none()
+                && error.span.is_none()
+                && error.reference.is_none() =>
+        {
+            writeln!(io::stderr().lock(), "{}", crate::human(&error.message)).map_err(|_| error)?;
+            Ok(2)
+        }
+        result => result,
+    }
+}
+
 pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     let path = state_path(args.state)?;
+    if args.setup_key {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(fail("Run env inventory --setup-key in your own terminal."));
+        }
+        return interactive_result(setup_parser_key(&path, &load(&path)?).map(|()| 0));
+    }
     if args.request.is_none() && !args.next_probe {
         let (state, mut report) = read_status(&path, !args.brief)?;
         if !args.brief {
@@ -1352,7 +1402,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             }
             return Ok(0);
         }
-        return interactive(&path, state, report);
+        return interactive_result(interactive(&path, state, report));
     }
     let request = if args.next_probe {
         InventoryRequest {
@@ -3933,6 +3983,8 @@ fn apply_locked_with_capture(
                 | InventoryAction::ParserNotApplicable { .. }
                 | InventoryAction::ImportParsers { .. }
                 | InventoryAction::FetchParsers { .. }
+                | InventoryAction::FetchParsersWithSavedKey { .. }
+                | InventoryAction::FetchParsersOnce { .. }
                 | InventoryAction::ImportPack { .. }
                 | InventoryAction::DiscoveryStep { .. }
                 | InventoryAction::ResumeDiscovery { .. }
@@ -6670,25 +6722,53 @@ fn apply(
             Ok(reply)
         }
         InventoryAction::FetchParsers {
-            credentials_file,
+            max_pages,
+            max_parsers,
+            max_seconds,
+            ..
+        }
+        | InventoryAction::FetchParsersWithSavedKey {
+            max_pages,
+            max_parsers,
+            max_seconds,
+        }
+        | InventoryAction::FetchParsersOnce {
             max_pages,
             max_parsers,
             max_seconds,
         } => {
-            if credentials_file.trim().is_empty() {
-                return Err(fail(
-                    "Supply a protected credential file; credentials are never saved in inventory state.",
-                ));
-            }
-            distinct_from_state(path, Path::new(&credentials_file))?;
-            let target = state.target.as_ref().ok_or_else(|| {
-                fail("Confirm CID, cloud and view before requesting parser inventory.")
-            })?;
-            let credentials = network::Credentials::load(
-                Some(Path::new(&credentials_file)),
-                &target.environment,
-            )?;
-            let mut client = network::FalconClient::new(&target.environment, credentials)?;
+            let target = &state
+                .target
+                .as_ref()
+                .ok_or_else(|| {
+                    fail("Confirm CID, cloud and view before requesting parser inventory.")
+                })?
+                .environment;
+            validate_parser_budgets(max_pages, max_parsers, max_seconds)?;
+            let credentials = match action {
+                InventoryAction::FetchParsers {
+                    credentials_file, ..
+                } => {
+                    if credentials_file.trim().is_empty() {
+                        return Err(fail(
+                            "Supply a protected credential file; credentials are never saved in inventory state.",
+                        ));
+                    }
+                    let file = Path::new(&credentials_file);
+                    distinct_from_state(path, file)?;
+                    network::Credentials::load(Some(file), target)?
+                }
+                InventoryAction::FetchParsersWithSavedKey { .. } => {
+                    network::ParserKeyStore::open(path)?.load(target)?
+                }
+                InventoryAction::FetchParsersOnce { .. } => {
+                    read_parser_key(Some(target))?
+                        .ok_or_else(|| fail("Cancelled. No key saved."))?
+                        .0
+                }
+                _ => unreachable!(),
+            };
+            let mut client = network::FalconClient::new(target, credentials)?;
             let outcome = fetch_parsers(&mut client, max_pages, max_parsers, max_seconds)?;
             apply_parser_fetch(state, outcome, now)
         }
@@ -7560,12 +7640,11 @@ fn apply_parser_fetch(
     }
     Ok(reply)
 }
-fn fetch_parsers(
-    backend: &mut impl ParserBackend,
+fn validate_parser_budgets(
     max_pages: u32,
     max_parsers: u32,
     max_seconds: u64,
-) -> Result<ParserFetch, Diagnostic> {
+) -> Result<(), Diagnostic> {
     if !(1..=100).contains(&max_pages)
         || !(1..=10_000).contains(&max_parsers)
         || !(1..=900).contains(&max_seconds)
@@ -7574,6 +7653,15 @@ fn fetch_parsers(
             "Parser budgets are 1..100 pages, 1..10000 parsers and 1..900 seconds.",
         ));
     }
+    Ok(())
+}
+fn fetch_parsers(
+    backend: &mut impl ParserBackend,
+    max_pages: u32,
+    max_parsers: u32,
+    max_seconds: u64,
+) -> Result<ParserFetch, Diagnostic> {
+    validate_parser_budgets(max_pages, max_parsers, max_seconds)?;
     let started = Instant::now();
     let started_at = discovery::timestamp();
     let deadline = started + Duration::from_secs(max_seconds);
@@ -7705,7 +7793,7 @@ fn refresh_notice() -> Result<(), Diagnostic> {
     let mut foreground = &mut out;
     writeln!(
         foreground,
-        "Inventory refresh is due. Choose refresh in the inventory menu to run it or select Later: Remind me in 30 days."
+        "Inventory refresh is due. Choose More options > Refresh to run it or wait 30 days."
     )
     .and_then(|_| foreground.flush())
     .map_err(|_| fail("Cannot write inventory refresh reminder."))
@@ -7719,25 +7807,74 @@ fn number(label: &str, default: u64) -> Result<u64, Diagnostic> {
         .parse()
         .map_err(|_| fail("Expected a positive integer budget."))
 }
-fn source_choice(state: &InventoryState) -> Result<String, Diagnostic> {
-    for source in &state.sources {
+fn source_label(scope: &cqlmatic::contracts::Scope) -> String {
+    [
+        scope.repo.as_ref().map(|s| format!("Repository {s:?}")),
+        scope.type_.as_ref().map(|s| format!("Type {s:?}")),
+        scope.event.as_ref().map(|s| format!("Event {s:?}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("   ")
+}
+
+fn source_list(
+    state: &InventoryState,
+    selected_only: bool,
+) -> Result<Vec<&InventorySource>, Diagnostic> {
+    let sources: Vec<_> = state
+        .sources
+        .iter()
+        .filter(|s| !selected_only || s.expected)
+        .collect();
+    if sources.is_empty() {
+        return Err(fail("Choose your sources first."));
+    }
+    for (index, source) in sources.iter().enumerate() {
         notice(&format!(
-            "{}: repo={} type={}",
-            source.id,
-            source.selectors.repo.as_deref().unwrap_or(""),
-            source.selectors.type_.as_deref().unwrap_or("")
+            "  {}  {}",
+            index + 1,
+            source_label(&source.selectors)
         ))?;
     }
-    if state.sources.len() == 1 {
-        let answer = prompt(&format!("Source ID [{}]", state.sources[0].id))?;
-        return Ok(if answer.is_empty() {
-            state.sources[0].id.clone()
-        } else {
-            answer
-        });
-    }
-    prompt("Source ID")
+    Ok(sources)
 }
+
+fn source_id(sources: &[&InventorySource], input: &str) -> Result<String, Diagnostic> {
+    let index = input.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+    index
+        .and_then(|i| sources.get(i))
+        .or_else(|| sources.iter().find(|source| source.id == input))
+        .map(|s| s.id.clone())
+        .ok_or_else(|| fail("Choose a source from the list. Use Add a source for a missing one."))
+}
+
+fn source_choice(state: &InventoryState) -> Result<String, Diagnostic> {
+    let sources = source_list(state, false)?;
+    if sources.len() == 1 {
+        let input = prompt("Source number [1]")?;
+        if input.is_empty() {
+            return Ok(sources[0].id.clone());
+        }
+        return source_id(&sources, &input);
+    }
+    source_id(&sources, &prompt("Source number")?)
+}
+
+fn source_selection(
+    state: &InventoryState,
+    selected_only: bool,
+) -> Result<Vec<String>, Diagnostic> {
+    let sources = source_list(state, selected_only)?;
+    let input = prompt(if selected_only {
+        "Source numbers [use commas, Enter for all listed]"
+    } else {
+        "Source numbers [use commas, replaces your selection]"
+    })?;
+    csv(&input).iter().map(|s| source_id(&sources, s)).collect()
+}
+
 fn csv(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -7746,48 +7883,786 @@ fn csv(value: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-fn confirm_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
-    let environment = state.target.as_ref().map(|t| t.environment.clone())
-        .or_else(|| state.scout_plan.as_ref().map(|p| p.environment.clone()))
-        .ok_or_else(|| fail("Prepare scouting first so confirmation uses the exact intended CID, cloud and view."))?;
-    notice(&format!(
-        "Target: CID={} cloud={:?} view={}",
-        environment.tenant, environment.cloud, environment.view
-    ))?;
-    if prompt("Confirm this exact target [yes/no]")? != "yes" {
-        return Err(fail(
-            "Target was not confirmed; existing evidence is unchanged.",
-        ));
+
+fn parser_setup_guide() -> Result<(), Diagnostic> {
+    notice(
+        "In Falcon, open API clients and keys or ask your admin.\n\
+         Your client needs NGSIEM Parsers: READ for this account.\n\
+         Need a member CID? Choose Parser setup > Use an existing key file.\n\
+         https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection",
+    )
+}
+
+pub(crate) fn setup_default_parser_key() -> Result<(), Diagnostic> {
+    let path = state_path(None)?;
+    setup_parser_key(&path, &load(&path)?)
+}
+
+fn setup_parser_key(path: &Path, state: &InventoryState) -> Result<(), Diagnostic> {
+    parser_setup_guide()?;
+    let identity = state.target.as_ref().map(|target| &target.environment);
+    let mut can_save = true;
+    loop {
+        if can_save {
+            notice("\n  1  Save on this device")?;
+        }
+        notice("  2  Use once\n  3  Later\n")?;
+        match prompt("Choose")?.to_ascii_lowercase().as_str() {
+            "1" | "save" if can_save => match save_parser_key(path, identity) {
+                Err(e) if e.code == "AUTH_STORE" || e.code == "AUTH_SIZE" => {
+                    notice(&e.message)?;
+                    can_save = false;
+                }
+                result => return result,
+            },
+            "2" | "once" => {
+                if identity.is_none() {
+                    return notice(
+                        "Choose your sources first. Ask your agent to confirm the target,\nthen run env inventory --setup-key again. No key saved.",
+                    );
+                }
+                if let Some(action) = parser_read_action(state, true)? {
+                    let (report, extra) = apply_and_store(path, action)?;
+                    show_parser_result(state, &report, &extra, true)?;
+                }
+                return Ok(());
+            }
+            "" | "3" | "later" | "b" | "q" => return notice("Nothing saved."),
+            _ => notice("Choose a number shown above.")?,
+        }
     }
-    let scope = if state.discovery_mode == DiscoveryMode::Quick {
-        notice(
-            "Quick discovery confirms selected sources only; it does not complete a full environment map.",
-        )?;
-        TargetScope::SelectedSources
-    } else {
-        match prompt("Scope [full-environment / selected-sources; default full-environment]")?
-            .as_str()
-        {
-            "" | "full-environment" => TargetScope::FullEnvironment,
-            "selected-sources" => TargetScope::SelectedSources,
-            _ => return Err(fail("Expected full-environment or selected-sources.")),
+}
+
+fn save_parser_key(
+    path: &Path,
+    identity: Option<&cqlmatic::contracts::EnvironmentId>,
+) -> Result<(), Diagnostic> {
+    let store = network::ParserKeyStore::open(path)?;
+    let previous = store.revision()?;
+    if previous.is_some()
+        && !matches!(
+            prompt("Replace the saved key for this inventory? [y/N]")?
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        )
+    {
+        return notice("Saved key unchanged.");
+    }
+    let Some((credentials, cloud)) = read_parser_key(identity)? else {
+        return notice("Nothing saved.");
+    };
+    let _writer = inventory_writer(path)?;
+    if load(path)?.target.as_ref().map(|t| &t.environment) != identity {
+        return Err(fail("Your target changed. Check it before saving the key."));
+    }
+    store.save(credentials, cloud, identity, previous)?;
+    notice(
+        "Key saved. API access hasn't been tested.\nTell your agent Done, or open Parser setup in env inventory to read parsers.",
+    )
+}
+
+fn read_parser_key(
+    identity: Option<&cqlmatic::contracts::EnvironmentId>,
+) -> Result<Option<(network::Credentials, cqlmatic::contracts::Cloud)>, Diagnostic> {
+    use cqlmatic::contracts::Cloud;
+    notice("Input is hidden. Press Ctrl+C to cancel.")?;
+    let read = |label| {
+        crate::terminal::read_private(label).map_err(|e| {
+            fail(if e.kind() == io::ErrorKind::Interrupted {
+                "Cancelled. Nothing saved."
+            } else {
+                "Cannot read private input. Nothing saved."
+            })
+        })
+    };
+    let id = read("Client ID: ")?;
+    if id.trim().is_empty() {
+        return Ok(None);
+    }
+    let secret = read("Client secret: ")?;
+    if secret.trim().is_empty() {
+        return Ok(None);
+    }
+    let expected = identity.map(|id| id.cloud);
+    let label = match expected {
+        Some(cloud) => format!("Base URL [{}]: ", network::api_base_url(cloud)),
+        None => "Base URL (or us1, us2, eu1): ".to_string(),
+    };
+    let cloud = loop {
+        let url = read(&label)?;
+        let cloud = match url.trim() {
+            "" if expected.is_none() => return Ok(None),
+            "" => expected,
+            "us1" => Some(Cloud::Us1),
+            "us2" => Some(Cloud::Us2),
+            "eu1" => Some(Cloud::Eu1),
+            value => network::cloud_for_url(value),
+        };
+        match cloud {
+            Some(cloud) if expected.is_none_or(|e| e == cloud) => break cloud,
+            Some(_) => notice("That URL is for a different cloud. Press Enter to use yours.")?,
+            None => notice("Use a CrowdStrike API base URL or type us1, us2 or eu1.")?,
         }
     };
+    Ok(Some((
+        network::Credentials::parser_key(id.trim().into(), secret, cloud)?,
+        cloud,
+    )))
+}
+
+fn host_evidence_guide() -> Result<(), Diagnostic> {
+    notice(
+        "Ask your host admin for proof that the provider stops the search within\n\
+         1 to 600 seconds. A timeout on your computer isn't enough.\n\
+         Save the proof for this session and target in a private file.\n\
+         See refresh_host_evidence in cqlmatic --schema inventory.\n\
+         No proof yet? Choose later. You can still write and check queries.",
+    )
+}
+
+fn inventory_guide() -> Result<(), Diagnostic> {
+    notice(
+        "\nGetting started\n\n\
+         1. Choose Quick for selected sources or Full for all sources.\n\
+         2. Prepare a search. Ask your agent to run it once with permission.\n\
+         3. Import the saved result and choose your sources.\n\n\
+         Run inventory again for each step. For API keys, choose Parser setup.\n\
+         https://docs.cqlmatic.dev/inventory/",
+    )
+}
+
+fn menu(
+    title: &str,
+    items: &[(&'static str, &str)],
+    home: bool,
+) -> Result<&'static str, Diagnostic> {
+    let spacing = if home { "" } else { "\n" };
+    notice(&format!("{spacing}{title}\n"))?;
+    for (index, (_, label)) in items.iter().enumerate() {
+        notice(&format!("  {}  {label}", index + 1))?;
+    }
+    notice(if home {
+        "\n  ?  Help     q  Quit\n"
+    } else {
+        "\n  b  Back     q  Quit\n"
+    })?;
+    loop {
+        let answer = prompt("Choose")?.to_ascii_lowercase();
+        match answer.as_str() {
+            "" | "q" | "quit" => return Ok("quit"),
+            "later" if !items.iter().any(|(key, _)| *key == "later") => return Ok("quit"),
+            "b" | "back" if !home => return Ok("back"),
+            "?" if home => return Ok("help"),
+            _ => {}
+        }
+        for (index, (key, _)) in items.iter().enumerate() {
+            if answer == *key || answer == (index + 1).to_string() {
+                return Ok(key);
+            }
+        }
+        // The original action names remain shortcuts from the main menu.
+        if home {
+            let alias = match answer.as_str() {
+                "settings*" => "settings",
+                "refresh (due)" => "refresh",
+                "capabilities (optional)" => "capabilities",
+                _ => &answer,
+            };
+            if let Some(key) = [
+                "scout",
+                "import-scout",
+                "confirm",
+                "expected",
+                "review",
+                "bind",
+                "exclude-parser",
+                "discover",
+                "probe",
+                "pause",
+                "resume",
+                "poll",
+                "reconcile",
+                "refresh",
+                "settings",
+                "capabilities",
+                "request",
+                "status",
+                "guide",
+            ]
+            .into_iter()
+            .find(|key| *key == alias)
+            {
+                return Ok(key);
+            }
+        }
+        notice("Try again. Enter a number or a letter shown above.")?;
+    }
+}
+
+fn show_progress(report: &InventoryStatus) -> Result<(), Diagnostic> {
+    notice(&format!(
+        "Selected sources: {}",
+        report.sources.iter().filter(|s| s.expected).count()
+    ))?;
+    if let Some(detail) = &report.completion_detail {
+        let open = &detail.expected_sources_open;
+        if report.discovery_mode == DiscoveryMode::Full {
+            notice(&format!(
+                "Still to review: {} sources, {} parser matches",
+                open.interpretation_review, open.parser_review_or_binding
+            ))?;
+        }
+        notice(&format!("Sources left to check: {}", open.measurements))?;
+        if let Some(next) = &detail.next_action {
+            notice(&crate::human(next))?;
+        }
+    }
+    notice("For details, choose More options > Full status.")
+}
+
+fn inventory_menu(
+    state: &InventoryState,
+    report: &InventoryStatus,
+) -> Result<&'static str, Diagnostic> {
+    let due = report.refresh_reminder.as_ref().is_some_and(|r| r.due);
+    let checks = connections::ParserAccess::from_inventory(state).with_saved_setup(None);
+    let mut pages = vec!["home"];
+    loop {
+        let page = *pages.last().expect("home menu");
+        let choice = match page {
+            "home" => {
+                let mode = match state.discovery_mode {
+                    DiscoveryMode::Full => "Full",
+                    DiscoveryMode::Quick => match state.quick_depth {
+                        QuickDepth::SourcesOnly => "Quick (sources only)",
+                        QuickDepth::SourcesAndFields => "Quick (sources and fields)",
+                    },
+                };
+                let mut title = format!("CQLmatic  /  Inventory  /  {mode}\n{checks}");
+                let first = if report.refresh_blocked || report.capability_blocked {
+                    title.push_str("\nCheck the last search before starting another.");
+                    ("progress", "View progress")
+                } else if state.discovery_mode == DiscoveryMode::Quick
+                    && report.target_scope == Some(TargetScope::FullEnvironment)
+                {
+                    title.push_str("\nChoose sources for Quick or switch back to Full.");
+                    ("confirm", "Choose sources")
+                } else if state.scout_awaiting_capture()
+                    && state.scout_plan_matches_target_and_mode()
+                {
+                    title.push_str("\nIf the search already ran, use the original result.");
+                    ("import-scout", "Import search results")
+                } else if state.target.is_none() && state.scouting.is_empty() {
+                    if state.discovery_mode == DiscoveryMode::Full {
+                        title.push_str(
+                            "\nFull needs search-all permission. You can use saved parser files.",
+                        );
+                    } else {
+                        title.push_str("\nCheck selected sources. No API key needed.");
+                    }
+                    ("scout", "Prepare first search")
+                } else if state.target.is_none() && state.sources.is_empty() {
+                    title.push_str("\nNo sources found. Add one if you know its name.");
+                    ("expected", "Add a source")
+                } else if state.target.is_none() {
+                    ("confirm", "Choose sources")
+                } else {
+                    title.push_str(if report.full_map_complete {
+                        "\nFull map complete."
+                    } else if report.quick_scope_complete
+                        && state.discovery_mode == DiscoveryMode::Quick
+                    {
+                        "\nQuick checks complete. The full map is still open."
+                    } else if report.selected_scope_complete {
+                        "\nSelected sources complete. The full map is still open."
+                    } else {
+                        "\nInventory in progress."
+                    });
+                    ("progress", "View progress")
+                };
+                menu(
+                    &title,
+                    &[
+                        first,
+                        (
+                            "discovery-mode",
+                            if state.discovery_mode == DiscoveryMode::Full {
+                                "Change mode     Quick needs no API key"
+                            } else {
+                                "Change mode"
+                            },
+                        ),
+                        ("parsers", "Parser setup"),
+                        (
+                            "more",
+                            if report.settings_attention {
+                                "More options *"
+                            } else {
+                                "More options"
+                            },
+                        ),
+                    ],
+                    true,
+                )?
+            }
+            "more" => {
+                let mut items = vec![
+                    ("sources", "Sources"),
+                    ("discovery", "Discovery"),
+                    ("refresh", if due { "Refresh (due)" } else { "Refresh" }),
+                    (
+                        "settings",
+                        if report.settings_attention {
+                            "Settings *"
+                        } else {
+                            "Settings"
+                        },
+                    ),
+                    ("status", "Full status"),
+                    ("request", "Run a request file"),
+                ];
+                if report.active_pack.is_some() {
+                    items.push(("capabilities", "Function checks"));
+                }
+                menu("More options", &items, false)?
+            }
+            "sources" => menu(
+                "Sources",
+                &[
+                    ("scout", "Prepare a search"),
+                    ("import-scout", "Import search results"),
+                    ("confirm", "Choose sources"),
+                    ("expected", "Add a source"),
+                    ("review", "Review a source"),
+                    ("bind", "Match a parser to a source"),
+                ],
+                false,
+            )?,
+            "discovery" => menu(
+                "Discovery",
+                &[
+                    ("discover", "Prepare checks"),
+                    ("probe", "Run a check with your agent"),
+                    ("pause", "Pause"),
+                    ("resume", "Resume"),
+                    ("poll", "Check progress"),
+                    ("reconcile", "Review results"),
+                ],
+                false,
+            )?,
+            "settings" => menu(
+                "Settings",
+                &[
+                    ("discovery-mode", "Change mode"),
+                    ("pending", "Pending work"),
+                    ("lookback", "Time range for refresh"),
+                    ("manual-refresh", "Prepare a refresh"),
+                ],
+                false,
+            )?,
+            "discovery-mode" => menu(
+                "Change mode",
+                &[
+                    ("quick", "Quick   Selected sources. No API key needed."),
+                    (
+                        "full",
+                        "Full    All sources. Needs search-all permission.\n             Use NGSIEM Parsers: READ or saved parser files.",
+                    ),
+                ],
+                false,
+            )?,
+            "quick" => menu(
+                "What should Quick check?",
+                &[
+                    (
+                        "sources-only",
+                        "Sources only        See which sources have data.",
+                    ),
+                    (
+                        "sources-and-fields",
+                        "Sources and fields  Also see a sample of fields from each source.",
+                    ),
+                ],
+                false,
+            )?,
+            "parsers" => menu(
+                "Parser setup",
+                &[
+                    ("guide", "Set up an API key"),
+                    ("saved", "Read parsers with saved key"),
+                    ("import", "Import saved files"),
+                    ("exclude", "Exclude a parser"),
+                    ("fetch", "Use an existing key file"),
+                ],
+                false,
+            )?,
+            "probe" => menu(
+                "Search checks",
+                &[
+                    ("reserve", "Prepare the next search"),
+                    ("answer", "Submit a saved result"),
+                    ("guide", "Help"),
+                ],
+                false,
+            )?,
+            "refresh" => {
+                let mut items = vec![("run", "Prepare a refresh")];
+                if due {
+                    items.push(("later", "Remind me in 30 days"));
+                }
+                menu("Refresh", &items, false)?
+            }
+            _ => unreachable!(),
+        };
+        match choice {
+            "back" => {
+                pages.pop();
+            }
+            "help" => inventory_guide()?,
+            "guide" if page == "parsers" => return Ok("setup-key"),
+            "guide" if page == "probe" => return Ok("probe-guide"),
+            "more" | "sources" | "discovery" | "discovery-mode" | "quick" | "parsers"
+            | "settings" | "probe" | "refresh" => pages.push(choice),
+            _ => return Ok(choice),
+        }
+    }
+}
+
+fn evidence_path() -> Result<Option<String>, Diagnostic> {
+    loop {
+        match prompt("Host proof file [guide / later]")?.as_str() {
+            "guide" | "?" => host_evidence_guide()?,
+            "" | "later" => return Ok(None),
+            path => return Ok(Some(path.into())),
+        }
+    }
+}
+
+fn confirm_environment(
+    state: &InventoryState,
+) -> Result<cqlmatic::contracts::EnvironmentId, Diagnostic> {
+    let environment = state
+        .target
+        .as_ref()
+        .map(|target| target.environment.clone())
+        .or_else(|| {
+            state
+                .scout_plan
+                .as_ref()
+                .map(|plan| plan.environment.clone())
+        })
+        .ok_or_else(|| fail("Prepare the first search to set your CID, cloud and view."))?;
+    notice(&format!(
+        "CID: {}   {:?}\nView: {}",
+        environment.tenant,
+        environment.cloud,
+        crate::human(&environment.view)
+    ))?;
+    if prompt("Confirm this exact target [yes/no]")? != "yes" {
+        return Err(fail("Target not confirmed. Nothing changed."));
+    }
+    Ok(environment)
+}
+
+fn choose_scope(mode: DiscoveryMode) -> Result<TargetScope, Diagnostic> {
+    if mode == DiscoveryMode::Quick {
+        notice("Quick checks only the sources you select.")?;
+        return Ok(TargetScope::SelectedSources);
+    }
+    notice("To check all sources, you need search-all permission and a full parser review.")?;
+    match prompt("Scope [1 Selected sources / 2 All sources]")?.as_str() {
+        "1" | "selected-sources" => Ok(TargetScope::SelectedSources),
+        "2" | "full-environment" => Ok(TargetScope::FullEnvironment),
+        _ => Err(fail("Choose 1 for selected sources or 2 for all sources.")),
+    }
+}
+
+fn expected_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
+    let environment = confirm_environment(state)?;
+    let scope = match &state.target {
+        Some(target) if state.discovery_mode != DiscoveryMode::Quick => target.scope,
+        _ => choose_scope(state.discovery_mode)?,
+    };
+    let mut expected_sources: Vec<_> = state
+        .sources
+        .iter()
+        .filter(|source| source.expected)
+        .map(|source| source.selectors.clone())
+        .collect();
+    for work in &state.pending_inventory {
+        if let Some(work) = state.open_pending_work(work) {
+            notice(&format!("Pending source: {}", source_label(&work.source)))?;
+        }
+    }
+    notice(
+        "Add sources by repository or type. This keeps your existing selection.\nThese sources stay unverified. Leave both blank to finish.",
+    )?;
+    loop {
+        let repo = prompt("Repository [optional]")?;
+        let type_ = prompt("Type [optional]")?;
+        if repo.is_empty() && type_.is_empty() {
+            break;
+        }
+        let source = cqlmatic::contracts::Scope {
+            repo: (!repo.is_empty()).then_some(repo),
+            type_: (!type_.is_empty()).then_some(type_),
+            event: None,
+        };
+        if !expected_sources.contains(&source) {
+            expected_sources.push(source);
+        }
+    }
+    let context = match &state.target {
+        Some(target) => target.context.clone(),
+        None => prompt("What will you use these sources for?")?,
+    };
+    Ok(InventoryAction::ConfirmTarget {
+        environment,
+        scope,
+        context,
+        expected_sources,
+    })
+}
+
+fn confirm_parser_replacement(state: &InventoryState) -> Result<bool, Diagnostic> {
+    if state.parsers.is_empty() && state.parser_pages.is_empty() {
+        return Ok(true);
+    }
+    notice("Keep your original files. Missing parsers may need another review.")?;
+    Ok(prompt("Replace saved parsers? [yes/no]")? == "yes")
+}
+
+fn show_parser_result(
+    state: &InventoryState,
+    report: &InventoryStatus,
+    extra: &Value,
+    fetched: bool,
+) -> Result<(), Diagnostic> {
+    if fetched {
+        let last = report.parser_runs.last();
+        let cloud = state.target.as_ref().map(|target| target.environment.cloud);
+        notice(&connections::ParserAccess::from_run(cloud, last).line)?;
+        if let Some(error) = last.and_then(|run| run.failure.as_ref()) {
+            warning(&error.message)?;
+        }
+    }
+    notice(&format!(
+        "Saved parsers: {}. Catalog: {}.",
+        report.parser_count, report.parser_catalog
+    ))?;
+    if extra["next_action"].is_string() {
+        notice("Some reviews are on hold. Restore the original files or review the new parsers.")?;
+    }
+    Ok(())
+}
+
+fn parser_read_action(
+    state: &InventoryState,
+    once: bool,
+) -> Result<Option<InventoryAction>, Diagnostic> {
+    let Some(target) = state.target.as_ref() else {
+        notice("Choose your sources first. Then return to Parser setup.")?;
+        return Ok(None);
+    };
+    let (mut max_pages, mut max_parsers, mut max_seconds) = (10, 1000, 300);
+    notice(&format!(
+        "Read parsers from {} for {}?",
+        network::api_base_url(target.environment.cloud),
+        crate::human(&target.environment.tenant)
+    ))?;
+    loop {
+        notice(&format!(
+            "Up to {max_pages} pages, {max_parsers} parsers, {max_seconds} seconds."
+        ))?;
+        match prompt("Read now? [yes / limits / no]")?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "yes" | "y" => break,
+            "limits" => {
+                max_pages = u32::try_from(number("Maximum catalog pages", 10)?).unwrap_or(0);
+                max_parsers = u32::try_from(number("Maximum parser details", 1000)?).unwrap_or(0);
+                max_seconds = number("Time limit in seconds", 300)?;
+                validate_parser_budgets(max_pages, max_parsers, max_seconds)?;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !confirm_parser_replacement(state)? {
+        return Ok(None);
+    }
+    Ok(Some(if once {
+        InventoryAction::FetchParsersOnce {
+            max_pages,
+            max_parsers,
+            max_seconds,
+        }
+    } else {
+        InventoryAction::FetchParsersWithSavedKey {
+            max_pages,
+            max_parsers,
+            max_seconds,
+        }
+    }))
+}
+
+fn parser_action(
+    state: &InventoryState,
+    choice: &str,
+) -> Result<Option<InventoryAction>, Diagnostic> {
+    match choice {
+        "saved" => parser_read_action(state, false),
+        "fetch" => {
+            if state.target.is_none() {
+                notice("Choose your sources first. Then return to Parser setup.")?;
+                return Ok(None);
+            }
+            notice("This reads parsers from Falcon. Enter only the path, never your secret.")?;
+            let credentials_file = loop {
+                match prompt("Key file path [guide / later]")?.as_str() {
+                    "guide" | "?" => parser_setup_guide()?,
+                    "" | "later" => return Ok(None),
+                    path => break path.to_owned(),
+                }
+            };
+            if !confirm_parser_replacement(state)? {
+                return Ok(None);
+            }
+            Ok(Some(InventoryAction::FetchParsers {
+                credentials_file,
+                max_pages: u32::try_from(number("Maximum catalog pages", 10)?)
+                    .map_err(|_| fail("Page budget is out of range."))?,
+                max_parsers: u32::try_from(number("Maximum parser details", 1000)?)
+                    .map_err(|_| fail("Parser budget is out of range."))?,
+                max_seconds: number("Time limit in seconds", 300)?,
+            }))
+        }
+        "import" => {
+            notice("Use all the original files. Enter catalog pages first, then parser files.")?;
+            let mut pages = vec![];
+            while pages.len() < 100 {
+                let result_file = prompt("Catalog page file [Enter when done]")?;
+                if result_file.is_empty() {
+                    break;
+                }
+                pages.push(ParserPageInput {
+                    result_file,
+                    offset: u32::try_from(number("Page offset", 0)?)
+                        .map_err(|_| fail("Offset is out of range."))?,
+                    limit: u32::try_from(number("Page limit", 100)?)
+                        .map_err(|_| fail("Limit is out of range."))?,
+                });
+            }
+            if pages.is_empty() {
+                notice("No pages selected. Nothing changed.")?;
+                return Ok(None);
+            }
+            let mut details = vec![];
+            while details.len() < 10_000 {
+                let parser_id = prompt("Parser ID [Enter when done]")?;
+                if parser_id.is_empty() {
+                    break;
+                }
+                details.push(ParserDetailInput {
+                    parser_id,
+                    result_file: prompt("File for this parser")?,
+                });
+            }
+            if !confirm_parser_replacement(state)? {
+                return Ok(None);
+            }
+            Ok(Some(InventoryAction::ImportParsers {
+                pages,
+                details,
+                retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn exclude_parser_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
+    for parser in &state.parsers {
+        notice(&format!(
+            "{}: {} SHA-256={}",
+            parser.id, parser.name, parser.snapshot.sha256
+        ))?;
+    }
+    let id = prompt("Unused parser ID")?;
+    let parser = state
+        .parsers
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| fail("Select a saved parser ID."))?;
+    Ok(InventoryAction::ExcludeParser {
+        parser_id: id,
+        parser_sha256: parser.snapshot.sha256.clone(),
+        reviewed_at: discovery::timestamp(),
+        reason: prompt("Why is this parser unused?")?,
+    })
+}
+
+fn query_budget(
+    request: &discovery::DiscoverRequest,
+    default: u32,
+) -> Result<Option<u32>, Diagnostic> {
+    discovery::check_source_count(request)?;
+    let minimum = discovery::expected_searches(request)
+        .ok_or_else(|| fail("Cannot determine the search minimum. Check the discovery selection."))?
+        .minimum_all_live;
+    let ceiling = discovery::MAX_QUERIES;
+    notice(&format!(
+        "If every source has events, you need at least {minimum} searches."
+    ))?;
+    if minimum > ceiling {
+        notice(&format!(
+            "The limit is {ceiling} searches. Choose fewer sources or fields."
+        ))?;
+        return Ok(None);
+    }
+    let label = if default < minimum {
+        format!("Search limit [{minimum} to {ceiling}, b to cancel]")
+    } else {
+        format!("Search limit [{default}, b to cancel]")
+    };
+    loop {
+        let answer = prompt(&label)?;
+        if matches!(answer.as_str(), "b" | "back") {
+            return Ok(None);
+        }
+        let selected = if answer.is_empty() {
+            default
+        } else {
+            match answer.parse::<u32>() {
+                Ok(value) => value,
+                Err(_) => {
+                    notice("Enter a whole number or b to cancel.")?;
+                    continue;
+                }
+            }
+        };
+        if (minimum..=ceiling).contains(&selected) {
+            return Ok(Some(selected));
+        }
+        notice(&format!(
+            "Choose a limit from {minimum} to {ceiling}, or b to cancel."
+        ))?;
+    }
+}
+
+fn confirm_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
+    if state.sources.is_empty() {
+        return Err(fail(
+            "No saved sources. Prepare a search, then import the results or choose Add a source.",
+        ));
+    }
+    let environment = confirm_environment(state)?;
+    let scope = choose_scope(state.discovery_mode)?;
     let expected_sources = if scope == TargetScope::FullEnvironment {
         state.sources.iter().map(|s| s.selectors.clone()).collect()
     } else {
-        for source in &state.sources {
-            notice(&format!("{}: {:?}", source.id, source.selectors))?;
-        }
-        let selected = csv(&prompt("Expected source IDs (comma separated)")?);
-        if selected
-            .iter()
-            .any(|id| !state.sources.iter().any(|s| &s.id == id))
-        {
-            return Err(fail(
-                "Select only source IDs from the saved scouting inventory.",
-            ));
-        }
+        let selected = source_selection(state, false)?;
         state
             .sources
             .iter()
@@ -7798,13 +8673,19 @@ fn confirm_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic>
     Ok(InventoryAction::ConfirmTarget {
         environment,
         scope,
-        context: prompt("Target context and intended use")?,
+        context: prompt("What will you use these sources for?")?,
         expected_sources,
     })
 }
 fn bind_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
     let source_id = source_choice(state)?;
-    let selection = prompt("Binding [parser / native / platform-internal]")?;
+    let selection =
+        match prompt("Source [1 Parser / 2 Native sensor / 3 Internal platform]")?.as_str() {
+            "1" | "parser" => "parser",
+            "2" | "native" => "native",
+            "3" | "platform-internal" => "platform-internal",
+            _ => return Err(fail("Choose 1, 2 or 3 for this source.")),
+        };
     let reviewed_at = discovery::timestamp();
     if selection == "native" || selection == "platform-internal" {
         return Ok(InventoryAction::ParserNotApplicable {
@@ -7817,9 +8698,6 @@ fn bind_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
             reviewed_at,
             evidence: prompt("Evidence this source does not use a tenant parser")?,
         });
-    }
-    if selection != "parser" {
-        return Err(fail("Expected parser, native or platform-internal."));
     }
     for parser in &state.parsers {
         notice(&format!(
@@ -7869,61 +8747,61 @@ fn bind_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
         semantic_groups: vec![],
     })
 }
-fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
+fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Diagnostic> {
     if state.discovery_mode == DiscoveryMode::Quick {
         notice(match state.quick_depth {
-            QuickDepth::SourcesOnly => {
-                "Quick sources-only checks source presence. It does not inventory fields or review parsers."
-            }
+            QuickDepth::SourcesOnly => "Quick checks for sources only.",
             QuickDepth::SourcesAndFields => {
-                "Quick sources + fields samples up to 20 population fields per source and reads up to 10 events of those fields for value shapes. Other fields and parser reviews remain pending."
+                "Quick checks up to 20 fields per source and samples up to 10 events.\nOther fields and parsers stay unchecked."
             }
         })?;
-        for source in state.sources.iter().filter(|s| s.expected) {
-            notice(&format!("{}: {:?}", source.id, source.selectors))?;
-        }
-        return Ok(InventoryAction::PrepareDiscovery {
-            start: prompt("Window start (absolute UTC RFC3339)")?,
-            end: prompt("Window end (absolute UTC RFC3339)")?,
-            source_ids: csv(&prompt(
-                "Confirmed source IDs (comma separated; blank selects confirmed sources)",
-            )?),
+        let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
+        let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
+        let source_ids = source_selection(state, true)?;
+        let max_seconds = number("Time limit in seconds", 120)?;
+        let request = state.discovery_request(
+            start.clone(),
+            end.clone(),
+            &source_ids,
+            vec![],
+            vec![],
+            vec![],
+            discovery::MAX_QUERIES,
+            max_seconds,
+        )?;
+        let Some(max_queries) = query_budget(
+            &request,
+            if state.quick_depth == QuickDepth::SourcesOnly {
+                10
+            } else {
+                40
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(InventoryAction::PrepareDiscovery {
+            start,
+            end,
+            source_ids,
             value_fields: vec![],
             kind_fields: vec![],
             population_fields: vec![],
-            max_queries: u32::try_from(number(
-                "Maximum queries",
-                if state.quick_depth == QuickDepth::SourcesOnly {
-                    10
-                } else {
-                    40
-                },
-            )?)
-            .map_err(|_| fail("Query budget is out of range."))?,
-            max_seconds: number("Maximum elapsed seconds", 120)?,
-        });
+            max_queries,
+            max_seconds,
+        }));
     }
-    warning(DISCOVERY_WARNING)?;
-    for source in state.sources.iter().filter(|s| s.expected) {
-        notice(&format!("{}: {:?}", source.id, source.selectors))?;
-    }
-    let source_ids = csv(&prompt(
-        "Source IDs (comma separated; blank selects confirmed expected sources)",
-    )?);
-    let start = prompt("Window start (absolute UTC RFC3339)")?;
-    let end = prompt("Window end (absolute UTC RFC3339)")?;
-    let max_queries = u32::try_from(number("Maximum queries", 30)?)
-        .map_err(|_| fail("Query budget is out of range."))?;
-    let max_seconds = number("Maximum elapsed seconds", 300)?;
-    let value_fields = csv(&prompt(
-        "Value fields to measure (comma separated; blank means not requested)",
-    )?);
+    warning("Full can take a while and use many agent tokens. Check your limits.")?;
+    let source_ids = source_selection(state, true)?;
+    let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
+    let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
+    let max_seconds = number("Time limit in seconds", 300)?;
+    notice("Separate field names with commas.")?;
+    let value_fields = csv(&prompt("Values to check [field names, Enter to skip]")?);
     let kind_fields = csv(&prompt(
-        "Additional record-kind fields (comma separated; blank uses built-in candidates)",
+        "Fields that identify event types [Enter for defaults]",
     )?);
-    let selected_fields = csv(&prompt(
-        "Population field batch (comma separated; blank measures the default field set)",
-    )?);
+    let selected_fields = csv(&prompt("Fields to count [Enter for defaults]")?);
     let population_fields = if selected_fields.is_empty() {
         vec![]
     } else {
@@ -7937,7 +8815,20 @@ fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
             })
             .collect()
     };
-    Ok(InventoryAction::PrepareDiscovery {
+    let request = state.discovery_request(
+        start.clone(),
+        end.clone(),
+        &source_ids,
+        value_fields.clone(),
+        kind_fields.clone(),
+        population_fields.clone(),
+        discovery::MAX_QUERIES,
+        max_seconds,
+    )?;
+    let Some(max_queries) = query_budget(&request, 30)? else {
+        return Ok(None);
+    };
+    Ok(Some(InventoryAction::PrepareDiscovery {
         start,
         end,
         source_ids,
@@ -7946,72 +8837,27 @@ fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
         population_fields,
         max_queries,
         max_seconds,
-    })
+    }))
 }
-fn discovery_mode_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
-    notice(
-        "Full discovery examines source fields and parser inventory. Quick discovery limits work to selected sources, a finite window and chosen depth; incomplete coverage stays visible.",
-    )?;
-    let mode = match prompt("Discovery mode [full / quick]")?.as_str() {
-        "full" => DiscoveryMode::Full,
-        "quick" => DiscoveryMode::Quick,
-        _ => return Err(fail("Expected full or quick.")),
+fn manual_refresh_action() -> Result<Option<InventoryAction>, Diagnostic> {
+    notice("Your provider must stop each search within 1 to 600 seconds.")?;
+    let Some(host_evidence_file) = evidence_path()? else {
+        return Ok(None);
     };
-    let quick_depth = if mode == DiscoveryMode::Quick {
-        match prompt("Quick depth [sources-only / sources-and-fields]")?.as_str() {
-            "sources-only" => QuickDepth::SourcesOnly,
-            "sources-and-fields" => QuickDepth::SourcesAndFields,
-            _ => return Err(fail("Expected sources-only or sources-and-fields.")),
-        }
-    } else {
-        state.quick_depth
-    };
-    Ok(InventoryAction::SetDiscoveryMode { mode, quick_depth })
-}
-
-fn manual_refresh_action() -> Result<InventoryAction, Diagnostic> {
-    warning(
-        "Manual refresh needs an exact confirmed target and reviewed protected evidence that this host session enforces a finite search lifetime of 1..600 seconds. A client wait timeout is insufficient. This prepares the existing workflow; it does not execute a search.",
-    )?;
-    Ok(InventoryAction::PrepareRefresh {
+    Ok(Some(InventoryAction::PrepareRefresh {
         session_id: prompt("Exact host session ID")?,
-        host_evidence_file: prompt("Protected host capability evidence file")?,
+        host_evidence_file,
         automatic: false,
-    })
+    }))
 }
 
-fn refresh_action(report: &InventoryStatus) -> Result<Option<InventoryAction>, Diagnostic> {
-    let due = report.refresh_reminder.as_ref().filter(|r| r.due);
-    let label = if due.is_some() {
-        "Refresh [run / later (Remind me in 30 days) / back]"
-    } else {
-        "Refresh [run / back]"
-    };
-    match prompt(label)?.as_str() {
-        "run" => manual_refresh_action().map(Some),
-        "later" => due
-            .map(|reminder| {
-                Some(InventoryAction::AcknowledgeRefreshReminder {
-                    cycle_sha256: reminder.cycle_sha256.clone(),
-                    defer: true,
-                })
-            })
-            .ok_or_else(|| fail("No refresh reminder is due.")),
-        "" | "back" => Ok(None),
-        _ => Err(fail("Select one displayed refresh action.")),
-    }
-}
-
-fn settings_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
-    match prompt("Settings [lookback / pending / manual-refresh / discovery-mode]")?.as_str() {
-        "automatic" => Err(fail(
-            "Automatic inventory refresh is unavailable. Use manual-refresh.",
-        )),
+fn settings_action(state: &InventoryState, selection: &str) -> Result<InventoryAction, Diagnostic> {
+    match selection {
         "lookback" => {
             notice(
-                "Lookback changes only the shallow census. Source and field discovery windows remain limited to seven days.",
+                "This changes the first search only. Source and field checks still cover up to 7 days.",
             )?;
-            let lookback = match prompt("Refresh lookback [24h / 7d / 14d / 30d]")?.as_str() {
+            let lookback = match prompt("Refresh time range [24h / 7d / 14d / 30d]")?.as_str() {
                 "24h" => RefreshLookback::Day,
                 "7d" => RefreshLookback::Week,
                 "14d" => RefreshLookback::Fortnight,
@@ -8023,7 +8869,6 @@ fn settings_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
                 lookback,
             })
         }
-        "manual-refresh" => manual_refresh_action(),
         "pending" => {
             let pending: Vec<_> = state
                 .pending_inventory
@@ -8035,10 +8880,10 @@ fn settings_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
             }
             for work in &pending {
                 notice(&format!(
-                    "{} revision {}: {:?}; fields={:?}; source types={:?}; deferred={}",
+                    "{} revision {}  {}\nFields: {:?}  Source types: {:?}  Deferred: {}",
                     work.id,
                     work.revision,
-                    work.source,
+                    source_label(&work.source),
                     work.fields,
                     work.source_types,
                     work.deferred
@@ -8058,24 +8903,23 @@ fn settings_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
                     revision: w.revision,
                 })
                 .collect();
-            match prompt("Pending work [review / later / exclude]")?.as_str() {
-                "review" => {
-                    notice(
-                        "Confirm the intended selectors and use bounded discovery. Acknowledgement does not complete inventory.",
-                    )?;
+            match prompt("Pending work [1 Review / 2 Later / 3 Exclude]")?.as_str() {
+                "1" | "review" => {
+                    notice("Check your sources and set search limits. This work is still open.")?;
                     Ok(InventoryAction::AcknowledgeInventoryWork { work, defer: false })
                 }
-                "later" => Ok(InventoryAction::AcknowledgeInventoryWork { work, defer: true }),
-                "exclude" => Ok(InventoryAction::ExcludeInventoryWork {
+                "2" | "later" => {
+                    Ok(InventoryAction::AcknowledgeInventoryWork { work, defer: true })
+                }
+                "3" | "exclude" => Ok(InventoryAction::ExcludeInventoryWork {
                     work,
                     reason: prompt("Explicit exclusion reason")?,
                     reviewed_at: discovery::timestamp(),
                 }),
-                _ => Err(fail("Expected review, later or exclude.")),
+                _ => Err(fail("Choose 1, 2 or 3.")),
             }
         }
-        "discovery-mode" => discovery_mode_action(state),
-        _ => Err(fail("Select one displayed Settings action.")),
+        _ => unreachable!(),
     }
 }
 
@@ -8086,11 +8930,9 @@ fn capability_action(state: &InventoryState) -> Result<Option<InventoryAction>, 
             "Activate the field pack before optional function checks.",
         ));
     }
-    notice(
-        "Optional function checks use a separate finite allowance. The activated field pack remains available. Checks run only when you relay a reserved case through your authorized host; this menu makes no MCP calls.",
-    )?;
-    let choice = prompt("Function checks [prepare / dispatch / submit / pause / resume / later]")?;
-    if choice.is_empty() || choice == "later" {
+    notice("These checks have their own limits. Only your approved host runs them.")?;
+    let choice = prompt("Checks [prepare / dispatch / submit / pause / resume / later]")?;
+    if matches!(choice.as_str(), "" | "later" | "q" | "quit") {
         return Ok(None);
     }
     let case = |value: &str| {
@@ -8115,15 +8957,16 @@ fn capability_action(state: &InventoryState) -> Result<Option<InventoryAction>, 
         for case in &case_ids {
             notice(&format!("{:?}: {}", case, case.query()))?;
         }
+        let Some(host_evidence_file) = evidence_path()? else {
+            return Ok(None);
+        };
         return Ok(Some(InventoryAction::PrepareCapabilities {
             execution_context_id: prompt(
                 "Current caller-attested authorization-context ID (same CID alone is insufficient)",
             )?,
             session_id: prompt("Verified host session ID")?,
             case_ids,
-            host_evidence_file: prompt(
-                "Protected provider-enforced search-lifetime evidence file",
-            )?,
+            host_evidence_file,
             max_queries: u32::try_from(number(
                 "Maximum total attempts including failures/retries",
                 8,
@@ -8156,7 +8999,7 @@ fn capability_action(state: &InventoryState) -> Result<Option<InventoryAction>, 
                 execution_context_id,
                 result_file: (!result.is_empty()).then_some(result),
                 settlement_file: prompt("Protected exact-attempt termination settlement file")?,
-                retrieved_at: prompt("Actual result retrieval time (RFC3339 UTC)")?,
+                retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
             }
         }
         "pause" => InventoryAction::PauseCapabilities { run_id },
@@ -8199,19 +9042,20 @@ fn interactive(
     };
     let notifications = state.inventory_notifications();
     if !notifications.is_empty() {
-        warning(
-            "New inventory work is available. Inventory it now or keep it in Settings * for later.",
-        )?;
+        warning("New sources or fields found. Review now or later in Settings *.")?;
         for entry in &notifications {
             notice(&format!(
-                "{}: {:?}; fields={:?}; source types={:?}",
-                entry.id, entry.source, entry.fields, entry.source_types
+                "{}  {}\nFields: {:?}  Source types: {:?}",
+                entry.id,
+                source_label(&entry.source),
+                entry.fields,
+                entry.source_types
             ))?;
         }
-        let defer = match prompt("New inventory work [review / later]")?.as_str() {
-            "review" => false,
-            "" | "later" => true,
-            _ => return Err(fail("Expected review or later; pending work is unchanged.")),
+        let defer = match prompt("New work [1 Review / 2 Later]")?.as_str() {
+            "1" | "review" => false,
+            "" | "2" | "later" => true,
+            _ => return Err(fail("Choose 1 or 2. Your work is unchanged.")),
         };
         let work = notifications
             .iter()
@@ -8226,95 +9070,180 @@ fn interactive(
         )?;
         state = load(path)?;
     }
-    render(&report)?;
-    let choice = prompt(&format!(
-        "Action [refresh{} / scout / confirm / review / parsers / bind / discover / pause / resume / poll / reconcile{} / settings{} / request / status]",
-        if report.refresh_reminder.as_ref().is_some_and(|r| r.due) {
-            " (due)"
-        } else {
-            ""
-        },
-        if report.active_pack.is_some() {
-            " / capabilities (optional)"
-        } else {
-            ""
-        },
-        if report.settings_attention { "*" } else { "" }
-    ))?;
-    if choice.is_empty() || choice == "status" {
-        acknowledge_reminder(pending_reminder.take())?;
-        return Ok(0);
-    }
-    let action = match choice.as_str() {
-        "capabilities" | "capabilities (optional)" => match capability_action(&state)? {
-            Some(action) => action,
-            None => {
-                acknowledge_reminder(pending_reminder.take())?;
-                return Ok(0);
+    let choice = inventory_menu(&state, &report)?;
+    let action = match choice {
+        "quit" | "status" | "progress" => {
+            if choice == "progress" {
+                show_progress(&report)?;
             }
-        },
-        "refresh" | "refresh (due)" => match refresh_action(&report)? {
-            Some(action) => action,
-            None => {
-                acknowledge_reminder(pending_reminder.take())?;
-                return Ok(0);
+            if choice == "status" {
+                render(&report)?;
             }
+            acknowledge_reminder(pending_reminder.take())?;
+            return Ok(0);
+        }
+        "full" | "sources-only" | "sources-and-fields" => InventoryAction::SetDiscoveryMode {
+            mode: if choice == "full" {
+                DiscoveryMode::Full
+            } else {
+                DiscoveryMode::Quick
+            },
+            quick_depth: match choice {
+                "sources-only" => QuickDepth::SourcesOnly,
+                "sources-and-fields" => QuickDepth::SourcesAndFields,
+                _ => state.quick_depth,
+            },
         },
-        "settings" | "settings*" => settings_action(&state)?,
-        "scout" => {
-            let cloud = match prompt("Falcon cloud [us1/us2/eu1]")?.as_str() {
-                "us1" => cqlmatic::contracts::Cloud::Us1,
-                "us2" => cqlmatic::contracts::Cloud::Us2,
-                "eu1" => cqlmatic::contracts::Cloud::Eu1,
-                _ => return Err(fail("Expected us1, us2 or eu1.")),
+        "setup-key" => {
+            setup_parser_key(path, &state)?;
+            return Ok(0);
+        }
+        "guide" => {
+            inventory_guide()?;
+            acknowledge_reminder(pending_reminder.take())?;
+            return Ok(0);
+        }
+        "probe-guide" => {
+            notice(
+                "Run each approved search once. Save the whole result.\nIf the result is missing, check what ran before trying again.\nhttps://docs.cqlmatic.dev/inventory/#start-and-resume",
+            )?;
+            acknowledge_reminder(pending_reminder.take())?;
+            return Ok(0);
+        }
+        "reserve" | "answer" => {
+            notice(
+                "This may reserve the next search. Run it only once, with permission.\nSave the full result. If it goes missing, check what ran before trying again.",
+            )?;
+            let index = prompt("Run number [Enter for latest]")?;
+            let run_index = if index.is_empty() {
+                None
+            } else {
+                Some(
+                    index
+                        .parse()
+                        .map_err(|_| fail("Expected a discovery run index."))?,
+                )
             };
-            let tenant = prompt("Falcon CID")?;
+            let index = discovery_run_index(&state, run_index)?;
+            let run = &state.discovery_runs[index];
+            if let Some(target) = &state.target {
+                notice(&format!(
+                    "Run {index}   CID {}   {:?}\nView: {}\nFrom {} to {}\nLimit: {} searches and {} seconds\nSources: {}",
+                    target.environment.tenant,
+                    target.environment.cloud,
+                    crate::human(&target.environment.view),
+                    run.start,
+                    run.end,
+                    run.max_queries,
+                    run.max_seconds,
+                    run.source_ids.join(", ")
+                ))?;
+            }
+            let answer = if choice == "answer" {
+                Some(DiscoveryAnswer {
+                    probe_id: prompt("Exact issued probe ID")?,
+                    result_file: prompt("Whole saved result file")?,
+                })
+            } else {
+                None
+            };
+            if prompt("Do you have permission for this target, time and limit? [yes/no]")? != "yes"
+            {
+                return Err(fail(
+                    "Permission needed. No search reserved or result sent.",
+                ));
+            }
+            acknowledge_reminder(pending_reminder.take())?;
+            let reply = next_probe(path, Some(index), answer, false)?;
+            output(&reply)?;
+            return Ok(batch_exit_code(&reply));
+        }
+        "import-scout" => InventoryAction::ImportScout {
+            result_file: prompt("File with the full search result")?,
+            arguments: None,
+            retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
+        },
+        "expected" => expected_action(&state)?,
+        "exclude-parser" | "exclude" => exclude_parser_action(&state)?,
+        "capabilities" => match capability_action(&state)? {
+            Some(action) => action,
+            None => {
+                acknowledge_reminder(pending_reminder.take())?;
+                return Ok(0);
+            }
+        },
+        "later" => InventoryAction::AcknowledgeRefreshReminder {
+            cycle_sha256: report
+                .refresh_reminder
+                .as_ref()
+                .filter(|r| r.due)
+                .ok_or_else(|| fail("No refresh reminder is due."))?
+                .cycle_sha256
+                .clone(),
+            defer: true,
+        },
+        "run" | "manual-refresh" => match manual_refresh_action()? {
+            Some(action) => action,
+            None => {
+                acknowledge_reminder(pending_reminder.take())?;
+                return Ok(0);
+            }
+        },
+        "pending" | "lookback" => settings_action(&state, choice)?,
+        "scout" => {
+            let cloud = match prompt("Falcon cloud [1 US-1 / 2 US-2 / 3 EU-1]")?.as_str() {
+                "1" | "us1" => cqlmatic::contracts::Cloud::Us1,
+                "2" | "us2" => cqlmatic::contracts::Cloud::Us2,
+                "3" | "eu1" => cqlmatic::contracts::Cloud::Eu1,
+                _ => return Err(fail("Choose 1, 2 or 3 for your Falcon cloud.")),
+            };
+            let tenant = prompt("Falcon CID (32 hex digits, optional -XX)")?;
+            environment::validate_tenant(&tenant)?;
             let view = if state.discovery_mode == DiscoveryMode::Quick {
-                notice(
-                    "The chosen view limits visibility and scan scope. Search-all widens the census and requires authorization for that target.",
-                )?;
-                match prompt("Quick search target [chosen-view / search-all; required]")?.as_str() {
-                    "chosen-view" => {
-                        let view = prompt("Exact searchable view (required)")?;
-                        if view.trim().is_empty() {
+                match prompt("Search [1 One view / 2 All sources (search-all)]")?.as_str() {
+                    "1" | "chosen-view" => {
+                        let view = prompt("View name")?;
+                        if view.is_empty() || view == "search-all" {
                             return Err(fail(
-                                "Quick scouting requires an explicit searchable view.",
+                                "Enter one view name. To search all sources, choose 2.",
                             ));
                         }
                         view
                     }
-                    "search-all" => "search-all".into(),
-                    _ => return Err(fail("Expected chosen-view or search-all.")),
+                    "2" | "search-all" => "search-all".into(),
+                    _ => return Err(fail("Choose 1 for one view or 2 for all sources.")),
                 }
             } else {
-                let view = prompt("Searchable view [search-all]")?;
+                notice("Full searches all sources, even if you save a narrower view.")?;
+                let view = prompt("View for later searches [search-all]")?;
                 if view.is_empty() {
                     "search-all".into()
                 } else {
                     view
                 }
             };
-            let start = prompt("Window start (absolute UTC RFC3339)")?;
-            let end = prompt("Window end (absolute UTC RFC3339)")?;
-            let max_seconds = if state.discovery_mode == DiscoveryMode::Quick {
-                notice(
-                    "This prepares one census query. Obtain authorization for this exact target/window and configure the MCP host to enforce the finite budget before relaying it; CQLmatic does not enforce host elapsed time.",
-                )?;
-                Some(
-                    prompt("MCP host time budget seconds (required, 1..600)")?
-                        .parse()
-                        .map_err(|_| {
-                            fail("Supply an explicit integer host budget of 1..600 seconds.")
-                        })?,
-                )
-            } else {
-                None
-            };
+            let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
+            let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
+            let seconds: u64 = prompt("Host time limit in seconds [1 to 600]")?
+                .parse()
+                .ok()
+                .filter(|n| (1..=600).contains(n))
+                .ok_or_else(|| fail("Enter a time limit from 1 to 600 seconds."))?;
+            if state.discovery_mode == DiscoveryMode::Full {
+                notice(&format!(
+                    "Search: search-all   Saved view: {}\nFrom {} to {}\nLimit: 1 search, {seconds} seconds",
+                    crate::human(&view),
+                    crate::human(&start),
+                    crate::human(&end)
+                ))?;
+                if prompt("Do you have permission for this search-all request? [yes/no]")? != "yes"
+                {
+                    return Err(fail("No search prepared. Choose Quick to search one view."));
+                }
+            }
             let rerun = !state.scouting.is_empty()
-                && match prompt(
-                    "If this exact census is already saved, capture it again [no / yes]",
-                )?
-                .as_str()
+                && match prompt("Repeat this search if results are already saved? [no/yes]")?
+                    .as_str()
                 {
                     "" | "no" => false,
                     "yes" => true,
@@ -8328,7 +9257,7 @@ fn interactive(
                 },
                 start,
                 end,
-                max_seconds,
+                max_seconds: Some(seconds),
                 rerun,
             }
         }
@@ -8341,26 +9270,26 @@ fn interactive(
         "confirm" => confirm_action(&state)?,
         "review" => InventoryAction::ReviewSource {
             source_id: source_choice(&state)?,
-            purpose: prompt("Source purpose (explicit review; uncertainty should remain visible)")?,
-            data_model: prompt("Data model interpretation")?,
+            purpose: prompt("What is this source for? Note any doubts")?,
+            data_model: prompt("What does the data mean?")?,
             reviewed_at: discovery::timestamp(),
-            evidence: prompt("Evidence/provenance supporting this interpretation")?,
+            evidence: prompt("What supports this view?")?,
         },
-        "parsers" => {
-            notice(
-                "Native parser inventory uses NGSIEM Parsers: READ. Supply a protected API credential file. Credentials remain in memory and are never saved in workflow state. Saved native API responses can also be imported offline with import-parsers.",
-            )?;
-            InventoryAction::FetchParsers {
-                credentials_file: prompt("Protected credential file path")?,
-                max_pages: u32::try_from(number("Maximum catalog pages", 10)?)
-                    .map_err(|_| fail("Page budget is out of range."))?,
-                max_parsers: u32::try_from(number("Maximum parser details", 1000)?)
-                    .map_err(|_| fail("Parser budget is out of range."))?,
-                max_seconds: number("Maximum elapsed seconds", 300)?,
+        "saved" | "fetch" | "import" => match parser_action(&state, choice)? {
+            Some(action) => action,
+            None => {
+                acknowledge_reminder(pending_reminder.take())?;
+                return Ok(0);
             }
-        }
+        },
         "bind" => bind_action(&state)?,
-        "discover" => discover_action(&state)?,
+        "discover" => match discover_action(&state)? {
+            Some(action) => action,
+            None => {
+                acknowledge_reminder(pending_reminder.take())?;
+                return Ok(0);
+            }
+        },
         "reconcile" => InventoryAction::Reconcile {
             reviewed_at: discovery::timestamp(),
         },
@@ -8378,9 +9307,83 @@ fn interactive(
         acknowledge_reminder(pending_reminder.take())?;
     }
     let (report, extra) = apply_and_store(path, action)?;
-    render(&report)?;
-    if !extra.is_null() {
-        output(&extra)?;
+    match choice {
+        "later" => notice("Reminder delayed by 30 days.")?,
+        "lookback" => notice("Refresh time range saved.")?,
+        "pending" => notice("Choice saved.")?,
+        "reconcile" => {
+            notice("Review saved.")?;
+            show_progress(&report)?;
+        }
+        "full" => notice(
+            "Full saved. No search ran.\nChoose Parser setup to add a key or use saved files.",
+        )?,
+        "sources-only" => notice("Quick saved. Sources only. No search ran.")?,
+        "sources-and-fields" => notice("Quick saved. Sources and fields. No search ran.")?,
+        "import-scout" => {
+            if report.sources.is_empty() {
+                notice("No sources found. Choose Add a source if you know its name.")?;
+            } else {
+                notice("Results saved. Next, choose your sources.")?;
+            }
+            if report
+                .completion_detail
+                .as_ref()
+                .and_then(|d| d.latest_census.as_ref())
+                .is_some_and(|c| c.at_row_ceiling)
+            {
+                warning("The search hit its row limit. Some sources may be missing.")?;
+            }
+        }
+        "saved" | "fetch" | "import" => {
+            show_parser_result(&state, &report, &extra, choice != "import")?
+        }
+        "scout" if extra["retained"] == true => {
+            notice("This result is already saved. No new search is needed.")?
+        }
+        "scout" => {
+            notice(
+                "No search ran. Get permission for this target, time and limit.\nHave your agent run falcon_search_ngsiem once with these exact inputs.",
+            )?;
+            output(&extra["arguments"])?;
+            notice(&format!(
+                "Limit: 1 search, {} seconds. Your host must enforce it.\nSave the whole response. Then choose Import search results.",
+                extra["search_budget"]["max_seconds"]
+            ))?;
+        }
+        "discover"
+            if extra["relay"]["status"] == "needs-probes"
+                && extra["relay"]["probes"]
+                    .as_array()
+                    .is_some_and(|p| !p.is_empty())
+                && extra["relay"]["diagnostics"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty) =>
+        {
+            notice(&format!(
+                "Run {} ready. No search ran.\nNext, choose More options > Discovery > Run a check with your agent.",
+                extra["run_index"]
+            ))?;
+        }
+        "request" => {
+            render(&report)?;
+            if !extra.is_null() {
+                output(&extra)?;
+            }
+            return Ok(batch_exit_code(&extra));
+        }
+        _ if extra.is_null() => notice("Saved.")?,
+        _ => {
+            output(&extra)?;
+            return Ok(batch_exit_code(&extra));
+        }
+    }
+    if let Some(notices) = extra["notices"].as_array() {
+        for item in notices {
+            if let Some(message) = item["message"].as_str() {
+                notice(&crate::human(message))?;
+            }
+        }
     }
     Ok(batch_exit_code(&extra))
 }

@@ -225,7 +225,7 @@ pub(crate) fn private_input_exists(path: &Path) -> Result<bool, Diagnostic> {
         )),
     }
 }
-fn load_state(path: &Path) -> Result<SetupState, Diagnostic> {
+pub(crate) fn load_state(path: &Path) -> Result<SetupState, Diagnostic> {
     if !private_input_exists(path)? {
         return Ok(SetupState::default());
     }
@@ -2101,6 +2101,7 @@ fn perform(
             if let Some(s) = &state.selection
                 && s.client.needs_executable()
                 && !s.host_managed()
+                && !matches!(s.registration, RegistrationMode::ApiClient { .. })
                 && !state.clients.iter().any(|c| c.client == s.client)
             {
                 state.record_tool_availability_before_suspending();
@@ -2127,6 +2128,16 @@ fn perform(
             Ok(())
         }
         SetupAction::Preview { operation } => {
+            if state
+                .selection
+                .as_ref()
+                .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }))
+            {
+                return Err(err(
+                    "SETUP_ADVANCED_PENDING",
+                    "Configure and sign in through the approved service plugin, then choose host-managed with the same client, cloud and server name. No native preview is available for pending API-client mode.",
+                ));
+            }
             if state.selection.as_ref().is_some_and(|s| s.host_managed()) {
                 return Err(err(
                     "SETUP_HOST_MANAGED",
@@ -2458,6 +2469,16 @@ fn perform(
             Ok(())
         }
         SetupAction::ConfirmAuthentication {} => {
+            if state
+                .selection
+                .as_ref()
+                .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }))
+            {
+                return Err(err(
+                    "SETUP_ADVANCED_PENDING",
+                    "Configure and sign in through the approved service plugin, then select host-managed with the same client, cloud and server name before importing discovery. API-client mode has no native sign-in confirmation.",
+                ));
+            }
             if state.selection.as_ref().is_some_and(|s| s.host_managed()) {
                 return Err(err(
                     "SETUP_HOST_MANAGED",
@@ -2478,6 +2499,16 @@ fn perform(
             Ok(())
         }
         SetupAction::ImportDiscovery { file } => {
+            if state
+                .selection
+                .as_ref()
+                .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }))
+            {
+                return Err(err(
+                    "SETUP_ADVANCED_PENDING",
+                    "Configure and sign in through the approved service plugin, then select host-managed with the same client, cloud and server name before importing discovery. No report was read.",
+                ));
+            }
             if state.selection.as_ref().is_some_and(|s| !s.host_managed())
                 && (!state.configured || state.phase == SetupPhase::CommandPending)
             {
@@ -2579,6 +2610,40 @@ fn perform(
         }
     }
 }
+fn format_plan_preview(plan: &SetupPlan) -> String {
+    let mut text = String::from("\nReview local changes:\n");
+    for change in &plan.changes {
+        text.push_str(&format!("- {change}\n"));
+    }
+    for command in &plan.commands {
+        text.push_str(&format!(
+            "- Command executable: {}\n  Exact argv JSON: {}\n",
+            command.program,
+            serde_json::to_string(&command.args).unwrap_or_default()
+        ));
+    }
+    if let Some(hash) = &plan.config_write_sha256 {
+        text.push_str(&format!("- Copilot config write SHA256: {hash}\n"));
+    }
+    text.push_str(&format!(
+        "Confirmation SHA256: {}\n",
+        plan.confirmation_sha256
+    ));
+    text
+}
+fn emit_diagnostics(diagnostics: &[Diagnostic]) -> Result<(), Diagnostic> {
+    for diagnostic in diagnostics {
+        let message = format!("{}: {}", diagnostic.code, diagnostic.message);
+        if diagnostic.severity == cqlmatic::contracts::Severity::Warning {
+            crate::terminal::warning_stdout(&message)
+                .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup warning."))?;
+        } else {
+            writeln!(io::stdout().lock(), "{}", crate::human(&message))
+                .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup diagnostic."))?;
+        }
+    }
+    Ok(())
+}
 fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
     let code = if result.state.phase == SetupPhase::ToolDiscoveryVerified {
         0
@@ -2598,24 +2663,7 @@ fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
             text.push('\n');
         }
         if let Some(plan) = &result.state.plan {
-            text.push_str("\nReview local changes:\n");
-            for change in &plan.changes {
-                text.push_str(&format!("- {change}\n"));
-            }
-            for command in &plan.commands {
-                text.push_str(&format!(
-                    "- Command executable: {}\n  Exact argv JSON: {}\n",
-                    command.program,
-                    serde_json::to_string(&command.args).unwrap_or_default()
-                ));
-            }
-            if let Some(hash) = &plan.config_write_sha256 {
-                text.push_str(&format!("- Copilot config write SHA256: {hash}\n"));
-            }
-            text.push_str(&format!(
-                "Confirmation SHA256: {}\n",
-                plan.confirmation_sha256
-            ));
+            text.push_str(&format_plan_preview(plan));
         }
         for action in &result.next_actions {
             text.push_str(&format!("- {action}\n"));
@@ -2628,18 +2676,369 @@ fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
     writeln!(io::stdout().lock(), "{text}")
         .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup result."))?;
     if !json {
-        for diagnostic in &result.diagnostics {
-            let message = format!("{}: {}", diagnostic.code, diagnostic.message);
-            if diagnostic.severity == cqlmatic::contracts::Severity::Warning {
-                crate::terminal::warning_stdout(&message)
-                    .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup warning."))?;
+        emit_diagnostics(&result.diagnostics)?;
+    }
+    Ok(code)
+}
+fn cloud_label(cloud: Cloud) -> &'static str {
+    match cloud {
+        Cloud::Us1 => "US-1",
+        Cloud::Us2 => "US-2",
+        Cloud::Eu1 => "EU-1",
+    }
+}
+fn short_skill_command(client: ClientKind) -> &'static str {
+    match client {
+        ClientKind::Codex => "cqlmatic skill install --client codex",
+        ClientKind::VsCode => "cqlmatic skill install --client vs-code",
+        ClientKind::ClaudeCode => "cqlmatic skill install --client claude-code",
+        ClientKind::CopilotCli => "cqlmatic skill install --client copilot-cli",
+        ClientKind::CopilotApp => "cqlmatic skill install --client copilot-app",
+        ClientKind::CopilotVscode => "cqlmatic skill install --client copilot-vscode",
+        ClientKind::External => "cqlmatic skill install --dir <skill-dir>",
+    }
+}
+fn phase_heading(state: &SetupState) -> &'static str {
+    match state.phase {
+        SetupPhase::New => "Not started",
+        SetupPhase::InstallationRequired => "Install client",
+        SetupPhase::CommandPending => "Pending command",
+        SetupPhase::AdvancedPending => "Service setup pending",
+        SetupPhase::ReviewRequired => "Review plan",
+        SetupPhase::AuthenticationRequired => "Sign in required",
+        SetupPhase::Authenticated => "Verify search tool",
+        SetupPhase::ToolDiscoveryVerified => "Verified",
+        SetupPhase::Cancelled => "Paused",
+        SetupPhase::Selected => {
+            if state.selection.as_ref().is_some_and(|s| s.host_managed()) {
+                "Ready for host report"
+            } else if state.recovery_origin.is_some() {
+                "Recovery review"
+            } else if state.plan.is_some() {
+                "Review plan"
             } else {
-                writeln!(io::stdout().lock(), "{}", crate::human(&message))
-                    .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup diagnostic."))?;
+                "Ready to configure"
             }
         }
     }
-    Ok(code)
+}
+fn selection_summary(selection: &Selection) -> String {
+    let host = selection
+        .host_id
+        .as_deref()
+        .unwrap_or(selection.client.label());
+    let mode = match selection.registration {
+        RegistrationMode::Cimd { .. } => "CIMD",
+        RegistrationMode::Manual { .. } => "manual",
+        RegistrationMode::HostManaged {} => "host-managed",
+        RegistrationMode::ApiClient { .. } => "api-client",
+    };
+    format!(
+        "{host} / {} / {}, {mode}",
+        cloud_label(selection.cloud),
+        selection.server_name
+    )
+}
+fn detected_clients_summary(clients: &[ClientObservation]) -> String {
+    clients
+        .iter()
+        .map(|client| format!("{} ({})", client.client.label(), client.version))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn interactive_phase_hint(state: &SetupState) -> String {
+    let selected = state.selection.as_ref();
+    match state.phase {
+        SetupPhase::New => "Choose how to get started.".into(),
+        SetupPhase::InstallationRequired => {
+            if let Some(s) = selected
+                && let Some(url) = s.client.install_url()
+            {
+                format!(
+                    "Install {} from {url}, then detect it here. No installer runs automatically.",
+                    s.client.label()
+                )
+            } else {
+                "Install the selected client, then detect it here. No installer runs automatically."
+                    .into()
+            }
+        }
+        SetupPhase::CommandPending => {
+            "The last native command stopped or failed and may have changed client config.\nInspect the client first, then acknowledge the pending SHA256 above."
+                .into()
+        }
+        SetupPhase::AdvancedPending => {
+            "Configure and sign in through your client's approved service plugin UI,\nthen choose host-managed with the same client, cloud, and server name."
+                .into()
+        }
+        SetupPhase::Selected | SetupPhase::ReviewRequired | SetupPhase::Cancelled => {
+            if selected.is_none() {
+                "Next: choose your agent and Falcon cloud (us1, us2, or eu1).".into()
+            } else if let Some(s) = selected.filter(|s| s.host_managed()) {
+                if s.client.is_native() {
+                    format!(
+                        "Uses the server already configured in {} without changing it.\nSign in there, save a v1 HostToolDiscovery report, and import it.",
+                        s.client.label()
+                    )
+                } else {
+                    format!(
+                        "Configure '{}' at {} in {}.\nSign in there, save a v1 HostToolDiscovery report, and import it.",
+                        s.server_name,
+                        s.cloud.endpoint(),
+                        s.host_id.as_deref().unwrap_or(s.client.label())
+                    )
+                }
+            } else if state.recovery_origin.is_some() {
+                if state.plan.is_some() {
+                    "Review the recovery plan above, then apply with its confirmation SHA256."
+                        .into()
+                } else {
+                    "Preview CIMD recovery to review a fresh Codex login without re-adding.".into()
+                }
+            } else if state.plan.is_some() {
+                "Review the exact changes and command above before applying.".into()
+            } else if state.configured {
+                "Sign in through your agent, then import its saved report."
+                    .into()
+            } else {
+                "Next: preview the exact configuration changes before anything is written.".into()
+            }
+        }
+        SetupPhase::AuthenticationRequired => {
+            if state.plan.is_some() {
+                "Review the login plan above, then apply with its confirmation SHA256.".into()
+            } else {
+                "Sign in and consent in your client, then import a saved host report.\nConfiguration alone does not prove sign-in."
+                    .into()
+            }
+        }
+        SetupPhase::Authenticated => {
+            "Sign-in was recorded, but falcon_search_ngsiem is not verified yet.\nCheck roles, enabled tools, and consent in your client, then re-import."
+                .into()
+        }
+        SetupPhase::ToolDiscoveryVerified => {
+            let skill = selected
+                .map(|s| format!(" Install skill: {}", short_skill_command(s.client)))
+                .unwrap_or_default();
+            format!(
+                "Search tool verified.{skill}\nNext: open full agent handoff (h) to paste into your agent, or quit (q)."
+            )
+        }
+    }
+}
+fn interactive_menu_items(
+    state: &SetupState,
+    has_handoff: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let advanced_pending = state
+        .selection
+        .as_ref()
+        .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }));
+    if advanced_pending {
+        return vec![(
+            "2",
+            "Choose agent and cloud (switch to host-managed when ready)",
+        )];
+    }
+    let host_managed = state.selection.as_ref().is_some_and(|s| s.host_managed());
+    let mut items = Vec::new();
+    match state.phase {
+        SetupPhase::CommandPending => {
+            items.push(("9", "Acknowledge inspected pending command"));
+        }
+        SetupPhase::InstallationRequired => {
+            items.push(("1", "Detect installed clients"));
+            items.push(("2", "Choose a different agent or cloud"));
+        }
+        SetupPhase::New => {
+            items.push(("1", "Find installed agents"));
+            items.push(("2", "Connect to CrowdStrike's MCP server"));
+        }
+        SetupPhase::ToolDiscoveryVerified => {
+            if has_handoff {
+                items.push(("h", "Show full agent handoff"));
+            }
+            items.push(("2", "Change agent or cloud"));
+        }
+        _ if host_managed => {
+            items.push(("7", "Import saved host report"));
+            if has_handoff {
+                items.push(("h", "Show full agent handoff"));
+            }
+            items.push(("2", "Choose agent and cloud"));
+            items.push(("1", "Detect installed clients"));
+        }
+        _ if state.recovery_origin.is_some() => {
+            if state.plan.is_some() {
+                items.push(("5", "Apply reviewed plan"));
+                items.push(("10", "Preview CIMD recovery again"));
+            } else {
+                items.push(("10", "Preview CIMD recovery"));
+            }
+            items.push(("2", "Choose agent and cloud"));
+        }
+        _ if state.plan.is_some() => {
+            items.push(("5", "Apply reviewed plan"));
+            match state.plan.as_ref().map(|p| p.operation) {
+                Some(PlanOperation::Authenticate) => items.push(("4", "Preview login again")),
+                Some(PlanOperation::Recover) => items.push(("10", "Preview CIMD recovery again")),
+                _ => items.push(("3", "Preview configuration again")),
+            }
+            if state.phase == SetupPhase::AuthenticationRequired {
+                items.push(("7", "Import saved host report"));
+            }
+            if has_handoff {
+                items.push(("h", "Show full agent handoff"));
+            }
+            items.push(("2", "Choose agent and cloud"));
+        }
+        SetupPhase::AuthenticationRequired => {
+            items.push(("4", "Preview login"));
+            items.push(("6", "Confirm sign-in"));
+            items.push(("7", "Import saved host report"));
+            if has_handoff {
+                items.push(("h", "Show full agent handoff"));
+            }
+        }
+        SetupPhase::Authenticated => {
+            items.push(("7", "Import saved host report"));
+            if has_handoff {
+                items.push(("h", "Show full agent handoff"));
+            }
+            items.push(("2", "Choose agent and cloud"));
+        }
+        SetupPhase::Selected | SetupPhase::ReviewRequired | SetupPhase::Cancelled => {
+            if state.selection.is_none() {
+                items.push(("2", "Choose agent and cloud"));
+                items.push(("1", "Detect installed clients"));
+            } else if state.configured {
+                items.push(("4", "Preview login"));
+                items.push(("6", "Confirm sign-in"));
+                items.push(("7", "Import saved host report"));
+                if has_handoff {
+                    items.push(("h", "Show full agent handoff"));
+                }
+            } else {
+                items.push(("3", "Preview configuration"));
+                items.push(("2", "Choose agent and cloud"));
+                items.push(("1", "Detect installed clients"));
+            }
+        }
+        SetupPhase::AdvancedPending => {
+            items.push((
+                "2",
+                "Choose agent and cloud (switch to host-managed when ready)",
+            ));
+        }
+    }
+    items
+}
+fn format_interactive_screen(
+    state: &SetupState,
+    result: &SetupResult,
+    connections: &str,
+) -> String {
+    let mut out = String::new();
+    match &state.selection {
+        Some(selection) => out.push_str(&format!(
+            "Setup  /  {}  ({})\n",
+            phase_heading(state),
+            selection_summary(selection)
+        )),
+        None => out.push_str(&format!("Setup  /  {}\n", phase_heading(state))),
+    }
+    out.push_str(connections);
+    out.push('\n');
+    if let Some(notice) = &state.last_notice {
+        out.push_str(&format!("\nNote: {notice}\n"));
+    }
+    if let Some(plan) = &state.plan {
+        out.push_str(&format_plan_preview(plan));
+    }
+    if state.phase == SetupPhase::New {
+        out.push('\n');
+    } else {
+        out.push_str(&format!("\n{}\n\n", interactive_phase_hint(state)));
+    }
+    for (key, label) in interactive_menu_items(state, result.handoff.is_some()) {
+        out.push_str(&format!("{key:>3}  {label}\n"));
+    }
+    out.push_str("  k  Set up the CrowdStrike API (optional - recommended)\n");
+    let quit_label = if state.phase == SetupPhase::ToolDiscoveryVerified {
+        "Quit (done)"
+    } else {
+        "Quit (saved)"
+    };
+    out.push_str(&format!(
+        "  a  More actions    ?  Help    q  {quit_label}\n"
+    ));
+    out
+}
+fn format_interactive_help(state: &SetupState, result: &SetupResult) -> String {
+    let mut out = String::from(
+        "\nSetup help\nYour agent handles sign-in. Check the OAuth identity. There is no DCR fallback.\n",
+    );
+    for action in &result.next_actions {
+        out.push_str(&format!("- {action}\n"));
+    }
+    if !state.clients.is_empty() {
+        out.push_str(&format!(
+            "- Detected local clients: {}\n",
+            detected_clients_summary(&state.clients)
+        ));
+    }
+    out.push_str(
+        "- Press k for the default inventory. For another inventory, run cqlmatic env inventory --setup-key --state FILE in your own terminal. Save securely, use once, or choose Later.\n",
+    );
+    out.push_str(
+        "- Shortcuts: numeric steps 1-10 remain active; a shows all actions, h shows the full agent handoff when ready, Enter refreshes, q or 8 quits with progress saved.\n",
+    );
+    out.push_str("- Guide: https://docs.cqlmatic.dev/setup/\n");
+    out
+}
+fn format_interactive_advanced(state: &SetupState, has_handoff: bool) -> String {
+    let mut out = String::from(concat!(
+        "\nAll setup actions (existing numeric shortcuts stay active):\n",
+        "  1  Detect installed native clients\n",
+        "  2  Choose agent and cloud\n",
+        "  3  Preview configuration\n",
+        "  4  Preview login\n",
+        "  5  Apply reviewed plan\n",
+        "  6  Confirm sign-in\n",
+        "  7  Import saved host report\n",
+        "  8  Quit (progress saved; same as q)\n",
+        "  k  Set up the CrowdStrike API for the default inventory\n",
+        "  9  Acknowledge inspected pending command\n",
+        " 10  Preview CIMD recovery\n",
+    ));
+    if has_handoff {
+        out.push_str("  h  Show full agent handoff\n");
+    } else {
+        out.push_str("  h  Show full agent handoff (available after configuration or host-managed selection)\n");
+    }
+    out.push_str("  ?  Help and full phase notes\n");
+    if state
+        .selection
+        .as_ref()
+        .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }))
+    {
+        out.push_str(
+            "Note: service setup is pending; only 2 (switch to host-managed) and 8/q apply.\n",
+        );
+    } else if state.selection.as_ref().is_some_and(|s| s.host_managed()) {
+        out.push_str(
+            "Note: host-managed selection; steps 3-6, 9, and 10 apply only to native-configured clients.\n",
+        );
+    }
+    out
+}
+fn format_interactive_handoff(result: &SetupResult) -> String {
+    if let Some(handoff) = &result.handoff {
+        format!("\nReady-to-send host agent handoff:\n{handoff}\n")
+    } else {
+        "\nNo agent handoff is ready yet. Complete the current step first (or type ? for details).\n"
+            .into()
+    }
 }
 fn banner_uses_color(terminal: bool, term: Option<&str>, no_color: bool) -> bool {
     crate::terminal::uses_color(terminal, term, no_color)
@@ -2671,26 +3070,7 @@ fn interactive_action(
 ) -> Result<Option<SetupState>, Diagnostic> {
     let mut action_error = None;
     let state = with_state(state_path, |state, runner, writer| {
-        let perform_action = || {
-            if let SetupAction::Select { selection } = &action
-                && state.phase != SetupPhase::CommandPending
-                && selection.client.needs_executable()
-                && matches!(
-                    selection.registration,
-                    RegistrationMode::Manual { .. } | RegistrationMode::Cimd { .. }
-                )
-            {
-                selection.validate()?;
-                let client = selection.client;
-                let clients = runner.detect(Some(client))?;
-                state
-                    .clients
-                    .retain(|observation| observation.client != client);
-                state.clients.extend(clients);
-            }
-            perform(state, action, state_path, runner, writer, true)
-        };
-        match perform_action() {
+        match perform(state, action, state_path, runner, writer, true) {
             Err(diagnostic) if !fatal_interactive_error(&diagnostic.code) => {
                 action_error = Some(diagnostic);
                 Ok(())
@@ -2711,6 +3091,39 @@ fn interactive_action(
         Ok(Some(state))
     }
 }
+fn interactive_registration_preflight(
+    state: &mut SetupState,
+    client: ClientKind,
+    mode: &str,
+    runner: &mut impl Runner,
+) -> Result<(), Diagnostic> {
+    if !client.needs_executable() || !matches!(mode, "cimd" | "manual") {
+        return Ok(());
+    }
+    if state.phase == SetupPhase::CommandPending {
+        return Err(err(
+            "SETUP_PENDING",
+            "Inspect and acknowledge the pending native command before changing selection.",
+        ));
+    }
+    let clients = runner.detect(Some(client))?;
+    let observation = clients.iter().find(|c| c.client == client).ok_or_else(|| err(
+        "SETUP_INSTALL", format!("Install {} from {}, then choose this registration again. No installer is run automatically. Choose host-managed only for a server already configured in the client.", client.label(), client.install_url().unwrap_or("its official site"))
+    ))?;
+    if !observation.supports_http
+        || (mode == "cimd" && !observation.supports_cimd)
+        || (mode == "manual" && !observation.supports_manual)
+    {
+        return Err(err(
+            "SETUP_CAPABILITY",
+            "The installed client does not advertise the selected HTTP MCP registration flow. Update it and choose again, select another supported registration, or use host-managed for an already configured server. No Falcon registration work or native configuration change is needed for this unsupported choice; no DCR fallback is attempted.",
+        ));
+    }
+    state.clients.retain(|c| c.client != client);
+    state.clients.extend(clients);
+    Ok(())
+}
+
 fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
     write_setup_banner(
         &mut io::stdout().lock(),
@@ -2720,9 +3133,6 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
             env::var_os("NO_COLOR").is_some(),
         ),
     )?;
-    println!(
-        "CQLmatic setup. OAuth, credentials and MCP stay in your chosen agent.\nConfirm the effective OAuth identity and CrowdStrike allowlisting before connecting. No DCR fallback.\n"
-    );
     let (tx, rx) = mpsc::channel();
     let (read_tx, read_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -2751,19 +3161,27 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
         requests: read_tx,
         lines: rx,
     };
+    let mut show_screen = true;
     loop {
         let state = load_state(state_path)?;
-        emit(setup::result(state.clone(), None), false)?;
-        let host_managed = state.selection.as_ref().is_some_and(|s| s.host_managed());
-        if host_managed {
-            println!(
-                "\nChoose: 1 detect native clients, 2 choose agent/cloud, 7 import saved host report, 8 quit (progress saved)"
-            );
-        } else {
-            println!(
-                "\nChoose: 1 detect native clients, 2 choose agent/cloud, 3 preview configuration, 4 preview login, 5 apply reviewed plan, 6 confirm sign-in, 7 import saved host report, 8 quit (progress saved), 9 acknowledge inspected pending command, 10 preview CIMD recovery"
-            );
+        let result = setup::result(state.clone(), None);
+        if show_screen {
+            let connections = crate::inventory_cli::connections::ParserAccess::read(None)
+                .with_setup(Some(&state));
+            write!(
+                io::stdout().lock(),
+                "{}",
+                format_interactive_screen(&state, &result, &connections)
+            )
+            .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup screen."))?;
+            emit_diagnostics(&result.diagnostics)?;
+            show_screen = false;
         }
+        let host_managed = state.selection.as_ref().is_some_and(|s| s.host_managed());
+        let advanced_pending = state
+            .selection
+            .as_ref()
+            .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }));
         let Some(choice) = prompt(&rx, "> ")? else {
             with_state(state_path, |s, _, _| {
                 s.cancel();
@@ -2771,13 +3189,68 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
             })?;
             return Ok(1);
         };
-        if host_managed && matches!(choice.as_str(), "3" | "4" | "5" | "6" | "9" | "10") {
+        let command = choice.to_ascii_lowercase();
+        match command.as_str() {
+            "" => {
+                show_screen = true;
+                continue;
+            }
+            "8" | "q" | "quit" => {
+                return Ok(if state.phase == SetupPhase::ToolDiscoveryVerified {
+                    0
+                } else {
+                    1
+                });
+            }
+            "k" | "key" => {
+                if let Err(error) = crate::inventory_cli::setup_default_parser_key() {
+                    println!("{}", crate::human(&error.message));
+                }
+                show_screen = true;
+                continue;
+            }
+            "?" | "help" => {
+                write!(
+                    io::stdout().lock(),
+                    "{}",
+                    format_interactive_help(&state, &result)
+                )
+                .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup help."))?;
+                continue;
+            }
+            "a" | "advanced" | "more" => {
+                write!(
+                    io::stdout().lock(),
+                    "{}",
+                    format_interactive_advanced(&state, result.handoff.is_some())
+                )
+                .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup actions."))?;
+                continue;
+            }
+            "h" | "handoff" => {
+                write!(
+                    io::stdout().lock(),
+                    "{}",
+                    format_interactive_handoff(&result)
+                )
+                .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup handoff."))?;
+                continue;
+            }
+            _ => {}
+        }
+        if advanced_pending && command != "2" {
+            println!(
+                "MCP service setup remains pending. Configure the service in the client's protected UI, then select host-managed with the same client, cloud and server name before importing a report."
+            );
+            continue;
+        }
+        if host_managed && matches!(command.as_str(), "3" | "4" | "5" | "6" | "9" | "10") {
             println!(
                 "This agent uses its own MCP configuration and sign-in. Import a saved host tool-discovery report after configuring it."
             );
             continue;
         }
-        let action = match choice.as_str() {
+        let action = match command.as_str() {
             "1" => SetupAction::Detect {},
             "2" => {
                 let Some(client) = prompt(
@@ -2829,26 +3302,44 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                 let mode = if !client.is_native() {
                     "host-managed".to_owned()
                 } else {
-                    let options = if client == ClientKind::ClaudeCode {
-                        "Registration [cimd/host-managed/api-client]: "
-                    } else if matches!(
-                        client,
-                        ClientKind::CopilotCli | ClientKind::CopilotApp | ClientKind::CopilotVscode
-                    ) {
-                        "Registration [manual/host-managed/api-client]: "
-                    } else {
-                        "Registration [cimd/manual/host-managed/api-client]: "
+                    println!(
+                        "Already connected? Choose host-managed to keep your server.\nFor a new connection, choose a method below."
+                    );
+                    let modes: &[&str] = match client {
+                        ClientKind::ClaudeCode => &["cimd", "host-managed", "api-client"],
+                        ClientKind::CopilotCli
+                        | ClientKind::CopilotApp
+                        | ClientKind::CopilotVscode => &["manual", "host-managed", "api-client"],
+                        _ => &["cimd", "manual", "host-managed", "api-client"],
                     };
-                    let Some(mode) = prompt(&rx, options)? else {
+                    for mode in modes {
+                        let description = match *mode {
+                            "manual" => "I have a registered MCP client ID.",
+                            "cimd" => "My admin approved the metadata URL.",
+                            "host-managed" => "My agent manages the connection.",
+                            _ => "I use a service plugin (separate from parser access).",
+                        };
+                        println!("  {mode:<13} {description}");
+                    }
+                    let Some(mode) = prompt(&rx, "Registration: ")? else {
                         continue;
                     };
+                    if !modes.contains(&mode.as_str()) {
+                        println!("Choose one of the listed registrations.");
+                        continue;
+                    }
                     mode
                 };
-                if !matches!(
-                    mode.as_str(),
-                    "host-managed" | "cimd" | "manual" | "api-client"
-                ) {
-                    println!("Choose one of the listed registrations.");
+                // Check local availability and the chosen adapter before asking for Falcon
+                // registration work. Host-managed and service-plugin modes do not probe clients.
+                let preflight = with_state(state_path, |s, runner, _| {
+                    interactive_registration_preflight(s, client, &mode, runner)
+                });
+                if let Err(diagnostic) = preflight {
+                    if fatal_interactive_error(&diagnostic.code) {
+                        return Err(diagnostic);
+                    }
+                    println!("{}: {}", diagnostic.code, diagnostic.message);
                     continue;
                 }
                 let default = found.default_name(client, mode == "host-managed");
@@ -2870,10 +3361,13 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                 } else {
                     server_name
                 };
+                println!(
+                    "Check your MCP role, search access, account, tools and consent.\nPrefer read-only access. Signing in alone does not grant access to data."
+                );
                 let registration = match mode.as_str() {
                     "host-managed" => {
                         println!(
-                            "Host-managed uses the server already configured in the client and changes nothing there. Sign in to it in the client, then import a saved host report."
+                            "Your server stays unchanged. Sign in through your agent and import its report."
                         );
                         RegistrationMode::HostManaged {}
                     }
@@ -2884,7 +3378,7 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                             "https://vscode.dev/oauth/client-metadata.json".into()
                         } else {
                             println!(
-                                "Codex's metadata URL depends on client version/server capabilities. Inspect the exact identity in your native client; there is no assumed universal client ID."
+                                "Codex's metadata URL depends on client version/server capabilities. Inspect installed `codex mcp add --help` and `codex mcp login --help`, the client's current MCP documentation and the actual login request's client_id. The CIMD client_id is the metadata URL; record that exact value privately, without sharing tokens or authorization codes. If the client does not expose it, stop and ask its administrator; do not guess a URL. For an already configured server, choose host-managed instead."
                             );
                             let Some(url) = prompt(&rx, "Exact current Codex metadata URL: ")?
                             else {
@@ -2908,7 +3402,7 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                     }
                     "manual" => {
                         println!(
-                            "In Falcon MCP Client Management, register your native client using its actual callback behavior. Enter only its generated client ID here; optional secrets belong solely in the native client's protected UI. Setup records the expected callback but cannot set it for every host."
+                            "Before asking a Falcon administrator to register a manual client, inspect the installed client's MCP OAuth help/settings and current documentation for its exact redirect_uri. If necessary, inspect the redirect_uri in its authorization request privately; never share tokens or authorization codes. Loopback ports can vary: confirm whether the client can pin its callback and whether Falcon accepts that behavior. If the exact URI cannot be established, stop or choose a supported CIMD/host-managed flow; do not invent a callback. Then register that URI in Falcon MCP Client Management. Enter only the generated client ID here; optional secrets belong solely in the native client's protected UI. Setup records the expected callback but cannot set it for every host."
                         );
                         let Some(client_id) = prompt(&rx, "Generated manual MCP client ID: ")?
                         else {
@@ -2925,7 +3419,7 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                     }
                     "api-client" => {
                         println!(
-                            "Advanced service mode requires a native client's supported plugin. Store credentials through its protected UI. This wizard records only a file reference, does not open it, and leaves service setup pending."
+                            "Advanced service mode requires a native client's approved supported plugin and minimum read scopes. Confirm support before obtaining credentials. Store credentials through its protected UI. This wizard records only a file reference, does not open it, and leaves service setup pending. After configuration and sign-in, choose agent/cloud again and select host-managed with the same client, cloud and server name before importing discovery."
                         );
                         let Some(credentials_file) =
                             prompt(&rx, "Absolute protected credential-file reference: ")?
@@ -2988,13 +3482,6 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                 };
                 SetupAction::ImportDiscovery { file }
             }
-            "8" | "q" | "quit" => {
-                return Ok(if state.phase == SetupPhase::ToolDiscoveryVerified {
-                    0
-                } else {
-                    1
-                });
-            }
             "9" => {
                 println!(
                     "Inspect the native client's current configuration and authentication UI first. The previous command may have partially changed them. This acknowledges your review; it does not retry or restore configuration."
@@ -3011,11 +3498,28 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                 }
             }
             _ => {
-                println!("Choose a listed step.");
+                println!(
+                    "Choose a listed step, or type a for all actions, ? for help, or q to quit."
+                );
                 continue;
             }
         };
-        interactive_action(state_path, action)?;
+        let is_detect = matches!(action, SetupAction::Detect {});
+        if let Some(updated) = interactive_action(state_path, action)? {
+            if is_detect {
+                if updated.clients.is_empty() {
+                    println!("No supported local client executables found on PATH.\n");
+                } else {
+                    println!(
+                        "Detected local clients: {}\n",
+                        detected_clients_summary(&updated.clients)
+                    );
+                }
+            } else {
+                println!();
+            }
+            show_screen = true;
+        }
     }
 }
 struct TerminalInput {
@@ -4405,6 +4909,55 @@ mod tests {
         }
     }
     #[test]
+    fn setup_registration_preflight_checks_capabilities_before_falcon_work() {
+        let mut h = Harness::new();
+        h.runner.observations.clear();
+        let original = h.state.clone();
+        assert_eq!(
+            interactive_registration_preflight(
+                &mut h.state,
+                ClientKind::VsCode,
+                "cimd",
+                &mut h.runner
+            )
+            .unwrap_err()
+            .code,
+            "SETUP_INSTALL"
+        );
+        assert_eq!(h.state.revision, original.revision);
+        assert_eq!(h.runner.detection_scopes, [Some(ClientKind::VsCode)]);
+        h.runner.detection_scopes.clear();
+        h.runner.observations = original.clients;
+        h.runner.observations[0].supports_cimd = false;
+        assert_eq!(
+            interactive_registration_preflight(
+                &mut h.state,
+                ClientKind::VsCode,
+                "cimd",
+                &mut h.runner
+            )
+            .unwrap_err()
+            .code,
+            "SETUP_CAPABILITY"
+        );
+        assert_eq!(h.runner.native_calls, 0);
+        h.runner.observations[0].supports_cimd = true;
+        interactive_registration_preflight(&mut h.state, ClientKind::VsCode, "cimd", &mut h.runner)
+            .unwrap();
+        assert_eq!(h.state.clients.len(), 1);
+        assert!(h.state.clients[0].supports_cimd);
+        for mode in ["host-managed", "api-client"] {
+            interactive_registration_preflight(
+                &mut h.state,
+                ClientKind::Codex,
+                mode,
+                &mut PanicRunner(PathBuf::new()),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn setup_wizard_defaults_respect_registration_mode_and_configuration() {
         let temp = Temp::new();
         let config = temp.0.join("client-config");
@@ -5204,5 +5757,123 @@ mod tests {
         assert!(diagnostic.message.ends_with(
             "If a sandbox or device policy blocks this location, allow it there or choose another location."
         ));
+    }
+
+    #[test]
+    fn interactive_screens_surface_phase_relevant_actions_and_preserve_plan_preview() {
+        let temp = Temp::new();
+        let connections = "   CrowdStrike MCP server   Finish setup for search\n   CrowdStrike API          Read parsers for Full (optional - recommended)";
+        let keys = |state: &SetupState, has_handoff: bool| -> Vec<&'static str> {
+            interactive_menu_items(state, has_handoff)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+
+        // Cancelled without a selection must not suggest previewing configuration.
+        let mut cancelled_empty = SetupState::default();
+        cancelled_empty.cancel();
+        assert_eq!(keys(&cancelled_empty, false), vec!["2", "1"]);
+
+        // AdvancedPending exposes only 2 (+ utility footer).
+        let mut advanced = SetupState::default();
+        advanced
+            .select(Selection {
+                client: ClientKind::VsCode,
+                host_id: None,
+                cloud: Cloud::Eu1,
+                server_name: "cs-mcp".into(),
+                registration: RegistrationMode::ApiClient {
+                    credentials_file: temp
+                        .0
+                        .join("never-opened.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            })
+            .unwrap();
+        assert_eq!(keys(&advanced, false), vec!["2"]);
+        let adv_menu = format_interactive_advanced(&advanced, false);
+        assert!(adv_menu.contains("only 2 (switch to host-managed) and 8/q apply"));
+
+        // CommandPending surfaces 9 and renders exact plan preview with Confirmation SHA256.
+        let mut pending = SetupState::default();
+        let selection = Selection {
+            client: ClientKind::CopilotCli,
+            host_id: None,
+            cloud: Cloud::Us1,
+            server_name: "cs-mcp".into(),
+            registration: RegistrationMode::Manual {
+                client_id: "synthetic-id".into(),
+                callback_url: "http://127.0.0.1:1234/callback".into(),
+            },
+        };
+        pending.select(selection.clone()).unwrap();
+        let mut plan = build_plan(
+            &pending,
+            PlanOperation::Configure,
+            ConfigBaseline {
+                path: temp
+                    .0
+                    .join("synthetic-copilot/mcp-config.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                sha256: None,
+                server: ExistingServer::Absent,
+            },
+            None,
+        )
+        .unwrap();
+        plan.config_write_sha256 = Some("a".repeat(64));
+        plan.confirmation_sha256 = plan.digest().unwrap();
+        let hash = plan.confirmation_sha256.clone();
+        pending.plan = Some(plan.clone());
+        pending.phase = SetupPhase::CommandPending;
+        assert_eq!(keys(&pending, false), vec!["9"]);
+        let pending_result = setup::result(pending.clone(), None);
+        let pending_screen = format_interactive_screen(&pending, &pending_result, connections);
+        assert!(pending_screen.contains("Review local changes:"));
+        assert!(pending_screen.contains(&format!("Confirmation SHA256: {hash}")));
+        assert!(pending_screen.contains("9  Acknowledge inspected pending command"));
+
+        // Recovery-eligible state surfaces 10 without the full 10-action wall.
+        let mut recovery = pending.clone();
+        recovery.phase = SetupPhase::Selected;
+        recovery.plan = None;
+        recovery.recovery_origin = Some(plan);
+        assert_eq!(keys(&recovery, false), vec!["10", "2"]);
+
+        // AuthenticationRequired and Authenticated surface relevant next steps + handoff.
+        let mut auth_req = SetupState::default();
+        auth_req.select(selection).unwrap();
+        auth_req.configured = true;
+        auth_req.phase = SetupPhase::AuthenticationRequired;
+        assert_eq!(keys(&auth_req, true), vec!["4", "6", "7", "h"]);
+        auth_req.phase = SetupPhase::Authenticated;
+        assert_eq!(keys(&auth_req, true), vec!["7", "h", "2"]);
+
+        // Verified screen stays compact, hides handoff until explicit h, and shows Quit (done).
+        let mut verified = SetupState::default();
+        verified
+            .select(Selection {
+                client: ClientKind::External,
+                host_id: Some("synthetic-host".into()),
+                cloud: Cloud::Us1,
+                server_name: "cs-mcp".into(),
+                registration: RegistrationMode::HostManaged {},
+            })
+            .unwrap();
+        verified.configured = true;
+        verified.authentication_evidence = AuthenticationEvidence::SavedHostToolDiscovery;
+        verified.discovery_sha256 = Some("b".repeat(64));
+        verified.search_tool_available = Some(true);
+        verified.phase = SetupPhase::ToolDiscoveryVerified;
+        let verified_result = setup::result(verified.clone(), None);
+        let screen = format_interactive_screen(&verified, &verified_result, connections);
+        assert!(screen.contains("Quit (done)"));
+        assert!(!screen.contains("Ready-to-send host agent handoff:"));
+        let handoff = format_interactive_handoff(&verified_result);
+        assert!(handoff.contains("Ready-to-send host agent handoff:"));
+        assert!(handoff.contains("search-all"));
     }
 }

@@ -59,7 +59,19 @@ pub struct VerifiedNativeScout {
 
 impl VerifiedNativeScout {
     pub fn verify(bytes: &[u8]) -> Result<Self, Diagnostic> {
-        let (request, report, run_id) = mcp::verify_native_census_identity(bytes)?;
+        Self::from_verified(bytes, mcp::verify_native_census_identity(bytes)?)
+    }
+
+    pub fn verify_saved_reference(bytes: &[u8], scout: &ScoutEvidence) -> Result<(), Diagnostic> {
+        let verified =
+            Self::from_verified(bytes, mcp::verify_retained_native_census_identity(bytes)?)?;
+        verified.verify_reference(scout)
+    }
+
+    fn from_verified(
+        bytes: &[u8],
+        (request, report, run_id): (DiscoverRequest, discovery::DiscoverReport, String),
+    ) -> Result<Self, Diagnostic> {
         if !request.census
             || request.repository() != "search-all"
             || report.environment != request.environment

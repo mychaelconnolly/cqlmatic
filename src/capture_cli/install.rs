@@ -386,6 +386,9 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
             false,
         )
     };
+    if guard {
+        next_actions.push("The pre-search guard can deny queries with unresolved blocking warnings. For result capture alone, use --hooks capture instead.".into());
+    }
     next_actions.push(spelling(client, &args.server));
     crate::line(
         &json!({
@@ -1513,6 +1516,17 @@ fn command(args: &CaptureArgs, client: &str, shell: Shell) -> Result<String, Dia
                 "Cannot locate the running executable. Supply --program.",
             )
         })?;
+        if args.install
+            && args.hooks != [HookName::None]
+            && path
+                .ancestors()
+                .any(|p| p.ends_with("node_modules/cqlmatic/native"))
+            && path.ancestors().any(|p| p.ends_with("_npx"))
+        {
+            return Err(crate::input_error(
+                "The npx cache can expire and leave hooks pointing at a missing program. Run --install from a permanent CQLmatic installation or pass --program with a trusted, stable command. See https://docs.cqlmatic.dev/setup/#check-each-search-before-it-runs.",
+            ));
+        }
         let text = path.to_str().ok_or_else(|| {
             Diagnostic::error(
                 "LOCAL_PATH",

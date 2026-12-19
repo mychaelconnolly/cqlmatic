@@ -1378,23 +1378,60 @@
             "max_pages": {
               "type": "integer",
               "format": "uint32",
-              "minimum": 0
+              "maximum": 100,
+              "minimum": 1
             },
             "max_parsers": {
               "type": "integer",
               "format": "uint32",
-              "minimum": 0
+              "maximum": 10000,
+              "minimum": 1
             },
             "max_seconds": {
               "type": "integer",
               "format": "uint64",
-              "minimum": 0
+              "maximum": 900,
+              "minimum": 1
             }
           },
           "additionalProperties": false,
           "required": [
             "kind",
             "credentials_file",
+            "max_pages",
+            "max_parsers",
+            "max_seconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fetch-parsers-with-saved-key"
+            },
+            "max_pages": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "max_parsers": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 10000,
+              "minimum": 1
+            },
+            "max_seconds": {
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 900,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "max_pages",
             "max_parsers",
             "max_seconds"

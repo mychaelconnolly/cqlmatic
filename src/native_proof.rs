@@ -219,7 +219,7 @@ pub fn verify_native_proof(
 pub fn verify_native_snapshot(
     bytes: &[u8],
 ) -> Result<(DiscoverRequest, DiscoverReport, Pack, String), Diagnostic> {
-    let verified = verify(bytes)?;
+    let verified = verify_retained(bytes)?;
     if verified.output.is_none() {
         return Err(tampered());
     }
@@ -238,7 +238,19 @@ pub fn verify_native_census(bytes: &[u8]) -> Result<(DiscoverRequest, DiscoverRe
 pub fn verify_native_census_identity(
     bytes: &[u8],
 ) -> Result<(DiscoverRequest, DiscoverReport, String), Diagnostic> {
-    let verified = verify(bytes)?;
+    census_identity(verify(bytes)?)
+}
+
+/// Revalidate immutable evidence already bound to saved inventory history.
+pub fn verify_retained_native_census_identity(
+    bytes: &[u8],
+) -> Result<(DiscoverRequest, DiscoverReport, String), Diagnostic> {
+    census_identity(verify_retained(bytes)?)
+}
+
+fn census_identity(
+    verified: Verified,
+) -> Result<(DiscoverRequest, DiscoverReport, String), Diagnostic> {
     if !verified.request.census {
         return Err(Diagnostic::error(
             "DISCOVERY_EVIDENCE",
@@ -262,6 +274,14 @@ pub fn native_proof_run_id(bytes: &[u8]) -> Result<String, Diagnostic> {
 }
 
 fn verify(bytes: &[u8]) -> Result<Verified, Diagnostic> {
+    verify_for_history(bytes, false)
+}
+
+fn verify_retained(bytes: &[u8]) -> Result<Verified, Diagnostic> {
+    verify_for_history(bytes, true)
+}
+
+fn verify_for_history(bytes: &[u8], retained: bool) -> Result<Verified, Diagnostic> {
     if bytes.len() as u64 > MAX_PACK_BYTES {
         return Err(tampered());
     }
@@ -270,7 +290,7 @@ fn verify(bytes: &[u8]) -> Result<Verified, Diagnostic> {
     if header.get("format").and_then(Value::as_str) == Some("cqlmatic-mcp-state") {
         checkpoint(bytes)
     } else if header.get("native_proof").is_some() {
-        one_shot(header)
+        one_shot(header, retained)
     } else {
         Err(Diagnostic::error(
             "DISCOVERY_EVIDENCE",
@@ -309,13 +329,14 @@ fn complete_capture(capture: &discovery::Capture) -> Result<(), Diagnostic> {
     discovery::check_measurement(&capture.probe, &receipt.events).map_err(|_| tampered())
 }
 
-fn one_shot(header: Value) -> Result<Verified, Diagnostic> {
+fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     let report: DiscoverReport = serde_json::from_value(header).map_err(|_| tampered())?;
     let proof = report.native_proof.as_ref().ok_or_else(tampered)?;
     let request = &proof.request;
     discovery::validate_request(request).map_err(|_| tampered())?;
     if proof.schema_version != 1
-        || proof.producer_version != env!("CARGO_PKG_VERSION")
+        || (proof.producer_version != env!("CARGO_PKG_VERSION")
+            && !(retained && proof.producer_version == "0.1.17"))
         || proof.discovery_algorithm != DISCOVERY_ALGORITHM
         || proof.request_sha256 != digest(request)
         || report.schema_version != 1
@@ -692,29 +713,40 @@ mod tests {
 
     #[test]
     fn frozen_previous_producer_checkpoint_keeps_its_own_plan_binding() {
-        let (directory, bytes, mut pack) = completed_checkpoint();
-        let mut state: State = serde_json::from_slice(&bytes).unwrap();
-        state.producer_version = PREVIOUS_PRODUCER.into();
-        state.discovery_algorithm = PREVIOUS_DISCOVERY_ALGORITHM.into();
-        pack.producer_version = PREVIOUS_PRODUCER.into();
-        pack.content_digest = pack.digest().unwrap();
-        let intent = state.activation.as_mut().unwrap();
-        intent.pack_bytes = frozen_json(&pack).unwrap();
-        intent.pack_sha256 = sha256_hex(intent.pack_bytes.as_bytes());
-        state.pack_sha256 = Some(intent.pack_sha256.clone());
-        let binding = session::binding(&state, state.session.as_ref().unwrap()).unwrap();
-        let mut state = serde_json::to_value(&state).unwrap();
-        state["session"]["binding_sha256"] = json!(binding);
-        for attempt in state["session"]["attempts"].as_array_mut().unwrap() {
-            for field in ["dispatch_phase", "dispatch_ended_at", "native_settlement"] {
-                attempt.as_object_mut().unwrap().remove(field);
+        for (producer, algorithm) in [
+            (PREVIOUS_PRODUCER, PREVIOUS_DISCOVERY_ALGORITHM),
+            ("0.1.17", DISCOVERY_ALGORITHM),
+        ] {
+            let (directory, bytes, mut pack) = completed_checkpoint();
+            let mut state: State = serde_json::from_slice(&bytes).unwrap();
+            state.producer_version = producer.into();
+            state.discovery_algorithm = algorithm.into();
+            pack.producer_version = producer.into();
+            pack.content_digest = pack.digest().unwrap();
+            let intent = state.activation.as_mut().unwrap();
+            intent.pack_bytes = frozen_json(&pack).unwrap();
+            intent.pack_sha256 = sha256_hex(intent.pack_bytes.as_bytes());
+            state.pack_sha256 = Some(intent.pack_sha256.clone());
+            let binding = session::binding(&state, state.session.as_ref().unwrap()).unwrap();
+            let mut state = serde_json::to_value(&state).unwrap();
+            state["session"]["binding_sha256"] = json!(binding);
+            if producer == PREVIOUS_PRODUCER {
+                for attempt in state["session"]["attempts"].as_array_mut().unwrap() {
+                    for field in ["dispatch_phase", "dispatch_ended_at", "native_settlement"] {
+                        attempt.as_object_mut().unwrap().remove(field);
+                    }
+                }
             }
+            let bytes = serde_json::to_vec(&state).unwrap();
+            verify_native_proof(&bytes, &pack).unwrap();
+            state["discovery_algorithm"] = json!(if algorithm == DISCOVERY_ALGORITHM {
+                PREVIOUS_DISCOVERY_ALGORITHM
+            } else {
+                DISCOVERY_ALGORITHM
+            });
+            assert!(verify_native_proof(&serde_json::to_vec(&state).unwrap(), &pack).is_err());
+            fs::remove_dir_all(directory).unwrap();
         }
-        let bytes = serde_json::to_vec(&state).unwrap();
-        verify_native_proof(&bytes, &pack).unwrap();
-        state["discovery_algorithm"] = json!(DISCOVERY_ALGORITHM);
-        assert!(verify_native_proof(&serde_json::to_vec(&state).unwrap(), &pack).is_err());
-        fs::remove_dir_all(directory).unwrap();
     }
 
     fn one_shot_receipt() -> (DiscoverReport, Pack) {
@@ -729,6 +761,27 @@ mod tests {
         report.active_pack_updated = true;
         bind_native_one_shot(&mut report, None, Some(&pack)).unwrap();
         (report, pack)
+    }
+
+    #[test]
+    fn one_shot_receipt_requires_the_exact_current_producer() {
+        let (mut report, pack) = one_shot_receipt();
+        for producer in ["0.1.16", "0.1.17", "999.0.0"] {
+            if producer == env!("CARGO_PKG_VERSION") {
+                continue;
+            }
+            let mut proof = report.native_proof.take().unwrap();
+            proof.producer_version = producer.into();
+            proof.run_id = receipt_run_id(&report, &proof).unwrap();
+            report.native_proof = Some(proof);
+            let bytes = serde_json::to_vec(&report).unwrap();
+            assert!(verify_native_proof(&bytes, &pack).is_err(), "{producer}");
+            assert_eq!(
+                verify_native_snapshot(&bytes).is_ok(),
+                producer == "0.1.17",
+                "{producer}"
+            );
+        }
     }
 
     #[test]

@@ -1083,7 +1083,7 @@ while time.time() < deadline:
         if not chunk:
             break
         buf += chunk
-        if not sent_choice and b"Action [" in buf:
+        if not sent_choice and b"Choose: " in buf:
             os.write(master, b"request\n")
             sent_choice = True
         elif sent_choice and not sent_req and b"Inventory request file" in buf:
@@ -1148,7 +1148,7 @@ while time.time() < deadline:
         if not chunk:
             break
         buf += chunk
-        if not sent and b"Action [" in buf:
+        if not sent and b"Choose: " in buf:
             os.write(master, b"status\n")
             sent = True
     if proc.poll() is not None and not r:

@@ -948,7 +948,8 @@ fn external_handoff_keeps_optional_identity_and_exact_host_binding() {
     );
     let handoff = result.handoff.unwrap();
     assert!(handoff.contains("optional operator-supplied fields for external reports"));
-    assert!(handoff.contains("client/host_id/server_name/endpoint/authenticated/tools"));
+    assert!(!handoff.contains("save a v1 HostToolDiscovery report"));
+    assert!(handoff.contains("synthetic-host"));
 }
 #[test]
 fn verified_setup_offers_persistent_inventory_choices_before_authorized_searches() {
@@ -957,19 +958,37 @@ fn verified_setup_offers_persistent_inventory_choices_before_authorized_searches
     verify_discovery(&mut state, &report(), sha256_hex(b"synthetic discovery")).unwrap();
     let result = result(state, None);
     let next_actions = result.next_actions.join(" ");
-    assert!(next_actions.contains("persistent Quick or Full"));
+    assert!(next_actions.contains("Choose Quick or Full in chat"));
     assert!(next_actions.contains("without discarding saved evidence"));
     let handoff = result.handoff.unwrap();
     for required in [
-        "persistent Quick or Full choice in Settings",
+        "What should I check?",
+        "Quick",
+        "Full",
+        "numbered list",
+        "Wait for the user",
+        "status --connections",
+        "✅",
+        "CrowdStrike API",
+        "Help me set up a key",
+        "Use saved files",
+        "Switch to Quick",
+        "Decide later",
+        "set-discovery-mode",
         "chosen view (keeps its visibility boundary)",
         "explicit search-all (widens the visible-source census)",
-        "sources-only (presence checks without field inventory)",
-        "sources + field samples (bounded field observations",
+        "Sources only",
+        "See which sources have data.",
+        "Sources and fields",
+        "Also see a sample of fields from each source.",
+        "env inventory --setup-key",
+        "their own terminal",
+        "fetch-parsers-with-saved-key",
+        "Use once",
         "absolute UTC window, finite query/time budgets and authorization before any search",
         "never select or relay it automatically",
         "Full scouting emits search-all regardless of the saved view",
-        "Settings can switch to Full later without discarding saved evidence",
+        "Change mode can switch to Full later without discarding saved evidence",
         "Quick evidence alone does not establish Full completion",
         "Automatic startup refresh is unavailable; do not prepare, dispatch or scout at session entry",
         "Manual Refresh in `cqlmatic env inventory` or Settings prepares an action without executing MCP calls",
@@ -1284,6 +1303,7 @@ fn verified_setup_offers_the_capture_hook_where_the_installer_writes_settings() 
     ] {
         let state = SetupState {
             phase: SetupPhase::ToolDiscoveryVerified,
+            configured: true,
             selection: Some(Selection {
                 server_name: "crowdstrike".into(),
                 ..host_selection(
@@ -1303,7 +1323,9 @@ fn verified_setup_offers_the_capture_hook_where_the_installer_writes_settings() 
         if matches!(client, ClientKind::VsCode | ClientKind::External) {
             assert!(!actions.contains("env capture"), "{client:?}: {actions}");
             assert!(
-                actions.contains("capture hook table and the pass-through in docs/INVENTORY.md"),
+                actions.contains(
+                    "capture hook table and the pass-through in the installed CQLmatic guide"
+                ),
                 "{actions}"
             );
         } else {
@@ -1391,4 +1413,83 @@ fn resuming_setup_does_not_promote_a_report_without_the_search_tool() {
     state.cancel();
     state.select(selection).unwrap();
     assert_eq!(state.phase, SetupPhase::Authenticated);
+}
+
+#[test]
+fn setup_handoff_is_specific_to_verification_or_inventory() {
+    let mut state = SetupState::default();
+    state
+        .select(host_selection(ClientKind::Codex, None))
+        .unwrap();
+    let pending = result(state.clone(), None).handoff.unwrap();
+    assert!(pending.contains("HostToolDiscovery"));
+    assert!(!pending.contains("What should I check?"));
+    assert!(result(selected(ClientKind::Codex), None).handoff.is_none());
+    state.configured = true;
+    state.phase = SetupPhase::ToolDiscoveryVerified;
+    let verified = result(state, None);
+    let handoff = verified.handoff.unwrap();
+    assert!(!handoff.contains("save a v1 HostToolDiscovery report"));
+    assert!(handoff.contains("NGSIEM Parsers: READ"));
+    assert!(handoff.contains("this exact host session"));
+    assert!(handoff.contains("https://docs.cqlmatic.dev/mcp-companion/"));
+    let actions = verified.next_actions;
+    let skill = actions
+        .iter()
+        .position(|s| s.contains("skill install"))
+        .unwrap();
+    let capture = actions
+        .iter()
+        .position(|s| s.contains("env capture"))
+        .unwrap();
+    let paste = actions
+        .iter()
+        .position(|s| s.contains("Paste the provided handoff"))
+        .unwrap();
+    let reload = actions
+        .iter()
+        .position(|s| s.contains("reload skills"))
+        .unwrap();
+    assert!(skill < capture && capture < reload && reload < paste);
+    assert!(handoff.contains("import approved saved catalog pages"));
+    let actions = actions.join(" ");
+    for required in [
+        "npx cqlmatic@",
+        "reload",
+        "optional",
+        "--hooks capture",
+        "/hooks",
+        "stable executable",
+    ] {
+        assert!(actions.contains(required), "missing {required}: {actions}");
+    }
+    assert!(actions.contains(&format!("npx cqlmatic@{}", env!("CARGO_PKG_VERSION"))));
+    assert!(!actions.contains("@latest"));
+    assert!(!actions.contains("docs/INVENTORY.md"));
+}
+
+#[test]
+fn setup_advanced_pending_requires_host_managed_reselection() {
+    let mut state = selected(ClientKind::VsCode);
+    state
+        .select(Selection {
+            registration: RegistrationMode::ApiClient {
+                credentials_file: std::env::temp_dir()
+                    .join("synthetic-credentials.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            ..selection(ClientKind::VsCode)
+        })
+        .unwrap();
+    let guidance = result(state.clone(), None);
+    assert!(guidance.handoff.is_none());
+    let actions = guidance.next_actions.join(" ");
+    assert!(actions.contains("host-managed"));
+    assert!(actions.contains("same client, cloud and server name"));
+    assert!(!actions.contains("import a"));
+    let error =
+        verify_discovery(&mut state, &report(), sha256_hex(b"synthetic report")).unwrap_err();
+    assert_eq!(error.code, "SETUP_ADVANCED_PENDING");
+    assert!(error.message.contains("host-managed"));
 }

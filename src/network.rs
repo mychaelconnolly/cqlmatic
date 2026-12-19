@@ -18,7 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod parser_key;
+pub use parser_key::ParserKeyStore;
+
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
+const MAX_CREDENTIAL_BYTES: u64 = 16_384;
 const MAX_RESPONSE: u64 = 8_388_608;
 
 #[derive(Deserialize)]
@@ -32,6 +36,21 @@ pub struct Credentials {
     base_url: Option<String>,
 }
 impl Credentials {
+    pub fn parser_key(
+        client_id: String,
+        client_secret: String,
+        cloud: Cloud,
+    ) -> Result<Self, Diagnostic> {
+        let credentials = Self {
+            client_id,
+            client_secret,
+            base_url: Some(api_base_url(cloud).into()),
+            member_cid: None,
+        };
+        credentials.check_present()?;
+        Ok(credentials)
+    }
+
     pub fn load(path: Option<&Path>, identity: &EnvironmentId) -> Result<Self, Diagnostic> {
         let credentials = Self::read(path)?;
         credentials.validate_for(identity)?;
@@ -67,7 +86,7 @@ impl Credentials {
                 }
             }
             // Same code on every platform: on Unix the metadata check above already reports AUTH_FILE.
-            let raw = storage::read_bytes(path, 16_384).map_err(|d| {
+            let raw = storage::read_bytes(path, MAX_CREDENTIAL_BYTES).map_err(|d| {
                 if d.code == "LOCAL_IO" {
                     Diagnostic::error("AUTH_FILE", "Cannot read credential file.")
                 } else {
@@ -78,13 +97,17 @@ impl Credentials {
         } else {
             Self{client_id:std::env::var("FALCON_CLIENT_ID").map_err(|_|Diagnostic::error("AUTH_MISSING","Set FALCON_CLIENT_ID/FALCON_CLIENT_SECRET or use a protected credential file."))?,client_secret:std::env::var("FALCON_CLIENT_SECRET").map_err(|_|Diagnostic::error("AUTH_MISSING","FALCON_CLIENT_SECRET is missing."))?,member_cid:std::env::var("FALCON_MEMBER_CID").ok(),base_url:std::env::var("FALCON_BASE_URL").ok()}
         };
-        if credentials.client_id.trim().is_empty() || credentials.client_secret.trim().is_empty() {
+        credentials.check_present()?;
+        Ok(credentials)
+    }
+    fn check_present(&self) -> Result<(), Diagnostic> {
+        if self.client_id.trim().is_empty() || self.client_secret.trim().is_empty() {
             return Err(Diagnostic::error(
                 "AUTH_MISSING",
                 "Credentials cannot be empty.",
             ));
         }
-        Ok(credentials)
+        Ok(())
     }
     fn validate_for(&self, identity: &EnvironmentId) -> Result<(), Diagnostic> {
         validate_identity(identity)?;
@@ -206,6 +229,14 @@ impl Credentials {
         })
     }
 }
+pub fn api_base_url(cloud: Cloud) -> &'static str {
+    match cloud {
+        Cloud::Us1 => "https://api.crowdstrike.com",
+        Cloud::Us2 => "https://api.us-2.crowdstrike.com",
+        Cloud::Eu1 => "https://api.eu-1.crowdstrike.com",
+    }
+}
+
 pub fn cloud_for_url(s: &str) -> Option<Cloud> {
     let u = Url::parse(s).ok()?;
     if u.scheme() != "https"
@@ -408,11 +439,7 @@ impl FalconClient {
         {
             credentials.member_cid = Some(member.to_ascii_lowercase());
         }
-        let base = match identity.cloud {
-            Cloud::Us1 => "https://api.crowdstrike.com/",
-            Cloud::Us2 => "https://api.us-2.crowdstrike.com/",
-            Cloud::Eu1 => "https://api.eu-1.crowdstrike.com/",
-        };
+        let base = api_base_url(identity.cloud);
         let http = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())

@@ -800,21 +800,55 @@ fn advice(dir: &Path, command: &str) -> String {
 }
 
 #[test]
-fn reconcile_confirms_target_before_catalog_or_scout_work() {
-    let dir = Temp::new();
-    call(&dir.0, json!({"kind":"init"}));
-    advice(&dir.0, "confirm-target");
-    call(
-        &dir.0,
-        scout_request(
-            environment(),
-            "2026-01-01T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-            false,
-        ),
-    );
-    advice(&dir.0, "confirm-target");
-    confirm(&dir.0, "full-environment", json!([{"repo":"synthetic"}]));
+fn first_inventory_guides_scout_then_import_then_confirmation() {
+    for quick in [false, true] {
+        let dir = Temp::new();
+        call(&dir.0, json!({"kind":"init"}));
+        if quick {
+            call(&dir.0, json!({"kind":"set-discovery-mode","mode":"quick"}));
+        }
+        let first = agreed(&dir.0, "prepare-scout");
+        if !quick {
+            assert!(first.contains("NGSIEM Parsers: READ") && first.contains("saved parser"));
+        }
+        assert!(
+            first.contains(if quick { "view" } else { "search-all" }),
+            "{first}"
+        );
+        let plan = call(
+            &dir.0,
+            scout_request(
+                environment(),
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                quick,
+            ),
+        );
+        agreed(&dir.0, "import-scout");
+        call(&dir.0, scout_import(&dir.0, &plan, census(1)));
+        assert!(agreed(&dir.0, "confirm-target").contains("expected"));
+        confirm(
+            &dir.0,
+            if quick {
+                "selected-sources"
+            } else {
+                "full-environment"
+            },
+            json!([{"repo":"synthetic"}]),
+        );
+        if quick {
+            agreed(&dir.0, "next-probe");
+        } else {
+            agreed(&dir.0, "review-source");
+            let source = &status_json(&dir.0, &[])["sources"][0]["source_id"];
+            review(&dir.0, source);
+            agreed(&dir.0, "import-parsers");
+            empty_catalog(&dir.0);
+            agreed(&dir.0, "parser-not-applicable");
+            native_parser(&dir.0, source);
+            agreed(&dir.0, "next-probe");
+        }
+    }
 }
 
 #[test]
@@ -1048,13 +1082,13 @@ fn selected_scope_resolves_source_work_before_optional_catalog() {
         status["completion_detail"]["expected_sources_open"]["measurements"],
         1
     );
-    advice(&dir.0, "next-probe");
-    let progress = call(&dir.0, discovery_request(false));
-    complete_discovery(&dir.0, progress, None);
     advice(&dir.0, "review-source");
     review(&dir.0, source);
     advice(&dir.0, "parser-not-applicable");
     native_parser(&dir.0, source);
+    advice(&dir.0, "next-probe");
+    let progress = call(&dir.0, discovery_request(false));
+    complete_discovery(&dir.0, progress, None);
 }
 
 #[test]

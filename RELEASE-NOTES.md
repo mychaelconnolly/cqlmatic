@@ -1,26 +1,31 @@
-# CQLmatic v0.1.17
+# CQLmatic v0.1.18
 
-You can now use completed native searches to update an inventory, see which fields still need measuring, and review related parser lines together. Query checks explain when a map is incomplete. Search capture can recognize populated grouping keys and show which accepted fields appeared in the results.
+Setup now shows which CrowdStrike connections are ready and what to do next. You can start with a few sources without an API key. For a fuller map, your agent can guide you through parser access, or you can use saved parser files.
 
-## Discovery and inventory
+## Getting started
 
-- To credit a completed native run, use `import-pack` in `update` mode with `pack_file` and `native_proof_file`. CQLmatic checks the saved evidence offline. A pack alone still carries no proof of a completed inventory run. Use `prepare-native-residual` for the remaining population measurements.
-- A qualifying native search-all census can supply scout evidence through `import-native-scout`. For a census without pack activation, start with `prepare-native-scout`.
-- On a wide source, set `partial_listing: true` to bound the listing or use it with `population_fields` to measure specific names directly. Status separates listed-only, measured, observed, measured-zero and declared fields. An omitted name does not prove absence.
-- On a sources-only census, `skip_conflicts: true` keeps incompatible sources intact and reports them individually. If all sources conflict, the result is `no-change`. Updates also preserve inherited tag aliases and explain when new evidence cannot replace a retained observation.
-- Inspect flagged parser lines and review groups against the same parser snapshot. A declaration alone cannot satisfy an observed-field requirement. Local batches still commit together.
+If npm still shows an older version, [install from the GitHub release](https://docs.cqlmatic.dev/setup/#install-from-github). The release includes the package and checksums.
 
-## Query checks and hooks
+- Give your agent the project link and ask it to install CQLmatic. The [installation guide](https://docs.cqlmatic.dev/setup/#install-with-an-agent) covers the CLI and the companion skill. You can write and check queries offline.
+- Run `cqlmatic setup` to connect to CrowdStrike's MCP server for searches. If your agent already manages the connection, you can keep it.
+- Run `cqlmatic status --connections` to see the two saved checks. MCP gets a check when the agent verifies the search tool. The API gets one after a successful parser read. This command makes no live request.
 
-- Use `check --json --brief` for compact diagnostics. For long field lists, follow the continuation returned by `env inspect` or use `env inspect --source ID --full` to get every matching record.
-- An ordinary inventory check can warn about an unlisted field when the source listing is incomplete. Measured negatives retain their evidence window and suggest a targeted refresh. Query-only hints stay separate from confirmed inventory work.
-- An unused, valid acceptance is advisory. Invalid directives still block. A named regex capture remains visible when the pattern exceeds the conservative repetition limit.
-- A populated, unchanged group key or selected column can inform later checks within its supported scope. A field missing from a sample remains uncertain. Use `status --guard-events FILE` for explicitly recorded hook outcomes. Silent execution alone cannot establish that a guard ran.
+## Choosing what to check
 
-## Upgrading and recovering work
+- **Quick** checks the sources you select. Choose sources only or include a sample of fields from each source.
+- **Full** checks all sources and needs permission to search `search-all`. To review parsers, use saved files or a separate API client with **NGSIEM Parsers: READ**.
+- In `cqlmatic env inventory`, numbered menus guide you through preparing a search, importing results, confirming sources and setting search limits. You can go back or leave work pending.
 
-Back up the state directory and finish or settle outstanding jobs with their original executable. Version 0.1.17 reads supported 0.1.16 history, including completed native checkpoints. A standalone 0.1.16 receipt lacks the bindings needed for adoption. Use the original version to continue an older checkpoint.
+## Saving a parser key
 
-For a saved native start without a job ID, inspect `--cleanup-status` and export a protected lookup with `--write-lookup FILE`. Leave cleanup pending unless you can identify the exact attempt and establish its terminal outcome. The optional `--audit-correlation` flag prefixes new saved native queries with a per-attempt comment for audit lookup. Protected lookups keep the original query digest and separately record tagged query text. On Falcon NG-SIEM, use Audit Query Activity or `audit_view` where available to match the exact attempt, then obtain separate terminal proof. Receipt or zero results alone cannot settle cleanup.
+Press **k** in setup or run `cqlmatic env inventory --setup-key` in your own terminal. Enter the client ID, secret and base URL at the hidden prompts. Keep them out of chat.
 
-After changing the executable path, reinstall hooks with the original client, server and state settings, then run `env capture --check` for guard installations. See [setup](docs/SETUP.md), [discovery and recovery](docs/ENVIRONMENT.md) and [inventory](docs/INVENTORY.md).
+Choose **Save on this device** to use macOS Keychain, Windows Credential Manager or Linux Secret Service. Saving a key does not start a parser read. You can also choose **Use once** for one approved read or **Later** to skip setup. See [parser access](https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection) for custom inventories, existing key files and accounts that need a member CID.
+
+## Upgrading from 0.1.17
+
+Back up your inventory and finish outstanding searches with the version that started them. You can inspect supported 0.1.17 checkpoints after upgrading. Keep the original executable to resume or settle earlier work. To import a completed 0.1.17 native run, use its checkpoint. Import a standalone one-shot receipt with the version that created it. Receipts already saved in your inventory remain readable.
+
+Run `cqlmatic skill install --client CLIENT` again with [your client name](https://docs.cqlmatic.dev/setup/#install-the-agent-skill), then reload skills or start a new session. The skill includes eight guides and directs your agent to the documentation site when it needs more help.
+
+If you use [search hooks](https://docs.cqlmatic.dev/setup/#check-each-search-before-it-runs), close the client before reinstalling them. Use a stable executable path. The installer now detects temporary npx cache paths.

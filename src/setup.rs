@@ -683,6 +683,12 @@ pub fn verify_discovery(
         .selection
         .as_ref()
         .ok_or_else(|| error("SETUP_SELECTION", "Choose a client and cloud first."))?;
+    if matches!(selected.registration, RegistrationMode::ApiClient { .. }) {
+        return Err(error(
+            "SETUP_ADVANCED_PENDING",
+            "Configure and sign in through the client's approved service plugin, then select host-managed with the same client, cloud and server name before importing discovery. Setup never reads the credential reference or manages tokens.",
+        ));
+    }
     let host_managed = selected.host_managed();
     if (!host_managed && !state.configured) || state.phase == SetupPhase::CommandPending {
         return Err(error(
@@ -825,7 +831,7 @@ pub fn build_plan(
     if matches!(selection.registration, RegistrationMode::ApiClient { .. }) {
         return Err(error(
             "SETUP_ADVANCED_PENDING",
-            "Service mode needs a native client or approved plugin supporting OAuth client credentials. Complete its protected UI configuration; CQLmatic does not handle tokens or read this credential reference.",
+            "Service mode needs a native client or approved plugin supporting OAuth client credentials. Complete its protected UI configuration, then select host-managed with the same client, cloud and server name before importing discovery; CQLmatic does not handle tokens or read this credential reference.",
         ));
     }
     if state.phase == SetupPhase::CommandPending {
@@ -1087,8 +1093,13 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
     let mut next_actions = Vec::new();
     let mut handoff = None;
     let selected = state.selection.as_ref();
+    let version = env!("CARGO_PKG_VERSION");
     match state.phase {
-        SetupPhase::New => next_actions.push("Choose Codex, VS Code Local, Claude Code, a GitHub Copilot surface, or another agent, then select the Falcon cloud (us1, us2, eu1). Claude/Codex/VS Code Local need local executable detection; Copilot's shared configuration adapter does not.".into()),
+        SetupPhase::New => {
+            next_actions.push("Installing for a user? Install the skill first. See https://docs.cqlmatic.dev/setup/#install-with-an-agent".into());
+            next_actions.push("Connect to CrowdStrike's MCP server for Quick or Full discovery. Choose your client and cloud (us1, us2 or eu1). Codex, VS Code Local and Claude Code need a local executable. Copilot can use its shared settings.".into());
+            next_actions.push("Optional CrowdStrike API for Full discovery. Use cqlmatic env inventory --setup-key in your own terminal or use saved parser files.".into());
+        }
         SetupPhase::InstallationRequired => {
             if let Some(s) = selected && let Some(url) = s.client.install_url() { next_actions.push(format!("Install {} from {}; then run cqlmatic setup again. No installer is run automatically.", s.client.label(), url)); }
         }
@@ -1116,40 +1127,51 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
         }
         SetupPhase::Authenticated => next_actions.push("Authentication was reported, but falcon_search_ngsiem is not available. Check the selected host's effective server, Falcon roles, enabled tools and consent, then import a fresh bound report.".into()),
         SetupPhase::ToolDiscoveryVerified => {
-            next_actions.push("Paste the provided handoff into your selected host agent. In cqlmatic env inventory Settings, choose persistent Quick or Full discovery: Quick limits coverage to selected sources, window and depth; Full adds broader field and parser review and can cost more time and model tokens. Confirm the target, window, finite budget and authorization before searches. Settings can switch to Full later without discarding saved evidence.".into());
             if let Some(s) = selected {
+                next_actions.push(format!("Commands below use cqlmatic as shorthand: with npm/npx run npx cqlmatic@{version} followed by the same arguments; with a standalone download use its full executable path unless it is on PATH."));
                 next_actions.push(skill_install_hint(s.client).into());
                 next_actions.push(capture_hook_hint(s));
+                next_actions.push("Start a new agent session or reload skills so the client reads the installed skill and bundled guides before the handoff.".into());
             }
+            next_actions.push("Paste the provided handoff into your agent. Choose Quick or Full in chat. Quick needs no API key. Full takes longer and checks parsers. Approve the target, time and search limits separately. Use Change mode later without discarding saved evidence.".into());
         }
-        SetupPhase::AdvancedPending => next_actions.push("Advanced API-client mode remains pending. Configure the native client's approved service plugin in its protected UI. Use the minimum read scopes; setup never reads your credential reference, obtains tokens, or manages MCP transport.".into()),
+        SetupPhase::AdvancedPending => next_actions.push("Advanced API-client mode remains pending. Configure and sign in through the native client's approved service plugin in its protected UI using minimum read scopes. Then choose agent/cloud again and select host-managed with the same client, cloud and server name. Only that selection can import discovery for the configured service. Setup never reads your credential reference, obtains tokens, or manages MCP transport.".into()),
     }
-    if let Some(s) = selected {
+    if selected.is_some() {
+        next_actions.push("Confirm the appropriate CrowdStrike MCP role (for example CrowdStrikeMCPUserReadOnly), underlying Falcon search/data roles, tenant/member scope, enabled tools and consent with your administrator. An MCP role or OAuth sign-in alone does not grant telemetry access; prefer read-only permissions.".into());
+    }
+    if let Some(s) = selected.filter(|s| {
+        !matches!(s.registration, RegistrationMode::ApiClient { .. })
+            && state.phase != SetupPhase::CommandPending
+            && state.phase != SetupPhase::InstallationRequired
+            && (s.host_managed() || state.configured)
+    }) {
         let host_name = s.host_id.as_deref().unwrap_or(s.client.label());
         let host_id_field = if s.host_id.is_some() { "/host_id" } else { "" };
         if let Some(host_id) = &s.host_id {
             next_actions.push(format!("Selected external host_id: '{host_id}'. Bind its report to this exact host ID, server '{}' and endpoint {}.", s.server_name, s.cloud.endpoint()));
         }
         let identity_guidance = if s.client == ClientKind::External {
-            "Inspect the effective server and confirm supported host-managed authentication. effective_oauth_client_id and effective_config_source are optional operator-supplied fields for external reports; include them only when known."
+            "Inspect the effective server, retain this exact host_id, and confirm supported host-managed authentication. effective_oauth_client_id and effective_config_source are optional operator-supplied fields for external reports; include them only when known."
         } else if s.host_managed() {
             "Inspect the effective server in this host session and confirm it is signed in. effective_oauth_client_id and effective_config_source are optional operator-supplied fields for host-managed reports; include them only when known."
         } else {
             "Inspect the effective server and OAuth client ID in this host session. Claude/Copilot reports require effective_oauth_client_id and effective_config_source matching the selected session; those fields remain optional for legacy Codex/VS Code reports."
         };
-        handoff = Some(format!(
-            "Continue CQLmatic setup in {} using MCP server '{}' at {}. {} {} Discover tools and save a v1 HostToolDiscovery report with client{}/server_name/endpoint/authenticated/tools for `cqlmatic setup` import (its schema is the host_tool_discovery property of `cqlmatic --schema setup`); exact available falcon_search_ngsiem is required for verified discovery. Additional reported tools are advisory and their names do not establish read or write behavior. Reports are caller-supplied evidence, not independent transport or identity attestation. Run `cqlmatic env inventory --help`, then offer a persistent Quick or Full choice in Settings. At the beginning of each relevant MCP assistant session, read `cqlmatic status --json --brief` for bounded pending attempts, refresh_reminder and work-notice flags; obtain focused details only when needed. Use brief inventory action responses for routine bookkeeping. Automatic startup refresh is unavailable; do not prepare, dispatch or scout at session entry. Manual Refresh in `cqlmatic env inventory` or Settings prepares an action without executing MCP calls. When refresh_reminder.show_startup_notice is true, present the 30-day due hint with Run or Remind me in 30 days, then submit acknowledge-refresh-reminder with its exact cycle_sha256 and defer:false. Use defer:true only after the user chooses the 30-day deferral. Acknowledgement records delivery, not completed refresh. For user-requested manual refresh, require protected evidence that this exact host session enforces a finite search lifetime of 1–600 seconds; a client timeout or advertised default is insufficient. Do not repeatedly request automatic-startup capability evidence at each launch. Present separate concise new-work or actionable failure notices at a safe foreground point, then acknowledge the exact displayed notification snapshot or individual revisions. Status, brief reads and background imports do not acknowledge delivery. Preserve the confirmed view and unresolved attempts, and follow docs/MCP-COMPANION.md for dispatch, settlement, import and notifications. Quick limits coverage to selected sources, window and depth; Full adds broader field and parser review and can consume substantial time and model tokens. For Quick, offer the chosen view (keeps its visibility boundary) or explicit search-all (widens the visible-source census), then sources-only (presence checks without field inventory) or sources + field samples (bounded field observations with other fields and parser reviews pending). Confirm cloud/CID, source IDs, exact target/view, absolute UTC window, finite query/time budgets and authorization before any search. Search-all requires separate explicit authorization for that target and window; never select or relay it automatically. Full scouting emits search-all regardless of the saved view; without that authorization use an authorized Quick or selected-source workflow and leave full-map coverage pending. Settings can switch to Full later without discarding saved evidence; Quick evidence alone does not establish Full completion. Use protected local output paths. You perform model reasoning and authorized read-only MCP calls; relay saved MCP results into CQLmatic's offline flow. Where a capture hook or pass-through is registered for this client, discovery results reach CQLmatic without your saving them: after each search, follow next-probe's next_action and save and submit a result only when it asks for one. A list-valued result means completed; result.error means it did not complete, regardless of isError. For refresh and capability settlement, use not-started for a recognized start rejection and timed-out for a hosted cutoff. Lost responses, client waits without an answer, transport errors and unrecognized errors stay unresolved. For a recognized poll failure from the hosted search tool, set search_started_at to the answer's arrival time and use lifetime-expired once recorded_at is at least the retained provider lifetime later. Name the saved answer's SHA-256 and trace ID in evidence. For capability also submit the answer as result_file and keep the case unknown. A recognized final answer ends a format-3 MCP discovery attempt and pauses the run if it has active time left. A narrowed query is a different probe and cannot answer an outstanding attempt. Keep the checkpoint and assert cancellation only if true. After zero results, rerun without the selective filter or field and confirm a non-zero count before concluding no matches. Keep the original source, window and authorized limits; a non-zero control shows data exists there, so check the original field name and value next. After a hosted timeout, narrow the query or window and run again; the job cannot be checked later. Later query execution must retain the confirmed target and view. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
-            host_name,
-            s.server_name,
-            s.cloud.endpoint(),
-            if state.phase == SetupPhase::ToolDiscoveryVerified {
-                "Saved host discovery was imported; recheck host session freshness before use."
-            } else {
-                "Host configuration or authentication has not been independently attested."
-            },
-            identity_guidance,
-            host_id_field,
-        ));
+        let connections = "Use cqlmatic status --connections for this setup and inventory. Show ✅ separately for the CrowdStrike MCP server (verified search tool for this client) and CrowdStrike API (last parser read succeeded) only when shown for the right cloud. Key saved or imported files alone do not verify API access. Skip completed setup steps. Never require the API for Quick or connect just to check status.";
+        handoff = Some(if state.phase == SetupPhase::ToolDiscoveryVerified {
+            format!(
+                "Continue CQLmatic inventory in {host_name} using MCP server '{}' at {}. Saved host discovery was imported; recheck host session freshness before use. {identity_guidance} {connections} Read the installed CQLmatic skill and bundled guide. Commands use cqlmatic as shorthand: run npx cqlmatic@{version} with the same arguments, or the standalone executable path. For a new map, unless the user already chose, ask 'What should I check?' Offer Quick (selected sources, no API key) or Full (all sources and parsers, takes longer). Use the host's choice picker or a numbered list in chat. Wait for the user to choose. Save their choice with set-discovery-mode after initialization. Keep it when resuming. For Full, offer a saved API key, an existing key file or saved parser files. Without a key, offer Help me set up a key, Use saved files, Switch to Quick, or Decide later. Wait for their choice. For setup help, follow the parser guide. Give the user cqlmatic env inventory --setup-key with their installed command and selected --state if needed. Have them run it in their own terminal. Offer Save on this device, Use once for an approved terminal read after confirming the target, or Later. Input is hidden. Wait for Done. After saving, ask approval for fetch-parsers-with-saved-key with page, parser and time limits. No path is needed. After Use once, recheck status before doing anything else. Never open a key file, ask for key values or enter keys on their behalf. At the beginning of each relevant MCP assistant session, read `cqlmatic status --json --brief` for bounded pending attempts, refresh_reminder and work-notice flags; obtain focused details only when needed. Use brief inventory action responses for routine bookkeeping. Automatic startup refresh is unavailable; do not prepare, dispatch or scout at session entry. Manual Refresh in `cqlmatic env inventory` or Settings prepares an action without executing MCP calls. When refresh_reminder.show_startup_notice is true, present the 30-day due hint with Run or Remind me in 30 days, then submit acknowledge-refresh-reminder with its exact cycle_sha256 and defer:false. Use defer:true only after the user chooses the 30-day deferral. Acknowledgement records delivery, not completed refresh. For user-requested manual refresh, require protected evidence that this exact host session enforces a finite search lifetime of 1–600 seconds; a client timeout or advertised default is insufficient. Do not repeatedly request automatic-startup capability evidence at each launch. Present separate concise new-work or actionable failure notices at a safe foreground point, then acknowledge the exact displayed notification snapshot or individual revisions. Status, brief reads and background imports do not acknowledge delivery. Preserve the confirmed view and unresolved attempts, and follow the installed CQLmatic guide or https://docs.cqlmatic.dev/mcp-companion/ for dispatch, settlement, import and notifications. Quick limits coverage to selected sources, window and depth; Full adds broader field and parser review and can consume substantial time and model tokens. Full-map completion requires parser review and reconciliation. Before measuring fields, import approved saved catalog pages and exact-ID definitions or use a separate protected Falcon API client with NGSIEM Parsers: READ for the same environment. Never ask for the secret in chat. See https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection. MCP search access does not retrieve that catalog, and parser write scopes are unnecessary. If parser access or search-all authorization is missing, leave Full completion pending. Never switch modes without the user’s choice. For Quick, offer the chosen view (keeps its visibility boundary) or explicit search-all (widens the visible-source census), then show both options with their descriptions: 'Sources only — See which sources have data.' and 'Sources and fields — Also see a sample of fields from each source.' Wait for their choice. Other fields and parser reviews stay pending. Confirm cloud/CID, source IDs, exact target/view, absolute UTC window, finite query/time budgets and authorization before any search. Search-all requires separate explicit authorization for that target and window; never select or relay it automatically. Full scouting emits search-all regardless of the saved view; without that authorization offer Quick or wait. Change mode can switch to Full later without discarding saved evidence; Quick evidence alone does not establish Full completion. Use protected local output paths. You perform model reasoning and authorized read-only MCP calls; relay saved MCP results into CQLmatic's offline flow. Where a capture hook or pass-through is registered for this client, discovery results reach CQLmatic without your saving them: after each search, follow next-probe's next_action and save and submit a result only when it asks for one. A list-valued result means completed; result.error means it did not complete, regardless of isError. For refresh and capability settlement, use not-started for a recognized start rejection and timed-out for a hosted cutoff. Lost responses, client waits without an answer, transport errors and unrecognized errors stay unresolved. For a recognized poll failure from the hosted search tool, set search_started_at to the answer's arrival time and use lifetime-expired once recorded_at is at least the retained provider lifetime later. Name the saved answer's SHA-256 and trace ID in evidence. For capability also submit the answer as result_file and keep the case unknown. A recognized final answer ends a format-3 MCP discovery attempt and pauses the run if it has active time left. A narrowed query is a different probe and cannot answer an outstanding attempt. Keep the checkpoint and assert cancellation only if true. After zero results, rerun without the selective filter or field and confirm a non-zero count before concluding no matches. Keep the original source, window and authorized limits; a non-zero control shows data exists there, so check the original field name and value next. After a hosted timeout, narrow the query or window and run again; the job cannot be checked later. Later query execution must retain the confirmed target and view. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
+                s.server_name,
+                s.cloud.endpoint()
+            )
+        } else {
+            format!(
+                "Continue CQLmatic setup verification in {host_name} using MCP server '{}' at {}. {identity_guidance} {connections} Confirm appropriate CrowdStrike MCP and underlying Falcon read roles, tenant/member scope, enabled tools and consent. Discover tools without running a search and save a v1 HostToolDiscovery report with client{host_id_field}/server_name/endpoint/authenticated/tools for `cqlmatic setup` import (its schema is the host_tool_discovery property of `cqlmatic --schema setup`); exact available falcon_search_ngsiem is required for verified discovery. Additional reported tools are advisory and their names do not establish read or write behavior. Reports are caller-supplied evidence, not independent transport or identity attestation. Use protected local output paths. Commands use cqlmatic as shorthand: run npx cqlmatic@{version} with the same arguments, or the standalone executable path. Follow the installed CQLmatic guide or https://docs.cqlmatic.dev/setup/. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
+                s.server_name,
+                s.cloud.endpoint()
+            )
+        });
     }
     SetupResult { schema_version: SCHEMA_VERSION, id, state, next_actions, handoff, diagnostics: Vec::new(), sources: vec![
         SourceMetadata { reviewed_on: SOURCE_REVIEWED.into(), title: "CrowdStrike MCP documentation".into(), url: "https://falcon.crowdstrike.com/documentation/".into(), uncertainty: "Endpoint and CIMD guidance is a dated snapshot, not tenant allowlist or role detection. Confirm the exact identity and cloud in current Falcon documentation.".into() },
@@ -1197,30 +1219,40 @@ fn capture_hook_hint(selection: &Selection) -> String {
         ClientKind::CopilotApp => "copilot-app",
         ClientKind::CopilotVscode => "copilot-vscode",
         ClientKind::VsCode | ClientKind::External => {
-            return "To have the client hand search results to CQLmatic, so discovery results arrive without the agent saving them, see the capture hook table and the pass-through in docs/INVENTORY.md (Scrappy mode).".into();
+            return "To have the client hand search results to CQLmatic, so discovery results arrive without the agent saving them, see the capture hook table and the pass-through in the installed CQLmatic guide or https://docs.cqlmatic.dev/inventory/#scrappy-mode-capture-the-agents-searches.".into();
         }
     };
+    let guard = if matches!(selection.client, ClientKind::Codex | ClientKind::ClaudeCode) {
+        " The default also installs a guard that can block searches. Add --hooks capture for capture alone."
+    } else {
+        ""
+    };
+    let trust = if selection.client == ClientKind::Codex {
+        " In Codex review and trust the hooks with /hooks."
+    } else {
+        ""
+    };
     format!(
-        "Let the client hand search results to CQLmatic, so discovery results arrive without the agent saving them: close the client, then run cqlmatic env capture --client {client} --server {} --install (add --state with the inventory state file if you use one). The server name must be the one in the client's tool names.",
+        "Capture is optional. It delivers results without the agent saving them.{guard} Close the client first. Use a stable executable outside the npx cache or supply a durable --program command. Run cqlmatic env capture --client {client} --server {} --install (add --state if using a custom inventory). The server name must be the one in the client's tool names. Reopen the client.{trust} Verify that this session loaded the hooks. A successful --check verifies only the command in that shell. See https://docs.cqlmatic.dev/setup/#check-each-search-before-it-runs.",
         selection.server_name
     )
 }
 fn host_setup_hint(client: ClientKind) -> &'static str {
     match client {
         ClientKind::ClaudeCode => {
-            "Claude Code: native user-scope configuration uses its CIMD identity when allowlisted. Check managed, local, project and session overrides, then sign in through /mcp. See docs/SETUP.md."
+            "Claude Code: native user-scope configuration uses its CIMD identity when allowlisted. Check managed, local, project and session overrides, then sign in through /mcp. See https://docs.cqlmatic.dev/setup/."
         }
         ClientKind::CopilotCli => {
-            "Copilot CLI: copilot (including on Windows) and gh copilot launch the same CLI. Confirm this session's effective oauthClientId after the shared user configuration is written. See docs/SETUP.md."
+            "Copilot CLI: copilot (including on Windows) and gh copilot launch the same CLI. Confirm this session's effective oauthClientId after the shared user configuration is written. See https://docs.cqlmatic.dev/setup/."
         }
         ClientKind::CopilotApp => {
-            "Copilot app: the shared user configuration is available in the app; confirm the entry and oauthClientId in Customize > MCP before connecting. See docs/SETUP.md."
+            "Copilot app: the shared user configuration is available in the app; confirm the entry and oauthClientId in Customize > MCP before connecting. See https://docs.cqlmatic.dev/setup/."
         }
         ClientKind::CopilotVscode => {
-            "VS Code Copilot harness: select Copilot and confirm the shared Copilot Global entry and oauthClientId; the VS Code Local mcp.json adapter is distinct. See docs/SETUP.md."
+            "VS Code Copilot harness: select Copilot and confirm the shared Copilot Global entry and oauthClientId; the VS Code Local mcp.json adapter is distinct. See https://docs.cqlmatic.dev/setup/."
         }
         ClientKind::External => {
-            "Other agent: verify a supported OAuth registration and effective server identity, plus local CLI, protected-file and saved-result access. Otherwise leave setup pending. See docs/SETUP.md."
+            "Other agent: verify a supported OAuth registration and effective server identity, plus local CLI, protected-file and saved-result access. Otherwise leave setup pending. See https://docs.cqlmatic.dev/setup/."
         }
         _ => "",
     }

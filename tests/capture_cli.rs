@@ -391,6 +391,64 @@ fn assert_manual(report: &Value, reason: &str) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn persistent_hooks_do_not_depend_on_an_evictable_npx_launcher() {
+    let home = Temp::new();
+    let executable = home
+        .0
+        .join("_npx/1234/node_modules/cqlmatic/native/linux-x64/cqlmatic");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &executable).unwrap();
+    let mut command = Command::new(&executable);
+    isolated(&mut command, &home.0).args([
+        "env",
+        "capture",
+        "--client",
+        "codex",
+        "--server",
+        SERVER,
+        "--install",
+    ]);
+    let refused = command.output().unwrap();
+    assert!(
+        !settings_file(&home.0, "codex").exists(),
+        "Stored an npx cache path"
+    );
+    assert!(
+        install_error(&refused)["message"]
+            .as_str()
+            .unwrap()
+            .contains("--program")
+    );
+    let stable = report(command.args(["--program", "/opt/tools/cqlmatic"]));
+    assert!(
+        stable["command"]
+            .as_str()
+            .unwrap()
+            .contains("/opt/tools/cqlmatic")
+    );
+    assert!(!stable["command"].as_str().unwrap().contains("_npx"));
+    assert!(
+        stable["next_actions"]
+            .to_string()
+            .contains("--hooks capture")
+    );
+    let mut remove = Command::new(&executable);
+    isolated(&mut remove, &home.0).args([
+        "env",
+        "capture",
+        "--client",
+        "codex",
+        "--server",
+        SERVER,
+        "--install",
+        "--hooks",
+        "none",
+    ]);
+    assert_eq!(report(&mut remove)["hooks"]["guard"], "removed");
+}
+
 #[test]
 fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
     for (client, variable, default, file) in WRITTEN_CLIENTS {

@@ -85,17 +85,55 @@ fn completed_setup_names_an_install_command_that_works() {
             String::from_utf8_lossy(&output.stderr)
         );
         let skill = home.0.join(directory).join("cqlmatic-companion");
+        let instructions = fs::read_to_string(skill.join("SKILL.md")).unwrap();
         assert!(
-            fs::read_to_string(skill.join("SKILL.md"))
-                .unwrap()
-                .starts_with("---\nname: cqlmatic-companion\n"),
+            instructions.starts_with("---\nname: cqlmatic-companion\n"),
             "{client:?}"
         );
-        assert!(skill.join("references/MCP-COMPANION.md").is_file());
+        for required in [
+            "npx cqlmatic@",
+            "NGSIEM Parsers: READ",
+            "What should I check?",
+            "numbered list",
+            "Wait for the user",
+            "Help me set up a key",
+            "env inventory --setup-key",
+            "their own terminal",
+            "Save on this device",
+            "Use once",
+            "Later",
+            "fetch-parsers-with-saved-key",
+            "max_pages",
+            "max_parsers",
+            "max_seconds",
+            "same `--state FILE`",
+            "no credentials path",
+            "Read parsers with saved key",
+            "local terminal",
+            "See which sources have data.",
+            "Also see a sample of fields from each source.",
+            "Use saved files",
+            "Switch to Quick",
+            "Decide later",
+            "Never ask for a secret",
+            "set-discovery-mode",
+            "fetch and read",
+            "https://docs.cqlmatic.dev/",
+            "Offline,",
+            "Send no tenant data",
+        ] {
+            assert!(
+                instructions.contains(required),
+                "Missing {required} for {client:?}"
+            );
+        }
+        for guide in ["MCP-COMPANION.md", "SETUP.md", "INVENTORY.md"] {
+            assert!(skill.join("references").join(guide).is_file(), "{guide}");
+        }
         assert!(
             String::from_utf8(output.stdout)
                 .unwrap()
-                .contains("7 created, 0 updated, 0 unchanged.")
+                .contains("9 created, 0 updated, 0 unchanged.")
         );
     }
     let hint = hint(ClientKind::External);
@@ -156,4 +194,58 @@ fn install_requires_one_target_and_reports_refusals_as_diagnostics() {
     assert_eq!(output.status.code(), Some(2));
     let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(diagnostic["code"], "SKILL_TARGET");
+}
+
+#[test]
+fn link_install_works_outside_a_checkout_before_falcon_setup() {
+    let home = Temp::new();
+    let state = home.0.join("setup.json");
+    let cli = || {
+        let mut cmd = cqlmatic(&home.0);
+        cmd.current_dir(&home.0)
+            .env("XDG_STATE_HOME", &home.0)
+            .env("LOCALAPPDATA", &home.0);
+        cmd
+    };
+    let installed = cli()
+        .args(["skill", "install", "--client", "codex"])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let stdout = String::from_utf8(installed.stdout).unwrap();
+    assert!(stdout.contains("SKILL.md"), "{stdout}");
+    let skill = home.0.join(".agents/skills/cqlmatic-companion");
+    let instructions = fs::read_to_string(skill.join("SKILL.md")).unwrap();
+    assert!(instructions.contains(&format!("npx cqlmatic@{}", env!("CARGO_PKG_VERSION"))));
+    for option in [
+        "Write a query",
+        "Connect to CrowdStrike's MCP server",
+        "Set up the CrowdStrike API",
+        "Search data for Quick or Full discovery.",
+        "Read parsers for Full discovery.",
+        "status --connections",
+        "✅",
+        "Map my environment",
+        "Key saved",
+        "Done",
+    ] {
+        assert!(instructions.contains(option), "{option}");
+    }
+    assert_eq!(fs::read_dir(skill.join("references")).unwrap().count(), 8);
+    let status = cli()
+        .args(["setup", "--json", "--state"])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["state"]["phase"], "new");
+    assert!(!state.exists());
+    assert!(
+        report["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step.as_str().unwrap().contains("#install-with-an-agent"))
+    );
 }
