@@ -1650,6 +1650,7 @@ fn genuine_earlier_discovery_exhausts_without_another_probe() {
         if let Ok(wait) = std::time::Duration::try_from(expiry - time::OffsetDateTime::now_utc()) {
             std::thread::sleep(wait);
         }
+        let producer_inventory = fs::read(state(&dir.0)).unwrap();
         call(current_binary(), &dir.0, scout());
         assert_eq!(
             read(&state(&dir.0))["discovery_runs"][0]["status"],
@@ -1657,6 +1658,9 @@ fn genuine_earlier_discovery_exhausts_without_another_probe() {
         );
         assert_eq!(fs::read(&path).unwrap(), original);
 
+        // Exercise the producer's deadline with its original inventory. The
+        // upgraded scout can write fields the old release does not recognize.
+        fs::write(state(&dir.0), producer_inventory).unwrap();
         let resume = || {
             let output = if version == "0.1.6" {
                 standalone_command(&writer, &path, &["--resume"])

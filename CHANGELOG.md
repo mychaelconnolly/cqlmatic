@@ -7,6 +7,7 @@
 - Choose Quick for selected sources or Full for all sources. Numbered menus guide you through importing results, confirming sources, reviewing parsers and setting search limits.
 - Enter a parser key privately with `env inventory --setup-key`. Save it in the operating system’s credential store, use it for one approved read or skip setup. You can still import saved parser files.
 - Setup checks client support before registration. The hook installer detects temporary npx paths and asks for a stable command.
+- On Windows, the hook installer waits briefly for an open writer to finish before checking for changes. Close the client before installing hooks.
 - Reopen supported 0.1.17 discovery history and inventories with saved native measurements or scout results. Use the original version to resume outstanding work.
 
 ## 0.1.17
