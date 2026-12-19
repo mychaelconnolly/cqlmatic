@@ -1,4 +1,15 @@
 (() => {
+  const motion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  const workflow = document.querySelector('.workflow-flow');
+  if (workflow && !motion.matches && window.IntersectionObserver) {
+    const observer = new window.IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      workflow.classList.add('is-visible');
+      observer.disconnect();
+    });
+    observer.observe(workflow);
+  }
+
   const container = document.querySelector('.code-example');
   if (!container) return;
   const slides = Array.from(container.querySelectorAll('.example-slide'));
@@ -8,7 +19,6 @@
   const INTERVAL_MS = 9500;
   const CROSS_DELAY_MS = 110;
   const SETTLE_MS = 640;
-  const motion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
   let current = 0;
   let hovered = false;
