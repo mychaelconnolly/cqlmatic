@@ -1,11 +1,11 @@
 {
-  "version": "0.1.18",
+  "version": "0.1.19",
   "binaries": {
     "darwin-arm64": {
-      "sha256": "bdcc6c44108308ef36620e061ff4c225c3e90999c31f266a2a3f207d47071be1"
+      "sha256": "d60db7e2bcb8882872fc8f16330c429b56f45be69b65422cd6c10d1f4e742f2b"
     },
     "linux-x64": {
-      "sha256": "cb93f6363eb6ea427abc2b71663c20f62ae6a65af87dbbc8f53a24c03040040a"
+      "sha256": "af24143ede094897d1d09b5a032880135e4d9cba632eff50e33e7575c978610a"
     }
   }
 }
