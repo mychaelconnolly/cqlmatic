@@ -535,12 +535,13 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             | "0.1.15"
             | "0.1.16"
             | "0.1.17"
+            | "0.1.18"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
     let earlier_measurements = historical_ended_attempts
         && !matches!(
             state.producer_version.as_str(),
-            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17"
+            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17" | "0.1.18"
         );
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(state.request.repository(), &attempt.probe);
@@ -626,7 +627,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             return Err(tampered());
         }
         if state.producer_version != producer
-            && !(state.producer_version == "0.1.17"
+            && !(matches!(state.producer_version.as_str(), "0.1.17" | "0.1.18")
                 && state.discovery_algorithm == DISCOVERY_ALGORITHM
                 && session.transport == Transport::Native)
             && (attempt.dispatch_phase.is_some()
@@ -2532,58 +2533,61 @@ mod tests {
         .unwrap();
         assert_eq!(run_native(&path, &mut Native).unwrap().status, "complete");
         let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        saved["producer_version"] = serde_json::json!("0.1.17");
-        assert_eq!(
-            saved["session"]["attempts"][0]["dispatch_phase"],
-            "job-started"
-        );
-        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        let before = fs::read(&path).unwrap();
-        let history = inspect_state_for_producer(&path, "0.1.18").unwrap();
-        assert_eq!(history.status, "activated");
-        assert!(!has_in_flight(&history));
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(
-            require_current_producer(&history).is_err(),
-            env!("CARGO_PKG_VERSION") != "0.1.17"
-        );
-
-        for case in [
-            "earlier-producer",
-            "earlier-plan",
-            "mcp",
-            "missing-job",
-            "bad-ended-time",
-            "bad-capture",
-        ] {
-            let mut altered = saved.clone();
-            match case {
-                "earlier-producer" => altered["producer_version"] = serde_json::json!("0.1.16"),
-                "earlier-plan" => {
-                    altered["discovery_algorithm"] = serde_json::json!(PREVIOUS_DISCOVERY_ALGORITHM)
-                }
-                "mcp" => altered["session"]["transport"] = serde_json::json!("mcp"),
-                "missing-job" => altered["session"]["attempts"][0]["job_id"] = Value::Null,
-                "bad-ended-time" => {
-                    altered["session"]["attempts"][0]["dispatch_ended_at"] =
-                        serde_json::json!("2025-01-01T00:00:00Z")
-                }
-                "bad-capture" => altered["session"]["capture_sha256"] = serde_json::json!({}),
-                _ => unreachable!(),
-            }
-            let state: State = serde_json::from_value(altered.clone()).unwrap();
-            altered["session"]["binding_sha256"] =
-                serde_json::json!(binding(&state, state.session.as_ref().unwrap()).unwrap());
-            fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
-            let before = fs::read(&path).unwrap();
+        for producer in ["0.1.17", "0.1.18"] {
+            saved["producer_version"] = serde_json::json!(producer);
             assert_eq!(
-                inspect_state_for_producer(&path, "0.1.18")
-                    .unwrap_err()
-                    .code,
-                "MCP_STATE_TAMPERED",
-                "{case}"
+                saved["session"]["attempts"][0]["dispatch_phase"],
+                "job-started"
             );
+            fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let before = fs::read(&path).unwrap();
+            let history = inspect_state_for_producer(&path, "0.1.19").unwrap();
+            assert_eq!(history.status, "activated");
+            assert!(!has_in_flight(&history));
             assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(
+                require_current_producer(&history).is_err(),
+                env!("CARGO_PKG_VERSION") != producer
+            );
+
+            for case in [
+                "earlier-producer",
+                "earlier-plan",
+                "mcp",
+                "missing-job",
+                "bad-ended-time",
+                "bad-capture",
+            ] {
+                let mut altered = saved.clone();
+                match case {
+                    "earlier-producer" => altered["producer_version"] = serde_json::json!("0.1.16"),
+                    "earlier-plan" => {
+                        altered["discovery_algorithm"] =
+                            serde_json::json!(PREVIOUS_DISCOVERY_ALGORITHM)
+                    }
+                    "mcp" => altered["session"]["transport"] = serde_json::json!("mcp"),
+                    "missing-job" => altered["session"]["attempts"][0]["job_id"] = Value::Null,
+                    "bad-ended-time" => {
+                        altered["session"]["attempts"][0]["dispatch_ended_at"] =
+                            serde_json::json!("2025-01-01T00:00:00Z")
+                    }
+                    "bad-capture" => altered["session"]["capture_sha256"] = serde_json::json!({}),
+                    _ => unreachable!(),
+                }
+                let state: State = serde_json::from_value(altered.clone()).unwrap();
+                altered["session"]["binding_sha256"] =
+                    serde_json::json!(binding(&state, state.session.as_ref().unwrap()).unwrap());
+                fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+                let before = fs::read(&path).unwrap();
+                assert_eq!(
+                    inspect_state_for_producer(&path, "0.1.19")
+                        .unwrap_err()
+                        .code,
+                    "MCP_STATE_TAMPERED",
+                    "{case}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), before);
+            }
         }
     }
 

@@ -336,7 +336,7 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     discovery::validate_request(request).map_err(|_| tampered())?;
     if proof.schema_version != 1
         || (proof.producer_version != env!("CARGO_PKG_VERSION")
-            && !(retained && proof.producer_version == "0.1.17"))
+            && !(retained && matches!(proof.producer_version.as_str(), "0.1.17" | "0.1.18")))
         || proof.discovery_algorithm != DISCOVERY_ALGORITHM
         || proof.request_sha256 != digest(request)
         || report.schema_version != 1
@@ -716,6 +716,7 @@ mod tests {
         for (producer, algorithm) in [
             (PREVIOUS_PRODUCER, PREVIOUS_DISCOVERY_ALGORITHM),
             ("0.1.17", DISCOVERY_ALGORITHM),
+            ("0.1.18", DISCOVERY_ALGORITHM),
         ] {
             let (directory, bytes, mut pack) = completed_checkpoint();
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
@@ -766,7 +767,7 @@ mod tests {
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
         let (mut report, pack) = one_shot_receipt();
-        for producer in ["0.1.16", "0.1.17", "999.0.0"] {
+        for producer in ["0.1.16", "0.1.17", "0.1.18", "999.0.0"] {
             if producer == env!("CARGO_PKG_VERSION") {
                 continue;
             }
@@ -778,7 +779,7 @@ mod tests {
             assert!(verify_native_proof(&bytes, &pack).is_err(), "{producer}");
             assert_eq!(
                 verify_native_snapshot(&bytes).is_ok(),
-                producer == "0.1.17",
+                matches!(producer, "0.1.17" | "0.1.18"),
                 "{producer}"
             );
         }

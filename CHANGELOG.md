@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19
+
+- Identify the "THIS IS CQL" agent as a Second Prize Winner in the 2026 CrowdStrike AgentWorks Hackathon on the website and in the README.
+- Read supported 0.1.18 discovery checkpoints. Use the original version to resume outstanding work.
+
 ## 0.1.18
 
 - Ask your agent to install CQLmatic from a project link. The companion skill includes eight guides and points to the documentation site for more help.

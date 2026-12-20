@@ -139,6 +139,7 @@ test('opening award credit identifies the agent and keeps documentation discover
   for (const document of [html, readme]) {
     assert.equal((document.match(/src="[^"\n]*agentworks-expert-builder-2026\.png"/g) || []).length, 1);
     assert.match(document, /alt="[^"]*awarded to the &quot;THIS IS CQL&quot; agent"/);
+    assert.match(document, /Second Prize Winner/);
     assert.match(document, /November 2, 2026 hackathon winners announcement/);
     assert.doesNotMatch(document, /## Project background|cqlmatic-windows-x86_64\.exe/);
   }

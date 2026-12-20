@@ -23,12 +23,12 @@ function fixture(t, body = 'process.exit(0);') {
   const packagePath = path.join(root, 'package.json');
   const executable = `#!${process.execPath}\n${body}\n`;
   const manifest = {
-    version: '0.1.18',
+    version: '0.1.19',
     binaries: { [tuple]: { sha256: createHash('sha256').update(executable).digest('hex') } },
   };
   fs.writeFileSync(launcher, launcherSource);
   fs.writeFileSync(binary, executable, { mode: 0o755 });
-  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.1.18' }));
+  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.1.19' }));
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
   return { root, launcher, binary, manifestPath, packagePath, manifest };
 }
@@ -82,13 +82,13 @@ test('rejects missing, malformed and mismatched version metadata', { skip: !supp
     ['malformed package', (f) => fs.writeFileSync(f.packagePath, '{'), /Invalid.*JSON/],
     ['missing version', (f) => fs.writeFileSync(f.packagePath, '{}'), /versions/],
     ['wrong package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.2.0"}'), /versions/],
-    ['previous package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.1.17"}'), /versions/],
+    ['previous package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.1.18"}'), /versions/],
     ['wrong manifest version', (f) => {
       f.manifest.version = '0.2.0';
       fs.writeFileSync(f.manifestPath, JSON.stringify(f.manifest));
     }, /versions/],
     ['previous manifest version', (f) => {
-      f.manifest.version = '0.1.17';
+      f.manifest.version = '0.1.18';
       fs.writeFileSync(f.manifestPath, JSON.stringify(f.manifest));
     }, /versions/],
   ]) {

@@ -15,7 +15,7 @@ use std::{
 #[path = "support/inventory_release.rs"]
 mod released;
 
-const PREVIOUS_PRODUCER: &str = "0.1.17";
+const PREVIOUS_PRODUCER: &str = "0.1.18";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -851,11 +851,20 @@ fn genuine_version_0116_timed_out_attempt_allows_unrelated_scout() {
 #[test]
 #[ignore = "Set CQLMATIC_V0117_BINARY to the unmodified release executable and run with CQLmatic 0.1.18 or later"]
 fn genuine_version_0117_timed_out_attempt_allows_unrelated_scout() {
-    let writer = PathBuf::from(
-        std::env::var_os("CQLMATIC_V0117_BINARY")
-            .expect("Set CQLMATIC_V0117_BINARY to the unmodified CQLmatic 0.1.17 executable"),
-    );
-    verify_binary(&writer, "0.1.17");
+    assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0117_BINARY", "0.1.17");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0118_BINARY to the unmodified release executable and run with CQLmatic 0.1.19 or later"]
+fn genuine_version_0118_timed_out_attempt_allows_unrelated_scout() {
+    assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0118_BINARY", "0.1.18");
+}
+
+fn assert_v6_timeout_allows_unrelated_scout(variable: &str, version: &str) {
+    let writer = PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| {
+        panic!("Set {variable} to the unmodified CQLmatic {version} executable")
+    }));
+    verify_binary(&writer, version);
     let reader = current_binary();
     let dir = Temp::new();
     setup_with(&writer, &dir.0);
@@ -866,7 +875,7 @@ fn genuine_version_0117_timed_out_attempt_allows_unrelated_scout() {
     let path = checkpoint(&dir.0, 0);
     let retained = fs::read(&path).unwrap();
     let saved: Value = serde_json::from_slice(&retained).unwrap();
-    assert_eq!(saved["producer_version"], "0.1.17");
+    assert_eq!(saved["producer_version"], version);
     assert_eq!(saved["discovery_algorithm"], "bounded-discovery-v6");
     assert_eq!(saved["session"]["attempts"][0]["outcome"], "timed-out");
 
