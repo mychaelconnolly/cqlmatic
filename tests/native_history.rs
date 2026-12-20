@@ -11,6 +11,7 @@ const FIXTURE_ENV: &str = "CQLMATIC_NATIVE_HISTORY_DIR";
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 const PREVIOUS_ALGORITHM: &str = "bounded-discovery-v5";
 const RELEASE_0117_FIXTURE_ENV: &str = "CQLMATIC_V0117_NATIVE_HISTORY_DIR";
+const RELEASE_0118_FIXTURE_ENV: &str = "CQLMATIC_V0118_NATIVE_HISTORY_DIR";
 
 struct Temp(PathBuf);
 
@@ -494,8 +495,18 @@ fn negative_controls(fixture_env: &str, producer: &str, algorithm: &str) {
 #[test]
 #[ignore = "Set CQLMATIC_V0117_NATIVE_HISTORY_DIR and CQLMATIC_V0117_BINARY to genuine 0.1.17 fixtures and executable"]
 fn genuine_version_0117_retained_one_shot_inventory_survives_upgrade() {
-    let source = PathBuf::from(std::env::var_os(RELEASE_0117_FIXTURE_ENV).unwrap());
-    let binary = PathBuf::from(std::env::var_os("CQLMATIC_V0117_BINARY").unwrap());
+    retained_one_shot_inventory(RELEASE_0117_FIXTURE_ENV, "CQLMATIC_V0117_BINARY", "0.1.17");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0118_NATIVE_HISTORY_DIR and CQLMATIC_V0118_BINARY to genuine 0.1.18 fixtures and executable"]
+fn genuine_version_0118_retained_one_shot_inventory_survives_upgrade() {
+    retained_one_shot_inventory(RELEASE_0118_FIXTURE_ENV, "CQLMATIC_V0118_BINARY", "0.1.18");
+}
+
+fn retained_one_shot_inventory(fixture_env: &str, binary_env: &str, version: &str) {
+    let source = PathBuf::from(std::env::var_os(fixture_env).unwrap());
+    let binary = PathBuf::from(std::env::var_os(binary_env).unwrap());
     assert_eq!(
         String::from_utf8(
             Command::new(&binary)
@@ -506,7 +517,7 @@ fn genuine_version_0117_retained_one_shot_inventory_survives_upgrade() {
         )
         .unwrap()
         .trim(),
-        "cqlmatic 0.1.17"
+        format!("cqlmatic {version}")
     );
     for scout in [false, true] {
         let temp = Temp::new();
@@ -516,7 +527,7 @@ fn genuine_version_0117_retained_one_shot_inventory_survives_upgrade() {
             "oneshot-receipt.json"
         });
         let report = read_json(&receipt);
-        assert_eq!(report["native_proof"]["producer_version"], "0.1.17");
+        assert_eq!(report["native_proof"]["producer_version"], version);
         let request = &report["native_proof"]["request"];
         let confirmed = temp.inventory_binary(
             &binary,
