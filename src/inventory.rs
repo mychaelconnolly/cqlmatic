@@ -2867,8 +2867,8 @@ pub fn disjunctive_type_source_hints(query: &str) -> Vec<InventoryHint> {
         };
         match op.as_str() {
             "==" => match (left.as_ref(), right.as_ref()) {
-                (AstValue::Word(field), AstValue::String(text) | AstValue::Word(text))
-                | (AstValue::String(text) | AstValue::Word(text), AstValue::Word(field))
+                (AstValue::Word(field), AstValue::String(text))
+                | (AstValue::String(text), AstValue::Word(field))
                     if field == "#type" =>
                 {
                     literal_type(text).map(|t| BTreeSet::from([t]))

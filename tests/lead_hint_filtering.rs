@@ -691,12 +691,23 @@ fn filters_do_not_create_sources_while_new_types_and_disjunctions_remain_actiona
     let pack = build_pack(&[(
         Some("synth_repo"),
         Some("alpha_type"),
-        &[FieldSpec::observed("known_field")],
+        &[
+            FieldSpec::observed("known_field"),
+            FieldSpec::observed("expected_type"),
+        ],
     )]);
 
     // 1. Filter-only queries (event filter, regex, wildcard, text:startsWith, negation) never
     // establish a new source in pending_inventory on either check or capture.
     for (query, expected_tally) in [
+        (
+            "#repo=synth_repo | test(#type == expected_type) | count()",
+            "not-creditable",
+        ),
+        (
+            "#repo=synth_repo | test(expected_type == #type) | count()",
+            "not-creditable",
+        ),
         (
             r##"#repo=synth_repo #event_simpleName=EventAlpha | known_field=* | count()"##,
             "not-creditable",
@@ -790,6 +801,10 @@ fn filters_do_not_create_sources_while_new_types_and_disjunctions_remain_actiona
         (
             r##"#repo=synth_repo | test(#type == "novel_four") | count()"##,
             vec!["novel_four"],
+        ),
+        (
+            r##"#repo=synth_repo | test("expected_type" == #type) | count()"##,
+            vec!["expected_type"],
         ),
     ] {
         let cap_dir = Temp::new();
