@@ -1427,7 +1427,7 @@ fn project_patterns(
     let matches = |field: &str| {
         patterns
             .iter()
-            .any(|pattern| crate::catalog::field_pattern_matches(pattern, field))
+            .any(|pattern| crate::catalog::projection_matches(pattern, field))
     };
     // Filter open deployment inputs too, without claiming a complete column list.
     // Materialize only concrete member names used by this query before filtering

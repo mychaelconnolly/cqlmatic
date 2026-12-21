@@ -5310,7 +5310,7 @@ fn expand_projection(
     let matches = |field: &str| {
         patterns
             .iter()
-            .any(|p| catalog::field_pattern_matches(p, field))
+            .any(|p| catalog::projection_matches(p, field))
     };
     if let Some(fields) = available {
         selected.extend(
@@ -5332,7 +5332,7 @@ fn expand_projection(
                 element_of(fields, name)
                     || fields
                         .iter()
-                        .any(|f| f.contains(['*', '?']) && catalog::field_pattern_matches(f, name))
+                        .any(|f| f.contains(['*', '?']) && catalog::projection_matches(f, name))
             })
         {
             selected.insert(name.into());

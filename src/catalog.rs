@@ -1230,7 +1230,33 @@ impl<'a> ProjectionNames<'a> {
         self.names.get_or_init(|| {
             let mut names = BTreeSet::from(["@timestamp".into()]);
             projection_names(self.root, &mut names);
-            names.retain(|name| !name.contains(['*', '?']));
+            // A whole-array read may have no explicit indexed reads. Include an
+            // index matching each numeric mask, using the actual array name even
+            // when the projection also uses a wildcard in the prefix.
+            let masks: Vec<_> = names
+                .extract_if(.., |name| name.contains(['*', '?']))
+                .collect();
+            let arrays: Vec<_> = names
+                .iter()
+                .filter_map(|name| name.strip_suffix("[]").map(str::to_owned))
+                .collect();
+            for base in arrays {
+                names.insert(format!("{base}[0]"));
+                for mask in &masks {
+                    if let Some((prefix, index)) =
+                        mask.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+                        && index
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'?' | b'*'))
+                        && field_pattern_matches(prefix, &base)
+                    {
+                        let digits = index.replace('*', "").replace('?', "0");
+                        if !digits.is_empty() {
+                            names.insert(format!("{base}[{digits}]"));
+                        }
+                    }
+                }
+            }
             names
         })
     }
@@ -1265,18 +1291,6 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
                     for field in fields(v) {
                         if name == "array" && spec.name.starts_with("array:") {
                             names.insert(format!("{}[]", field.trim_end_matches("[]")));
-                        } else if matches!(spec.name, "select" | "table")
-                            && field.contains(['*', '?'])
-                        {
-                            // Whole-array operations need to know whether any index can
-                            // survive, even if the query never reads a specific index.
-                            if let Some((base, mask)) =
-                                field.strip_suffix(']').and_then(|s| s.rsplit_once('['))
-                                && mask.contains('?')
-                                && mask.bytes().all(|b| b.is_ascii_digit() || b == b'?')
-                            {
-                                names.insert(format!("{base}[{}]", mask.replace('?', "0")));
-                            }
                         } else {
                             names.insert(field);
                         }
@@ -1331,16 +1345,32 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
 
 /// Match a whole field name, with '*' for any sequence and '?' for one character.
 pub fn field_pattern_matches(pattern: &str, text: &str) -> bool {
+    match_pattern(pattern, text, false)
+}
+
+/// An empty array index represents all possible index widths. Only a star can
+/// cover that span. Single-character matches are checked on concrete reads.
+pub(crate) fn projection_matches(pattern: &str, field: &str) -> bool {
+    match_pattern(pattern, field, true)
+}
+
+fn match_pattern(pattern: &str, text: &str, logical_indices: bool) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern == text;
     }
     let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let mut t = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if logical_indices && ch == ']' && t.last() == Some(&Some('[')) {
+            t.push(None);
+        }
+        t.push(Some(ch));
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star = None;
     let mut match_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && t[ti].is_some_and(|ch| p[pi] == '?' || p[pi] == ch) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {

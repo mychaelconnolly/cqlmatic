@@ -372,6 +372,36 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
 }
 
 #[test]
+fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
+    for first in [r#"select(["parts??"])"#, r#"table(["parts??"], limit=max)"#] {
+        let q = format!(
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | {first} | select(["*"]) | table([parts[0]], limit=max)"#
+        );
+        let result = check(&q, false);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{q}: {result:?}");
+        assert_eq!(
+            result.grounding.basis["example:*:parts[0]"],
+            "not exported by preceding query"
+        );
+    }
+}
+
+#[test]
+fn a_whole_array_read_can_follow_an_index_or_name_glob() {
+    for mask in ["*[?]", "p*[??]", "parts[1*]", "parts[?*]"] {
+        let q = format!(
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | select(["{mask}"]) | array:length(parts)"#
+        );
+        let result = check(&q, true);
+        assert_eq!(result.outcome, Outcome::Ready, "{q}: {result:?}");
+        assert_eq!(
+            result.grounding.basis["example:*:parts[]"],
+            "query-produced"
+        );
+    }
+}
+
+#[test]
 fn logical_arrays_cannot_be_created_or_retained_by_literal_name_collisions() {
     for query in [
         r#"#repo=example | "spoof[]":=1 | spoof[0]=*"#,
