@@ -64,6 +64,10 @@ Each `select` or `table` filters the fields still available at that stage. After
 
 For example, after `parts := splitString(user, by=",")`, a projection that keeps only `user*` drops the generated parts. Adding `parts[0]` retains that index alone. Adding `"parts[?]"` retains single-digit indices, so `parts[0]` survives and `parts[10]` drops out.
 
+Successive patterns can keep a common index. For example, `select(["parts[1?]"]) | select(["parts[?2]"])` leaves `parts[12]` available to `array:length(parts)` if it exists. Dropping that last matching index removes the array from the projection.
+
+If the combination of index patterns exceeds the analysis budget, the checker reports `CQL_UNSUPPORTED_BUDGET`. Simplify the patterns or name the indices you need.
+
 ### Expressions and arguments
 
 An argument is `{"value": EXPRESSION}` for a positional argument or `{"name":"ARG","value":EXPRESSION}` for a named argument. `name` defaults to absent. Argument order is retained; duplicate resolved names, excess positional arguments, unknown arguments, and missing required arguments are diagnosed. Prefer named arguments when multiple roles could be confused. `readFile` combines multiple unnamed resources in order. `math:mod` accepts only `field` unnamed; give `divisor` by name, as in `math:mod(y, divisor=3)`. An array-valued parameter does not imply arbitrary variadic support for other functions.

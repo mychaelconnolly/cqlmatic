@@ -50,6 +50,14 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    if checker.projection_names.exceeded_budget() {
+        checker.unsupported(
+            "CQL_UNSUPPORTED_BUDGET",
+            "Array projection analysis exceeded its budget. Simplify the wildcard patterns.",
+            None,
+            false,
+        );
+    }
     let bare = super::parser::bare_comparisons(pipeline, query);
     if !bare.is_empty() {
         let mut scan = LiteralScan {
@@ -5307,6 +5315,11 @@ fn expand_projection(
     {
         return fields.clone();
     }
+    let Some(names) = names.get() else {
+        return available
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from(["*".into()]));
+    };
     let matches = |field: &str| {
         patterns
             .iter()
@@ -5326,7 +5339,7 @@ fn expand_projection(
             return selected;
         }
     }
-    for name in names.get() {
+    for name in names {
         if matches(name)
             && available.is_none_or(|fields| {
                 element_of(fields, name)

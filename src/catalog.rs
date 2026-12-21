@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::OnceLock,
 };
 
@@ -1215,7 +1215,7 @@ pub fn static_field_list(value: &Value) -> Option<Vec<&str>> {
 /// filtering, never evidence that the input contains a column.
 pub(crate) struct ProjectionNames<'a> {
     root: &'a Pipeline,
-    names: std::cell::OnceCell<BTreeSet<String>>,
+    names: std::cell::OnceCell<Option<BTreeSet<String>>>,
 }
 
 impl<'a> ProjectionNames<'a> {
@@ -1226,40 +1226,110 @@ impl<'a> ProjectionNames<'a> {
         }
     }
 
-    pub fn get(&self) -> &BTreeSet<String> {
-        self.names.get_or_init(|| {
-            let mut names = BTreeSet::from(["@timestamp".into()]);
-            projection_names(self.root, &mut names);
-            // A whole-array read may have no explicit indexed reads. Include an
-            // index matching each numeric mask, using the actual array name even
-            // when the projection also uses a wildcard in the prefix.
-            let masks: Vec<_> = names
-                .extract_if(.., |name| name.contains(['*', '?']))
-                .collect();
-            let arrays: Vec<_> = names
-                .iter()
-                .filter_map(|name| name.strip_suffix("[]").map(str::to_owned))
-                .collect();
-            for base in arrays {
-                names.insert(format!("{base}[0]"));
-                for mask in &masks {
-                    if let Some((prefix, index)) =
-                        mask.strip_suffix(']').and_then(|s| s.rsplit_once('['))
-                        && index
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || matches!(b, b'?' | b'*'))
-                        && field_pattern_matches(prefix, &base)
-                    {
-                        let digits = index.replace('*', "").replace('?', "0");
-                        if !digits.is_empty() {
-                            names.insert(format!("{base}[{digits}]"));
-                        }
-                    }
-                }
-            }
-            names
-        })
+    pub fn exceeded_budget(&self) -> bool {
+        matches!(self.names.get(), Some(None))
     }
+
+    pub fn expanded(&self) -> Option<&BTreeSet<String>> {
+        self.names.get()?.as_ref()
+    }
+
+    pub fn get(&self) -> Option<&BTreeSet<String>> {
+        self.names
+            .get_or_init(|| {
+                let mut names = BTreeSet::from(["@timestamp".into()]);
+                projection_names(self.root, &mut names);
+                let masks: Vec<_> = names
+                    .extract_if(.., |name| name.contains(['*', '?']))
+                    .collect();
+                let arrays: Vec<_> = names
+                    .iter()
+                    .filter_map(|name| name.strip_suffix("[]").map(str::to_owned))
+                    .collect();
+                let mut budget = crate::contracts::MAX_QUERY_UTF16;
+                for base in arrays {
+                    let prefix = format!("{base}[");
+                    // A literal removal can distinguish two otherwise equivalent indices.
+                    let literals = names
+                        .range(prefix.clone()..)
+                        .take_while(|s| s.starts_with(&prefix))
+                        .filter(|s| s.ends_with(']') && !s.ends_with("[]"));
+                    let patterns: Vec<_> =
+                        masks.iter().chain(literals).map(String::as_str).collect();
+                    let members = projected_members(&prefix, &patterns, &mut budget)?;
+                    names.extend(members);
+                }
+                Some(names)
+            })
+            .as_ref()
+    }
+}
+
+/// A whole-array read may never name a concrete index. Walk the globs together
+/// and keep one member for each distinct set of matching patterns. For example,
+/// [1?] and [?2] need a shared representative [12] as well as separate ones.
+fn projected_members(prefix: &str, patterns: &[&str], budget: &mut usize) -> Option<Vec<String>> {
+    // Each position names a pattern and the byte offset of its unmatched suffix.
+    // A star can consume the character or let the next token consume it.
+    let advance = |positions: &[(usize, usize)], ch: char| {
+        let mut next = Vec::new();
+        for &(id, offset) in positions {
+            let pattern = patterns[id];
+            let suffix = &pattern[offset..];
+            let tail = suffix.trim_start_matches('*');
+            if tail.len() < suffix.len() {
+                next.push((id, pattern.len() - tail.len() - 1));
+            }
+            if let Some(rest) = tail.strip_prefix(['?', ch]) {
+                next.push((id, pattern.len() - rest.len()));
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        next
+    };
+    let mut start: Vec<_> = (0..patterns.len()).map(|id| (id, 0)).collect();
+    for ch in prefix.chars() {
+        if start.is_empty() {
+            break;
+        }
+        *budget = budget.checked_sub(start.len())?;
+        start = advance(&start, ch);
+    }
+    let mut queue = VecDeque::from([(start, String::new())]);
+    let mut seen = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    let mut members = Vec::new();
+    // Equivalent prefixes have identical continuations, even for unbounded '*'.
+    // Bound the combined state and string expansion across all arrays in the query.
+    while let Some((positions, digits)) = queue.pop_front() {
+        for digit in '0'..='9' {
+            let next = advance(&positions, digit);
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            *budget = budget.checked_sub(next.len() + digits.len() + 1)?;
+            let index = format!("{digits}{digit}");
+            let mut matches: Vec<_> = advance(&next, ']')
+                .into_iter()
+                .filter_map(|(id, pos)| {
+                    patterns[id][pos..]
+                        .trim_start_matches('*')
+                        .is_empty()
+                        .then_some(id)
+                })
+                .collect();
+            matches.dedup();
+            // Keep the empty set too. Outside a narrowing projection, dropping
+            // a literal index still leaves other possible indices.
+            if emitted.insert(matches) {
+                *budget = budget.checked_sub(prefix.len() + index.len() + 1)?;
+                members.push(format!("{prefix}{index}]"));
+            }
+            queue.push_back((next, index));
+        }
+    }
+    Some(members)
 }
 
 fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
@@ -1287,7 +1357,7 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
         );
         for (name, v) in &resolved.ordered {
             match spec.argument_role(name) {
-                ArgumentRole::InputField | ArgumentRole::ForeignField => {
+                ArgumentRole::InputField | ArgumentRole::ForeignField | ArgumentRole::Removal => {
                     for field in fields(v) {
                         if name == "array" && spec.name.starts_with("array:") {
                             names.insert(format!("{}[]", field.trim_end_matches("[]")));

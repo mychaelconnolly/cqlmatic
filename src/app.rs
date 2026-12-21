@@ -1180,6 +1180,29 @@ impl Flow {
         }
         self.removed.insert(field);
     }
+    fn drop_field(&mut self, field: String, names: &crate::catalog::ProjectionNames<'_>) {
+        self.definite.remove(&field);
+        self.derived.remove(&field);
+        self.conditional.remove(&field);
+        self.remove(field.clone());
+        if let Some(available) = &mut self.available {
+            available.remove(&field);
+            return;
+        }
+        // On open input only exclusions track the last projected member.
+        if let Some((base, _)) = field.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+            && let Some(names) = names.expanded()
+        {
+            let array = format!("{base}[]");
+            if names.contains(&array)
+                && !names
+                    .iter()
+                    .any(|member| array_element(member, &array) && !self.absent(member))
+            {
+                self.remove(array);
+            }
+        }
+    }
     fn removed_in(&self, removed: &BTreeSet<String>, field: &str) -> bool {
         removed.iter().any(|removed| {
             removed == field || removed.contains("[]") && array_element(field, removed)
@@ -1200,6 +1223,8 @@ impl Flow {
     }
     fn array_absent(&self, array: &str) -> bool {
         !self.array_produces(array)
+            && !element_written(&self.derived, array)
+            && !element_written(&self.conditional, array)
             && (self.removed.iter().any(|removed| {
                 removed == array || removed.contains("[]") && array_covers(removed, array)
             }) || !self.unknown_namespace(array)
@@ -1430,9 +1455,9 @@ fn project_patterns(
             .any(|pattern| crate::catalog::projection_matches(pattern, field))
     };
     // Filter open deployment inputs too, without claiming a complete column list.
-    // Materialize only concrete member names used by this query before filtering
+    // Materialize concrete reads and representatives of index intersections before filtering
     // the logical array. A pattern such as parts[?] matches parts[0] but not parts[].
-    let names = names.get();
+    let Some(names) = names.get() else { return };
     for field in names {
         if !matches(field) {
             if state.available.is_none()
@@ -1599,6 +1624,11 @@ fn requirements<'a>(
         },
         &mut out,
     );
+    if out.projection_names.exceeded_budget() {
+        // Validation reports the unsupported projection. Do not infer input
+        // evidence from an incomplete scan, including during capture.
+        return (Vec::new(), Vec::new());
+    }
     (out.requirements, out.comparisons)
 }
 fn array_element(field: &str, array: &str) -> bool {
@@ -3188,13 +3218,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         "drop" => {
                             if let Some(fields) = resolved.arguments.get("fields") {
                                 for field in fields_of(fields) {
-                                    state.definite.remove(&field);
-                                    state.derived.remove(&field);
-                                    state.conditional.remove(&field);
-                                    state.remove(field.clone());
-                                    if let Some(available) = &mut state.available {
-                                        available.remove(&field);
-                                    }
+                                    state.drop_field(field, &out.projection_names);
                                 }
                             }
                         }

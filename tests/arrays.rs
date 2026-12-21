@@ -372,6 +372,124 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
 }
 
 #[test]
+fn whole_array_reads_require_a_common_member_across_projections() {
+    let start = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for (stages, survives) in [
+        (r#"select(["parts[1?]"]) | select(["parts[?2]"])"#, true),
+        (r#"select(["parts[1?]"]) | drop(["parts[10]"])"#, true),
+        (r#"select(["parts?1??"]) | select(["*?2]"])"#, true),
+        (r#"table(["*[?2]"], limit=max) | select(["p*[1?]"])"#, true),
+        (
+            r#"select(["parts[1*]"]) | select(["parts[*2]"]) | drop(["parts[12]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1??]"]) | select(["parts[?2?]"]) | select(["parts[??3]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1?]", "parts[8?]"]) | select(["parts[?2]"]) | drop(["parts[12]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[?2]"]) | drop(["parts[12]"])"#,
+            false,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[2?]"]) | select(["*"])"#,
+            false,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[?2]"]) | select(["parts[?3]"])"#,
+            false,
+        ),
+    ] {
+        let q = format!("{start} | {stages} | array:length(parts)");
+        for strict in [false, true] {
+            let result = check(&q, strict);
+            assert_eq!(
+                result.outcome == Outcome::Ready,
+                survives,
+                "{q}: {result:?}"
+            );
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_DROPPED_FIELD"),
+                !survives,
+                "{q}: {result:?}"
+            );
+            assert_eq!(
+                result.grounding.basis["example:*:parts[]"],
+                if survives {
+                    "query-produced"
+                } else {
+                    "not exported by preceding query"
+                },
+                "{q}"
+            );
+        }
+    }
+    let q =
+        r#"#repo=example | select(["items[1?]"]) | select(["items[?2]"]) | array:length(items)"#;
+    let result = check(q, false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert!(result.grounding.basis["example:*:items[]"].starts_with("observed"));
+    let removed = check(
+        &q.replace("array:length", r#"drop(["items[12]"]) | array:length"#),
+        false,
+    );
+    assert_eq!(
+        removed.grounding.basis["example:*:items[]"],
+        "not exported by preceding query"
+    );
+}
+
+#[test]
+fn intersecting_projections_preserve_conditional_array_origin() {
+    let q = r#"#repo=example | parts := splitString(user, by=",") | select(["parts[1?]"]) | select(["parts[?2]"]) | array:length(parts)"#;
+    let result = check(q, true);
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert_eq!(
+        result.grounding.basis["example:*:parts[]"],
+        "query-supplied; not measured in selected pack"
+    );
+    let excluded = check(&q.replace("parts[?2]", "parts[2?]"), true);
+    assert_eq!(
+        excluded.grounding.basis["example:*:parts[]"],
+        "not exported by preceding query"
+    );
+}
+
+#[test]
+fn excessive_index_glob_combinations_are_reported_as_unsupported() {
+    let mut q =
+        String::from(r#"#repo=example | select(user) | parts := splitString(user, by=",")"#);
+    for i in 0..16 {
+        let pattern = format!("{}1{}", "?".repeat(i), "?".repeat(15 - i));
+        q.push_str(&format!(r#" | select(["parts[{pattern}]"])"#));
+    }
+    q.push_str(" | array:length(parts)");
+    let result = check(&q, true);
+    assert_eq!(result.outcome, Outcome::Unsupported);
+    let pipeline = cqlmatic::language::parser::parse(&q).unwrap();
+    assert!(app::query_input_fields(&pipeline, &q, None).is_empty());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_BUDGET")
+    );
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD")
+    );
+}
+
+#[test]
 fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
     for first in [r#"select(["parts??"])"#, r#"table(["parts??"], limit=max)"#] {
         let q = format!(
