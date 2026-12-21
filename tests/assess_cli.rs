@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, MAX_REQUEST_BYTES},
     environment::{Pack, PackData},
@@ -39,14 +42,10 @@ impl Drop for TestDir {
     }
 }
 
-fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command
-        .env_remove("FALCON_CLIENT_ID")
-        .env_remove("FALCON_CLIENT_SECRET");
-    command
+fn binary() -> cli_support::IsolatedCommand {
+    cli_support::isolated_command()
 }
-fn run(mut command: Command, input: &[u8]) -> Output {
+fn run(mut command: cli_support::IsolatedCommand, input: &[u8]) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -905,5 +904,269 @@ fn assess_cli_distinguishes_missing_outputs_dynamic_outputs_and_unknown_coverage
         assert_eq!(row["outcome"], outcome, "{query}: {row}");
         finding(&row, finding_code, severity);
         finding(&row, "RESULT_COMPLETENESS_UNATTESTED", "info");
+    }
+}
+
+#[test]
+fn isolated_child_commands_ignore_seeded_parent_profiles_and_preserve_sentinels() {
+    let dir = TestDir::new();
+    let empty_profile = cli_support::IsolatedProfile::new("empty");
+    let seeded_profile = cli_support::IsolatedProfile::new("seeded");
+    let isolated_profile = cli_support::IsolatedProfile::new("isolated");
+    let pack = mixed_pack(&dir);
+    let count_query = dir.file("count.cql", "count(as=events)");
+    let repo_query = dir.file("repo.cql", "#repo=fw_repo | count()");
+    let confirm = dir.file(
+        "confirm.json",
+        json!({
+            "schema_version": 1,
+            "action": {
+                "kind": "confirm-target",
+                "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+                "scope": "selected-sources",
+                "context": "Synthetic seeded default inventory",
+                "expected_sources": [{"repo": "seeded_repo"}]
+            }
+        })
+        .to_string(),
+    );
+
+    // Seed a real synthetic default inventory in all platform default locations plus sentinel files.
+    let seed_out = cli_support::command_in(seeded_profile.path())
+        .args(["env", "inventory", "--json", "--request"])
+        .arg(&confirm)
+        .output()
+        .unwrap();
+    assert!(seed_out.status.success(), "{seed_out:?}");
+    let primary_inv = seeded_profile.path().join("cqlmatic/inventory/state.json");
+    assert!(primary_inv.is_file(), "seeded default inventory missing");
+    let inv_bytes = fs::read(&primary_inv).unwrap();
+    for rel in [
+        "Library/Application Support/cqlmatic/inventory/state.json",
+        ".local/share/cqlmatic/inventory/state.json",
+    ] {
+        let dest = seeded_profile.path().join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, &inv_bytes).unwrap();
+    }
+    let sentinels: Vec<(PathBuf, Vec<u8>)> = [
+        ("cqlmatic/setup/state.json", b"sentinel-setup".as_slice()),
+        (
+            ".local/state/cqlmatic/setup/state.json",
+            b"sentinel-xdg-state",
+        ),
+        (".claude/settings.json", br#"{"sentinel":"claude"}"#),
+        (".codex/hooks.json", br#"{"sentinel":"codex"}"#),
+        (
+            ".copilot/hooks/cqlmatic-capture.json",
+            br#"{"sentinel":"copilot"}"#,
+        ),
+        ("Code/User/mcp.json", br#"{"sentinel":"vscode"}"#),
+    ]
+    .into_iter()
+    .map(|(rel, bytes)| {
+        let path = seeded_profile.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        (path, bytes.to_vec())
+    })
+    .collect();
+    let inv_snapshots: Vec<(PathBuf, Vec<u8>)> = [
+        "cqlmatic/inventory/state.json",
+        "Library/Application Support/cqlmatic/inventory/state.json",
+        ".local/share/cqlmatic/inventory/state.json",
+    ]
+    .into_iter()
+    .map(|rel| {
+        let path = seeded_profile.path().join(rel);
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    })
+    .collect();
+
+    // Positive control: an intentional default-profile command still detects the seeded fixture,
+    // even when an explicit pack is supplied.
+    let seeded_assess = cli_support::command_in(seeded_profile.path())
+        .args(["assess", "--query-file"])
+        .arg(&count_query)
+        .arg("--result")
+        .arg(fixture("count.json"))
+        .arg("--pack")
+        .arg(&pack)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let seeded_assess_json = result(&seeded_assess, 0);
+    finding(&seeded_assess_json, "CQL_QUICK_TARGET", "info");
+
+    let run_case = |args: &[String], isolated_from_seeded: bool| -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        if isolated_from_seeded {
+            for key in cli_support::PROFILE_DIR_VARS {
+                command.env(key, seeded_profile.path());
+            }
+            for key in cli_support::REMOVED_OVERRIDE_VARS {
+                command.env(key, seeded_profile.path());
+            }
+            cli_support::isolate(&mut command, isolated_profile.path());
+        } else {
+            cli_support::isolate(&mut command, empty_profile.path());
+        }
+        command.args(args).output().unwrap()
+    };
+
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            "assess-packless",
+            vec![
+                "assess".into(),
+                "--query-file".into(),
+                count_query.display().to_string(),
+                "--result".into(),
+                fixture("count.json").display().to_string(),
+                "--json".into(),
+            ],
+        ),
+        (
+            "assess-with-pack",
+            vec![
+                "assess".into(),
+                "--query-file".into(),
+                count_query.display().to_string(),
+                "--result".into(),
+                fixture("count.json").display().to_string(),
+                "--pack".into(),
+                pack.display().to_string(),
+                "--json".into(),
+            ],
+        ),
+        (
+            "check-packless-fail-on-warning",
+            vec![
+                "check".into(),
+                "#repo=other_repo | count()".into(),
+                "--json".into(),
+                "--fail-on-warning".into(),
+            ],
+        ),
+        (
+            "check-with-pack-fail-on-warning",
+            vec![
+                "check".into(),
+                "--file".into(),
+                repo_query.display().to_string(),
+                "--pack".into(),
+                pack.display().to_string(),
+                "--json".into(),
+                "--fail-on-warning".into(),
+            ],
+        ),
+        (
+            "generate-packless-fail-on-warning",
+            vec![
+                "generate".into(),
+                "--intent".into(),
+                "count events".into(),
+                "--json".into(),
+                "--fail-on-warning".into(),
+            ],
+        ),
+        (
+            "generate-with-pack-fail-on-warning",
+            vec![
+                "generate".into(),
+                "--intent".into(),
+                "count events".into(),
+                "--repo".into(),
+                "fw_repo".into(),
+                "--pack".into(),
+                pack.display().to_string(),
+                "--json".into(),
+                "--fail-on-warning".into(),
+            ],
+        ),
+    ];
+
+    for (label, args) in &cases {
+        let empty_out = run_case(args, false);
+        let isolated_out = run_case(args, true);
+        assert_eq!(
+            isolated_out.status.code(),
+            empty_out.status.code(),
+            "{label}: exit code differed"
+        );
+        assert_eq!(
+            isolated_out.stdout, empty_out.stdout,
+            "{label}: stdout differed"
+        );
+        assert_eq!(
+            isolated_out.stderr, empty_out.stderr,
+            "{label}: stderr differed"
+        );
+        let stdout = String::from_utf8_lossy(&isolated_out.stdout);
+        assert!(
+            !stdout.contains("CQL_QUICK_TARGET"),
+            "{label}: ambient inventory leaked: {stdout}"
+        );
+        assert!(
+            !stdout.contains("CQL_QUICK_INVENTORY_IGNORED"),
+            "{label}: ambient inventory warning leaked: {stdout}"
+        );
+    }
+
+    // Also verify a corrupt seeded default inventory triggers warning when intentionally targeted
+    // with --pack --fail-on-warning, yet remains invisible to isolated commands.
+    let corrupt_profile = cli_support::IsolatedProfile::new("corrupt-seeded");
+    for rel in [
+        "cqlmatic/inventory/state.json",
+        "Library/Application Support/cqlmatic/inventory/state.json",
+        ".local/share/cqlmatic/inventory/state.json",
+    ] {
+        let path = corrupt_profile.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{corrupt").unwrap();
+    }
+    let intentional_corrupt = cli_support::command_in(corrupt_profile.path())
+        .args(["check", "--file"])
+        .arg(&repo_query)
+        .arg("--pack")
+        .arg(&pack)
+        .args(["--json", "--fail-on-warning"])
+        .output()
+        .unwrap();
+    let corrupt_json = result(&intentional_corrupt, 1);
+    diagnostic(&corrupt_json, "CQL_QUICK_INVENTORY_IGNORED", "warning");
+
+    let mut isolated_from_corrupt = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+    for key in cli_support::PROFILE_DIR_VARS {
+        isolated_from_corrupt.env(key, corrupt_profile.path());
+    }
+    for key in cli_support::REMOVED_OVERRIDE_VARS {
+        isolated_from_corrupt.env(key, corrupt_profile.path());
+    }
+    cli_support::isolate(&mut isolated_from_corrupt, isolated_profile.path());
+    let clean_out = isolated_from_corrupt
+        .args(["check", "--file"])
+        .arg(&repo_query)
+        .arg("--pack")
+        .arg(&pack)
+        .args(["--json", "--fail-on-warning"])
+        .output()
+        .unwrap();
+    let clean_json = result(&clean_out, 0);
+    assert_eq!(clean_json["outcome"], "ready");
+    assert!(
+        !String::from_utf8_lossy(&clean_out.stdout).contains("CQL_QUICK_INVENTORY_IGNORED"),
+        "{clean_json}"
+    );
+
+    // Every sentinel file and seeded default inventory remained byte-for-byte untouched.
+    for (path, before) in sentinels.iter().chain(inv_snapshots.iter()) {
+        assert_eq!(
+            fs::read(path).unwrap(),
+            *before,
+            "seeded file modified: {}",
+            path.display()
+        );
     }
 }

@@ -1251,6 +1251,10 @@
               "maximum": 3600,
               "minimum": 1
             },
+            "retry": {
+              "description": "Deliberately retry fields blocked for the same retained evidence and interval.",
+              "type": "boolean"
+            },
             "source_id": {
               "type": "string"
             },
@@ -1267,6 +1271,37 @@
             "max_fields",
             "max_queries",
             "max_seconds"
+          ]
+        },
+        {
+          "description": "Inspect a bounded page of verified native proof adoption without searching.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inspect-native-proof"
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint",
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            },
+            "offset": {
+              "type": "integer",
+              "format": "uint",
+              "default": 0,
+              "minimum": 0
+            },
+            "proof_file": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof_file"
           ]
         },
         {
@@ -1997,6 +2032,13 @@
         {
           "type": "object",
           "properties": {
+            "confirm_selector_digest": {
+              "description": "Approve suspicious literals in the exact resulting pack after reviewing the diagnostic.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "type": "string",
               "const": "import-pack"

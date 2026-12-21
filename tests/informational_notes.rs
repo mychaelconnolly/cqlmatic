@@ -1,8 +1,10 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::{Analysis, CheckRequest, Context, Outcome, Severity},
 };
-use std::process::Command;
 
 const NOTES: [(&str, &[&str]); 10] = [
     ("kind=conn | groupBy([src])", &["CQL_GROUPBY_LIMIT"]),
@@ -117,11 +119,8 @@ fn fail_on_warning_ignores_notes_and_still_fails_on_a_warning() {
             Outcome::NeedsFix,
         ),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        command
-            .env("LOCALAPPDATA", &data)
-            .env("XDG_DATA_HOME", &data)
-            .args(["check", query, "--json"]);
+        let mut command = cli_support::command_in(&data);
+        command.args(["check", query, "--json"]);
         if flag {
             command.arg("--fail-on-warning");
         }

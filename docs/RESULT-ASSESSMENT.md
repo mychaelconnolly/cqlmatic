@@ -63,6 +63,8 @@ The raw result-file limit is 8 MiB. Full request/JSONL input is limited to 1 MiB
 | `inconclusive` | 1 | The result cannot settle a check, including empty rows, timeout, incomplete payload, or an unverifiable ceiling. |
 | `error` | 2 | Bad request/query/JSON, incompatible pack, or another assessment error. |
 
+For example, one returned row can produce `no-findings` and exit 0 with `RESULT_COMPLETENESS_UNATTESTED`. This leaves completeness unverified. An empty list and a structured timeout both exit 1, with `RESULT_EMPTY` and `RESULT_TIMEOUT` respectively. Read the finding before deciding whether to run a positive control or narrow the window. Preserve the original error response if a tool failed.
+
 When multiple findings apply, severity of the **outcome** is `error` > `inconclusive` > `advisory` > `no-findings`; it is not derived by counting diagnostic severities. A normal assessment includes informational `RESULT_COMPLETENESS_UNATTESTED`, even for `no-findings`. Adapter-level parse failures can return an error result without that informational finding. Global I/O/configuration errors can instead return only a diagnostic on stderr; see [stream framing](CONTRACTS.md#streams-and-errors).
 
 `query_sha256` does not prove the caller executed that query. The saved-response normalizer hashes the bytes it receives. In the assess core, a request's JSON `result` is reserialized before normalization: that internal raw digest describes the reserialization, **not original MCP wire whitespace/order**. `AssessResult` exposes the query digest, not a wire-response digest. Preserve the original protected capture separately when exact response bytes matter.

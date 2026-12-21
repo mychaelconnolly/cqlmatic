@@ -30,10 +30,19 @@ const POST_TOOL_USE: &str = "PostToolUse";
 const COPILOT_EVENT: &str = "postToolUse";
 /// Long enough for a check against a large map; after it the client runs the search unchecked.
 const GUARD_TIMEOUT_SECONDS: u64 = 5;
+const MAX_GUARD_TIMEOUT_SECONDS: u64 = 600;
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_REPOSITORY: &str = "cqlmatic-guard-health-check";
 const CHECK_QUERY: &str = "#repo=synthetic | sort(_count) | head(10)";
 const CHECK_CODE: &str = "CQL_SORT_HEAD";
 const MAX_ANSWER_BYTES: u64 = 65_536;
+
+#[derive(Clone, Copy)]
+struct HandlerPolicy {
+    client: Client,
+    shell: Shell,
+    is_guard: bool,
+}
 
 struct Managed {
     name: &'static str,
@@ -41,6 +50,7 @@ struct Managed {
     entry: Value,
     previous_matcher: Option<String>,
     wanted: bool,
+    policy: Option<HandlerPolicy>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -89,6 +99,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                     entry: json!({"type": "command", "bash": bash, "powershell": powershell}),
                     previous_matcher: None,
                     wanted: capture,
+                    policy: None,
                 }],
                 launches,
                 None,
@@ -125,6 +136,11 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                         entry: capture_entry,
                         previous_matcher: Some(matcher),
                         wanted: capture,
+                        policy: Some(HandlerPolicy {
+                            client,
+                            shell,
+                            is_guard: false,
+                        }),
                     },
                     Managed {
                         name: "guard",
@@ -132,6 +148,11 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                         entry: guard_entry,
                         previous_matcher: None,
                         wanted: guard,
+                        policy: Some(HandlerPolicy {
+                            client,
+                            shell,
+                            is_guard: true,
+                        }),
                     },
                 ],
                 launches,
@@ -401,7 +422,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     refusal.map_or(Ok(0), Err)
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Health {
     Ok,
@@ -410,11 +431,37 @@ enum Health {
     NotInstalled,
     WrongMatcher,
     Unusable,
+    Outdated,
+    Unverifiable,
     LaunchFailed,
     Timeout,
     NoAnswer,
     InvalidAnswer,
     WrongAnswer,
+    CheckFailed,
+}
+
+impl Health {
+    fn needs_upgrade(self, installed_version: Option<&str>) -> bool {
+        match self {
+            Self::WrongMatcher
+            | Self::Unusable
+            | Self::Outdated
+            | Self::NoAnswer
+            | Self::InvalidAnswer
+            | Self::WrongAnswer => true,
+            Self::Unverifiable => installed_version
+                .and_then(|found| compare_versions(found, CURRENT_VERSION))
+                .is_none_or(|ord| ord.is_lt()),
+            Self::Ok
+            | Self::NoSettings
+            | Self::UnreadableSettings
+            | Self::NotInstalled
+            | Self::LaunchFailed
+            | Self::CheckFailed
+            | Self::Timeout => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -423,6 +470,13 @@ enum MapHealth {
     Ready,
     None,
     Unreadable,
+}
+
+struct RegisteredGuard {
+    command: String,
+    invocation: &'static str,
+    timeout_seconds: u64,
+    launcher: Option<Vec<String>>,
 }
 
 pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
@@ -438,23 +492,25 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     let name = client
         .to_possible_value()
         .expect("A capture client has a name");
+    let client_name = name.get_name();
     let path = config_path(client)?.expect("A client with the guard has a settings file");
     let shell = Shell::for_client(client);
-    let direct = command(args, name.get_name(), shell)?;
-    let launches = [Launch::new(args, name.get_name(), shell, &direct)?];
-    let legacy = legacy_launch(args, client, name.get_name());
+    let direct = command(args, client_name, shell)?;
+    let launches = [Launch::new(args, client_name, shell, &direct)?];
+    let legacy = legacy_launch(args, client, client_name);
     let server = super::codex_server(client, &args.server);
     let state = inventory_cli::state_path(args.state.clone())?;
     let registered = registered_guard(
         &path,
+        client,
+        shell,
         &launches,
         legacy.as_ref(),
         &shell.fail_open(&direct, true),
         &matcher("mcp__", &server, "__.*"),
-        cfg!(windows) && client == Client::ClaudeCode,
     );
-    let (guard, timeout_seconds, elapsed_ms) = match &registered {
-        Ok((command, timeout_seconds)) => {
+    let (guard, reason, installed_version, timeout_seconds, elapsed_ms) = match &registered {
+        Ok(reg) => {
             let payload = json!({
                 "hook_event_name": GUARD_EVENT,
                 "session_id": CHECK_REPOSITORY,
@@ -463,12 +519,24 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 "tool_input": {"repository": CHECK_REPOSITORY, "query_string": CHECK_QUERY},
             });
             let started = Instant::now();
-            let health = run_registered(command, payload.to_string().as_bytes(), *timeout_seconds)
+            let deadline = started + Duration::from_secs(reg.timeout_seconds);
+            let functional = run_registered(&reg.command, payload.to_string().as_bytes(), deadline)
                 .map_or_else(|health| health, |answer| judge(&answer));
+            let (health, reason, installed_version) = if functional == Health::Ok {
+                verify_launcher_version(shell, reg.launcher.as_deref(), deadline)
+            } else {
+                (functional, None, None)
+            };
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            (health, *timeout_seconds, Some(elapsed_ms))
+            (
+                health,
+                reason,
+                installed_version,
+                reg.timeout_seconds,
+                Some(elapsed_ms),
+            )
         }
-        Err(health) => (*health, GUARD_TIMEOUT_SECONDS, None),
+        Err((health, reason)) => (*health, reason.clone(), None, GUARD_TIMEOUT_SECONDS, None),
     };
     let map = match setup_cli::private_input_exists(&state) {
         Ok(false) => MapHealth::None,
@@ -480,16 +548,21 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         Err(_) => MapHealth::Unreadable,
     };
     let healthy = guard == Health::Ok;
+    let needs_upgrade = guard.needs_upgrade(installed_version.as_deref());
     if args.json {
         crate::line(
             &json!({
                 "healthy": healthy,
                 "guard": guard,
+                "reason": reason,
+                "needs_upgrade": needs_upgrade,
+                "installed_version": installed_version,
+                "expected_version": CURRENT_VERSION,
                 "map": map,
-                "client": name.get_name(),
-                "command": registered.as_ref().ok().map(|(command, _)| command.as_str()),
-                "invocation": registered.as_ref().ok().map(|(command, _)| invocation_kind(shell, command)),
-                "timeout_seconds": registered.as_ref().ok().map(|(_, seconds)| *seconds),
+                "client": client_name,
+                "command": registered.as_ref().ok().map(|reg| reg.command.as_str()),
+                "invocation": registered.as_ref().ok().map(|reg| reg.invocation),
+                "timeout_seconds": registered.as_ref().ok().map(|reg| reg.timeout_seconds),
                 "elapsed_ms": elapsed_ms,
                 "settings_path": path,
                 "state_path": state,
@@ -498,36 +571,83 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         )?;
     } else {
         let settings = path.display();
-        let install = "cqlmatic env capture --install and the same --client, --server and --state";
+        let install = format!(
+            "cqlmatic env capture --install --client {client_name} --server {server} (and the same --state)"
+        );
+        let install = if registered
+            .as_ref()
+            .is_ok_and(|reg| reg.invocation != "direct")
+        {
+            format!("{install} and the intended --program launcher")
+        } else {
+            install
+        };
         let guard = match guard {
             Health::Ok => {
-                format!("the guard in {settings} blocked a synthetic search with {CHECK_CODE}")
+                format!(
+                    "the {client_name} guard in {settings} blocked a synthetic search with {CHECK_CODE} (cqlmatic {CURRENT_VERSION})"
+                )
             }
             Health::NoSettings => {
-                format!("{settings} does not exist; install the guard with {install}")
+                format!("{settings} does not exist; install the {client_name} guard with {install}")
             }
-            Health::UnreadableSettings => format!("{settings} cannot be read as hook settings"),
+            Health::UnreadableSettings => match reason.as_deref() {
+                Some(detail) => {
+                    format!("{settings} cannot be read as {client_name} hook settings ({detail})")
+                }
+                None => format!("{settings} cannot be read as {client_name} hook settings"),
+            },
             Health::NotInstalled => format!(
-                "{settings} has no CQLmatic guard for this server and state; install it with {install}"
+                "{settings} has no CQLmatic guard for {client_name} with this server and state; install it with {install}"
             ),
             Health::WrongMatcher => format!(
-                "the guard in {settings} does not match the tool names mcp__{server}__*; install it again with {install}"
+                "the {client_name} guard in {settings} does not match the tool names mcp__{server}__*; install it again with {install}"
             ),
-            Health::Unusable => format!(
-                "the guard in {settings} is asynchronous, not a command handler, or set to the wrong shell, so it cannot block a search; install it again with {install}"
+            Health::Unusable => match reason.as_deref() {
+                Some(detail) => format!(
+                    "the {client_name} guard in {settings} cannot block searches safely ({detail}); install it again with {install}"
+                ),
+                None => format!(
+                    "the {client_name} guard in {settings} cannot block searches safely; install it again with {install}"
+                ),
+            },
+            Health::Outdated => format!(
+                "the {client_name} guard in {settings} runs cqlmatic {}, older than {CURRENT_VERSION}; upgrade {client_name} with {install}",
+                installed_version.as_deref().unwrap_or("unknown")
             ),
-            Health::LaunchFailed => "the shell that runs the guard command could not start".into(),
+            Health::Unverifiable => {
+                let detail = reason.as_deref().unwrap_or("unknown version");
+                let action = if !needs_upgrade {
+                    "run --check with the installed version".to_owned()
+                } else if registered.is_err() {
+                    "review custom or duplicate guard registrations and their --program launchers"
+                        .to_owned()
+                } else {
+                    format!("verify the launcher or upgrade {client_name} with {install}")
+                };
+                format!(
+                    "the {client_name} guard in {settings} could not be verified for cqlmatic {CURRENT_VERSION} ({detail}); {action}"
+                )
+            }
+            Health::CheckFailed => format!(
+                "the {client_name} guard reported a failed check; verify the configured executable and any --program launcher"
+            ),
+            Health::LaunchFailed => {
+                format!("the shell that runs the {client_name} guard command could not start")
+            }
             Health::Timeout => {
-                format!("the guard command gave no answer within {timeout_seconds} seconds")
+                format!(
+                    "the {client_name} guard command gave no answer within {timeout_seconds} seconds"
+                )
             }
             Health::NoAnswer => format!(
-                "the guard command printed nothing, so its program is missing, failing or older than the guard; install it again with {install}"
+                "the guard command printed nothing for {client_name}, so its program is missing, failing or older than the guard; install it again with {install}"
             ),
             Health::InvalidAnswer => format!(
-                "the guard command printed something other than a hook answer; install it again with {install}"
+                "the {client_name} guard command printed something other than a hook answer; install it again with {install}"
             ),
             Health::WrongAnswer => format!(
-                "the guard command did not block the synthetic search, so its program may be older than this release; install it again with {install}"
+                "the {client_name} guard command did not block the synthetic search, so its program may be older than this release; install it again with {install}"
             ),
         };
         let map = match map {
@@ -544,66 +664,212 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     Ok(if healthy { 0 } else { 1 })
 }
 
+fn validate_guard_handler(
+    client: Client,
+    shell: Shell,
+    handler: &Value,
+    wrapper_kind: WrapperKind,
+) -> Result<u64, String> {
+    match wrapper_kind {
+        WrapperKind::Direct | WrapperKind::Wrapped => {}
+        WrapperKind::LegacyWrapped => {
+            return Err("legacy shell wrapper can leak failure output".into());
+        }
+        WrapperKind::Bare => {
+            return Err("command is missing the fail-open shell wrapper".into());
+        }
+    }
+    if handler.get("type").and_then(Value::as_str) != Some("command") {
+        return Err("handler type must be \"command\"".into());
+    }
+    match handler.get("async") {
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => return Err("handler must run synchronously without async=true".into()),
+    }
+    let shell_ok = match (client, shell, handler.get("shell")) {
+        (Client::ClaudeCode, Shell::PowerShell, Some(Value::String(value))) => {
+            value == "powershell"
+        }
+        (Client::ClaudeCode, Shell::Bash, None) => true,
+        (Client::ClaudeCode, Shell::Bash, Some(Value::String(value))) => value == "bash",
+        (Client::Codex, _, None) => true,
+        _ => false,
+    };
+    if !shell_ok {
+        return Err(match (client, shell) {
+            (Client::ClaudeCode, Shell::PowerShell) => {
+                "Windows Claude Code guard requires shell \"powershell\"".into()
+            }
+            (Client::ClaudeCode, Shell::Bash) => {
+                "Unix Claude Code guard allows only absent shell or \"bash\"".into()
+            }
+            _ => "guard handler has an unsupported shell setting".into(),
+        });
+    }
+    let failure_policy_ok = match (client, handler.get("onFailure")) {
+        (Client::ClaudeCode, Some(Value::String(value))) => value == "continue",
+        (Client::Codex, None) => true,
+        _ => false,
+    };
+    if !failure_policy_ok {
+        return Err(if client == Client::ClaudeCode {
+            "Claude Code guard requires onFailure \"continue\"".into()
+        } else {
+            "Codex guard does not accept an onFailure override".into()
+        });
+    }
+    let Some(seconds) = handler
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&seconds| (1..=MAX_GUARD_TIMEOUT_SECONDS).contains(&seconds))
+    else {
+        return Err(format!(
+            "timeout must be an integer between 1 and {MAX_GUARD_TIMEOUT_SECONDS} seconds"
+        ));
+    };
+    Ok(seconds.min(GUARD_TIMEOUT_SECONDS))
+}
+
 fn registered_guard(
     path: &Path,
+    client: Client,
+    shell: Shell,
     launches: &[Launch],
     legacy: Option<&Launch>,
     installed: &str,
     expected: &str,
-    powershell: bool,
-) -> Result<(String, u64), Health> {
+) -> Result<RegisteredGuard, (Health, Option<String>)> {
     let real = fs::canonicalize(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            Health::NoSettings
+            match fs::symlink_metadata(path) {
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                    (Health::NoSettings, None)
+                }
+                _ => (
+                    Health::UnreadableSettings,
+                    Some("settings path is a broken symbolic link".into()),
+                ),
+            }
         } else {
-            Health::UnreadableSettings
+            (Health::UnreadableSettings, None)
         }
     })?;
-    let bytes =
-        storage::read_bytes(&real, MAX_SETTINGS_BYTES).map_err(|_| Health::UnreadableSettings)?;
-    let settings = settings_value(&bytes, [GUARD_EVENT]).map_err(|_| Health::UnreadableSettings)?;
-    let (mut elsewhere, mut unusable) = (false, false);
-    for entry in settings["hooks"][GUARD_EVENT]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        for handler in entry["hooks"].as_array().into_iter().flatten() {
-            let Some(command) = handler["command"].as_str() else {
+    let bytes = storage::read_bytes(&real, MAX_SETTINGS_BYTES)
+        .map_err(|_| (Health::UnreadableSettings, None))?;
+    let settings = settings_value(&bytes, [GUARD_EVENT])
+        .map_err(|reason| (Health::UnreadableSettings, Some(reason)))?;
+    let entries = settings["hooks"][GUARD_EVENT].as_array();
+    let mut valid = Vec::new();
+    let mut unusable_reasons = Vec::new();
+    let mut wrong_matcher = 0usize;
+    let mut unverifiable = 0usize;
+
+    for entry in entries.into_iter().flatten() {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err((
+                Health::UnreadableSettings,
+                Some("hooks.PreToolUse entries must be JSON objects".into()),
+            ));
+        };
+        let Some(hooks_value) = entry_obj.get("hooks") else {
+            continue;
+        };
+        let Some(handlers) = hooks_value.as_array() else {
+            return Err((
+                Health::UnreadableSettings,
+                Some("hooks.PreToolUse entry hooks must be a JSON array".into()),
+            ));
+        };
+        for handler in handlers {
+            if !handler.is_object() {
+                return Err((
+                    Health::UnreadableSettings,
+                    Some("hook handlers must be JSON objects".into()),
+                ));
+            }
+            let Some(command) = handler.get("command").and_then(Value::as_str) else {
                 continue;
             };
-            let current = owns_commands(launches, &[installed], &[command]);
+            let current = launches
+                .first()
+                .and_then(|launch| launch.check_cqlmatic_launcher(command, installed));
             let old_shell =
-                !current && legacy.is_some_and(|launch| owns_legacy(launch, &[command]));
-            if !current && !old_shell {
+                current.is_none() && legacy.is_some_and(|launch| owns_legacy(launch, &[command]));
+            let custom_target = current.is_none()
+                && !old_shell
+                && launches
+                    .iter()
+                    .chain(legacy)
+                    .any(|launch| launch.mentions_target(command));
+            if current.is_none() && !old_shell && !custom_target {
                 continue;
             }
-            if entry["matcher"] != expected {
-                elsewhere = true;
-            } else if !old_shell
-                && handler["type"] == "command"
-                && handler["async"] != true
-                && (handler["shell"] == "powershell") == powershell
-            {
-                let timeout_seconds = handler["timeout"]
-                    .as_u64()
-                    .filter(|&seconds| seconds > 0)
-                    .map_or(GUARD_TIMEOUT_SECONDS, |seconds| {
-                        seconds.min(GUARD_TIMEOUT_SECONDS)
-                    });
-                return Ok((command.to_owned(), timeout_seconds));
-            } else {
-                unusable = true;
+            if custom_target {
+                unverifiable += 1;
+                continue;
+            }
+            if entry_obj.get("matcher").and_then(Value::as_str) != Some(expected) {
+                wrong_matcher += 1;
+                continue;
+            }
+            if old_shell {
+                unusable_reasons
+                    .push("legacy cmd.exe wrapper must be upgraded to PowerShell".into());
+                continue;
+            }
+            let (wrapper_kind, launcher) = current.expect("checked current launcher");
+            match validate_guard_handler(client, shell, handler, wrapper_kind) {
+                Ok(timeout_seconds) => valid.push(RegisteredGuard {
+                    command: command.to_owned(),
+                    invocation: wrapper_kind.as_str(),
+                    timeout_seconds,
+                    launcher,
+                }),
+                Err(reason) => unusable_reasons.push(reason),
             }
         }
     }
-    Err(if unusable {
-        Health::Unusable
-    } else if elsewhere {
-        Health::WrongMatcher
+
+    let total = valid.len() + unusable_reasons.len() + wrong_matcher + unverifiable;
+    if total == 0 {
+        return Err((Health::NotInstalled, None));
+    }
+    if valid.len() == 1 && total == 1 {
+        return Ok(valid.pop().expect("single valid guard"));
+    }
+    if total > 1 {
+        if let Some(detail) = unusable_reasons.into_iter().next() {
+            return Err((
+                Health::Unusable,
+                Some(format!(
+                    "duplicate CQLmatic guard handlers are registered ({detail})"
+                )),
+            ));
+        }
+        if valid.len() + wrong_matcher > 1 {
+            return Err((
+                Health::Unusable,
+                Some("duplicate CQLmatic guard handlers are registered".into()),
+            ));
+        }
+        return Err((
+            Health::Unverifiable,
+            Some(
+                "multiple or custom guard handlers for this server and state cannot be verified"
+                    .into(),
+            ),
+        ));
+    }
+    if let Some(detail) = unusable_reasons.into_iter().next() {
+        Err((Health::Unusable, Some(detail)))
+    } else if wrong_matcher > 0 {
+        Err((Health::WrongMatcher, None))
     } else {
-        Health::NotInstalled
-    })
+        Err((
+            Health::Unverifiable,
+            Some("custom launcher is not a recognized CQLmatic command".into()),
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -631,7 +897,34 @@ fn launcher(command: &str) -> process::Command {
     powershell
 }
 
-fn run_registered(command: &str, payload: &[u8], timeout_seconds: u64) -> Result<Vec<u8>, Health> {
+fn terminate_child_tree(child: &mut process::Child) {
+    #[cfg(unix)]
+    let _ = process::Command::new("/bin/sh")
+        .args(["-c", r#"kill -KILL -"$1""#, "sh", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    if child.try_wait().ok().flatten().is_none() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let taskkill = env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32/taskkill.exe"))
+            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+        let _ = process::Command::new(taskkill)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_registered(command: &str, payload: &[u8], deadline: Instant) -> Result<Vec<u8>, Health> {
     let mut child = launcher(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -650,20 +943,180 @@ fn run_registered(command: &str, payload: &[u8], timeout_seconds: u64) -> Result
         let read = stdout.take(MAX_ANSWER_BYTES + 1).read_to_end(&mut answer);
         let _ = sender.send(read.map(|_| answer));
     });
-    let read = receiver.recv_timeout(Duration::from_secs(timeout_seconds));
-    #[cfg(unix)]
-    let _ = process::Command::new("/bin/sh")
-        .args(["-c", r#"kill -KILL -"$1""#, "sh", &child.id().to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+    let read = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    terminate_child_tree(&mut child);
     match read {
         Ok(Ok(answer)) if answer.len() as u64 <= MAX_ANSWER_BYTES => Ok(answer),
         Ok(_) => Err(Health::InvalidAnswer),
         Err(_) => Err(Health::Timeout),
+    }
+}
+
+fn version_command(shell: Shell, words: &[String]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    match shell {
+        Shell::Bash => {
+            let mut parts: Vec<String> = words.iter().map(|w| Shell::Bash.quote(w)).collect();
+            parts.push("--version".to_owned());
+            Some(parts.join(" "))
+        }
+        Shell::PowerShell => {
+            let mut parts = vec![format!("& {}", Shell::PowerShell.quote(&words[0]))];
+            for word in &words[1..] {
+                parts.push(Shell::PowerShell.quote(word));
+            }
+            parts.push(Shell::PowerShell.quote("--version"));
+            Some(parts.join(" "))
+        }
+        Shell::Cmd => None,
+    }
+}
+
+fn run_version_probe(command: &str, deadline: Instant) -> Result<(Vec<u8>, bool), Health> {
+    if Instant::now() >= deadline {
+        return Err(Health::Timeout);
+    }
+    let mut child = launcher(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Health::LaunchFailed)?;
+    let stdout = child.stdout.take().expect("A piped standard output");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answer = Vec::new();
+        let read = stdout.take(MAX_ANSWER_BYTES + 1).read_to_end(&mut answer);
+        let _ = sender.send(read.map(|_| answer));
+    });
+    let read = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let Ok(Ok(answer)) = read else {
+        terminate_child_tree(&mut child);
+        return Err(if read.is_err() {
+            Health::Timeout
+        } else {
+            Health::InvalidAnswer
+        });
+    };
+    if answer.len() as u64 > MAX_ANSWER_BYTES {
+        terminate_child_tree(&mut child);
+        return Err(Health::InvalidAnswer);
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        terminate_child_tree(&mut child);
+        return Err(Health::Timeout);
+    };
+    Ok((answer, status.success()))
+}
+
+fn parse_semver(version: &str) -> Option<(u64, u64, u64, Option<&str>)> {
+    let (core, _) = version.split_once('+').unwrap_or((version, ""));
+    let (numbers, prerelease) = match core.split_once('-') {
+        Some((nums, pre)) if !pre.is_empty() => (nums, Some(pre)),
+        Some(_) => return None,
+        None => (core, None),
+    };
+    let mut parts = numbers.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, prerelease))
+}
+
+fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let (lmaj, lmin, lpat, lpre) = parse_semver(left)?;
+    let (rmaj, rmin, rpat, rpre) = parse_semver(right)?;
+    let ord = (lmaj, lmin, lpat).cmp(&(rmaj, rmin, rpat));
+    if !ord.is_eq() {
+        return Some(ord);
+    }
+    match (lpre, rpre) {
+        (None, None) => Some(std::cmp::Ordering::Equal),
+        (Some(_), None) => Some(std::cmp::Ordering::Less),
+        (None, Some(_)) => Some(std::cmp::Ordering::Greater),
+        (Some(a), Some(b)) => Some(a.cmp(b)),
+    }
+}
+
+fn parse_cqlmatic_version(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    let version = trimmed.strip_prefix("cqlmatic ")?.trim();
+    parse_semver(version)?;
+    Some(version.to_owned())
+}
+
+fn verify_launcher_version(
+    shell: Shell,
+    launcher: Option<&[String]>,
+    deadline: Instant,
+) -> (Health, Option<String>, Option<String>) {
+    let Some(words) = launcher else {
+        return (
+            Health::Unverifiable,
+            Some("registered launcher cannot be verified for version".into()),
+            None,
+        );
+    };
+    let Some(cmd) = version_command(shell, words) else {
+        return (
+            Health::Unverifiable,
+            Some("registered launcher cannot be probed for version".into()),
+            None,
+        );
+    };
+    match run_version_probe(&cmd, deadline) {
+        Ok((bytes, true)) => match parse_cqlmatic_version(&bytes) {
+            Some(found) if found == CURRENT_VERSION => (Health::Ok, None, Some(found)),
+            Some(found) => match compare_versions(&found, CURRENT_VERSION) {
+                Some(std::cmp::Ordering::Less) => (
+                    Health::Outdated,
+                    Some(format!(
+                        "installed cqlmatic {found} is older than {CURRENT_VERSION}"
+                    )),
+                    Some(found),
+                ),
+                _ => (
+                    Health::Unverifiable,
+                    Some(format!(
+                        "installed cqlmatic {found} does not match this cqlmatic {CURRENT_VERSION} binary"
+                    )),
+                    Some(found),
+                ),
+            },
+            None => (
+                Health::Unverifiable,
+                Some("registered command did not report a valid cqlmatic version".into()),
+                None,
+            ),
+        },
+        Ok((_, false)) => (
+            Health::Unverifiable,
+            Some("registered command failed --version".into()),
+            None,
+        ),
+        Err(health) => (
+            health,
+            Some("Could not complete the registered launcher version check.".into()),
+            None,
+        ),
     }
 }
 
@@ -675,6 +1128,12 @@ fn judge(answer: &[u8]) -> Health {
         return Health::InvalidAnswer;
     };
     let output = &answer["hookSpecificOutput"];
+    if output["hookEventName"] == GUARD_EVENT
+        && output["additionalContext"] == super::GUARD_FAILURE_NOTICE
+        && output.get("permissionDecision").is_none()
+    {
+        return Health::CheckFailed;
+    }
     if output["hookEventName"] == GUARD_EVENT
         && output["permissionDecision"] == "deny"
         && output["permissionDecisionReason"]
@@ -966,6 +1425,49 @@ enum Shell {
     PowerShell,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrapperKind {
+    Direct,
+    Wrapped,
+    LegacyWrapped,
+    Bare,
+}
+
+impl WrapperKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Wrapped => "wrapped",
+            Self::LegacyWrapped => "legacy-wrapped",
+            Self::Bare => "bare",
+        }
+    }
+}
+
+fn unescape_bash(inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut rest = inner;
+    while let Some(index) = rest.find('\'') {
+        out.push_str(&rest[..index]);
+        rest = rest[index..].strip_prefix("'\\''")?;
+        out.push('\'');
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn unescape_powershell(inner: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if is_powershell_quote(c) && chars.next() != Some(c) {
+            return None;
+        }
+        text.push(c);
+    }
+    Some(text)
+}
+
 impl Shell {
     fn for_client(client: Client) -> Self {
         if !cfg!(windows) || client == Client::Cline {
@@ -1020,7 +1522,8 @@ impl Shell {
     /// When `direct_executable` is true, `command` was assembled from CQLmatic's own quoted
     /// executable path and arguments, avoiding extra nested shell / `Invoke-Expression` hops
     /// while keeping fail-open semantics. Custom `--program` prefixes keep the nested wrapper
-    /// so syntax errors inside the prefix still fail open.
+    /// so syntax errors inside the prefix still fail open. Both direct and wrapped forms buffer
+    /// standard output and discard it on failure, staying silent for unrelated tools too.
     fn fail_open(self, command: &str, direct_executable: bool) -> String {
         if direct_executable && let Some((before, after)) = self.direct_fail_open_parts() {
             return format!("{before}{command}{after}");
@@ -1059,11 +1562,64 @@ impl Shell {
                 "' 2>/dev/null; exit 0",
             ),
             Self::PowerShell => (
-                "try { Invoke-Expression '".into(),
-                "' 2>$null } catch {}; exit 0",
+                "try { $LASTEXITCODE = 0; $o = Invoke-Expression '".into(),
+                "' 2>$null; if ($LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
             ),
             Self::Cmd => (String::new(), " 2>nul & exit 0"),
         }
+    }
+
+    /// Earlier unbuffered wrappers that could leak output printed before a failure.
+    fn legacy_fail_open_parts(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Bash => Some(("/bin/sh -c '", "' 2>/dev/null; exit 0")),
+            Self::PowerShell => Some(("try { Invoke-Expression '", "' 2>$null } catch {}; exit 0")),
+            Self::Cmd => None,
+        }
+    }
+
+    fn unwrap_with_kind<'a>(self, command: &'a str) -> (WrapperKind, std::borrow::Cow<'a, str>) {
+        if let Some((head, tail)) = self.direct_fail_open_parts()
+            && let Some(inner) = command
+                .strip_prefix(head)
+                .and_then(|text| text.strip_suffix(tail))
+        {
+            return (WrapperKind::Direct, inner.into());
+        }
+        let (head, tail) = self.fail_open_parts();
+        if let Some(inner) = command
+            .strip_prefix(&head)
+            .and_then(|text| text.strip_suffix(tail))
+        {
+            match self {
+                Self::Bash => {
+                    if let Some(unescaped) = unescape_bash(inner) {
+                        return (WrapperKind::Wrapped, unescaped.into());
+                    }
+                }
+                Self::PowerShell => {
+                    if let Some(unescaped) = unescape_powershell(inner) {
+                        return (WrapperKind::Wrapped, unescaped.into());
+                    }
+                }
+                Self::Cmd => return (WrapperKind::LegacyWrapped, inner.into()),
+            }
+        }
+        if let Some((head, tail)) = self.legacy_fail_open_parts()
+            && let Some(inner) = command
+                .strip_prefix(head)
+                .and_then(|text| text.strip_suffix(tail))
+        {
+            let unescaped = match self {
+                Self::Bash => unescape_bash(inner),
+                Self::PowerShell => unescape_powershell(inner),
+                Self::Cmd => None,
+            };
+            if let Some(unescaped) = unescaped {
+                return (WrapperKind::LegacyWrapped, unescaped.into());
+            }
+        }
+        (WrapperKind::Bare, command.into())
     }
 }
 
@@ -1113,36 +1669,12 @@ impl Launch {
             || self.prefix(&self.unwrap(command)).is_some()
     }
 
+    fn unwrap_with_kind<'a>(&self, command: &'a str) -> (WrapperKind, std::borrow::Cow<'a, str>) {
+        self.shell.unwrap_with_kind(command)
+    }
+
     fn unwrap<'a>(&self, command: &'a str) -> std::borrow::Cow<'a, str> {
-        if let Some((head, tail)) = self.shell.direct_fail_open_parts()
-            && let Some(inner) = command
-                .strip_prefix(head)
-                .and_then(|text| text.strip_suffix(tail))
-        {
-            return inner.into();
-        }
-        let (head, tail) = self.shell.fail_open_parts();
-        let Some(inner) = command
-            .strip_prefix(&head)
-            .and_then(|text| text.strip_suffix(tail))
-        else {
-            return command.into();
-        };
-        match self.shell {
-            Shell::Bash => inner.replace("'\\''", "'").into(),
-            Shell::PowerShell => {
-                let mut text = String::new();
-                let mut chars = inner.chars();
-                while let Some(c) = chars.next() {
-                    if is_powershell_quote(c) && chars.next() != Some(c) {
-                        return command.into();
-                    }
-                    text.push(c);
-                }
-                text.into()
-            }
-            Shell::Cmd => inner.into(),
-        }
+        self.unwrap_with_kind(command).1
     }
 
     fn prefix<'a>(&self, direct: &'a str) -> Option<&'a str> {
@@ -1177,9 +1709,13 @@ impl Launch {
         Some(prefix)
     }
 
-    fn program(&self, command: &str) -> Option<Vec<String>> {
+    fn raw_words(&self, command: &str) -> Option<Vec<String>> {
         let direct = self.unwrap(command);
-        let mut words = literal_words(self.shell, self.prefix(&direct)?)?;
+        literal_words(self.shell, self.prefix(&direct)?)
+    }
+
+    fn program(&self, command: &str) -> Option<Vec<String>> {
+        let mut words = self.raw_words(command)?;
         if !cqlmatic_program(self.shell, &words) {
             return None;
         }
@@ -1189,6 +1725,49 @@ impl Launch {
             }
         }
         Some(words)
+    }
+
+    fn observer(&self, command: &str) -> Option<ObserverLauncher> {
+        let words = self.raw_words(command)?;
+        observer_launcher(self.shell, &words)
+    }
+
+    fn check_cqlmatic_launcher(
+        &self,
+        command: &str,
+        exact_installed: &str,
+    ) -> Option<(WrapperKind, Option<Vec<String>>)> {
+        let (kind, direct) = self.unwrap_with_kind(command);
+        if let Some(prefix) = self.prefix(&direct) {
+            if let Some(words) = literal_words(self.shell, prefix) {
+                if cqlmatic_program(self.shell, &words) {
+                    return Some((kind, Some(words)));
+                }
+                if let Some(obs) = observer_launcher(self.shell, &words) {
+                    return Some((kind, Some(obs.cqlmatic_words)));
+                }
+                if command == exact_installed
+                    || self.direct.as_deref().is_some_and(|expected| {
+                        expected.strip_suffix(&self.arguments) == Some(prefix)
+                    })
+                {
+                    return Some((kind, Some(words)));
+                }
+            }
+            if command == exact_installed
+                || self.direct.as_deref() == Some(direct.as_ref())
+                || self
+                    .direct
+                    .as_deref()
+                    .is_some_and(|expected| expected.strip_suffix(&self.arguments) == Some(prefix))
+            {
+                return Some((kind, None));
+            }
+        }
+        if command == exact_installed {
+            return Some((kind, None));
+        }
+        None
     }
 }
 
@@ -1284,6 +1863,14 @@ fn owns_commands(launches: &[Launch], current: &[&str], old: &[&str]) -> bool {
     }) {
         return true;
     }
+    if launches.len() == 1
+        && let Some(direct) = launches[0].direct.as_deref()
+        && let Some(new_obs) = launches[0].observer(direct)
+        && let Some(old_obs) = launches[0].observer(old[0])
+        && new_obs.same_binding(&old_obs)
+    {
+        return true;
+    }
     let programs = launches
         .iter()
         .zip(old)
@@ -1292,18 +1879,9 @@ fn owns_commands(launches: &[Launch], current: &[&str], old: &[&str]) -> bool {
     programs.is_some_and(|programs| programs.len() == 1 || programs[0] == programs[1])
 }
 
+#[cfg(test)]
 fn invocation_kind(shell: Shell, command: &str) -> &'static str {
-    if let Some((head, tail)) = shell.direct_fail_open_parts()
-        && command.starts_with(head)
-        && command.ends_with(tail)
-    {
-        return "direct";
-    }
-    let (head, tail) = shell.fail_open_parts();
-    if command.starts_with(&head) && command.ends_with(tail) {
-        return "wrapped";
-    }
-    "bare"
+    shell.unwrap_with_kind(command).0.as_str()
 }
 
 fn owns_legacy(launch: &Launch, old: &[&str]) -> bool {
@@ -1359,25 +1937,134 @@ fn is_powershell_quote(c: char) -> bool {
     "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)
 }
 
-fn cqlmatic_program(shell: Shell, words: &[String]) -> bool {
-    let windows = cfg!(windows) || matches!(shell, Shell::Cmd | Shell::PowerShell);
-    let basename = |word: &str| {
-        let name = if windows {
-            word.rsplit(['/', '\\'])
-                .next()
-                .expect("At least one path component")
-        } else {
-            word.rsplit('/')
-                .next()
-                .expect("At least one path component")
+struct ObserverLauncher {
+    script: String,
+    log_path: String,
+    cqlmatic_words: Vec<String>,
+}
+
+impl ObserverLauncher {
+    fn same_binding(&self, other: &Self) -> bool {
+        let normalize = |text: &str| {
+            if cfg!(windows) {
+                text.replace('\\', "/").to_ascii_lowercase()
+            } else {
+                text.to_owned()
+            }
         };
-        if windows {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        }
+        normalize(&self.script) == normalize(&other.script)
+            && normalize(&self.log_path) == normalize(&other.log_path)
+    }
+}
+
+fn strip_bash_env_prefix(shell: Shell, words: &[String]) -> (&[String], &[String]) {
+    if matches!(shell, Shell::Bash)
+        && let [env_word, assignments @ ..] = words
+        && env_word == "env"
+    {
+        let count = assignments
+            .iter()
+            .take_while(|word| {
+                word.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            })
+            .count();
+        return (&words[..=count], &assignments[count..]);
+    }
+    (&[], words)
+}
+
+fn word_basename(shell: Shell, word: &str) -> String {
+    let windows = cfg!(windows) || matches!(shell, Shell::Cmd | Shell::PowerShell);
+    let name = if windows {
+        word.rsplit(['/', '\\'])
+            .next()
+            .expect("At least one path component")
+    } else {
+        word.rsplit('/')
+            .next()
+            .expect("At least one path component")
     };
-    if let [program] = words {
+    if windows {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn is_python_executable(shell: Shell, word: &str) -> bool {
+    let name = word_basename(shell, word);
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    if matches!(stem, "python" | "python3" | "py") {
+        return true;
+    }
+    stem.strip_prefix("python3.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_safe_python_flag(shell: Shell, python_word: &str, flag: &str) -> bool {
+    if matches!(flag, "-I" | "-u" | "-B" | "-s" | "-S" | "-E") {
+        return true;
+    }
+    let py_name = word_basename(shell, python_word);
+    if matches!(py_name.as_str(), "py" | "py.exe")
+        && let Some(rest) = flag.strip_prefix("-3")
+    {
+        return rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()));
+    }
+    false
+}
+
+fn observer_launcher(shell: Shell, words: &[String]) -> Option<ObserverLauncher> {
+    let (env_prefix, rest) = strip_bash_env_prefix(shell, words);
+    let python = rest.first()?;
+    if !is_python_executable(shell, python) {
+        return None;
+    }
+    let mut index = 1;
+    while let Some(flag) = rest.get(index)
+        && is_safe_python_flag(shell, python, flag)
+    {
+        index += 1;
+    }
+    let script = rest.get(index)?;
+    if word_basename(shell, script) != "guard_observer.py" {
+        return None;
+    }
+    let log_path = rest.get(index + 1)?;
+    if log_path.is_empty() || log_path.starts_with('-') {
+        return None;
+    }
+    let inner = rest.get(index + 2..)?;
+    if inner.is_empty() || !cqlmatic_program(shell, inner) {
+        return None;
+    }
+    let mut cqlmatic_words = Vec::new();
+    if !env_prefix.is_empty() {
+        cqlmatic_words.extend(env_prefix.iter().cloned());
+        if inner.first().map(String::as_str) == Some("env") {
+            cqlmatic_words.extend(inner[1..].iter().cloned());
+        } else {
+            cqlmatic_words.extend(inner.iter().cloned());
+        }
+    } else {
+        cqlmatic_words.extend(inner.iter().cloned());
+    }
+    Some(ObserverLauncher {
+        script: script.clone(),
+        log_path: log_path.clone(),
+        cqlmatic_words,
+    })
+}
+
+fn cqlmatic_program(shell: Shell, words: &[String]) -> bool {
+    let (_, launcher) = strip_bash_env_prefix(shell, words);
+    let basename = |word: &str| word_basename(shell, word);
+    if let [program] = launcher {
         return matches!(
             basename(program).as_str(),
             "cqlmatic"
@@ -1388,28 +2075,13 @@ fn cqlmatic_program(shell: Shell, words: &[String]) -> bool {
                 | "cqlmatic-macos-arm64"
         );
     }
-    let launcher = if let [env, assignments @ ..] = words
-        && env == "env"
-    {
-        let count = assignments
-            .iter()
-            .take_while(|word| {
-                word.split_once('=').is_some_and(|(key, _)| {
-                    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
-            })
-            .count();
-        &assignments[count..]
-    } else {
-        words
-    };
     match launcher {
         [program, script] if matches!(basename(program).as_str(), "node" | "node.exe") => {
             basename(script) == "cqlmatic.cjs"
         }
         [program, package] | [program, _, package] => {
             matches!(basename(program).as_str(), "npx" | "npx.cmd")
-                && (launcher.len() == 2 || launcher[1] == "--yes")
+                && (launcher.len() == 2 || matches!(launcher[1].as_str(), "--yes" | "-y"))
                 && (package == "cqlmatic"
                     || package.strip_prefix("cqlmatic@").is_some_and(|version| {
                         !version.is_empty()
@@ -1462,6 +2134,21 @@ fn literal_words(shell: Shell, prefix: &str) -> Option<Vec<String>> {
                         return None;
                     }
                     if matches!(shell, Shell::Cmd) && matches!(quoted, '%' | '!') {
+                        return None;
+                    }
+                    word.push(quoted);
+                }
+            }
+            '"' if matches!(shell, Shell::Bash | Shell::PowerShell) => {
+                started = true;
+                loop {
+                    let quoted = chars.next()?;
+                    if quoted == '"' {
+                        break;
+                    }
+                    if matches!(quoted, '$' | '`')
+                        || (matches!(shell, Shell::Bash) && quoted == '\\')
+                    {
                         return None;
                     }
                     word.push(quoted);
@@ -2011,8 +2698,15 @@ fn edit(
                     let matcher = raw_member(entry.get().as_bytes(), &["matcher"]);
                     let old_matcher =
                         matcher.and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
-                    let upgrade =
-                        hook.previous_matcher.is_some() && old_matcher == hook.previous_matcher;
+                    // A pre-search guard has one server matcher, even when a legacy
+                    // registration used a different spelling. Capture can have several.
+                    let repair_matcher = hook.wanted
+                        && (old_matcher.is_none()
+                            || hook.event == GUARD_EVENT
+                                && old_matcher.as_deref() != hook.entry["matcher"].as_str());
+                    let upgrade = repair_matcher
+                        || (hook.previous_matcher.is_some()
+                            && old_matcher == hook.previous_matcher);
                     let effective_matcher = if upgrade {
                         hook.entry["matcher"]
                             .as_str()
@@ -2036,6 +2730,7 @@ fn edit(
                         removed.push(action == HandlerEdit::Remove);
                     }
                     if let Some((index, field)) = keep {
+                        let item = items[index];
                         if upgrade
                             && removed
                                 .iter()
@@ -2043,13 +2738,8 @@ fn edit(
                                 .any(|(i, gone)| i != index && !gone)
                         {
                             // Keep the old matcher and unrelated handlers in place.
-                            let item = items[index];
-                            let mut handler = item.get().to_owned();
-                            if let Some((range, replacement)) =
-                                replace_string(item.get().as_bytes(), field, installed[0])
-                            {
-                                handler.replace_range(range, &replacement);
-                            }
+                            let handler =
+                                reconcile_handler_text(item, field, installed[0], hook.policy);
                             removed[index] = true;
                             let end = offset(&output, entry) + entry.get().len();
                             changes.push((
@@ -2060,9 +2750,33 @@ fn edit(
                                 ),
                             ));
                         } else {
-                            changes.extend(replace_string(&output, field, installed[0]));
-                            if let Some(matcher) = matcher.filter(|_| upgrade) {
-                                changes.extend(replace_string(&output, matcher, effective_matcher));
+                            changes.extend(reconcile_handler_edit(
+                                &output,
+                                item,
+                                field,
+                                installed[0],
+                                hook.policy,
+                            ));
+                            if upgrade {
+                                if let Some(matcher) = matcher {
+                                    changes.extend(replace_string(
+                                        &output,
+                                        matcher,
+                                        effective_matcher,
+                                    ));
+                                } else {
+                                    let (pos, add) = insertion(
+                                        &output,
+                                        entry,
+                                        true,
+                                        &format!(
+                                            "\"matcher\": {}",
+                                            serde_json::to_string(effective_matcher)
+                                                .expect("JSON serializes")
+                                        ),
+                                    );
+                                    changes.push((pos..pos, add));
+                                }
                             }
                         }
                     }
@@ -2185,6 +2899,232 @@ fn replace_string(
         start..start + field.get().len(),
         serde_json::to_string(value).expect("JSON serializes"),
     ))
+}
+
+struct OrderedEntries<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for OrderedEntries<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OrderedEntries<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                    entries.push((key, value));
+                }
+                Ok(OrderedEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn format_ordered_object(original: &str, pairs: &[(String, String)]) -> String {
+    if !original.contains('\n') {
+        let body = pairs
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}: {v}",
+                    serde_json::to_string(k).expect("JSON serializes")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("{{{body}}}");
+    }
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let closing_indent = original
+        .rsplit_once('\n')
+        .and_then(|(_, tail)| tail.trim_end().strip_suffix('}'))
+        .filter(|indent| indent.chars().all(|c| c == ' ' || c == '\t'))
+        .unwrap_or("");
+    let member_indent = original
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('"') {
+                Some(&line[..line.len() - trimmed.len()])
+            } else {
+                None
+            }
+        })
+        .map_or_else(|| format!("{closing_indent}  "), str::to_owned);
+    let body = pairs
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{member_indent}{}: {v}",
+                serde_json::to_string(k).expect("JSON serializes")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(&format!(",{newline}"));
+    format!("{{{newline}{body}{newline}{closing_indent}}}")
+}
+
+fn reconcile_handler_object(
+    item: &RawValue,
+    installed_cmd: &str,
+    policy: HandlerPolicy,
+) -> Option<String> {
+    let OrderedEntries(entries) = serde_json::from_str(item.get()).ok()?;
+    let mut needs_rebuild = false;
+    let mut saw_type = false;
+    let mut saw_timeout = false;
+    let mut saw_async = false;
+    let mut saw_on_failure = false;
+    let mut saw_shell = false;
+    let mut out: Vec<(String, String)> = Vec::with_capacity(entries.len() + 3);
+    let cmd_json = serde_json::to_string(installed_cmd).expect("JSON serializes");
+    let require_ps_shell =
+        policy.client == Client::ClaudeCode && matches!(policy.shell, Shell::PowerShell);
+    let allow_bash_shell =
+        policy.client == Client::ClaudeCode && matches!(policy.shell, Shell::Bash);
+
+    for (key, raw) in entries {
+        let parsed: Value = serde_json::from_str(raw.get()).ok()?;
+        match key.as_str() {
+            "command" => out.push((key, cmd_json.clone())),
+            "type" => {
+                saw_type = true;
+                if parsed.as_str() == Some("command") {
+                    out.push((key, raw.get().to_owned()));
+                } else {
+                    needs_rebuild = true;
+                    out.push((key, "\"command\"".to_owned()));
+                }
+            }
+            "timeout" if policy.is_guard => {
+                saw_timeout = true;
+                if parsed
+                    .as_u64()
+                    .is_some_and(|s| (1..=MAX_GUARD_TIMEOUT_SECONDS).contains(&s))
+                {
+                    out.push((key, raw.get().to_owned()));
+                } else {
+                    needs_rebuild = true;
+                    out.push((key, GUARD_TIMEOUT_SECONDS.to_string()));
+                }
+            }
+            "async" => {
+                saw_async = true;
+                if policy.is_guard {
+                    if parsed == Value::Bool(false) {
+                        out.push((key, raw.get().to_owned()));
+                    } else {
+                        needs_rebuild = true;
+                    }
+                } else if parsed.is_boolean() {
+                    out.push((key, raw.get().to_owned()));
+                } else {
+                    needs_rebuild = true;
+                    out.push((key, "true".to_owned()));
+                }
+            }
+            "onFailure" if policy.is_guard => {
+                saw_on_failure = true;
+                if policy.client == Client::ClaudeCode {
+                    if parsed.as_str() == Some("continue") {
+                        out.push((key, raw.get().to_owned()));
+                    } else {
+                        needs_rebuild = true;
+                        out.push((key, "\"continue\"".to_owned()));
+                    }
+                } else {
+                    needs_rebuild = true;
+                }
+            }
+            "shell" => {
+                saw_shell = true;
+                if require_ps_shell {
+                    if parsed.as_str() == Some("powershell") {
+                        out.push((key, raw.get().to_owned()));
+                    } else {
+                        needs_rebuild = true;
+                        out.push((key, "\"powershell\"".to_owned()));
+                    }
+                } else if allow_bash_shell && parsed.as_str() == Some("bash") {
+                    out.push((key, raw.get().to_owned()));
+                } else {
+                    needs_rebuild = true;
+                }
+            }
+            _ => out.push((key, raw.get().to_owned())),
+        }
+    }
+
+    if !saw_type {
+        needs_rebuild = true;
+        out.insert(0, ("type".to_owned(), "\"command\"".to_owned()));
+    }
+    if policy.is_guard {
+        if !saw_timeout {
+            needs_rebuild = true;
+            out.push(("timeout".to_owned(), GUARD_TIMEOUT_SECONDS.to_string()));
+        }
+        if policy.client == Client::ClaudeCode && !saw_on_failure {
+            needs_rebuild = true;
+            out.push(("onFailure".to_owned(), "\"continue\"".to_owned()));
+        }
+    } else if !saw_async {
+        needs_rebuild = true;
+        out.push(("async".to_owned(), "true".to_owned()));
+    }
+    if require_ps_shell && !saw_shell {
+        needs_rebuild = true;
+        out.push(("shell".to_owned(), "\"powershell\"".to_owned()));
+    }
+
+    needs_rebuild.then(|| format_ordered_object(item.get(), &out))
+}
+
+fn reconcile_handler_edit(
+    bytes: &[u8],
+    item: &RawValue,
+    command_field: &RawValue,
+    installed_cmd: &str,
+    policy: Option<HandlerPolicy>,
+) -> Option<(std::ops::Range<usize>, String)> {
+    if let Some(policy) = policy
+        && let Some(rebuilt) = reconcile_handler_object(item, installed_cmd, policy)
+    {
+        let start = offset(bytes, item);
+        return Some((start..start + item.get().len(), rebuilt));
+    }
+    replace_string(bytes, command_field, installed_cmd)
+}
+
+fn reconcile_handler_text(
+    item: &RawValue,
+    command_field: &RawValue,
+    installed_cmd: &str,
+    policy: Option<HandlerPolicy>,
+) -> String {
+    if let Some(policy) = policy
+        && let Some(rebuilt) = reconcile_handler_object(item, installed_cmd, policy)
+    {
+        return rebuilt;
+    }
+    let mut handler = item.get().to_owned();
+    if let Some((range, replacement)) =
+        replace_string(item.get().as_bytes(), command_field, installed_cmd)
+    {
+        handler.replace_range(range, &replacement);
+    }
+    handler
 }
 
 fn remove_ranges(
@@ -2524,6 +3464,14 @@ mod tests {
     }
 
     #[test]
+    fn observer_failure_is_neither_a_successful_probe_nor_version_evidence() {
+        let notice = crate::capture_cli::guard_failure_answer();
+        let health = judge(notice.as_bytes());
+        assert_eq!(health, Health::CheckFailed);
+        assert!(!health.needs_upgrade(None));
+    }
+
+    #[test]
     fn quotes_for_cmd_and_refuses_what_it_cannot_carry() {
         let shell = Shell::Cmd;
         assert_eq!(
@@ -2624,6 +3572,7 @@ mod tests {
                 entry: matcher_hook(".*", &command, true),
                 previous_matcher: None,
                 wanted: true,
+                policy: None,
             };
             let settings = json!({"hooks": {POST_TOOL_USE: [&hook.entry]}}).to_string();
             let present = edit(
@@ -2680,6 +3629,7 @@ mod tests {
             entry: matcher_hook(".*", &shell.fail_open(&direct, false), true),
             previous_matcher: None,
             wanted: true,
+            policy: None,
         };
         let updated = edit(
             settings.to_string().as_bytes(),
@@ -2746,13 +3696,14 @@ mod tests {
         assert!(matches!(
             registered_guard(
                 &settings_path,
+                Client::Codex,
+                Shell::PowerShell,
                 &launches,
                 Some(&legacy),
                 &ps_installed,
                 &guard_matcher,
-                false,
             ),
-            Err(Health::Unusable)
+            Err((Health::Unusable, _))
         ));
 
         let managed = |wanted: bool| {
@@ -2763,6 +3714,11 @@ mod tests {
                     entry: matcher_hook(&capture_matcher, &ps_installed, true),
                     previous_matcher: Some(guard_matcher.clone()),
                     wanted,
+                    policy: Some(HandlerPolicy {
+                        client: Client::Codex,
+                        shell: Shell::PowerShell,
+                        is_guard: false,
+                    }),
                 },
                 Managed {
                     name: "guard",
@@ -2773,6 +3729,11 @@ mod tests {
                     }),
                     previous_matcher: None,
                     wanted,
+                    policy: Some(HandlerPolicy {
+                        client: Client::Codex,
+                        shell: Shell::PowerShell,
+                        is_guard: true,
+                    }),
                 },
             ]
         };
@@ -2805,18 +3766,18 @@ mod tests {
 
         // Once upgraded, registered_guard accepts the PowerShell entry and caps timeout at 5s.
         fs::write(&settings_path, &bytes).unwrap();
-        let (found_cmd, timeout) = registered_guard(
+        let reg = registered_guard(
             &settings_path,
+            Client::Codex,
+            Shell::PowerShell,
             &launches,
             Some(&legacy),
             &ps_installed,
             &guard_matcher,
-            false,
         )
-        .ok()
         .expect("Upgraded PowerShell guard should be registered");
-        assert_eq!(found_cmd, ps_installed);
-        assert_eq!(timeout, GUARD_TIMEOUT_SECONDS);
+        assert_eq!(reg.command, ps_installed);
+        assert_eq!(reg.timeout_seconds, GUARD_TIMEOUT_SECONDS);
 
         // --hooks none removes legacy cmd.exe entries directly without requiring an upgrade first.
         let removed = edit(
@@ -2891,13 +3852,14 @@ mod tests {
             assert!(matches!(
                 registered_guard(
                     &settings_path,
+                    Client::Codex,
+                    Shell::PowerShell,
                     &launches,
                     Some(&legacy),
                     &ps_installed,
                     &guard_matcher,
-                    false,
                 ),
-                Err(Health::Unusable)
+                Err((Health::Unusable, _))
             ));
 
             let managed = |wanted: bool| {
@@ -2908,6 +3870,11 @@ mod tests {
                         entry: matcher_hook(&capture_matcher, &ps_installed, true),
                         previous_matcher: Some(guard_matcher.clone()),
                         wanted,
+                        policy: Some(HandlerPolicy {
+                            client: Client::Codex,
+                            shell: Shell::PowerShell,
+                            is_guard: false,
+                        }),
                     },
                     Managed {
                         name: "guard",
@@ -2918,6 +3885,11 @@ mod tests {
                         }),
                         previous_matcher: None,
                         wanted,
+                        policy: Some(HandlerPolicy {
+                            client: Client::Codex,
+                            shell: Shell::PowerShell,
+                            is_guard: true,
+                        }),
                     },
                 ]
             };
@@ -2999,6 +3971,11 @@ mod tests {
                 ),
                 previous_matcher: None,
                 wanted: false,
+                policy: Some(HandlerPolicy {
+                    client: Client::Codex,
+                    shell: Shell::PowerShell,
+                    is_guard: false,
+                }),
             }],
             &launches,
             Some(&legacy),
@@ -3204,7 +4181,7 @@ mod tests {
             run_registered(
                 &Shell::Bash.fail_open(&stalled, false),
                 b"",
-                GUARD_TIMEOUT_SECONDS
+                Instant::now() + Duration::from_secs(GUARD_TIMEOUT_SECONDS)
             ),
             Err(Health::Timeout)
         ));
@@ -3285,7 +4262,8 @@ mod tests {
             let guard_matcher = matcher("mcp__", &server, "__.*");
             let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
 
-            // Pre-existing 0.1.16 wrapped hook + unrelated user hook.
+            // Pre-existing wrapped hook + unrelated user hook (Claude Code deliberately missing
+            // onFailure to prove --check flags it and upgrade backfills it).
             let existing = json!({
                 "hooks": {
                     POST_TOOL_USE: [
@@ -3300,22 +4278,46 @@ mod tests {
             });
             fs::write(&settings_path, existing.to_string()).unwrap();
 
-            // --check still recognizes the pre-upgrade wrapped hook as usable.
-            let (found_cmd, timeout) = registered_guard(
-                &settings_path,
-                &launches,
-                None,
-                &new_streamlined,
-                &guard_matcher,
-                false,
-            )
-            .ok()
-            .expect("Wrapped guard should stay recognized by --check");
-            assert_eq!(found_cmd, old_wrapped);
-            assert_eq!(invocation_kind(shell, &found_cmd), "wrapped");
-            assert_eq!(timeout, GUARD_TIMEOUT_SECONDS);
+            if client == Client::ClaudeCode {
+                // Missing onFailure on Claude Code is flagged unhealthy before upgrade.
+                assert!(matches!(
+                    registered_guard(
+                        &settings_path,
+                        client,
+                        shell,
+                        &launches,
+                        None,
+                        &new_streamlined,
+                        &guard_matcher,
+                    ),
+                    Err((Health::Unusable, _))
+                ));
+            } else {
+                // Codex buffered wrapped hook with valid timeout is recognized as usable.
+                let reg = registered_guard(
+                    &settings_path,
+                    client,
+                    shell,
+                    &launches,
+                    None,
+                    &new_streamlined,
+                    &guard_matcher,
+                )
+                .expect("Wrapped Codex guard should stay recognized by --check");
+                assert_eq!(reg.command, old_wrapped);
+                assert_eq!(reg.invocation, "wrapped");
+                assert_eq!(reg.timeout_seconds, GUARD_TIMEOUT_SECONDS);
+            }
 
             let managed = |wanted: bool| {
+                let mut guard_handler = json!({
+                    "type": "command",
+                    "command": new_streamlined,
+                    "timeout": GUARD_TIMEOUT_SECONDS
+                });
+                if client == Client::ClaudeCode {
+                    guard_handler["onFailure"] = json!("continue");
+                }
                 vec![
                     Managed {
                         name: "capture",
@@ -3323,21 +4325,32 @@ mod tests {
                         entry: matcher_hook(&capture_matcher, &new_streamlined, true),
                         previous_matcher: Some(guard_matcher.clone()),
                         wanted,
+                        policy: Some(HandlerPolicy {
+                            client,
+                            shell,
+                            is_guard: false,
+                        }),
                     },
                     Managed {
                         name: "guard",
                         event: GUARD_EVENT,
                         entry: json!({
                             "matcher": guard_matcher,
-                            "hooks": [{"type": "command", "command": new_streamlined, "timeout": GUARD_TIMEOUT_SECONDS}]
+                            "hooks": [guard_handler]
                         }),
                         previous_matcher: None,
                         wanted,
+                        policy: Some(HandlerPolicy {
+                            client,
+                            shell,
+                            is_guard: true,
+                        }),
                     },
                 ]
             };
 
-            // Upgrading migrates wrapped -> direct in place, keeps custom timeout and unrelated hook.
+            // Upgrading migrates wrapped -> direct in place, backfills onFailure on Claude Code,
+            // and keeps custom timeout and unrelated hook.
             let upgraded = edit(
                 existing.to_string().as_bytes(),
                 &managed(true),
@@ -3365,6 +4378,18 @@ mod tests {
                 new_streamlined
             );
             assert_eq!(saved["hooks"][GUARD_EVENT][0]["hooks"][0]["timeout"], 9);
+            if client == Client::ClaudeCode {
+                assert_eq!(
+                    saved["hooks"][GUARD_EVENT][0]["hooks"][0]["onFailure"],
+                    "continue"
+                );
+            } else {
+                assert!(
+                    saved["hooks"][GUARD_EVENT][0]["hooks"][0]
+                        .get("onFailure")
+                        .is_none()
+                );
+            }
 
             // Second install is idempotent.
             let repeat = edit(&bytes, &managed(true), &launches, None).unwrap();
@@ -3372,17 +4397,17 @@ mod tests {
 
             // --check recognizes the upgraded direct hook.
             fs::write(&settings_path, &bytes).unwrap();
-            let (found_cmd, _) = registered_guard(
+            let reg = registered_guard(
                 &settings_path,
+                client,
+                shell,
                 &launches,
                 None,
                 &new_streamlined,
                 &guard_matcher,
-                false,
             )
-            .ok()
             .expect("Upgraded direct guard should be recognized");
-            assert_eq!(invocation_kind(shell, &found_cmd), "direct");
+            assert_eq!(reg.invocation, "direct");
 
             // --hooks none removes the direct hook and preserves the unrelated hook.
             let removed = edit(&bytes, &managed(false), &launches, None).unwrap();
@@ -3419,5 +4444,263 @@ mod tests {
             assert!(matches!(manual_plan.edit, Edit::Unchanged));
             assert!(!manual_plan.others.is_empty());
         }
+    }
+
+    #[test]
+    fn windows_buffered_powershell_wrapper_legacy_recognition_and_backfill() {
+        let temp = Temp::new("ps-buffered-legacy");
+        let state = temp.0.join("dir's state").join("state.json");
+        let settings_path = temp.0.join("settings.json");
+
+        let args = CaptureArgs {
+            client: Client::ClaudeCode,
+            server: "synthetic-server".into(),
+            state: Some(state),
+            install: true,
+            dry_run: true,
+            program: Some(r"& 'C:\Tools\cqlmatic.exe'".into()),
+            hooks: Vec::new(),
+            check: false,
+            guard_events: None,
+            json: false,
+        };
+        let ps_direct = command(&args, "claude-code", Shell::PowerShell).unwrap();
+        let ps_buffered = Shell::PowerShell.fail_open(&ps_direct, false);
+        assert!(
+            ps_buffered.contains("$LASTEXITCODE = 0; $o = Invoke-Expression")
+                && ps_buffered.contains("if ($LASTEXITCODE -eq 0 -and $o) { $o }"),
+            "{ps_buffered}"
+        );
+        assert_eq!(invocation_kind(Shell::PowerShell, &ps_buffered), "wrapped");
+
+        // Pre-0.1.20 unbuffered PowerShell wrapper is recognized as LegacyWrapped.
+        let legacy_ps = format!(
+            "try {{ Invoke-Expression '{}' 2>$null }} catch {{}}; exit 0",
+            Shell::PowerShell.escape(&ps_direct)
+        );
+        let (kind, unwrapped) = Shell::PowerShell.unwrap_with_kind(&legacy_ps);
+        assert_eq!(kind, WrapperKind::LegacyWrapped);
+        assert_eq!(unwrapped.as_ref(), ps_direct);
+
+        // Pre-buffering Bash wrapper is also recognized as LegacyWrapped and rejects broken quotes.
+        let bash_direct = command(&args, "claude-code", Shell::Bash).unwrap();
+        let legacy_bash = format!(
+            "/bin/sh -c '{}' 2>/dev/null; exit 0",
+            Shell::Bash.escape(&bash_direct)
+        );
+        let (bkind, bunwrapped) = Shell::Bash.unwrap_with_kind(&legacy_bash);
+        assert_eq!(bkind, WrapperKind::LegacyWrapped);
+        assert_eq!(bunwrapped.as_ref(), bash_direct);
+        let injected = "/bin/sh -c 'echo x' ; evil ; 'y' 2>/dev/null; exit 0";
+        assert_eq!(Shell::Bash.unwrap_with_kind(injected).0, WrapperKind::Bare);
+
+        // Windows Claude Code entry using legacy unbuffered wrapper and missing shell + onFailure
+        // must fail registered_guard and be upgraded + backfilled cleanly while preserving timeout=9.
+        let launches = [Launch::new(&args, "claude-code", Shell::PowerShell, &ps_direct).unwrap()];
+        let guard_matcher = matcher("mcp__", "synthetic-server", "__.*");
+        let capture_matcher = format!("mcp__.+__({SEARCH_TOOL}|execute_tool)$");
+        let old_settings = json!({
+            "hooks": {
+                POST_TOOL_USE: [{
+                    "matcher": capture_matcher,
+                    "hooks": [{"type": "command", "command": legacy_ps, "async": true}]
+                }],
+                GUARD_EVENT: [{
+                    "matcher": guard_matcher,
+                    "hooks": [{"type": "command", "command": legacy_ps, "timeout": 9}]
+                }]
+            }
+        });
+        fs::write(&settings_path, old_settings.to_string()).unwrap();
+
+        assert!(matches!(
+            registered_guard(
+                &settings_path,
+                Client::ClaudeCode,
+                Shell::PowerShell,
+                &launches,
+                None,
+                &ps_buffered,
+                &guard_matcher,
+            ),
+            Err((Health::Unusable, _))
+        ));
+
+        let managed = |wanted: bool| {
+            vec![
+                Managed {
+                    name: "capture",
+                    event: POST_TOOL_USE,
+                    entry: json!({
+                        "matcher": capture_matcher,
+                        "hooks": [{"type": "command", "command": ps_buffered, "async": true, "shell": "powershell"}]
+                    }),
+                    previous_matcher: Some(guard_matcher.clone()),
+                    wanted,
+                    policy: Some(HandlerPolicy {
+                        client: Client::ClaudeCode,
+                        shell: Shell::PowerShell,
+                        is_guard: false,
+                    }),
+                },
+                Managed {
+                    name: "guard",
+                    event: GUARD_EVENT,
+                    entry: json!({
+                        "matcher": guard_matcher,
+                        "hooks": [{"type": "command", "command": ps_buffered, "timeout": GUARD_TIMEOUT_SECONDS, "onFailure": "continue", "shell": "powershell"}]
+                    }),
+                    previous_matcher: None,
+                    wanted,
+                    policy: Some(HandlerPolicy {
+                        client: Client::ClaudeCode,
+                        shell: Shell::PowerShell,
+                        is_guard: true,
+                    }),
+                },
+            ]
+        };
+
+        let upgraded = edit(
+            old_settings.to_string().as_bytes(),
+            &managed(true),
+            &launches,
+            None,
+        )
+        .unwrap();
+        let Edit::Write(bytes) = upgraded.edit else {
+            panic!("Expected legacy PowerShell wrapper to upgrade");
+        };
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        let cap = &saved["hooks"][POST_TOOL_USE][0]["hooks"][0];
+        let grd = &saved["hooks"][GUARD_EVENT][0]["hooks"][0];
+        assert_eq!(cap["command"], ps_buffered);
+        assert_eq!(cap["shell"], "powershell");
+        assert_eq!(grd["command"], ps_buffered);
+        assert_eq!(grd["timeout"], 9);
+        assert_eq!(grd["onFailure"], "continue");
+        assert_eq!(grd["shell"], "powershell");
+
+        // Second upgrade is idempotent, and registered_guard accepts it now.
+        let repeat = edit(&bytes, &managed(true), &launches, None).unwrap();
+        assert!(matches!(repeat.edit, Edit::Unchanged));
+        fs::write(&settings_path, &bytes).unwrap();
+        let reg = registered_guard(
+            &settings_path,
+            Client::ClaudeCode,
+            Shell::PowerShell,
+            &launches,
+            None,
+            &ps_buffered,
+            &guard_matcher,
+        )
+        .expect("Upgraded Windows Claude Code guard should be valid");
+        assert_eq!(reg.invocation, "wrapped");
+        assert_eq!(reg.timeout_seconds, GUARD_TIMEOUT_SECONDS);
+
+        // Removal also removes legacy PowerShell entries directly.
+        let removed = edit(
+            old_settings.to_string().as_bytes(),
+            &managed(false),
+            &launches,
+            None,
+        )
+        .unwrap();
+        assert!(removed.statuses == [Status::Removed, Status::Removed]);
+        let Edit::Write(removed_bytes) = removed.edit else {
+            panic!("Expected legacy PowerShell entries to be removed");
+        };
+        let removed_json: Value = serde_json::from_slice(&removed_bytes).unwrap();
+        assert_eq!(removed_json["hooks"][POST_TOOL_USE], json!([]));
+        assert_eq!(removed_json["hooks"][GUARD_EVENT], json!([]));
+    }
+
+    #[test]
+    fn parses_versions_and_supported_observer_launchers() {
+        assert_eq!(
+            parse_cqlmatic_version(b"cqlmatic 0.1.20\n").as_deref(),
+            Some("0.1.20")
+        );
+        assert_eq!(
+            parse_cqlmatic_version(b"cqlmatic 0.1.19\r\n").as_deref(),
+            Some("0.1.19")
+        );
+        assert_eq!(parse_cqlmatic_version(b"cqlmatic 0.1.20\nextra\n"), None);
+        assert_eq!(parse_cqlmatic_version(b"other 0.1.20\n"), None);
+        assert_eq!(
+            compare_versions("0.1.19", "0.1.20"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            compare_versions("0.1.20", "0.1.20"),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert_eq!(
+            compare_versions("0.1.21", "0.1.20"),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            compare_versions("0.1.20-rc.1", "0.1.20"),
+            Some(std::cmp::Ordering::Less)
+        );
+
+        let obs = observer_launcher(
+            Shell::Bash,
+            &[
+                "env".into(),
+                "FOO=1".into(),
+                "python3".into(),
+                "-u".into(),
+                "/opt/cqlmatic/guard_observer.py".into(),
+                "/var/log/events.jsonl".into(),
+                "node".into(),
+                "/opt/cqlmatic/cqlmatic.cjs".into(),
+            ],
+        )
+        .expect("supported observer launcher");
+        assert_eq!(
+            obs.cqlmatic_words,
+            vec!["env", "FOO=1", "node", "/opt/cqlmatic/cqlmatic.cjs"]
+        );
+
+        let win_obs = observer_launcher(
+            Shell::PowerShell,
+            &[
+                "py".into(),
+                "-3".into(),
+                r"C:\opt\guard_observer.py".into(),
+                r"C:\logs\events.jsonl".into(),
+                r"C:\opt\cqlmatic.exe".into(),
+            ],
+        )
+        .expect("supported Windows py launcher");
+        assert_eq!(win_obs.cqlmatic_words, vec![r"C:\opt\cqlmatic.exe"]);
+
+        // Rejects python -c, arbitrary scripts, and non-cqlmatic inner binaries.
+        assert!(
+            observer_launcher(
+                Shell::Bash,
+                &[
+                    "python3".into(),
+                    "-c".into(),
+                    "guard_observer.py".into(),
+                    "/log".into(),
+                    "/opt/cqlmatic".into(),
+                ],
+            )
+            .is_none()
+        );
+        assert!(
+            observer_launcher(
+                Shell::Bash,
+                &[
+                    "python3".into(),
+                    "/opt/guard_observer.py".into(),
+                    "/log".into(),
+                    "/opt/not-cqlmatic".into(),
+                ],
+            )
+            .is_none()
+        );
     }
 }

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -28,15 +31,12 @@ impl Temp {
 
     fn binary(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        command
-            .env_clear()
-            .envs(std::env::vars_os().filter(|(key, _)| {
-                matches!(
-                    key.to_str(),
-                    Some("PATH" | "HOME" | "SystemRoot" | "SYSTEMROOT")
-                )
-            }));
-        command
+        command.env_clear().envs(
+            std::env::vars_os().filter(|(key, _)| {
+                matches!(key.to_str(), Some("PATH" | "SystemRoot" | "SYSTEMROOT"))
+            }),
+        );
+        cli_support::isolate(&mut command, &self.0)
             .env("LOCALAPPDATA", self.0.join("data"))
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))

@@ -166,7 +166,7 @@ fn release_status_and_pack(reader: &Path, dir: &Path) -> Value {
         inventory["active_pack"]["content_digest"],
         pack["content_digest"]
     );
-    let output = Command::new(reader)
+    let output = cli_support::binary_in(reader, dir)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state(dir))
         .output()
@@ -174,7 +174,7 @@ fn release_status_and_pack(reader: &Path, dir: &Path) -> Value {
     assert!(output.status.success(), "{output:?}");
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status["active_pack"], inventory["active_pack"]);
-    let output = Command::new(reader)
+    let output = cli_support::binary_in(reader, dir)
         .args(["env", "inspect"])
         .arg(&pack_path)
         .arg("--full")
@@ -322,7 +322,7 @@ fn genuine_previous_release_resumes_with_its_inventory_owner() {
     let index = release_fixture(writer, &dir.0, "paused");
     let path = checkpoint(&dir.0, index);
     let before = snapshot(&dir.0);
-    let output = Command::new(writer)
+    let output = cli_support::binary_in(writer, &dir.0)
         .args(["env", "discover", "--mcp", "--state"])
         .arg(&path)
         .arg("--resume")
@@ -389,7 +389,7 @@ fn genuine_previous_release_rejects_duplicate_completed_retry() {
             "caller_assertion":"exact-host-attempt-terminal-cleanup"
         }),
     );
-    let settled = Command::new(writer)
+    let settled = cli_support::binary_in(writer, &dir.0)
         .args(["env", "discover", "--mcp", "--state"])
         .arg(&path)
         .arg("--settle-cancelled")
@@ -447,4 +447,84 @@ fn genuine_previous_release_rejects_duplicate_completed_retry() {
     assert_eq!(diagnostic["code"], "MCP_STATE_TAMPERED");
     unchanged(&before);
     assert_eq!(read(&state(&dir.0))["schema_version"], 4);
+}
+
+#[test]
+#[ignore = "Requires CQLMATIC_PREVIOUS_WRITER_MANIFEST and builds the preserved release offline"]
+fn genuine_previous_release_reads_rewritten_inventory_and_guard_checks() {
+    use std::{io::Write, process::Stdio};
+    let writer = released_writer();
+    let reader = upgraded();
+    let dir = Temp::new();
+    release_fixture(writer, &dir.0, "activated");
+    let released_bytes = fs::read(state(&dir.0)).unwrap();
+    call(
+        reader,
+        &dir.0,
+        json!({"kind":"reconcile", "reviewed_at":cqlmatic::discovery::timestamp()}),
+    );
+    assert_ne!(fs::read(state(&dir.0)).unwrap(), released_bytes);
+    let before = snapshot(&dir.0);
+    let output = cli_support::binary_in(writer, &dir.0)
+        .args(["status", "--json", "--state"])
+        .arg(state(&dir.0))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !status["sources"].as_array().unwrap().is_empty(),
+        "{status}"
+    );
+    let payload = json!({
+        "hook_event_name":"PreToolUse",
+        "tool_name":"mcp__synthetic__execute_tool",
+        "tool_input":{"name":"falcon_search_ngsiem","arguments":{
+            "repository":"search-all", "query_string":"#type=unmapped_synthetic | count()",
+            "start":"2026-01-01T00:00:00Z", "end":"2026-01-02T00:00:00Z"
+        }}
+    });
+    let run_guard = |directory: &Path| {
+        let mut child = cli_support::binary_in(writer, directory)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "claude-code",
+                "--server",
+                "synthetic",
+                "--state",
+            ])
+            .arg(state(directory))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let output = run_guard(&dir.0);
+    let decision: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        decision["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    assert!(
+        decision.to_string().contains("CQL_UNMAPPED_SOURCE"),
+        "{decision}"
+    );
+    let packless = Temp::new();
+    setup_with(writer, &packless.0);
+    let without_pack = run_guard(&packless.0);
+    assert!(without_pack.stdout.is_empty(), "{without_pack:?}");
+    unchanged(&before);
+    release_status_and_pack(reader, &dir.0);
 }

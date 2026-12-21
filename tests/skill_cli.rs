@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::setup::*;
 use std::{
     fs,
@@ -26,13 +29,7 @@ impl Drop for Temp {
 }
 
 fn cqlmatic(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("COPILOT_HOME");
-    command
+    cli_support::command_in(home)
 }
 
 /// The skill instruction a completed setup gives for this client.

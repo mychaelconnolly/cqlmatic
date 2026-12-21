@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::*,
@@ -838,13 +841,12 @@ fn empty_or_budget_exhausted_discovery_never_yields_an_active_candidate() {
 }
 
 fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut command = cli_support::isolated_command();
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_remove("FALCON_CLIENT_ID")
-        .env_remove("FALCON_CLIENT_SECRET")
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();

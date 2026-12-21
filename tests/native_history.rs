@@ -1,9 +1,12 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{contracts::EnvironmentId, discovery, environment::Pack};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -11,6 +14,7 @@ const FIXTURE_ENV: &str = "CQLMATIC_NATIVE_HISTORY_DIR";
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 const PREVIOUS_ALGORITHM: &str = "bounded-discovery-v5";
 const RELEASE_0117_FIXTURE_ENV: &str = "CQLMATIC_V0117_NATIVE_HISTORY_DIR";
+const RELEASE_0119_FIXTURE_ENV: &str = "CQLMATIC_V0119_NATIVE_HISTORY_DIR";
 const RELEASE_0118_FIXTURE_ENV: &str = "CQLMATIC_V0118_NATIVE_HISTORY_DIR";
 
 struct Temp(PathBuf);
@@ -38,12 +42,7 @@ impl Temp {
 
     fn cli_binary(&self, binary: &Path, args: &[&str]) -> Output {
         let home = self.0.join("home");
-        Command::new(binary)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("LOCALAPPDATA", &home)
-            .env("XDG_DATA_HOME", &home)
-            .env("XDG_STATE_HOME", &home)
+        cli_support::binary_in(binary, &home)
             .args(args)
             .output()
             .unwrap()
@@ -509,11 +508,11 @@ fn retained_one_shot_inventory(fixture_env: &str, binary_env: &str, version: &st
     let binary = PathBuf::from(std::env::var_os(binary_env).unwrap());
     assert_eq!(
         String::from_utf8(
-            Command::new(&binary)
+            cli_support::isolated_binary(&binary)
                 .arg("--version")
                 .output()
                 .unwrap()
-                .stdout
+                .stdout,
         )
         .unwrap()
         .trim(),
@@ -560,8 +559,59 @@ fn retained_one_shot_inventory(fixture_env: &str, binary_env: &str, version: &st
             &saved["native_runs"][0]["path"]
         };
         let snapshot = PathBuf::from(snapshot.as_str().unwrap());
+        let proof_bytes = fs::read(&snapshot).unwrap();
+        temp.inventory(json!({
+            "kind":"reconcile", "reviewed_at":discovery::timestamp()
+        }));
+        let reconciled = fs::read(temp.state()).unwrap();
+        assert!(temp.status().status.success());
+        let old_status = temp.cli_binary(
+            &binary,
+            &[
+                "status",
+                "--json",
+                "--state",
+                temp.state().to_str().unwrap(),
+            ],
+        );
+        assert!(
+            old_status.status.success(),
+            "{version} scout={scout}: {old_status:?}"
+        );
+        assert_eq!(fs::read(temp.state()).unwrap(), reconciled);
+        assert_eq!(fs::read(&snapshot).unwrap(), proof_bytes);
         fs::write(snapshot, b"{}").unwrap();
         assert_eq!(temp.status().status.code(), Some(2));
-        assert_eq!(fs::read(temp.state()).unwrap(), before);
+        assert_eq!(fs::read(temp.state()).unwrap(), reconciled);
     }
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 activated native outputs"]
+fn genuine_version_0119_native_full_checkpoint_adoption() {
+    checkpoint_adoption(RELEASE_0119_FIXTURE_ENV, "0.1.19", "bounded-discovery-v6");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 activated native outputs"]
+fn genuine_version_0119_native_proof_negative_controls() {
+    negative_controls(RELEASE_0119_FIXTURE_ENV, "0.1.19", "bounded-discovery-v6");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR and CQLMATIC_V0119_BINARY to genuine 0.1.19 fixtures and executable"]
+fn genuine_version_0119_retained_one_shot_inventory_survives_upgrade() {
+    retained_one_shot_inventory(RELEASE_0119_FIXTURE_ENV, "CQLMATIC_V0119_BINARY", "0.1.19");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0118_NATIVE_HISTORY_DIR to genuine 0.1.18 activated native outputs"]
+fn genuine_version_0118_native_full_checkpoint_adoption() {
+    checkpoint_adoption(RELEASE_0118_FIXTURE_ENV, "0.1.18", "bounded-discovery-v6");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0118_NATIVE_HISTORY_DIR to genuine 0.1.18 activated native outputs"]
+fn genuine_version_0118_native_proof_negative_controls() {
+    negative_controls(RELEASE_0118_FIXTURE_ENV, "0.1.18", "bounded-discovery-v6");
 }

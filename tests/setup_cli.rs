@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -34,14 +37,12 @@ impl Temp {
             command.arg("--json");
         }
         // Isolate native config and executable discovery. No real client config is read.
-        command
+        cli_support::isolate(&mut command, &self.0)
             .env("PATH", &self.0)
             .env("CODEX_HOME", self.0.join("synthetic-codex"))
             .env("COPILOT_HOME", self.0.join("synthetic-copilot"))
             .env("CLAUDE_CONFIG_DIR", self.0.join("synthetic-claude"))
             .env("APPDATA", self.0.join("synthetic-appdata"))
-            .env("HOME", &self.0)
-            .env("USERPROFILE", &self.0)
             .env("TERM", "xterm-256color")
             .env_remove("LOCALAPPDATA");
         if let Some(request) = request {
@@ -66,7 +67,7 @@ fn saved_connections_are_independent_read_only_and_scoped() {
     let temp = Temp::new();
     let inventory = temp.0.join("inventory.json");
     let read = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::command_in(&temp.0)
             .args(["status", "--connections", "--setup-state"])
             .arg(temp.state())
             .arg("--state")
@@ -225,7 +226,7 @@ fn redirected_and_request_status_remain_banner_free() {
 }
 #[test]
 fn setup_help_exposes_structured_and_resume_paths() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["setup", "--help"])
         .output()
         .unwrap();
@@ -240,7 +241,7 @@ fn setup_help_exposes_structured_and_resume_paths() {
 }
 #[test]
 fn version_output_remains_one_plain_line() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .arg("--version")
         .output()
         .unwrap();
@@ -590,7 +591,7 @@ finally:
     os.close(master)
 sys.stdout.write(json.dumps({'rc': rc, 'chunks': chunks}))
 "#;
-        let output = Command::new("python3")
+        let output = cli_support::binary_in("python3", &self.0)
             .args(["-c", script])
             .arg(env!("CARGO_BIN_EXE_cqlmatic"))
             .arg(self.state())

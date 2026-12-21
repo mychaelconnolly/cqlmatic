@@ -1,5 +1,8 @@
 //! A parser import keeps review work: bindings, their line reviews and exclusions.
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -47,17 +50,7 @@ impl Drop for Temp {
 }
 
 fn cli(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    for variable in [
-        "HOME",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-    ] {
-        command.env(variable, dir);
-    }
-    command
+    cli_support::command_in(dir)
 }
 fn run(dir: &Path, action: Value, flags: &[&str]) -> Output {
     let request = dir.join("request.json");
@@ -765,7 +758,7 @@ fn not_applicable(dir: &Path, source: &str) -> Value {
 }
 
 fn status(dir: &Temp, flags: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli(&dir.0)
         .args(["status", "--state"])
         .arg(dir.state())
         .args(flags)

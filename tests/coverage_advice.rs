@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app::{self, GroundingEvidence},
     contracts::*,
@@ -15,7 +18,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -322,8 +325,8 @@ fn write_inventory(temp: &Temp, state: &InventoryState, pack: &Pack, pack_path: 
 }
 
 fn run_cli(temp: &Temp, args: &[&str], stdin: Option<&[u8]>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    cmd.env("HOME", &temp.0)
+    let mut cmd = cli_support::command_in(&temp.0);
+    cmd.env("LOCALAPPDATA", temp.0.join("xdg-data"))
         .env("XDG_CONFIG_HOME", temp.0.join("xdg-config"))
         .env("XDG_DATA_HOME", temp.0.join("xdg-data"))
         .args(args)

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::Diagnostic,
     discovery::{self, DiscoverRequest},
@@ -2786,7 +2789,7 @@ fn native_inventory_adoption_is_offline_idempotent_and_survives_moved_outputs() 
         fs::remove_file(path).unwrap();
     }
     let status = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--state"])
             .arg(&state)
             .output()
@@ -2811,9 +2814,7 @@ fn inventory_action(run: &Run, state: &std::path::Path, action: Value, ok: bool)
         serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
     )
     .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", &run.directory)
-        .env("USERPROFILE", &run.directory)
+    let output = cli_support::command_in(&run.directory)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state)
         .arg("--request")

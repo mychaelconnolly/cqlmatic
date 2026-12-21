@@ -26,6 +26,25 @@ CLIPPY = ["clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warni
 # clippy.toml lists reads with no size limit. Tests may use them, so they are denied for shipped code only.
 CLIPPY_SHIPPED = ["clippy", "--offline", "--locked", "--lib", "--bins", "--",
                   "-D", "warnings", "-D", "clippy::disallowed_methods"]
+CLI_PROFILE_DIR_VARS = (
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+)
+CLI_REMOVED_OVERRIDE_VARS = (
+    "FALCON_CLIENT_ID",
+    "FALCON_CLIENT_SECRET",
+    "FALCON_MEMBER_CID",
+    "FALCON_BASE_URL",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "COPILOT_HOME",
+    "VSCODE_PORTABLE",
+)
 
 
 def execute(command, out, name, accepted=(0,), env=None):
@@ -42,13 +61,26 @@ def execute(command, out, name, accepted=(0,), env=None):
     return proc.stdout, round(time.perf_counter() - start, 6), code
 
 
-def cli(binary, args, out, name, accepted=(0,)):
-    # The executable must not find, read or add to the caller's own inventory or setup state.
-    home = out / "home"
+def isolated_cli_env(out, base_env=None):
+    # Match tests/support/cli.rs so every CQLmatic CLI child is isolated from caller state,
+    # client config overrides, and Falcon credentials without altering the build/check env.
+    home = (out / "home").resolve()
     home.mkdir(mode=0o700, exist_ok=True)
-    env = {**os.environ, **dict.fromkeys(
-        ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_STATE_HOME"), str(home))}
-    raw, _, code = execute([str(binary), *args], out, name, accepted, env)
+    blocked = {key.upper() for key in (*CLI_PROFILE_DIR_VARS, *CLI_REMOVED_OVERRIDE_VARS)}
+    source = os.environ if base_env is None else base_env
+    env = {key: value for key, value in source.items() if key.upper() not in blocked}
+    for key in CLI_PROFILE_DIR_VARS:
+        env[key] = str(home)
+    return env
+
+
+def cli_raw(binary, args, out, name, accepted=(0,)):
+    # The executable must not find, read or add to the caller's own inventory or setup state.
+    return execute([str(binary), *args], out, name, accepted, isolated_cli_env(out))
+
+
+def cli(binary, args, out, name, accepted=(0,)):
+    raw, _, code = cli_raw(binary, args, out, name, accepted)
     return json.loads(raw), code
 
 
@@ -188,7 +220,7 @@ def main():
             if a.get("reason") == "compiler-artifact" and a.get("executable") and a["target"]["name"] == "cqlmatic"))
     binary = (args.binary or target / "release" / ("cqlmatic.exe" if os.name == "nt" else "cqlmatic")).resolve()
     summary["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
-    execute([str(binary), "--version"], out, "version")
+    cli_raw(binary, ["--version"], out, "version")
     cli(binary, ["generate", "--request", str(REPO / "examples/generate.request.json"), "--json"], out, "generate")
     for name in SCHEMAS:
         value, _ = cli(binary, ["--schema", name], out, "schema-" + name)

@@ -1,4 +1,7 @@
 //! Field value shapes: one bounded event sample per measured source, tags only in the pack.
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::*,
     discovery::{self, DiscoverReport, DiscoverRequest, Probe},
@@ -476,7 +479,7 @@ fn the_pack_keeps_no_sampled_value() {
     let pack_path = dir.0.join("requested-pack.json");
     fs::write(&pack_path, serde_json::to_vec(&pack).unwrap()).unwrap();
     let run_inspect = |args: &[&str]| -> Value {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::command_in(&dir.0)
             .arg("env")
             .arg("inspect")
             .arg(&pack_path)

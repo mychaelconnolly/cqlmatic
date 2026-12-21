@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{EnvironmentId, Scope},
     discovery,
@@ -9,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -56,12 +59,11 @@ impl Temp {
             json!({"schema_version": 1, "action": action}).to_string(),
         )
         .unwrap();
-        let output = cli()
+        let output = cli_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
             .arg(&request)
-            .env("HOME", &self.0)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -168,7 +170,7 @@ impl Temp {
             },
             "tool_response": json!({"result": rows}).to_string(),
         });
-        let mut child = cli()
+        let mut child = cli_in(&self.0)
             .args([
                 "env",
                 "capture",
@@ -179,7 +181,6 @@ impl Temp {
                 "--state",
             ])
             .arg(self.state())
-            .env("HOME", &self.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -212,7 +213,7 @@ impl Temp {
                 }
             }
         });
-        let mut child = cli()
+        let mut child = cli_in(&self.0)
             .args([
                 "env",
                 "capture",
@@ -223,7 +224,6 @@ impl Temp {
                 "--state",
             ])
             .arg(self.state())
-            .env("HOME", &self.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -249,11 +249,10 @@ impl Temp {
     }
 
     fn check(&self, query: &str, require_observed: bool) -> Value {
-        let mut cmd = cli();
+        let mut cmd = cli_in(&self.0);
         cmd.args(["check", query, "--inventory-state"])
             .arg(self.state())
-            .arg("--json")
-            .env("HOME", &self.0);
+            .arg("--json");
         if require_observed {
             cmd.arg("--require-observed");
         }
@@ -264,11 +263,10 @@ impl Temp {
     }
 
     fn inspect(&self, extra: &[&str]) -> Value {
-        let output = cli()
+        let output = cli_in(&self.0)
             .args(["env", "inspect", "--state"])
             .arg(self.state())
             .args(extra)
-            .env("HOME", &self.0)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -282,12 +280,8 @@ impl Drop for Temp {
     }
 }
 
-fn cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command
-        .env_remove("FALCON_CLIENT_ID")
-        .env_remove("FALCON_CLIENT_SECRET");
-    command
+fn cli_in(profile: &Path) -> Command {
+    cli_support::command_in(profile)
 }
 
 fn environment() -> Value {
@@ -747,11 +741,10 @@ fn hook_explicit_import_replay_and_pass_through_agree_on_repo_group_by_capture()
             }
         });
         let input = format!("{call}\n{answer}\n");
-        let mut child = cli()
+        let mut child = cli_in(&pass_dir.0)
             .args(["env", "pass-through", "--state"])
             .arg(pass_dir.state())
             .args(["--", "cat"])
-            .env("HOME", &pass_dir.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -778,4 +771,433 @@ fn hook_explicit_import_replay_and_pass_through_agree_on_repo_group_by_capture()
             "pass-through typed",
         );
     }
+}
+
+#[test]
+fn stale_outcomes_raw_to_alias_unrelated_scopes_and_conflicting_branches_do_not_leak() {
+    let sample_messages = |check: &Value| -> Vec<String> {
+        check["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE")
+            .map(|d| d["message"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Replaying a saved outcome from an older release with a stale generated field (`n`)
+    //    must drop `n` even when query_sha256 matches exactly, while keeping genuine inputs.
+    {
+        let dir = Temp::new();
+        dir.confirm_with_pack(
+            &[("repo_a", "alpha"), ("repo_a", "gamma"), ("repo_b", "beta")],
+            "2026-01-03T00:00:00Z",
+            |_| {},
+        );
+        let query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect grouped keys\n#repo=repo_a #type=alpha | groupBy([key_a, key_b], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)";
+        let fb = dir.state().with_file_name("state.json.capture-feedback");
+        fs::create_dir_all(&fb).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fb, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let legacy_outcomes = json!({
+            "schema_version": 1,
+            "outcomes": [{
+                "query_sha256": cqlmatic::sha256_hex(query.as_bytes()),
+                "repository": VIEW,
+                "scopes": [{"repo": "repo_a", "type": "alpha", "event": null}],
+                "accepted_codes": ["CQL_UNMAPPED_FIELD"],
+                "field_source": "query-candidates",
+                "current_evidence_version": "legacy",
+                "evidence_changed": false,
+                "observed_at": "2026-02-01T01:00:00Z",
+                "capture_outcome": "not-creditable",
+                "sample_status": "sampled",
+                "sample_rows": 5,
+                "fields": [
+                    {"field": "key_a", "status": "populated", "populated_rows": 5, "sample_rows": 5},
+                    {"field": "key_b", "status": "empty-in-sample", "populated_rows": 0, "sample_rows": 5, "reason": "sampled-emptiness-does-not-prove-absence"},
+                    {"field": "n", "status": "empty-in-sample", "populated_rows": 0, "sample_rows": 5, "reason": "sampled-emptiness-does-not-prove-absence"}
+                ]
+            }]
+        });
+        fs::write(
+            fb.join("accepted-outcomes.json"),
+            serde_json::to_vec_pretty(&legacy_outcomes).unwrap(),
+        )
+        .unwrap();
+
+        let replayed = dir.check(query, false);
+        let msgs = sample_messages(&replayed);
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("field key_a")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("field key_b")), "{msgs:?}");
+        assert!(
+            msgs.iter().all(|m| !m.contains("field n ")),
+            "stale generated alias leaked on matching query hash: {msgs:?}"
+        );
+
+        // A stale check-records.json with matching evidence_version and a generated alias (`n`)
+        // must also be revalidated against the current input set on capture.
+        let mut check_records: Value =
+            serde_json::from_slice(&fs::read(fb.join("check-records.json")).unwrap()).unwrap();
+        check_records["records"][0]["accepted_fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("n"));
+        fs::write(
+            fb.join("check-records.json"),
+            serde_json::to_vec_pretty(&check_records).unwrap(),
+        )
+        .unwrap();
+        dir.capture(
+            query,
+            "2026-02-01T01:00:00Z",
+            "2026-02-01T02:00:00Z",
+            json!([{"key_a": "v1", "n": "3"}]),
+        );
+        let status_out = cli_in(&dir.0)
+            .args(["status", "--json", "--state"])
+            .arg(dir.state())
+            .output()
+            .unwrap();
+        assert!(status_out.status.success(), "{status_out:?}");
+        let status: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        let latest = status["capture"]["accepted_field_outcomes"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(latest["field_source"], "check-record", "{latest}");
+        let captured_fields: Vec<&str> = latest["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["field"].as_str().unwrap())
+            .collect();
+        assert_eq!(captured_fields, ["key_a", "key_b"], "{status}");
+    }
+
+    // 2. Raw-to-alias reuse: an empty sample for raw field `n` must NOT surface on a count alias
+    //    `count(as=n) | sort(n)`, while still surfacing when `n` is a genuine input.
+    {
+        let dir = Temp::new();
+        dir.confirm_with_pack(
+            &[("repo_a", "alpha"), ("repo_a", "gamma"), ("repo_b", "beta")],
+            "2026-01-03T00:00:00Z",
+            |_| {},
+        );
+        let raw_n = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect raw column n\n#repo=repo_a #type=alpha | table([n])";
+        let initial = dir.check(raw_n, false);
+        assert_eq!(initial["outcome"], "ready", "{initial}");
+        dir.capture(
+            raw_n,
+            "2026-02-01T00:00:00Z",
+            "2026-02-01T01:00:00Z",
+            json!([{"user": "alice"}]),
+        );
+
+        let alias_check = dir.check(
+            "#repo=repo_a #type=alpha | groupBy([key_a, key_b], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)",
+            false,
+        );
+        assert!(
+            sample_messages(&alias_check).is_empty(),
+            "raw n sample leaked onto count alias: {alias_check}"
+        );
+
+        let raw_check = dir.check("#repo=repo_a #type=alpha | table([n])", false);
+        assert!(
+            sample_messages(&raw_check)
+                .iter()
+                .any(|m| m.contains("Accepted field n") && m.contains("0/1")),
+            "{raw_check}"
+        );
+
+        let read_before_overwrite = dir.check(
+            "#repo=repo_a #type=alpha | n=* | groupBy([key_a], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)",
+            false,
+        );
+        assert!(
+            sample_messages(&read_before_overwrite)
+                .iter()
+                .any(|m| m.contains("Accepted field n") && m.contains("0/1")),
+            "{read_before_overwrite}"
+        );
+    }
+
+    // 3. Unrelated repo/type scopes, no repo-to-type promotion, no false absence on broad repo,
+    //    and conflicting branches.
+    {
+        let dir = Temp::new();
+        dir.confirm_with_pack(
+            &[("repo_a", "alpha"), ("repo_a", "gamma"), ("repo_b", "beta")],
+            "2026-01-03T00:00:00Z",
+            |_| {},
+        );
+
+        // Repo-only empty sample for `repo_only_f` and populated sample for `repo_pop_f`.
+        let repo_query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect repo columns\n#repo=repo_a | table([repo_pop_f, repo_only_f])";
+        dir.capture(
+            repo_query,
+            "2026-02-01T00:00:00Z",
+            "2026-02-01T01:00:00Z",
+            json!([{"repo_pop_f": "v1"}]),
+        );
+        // Unrelated type-only scope (`#type=beta`), different repo (`#repo=repo_b`), and narrower
+        // typed scope (`#repo=repo_a #type=alpha`) must NOT inherit the repo-only sample or credit.
+        for non_matching in [
+            "#type=beta | table([repo_only_f])",
+            "#repo=repo_b | table([repo_only_f])",
+            "#repo=repo_a #type=alpha | table([repo_only_f])",
+            "#repo=repo_a #type=alpha | table([repo_pop_f])",
+        ] {
+            let checked = dir.check(non_matching, false);
+            assert!(
+                sample_messages(&checked).is_empty(),
+                "repo-only sample leaked onto {non_matching}: {checked}"
+            );
+        }
+        assert_guard_denied_unmapped(
+            dir.guard("#repo=repo_a #type=alpha | repo_pop_f=* | count()"),
+            "no implicit repo-to-type promotion",
+        );
+        // Matching repo-only scope DOES surface the sample.
+        let same_repo = dir.check("#repo=repo_a | table([repo_only_f])", false);
+        assert!(
+            sample_messages(&same_repo)
+                .iter()
+                .any(|m| m.contains("field repo_only_f") && m.contains("0/1")),
+            "{same_repo}"
+        );
+
+        // Type-only empty sample must NOT surface on unrelated repo-only or narrower repo+type.
+        let type_only_query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect type column\n#type=alpha | table([type_only_f])";
+        dir.capture(
+            type_only_query,
+            "2026-02-01T02:00:00Z",
+            "2026-02-01T03:00:00Z",
+            json!([{"user": "alice"}]),
+        );
+        for non_matching in [
+            "#repo=repo_a | table([type_only_f])",
+            "#repo=repo_a #type=alpha | table([type_only_f])",
+            "#type=beta | table([type_only_f])",
+        ] {
+            let checked = dir.check(non_matching, false);
+            assert!(
+                sample_messages(&checked).is_empty(),
+                "type-only sample leaked onto {non_matching}: {checked}"
+            );
+        }
+        let same_type = dir.check("#type=alpha | table([type_only_f])", false);
+        assert!(
+            sample_messages(&same_type)
+                .iter()
+                .any(|m| m.contains("field type_only_f") && m.contains("0/1")),
+            "{same_type}"
+        );
+
+        // Typed empty sample on (repo_a, alpha) must NOT imply absence on broad repo_a (which also
+        // contains gamma) or on conflicting branches.
+        let typed_empty = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect alpha column\n#repo=repo_a #type=alpha | table([alpha_empty_f])";
+        dir.capture(
+            typed_empty,
+            "2026-02-01T04:00:00Z",
+            "2026-02-01T05:00:00Z",
+            json!([{"user": "alice"}]),
+        );
+        for non_matching in [
+            "#repo=repo_a | table([alpha_empty_f])",
+            "#repo=repo_a #type=gamma | table([alpha_empty_f])",
+            "case { #repo=repo_a #type=alpha | alpha_empty_f=1; #repo=repo_a #type=gamma | alpha_empty_f=2 } | table([alpha_empty_f])",
+            "case { #repo=repo_a #type=alpha | table([other_a]); #repo=repo_a #type=gamma | table([alpha_empty_f]) }",
+        ] {
+            let checked = dir.check(non_matching, false);
+            assert!(
+                sample_messages(&checked).is_empty(),
+                "typed empty sample leaked onto {non_matching}: {checked}"
+            );
+        }
+
+        // Conflicting-branch captured outcome must NOT leak onto a single-branch query.
+        let conflicting_capture = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect conflicting branches\ncase { #repo=repo_a #type=alpha | user=alice; #repo=repo_b #type=beta | x:=1 } | table([branch_f])";
+        dir.capture(
+            conflicting_capture,
+            "2026-02-01T06:00:00Z",
+            "2026-02-01T07:00:00Z",
+            json!([{"branch_f": "from_beta"}]),
+        );
+        let single_branch = dir.check("#repo=repo_a #type=alpha | table([branch_f])", false);
+        assert!(
+            sample_messages(&single_branch).is_empty(),
+            "conflicting-branch outcome leaked onto single branch: {single_branch}"
+        );
+
+        // Replacing the active pack invalidates earlier pack-bound sample reuse.
+        dir.confirm_with_pack(
+            &[("repo_a", "alpha"), ("repo_a", "gamma"), ("repo_b", "beta")],
+            "2026-02-10T00:00:00Z",
+            |_| {},
+        );
+        let after_new_pack = dir.check("#repo=repo_a #type=alpha | table([alpha_empty_f])", false);
+        assert!(
+            sample_messages(&after_new_pack).is_empty(),
+            "stale sample from previous pack leaked after pack reload: {after_new_pack}"
+        );
+    }
+}
+
+#[test]
+fn named_capture_rewriting_key_before_select_last_is_indeterminate_while_untouched_key_keeps_credit()
+ {
+    let dir = Temp::new();
+    dir.confirm_with_pack(
+        &[("synthetic_repo", "alpha")],
+        "2026-01-03T00:00:00Z",
+        |_| {},
+    );
+
+    // Without accepting CQL_ALIAS_COLLISION, rewriting a grouping key via named capture before
+    // selectLast must be flagged as an alias collision.
+    let unaccepted = "#repo=synthetic_repo #type=alpha | groupBy([untouched_k, rewritten_k], function={ untouched_k=/(?<rewritten_k>.*)/ | selectLast([rewritten_k]) }, limit=max)";
+    let unaccepted_check = dir.check(unaccepted, false);
+    assert_eq!(
+        unaccepted_check["outcome"], "needs-fix",
+        "{unaccepted_check}"
+    );
+    assert!(
+        unaccepted_check["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "CQL_ALIAS_COLLISION"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("'rewritten_k'"))),
+        "{unaccepted_check}"
+    );
+
+    // Capturing that query (accepted for sample inspection) must mark `rewritten_k` indeterminate
+    // and preserve `untouched_k` as populated, without crediting `rewritten_k` in evidence.
+    let accepted = format!(
+        "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect group keys\n// cqlmatic accept CQL_ALIAS_COLLISION: test rewritten key handling\n{unaccepted}"
+    );
+    let precheck = dir.check(&accepted, false);
+    assert_eq!(precheck["outcome"], "ready", "{precheck}");
+    dir.capture(
+        &accepted,
+        "2026-02-01T00:00:00Z",
+        "2026-02-01T01:00:00Z",
+        json!([{"untouched_k": "real_key", "rewritten_k": "captured_value"}]),
+    );
+
+    // Reload saved inventory state and verify no observation credited `rewritten_k`.
+    let reloaded: InventoryState = serde_json::from_value(dir.saved()).unwrap();
+    reloaded.validate().unwrap();
+    assert!(
+        reloaded
+            .captured_observations
+            .iter()
+            .all(|obs| obs.fields.iter().all(|f| f.field != "rewritten_k")),
+        "rewritten_k must not earn captured observation evidence: {reloaded:?}"
+    );
+    assert_guard_denied_unmapped(
+        dir.guard("#repo=synthetic_repo #type=alpha | rewritten_k=* | count()"),
+        "rewritten_k must still be denied after capture",
+    );
+
+    // Inspect both status JSON and follow-up check diagnostics after reload.
+    let status_out = cli_in(&dir.0)
+        .args(["status", "--json", "--state"])
+        .arg(dir.state())
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let fields = status["capture"]["accepted_field_outcomes"][0]["fields"]
+        .as_array()
+        .unwrap();
+    let untouched = fields.iter().find(|f| f["field"] == "untouched_k").unwrap();
+    let rewritten = fields.iter().find(|f| f["field"] == "rewritten_k").unwrap();
+    assert_eq!(untouched["status"], "populated", "{status}");
+    assert_eq!(untouched["populated_rows"], 1, "{status}");
+    assert_eq!(rewritten["status"], "indeterminate", "{status}");
+    assert_eq!(rewritten["reason"], "field-modified-or-aliased", "{status}");
+    assert!(rewritten["populated_rows"].is_null(), "{status}");
+
+    let follow_up = dir.check(
+        "#repo=synthetic_repo #type=alpha | table([untouched_k, rewritten_k])",
+        false,
+    );
+    assert_eq!(follow_up["outcome"], "needs-fix", "{follow_up}");
+    let diags = follow_up["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+            && d["message"].as_str().is_some_and(
+                |m| m.contains("Accepted field untouched_k") && m.contains("populated in 1/1")
+            )),
+        "{follow_up}"
+    );
+    assert!(
+        diags.iter().any(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+            && d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Accepted field rewritten_k")
+                    && m.contains("indeterminate")
+                    && m.contains("modified")
+                    && !m.contains("populated in"))),
+        "{follow_up}"
+    );
+
+    // Counterexample: selecting both untouched_k and rewritten_k keeps untouched_k populated and
+    // marks only rewritten_k indeterminate; a pure filter without named captures before selectLast
+    // keeps the key populated and causes no alias collision.
+    let both_query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect both keys\n// cqlmatic accept CQL_ALIAS_COLLISION: test partial overwrite\n#repo=synthetic_repo #type=alpha | groupBy([untouched_k, rewritten_k], function={ untouched_k=/(?<rewritten_k>.*)/ | selectLast([untouched_k, rewritten_k]) }, limit=max)";
+    dir.capture(
+        both_query,
+        "2026-02-01T02:00:00Z",
+        "2026-02-01T03:00:00Z",
+        json!([{"untouched_k": "real_key", "rewritten_k": "captured_value"}]),
+    );
+    let pure_filter_query = "// cqlmatic accept CQL_UNMAPPED_FIELD: pure filter before selectLast\n#repo=synthetic_repo #type=alpha | groupBy([clean_k], function={ user=\"alice\" | selectLast([clean_k]) }, limit=max)";
+    assert_eq!(dir.check(pure_filter_query, false)["outcome"], "ready");
+    dir.capture(
+        pure_filter_query,
+        "2026-02-01T04:00:00Z",
+        "2026-02-01T05:00:00Z",
+        json!([{"clean_k": "untouched"}]),
+    );
+
+    let status_out2 = cli_in(&dir.0)
+        .args(["status", "--json", "--state"])
+        .arg(dir.state())
+        .output()
+        .unwrap();
+    let status2: Value = serde_json::from_slice(&status_out2.stdout).unwrap();
+    let outcomes = status2["capture"]["accepted_field_outcomes"]
+        .as_array()
+        .unwrap();
+    let both_fields = outcomes[1]["fields"].as_array().unwrap();
+    assert_eq!(
+        both_fields
+            .iter()
+            .find(|f| f["field"] == "untouched_k")
+            .unwrap()["status"],
+        "populated",
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        both_fields
+            .iter()
+            .find(|f| f["field"] == "rewritten_k")
+            .unwrap()["status"],
+        "indeterminate",
+        "{outcomes:?}"
+    );
+    let clean_fields = outcomes[2]["fields"].as_array().unwrap();
+    assert_eq!(clean_fields[0]["field"], "clean_k", "{outcomes:?}");
+    assert_eq!(clean_fields[0]["status"], "populated", "{outcomes:?}");
 }

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::{CheckRequest, Cloud, Context, EnvironmentId, Outcome, Scope},
@@ -71,9 +74,7 @@ fn write(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
 fn cqlmatic(dir: &Temp) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command.env("HOME", &dir.0);
-    command
+    cli_support::command_in(&dir.0)
 }
 fn inventory(dir: &Temp, action: Value, brief: bool) -> Output {
     let request = dir.0.join("request.json");
@@ -1645,7 +1646,22 @@ fn capture_hook_keeps_disjunctive_type_leads_and_exempts_escaped_census_queries(
     let dir = Temp::new();
     confirm(&dir, Depth::SourcesOnly, &["alpha"]);
     call(&dir, json!({"kind":"reconcile","reviewed_at":END}));
-    let before_pending = status(&dir)["pending_inventory"].as_array().unwrap().len();
+    assert_eq!(status(&dir)["pending_inventory"], json!([]));
+    let assert_sources = |dir: &Temp, expected: &[&str]| {
+        let current = status(dir);
+        let mut sources: Vec<_> = current["pending_inventory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|work| {
+                assert_eq!(work["source"]["repo"], "alpha_repo", "{work}");
+                assert_eq!(work["fields"], json!([]), "{work}");
+                work["source"]["type"].as_str().unwrap()
+            })
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(sources, expected);
+    };
     capture(
         &dir,
         &json!({
@@ -1666,27 +1682,34 @@ fn capture_hook_keeps_disjunctive_type_leads_and_exempts_escaped_census_queries(
             .join("tally.json"),
     );
     assert_eq!(tally["new-source-lead"], 1, "{tally}");
-    assert_eq!(
-        status(&dir)["pending_inventory"].as_array().unwrap().len(),
-        before_pending + 1
-    );
+    assert_sources(&dir, &["novel_one", "novel_two"]);
 
-    // Filter functions that narrow #type/#sourcetype/#event_simpleName (regex, wildcard,
-    // in, test, text:*) keep their pending inventory lead instead of tallying not-creditable.
-    for query in [
-        r##"#repo=alpha_repo | regex("novel.*", field="#type") | select(user)"##,
-        r##"#repo=alpha_repo | wildcard("novel*", field="#type") | select(user)"##,
-        r##"#repo=alpha_repo | in(field="#type", values=["novel_one", "novel_two"]) | select(user)"##,
-        r##"#repo=alpha_repo | test(#type == "novel_one") | select(user)"##,
-        r##"#repo=alpha_repo | text:startsWith(#type, substring="novel") | select(user)"##,
+    // Only concrete type names produce actionable source leads.
+    for (query, expected) in [
+        (
+            r##"#repo=alpha_repo | regex("novel.*", field="#type") | select(user)"##,
+            &[][..],
+        ),
+        (
+            r##"#repo=alpha_repo | wildcard("novel*", field="#type") | select(user)"##,
+            &[],
+        ),
+        (
+            r##"#repo=alpha_repo | in(field="#type", values=["novel_one", "novel_two"]) | select(user)"##,
+            &["novel_one", "novel_two"],
+        ),
+        (
+            r##"#repo=alpha_repo | test(#type == "novel_one") | select(user)"##,
+            &["novel_one"],
+        ),
+        (
+            r##"#repo=alpha_repo | text:startsWith(#type, substring="novel") | select(user)"##,
+            &[],
+        ),
     ] {
         let filtered_dir = Temp::new();
         confirm(&filtered_dir, Depth::SourcesOnly, &["alpha"]);
         call(&filtered_dir, json!({"kind":"reconcile","reviewed_at":END}));
-        let before = status(&filtered_dir)["pending_inventory"]
-            .as_array()
-            .unwrap()
-            .len();
         capture(
             &filtered_dir,
             &json!({
@@ -1707,18 +1730,16 @@ fn capture_hook_keeps_disjunctive_type_leads_and_exempts_escaped_census_queries(
                 .join("state.json.captures")
                 .join("tally.json"),
         );
+        let category = if expected.is_empty() {
+            "not-creditable"
+        } else {
+            "new-source-lead"
+        };
         assert_eq!(
-            filtered_tally["new-source-lead"], 1,
+            filtered_tally[category], 1,
             "query={query} tally={filtered_tally}"
         );
-        assert_eq!(
-            status(&filtered_dir)["pending_inventory"]
-                .as_array()
-                .unwrap()
-                .len(),
-            before + 1,
-            "query={query}"
-        );
+        assert_sources(&filtered_dir, expected);
     }
 
     // A non-filtering regex(strict=false) on #type does not narrow the repository scope.

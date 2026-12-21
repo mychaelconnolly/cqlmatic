@@ -336,7 +336,11 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     discovery::validate_request(request).map_err(|_| tampered())?;
     if proof.schema_version != 1
         || (proof.producer_version != env!("CARGO_PKG_VERSION")
-            && !(retained && matches!(proof.producer_version.as_str(), "0.1.17" | "0.1.18")))
+            && !(retained
+                && matches!(
+                    proof.producer_version.as_str(),
+                    "0.1.17" | "0.1.18" | "0.1.19"
+                )))
         || proof.discovery_algorithm != DISCOVERY_ALGORITHM
         || proof.request_sha256 != digest(request)
         || report.schema_version != 1
@@ -483,7 +487,7 @@ fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
             &intent.receipt_bytes,
             &intent.predecessor_pack_sha256,
             intent.run_id.clone(),
-            Some(serde_json::from_str(&intent.pack_bytes).map_err(|_| tampered())?),
+            Some(serde_json::from_str::<Pack>(&intent.pack_bytes).map_err(|_| tampered())?),
         ),
         (None, Some(intent)) => (
             &intent.receipt_bytes,
@@ -493,6 +497,12 @@ fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
         ),
         _ => return Err(tampered()),
     };
+    if output
+        .as_ref()
+        .is_some_and(|pack| pack.producer_version != state.producer_version)
+    {
+        return Err(tampered());
+    }
     if predecessor
         != &state
             .session
@@ -683,8 +693,11 @@ mod tests {
         data.sources[0]["id"] = json!(discovery::source_id(&retained));
         data.sources[0]["name"] = json!("retained");
         data.sources[0]["selectors"] = json!({"repo":"retained"});
-        let old = Pack::new(original.environment, original.created_at, data).unwrap();
+        let mut old = Pack::new(original.environment, original.created_at, data).unwrap();
+        old.producer_version = "0.1.19".into();
+        old.content_digest = old.digest().unwrap();
         let (directory, bytes, output) = checkpoint_with_predecessor(Some(&old));
+        assert_eq!(output.producer_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(output.data.sources.len(), 2);
         let (_, _, measured, _) = verify_native_proof(&bytes, &output).unwrap();
         assert_eq!(measured.data.sources.len(), 1);
@@ -697,6 +710,7 @@ mod tests {
     fn all_skipped_native_census_is_valid_without_a_pack_activation() {
         let (first_directory, _, mut old) = completed_checkpoint();
         old.data.sources[0]["selectors"]["event_family"] = json!("process");
+        old.producer_version = "0.1.19".into();
         old.content_digest = old.digest().unwrap();
         old.validate().unwrap();
         let mut request = request();
@@ -717,6 +731,7 @@ mod tests {
             (PREVIOUS_PRODUCER, PREVIOUS_DISCOVERY_ALGORITHM),
             ("0.1.17", DISCOVERY_ALGORITHM),
             ("0.1.18", DISCOVERY_ALGORITHM),
+            ("0.1.19", DISCOVERY_ALGORITHM),
         ] {
             let (directory, bytes, mut pack) = completed_checkpoint();
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
@@ -740,6 +755,13 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&state).unwrap();
             verify_native_proof(&bytes, &pack).unwrap();
+            if producer != env!("CARGO_PKG_VERSION") {
+                let mut relabelled = state.clone();
+                relabelled["producer_version"] = json!(env!("CARGO_PKG_VERSION"));
+                assert!(
+                    verify_native_proof(&serde_json::to_vec(&relabelled).unwrap(), &pack).is_err()
+                );
+            }
             state["discovery_algorithm"] = json!(if algorithm == DISCOVERY_ALGORITHM {
                 PREVIOUS_DISCOVERY_ALGORITHM
             } else {
@@ -767,7 +789,7 @@ mod tests {
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
         let (mut report, pack) = one_shot_receipt();
-        for producer in ["0.1.16", "0.1.17", "0.1.18", "999.0.0"] {
+        for producer in ["0.1.16", "0.1.17", "0.1.18", "0.1.19", "999.0.0"] {
             if producer == env!("CARGO_PKG_VERSION") {
                 continue;
             }
@@ -779,7 +801,7 @@ mod tests {
             assert!(verify_native_proof(&bytes, &pack).is_err(), "{producer}");
             assert_eq!(
                 verify_native_snapshot(&bytes).is_ok(),
-                matches!(producer, "0.1.17" | "0.1.18"),
+                matches!(producer, "0.1.17" | "0.1.18" | "0.1.19"),
                 "{producer}"
             );
         }

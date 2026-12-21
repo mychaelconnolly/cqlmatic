@@ -219,6 +219,154 @@ pub fn canonical_field_name(path: &str, is_tag: Option<bool>) -> String {
     }
 }
 
+/// A local retry hint's evidence binding. It can suppress automatic work, never grant proof.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResidualFieldEvidence {
+    pub field: String,
+    pub retained_sha256: String,
+    pub blocker: Option<String>,
+}
+
+pub struct ResidualEvidence<'a> {
+    pack: &'a Pack,
+    aliases: BTreeMap<(String, String), Vec<environment::LegacyField>>,
+}
+
+impl<'a> ResidualEvidence<'a> {
+    pub fn new(pack: &'a Pack) -> Self {
+        let mut aliases = BTreeMap::<_, Vec<_>>::new();
+        for field in pack
+            .data
+            .fields
+            .iter()
+            .filter_map(|raw| environment::field(raw).ok())
+        {
+            aliases
+                .entry((
+                    field.source_id.clone(),
+                    canonical_field_name(&field.path, field.is_tag),
+                ))
+                .or_default()
+                .push(field);
+        }
+        Self { pack, aliases }
+    }
+
+    pub fn fields(
+        &self,
+        scope: &Scope,
+        names: &[String],
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<ResidualFieldEvidence>, Diagnostic> {
+        let pack = self.pack;
+        let start = environment::parse_time(start)?;
+        let end = environment::parse_time(end)?;
+        if start >= end {
+            return Err(fail("Residual measurement start must precede end."));
+        }
+        let source = pack
+            .data
+            .sources
+            .iter()
+            .filter_map(|raw| environment::source(raw).ok())
+            .find(|source| {
+                source.selectors.as_ref().is_some_and(|selectors| {
+                    selectors.repo == scope.repo && selectors.type_ == scope.type_
+                })
+            });
+        let boundary = source
+            .as_ref()
+            .filter(|source| environment::source_requires_boundary(pack, source))
+            .map(|source| environment::source_evidence_boundary(pack, source))
+            .transpose()?;
+        let source_blocker = if let Some(source) = &source {
+            let selectors = source
+                .selectors
+                .as_ref()
+                .expect("selected source has selectors");
+            let unrestricted = environment::Selectors {
+                repo: scope.repo.clone(),
+                type_: scope.type_.clone(),
+                ..Default::default()
+            };
+            if !environment::compatible_selector_restrictions(selectors, &unrestricted) {
+                Some("source-mismatch")
+            } else if boundary
+                .as_ref()
+                .is_some_and(|(boundary, _)| start <= *boundary)
+            {
+                Some("source-boundary")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let source_key = source
+            .as_ref()
+            .and_then(|s| environment::source_measurement(pack, s))
+            .map(|(end, start, retrieved)| {
+                (
+                    end.unix_timestamp_nanos(),
+                    start.unix_timestamp_nanos(),
+                    retrieved.unix_timestamp_nanos(),
+                )
+            });
+        let mut result = Vec::new();
+        for name in names {
+            let aliases = source
+                .as_ref()
+                .and_then(|source| self.aliases.get(&(source.id.clone(), name.clone())));
+            let mut field_blockers = BTreeSet::new();
+            let mut evidence = Vec::new();
+            for field in aliases.into_iter().flatten() {
+                let measurement = environment::field_measurement(pack, field);
+                let stale = field.refresh_status.is_some()
+                    || environment::linked_stale(pack, &field.provenance_ids);
+                let negative =
+                    stale || field.coverage.as_ref().and_then(|c| c.observed) == Some(false);
+                let field_boundary =
+                    (measurement.is_none() && negative).then_some(pack.created_at.as_str());
+                if measurement.is_some_and(|m| (end, start) < (m.end, m.start)) {
+                    field_blockers.insert("older-field-window");
+                }
+                if field_boundary.is_some_and(|boundary| {
+                    environment::parse_time(boundary).is_ok_and(|boundary| start <= boundary)
+                }) {
+                    field_blockers.insert("field-boundary");
+                }
+                let key = measurement.map(|m| {
+                    (
+                        m.end.unix_timestamp_nanos(),
+                        m.start.unix_timestamp_nanos(),
+                        m.retrieved_at.unix_timestamp_nanos(),
+                    )
+                });
+                let value = json!({"kind":field.evidence_kind,"coverage":field.coverage,"window":field.observation_window,
+                    "refresh":field.refresh_status,"stale":stale,"key":key,"boundary":field_boundary});
+                evidence
+                    .push(serde_json::to_vec(&value).expect("JSON field evidence is serializable"));
+            }
+            evidence.sort();
+            let blocker = source_blocker.or_else(|| field_blockers.first().copied());
+            let payload = json!({
+                "source":source.as_ref().map(|s| (&s.selectors, &s.inventory_status, s.evidence.as_ref().and_then(|e| e.observed))),
+                "source_key":source_key,"source_boundary":boundary.as_ref().map(|(_, text)| text),
+                "fields":evidence,
+            });
+            result.push(ResidualFieldEvidence {
+                field: name.clone(),
+                retained_sha256: sha256_hex(
+                    &serde_json::to_vec(&payload).expect("JSON evidence is serializable"),
+                ),
+                blocker: blocker.map(str::to_owned),
+            });
+        }
+        Ok(result)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RecordRank {
     Other {
@@ -227,6 +375,7 @@ enum RecordRank {
     Documented,
     LegacyMeasured {
         latest: Option<time::OffsetDateTime>,
+        observed: bool,
         zero: bool,
     },
     QualifiedMeasurement {
@@ -235,12 +384,138 @@ enum RecordRank {
             time::OffsetDateTime,
             time::OffsetDateTime,
         ),
+        observed: bool,
         zero: bool,
+        rate: Option<u64>,
     },
+}
+
+fn field_evidence(
+    pack: &Pack,
+    field: &environment::LegacyField,
+    dates: &[String],
+    measurement: Option<environment::FieldMeasurement>,
+) -> (RecordRank, bool, bool, bool) {
+    let not_reobserved = field.refresh_status.as_deref() == Some("not-reobserved");
+    let observed = !not_reobserved
+        && !environment::linked_stale(pack, &field.provenance_ids)
+        && field.evidence_kind == "observed"
+        && field
+            .coverage
+            .as_ref()
+            .is_some_and(|c| c.observed == Some(true))
+        && !dates.is_empty();
+    let measured = measurement.is_some()
+        || !not_reobserved
+            && !environment::linked_stale(pack, &field.provenance_ids)
+            && !dates.is_empty()
+            && (observed || field.coverage.as_ref().is_some_and(|c| c.rate.is_some()));
+    let measured_zero = measured
+        && !observed
+        && field.evidence_kind == "observed"
+        && if let Some(m) = measurement {
+            !m.observed && m.rate.is_none_or(|rate| rate == 0.0)
+        } else {
+            field
+                .coverage
+                .as_ref()
+                .is_some_and(|c| c.observed != Some(true) && c.rate == Some(0.0))
+        };
+    let rank = if let Some(m) = measurement {
+        RecordRank::QualifiedMeasurement {
+            key: m.key(),
+            observed,
+            zero: measured_zero,
+            rate: m.rate.map(f64::to_bits),
+        }
+    } else if measured {
+        RecordRank::LegacyMeasured {
+            latest: dates
+                .iter()
+                .filter_map(|d| environment::parse_time(d).ok())
+                .max(),
+            observed,
+            zero: measured_zero,
+        }
+    } else if field.evidence_kind == "documented" {
+        RecordRank::Documented
+    } else {
+        RecordRank::Other { not_reobserved }
+    };
+    (rank, observed, measured, measured_zero)
+}
+
+/// Coverage and proof adoption must select the same record for canonical aliases.
+pub(super) struct CanonicalField {
+    pub field: environment::LegacyField,
+    pub measurement: Option<environment::FieldMeasurement>,
+}
+
+// Only disagreements at the newest measurement key can withhold credit. Use the
+// same rule while folding the status fields and while adopting native proof.
+fn update_conflict(
+    conflicting: &mut bool,
+    previous: Option<environment::FieldMeasurement>,
+    incoming: Option<environment::FieldMeasurement>,
+) {
+    if let (Some(previous), Some(incoming)) = (previous, incoming) {
+        if incoming.key() > previous.key() {
+            *conflicting = false;
+        } else if previous.key() == incoming.key()
+            && (previous.observed != incoming.observed
+                || previous
+                    .rate
+                    .zip(incoming.rate)
+                    .is_some_and(|(left, right)| left != right))
+        {
+            *conflicting = true;
+        }
+    }
+}
+
+pub(super) fn canonical_field_winners(pack: &Pack) -> BTreeMap<(String, String), CanonicalField> {
+    let prov = provenance_map(pack);
+    let mut winners = BTreeMap::new();
+    for field in pack
+        .data
+        .fields
+        .iter()
+        .filter_map(|raw| environment::field(raw).ok())
+    {
+        let dates = qualifying_dates_from_map(&prov, &field.provenance_ids);
+        let measurement = environment::field_measurement(pack, &field);
+        let rank = field_evidence(pack, &field, &dates, measurement).0;
+        let identity = (
+            field.source_id.clone(),
+            canonical_field_name(&field.path, field.is_tag),
+        );
+        let entry = winners
+            .entry(identity)
+            .or_insert_with(|| (rank, field.clone(), measurement, false));
+        update_conflict(&mut entry.3, entry.2, measurement);
+        if (rank, &field.id) > (entry.0, &entry.1.id) {
+            *entry = (rank, field, measurement, entry.3);
+        }
+    }
+    winners
+        .into_iter()
+        .map(|(identity, (_, field, measurement, conflicting))| {
+            (
+                identity,
+                CanonicalField {
+                    field,
+                    measurement: measurement.filter(|_| !conflicting),
+                },
+            )
+        })
+        .collect()
 }
 
 struct FoldedPackField {
     rank: RecordRank,
+    measurement: Option<environment::FieldMeasurement>,
+    conflicting: bool,
+    winner_id: String,
     declared: bool,
     observed: bool,
     measured: bool,
@@ -377,31 +652,9 @@ pub(super) fn apply_pack_source_fields(
         }
         let name = canonical_field_name(&field.path, field.is_tag);
         let not_reobserved = field.refresh_status.as_deref() == Some("not-reobserved");
-        let observed = !not_reobserved
-            && field.evidence_kind == "observed"
-            && field
-                .coverage
-                .as_ref()
-                .is_some_and(|c| c.observed == Some(true))
-            && !dates.is_empty();
         let measurement = environment::field_measurement(pack, &field);
-        let measured = measurement.is_some()
-            || !dates.is_empty()
-                && (observed
-                    || field.coverage.as_ref().is_some_and(|c| {
-                        c.rate.is_some() && (!not_reobserved || c.rate == Some(0.0))
-                    }));
-        let measured_zero = measured
-            && !observed
-            && field.evidence_kind == "observed"
-            && if let Some(m) = measurement {
-                !m.observed && m.rate.is_none_or(|rate| rate == 0.0)
-            } else {
-                field
-                    .coverage
-                    .as_ref()
-                    .is_some_and(|c| c.observed != Some(true) && c.rate == Some(0.0))
-            };
+        let (rank, observed, measured, measured_zero) =
+            field_evidence(pack, &field, &dates, measurement);
         let listed_only = !measured && field.evidence_kind == "documented";
         let declared = field.evidence_kind == "declared"
             || field
@@ -410,32 +663,15 @@ pub(super) fn apply_pack_source_fields(
                 .is_some_and(|c| c.declared == Some(true));
         let values_saved = observed_value_fields.contains(field.id.as_str());
 
-        let rank = if let Some(m) = measurement {
-            RecordRank::QualifiedMeasurement {
-                key: m.key(),
-                zero: measured_zero,
-            }
-        } else if measured {
-            let latest = dates
-                .iter()
-                .filter_map(|d| environment::parse_time(d).ok())
-                .max();
-            RecordRank::LegacyMeasured {
-                latest,
-                zero: measured_zero,
-            }
-        } else if listed_only {
-            RecordRank::Documented
-        } else {
-            RecordRank::Other { not_reobserved }
-        };
-
         match folded.get_mut(&name) {
             None => {
                 folded.insert(
                     name,
                     FoldedPackField {
                         rank,
+                        measurement,
+                        conflicting: false,
+                        winner_id: field.id.clone(),
                         declared,
                         observed,
                         measured,
@@ -451,8 +687,11 @@ pub(super) fn apply_pack_source_fields(
                 existing.declared |= declared;
                 existing.values_saved |= values_saved;
                 existing.evidence_dates.extend(dates);
-                if rank > existing.rank {
+                update_conflict(&mut existing.conflicting, existing.measurement, measurement);
+                if (rank, &field.id) > (existing.rank, &existing.winner_id) {
                     existing.rank = rank;
+                    existing.measurement = measurement;
+                    existing.winner_id = field.id.clone();
                     existing.observed = observed;
                     existing.measured = measured;
                     existing.measured_zero = measured_zero;
@@ -463,7 +702,13 @@ pub(super) fn apply_pack_source_fields(
         }
     }
 
-    for (name, combined) in folded {
+    for (name, mut combined) in folded {
+        if combined.conflicting {
+            combined.observed = false;
+            combined.measured = false;
+            combined.measured_zero = false;
+            combined.listed_only = false;
+        }
         let entry = super::field_entry(fields, &name);
         entry.not_reobserved = combined.not_reobserved;
         entry.observed = combined.observed;

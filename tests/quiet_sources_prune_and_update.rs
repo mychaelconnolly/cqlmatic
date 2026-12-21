@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -94,9 +97,7 @@ fn pack(created: u32, source: Value) -> Pack {
 }
 
 fn cqlmatic(dir: &Temp) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command.env("HOME", &dir.0);
-    command
+    cli_support::command_in(&dir.0)
 }
 fn call(dir: &Temp, action: Value) -> Value {
     let request = dir.0.join("request.json");

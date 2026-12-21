@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     environment::{Pack, PackData},
@@ -12,7 +15,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -86,10 +89,7 @@ fn state(path: &Path, full_leads: bool) {
 }
 
 fn run(args: &[&str]) -> (i32, Value) {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = cli_support::isolated_command().args(args).output().unwrap();
     let json: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
     (output.status.code().unwrap_or(-1), json)
@@ -224,7 +224,7 @@ fn quick_jsonl_keeps_one_result_per_line_and_captures_each_input_field() {
     let dir = Temp::new();
     let path = dir.path().join("state.json");
     state(&path, false);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut child = cli_support::command_in(dir.path())
         .args([
             "check",
             "--jsonl",

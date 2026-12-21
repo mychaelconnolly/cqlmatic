@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId},
     environment::{self, ImportUpdateResult, Pack, PackData},
@@ -133,17 +136,7 @@ impl Workflow {
     fn command(&self) -> Command {
         let binary = std::env::var_os("CQLMATIC_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_cqlmatic").into());
-        let mut command = Command::new(binary);
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            command.env(key, &self.0);
-        }
-        command
+        cli_support::binary_in(binary, &self.0)
     }
 
     fn run(&self, action: Value, projection: &[&str]) -> Output {
@@ -348,13 +341,35 @@ fn simultaneous_source_maps_keep_retained_references_and_match_selectorless_shap
     input.data.sources[2]["relationship"] = json!({"parent_repo_id":q});
     input.data.sources[5]["name"] = json!("Unscoped");
     reseal(&mut input);
+    // Two different IDs must not be merged under the empty (repo, type) pair.
+    // Older readers reject two such objects, so keep the existing pack intact.
+    for err in [
+        environment::import_update(&retained, &input, &BTreeSet::new()).unwrap_err(),
+        environment::import_history(
+            &retained,
+            &pack(
+                5,
+                PackData {
+                    sources: vec![input.data.sources[5].clone()],
+                    provenance: vec![proof(LEGACY, 4)],
+                    ..PackData::default()
+                },
+            ),
+        )
+        .unwrap_err(),
+    ] {
+        assert!(err.message.contains("unscoped sources"), "{err:?}");
+    }
+    input.data.sources[5]["selectors"] = Value::Null;
+    reseal(&mut input);
     let result = update(&retained, &input);
     let sources = &result.pack.data.sources;
-    assert_eq!(sources.len(), 7);
+    assert_eq!(sources.len(), 8);
     assert_eq!(by_id(sources, q)["name"], "Second slug");
     assert_eq!(by_id(sources, c)["relationship"]["parent_repo_id"], p);
     assert_eq!(by_id(sources, d)["relationship"]["parent_repo_id"], q);
-    assert_eq!(by_id(sources, empty)["name"], "Unscoped");
+    assert_eq!(by_id(sources, empty)["name"], "Example source");
+    assert_eq!(by_id(sources, "env:source:new-empty")["name"], "Unscoped");
     assert!(by_id(sources, view)["selectors"].is_null());
     assert!(by_id(sources, other_view)["selectors"].is_null());
 
@@ -1874,4 +1889,840 @@ fn sparse_source_boundary_survives_unrelated_updates_and_quiet_followup_stays_un
         "observed-only"
     );
     assert_eq!(cleared.pack.data.sources[0]["evidence"]["observed"], true);
+}
+
+#[test]
+fn literal_selector_confirmation_is_exact_local_and_revocable() {
+    let workflow = Workflow::new();
+    workflow.confirm();
+    let mut pack = simple();
+    pack.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut pack);
+    let mut action = workflow.import_action(&pack, None);
+    let before = fs::read(workflow.state()).unwrap();
+    let message = refusal(workflow.run(action.clone(), &[]), "PACK_SELECTOR_REVIEW");
+    assert!(
+        message.contains(SOURCE)
+            && message.contains("selectors.type")
+            && message.contains(&pack.content_digest)
+    );
+    action["confirm_selector_digest"] = json!("0".repeat(64));
+    refusal(workflow.run(action.clone(), &[]), "PACK_SELECTOR_MISMATCH");
+    assert_eq!(fs::read(workflow.state()).unwrap(), before);
+    action["confirm_selector_digest"] = json!(pack.content_digest);
+    let result = workflow.call(action.clone());
+    let path = Path::new(result["status"]["active_pack"]["path"].as_str().unwrap());
+    let reviewed = path.with_extension("selectors.json");
+    let unchanged = fs::read(path).unwrap();
+    let check = || {
+        let result = workflow
+            .command()
+            .args([
+                "check",
+                "#repo=example_repo | user=*",
+                "--require-observed",
+                "--json",
+                "--inventory-state",
+            ])
+            .arg(workflow.state())
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&result.stdout).unwrap_or_else(|_| panic!("{result:?}"))
+    };
+    let first = check();
+    assert_eq!(first["outcome"], "ready", "{first}");
+    assert_eq!(
+        workflow.import(&pack, None)["action"]["already_imported"],
+        true
+    );
+    fs::remove_file(&reviewed).unwrap();
+    let unreviewed = check();
+    assert_eq!(unreviewed["outcome"], "needs-context", "{unreviewed}");
+    assert!(
+        unreviewed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "CQL_SELECTOR_REVIEW")
+    );
+    workflow.call(action);
+    assert_eq!(check()["outcome"], "ready");
+    assert_eq!(fs::read(path).unwrap(), unchanged);
+}
+
+#[test]
+fn selector_review_distinguishes_invalid_placeholders_and_real_literals() {
+    for key in ["repo", "type", "sourcetype", "event_family"] {
+        for value in [
+            "",
+            " ",
+            "alpha\tbeta",
+            "a,b",
+            "a, b",
+            "None",
+            "null",
+            "<type>",
+            "*",
+            "{{repo}}",
+            "${name}",
+            "prefix*",
+            "syslog",
+        ] {
+            let s = environment::source(&source(SOURCE, json!({(key):value}), LEGACY)).unwrap();
+            let issues = environment::selector_issues(&s);
+            match value {
+                "prefix*" | "syslog" => assert!(issues.is_empty()),
+                _ => {
+                    assert_eq!(issues.len(), 1);
+                    assert_eq!(issues[0].property, key);
+                    assert_eq!(
+                        issues[0].invalid,
+                        value.trim().is_empty() || value.contains('\t')
+                    );
+                }
+            }
+        }
+    }
+    let real = environment::source(&source(
+        SOURCE,
+        json!({"repo":null,"type":"syslog"}),
+        LEGACY,
+    ))
+    .unwrap();
+    assert!(environment::selector_issues(&real).is_empty());
+}
+
+fn array_measured(
+    created: u32,
+    end: u32,
+    path: &str,
+    data_type: &str,
+    is_array: Option<bool>,
+    proof_id: &str,
+) -> Pack {
+    let mut pack = measured(created, end, Some(true), Some(true), proof_id);
+    pack.data.fields[0]["path"] = json!(path);
+    pack.data.fields[0]["data_type"] = json!(data_type);
+    match is_array {
+        Some(flag) => pack.data.fields[0]["is_array"] = json!(flag),
+        None => {
+            pack.data.fields[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("is_array");
+        }
+    }
+    reseal(&mut pack);
+    pack
+}
+
+#[test]
+fn dated_array_shape_preserves_qualified_true_and_false_without_promoting_declarations() {
+    let workflow = Workflow::new();
+    let query = "#repo=example_repo #type=example_type | array:length(items)";
+
+    // 1. Qualified observed array variants survive newer unknown replacements across both
+    //    direct import_update and cumulative workflow round-trip + idempotent replay.
+    for (label, old_type, old_flag, expected_type, expected_flag) in [
+        ("type-and-true", "array", Some(true), "array", json!(true)),
+        ("type-only", "array", None, "array", Value::Null),
+        ("true-only", "unknown", Some(true), "unknown", json!(true)),
+        (
+            "element-type-and-true",
+            "string",
+            Some(true),
+            "string",
+            json!(true),
+        ),
+    ] {
+        let old = array_measured(5, 4, "items[]", old_type, old_flag, "prov:old-array");
+        let mut incoming = array_measured(8, 7, "items[]", "unknown", None, "prov:fresh-unknown");
+        incoming.data.fields[0]["is_array"] = Value::Null;
+        reseal(&mut incoming);
+
+        let res = update(&old, &incoming);
+        assert!(res.not_applied.is_empty(), "{label}: {:?}", res.not_applied);
+        let kept = &res.pack.data.fields[0];
+        assert_eq!(kept["data_type"], expected_type, "{label}");
+        assert_eq!(kept["is_array"], expected_flag, "{label}");
+        strict(&workflow, &res.pack, query, 0, "ready");
+
+        let replay = update(&res.pack, &incoming);
+        assert!(
+            replay.not_applied.is_empty(),
+            "{label}: {:?}",
+            replay.not_applied
+        );
+        assert_eq!(
+            replay.pack.content_digest, res.pack.content_digest,
+            "{label}"
+        );
+
+        // Cumulative CLI import + active pack reload + idempotent replay.
+        let cli = Workflow::new();
+        cli.confirm();
+        cli.import(&old, None);
+        let updated = cli.import(&incoming, Some("update"));
+        assert_eq!(updated["action"]["pack_updated"], true, "{label}");
+        assert_eq!(updated["action"]["not_applied"], json!([]), "{label}");
+        let active = Workflow::active(&updated);
+        assert_eq!(active.data.fields[0]["data_type"], expected_type, "{label}");
+        assert_eq!(active.data.fields[0]["is_array"], expected_flag, "{label}");
+        strict(&cli, &active, query, 0, "ready");
+        let repeat = cli.import(&incoming, Some("update"));
+        assert_eq!(repeat["action"]["pack_updated"], false, "{label}");
+        assert_eq!(repeat["action"]["not_applied"], json!([]), "{label}");
+    }
+
+    // 2. Explicit is_array: false (observed or declared-only) survives newer unknown replacements
+    //    and keeps items[] punctuation from granting strict array credit.
+    for (label, old_type, declared_only) in [
+        ("observed-unknown-false", "unknown", false),
+        ("observed-string-false", "string", false),
+        ("declared-unknown-false", "unknown", true),
+    ] {
+        let mut old = array_measured(5, 4, "items[]", old_type, Some(false), "prov:old-false");
+        if declared_only {
+            old.data.fields[0]["evidence_kind"] = json!("declared");
+            old.data.fields[0]["coverage"] = json!({"declared": true});
+            old.data.fields[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("observation_window");
+            old.data.provenance[0]["source_type"] = json!("manual-curation");
+            old.data.provenance[0]["coverage_status"] = json!("declared-only");
+            reseal(&mut old);
+        }
+        let incoming = array_measured(8, 7, "items[]", "unknown", None, "prov:fresh-unknown");
+        let res = update(&old, &incoming);
+        assert!(res.not_applied.is_empty(), "{label}: {:?}", res.not_applied);
+        let kept = &res.pack.data.fields[0];
+        assert_eq!(kept["data_type"], old_type, "{label}");
+        assert_eq!(kept["is_array"], false, "{label}");
+        strict(&workflow, &res.pack, query, 1, "needs-context");
+
+        let replay = update(&res.pack, &incoming);
+        assert!(
+            replay.not_applied.is_empty(),
+            "{label}: {:?}",
+            replay.not_applied
+        );
+        assert_eq!(
+            replay.pack.content_digest, res.pack.content_digest,
+            "{label}"
+        );
+    }
+
+    // 3. Missing/unknown stays missing when both sides are unknown (no invented is_array key).
+    let old_missing = array_measured(5, 4, "items[]", "unknown", None, "prov:old-missing");
+    let new_missing = array_measured(8, 7, "items[]", "unknown", None, "prov:new-missing");
+    let missing_res = update(&old_missing, &new_missing);
+    assert!(missing_res.not_applied.is_empty());
+    assert_eq!(missing_res.pack.data.fields[0]["data_type"], "unknown");
+    assert!(missing_res.pack.data.fields[0].get("is_array").is_none());
+    strict(&workflow, &missing_res.pack, query, 0, "ready");
+
+    // 4. Declared-only and other unqualified arrays never promote data_type="array" or
+    //    is_array=true onto an incoming observed unknown measurement.
+    for reason in [
+        "declared-only",
+        "documented-only",
+        "partial-proof",
+        "manual-proof",
+        "not-reobserved",
+        "observed-false",
+        "stale-source",
+        "declared-source",
+    ] {
+        let mut old = array_measured(5, 4, "items[]", "array", Some(true), "prov:old-unqual");
+        let mut src_proof = proof("prov:src-obs", 4);
+        src_proof["coverage_status"] = json!("observed-only");
+        old.data.provenance.push(src_proof);
+        old.data.sources[0]["provenance_ids"] = json!(["prov:src-obs"]);
+        match reason {
+            "declared-only" => {
+                old.data.fields[0]["evidence_kind"] = json!("declared");
+                old.data.fields[0]["coverage"] = json!({"declared": true});
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observation_window");
+                old.data.provenance[0]["source_type"] = json!("manual-curation");
+                old.data.provenance[0]["coverage_status"] = json!("declared-only");
+            }
+            "documented-only" => {
+                old.data.fields[0]["evidence_kind"] = json!("documented");
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coverage");
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observation_window");
+            }
+            "partial-proof" => {
+                old.data.provenance[0]["coverage_status"] = json!("partial");
+            }
+            "manual-proof" => {
+                old.data.provenance[0]["source_type"] = json!("manual-curation");
+            }
+            "not-reobserved" => {
+                old.data.fields[0]["refresh_status"] = json!("not-reobserved");
+            }
+            "observed-false" => {
+                old.data.fields[0]["coverage"]["observed"] = json!(false);
+            }
+            "stale-source" => {
+                old.data.sources[0]["inventory_status"] = json!("stale");
+            }
+            "declared-source" => {
+                old.data.sources[0]["inventory_status"] = json!("declared-only");
+            }
+            _ => unreachable!(),
+        }
+        reseal(&mut old);
+
+        let mut incoming = array_measured(8, 7, "items[]", "unknown", None, "prov:fresh-obs");
+        incoming.data.fields[0]["is_array"] = Value::Null;
+        if matches!(reason, "not-reobserved" | "observed-false" | "stale-source") {
+            let win = format!("{}/{}", day(6), day(7));
+            incoming.data.sources[0]["evidence"]["observation_window"] = json!(win);
+            incoming.data.fields[0]["observation_window"] = json!(win);
+            incoming.data.provenance[0]["observation_window"] = json!(win);
+        }
+        reseal(&mut incoming);
+
+        let res = update(&old, &incoming);
+        assert!(
+            res.not_applied.is_empty(),
+            "{reason}: {:?}",
+            res.not_applied
+        );
+        let kept = &res.pack.data.fields[0];
+        assert_eq!(kept["data_type"], "unknown", "{reason}: {kept}");
+        assert!(kept["is_array"].is_null(), "{reason}: {kept}");
+        if reason == "declared-only" {
+            assert_eq!(kept["coverage"]["declared"], true, "{reason}: {kept}");
+            assert!(
+                kept["provenance_ids"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("prov:old-unqual")),
+                "{reason}: {kept}"
+            );
+            let replay = update(&res.pack, &incoming);
+            assert!(replay.not_applied.is_empty(), "{reason} replay");
+            assert_eq!(replay.pack.content_digest, res.pack.content_digest);
+        }
+    }
+
+    // 4b. Incoming declared-only array never promotes retained observed unknown (both items[]
+    //     and non-bracketed field paths), while qualified non-bracketed array survives unknown.
+    let obs_unknown = array_measured(5, 4, "tags", "unknown", None, "prov:obs-unk");
+    let mut decl_incoming = array_measured(8, 7, "tags", "array", Some(true), "prov:decl-in");
+    decl_incoming.data.fields[0]["evidence_kind"] = json!("declared");
+    decl_incoming.data.fields[0]["coverage"] = json!({"declared": true});
+    decl_incoming.data.fields[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_window");
+    decl_incoming.data.provenance[0]["source_type"] = json!("manual-curation");
+    decl_incoming.data.provenance[0]["coverage_status"] = json!("declared-only");
+    reseal(&mut decl_incoming);
+    let no_promo = update(&obs_unknown, &decl_incoming);
+    assert_eq!(no_promo.pack.data.fields[0]["data_type"], "unknown");
+    assert!(no_promo.pack.data.fields[0]["is_array"].is_null());
+
+    let qual_tags = array_measured(5, 4, "tags", "array", Some(true), "prov:tags-old");
+    let unk_tags = array_measured(8, 7, "tags", "unknown", None, "prov:tags-new");
+    let kept_tags = update(&qual_tags, &unk_tags);
+    assert!(kept_tags.not_applied.is_empty());
+    assert_eq!(kept_tags.pack.data.fields[0]["data_type"], "array");
+    assert_eq!(kept_tags.pack.data.fields[0]["is_array"], true);
+
+    // 5. Source identity isolation (including remapped incoming source IDs): shape metadata
+    //    never bleeds between distinct sources sharing the same path `items[]`.
+    let src_a = "env:repo:alpha";
+    let src_b = "env:repo:beta";
+    let src_c = "env:repo:gamma";
+    let sel_a = json!({"repo":"alpha_repo","type":"alpha_type"});
+    let sel_b = json!({"repo":"beta_repo","type":"beta_type"});
+    let sel_c = json!({"repo":"gamma_repo","type":"gamma_type"});
+
+    let mut sa = source(src_a, sel_a.clone(), "prov:old-s");
+    sa["evidence"] = json!({"observed":true,"observation_window":window(4)});
+    let mut sb = source(src_b, sel_b.clone(), "prov:old-s");
+    sb["evidence"] = json!({"observed":true,"observation_window":window(4)});
+    let mut sc = source(src_c, sel_c.clone(), "prov:old-s");
+    sc["evidence"] = json!({"observed":true,"observation_window":window(4)});
+
+    let mut fa = field("env:field:a:items", "items[]", src_a, "prov:old-s");
+    fa["data_type"] = json!("array");
+    fa["is_array"] = json!(true);
+    fa["observation_window"] = json!(window(4));
+
+    let mut fb = field("env:field:b:items", "items[]", src_b, "prov:old-s");
+    fb["data_type"] = json!("unknown");
+    fb["is_array"] = json!(false);
+    fb["observation_window"] = json!(window(4));
+
+    let mut fc = field("env:field:c:items", "items[]", src_c, "prov:decl-c");
+    fc["data_type"] = json!("array");
+    fc["is_array"] = json!(true);
+    fc["evidence_kind"] = json!("declared");
+    fc["coverage"] = json!({"declared":true});
+
+    let mut decl_proof = proof("prov:decl-c", 4);
+    decl_proof["source_type"] = json!("manual-curation");
+    decl_proof["coverage_status"] = json!("declared-only");
+
+    let old_multi = pack(
+        5,
+        PackData {
+            sources: vec![sa, sb, sc],
+            fields: vec![fa, fb, fc],
+            provenance: vec![proof("prov:old-s", 4), decl_proof],
+            ..PackData::default()
+        },
+    );
+
+    let mut in_sa = source("env:repo:new-a", sel_a, "prov:new-s");
+    in_sa["evidence"] = json!({"observed":true,"observation_window":window(7)});
+    let mut in_sb = source("env:repo:new-b", sel_b, "prov:new-s");
+    in_sb["evidence"] = json!({"observed":true,"observation_window":window(7)});
+    let mut in_sc = source("env:repo:new-c", sel_c, "prov:new-s");
+    in_sc["evidence"] = json!({"observed":true,"observation_window":window(7)});
+
+    let make_unknown = |id: &str, sid: &str| {
+        let mut f = field(id, "items[]", sid, "prov:new-s");
+        f["data_type"] = json!("unknown");
+        f["is_array"] = Value::Null;
+        f["observation_window"] = json!(window(7));
+        f
+    };
+    let incoming_multi = pack(
+        8,
+        PackData {
+            sources: vec![in_sa, in_sb, in_sc],
+            fields: vec![
+                make_unknown("env:field:new-a:items", "env:repo:new-a"),
+                make_unknown("env:field:new-b:items", "env:repo:new-b"),
+                make_unknown("env:field:new-c:items", "env:repo:new-c"),
+            ],
+            provenance: vec![proof("prov:new-s", 7)],
+            ..PackData::default()
+        },
+    );
+
+    let multi = update(&old_multi, &incoming_multi);
+    assert!(multi.not_applied.is_empty(), "{:?}", multi.not_applied);
+    let out_a = by_id(&multi.pack.data.fields, "env:field:a:items");
+    let out_b = by_id(&multi.pack.data.fields, "env:field:b:items");
+    let out_c = by_id(&multi.pack.data.fields, "env:field:c:items");
+    assert_eq!(out_a["source_id"], src_a);
+    assert_eq!(out_a["data_type"], "array");
+    assert_eq!(out_a["is_array"], true);
+    assert_eq!(out_b["source_id"], src_b);
+    assert_eq!(out_b["data_type"], "unknown");
+    assert_eq!(out_b["is_array"], false);
+    assert_eq!(out_c["source_id"], src_c);
+    assert_eq!(out_c["data_type"], "unknown");
+    assert!(out_c["is_array"].is_null());
+    strict(
+        &workflow,
+        &multi.pack,
+        "#repo=alpha_repo #type=alpha_type | array:length(items)",
+        0,
+        "ready",
+    );
+    strict(
+        &workflow,
+        &multi.pack,
+        "#repo=beta_repo #type=beta_type | array:length(items)",
+        1,
+        "needs-context",
+    );
+}
+
+#[test]
+fn contradictory_array_shape_resolves_conservatively_and_surfaces_in_update() {
+    let workflow = Workflow::new();
+    let query = "#repo=example_repo #type=example_type | array:length(items)";
+
+    // 1. Self-contradictory incoming (`data_type: "array"` + `is_array: false`) on matched and
+    //    unmatched items[] records, plus self-contradictory retained records updated by unknown.
+    let old = array_measured(5, 4, "items[]", "unknown", None, "prov:old");
+    let incoming = array_measured(8, 7, "items[]", "array", Some(false), "prov:new");
+    let res = update(&old, &incoming);
+    assert!(
+        res.not_applied
+            .iter()
+            .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+        "array-with-false: {:?}",
+        res.not_applied
+    );
+    let kept = &res.pack.data.fields[0];
+    assert_eq!(kept["data_type"], "unknown", "array-with-false: {kept}");
+    assert_eq!(kept["is_array"], false, "array-with-false: {kept}");
+    strict(&workflow, &res.pack, query, 1, "needs-context");
+
+    let replay = update(&res.pack, &incoming);
+    assert_eq!(
+        replay.pack.content_digest, res.pack.content_digest,
+        "array-with-false"
+    );
+    assert!(
+        replay
+            .not_applied
+            .iter()
+            .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+        "array-with-false replay: {:?}",
+        replay.not_applied
+    );
+
+    let mut empty_old = array_measured(5, 4, "other", "string", Some(false), "prov:old");
+    empty_old.data.fields[0]["id"] = json!("env:field:other");
+    reseal(&mut empty_old);
+    let added = update(&empty_old, &incoming);
+    assert!(
+        added
+            .not_applied
+            .iter()
+            .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+        "array-with-false unmatched: {:?}",
+        added.not_applied
+    );
+    let new_rec = by_id(&added.pack.data.fields, FIELD);
+    assert_eq!(
+        new_rec["data_type"], "unknown",
+        "array-with-false unmatched: {new_rec}"
+    );
+    assert_eq!(
+        new_rec["is_array"], false,
+        "array-with-false unmatched: {new_rec}"
+    );
+    strict(&workflow, &added.pack, query, 1, "needs-context");
+
+    let bad_old = array_measured(5, 4, "items[]", "array", Some(false), "prov:old-bad");
+    let unknown_new = array_measured(8, 7, "items[]", "unknown", None, "prov:new-unk");
+    let from_bad = update(&bad_old, &unknown_new);
+    assert!(
+        from_bad
+            .not_applied
+            .iter()
+            .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+        "array-with-false retained-bad: {:?}",
+        from_bad.not_applied
+    );
+    assert_eq!(from_bad.pack.data.fields[0]["data_type"], "unknown");
+    assert_eq!(from_bad.pack.data.fields[0]["is_array"], false);
+    strict(&workflow, &from_bad.pack, query, 1, "needs-context");
+
+    // 2. Retained vs incoming disagreements in both directions (including partial flags/types).
+    for (label, old_type, old_flag, new_type, new_flag, expected_type) in [
+        (
+            "false-vs-array-true",
+            "unknown",
+            Some(false),
+            "array",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "false-vs-array-null",
+            "unknown",
+            Some(false),
+            "array",
+            None,
+            "unknown",
+        ),
+        (
+            "string-vs-true",
+            "string",
+            None,
+            "unknown",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "string-false-vs-array-true",
+            "string",
+            Some(false),
+            "array",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "string-false-vs-string-true",
+            "string",
+            Some(false),
+            "string",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "string-true-vs-string-false",
+            "string",
+            Some(true),
+            "string",
+            Some(false),
+            "string",
+        ),
+        (
+            "array-true-vs-false",
+            "array",
+            Some(true),
+            "unknown",
+            Some(false),
+            "unknown",
+        ),
+        (
+            "array-true-vs-string-false",
+            "array",
+            Some(true),
+            "string",
+            Some(false),
+            "string",
+        ),
+        (
+            "true-vs-string-null",
+            "unknown",
+            Some(true),
+            "string",
+            None,
+            "string",
+        ),
+        (
+            "array-null-vs-false",
+            "array",
+            None,
+            "unknown",
+            Some(false),
+            "unknown",
+        ),
+    ] {
+        let old = array_measured(5, 4, "items[]", old_type, old_flag, "prov:old");
+        let incoming = array_measured(8, 7, "items[]", new_type, new_flag, "prov:new");
+        let res = update(&old, &incoming);
+        assert!(
+            res.not_applied
+                .iter()
+                .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+            "{label}: {:?}",
+            res.not_applied
+        );
+        let kept = &res.pack.data.fields[0];
+        assert_eq!(kept["data_type"], expected_type, "{label}: {kept}");
+        assert_eq!(kept["is_array"], false, "{label}: {kept}");
+        strict(&workflow, &res.pack, query, 1, "needs-context");
+
+        let replay = update(&res.pack, &incoming);
+        assert_eq!(
+            replay.pack.content_digest, res.pack.content_digest,
+            "{label} replay"
+        );
+    }
+
+    // 3. Folded retained aliases with conflicting array shapes resolve conservatively.
+    let mut folded_old = array_measured(5, 4, "#tags", "array", Some(true), "prov:old-fold");
+    folded_old.data.fields[0]["is_tag"] = json!(true);
+    let mut alias = folded_old.data.fields[0].clone();
+    alias["id"] = json!("env:field:alias");
+    alias["path"] = json!("tags");
+    alias["data_type"] = json!("unknown");
+    alias["is_array"] = json!(false);
+    folded_old.data.fields.push(alias);
+    reseal(&mut folded_old);
+    let mut folded_new = array_measured(8, 7, "tags", "unknown", None, "prov:new-fold");
+    folded_new.data.fields[0]["is_tag"] = json!(true);
+    reseal(&mut folded_new);
+    let folded_res = update(&folded_old, &folded_new);
+    assert!(
+        folded_res
+            .not_applied
+            .iter()
+            .any(|e| e.collection == "fields" && e.reason == "array-shape-conflict"),
+        "{:?}",
+        folded_res.not_applied
+    );
+    assert_eq!(folded_res.pack.data.fields.len(), 1);
+    assert_eq!(folded_res.pack.data.fields[0]["data_type"], "unknown");
+    assert_eq!(folded_res.pack.data.fields[0]["is_array"], false);
+}
+
+#[test]
+fn reviewing_an_input_cannot_confirm_other_scopes_or_block_clean_sources() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut approve = wf.import_action(&flagged, None);
+    approve["confirm_selector_digest"] = json!(flagged.content_digest);
+    wf.call(approve.clone());
+    let clean = pack(
+        6,
+        PackData {
+            sources: vec![source("env:repo:clean", json!({"repo":"other"}), LEGACY)],
+            provenance: vec![proof(LEGACY, 4)],
+            ..PackData::default()
+        },
+    );
+    let result = wf.import(&clean, None);
+    let path = Path::new(result["status"]["active_pack"]["path"].as_str().unwrap());
+    let receipt = path.with_extension("selectors.json");
+    let check = |query: &str, strict: bool| {
+        let mut cmd = wf.command();
+        cmd.args(["check", query, "--json", "--inventory-state"])
+            .arg(wf.state());
+        if strict {
+            cmd.arg("--require-observed");
+        }
+        let output = cmd.output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+    };
+    let q = "#repo=example_repo | user=*";
+    assert_eq!(check(q, true)["outcome"], "ready");
+    fs::write(&receipt, b"bad").unwrap();
+    assert_eq!(check(q, true)["outcome"], "needs-context");
+    let reviewed = check(q, false);
+    assert_eq!(reviewed["outcome"], "ready", "{reviewed}");
+    assert!(reviewed.to_string().contains("CQL_SELECTOR_REVIEW"));
+    assert!(!reviewed.to_string().contains("CQL_UNMAPPED_SOURCE"));
+    assert!(
+        !check("#repo=other | count()", false)
+            .to_string()
+            .contains("CQL_SELECTOR_REVIEW")
+    );
+    assert!(
+        check("#repo=absent | count()", false)
+            .to_string()
+            .contains("CQL_UNMAPPED_SOURCE")
+    );
+    let mut other = wf.import_action(&clean, None);
+    other["confirm_selector_digest"] = json!(flagged.content_digest);
+    refusal(wf.run(other, &[]), "PACK_SELECTOR_MISMATCH");
+    assert_eq!(check(q, true)["outcome"], "needs-context");
+    let mut replay = wf.import_action(&flagged, None);
+    replay["confirm_selector_digest"] = json!(flagged.content_digest);
+    assert_eq!(wf.call(replay)["action"]["already_imported"], true);
+    assert_eq!(check(q, true)["outcome"], "ready");
+    let mut invalid = flagged;
+    invalid.data.sources[0]["selectors"]["sourcetype"] = json!(" ");
+    reseal(&mut invalid);
+    refusal(
+        wf.run(wf.import_action(&invalid, Some("update")), &[]),
+        "PACK_SELECTOR_INVALID",
+    );
+}
+
+#[test]
+fn discovery_requires_the_current_literal_review_and_carries_it_through_promotion() {
+    let wf = Workflow::new();
+    let mut pack = simple();
+    pack.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut pack);
+    wf.call(json!({"kind":"confirm-target","environment":target(),
+        "scope":"selected-sources","context":"Selected literal",
+        "expected_sources":[pack.data.sources[0]["selectors"]]}));
+    refusal(wf.run(wf.prepare(8, 9), &[]), "PACK_SELECTOR_REVIEW");
+    let mut approval = wf.import_action(&pack, None);
+    approval["confirm_selector_digest"] = json!(pack.content_digest);
+    let imported = wf.call(approval.clone());
+    let file = Path::new(imported["status"]["active_pack"]["path"].as_str().unwrap());
+    fs::remove_file(file.with_extension("selectors.json")).unwrap();
+    refusal(wf.run(wf.prepare(8, 9), &[]), "PACK_SELECTOR_REVIEW");
+    wf.call(approval);
+    let completed = wf.finish(wf.call(wf.prepare(8, 9)));
+    let current = Path::new(completed["status"]["active_pack"]["path"].as_str().unwrap());
+    assert_ne!(current, file);
+    assert!(current.with_extension("selectors.json").is_file());
+    wf.call(wf.prepare(10, 11));
+}
+
+#[test]
+fn unconfirmed_type_only_placeholder_cannot_hide_an_unknown_repository() {
+    let wf = Workflow::new();
+    let mut input = simple();
+    input.data.sources.push(source(
+        "env:source:placeholder",
+        json!({"type": "none"}),
+        LEGACY,
+    ));
+    reseal(&mut input);
+    let path = wf.0.join("external.json");
+    fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let result = wf
+        .command()
+        .args([
+            "check",
+            "#repo=missing_repo | select([@timestamp])",
+            "--json",
+            "--pack",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&result.stdout).unwrap_or_else(|_| panic!("{result:?}"));
+    assert_eq!(body["outcome"], "needs-fix", "{body}");
+    assert!(body.to_string().contains("CQL_UNMAPPED_SOURCE"));
+}
+
+#[test]
+fn standalone_discovery_rechecks_literal_approval_before_dispatch() {
+    let wf = Workflow::new();
+    let mut input = simple();
+    input.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut input);
+    let mut request: Value =
+        serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+    request["environment"] = json!(target());
+    request["sources"] = json!([input.data.sources[0]["selectors"]]);
+    fs::write(
+        wf.0.join("standalone.json"),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    let discover = |args: &[&str], inventory: bool| {
+        let mut cmd = wf.command();
+        cmd.current_dir(&wf.0).args(["env", "discover"]).args(args);
+        if inventory {
+            cmd.arg("--inventory-state").arg(wf.state());
+        }
+        cmd.output().unwrap()
+    };
+    let init = [
+        "--mcp",
+        "--state",
+        "relay.json",
+        "--pack",
+        "scratch.json",
+        "--receipt",
+        "receipt.json",
+        "--request",
+        "standalone.json",
+    ];
+    refusal(discover(&init, false), "PACK_SELECTOR_REVIEW");
+    assert!(!wf.0.join("relay.json").exists());
+    let mut native = init;
+    native[0] = "--execute";
+    refusal(discover(&native, false), "PACK_SELECTOR_REVIEW");
+    assert!(!wf.0.join("relay.json").exists());
+    wf.confirm();
+    let mut approve = wf.import_action(&input, None);
+    approve["confirm_selector_digest"] = json!(input.content_digest);
+    let state = wf.call(approve);
+    let file = Path::new(state["status"]["active_pack"]["path"].as_str().unwrap());
+    let first = discover(&init, true);
+    assert_eq!(first.status.code(), Some(3), "{first:?}");
+    let body: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let probe = body["probes"][0]["probe_id"].as_str().unwrap();
+    let checkpoint = fs::read(wf.0.join("relay.json")).unwrap();
+    let dispatch = ["--mcp", "--state", "relay.json", "--dispatch", probe];
+    refusal(discover(&dispatch, false), "PACK_SELECTOR_REVIEW");
+    fs::remove_file(file.with_extension("selectors.json")).unwrap();
+    refusal(discover(&dispatch, true), "PACK_SELECTOR_REVIEW");
+    assert_eq!(fs::read(wf.0.join("relay.json")).unwrap(), checkpoint);
 }

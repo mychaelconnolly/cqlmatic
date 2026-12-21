@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::*,
     discovery::{self, DiscoverRequest, ExpectedSearches, Probe},
@@ -12,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -83,8 +86,7 @@ fn environment_value() -> Value {
 fn inventory(dir: &Temp, action: &Value, flags: &[&str]) -> Output {
     let request = dir.path("request.json");
     write(&request, &json!({"schema_version":1,"action":action}));
-    Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", &dir.0)
+    cli_support::command_in(&dir.0)
         .args(["env", "inventory", "--json"])
         .args(flags)
         .arg("--state")
@@ -112,8 +114,7 @@ fn refused_with(dir: &Temp, action: &Value, flags: &[&str]) -> Value {
     serde_json::from_slice(&output.stderr).unwrap()
 }
 fn status(dir: &Temp) {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", &dir.0)
+    let output = cli_support::command_in(&dir.0)
         .args(["status", "--json", "--state"])
         .arg(dir.state())
         .output()

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId},
     environment::{self, Pack, PackData},
@@ -121,17 +124,7 @@ impl Workflow {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            command.env(key, &self.0);
-        }
-        command
+        cli_support::command_in(&self.0)
     }
 
     fn call(&self, action: Value) -> Value {

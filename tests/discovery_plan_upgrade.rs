@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     discovery::DiscoverRequest,
     mcp::{self, Transport},
@@ -8,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -74,8 +77,7 @@ fn write(path: &Path, value: &Value) {
 fn inventory(dir: &Path, action: Value) -> Output {
     let request = dir.join("request.json");
     write(&request, &json!({"schema_version":1,"action":action}));
-    Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", dir)
+    cli_support::command_in(dir)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state(dir))
         .arg("--request")
@@ -93,8 +95,7 @@ fn call(dir: &Path, action: Value) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 fn status(dir: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", dir)
+    let output = cli_support::command_in(dir)
         .args(["status", "--json", "--state"])
         .arg(state(dir))
         .output()
@@ -107,8 +108,7 @@ fn status(dir: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 fn status_brief(dir: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", dir)
+    let output = cli_support::command_in(dir)
         .args(["status", "--json", "--brief", "--state"])
         .arg(state(dir))
         .output()

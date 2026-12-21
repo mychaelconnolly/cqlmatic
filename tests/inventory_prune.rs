@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     environment::{Pack, PackData},
     inventory::{DiscoveryRun, InventoryCaptureBoundary, InventoryRequest, InventoryState},
@@ -7,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -42,7 +45,7 @@ impl Inventory {
         .unwrap();
         let binary = std::env::var_os("CQLMATIC_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_cqlmatic").into());
-        Command::new(binary)
+        cli_support::binary_in(binary, &self.root)
             .args(["env", "inventory", "--json", "--state"])
             .arg(&self.state)
             .arg("--request")
@@ -699,7 +702,7 @@ fn prune_readers() {
     ok(inventory.request(prune(false), &[]));
     assert!(!old.exists());
     let binary = env!("CARGO_BIN_EXE_cqlmatic");
-    let report = ok(Command::new(binary)
+    let report = ok(cli_support::binary_in(binary, &inventory.root)
         .args(["status", "--json", "--state"])
         .arg(&inventory.state)
         .output()
@@ -1026,7 +1029,7 @@ fn prune_preserves_mixed_case_sibling_when_volume_is_case_sensitive() {
     assert_eq!(applied["action"]["state_updated"], false);
     let binary = std::env::var_os("CQLMATIC_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_cqlmatic").into());
-    let sibling_status = Command::new(binary)
+    let sibling_status = cli_support::isolated_binary(binary)
         .args(["status", "--json", "--state"])
         .arg(&upper_state)
         .output()
@@ -1098,7 +1101,7 @@ os.close(master)
 sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
-    let output = Command::new("python3")
+    let output = cli_support::binary_in("python3", &inventory.root)
         .args(["-c", script])
         .arg(&binary)
         .arg(&inventory.state)
@@ -1160,7 +1163,7 @@ os.close(master)
 sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
-    let status_out = Command::new("python3")
+    let status_out = cli_support::binary_in("python3", &inventory.root)
         .args(["-c", status_script])
         .arg(&binary)
         .arg(&inventory.state)
@@ -1216,7 +1219,7 @@ proc = subprocess.run(sys.argv[2:])
 sys.exit(proc.returncode)
 "#;
     let run_limited = |limit: usize| {
-        Command::new("python3")
+        cli_support::binary_in("python3", &inventory.root)
             .args(["-c", script, &limit.to_string()])
             .arg(&binary)
             .args(["env", "inventory", "--json", "--state"])
@@ -1246,4 +1249,277 @@ sys.exit(proc.returncode)
     }
     let active = inventory.read().active_pack.unwrap().path;
     assert!(Path::new(&active).exists());
+}
+
+#[test]
+fn prune_selector_receipt_cleanup_and_retry() {
+    let confirmed_import = |inventory: &Inventory, day: u32, selector: &str| {
+        let pack = Pack::new(
+            serde_json::from_value(
+                json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"}),
+            )
+            .unwrap(),
+            format!("2026-01-{day:02}T00:00:00Z"),
+            PackData {
+                sources: vec![json!({
+                    "id": format!("env:repo:source-{day}"),
+                    "kind": "source",
+                    "name": format!("Source {day}"),
+                    "inventory_status": "observed-only",
+                    "selectors": {"type": selector},
+                    "provenance_ids": ["prov:synthetic"]
+                })],
+                provenance: vec![json!({
+                    "id": "prov:synthetic",
+                    "source_type": "mcp-observation",
+                    "canonical_source": "Synthetic pack",
+                    "retrieved_at": NOW,
+                    "redaction_status": "none",
+                    "coverage_status": "observed-only"
+                })],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let input = inventory.root.join(format!("confirmed-{day}.json"));
+        fs::write(&input, serde_json::to_vec(&pack).unwrap()).unwrap();
+        ok(inventory.request(
+            json!({
+                "kind": "import-pack",
+                "pack_file": input,
+                "confirm_selector_digest": pack.content_digest
+            }),
+            &[],
+        ));
+    };
+
+    // 1. Confirmed import with pack.selectors.json + lock: preview bytes, busy lock, clean removal.
+    let inventory = Inventory::new();
+    inventory.confirm();
+    confirmed_import(&inventory, 1, "alpha, beta");
+    ok(inventory.request(inventory.import_action(2), &[]));
+    let state = inventory.read();
+    let old_pack = PathBuf::from(&state.packs[0].path);
+    let old_dir = old_pack.parent().unwrap().to_path_buf();
+    let old_selectors = old_pack.with_extension("selectors.json");
+    let old_selectors_lock = storage::writer_lock_path(&old_selectors).unwrap();
+    let active_pack = PathBuf::from(&state.active_pack.as_ref().unwrap().path);
+    let active_selectors = active_pack.with_extension("selectors.json");
+    assert!(old_selectors.exists());
+    assert!(old_selectors_lock.exists());
+    assert!(active_selectors.exists());
+
+    let expected_import_bytes =
+        fs::metadata(&old_pack).unwrap().len() + fs::metadata(&old_selectors).unwrap().len();
+    let preview = ok(inventory.request(prune(true), &[]));
+    assert_eq!(
+        preview["action"]["reclaimable_bytes"],
+        expected_import_bytes
+    );
+    assert_eq!(
+        preview["action"]["items"][0]["bytes"],
+        expected_import_bytes
+    );
+
+    let held = storage::Writer::acquire(&old_selectors).unwrap();
+    let before = fs::read(&inventory.state).unwrap();
+    let busy = inventory.request(prune(false), &[]);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("INVENTORY_PRUNE_BUSY"));
+    assert_eq!(fs::read(&inventory.state).unwrap(), before);
+    drop(held);
+
+    let applied = ok(inventory.request(prune(false), &[]));
+    assert_eq!(applied["action"]["removed_count"], 1);
+    assert_eq!(applied["action"]["reclaimed_bytes"], expected_import_bytes);
+    assert_eq!(applied["action"]["pending_cleanup_count"], 0);
+    assert!(!old_dir.exists());
+    assert!(!old_selectors.exists());
+    assert!(!old_selectors_lock.exists());
+    assert!(active_pack.exists());
+    assert!(active_selectors.exists());
+
+    // 2. Promoted discovery run carrying pack.selectors.json + partial cleanup preserving unrelated file.
+    let inventory = Inventory::new();
+    inventory.confirm();
+    confirmed_import(&inventory, 1, "alpha, beta");
+    let run = inventory.prepare();
+    let settled = inventory.settle(0, 10);
+    assert_eq!(settled["status"]["discovery_runs"][0]["status"], "complete");
+    ok(inventory.request(inventory.import_action(2), &[]));
+    // Prune the first import so only the historical promoted discovery run remains eligible.
+    let run_pack = PathBuf::from(&run.pack_path);
+    let run_dir = run_pack.parent().unwrap().to_path_buf();
+    let run_selectors = run_pack.with_extension("selectors.json");
+    let run_selectors_lock = storage::writer_lock_path(&run_selectors).unwrap();
+    assert!(run_selectors.exists());
+    assert!(run_selectors_lock.exists());
+
+    let expected_run_bytes = fs::metadata(&run.pack_path).unwrap().len()
+        + fs::metadata(&run_selectors).unwrap().len()
+        + fs::metadata(&run.receipt_path).unwrap().len()
+        + fs::metadata(&run.state_path).unwrap().len();
+    let run_preview = ok(inventory.request(prune(true), &[]));
+    let run_item = run_preview["action"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["run_index"] == 0)
+        .unwrap();
+    assert_eq!(run_item["bytes"], expected_run_bytes);
+
+    let held = storage::Writer::acquire(&run_selectors).unwrap();
+    let busy = inventory.request(prune(false), &["--brief"]);
+    assert!(!busy.status.success());
+    let busy_err: Value = serde_json::from_slice(&busy.stderr).unwrap();
+    assert_eq!(busy_err["code"], "INVENTORY_PRUNE_BUSY");
+    assert_eq!(busy_err["pointer"], "/discovery_runs/0");
+    drop(held);
+
+    let unrelated = run_dir.join("other.selectors.json");
+    fs::write(&unrelated, b"keep unrelated file").unwrap();
+    let partial = ok(inventory.request(prune(false), &[]));
+    assert_eq!(partial["action"]["partial_remove_count"], 1);
+    assert_eq!(
+        partial["action"]["reclaimed_bytes"],
+        run_preview["action"]["reclaimable_bytes"]
+    );
+    assert!(!run_pack.exists());
+    assert!(!run_selectors.exists());
+    assert!(!run_selectors_lock.exists());
+    assert!(!Path::new(&run.receipt_path).exists());
+    assert!(!Path::new(&run.state_path).exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep unrelated file");
+    assert!(inventory.read().discovery_runs[0].cleanup_pending);
+
+    fs::remove_file(&unrelated).unwrap();
+    let finished = ok(inventory.request(prune(false), &[]));
+    assert_eq!(finished["action"]["removed_count"], 1);
+    assert_eq!(finished["action"]["pending_cleanup_count"], 0);
+    assert!(!run_dir.exists());
+    assert!(!inventory.read().discovery_runs[0].cleanup_pending);
+
+    // 3. Partial cleanup retries with remaining selector receipt, detached receipt, or lone lock.
+    for mode in ["receipt", "detached", "lock-only"] {
+        let inventory = Inventory::new();
+        inventory.confirm();
+        confirmed_import(&inventory, 1, "alpha, beta");
+        ok(inventory.request(inventory.import_action(2), &[]));
+        let mut state = inventory.read();
+        let pack_path = PathBuf::from(&state.packs[0].path);
+        let dir = pack_path.parent().unwrap().to_path_buf();
+        let selectors = pack_path.with_extension("selectors.json");
+        let selectors_lock = storage::writer_lock_path(&selectors).unwrap();
+        let receipt_bytes = fs::metadata(&selectors).unwrap().len();
+        state.packs[0].pruned_at = Some(NOW.into());
+        state.packs[0].cleanup_pending = true;
+        inventory.write(&state);
+        fs::remove_file(&pack_path).unwrap();
+        let _ = fs::remove_file(storage::writer_lock_path(&pack_path).unwrap());
+        let expected_bytes = match mode {
+            "receipt" => receipt_bytes,
+            "detached" => {
+                fs::rename(
+                    &selectors,
+                    dir.join(".pack.selectors.json.cqlmatic-prune-detached"),
+                )
+                .unwrap();
+                receipt_bytes
+            }
+            "lock-only" => {
+                fs::remove_file(&selectors).unwrap();
+                assert!(selectors_lock.exists());
+                0
+            }
+            _ => unreachable!(),
+        };
+        let retry_preview = ok(inventory.request(prune(true), &[]));
+        assert_eq!(retry_preview["action"]["reclaimable_bytes"], expected_bytes);
+        assert_eq!(retry_preview["action"]["items"][0]["cleanup_pending"], true);
+        let retry = ok(inventory.request(prune(false), &[]));
+        assert_eq!(retry["action"]["removed_count"], 1, "{mode}: {retry}");
+        assert_eq!(retry["action"]["reclaimed_bytes"], expected_bytes);
+        assert_eq!(retry["action"]["pending_cleanup_count"], 0);
+        assert!(!dir.exists());
+    }
+
+    // 4. Actionable pending unit with only a leftover .pack.selectors.json.lock drains ahead of 64 blocked units.
+    let inventory = Inventory::new();
+    inventory.confirm();
+    confirmed_import(&inventory, 1, "alpha, beta");
+    ok(inventory.request(inventory.import_action(2), &[]));
+    let mut state = inventory.read();
+    let template_pack = PathBuf::from(&state.packs[0].path);
+    let template_selectors = template_pack.with_extension("selectors.json");
+    let template_lock = storage::writer_lock_path(&template_selectors).unwrap();
+    let key = cqlmatic::sha256_hex(inventory.state.to_str().unwrap().as_bytes());
+    let mut dirs = vec![template_pack.parent().unwrap().to_path_buf()];
+    for index in 3..=68 {
+        let dir = inventory
+            .state
+            .parent()
+            .unwrap()
+            .join(format!("inventory-{}-import-{index}", &key[..12]));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("pack.json");
+        fs::copy(&template_pack, &path).unwrap();
+        let mut historical = state.packs[0].clone();
+        historical.path = path.to_str().unwrap().into();
+        state.packs.push(historical);
+        dirs.push(dir);
+    }
+    inventory.write(&state);
+    for dir in &dirs {
+        fs::write(dir.join("analyst-note.txt"), b"keep").unwrap();
+    }
+    ok(inventory.request(prune(false), &[]));
+    ok(inventory.request(prune(false), &[]));
+    assert_eq!(
+        inventory
+            .read()
+            .packs
+            .iter()
+            .filter(|p| p.cleanup_pending)
+            .count(),
+        67
+    );
+    // Restore only .pack.selectors.json.lock alongside the note in the last directory (#66).
+    let target_lock = dirs[66].join(template_lock.file_name().unwrap());
+    fs::write(&target_lock, b"").unwrap();
+    let drain = ok(inventory.request(prune(false), &[]));
+    // The actionable unit accounts for its extra selector-receipt lock handle (2 + 62 = 64 budget).
+    assert_eq!(drain["action"]["partial_remove_count"], 63);
+    assert!(!target_lock.exists());
+    assert!(dirs[66].join("analyst-note.txt").exists());
+
+    // 5. Unrelated or tampered pack.selectors.json is never removed.
+    let inventory = Inventory::new();
+    inventory.confirm();
+    confirmed_import(&inventory, 1, "alpha, beta");
+    ok(inventory.request(inventory.import_action(2), &[]));
+    let old_pack = PathBuf::from(&inventory.read().packs[0].path);
+    let old_selectors = old_pack.with_extension("selectors.json");
+    fs::write(&old_selectors, b"not a valid selector receipt").unwrap();
+    let refused = inventory.request(prune(false), &[]);
+    assert!(!refused.status.success());
+    assert_eq!(
+        fs::read(&old_selectors).unwrap(),
+        b"not a valid selector receipt"
+    );
+    assert!(old_pack.exists());
+
+    let inventory = Inventory::new();
+    inventory.confirm();
+    let failed_run = inventory.prepare();
+    assert_eq!(
+        inventory.settle(0, 0)["status"]["discovery_runs"][0]["status"],
+        "failed"
+    );
+    let failed_selectors = Path::new(&failed_run.pack_path).with_extension("selectors.json");
+    fs::write(&failed_selectors, b"user selectors file").unwrap();
+    let mut failed_prune = prune(false);
+    failed_prune["include_failed"] = json!(true);
+    let partial_failed = ok(inventory.request(failed_prune, &[]));
+    assert_eq!(partial_failed["action"]["partial_remove_count"], 1);
+    assert_eq!(fs::read(&failed_selectors).unwrap(), b"user selectors file");
 }

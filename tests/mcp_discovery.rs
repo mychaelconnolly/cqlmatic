@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::{Diagnostic, GenerateRequest, Outcome, Severity},
@@ -1182,7 +1185,7 @@ fn bare_filenames_remain_bound_when_later_steps_use_another_directory() {
     let origin = Temp::new();
     let later = Temp::new();
     fs::write(origin.path().join("request.json"), REQUEST).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::command_in(origin.path())
         .current_dir(origin.path())
         .args([
             "env",
@@ -1219,7 +1222,7 @@ fn bare_filenames_remain_bound_when_later_steps_use_another_directory() {
             .unwrap()
             .join("receipt.json")
     );
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::command_in(later.path())
         .current_dir(later.path())
         .args(["env", "discover", "--mcp", "--state"])
         .arg(&state)

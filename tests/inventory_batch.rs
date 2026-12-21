@@ -1,10 +1,13 @@
 //! Batch inventory requests: several local review and parser actions in one all-or-nothing
 //! transaction.
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -53,7 +56,7 @@ fn send(dir: &Path, state: &Path, action: Value, flags: &[&str]) -> Output {
         serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    cli_support::command_in(dir)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state)
         .arg("--request")
@@ -287,7 +290,7 @@ fn without_updated_at(mut state: Value) -> Value {
 }
 
 fn status(state: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--state"])
         .arg(state)
         .output()
@@ -326,7 +329,7 @@ fn status(state: &Path) -> Value {
 
 #[test]
 fn inventory_schema_offers_a_batch_of_exactly_the_six_local_actions() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["--schema", "inventory"])
         .output()
         .unwrap();
@@ -749,23 +752,25 @@ fn a_mixed_batch_leaves_the_same_state_and_status_as_single_actions() {
         not_applicable(source),
         reconcile(),
     ];
-    let batched = f.state.with_file_name("batched.json");
-    fs::copy(&f.state, &batched).unwrap();
+    // Discovery checkpoints belong to the original inventory path.
+    let initial = fs::read(&f.state).unwrap();
     for action in actions.clone() {
         call(&f.dir.0, &f.state, action);
     }
-    let reply = call(&f.dir.0, &batched, batch(actions));
-    assert_eq!(reply["action"]["commit"], "committed");
     let singly = read(&f.state);
+    let single_status = status(&f.state);
     assert_eq!(
         singly["pending_inventory"][0]["resolution"]["kind"],
         "inventoried"
     );
+    fs::write(&f.state, initial).unwrap();
+    let reply = call(&f.dir.0, &f.state, batch(actions));
+    assert_eq!(reply["action"]["commit"], "committed");
     assert_eq!(
-        without_updated_at(read(&batched)),
+        without_updated_at(read(&f.state)),
         without_updated_at(singly)
     );
-    assert_eq!(status(&batched), status(&f.state));
+    assert_eq!(status(&f.state), single_status);
 }
 
 #[test]
@@ -907,7 +912,7 @@ fn brief_batch_replies_fit_under_every_notice_for_every_outcome() {
         "INVENTORY_REFRESH_DUE",
         "INVENTORY_WORK_PENDING",
     ];
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--brief", "--state"])
         .arg(&f.state)
         .output()
@@ -1191,7 +1196,7 @@ fn an_exclusion_only_batch_completes_no_work_like_the_single_action() {
 
 #[test]
 fn inventory_schema_allows_reconcile_only_as_the_last_batch_item() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["--schema", "inventory"])
         .output()
         .unwrap();

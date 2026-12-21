@@ -214,6 +214,8 @@ For every correlation kind, a tagged attempt requires the same `audit_key` in `p
 
 When a native checkpoint has a pending attempt with **no saved job ID**, use the following recovery procedure. The three offline controls on `--execute --state FILE` make no network calls. Each runs separately and refuses `--mcp`, `--credentials-file`, `--cancel`, `--resume`, `--dispatch`, `--settle-cancelled`, initialization and answers.
 
+A completed checkpoint keeps the historical `activated` status for compatibility. Check `active_pack_updated` before using an output pack. A completed run reports `completion_outcome` as `pack-activated`, `scout-only-no-change` or `all-skipped-no-change`. Other runs report `null`. A scout supplies evidence to `import-native-scout`. A census that skipped every conflict leaves its predecessor intact.
+
 1. Inspect redacted status with `--cleanup-status` (exit `0`). Output sets `redacted: true` and omits tenant identifiers, raw query text, and raw provider job or correlation IDs while reporting `cleanup_summary` (automatic vs manual pending counts, API-confirmed cleanups, definite non-starts, and operator-settled counts), `pending_attempts`, `settled_attempts`, and `next_action`.
 2. Export a protected (`0600` on Unix, max 1 MiB) local lookup record to a new path distinct from state, pack and receipt with `--write-lookup PATH` (exit `0`). The file (`format: "cqlmatic-native-lookup"`, `schema_version: 1`) records the oldest pending unknown-job attempt's `environment`, `repository`, `request_sha256`, `attempt_index`, `probe_id`, original logical `query`, `query_sha256`, `window`, `dispatched_at`, `dispatch_phase`, optional `audit_key` and `dispatched_query`, `stop_endpoint_template` (`/humio/api/v1/repositories/{repository}/queryjobs/{job_id}`), `settlement_binding`, and `instructions`; stdout emits only a redacted summary. If the pending attempt already has a saved job ID, `--write-lookup` refuses (`DISCOVERY_PHASE`) and points to `--execute --state FILE --resume`.
 3. Outside CQLmatic, use the Falcon audit route above or an equivalent provider record to identify the exact attempt. Match the initiating account, repository, dispatch window, exact dispatched query and query start and end. For a job that started, require a unique job ID and separate proof of termination. To report that no job started, obtain an explicit rejection or non-start record for this attempt. If the matching job is still running, stop it outside CQLmatic via `DELETE /humio/api/v1/repositories/{repository}/queryjobs/{job_id}`. CQLmatic never deletes an operator-guessed job ID and never imports rows from an uncertain attempt.
@@ -242,7 +244,7 @@ A valid, complete original MCP response received after the active-time budget ex
 
 Native activation can replay a complete set of accepted captures locally after the search budget expires, including after an explicit resume. This performs no new searches and renews no allowance. Missing captures still require the original remaining budget; changed activation artifacts or inventory predecessors remain blocked.
 
-You can inspect format-2 checkpoints from `0.1.0` through `0.1.17` and format-3 checkpoints from `0.1.6` through `0.1.17` as history. The original discovery plan (`bounded-discovery-v2` through `bounded-discovery-v6`), target, saved captures, activation intent, pack and receipt must still validate. Unfinished or incompatible history blocks new inventory searches. Executing or resuming any checkpoint still requires its producing executable version and plan.
+You can inspect format-2 checkpoints from `0.1.0` through `0.1.19` and format-3 checkpoints from `0.1.6` through `0.1.19` as history, in addition to checkpoints from the running release (`0.1.20`). Each original discovery plan must match its producing release (`bounded-discovery-v2` for `0.1.0` through `0.1.13`, `bounded-discovery-v3` for `0.1.14`, `bounded-discovery-v4` for `0.1.15`, `bounded-discovery-v5` for `0.1.16`, and `bounded-discovery-v6` for `0.1.17` through `0.1.20`), and its target, saved captures, activation intent, pack and receipt must still validate. Unfinished or incompatible history blocks new inventory searches. Executing or resuming any checkpoint still requires its producing executable version and plan. Activated native checkpoints from `0.1.16` (`bounded-discovery-v5`) and `0.1.17` through `0.1.20` (`bounded-discovery-v6`) validate offline for native proof adoption; retained one-shot and scout native receipts from `0.1.17` through `0.1.19` remain readable in saved inventory history after upgrade, while new one-shot or scout proof adoption requires the running release (`0.1.20`).
 
 ## Declarations and observations
 
@@ -264,6 +266,18 @@ Field namespaces remain distinct. A data field `event_simpleName` does not estab
 ```
 
 Native imports validate format, profile, identity, digest, record shapes, and references. Legacy import accepts the pinned NG-SIEM JSONL records from a directory containing `sources.jsonl`, `fields.jsonl`, `provenance.jsonl`, and optional `values.jsonl` / `annotations.jsonl`, or its `environment` child directory. An explicit environment binding is required because legacy files do not carry the native account identity.
+
+Use `--check` for a read-only preflight. It reports independent problems together, including the input file, physical line, record ID and property when available. Exit 2 means the input needs attention. Read the omitted counts on a large report. Normal import still returns one error diagnostic on failure.
+
+```sh
+cqlmatic env import --from examples/legacy-observation --environment examples/environment.json --check
+```
+
+For unknown properties, `--repair-out DIR` writes a review copy into a **new**, separate directory. It includes the normalized pack, normalized legacy files for directory input and a protected `repair-manifest.json`. Compare the copy with the originals before importing it. Duplicate keys, invalid known properties and broken references need manual correction. The command leaves the originals and active inventory untouched.
+
+To keep intentional extensions, first run `--check` and review every reported unknown path. Repeat with `--unknown-properties preserve` and one `--unknown-property PATH` per exact path, such as `--unknown-property fields/extension`. Use `--check` to simulate preservation, then replace `--check` with `--repair-out DIR` to write the copy and `preservation-receipt.json`. Extra or missing approvals are rejected. The receipt keeps original values outside the evidence pack. A field extension cannot establish event membership or observation.
+
+Both receipts contain sensitive originals. To recover a file, write its decoded `original_files[].bytes` string as UTF-8 without adding a newline, then compare its SHA-256 with the saved `sha256`. Restore into a new location. The input, serialized pack and receipt each have a 64 MiB limit. Split large inputs before retrying.
 
 Choose an output path separate from the native input, environment file, and every legacy corpus component. Import refuses an output path that resolves to an input or to a reserved legacy component path, including optional components that do not yet exist. Use `--replace` to replace a separate existing output. Imported declared-only or historical records do not become observed evidence.
 

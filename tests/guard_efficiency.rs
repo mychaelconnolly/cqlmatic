@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app::{self, GroundingEvidence},
     contracts::{CheckRequest, Context, EnvironmentId, Outcome},
@@ -11,7 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -47,8 +50,7 @@ impl Temp {
     }
 
     fn run_hook(&self, state: &Path, payload: &Value) -> std::process::Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let mut child = cli_support::command_in(&self.0)
             .args([
                 "env",
                 "capture",
@@ -87,8 +89,7 @@ impl Temp {
             json!({"schema_version": 1, "action": action}).to_string(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(state)
             .arg("--request")
@@ -103,8 +104,7 @@ impl Temp {
     }
 
     fn next_probe(&self, state: &Path) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--next-probe", "--state"])
             .arg(state)
             .output()
@@ -686,7 +686,23 @@ fn guard_is_read_only_and_handles_fallback_probe_exemption_and_wrong_view() {
     );
     assert_eq!(before_entries(), initial_entries);
 
-    // 4. Malformed pack -> fallback to packless check (blocks syntax/static issues, does not crash, zero writes).
+    // 4. Malformed pack -> fallback to static checks while explicitly reporting lost map coverage (zero writes).
+    let assert_lost_map_notice = |output: &std::process::Output, label: &str| {
+        let parsed: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{label}: expected lost-map additionalContext JSON ({e})"));
+        let hook_out = parsed["hookSpecificOutput"].as_object().unwrap();
+        assert_eq!(
+            hook_out.keys().collect::<Vec<_>>(),
+            ["additionalContext", "hookEventName"],
+            "{label}: must not emit permissionDecision: {parsed}"
+        );
+        assert_eq!(hook_out["hookEventName"], "PreToolUse");
+        let ctx = hook_out["additionalContext"].as_str().unwrap();
+        assert!(
+            ctx.contains("inventory map") && ctx.contains("static"),
+            "{label}: {ctx}"
+        );
+    };
     let saved_pack_bytes = fs::read(&pack_path).unwrap();
     fs::write(&pack_path, b"{not valid json").unwrap();
     let fallback_unmapped = dir.run_hook(
@@ -696,11 +712,7 @@ fn guard_is_read_only_and_handles_fallback_probe_exemption_and_wrong_view() {
             VIEW,
         ),
     );
-    assert!(
-        fallback_unmapped.stdout.is_empty(),
-        "malformed pack should fall back to packless check: {}",
-        String::from_utf8_lossy(&fallback_unmapped.stdout)
-    );
+    assert_lost_map_notice(&fallback_unmapped, "malformed pack");
     let fallback_static_block = dir.run_hook(
         &state_path,
         &pretool_payload("#type=synth_type_000 | sort(@timestamp) | head(10)", VIEW),
@@ -718,7 +730,7 @@ fn guard_is_read_only_and_handles_fallback_probe_exemption_and_wrong_view() {
     );
     assert_eq!(before_entries(), initial_entries);
 
-    // 5. Swapped pack (valid JSON and valid digest, but different digest from state reference) -> fallback.
+    // 5. Swapped pack (valid JSON and valid digest, but different digest from state reference) -> static check + lost-map notice.
     let swapped = synthetic_pack(8, 160, 1);
     assert_ne!(swapped.content_digest, pack.content_digest);
     fs::write(&pack_path, serde_json::to_vec(&swapped).unwrap()).unwrap();
@@ -729,13 +741,9 @@ fn guard_is_read_only_and_handles_fallback_probe_exemption_and_wrong_view() {
             VIEW,
         ),
     );
-    assert!(
-        swapped_check.stdout.is_empty(),
-        "swapped pack digest should fall back to packless check: {}",
-        String::from_utf8_lossy(&swapped_check.stdout)
-    );
+    assert_lost_map_notice(&swapped_check, "swapped pack digest");
 
-    // 6. Missing pack -> fallback.
+    // 6. Missing pack -> static check + lost-map notice.
     fs::remove_file(&pack_path).unwrap();
     let missing_check = dir.run_hook(
         &state_path,
@@ -744,7 +752,7 @@ fn guard_is_read_only_and_handles_fallback_probe_exemption_and_wrong_view() {
             VIEW,
         ),
     );
-    assert!(missing_check.stdout.is_empty());
+    assert_lost_map_notice(&missing_check, "missing pack");
 
     // Restore valid pack, then confirm discovery probe exemption still works with both valid and corrupted pack.
     fs::write(&pack_path, &saved_pack_bytes).unwrap();

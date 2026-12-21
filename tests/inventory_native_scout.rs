@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::Diagnostic,
     discovery::{self, DiscoverRequest},
@@ -9,7 +12,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -41,7 +43,7 @@ impl Temp {
             serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
         )
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.0.join("inventory/state.json"))
             .arg("--request")
@@ -51,7 +53,7 @@ impl Temp {
     }
 
     fn status(&self) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::command_in(&self.0)
             .args(["status", "--json", "--state"])
             .arg(self.0.join("inventory/state.json"))
             .output()
@@ -720,4 +722,216 @@ fn a_bound_one_shot_native_scout_retains_api_provenance_and_rejects_delegated_cl
     assert_eq!((backend.started, backend.stopped), (1, 1));
     report.captures[0].receipt.cleanup = "delegated".into();
     assert!(VerifiedNativeScout::verify(&serde_json::to_vec(&report).unwrap()).is_err());
+}
+
+#[test]
+fn native_scout_cleanup_status_and_reopen_report_no_change_and_import_native_scout() {
+    let dir = Temp::new();
+    let request = scout_request();
+    let environment = serde_json::to_value(&request.environment).unwrap();
+    let checkpoint = native_checkpoint(&dir, request, census_rows(3));
+    let pack_path = checkpoint.parent().unwrap().join("pack.json");
+    assert!(!pack_path.exists());
+    let saved_bytes = fs::read(&checkpoint).unwrap();
+    let saved_json: Value = serde_json::from_slice(&saved_bytes).unwrap();
+    assert_eq!(saved_json["status"], "activated");
+    assert!(saved_json.get("no_change").is_some());
+    assert!(saved_json.get("activation").is_none());
+    assert!(saved_json.get("pack_sha256").is_none());
+
+    let lib_status = mcp::native_cleanup_status(&checkpoint).unwrap();
+    let cli_out = cli_support::command_in(&dir.0)
+        .args(["env", "discover", "--execute", "--state"])
+        .arg(&checkpoint)
+        .arg("--cleanup-status")
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(0), "{cli_out:?}");
+    assert!(cli_out.stderr.is_empty());
+    let cli_status: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_status["status"], "activated");
+    assert_eq!(cli_status["completion_outcome"], "scout-only-no-change");
+    assert_eq!(cli_status["active_pack_updated"], false);
+    assert_eq!(cli_status["redacted"], true);
+    assert_eq!(cli_status["cleanup_summary"]["pending_total"], 0);
+    assert_eq!(cli_status["status"], lib_status["status"]);
+    assert_eq!(
+        cli_status["completion_outcome"],
+        lib_status["completion_outcome"]
+    );
+    assert_eq!(
+        cli_status["active_pack_updated"],
+        lib_status["active_pack_updated"]
+    );
+    assert_eq!(cli_status["next_action"], lib_status["next_action"]);
+    let next_action = cli_status["next_action"].as_str().unwrap();
+    assert!(next_action.contains("import-native-scout"), "{next_action}");
+    assert!(
+        next_action.contains("no active pack change"),
+        "{next_action}"
+    );
+    assert!(
+        !next_action.contains("activated its output pack"),
+        "{next_action}"
+    );
+    assert!(!next_action.contains("--resume"), "{next_action}");
+
+    // Reopening the completed scout checkpoint via CLI without credentials reports no-change,
+    // leaves bytes intact, and creates no pack.
+    for extra in [&[][..], &["--resume"][..]] {
+        let reopen_out = cli_support::command_in(&dir.0)
+            .args(["env", "discover", "--execute", "--state"])
+            .arg(&checkpoint)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(
+            reopen_out.status.code(),
+            Some(0),
+            "{extra:?}: {reopen_out:?}"
+        );
+        assert!(reopen_out.stderr.is_empty());
+        let reopen_json: Value = serde_json::from_slice(&reopen_out.stdout).unwrap();
+        assert_eq!(reopen_json["status"], "no-change");
+        assert_eq!(reopen_json["active_pack_updated"], false);
+        assert_eq!(reopen_json["probes"], json!([]));
+        assert_eq!(reopen_json["diagnostics"], json!([]));
+    }
+    assert!(!pack_path.exists());
+    assert_eq!(fs::read(&checkpoint).unwrap(), saved_bytes);
+
+    // Proof binding remains intact for import-native-scout after inspections and reopens.
+    dir.action(json!({
+        "kind": "confirm-target",
+        "environment": environment,
+        "scope": "full-environment",
+        "context": "Synthetic inventory",
+        "expected_sources": []
+    }));
+    let imported = dir.action(json!({"kind": "import-native-scout", "proof_file": checkpoint}));
+    assert_eq!(imported["status"]["scouting"], "done");
+    assert_eq!(imported["status"]["sources"].as_array().unwrap().len(), 3);
+
+    // Earlier-producer (0.1.19) scout-only checkpoint stays read-only, never claims pack
+    // activation or recommends --resume, and preserves scout-only-no-change outcome.
+    let mut old_scout: Value = serde_json::from_slice(&saved_bytes).unwrap();
+    old_scout["producer_version"] = json!("0.1.19");
+    let old_path = checkpoint.parent().unwrap().join("old-scout-state.json");
+    fs::write(&old_path, serde_json::to_vec(&old_scout).unwrap()).unwrap();
+    let old_status = mcp::native_cleanup_status(&old_path).unwrap();
+    assert_eq!(old_status["resumable_by_this_build"], false);
+    assert_eq!(old_status["status"], "activated");
+    assert_eq!(old_status["completion_outcome"], "scout-only-no-change");
+    assert_eq!(old_status["active_pack_updated"], false);
+    let old_next = old_status["next_action"].as_str().unwrap();
+    assert!(old_next.contains("0.1.19"), "{old_next}");
+    assert!(old_next.contains("read-only"), "{old_next}");
+    assert!(old_next.contains("import-native-scout"), "{old_next}");
+    assert!(
+        !old_next.contains("activated its output pack"),
+        "{old_next}"
+    );
+    assert!(!old_next.contains("--resume"), "{old_next}");
+}
+
+#[test]
+fn exhausted_scout_only_pause_never_recommends_unavailable_resume() {
+    let dir = Temp::new();
+    let state = dir.0.join("scout-exhausted.json");
+    mcp::init_resumable(
+        scout_request(),
+        &state,
+        &dir.0.join("pack.json"),
+        &dir.0.join("receipt.json"),
+        mcp::Transport::Native,
+    )
+    .unwrap();
+    let mut backend = AmbiguousStart(0);
+    assert_eq!(
+        mcp::run_native(&state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+
+    let pending_status = mcp::native_cleanup_status(&state).unwrap();
+    assert_eq!(pending_status["completion_outcome"], Value::Null);
+    assert_eq!(pending_status["active_pack_updated"], false);
+    assert_eq!(
+        pending_status["cleanup_summary"]["manual_settlement_required"],
+        1
+    );
+    let pending_action = pending_status["next_action"].as_str().unwrap();
+    assert!(
+        pending_action.contains("--write-lookup"),
+        "{pending_action}"
+    );
+    assert!(
+        pending_action.contains("--settle-native"),
+        "{pending_action}"
+    );
+    assert!(
+        !pending_action.contains("run `--resume` separately"),
+        "{pending_action}"
+    );
+    assert!(pending_action.contains("unavailable"), "{pending_action}");
+
+    let lookup_path = dir.0.join("scout-lookup.json");
+    let summary = mcp::write_native_lookup(&state, &lookup_path).unwrap();
+    let guidance = summary.instructions.join(" ");
+    assert!(
+        !guidance
+            .contains("run `cqlmatic env discover --execute --state STATE --resume` separately"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("unavailable"), "{guidance}");
+
+    let lookup: mcp::NativeLookupRecord =
+        serde_json::from_slice(&fs::read(&lookup_path).unwrap()).unwrap();
+    let b = &lookup.settlement_binding;
+    let evidence = mcp::NativeSettlementEvidence {
+        schema_version: b.schema_version,
+        request_sha256: b.request_sha256.clone(),
+        attempt_index: b.attempt_index,
+        probe_id: b.probe_id.clone(),
+        repository: b.repository.clone(),
+        query_sha256: b.query_sha256.clone(),
+        start: b.start.clone(),
+        end: b.end.clone(),
+        dispatched_at: b.dispatched_at.clone(),
+        settlement_kind: mcp::NativeSettlementKind::NotStarted,
+        provider_correlation: mcp::ProviderCorrelation {
+            kind: mcp::ProviderCorrelationKind::RequestTraceId,
+            correlation_id: "trace-scout-429".into(),
+            job_id: None,
+            observed_at: b.dispatched_at.clone(),
+            repository: b.repository.clone(),
+            query_sha256: b.query_sha256.clone(),
+            start: b.start.clone(),
+            end: b.end.clone(),
+        },
+        terminal_record: mcp::NativeTerminalRecord {
+            source: mcp::NativeTerminalSource::ProviderRejectionRecord,
+            job_id: None,
+            http_status: Some(429),
+            terminal_state: "rejected".into(),
+            recorded_at: discovery::timestamp(),
+            provider_record_sha256: cqlmatic::sha256_hex(b"scout-gateway-429"),
+            summary: "Provider rejected scout POST before job creation.".into(),
+        },
+    };
+    let evidence_path = dir.0.join("scout-settlement.json");
+    fs::write(&evidence_path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    assert_eq!(
+        mcp::settle_native(&state, &evidence_path).unwrap().status,
+        "paused"
+    );
+
+    let paused_status = mcp::native_cleanup_status(&state).unwrap();
+    assert_eq!(paused_status["status"], "paused");
+    assert_eq!(paused_status["completion_outcome"], Value::Null);
+    assert_eq!(paused_status["active_pack_updated"], false);
+    assert_eq!(paused_status["cleanup_summary"]["pending_total"], 0);
+    let paused_action = paused_status["next_action"].as_str().unwrap();
+    assert!(paused_action.contains("attempt budget"), "{paused_action}");
+    assert!(paused_action.contains("unavailable"), "{paused_action}");
+    assert!(!paused_action.contains("--resume"), "{paused_action}");
 }

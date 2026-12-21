@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -43,13 +45,11 @@ os.close(master)
 sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
-        let output = Command::new("python3")
+        let output = cli_support::binary_in("python3", &self.0)
             .args(["-c", script])
             .arg(env!("CARGO_BIN_EXE_cqlmatic"))
             .arg(self.0.join("state.json"))
             .arg(input)
-            .env("XDG_STATE_HOME", &self.0)
-            .env("LOCALAPPDATA", &self.0)
             .output()
             .unwrap();
         (
@@ -64,7 +64,7 @@ sys.exit(rc)
             serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
         )
         .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let out = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.0.join("state.json"))
             .arg("--request")
@@ -95,11 +95,10 @@ impl Drop for Terminal {
 fn key_setup_requires_a_private_terminal() {
     let terminal = Terminal::new();
     for args in [vec![], vec!["--json"], vec!["--request", "-"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let out = cli_support::command_in(&terminal.0)
             .args(["env", "inventory", "--setup-key", "--state"])
             .arg(terminal.0.join("state.json"))
             .args(&args)
-            .env("LOCALAPPDATA", &terminal.0)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -193,11 +192,10 @@ else:
                 assert client not in data and secret not in data
 "#;
     let run = || {
-        let result = Command::new("python3")
+        let result = cli_support::binary_in("python3", &terminal.0)
             .args(["-c", script])
             .arg(env!("CARGO_BIN_EXE_cqlmatic"))
             .arg(&terminal.0)
-            .env("LOCALAPPDATA", &terminal.0)
             .output()
             .unwrap();
         assert!(

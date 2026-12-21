@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     census_conflicts::{
         CENSUS_NO_CHANGE, NO_CHANGE_STATUS, SOURCE_CONFLICT_SKIPPED, SelectorRestrictions,
@@ -18,7 +21,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -203,6 +205,165 @@ fn adopt_run(
         active,
     )
     .unwrap()
+}
+
+#[test]
+fn duplicate_retained_measurements_use_the_same_canonical_winner_in_both_orders() {
+    let source = scope("wide", None);
+    let sid = discovery::source_id(&source);
+    let old_window = "2026-01-01T00:00:00Z/2026-01-02T00:00:00Z";
+    let window = "2026-01-02T00:00:00Z/2026-01-03T00:00:00Z";
+    let retrieved = "2026-01-03T00:01:00Z";
+    let record = source_record(
+        &sid,
+        "wide",
+        None,
+        None,
+        None,
+        "observed-only",
+        true,
+        window,
+        "prov:new",
+    );
+    let newer = field_record(
+        "env:field:new",
+        &sid,
+        "dataset",
+        true,
+        false,
+        Some(0.0),
+        window,
+        "prov:new",
+        None,
+    );
+    let older = field_record(
+        "env:field:old",
+        &sid,
+        "#dataset",
+        true,
+        true,
+        Some(0.5),
+        old_window,
+        "prov:old",
+        None,
+    );
+    let provenance = vec![
+        prov("prov:new", "observed-only", retrieved, window),
+        prov(
+            "prov:old",
+            "observed-only",
+            "2026-01-02T00:01:00Z",
+            old_window,
+        ),
+    ];
+    let fresh = Pack::new(
+        env_id(),
+        retrieved.into(),
+        PackData {
+            sources: vec![record.clone()],
+            fields: vec![newer.clone()],
+            provenance: provenance.clone(),
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+    let request = make_request(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        DiscoveryDepth::Full,
+        vec![source],
+        vec![],
+    );
+    for fields in [
+        vec![newer.clone(), older.clone()],
+        vec![older.clone(), newer.clone()],
+    ] {
+        let active = Pack::new(
+            env_id(),
+            retrieved.into(),
+            PackData {
+                sources: vec![record.clone()],
+                fields,
+                provenance: provenance.clone(),
+                ..PackData::default()
+            },
+        )
+        .unwrap();
+        let run = adopt_run(
+            &request,
+            &make_report(vec![], vec![], "complete"),
+            &fresh,
+            &active,
+        );
+        assert_eq!(
+            run.sources[&sid].fields,
+            BTreeSet::from(["#dataset".into()])
+        );
+    }
+    let mut tied = newer.clone();
+    tied["id"] = json!("env:field:tied");
+    tied["path"] = json!("#dataset");
+    tied["coverage"]["observed"] = json!(true);
+    tied["coverage"]["rate"] = json!(0.5);
+    for fields in [vec![newer.clone(), tied.clone()], vec![tied, newer.clone()]] {
+        let active = Pack::new(
+            env_id(),
+            retrieved.into(),
+            PackData {
+                sources: vec![record.clone()],
+                fields,
+                provenance: provenance.clone(),
+                ..PackData::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            adopt_run(
+                &request,
+                &make_report(vec![], vec![], "complete"),
+                &fresh,
+                &active
+            )
+            .sources[&sid]
+                .fields
+                .is_empty()
+        );
+    }
+    let active = Pack::new(
+        env_id(),
+        retrieved.into(),
+        PackData {
+            sources: vec![record.clone()],
+            fields: vec![older.clone()],
+            provenance: provenance.clone(),
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+    for fields in [vec![older.clone(), newer.clone()], vec![newer, older]] {
+        let duplicate_fresh = Pack::new(
+            env_id(),
+            retrieved.into(),
+            PackData {
+                sources: vec![record.clone()],
+                fields,
+                provenance: provenance.clone(),
+                ..PackData::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            adopt_run(
+                &request,
+                &make_report(vec![], vec![], "complete"),
+                &duplicate_fresh,
+                &active
+            )
+            .sources[&sid]
+                .fields
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -1368,9 +1529,7 @@ fn run_inventory_action(home: &Path, state: &Path, action: Value) -> Value {
         serde_json::to_vec(&json!({ "schema_version": 1, "action": action })).unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", home)
-        .env("USERPROFILE", home)
+    let output = cli_support::command_in(home)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state)
         .arg("--request")

@@ -185,8 +185,11 @@ if "%~1"=="--version" (
         $start.RedirectStandardInput = $true
         foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
         $start.Environment['PATH'] = $fakeClients
-        foreach ($key in @('HOME', 'USERPROFILE', 'CODEX_HOME', 'APPDATA', 'LOCALAPPDATA')) {
+        foreach ($key in @('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME')) {
             $start.Environment[$key] = Join-Path $scratch ('isolated-' + $key.ToLowerInvariant())
+        }
+        foreach ($key in @('FALCON_CLIENT_ID', 'FALCON_CLIENT_SECRET', 'FALCON_MEMBER_CID', 'FALCON_BASE_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'VSCODE_PORTABLE')) {
+            $null = $start.Environment.Remove($key)
         }
         $process = [Diagnostics.Process]::Start($start)
         $process.StandardInput.Close()
@@ -200,7 +203,7 @@ if "%~1"=="--version" (
         $null = $stderr.GetAwaiter().GetResult()
         return $stdout.GetAwaiter().GetResult()
     }
-    if ((Invoke-Cli @('--version')).Trim() -ne 'cqlmatic 0.1.19') { throw 'Unexpected CLI version.' }
+    if ((Invoke-Cli @('--version')).Trim() -ne 'cqlmatic 0.1.20') { throw 'Unexpected CLI version.' }
     $generated = Invoke-Cli @('generate', '--request', 'examples/generate.request.json', '--json') | ConvertFrom-Json
     if ($generated.outcome -ne 'ready') { throw 'Synthetic generation was not ready.' }
     foreach ($schema in @('generate', 'check', 'pack', 'discovery', 'result', 'assess', 'setup', 'inventory', 'status')) {

@@ -6,7 +6,9 @@ use crate::{
     environment::{self, Pack, ParserContract, RecordKind},
     mcp, sha256_hex,
 };
-pub use native::{NativeCoverage, NativeMeasurementStatus, NativeRun};
+pub use native::{
+    NativeAdoption, NativeCoverage, NativeFieldAdoption, NativeMeasurementStatus, NativeRun,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,8 +20,9 @@ pub use native_scout::{NativeScoutProof, NativeScoutProvenance, VerifiedNativeSc
 mod field_coverage;
 pub use field_coverage::{
     FIELD_COVERAGE_OVERLAP_NOTE, FieldCoverageCounts, FieldListingStatus, InventoryFieldCoverage,
-    ResidualSourceFields, SourceFieldCoverage, canonical_field_name, render_overall_field_coverage,
-    render_source_field_coverage, residual_listed_only_fields, residual_unmeasured_fields,
+    ResidualEvidence, ResidualFieldEvidence, ResidualSourceFields, SourceFieldCoverage,
+    canonical_field_name, render_overall_field_coverage, render_source_field_coverage,
+    residual_listed_only_fields, residual_unmeasured_fields,
 };
 mod parsers;
 pub use parsers::{
@@ -197,6 +200,18 @@ pub enum InventoryAction {
         max_queries: u32,
         #[cfg_attr(test, schemars(range(min = 1, max = 3600)))]
         max_seconds: u64,
+        /// Deliberately retry fields blocked for the same retained evidence and interval.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
+    /// Inspect a bounded page of verified native proof adoption without searching.
+    InspectNativeProof {
+        proof_file: String,
+        #[serde(default)]
+        offset: usize,
+        #[cfg_attr(test, schemars(range(min = 1, max = 100)))]
+        #[serde(default = "default_native_proof_limit")]
+        limit: usize,
     },
     ConfirmTarget {
         environment: EnvironmentId,
@@ -370,6 +385,9 @@ pub enum InventoryAction {
     },
     ImportPack {
         pack_file: String,
+        /// Approve suspicious literals in the exact resulting pack after reviewing the diagnostic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_selector_digest: Option<String>,
         /// Activated native checkpoint or a bound one-shot receipt matching this pack.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native_proof_file: Option<String>,
@@ -391,6 +409,10 @@ pub enum InventoryAction {
         #[cfg_attr(test, schemars(length(min = 1, max = 32), transform = reconcile_last))]
         actions: Vec<BatchAction>,
     },
+}
+
+fn default_native_proof_limit() -> usize {
+    50
 }
 
 pub const MAX_BATCH_ACTIONS: usize = 32;
@@ -919,7 +941,7 @@ pub struct QueryObservation {
     pub fields: Vec<FieldObservation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UnverifiedFieldLead {
@@ -1616,6 +1638,8 @@ pub enum RetainedRun {
     Unreadable(usize),
     /// Its checkpoint was written by a different release, which alone can settle it.
     ProducerMismatch(usize),
+    /// Its checkpoint belongs to a different inventory, so this inventory cannot change it.
+    OwnerMismatch(usize),
 }
 
 /// Expected sources whose work in each category is not done.
@@ -1637,12 +1661,12 @@ pub struct CensusSize {
 }
 
 impl QueryObservation {
-    fn confirms_field(&self, source_id: &str, name: &str) -> bool {
+    fn confirms_field_identity(&self, source_id: &str, req_path: &str, req_is_tag: bool) -> bool {
         self.source_id == source_id
-            && self
-                .fields
-                .iter()
-                .any(|field| field.field == name && field.positive_rows > 0)
+            && self.fields.iter().any(|field| {
+                field.positive_rows > 0
+                    && environment::measured_field_identity(&field.field) == (req_path, req_is_tag)
+            })
     }
 
     /// Orders captures of one source. A later window start outranks more pack measurements, so
@@ -2411,7 +2435,11 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
             None if discovery_recovery > 0
                 || matches!(
                     status.retained_run_blocker,
-                    Some(RetainedRun::Unreadable(_) | RetainedRun::ProducerMismatch(_))
+                    Some(
+                        RetainedRun::Unreadable(_)
+                            | RetainedRun::ProducerMismatch(_)
+                            | RetainedRun::OwnerMismatch(_)
+                    )
                 ) =>
             {
                 "recorded-discovery-recovery-required"
@@ -2586,6 +2614,473 @@ fn inventory_notice_snapshot(
         snapshot_sha256: sha256_hex(&bytes),
         count: work.len(),
     }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackFieldCoverage {
+    None,
+    Positive,
+    Negative {
+        latest_end: Option<time::OffsetDateTime>,
+    },
+}
+
+fn pack_field_identity(field: &environment::LegacyField) -> Option<(&str, bool)> {
+    match field.is_tag {
+        Some(true) => Some((environment::canonical_field_path(&field.path, true), true)),
+        Some(false) if !field.path.starts_with('#') => Some((field.path.as_str(), false)),
+        _ => None,
+    }
+}
+
+fn pack_source_field_coverage(
+    pack: &Pack,
+    candidate: &Scope,
+    req_path: &str,
+    req_is_tag: bool,
+) -> PackFieldCoverage {
+    let mut any_positive = false;
+    let mut any_negative = false;
+    let mut neg_unbounded = false;
+    let mut latest_neg_end: Option<time::OffsetDateTime> = None;
+
+    for raw_source in &pack.data.sources {
+        let Ok(source) = environment::source(raw_source) else {
+            continue;
+        };
+        let Some(selectors) = source.selectors.as_ref() else {
+            continue;
+        };
+        if selectors.repo != candidate.repo
+            || selectors.type_ != candidate.type_
+            || selectors.event_family.is_some()
+            || environment::distinct_sourcetype(selectors).is_some()
+        {
+            continue;
+        }
+        let source_obs = environment::observation(pack, &source.provenance_ids);
+        let source_stale =
+            source.inventory_status == "stale" || source_obs == environment::Observation::Stale;
+        let source_negative =
+            source_stale || source.evidence.as_ref().and_then(|e| e.observed) == Some(false);
+        let source_positive = !source_negative
+            && matches!(
+                source.inventory_status.as_str(),
+                "inventoried" | "observed-only" | "reconciled"
+            )
+            && source_obs == environment::Observation::Qualified;
+
+        let mut best_dated: Option<(
+            (
+                time::OffsetDateTime,
+                time::OffsetDateTime,
+                time::OffsetDateTime,
+            ),
+            bool,
+            time::OffsetDateTime,
+        )> = None;
+        let mut undated_positive = false;
+        let mut undated_negative = false;
+        let mut matched_any = false;
+
+        for raw_field in &pack.data.fields {
+            let Ok(field) = environment::field(raw_field) else {
+                continue;
+            };
+            if field.source_id != source.id
+                || pack_field_identity(&field) != Some((req_path, req_is_tag))
+            {
+                continue;
+            }
+            matched_any = true;
+            if let Some(measurement) = environment::field_measurement(pack, &field) {
+                let key = measurement.key();
+                let positive = source_positive && measurement.observed;
+                match best_dated {
+                    None => best_dated = Some((key, positive, measurement.end)),
+                    Some((prev_key, _, _)) if key > prev_key => {
+                        best_dated = Some((key, positive, measurement.end));
+                    }
+                    Some((prev_key, prev_pos, prev_end)) if key == prev_key => {
+                        best_dated = Some((prev_key, prev_pos && positive, prev_end));
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            let field_obs = environment::observation(pack, &field.provenance_ids);
+            let historical = field.refresh_status.as_deref() == Some("not-reobserved");
+            let field_stale = historical || field_obs == environment::Observation::Stale;
+            let field_explicit_negative =
+                field.coverage.as_ref().and_then(|c| c.observed) == Some(false);
+            let field_positive = source_positive
+                && !field_stale
+                && !field_explicit_negative
+                && field.evidence_kind == "observed"
+                && field.coverage.as_ref().and_then(|c| c.observed) == Some(true)
+                && field_obs == environment::Observation::Qualified;
+            let field_negative = field_explicit_negative
+                || field_stale
+                || (source_negative && field.evidence_kind == "observed");
+            if field_negative {
+                undated_negative = true;
+            } else if field_positive {
+                undated_positive = true;
+            }
+        }
+
+        let source_result = if let Some((_, positive, end)) = best_dated {
+            if positive {
+                PackFieldCoverage::Positive
+            } else {
+                PackFieldCoverage::Negative {
+                    latest_end: (!source_stale).then_some(end),
+                }
+            }
+        } else if matched_any {
+            if undated_negative {
+                PackFieldCoverage::Negative { latest_end: None }
+            } else if undated_positive {
+                PackFieldCoverage::Positive
+            } else {
+                PackFieldCoverage::None
+            }
+        } else if source
+            .evidence
+            .as_ref()
+            .and_then(|e| e.measured_fields.as_ref())
+            .is_some_and(|measured| {
+                measured.iter().any(|name| {
+                    environment::measured_field_identity(name) == (req_path, req_is_tag)
+                })
+            })
+        {
+            let end = environment::source_measurement(pack, &source)
+                .filter(|_| !source_stale)
+                .map(|(end, _, _)| end);
+            PackFieldCoverage::Negative { latest_end: end }
+        } else {
+            PackFieldCoverage::None
+        };
+
+        match source_result {
+            PackFieldCoverage::Positive => any_positive = true,
+            PackFieldCoverage::Negative { latest_end } => {
+                any_negative = true;
+                match latest_end {
+                    Some(end) => {
+                        latest_neg_end = Some(latest_neg_end.map_or(end, |cur| cur.max(end)));
+                    }
+                    None => neg_unbounded = true,
+                }
+            }
+            PackFieldCoverage::None => {}
+        }
+    }
+
+    if any_negative {
+        PackFieldCoverage::Negative {
+            latest_end: (!neg_unbounded).then_some(latest_neg_end).flatten(),
+        }
+    } else if any_positive {
+        PackFieldCoverage::Positive
+    } else {
+        PackFieldCoverage::None
+    }
+}
+
+/// Extracts concrete source-only hints from supported literal `#type` disjunctions and exact
+/// `#type` filter calls (`OR`, `in()`, `test()`, `match`). Pattern, negation, sourcetype, and
+/// event filters alone do not establish a new source.
+pub fn disjunctive_type_source_hints(query: &str) -> Vec<InventoryHint> {
+    use crate::language::ast::{Call, Filter, Pattern, Step, Value as AstValue};
+
+    const MAX_DISJUNCTIVE_SOURCES: usize = 64;
+
+    fn literal_type(text: &str) -> Option<String> {
+        if text.trim().is_empty()
+            || text.contains('*')
+            || crate::language::plan::checked_text(text).is_err()
+        {
+            return None;
+        }
+        Some(text.to_owned())
+    }
+
+    fn filter_mentions_repo(filter: &Filter) -> bool {
+        match filter {
+            Filter::Compare { field, .. } => field == "#repo",
+            Filter::And(items) | Filter::Or(items) => items.iter().any(filter_mentions_repo),
+            Filter::Not(inner) => filter_mentions_repo(inner),
+            Filter::Call(call) => call.args.iter().any(|arg| {
+                crate::catalog::fields(&arg.value)
+                    .iter()
+                    .any(|name| name == "#repo")
+            }),
+            Filter::Text(_) | Filter::Bool(_) => false,
+        }
+    }
+
+    fn collect_repo(filter: &Filter, repos: &mut BTreeSet<String>, uncertain: &mut bool) {
+        match filter {
+            Filter::Compare { field, op, value } if field == "#repo" => {
+                match (op.as_str(), value) {
+                    ("=", Pattern::Text(text))
+                        if !text.trim().is_empty() && !text.contains('*') =>
+                    {
+                        repos.insert(text.clone());
+                    }
+                    _ => *uncertain = true,
+                }
+            }
+            Filter::And(items) => {
+                for item in items {
+                    collect_repo(item, repos, uncertain);
+                }
+            }
+            Filter::Or(items) => {
+                if items.iter().any(filter_mentions_repo) {
+                    *uncertain = true;
+                }
+            }
+            Filter::Not(inner) => {
+                if filter_mentions_repo(inner) {
+                    *uncertain = true;
+                }
+            }
+            Filter::Call(call) => {
+                if call.args.iter().any(|arg| {
+                    crate::catalog::fields(&arg.value)
+                        .iter()
+                        .any(|name| name == "#repo")
+                }) {
+                    *uncertain = true;
+                }
+            }
+            Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => {}
+        }
+    }
+
+    fn test_expr_types(value: &AstValue) -> Option<BTreeSet<String>> {
+        let AstValue::Binary { left, op, right } = value else {
+            return None;
+        };
+        match op.as_str() {
+            "==" => match (left.as_ref(), right.as_ref()) {
+                (AstValue::Word(field), AstValue::String(text) | AstValue::Word(text))
+                | (AstValue::String(text) | AstValue::Word(text), AstValue::Word(field))
+                    if field == "#type" =>
+                {
+                    literal_type(text).map(|t| BTreeSet::from([t]))
+                }
+                _ => None,
+            },
+            "||" | "or" => {
+                let mut left_types = test_expr_types(left)?;
+                let right_types = test_expr_types(right)?;
+                left_types.extend(right_types);
+                Some(left_types)
+            }
+            "&&" | "and" => match (test_expr_types(left), test_expr_types(right)) {
+                (Some(left_types), Some(right_types)) => {
+                    let both: BTreeSet<String> =
+                        left_types.intersection(&right_types).cloned().collect();
+                    (!both.is_empty()).then_some(both)
+                }
+                (Some(types), None) | (None, Some(types)) => Some(types),
+                (None, None) => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn call_types(call: &Call) -> Option<BTreeSet<String>> {
+        let resolved = crate::catalog::resolve(call)?;
+        if !resolved.diagnostics.is_empty()
+            || resolved.function.resolved_effect(&resolved.arguments)
+                != crate::catalog::Effect::Filter
+        {
+            return None;
+        }
+        match resolved.function.name {
+            "in" => {
+                let is_type = matches!(
+                    resolved.arguments.get("field"),
+                    Some(AstValue::Word(f) | AstValue::String(f)) if f == "#type"
+                );
+                if !is_type {
+                    return None;
+                }
+                if let Some(ignore_case) = resolved.arguments.get("ignoreCase")
+                    && ignore_case.boolean() != Some(false)
+                {
+                    return None;
+                }
+                let values = match *resolved.arguments.get("values")? {
+                    AstValue::Array(items) => items.as_slice(),
+                    single => std::slice::from_ref(single),
+                };
+                if values.is_empty() {
+                    return None;
+                }
+                let mut out = BTreeSet::new();
+                for item in values {
+                    let text = match item {
+                        AstValue::String(s) | AstValue::Word(s) => literal_type(s)?,
+                        _ => return None,
+                    };
+                    out.insert(text);
+                }
+                Some(out)
+            }
+            "test" => resolved
+                .arguments
+                .get("expression")
+                .copied()
+                .and_then(test_expr_types),
+            _ => None,
+        }
+    }
+
+    fn branch_types(filter: &Filter) -> Option<BTreeSet<String>> {
+        match filter {
+            Filter::Compare {
+                field,
+                op,
+                value: Pattern::Text(text),
+            } if field == "#type" && op == "=" => literal_type(text).map(|t| BTreeSet::from([t])),
+            Filter::Or(items) if !items.is_empty() => {
+                let mut out = BTreeSet::new();
+                for item in items {
+                    out.extend(branch_types(item)?);
+                }
+                Some(out)
+            }
+            Filter::And(items) => {
+                let mut found: Option<BTreeSet<String>> = None;
+                for item in items {
+                    if let Some(next) = branch_types(item) {
+                        found = Some(match found {
+                            None => next,
+                            Some(cur) => cur.intersection(&next).cloned().collect(),
+                        });
+                    }
+                }
+                found.filter(|set| !set.is_empty())
+            }
+            Filter::Call(call) => call_types(call),
+            _ => None,
+        }
+    }
+
+    fn collect_filter_disjunctions(filter: &Filter, out: &mut BTreeSet<String>) {
+        match filter {
+            Filter::And(items) => {
+                for item in items {
+                    collect_filter_disjunctions(item, out);
+                }
+            }
+            Filter::Or(_) => {
+                if let Some(types) = branch_types(filter) {
+                    out.extend(types);
+                }
+            }
+            Filter::Call(call) => {
+                if let Some(types) = call_types(call) {
+                    out.extend(types);
+                }
+            }
+            Filter::Compare { .. } | Filter::Not(_) | Filter::Text(_) | Filter::Bool(_) => {}
+        }
+    }
+
+    fn pure_leading_filter(filter: &Filter) -> bool {
+        match filter {
+            Filter::Compare {
+                value: Pattern::Regex { pattern, .. },
+                ..
+            }
+            | Filter::Text(Pattern::Regex { pattern, .. }) => {
+                crate::language::validate::regex_captures(pattern).is_empty()
+            }
+            Filter::And(items) | Filter::Or(items) => items.iter().all(pure_leading_filter),
+            Filter::Not(inner) => pure_leading_filter(inner),
+            Filter::Call(call) => crate::app::pure_filter_call(call),
+            _ => true,
+        }
+    }
+
+    let Ok(pipeline) = crate::language::parser::parse(query) else {
+        return Vec::new();
+    };
+    let mut repos = BTreeSet::new();
+    let mut repo_uncertain = false;
+    let mut types = BTreeSet::new();
+
+    for (index, raw_step) in pipeline.steps.iter().enumerate() {
+        let step = raw_step.semantic();
+        match step.as_ref() {
+            Step::Filter(filter) if index == 0 || pure_leading_filter(filter) => {
+                collect_repo(filter, &mut repos, &mut repo_uncertain);
+                collect_filter_disjunctions(filter, &mut types);
+                if !pure_leading_filter(filter) {
+                    break;
+                }
+            }
+            Step::Call(call)
+                if crate::catalog::resolve(call).is_some_and(|r| {
+                    r.diagnostics.is_empty()
+                        && r.function.resolved_effect(&r.arguments)
+                            == crate::catalog::Effect::Filter
+                }) =>
+            {
+                if call.args.iter().any(|arg| {
+                    crate::catalog::fields(&arg.value)
+                        .iter()
+                        .any(|name| name == "#repo")
+                }) {
+                    repo_uncertain = true;
+                }
+                if let Some(found) = call_types(call) {
+                    types.extend(found);
+                }
+            }
+            Step::Match { field, arms } if field == "#type" => {
+                for (pattern, _) in arms {
+                    if let Pattern::Text(text) = pattern
+                        && let Some(kind) = literal_type(text)
+                    {
+                        types.insert(kind);
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if repo_uncertain
+        || repos.len() > 1
+        || types.is_empty()
+        || types.len() > MAX_DISJUNCTIVE_SOURCES
+    {
+        return Vec::new();
+    }
+    let repo = repos.into_iter().next();
+    types
+        .into_iter()
+        .filter_map(|kind| {
+            let source = Scope {
+                repo: repo.clone(),
+                type_: Some(kind),
+                event: None,
+            };
+            scope_ok(&source).ok().map(|()| InventoryHint {
+                source,
+                fields: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn fail(message: &str) -> Diagnostic {
@@ -3082,48 +3577,274 @@ impl InventoryState {
             })
     }
 
+    /// Whether `scope` omits `#repo` for a `#type` that this inventory already represents.
+    pub fn is_type_represented(&self, scope: &Scope) -> bool {
+        scope.repo.is_none()
+            && scope.event.is_none()
+            && scope.type_.as_deref().is_some_and(|kind| {
+                self.sources.iter().any(|s| {
+                    s.selectors.repo.is_some() && s.selectors.type_.as_deref() == Some(kind)
+                })
+            })
+    }
+
     fn existence_question_open(&self, work: &PendingInventoryWork) -> bool {
         work.new_source
             && !self.is_confirmed_source_id(&work.id)
             && !self.is_repo_represented(&work.source)
+            && !self.is_type_represented(&work.source)
+    }
+
+    /// Whether `field` at `scope` is positively covered by the active pack or qualifying
+    /// observations across all compatible candidate sources, normalizing tag identity once and
+    /// preserving negative or ambiguous cases without promoting repository evidence to a type.
+    pub fn field_hint_is_covered(
+        &self,
+        active_pack: Option<&Pack>,
+        scope: &Scope,
+        field: &str,
+    ) -> bool {
+        if scope.event.is_some() || (scope.repo.is_none() && scope.type_.is_none()) {
+            return false;
+        }
+        let (req_path, req_is_tag) = environment::measured_field_identity(field);
+        if scope.repo.is_some() && scope.type_.is_some() {
+            return self.exact_scope_field_covered(active_pack, scope, req_path, req_is_tag);
+        }
+        let mut candidates = BTreeSet::new();
+        for source in &self.sources {
+            if source.selectors.event.is_some() {
+                continue;
+            }
+            if scope
+                .repo
+                .as_ref()
+                .is_none_or(|repo| source.selectors.repo.as_ref() == Some(repo))
+                && scope
+                    .type_
+                    .as_ref()
+                    .is_none_or(|kind| source.selectors.type_.as_ref() == Some(kind))
+            {
+                candidates.insert((
+                    source.selectors.repo.clone(),
+                    source.selectors.type_.clone(),
+                ));
+            }
+        }
+        if let Some(pack) = active_pack {
+            for record in &pack.data.sources {
+                let Ok(source) = environment::source(record) else {
+                    continue;
+                };
+                let Some(selectors) = source.selectors else {
+                    continue;
+                };
+                if selectors.repo.is_none() && selectors.type_.is_none() {
+                    continue;
+                }
+                if scope
+                    .repo
+                    .as_ref()
+                    .is_none_or(|repo| selectors.repo.as_ref() == Some(repo))
+                    && scope
+                        .type_
+                        .as_ref()
+                        .is_none_or(|kind| selectors.type_.as_ref() == Some(kind))
+                {
+                    candidates.insert((selectors.repo, selectors.type_));
+                }
+            }
+        }
+        let direct_id = discovery::source_id(scope);
+        let direct_obs_starts: Vec<Option<time::OffsetDateTime>> = self
+            .query_observations
+            .iter()
+            .chain(&self.captured_observations)
+            .filter(|obs| obs.confirms_field_identity(&direct_id, req_path, req_is_tag))
+            .map(|obs| environment::parse_time(&obs.start).ok())
+            .collect();
+        if !direct_obs_starts.is_empty() {
+            let mut neg_blocked = false;
+            let mut latest_neg_end: Option<time::OffsetDateTime> = None;
+            if let Some(pack) = active_pack {
+                for (repo, type_) in &candidates {
+                    let candidate = Scope {
+                        repo: repo.clone(),
+                        type_: type_.clone(),
+                        event: None,
+                    };
+                    if let PackFieldCoverage::Negative { latest_end } =
+                        pack_source_field_coverage(pack, &candidate, req_path, req_is_tag)
+                    {
+                        match latest_end {
+                            Some(end) => {
+                                latest_neg_end =
+                                    Some(latest_neg_end.map_or(end, |cur| cur.max(end)));
+                            }
+                            None => {
+                                neg_blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !neg_blocked
+                && direct_obs_starts.iter().any(|start| {
+                    latest_neg_end.is_none_or(|end| start.is_some_and(|obs_start| obs_start >= end))
+                })
+            {
+                return true;
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.into_iter().all(|(repo, type_)| {
+            let candidate = Scope {
+                repo,
+                type_,
+                event: None,
+            };
+            self.exact_scope_field_covered(active_pack, &candidate, req_path, req_is_tag)
+        })
+    }
+
+    fn exact_scope_field_covered(
+        &self,
+        active_pack: Option<&Pack>,
+        candidate: &Scope,
+        req_path: &str,
+        req_is_tag: bool,
+    ) -> bool {
+        let pack_cov = active_pack.map_or(PackFieldCoverage::None, |pack| {
+            pack_source_field_coverage(pack, candidate, req_path, req_is_tag)
+        });
+        match pack_cov {
+            PackFieldCoverage::Positive => true,
+            PackFieldCoverage::Negative { latest_end: None } => false,
+            PackFieldCoverage::Negative {
+                latest_end: Some(end),
+            } => {
+                let source_id = discovery::source_id(candidate);
+                self.query_observations
+                    .iter()
+                    .chain(&self.captured_observations)
+                    .any(|obs| {
+                        obs.confirms_field_identity(&source_id, req_path, req_is_tag)
+                            && environment::parse_time(&obs.start).is_ok_and(|start| start >= end)
+                    })
+            }
+            PackFieldCoverage::None => {
+                let source_id = discovery::source_id(candidate);
+                self.query_observations
+                    .iter()
+                    .chain(&self.captured_observations)
+                    .any(|obs| obs.confirms_field_identity(&source_id, req_path, req_is_tag))
+            }
+        }
+    }
+
+    /// Removes unverified field leads covered by the active pack or qualifying observations.
+    pub fn prune_covered_unverified_leads(&mut self, active_pack: Option<&Pack>) -> usize {
+        let before = self.unverified_leads.len();
+        let kept: Vec<_> = self
+            .unverified_leads
+            .iter()
+            .filter(|lead| !self.field_hint_is_covered(active_pack, &lead.source, &lead.field))
+            .cloned()
+            .collect();
+        self.unverified_leads = kept;
+        before - self.unverified_leads.len()
+    }
+
+    /// Cumulative imports carry measurements forward. Only eligible probes and completed
+    /// review can resolve explicit work for a source whose fields discovery checked.
+    fn pending_fields_require_proof(&self, work: &PendingInventoryWork) -> bool {
+        work.resolution.is_none()
+            && !work.fields.is_empty()
+            && self.discovery_runs.iter().any(|run| {
+                run.status == "complete"
+                    && (run.mode != DiscoveryMode::Quick
+                        || run.quick_depth != QuickDepth::SourcesOnly)
+                    && run.source_ids.contains(&work.id)
+            })
     }
 
     /// Projects a saved pending item to its open actionable view, retiring covered existence
-    /// questions on legacy saved leads without mutating stored state during read-only assessment.
+    /// questions and covered field hints without mutating stored state during read-only assessment.
     pub fn open_pending_work(&self, work: &PendingInventoryWork) -> Option<PendingInventoryWork> {
+        self.open_pending_work_with_pack(work, None)
+    }
+
+    pub fn open_pending_work_with_pack(
+        &self,
+        work: &PendingInventoryWork,
+        active_pack: Option<&Pack>,
+    ) -> Option<PendingInventoryWork> {
         if work.resolution.is_some() {
             return None;
         }
         let new_source = self.existence_question_open(work);
-        if !new_source && work.fields.is_empty() && work.source_types.is_empty() {
+        let needs_proof = self.pending_fields_require_proof(work);
+        let fields: Vec<String> = work
+            .fields
+            .iter()
+            .filter(|field| {
+                needs_proof || !self.field_hint_is_covered(active_pack, &work.source, field)
+            })
+            .cloned()
+            .collect();
+        if !new_source && fields.is_empty() && work.source_types.is_empty() {
             return None;
         }
         let mut projected = work.clone();
         projected.new_source = new_source;
+        projected.fields = fields;
         Some(projected)
     }
 
     pub fn has_open_pending_work(&self, work: &PendingInventoryWork) -> bool {
-        work.resolution.is_none()
-            && (self.existence_question_open(work)
-                || !work.fields.is_empty()
-                || !work.source_types.is_empty())
+        self.has_open_pending_work_with_pack(work, None)
+    }
+
+    pub fn has_open_pending_work_with_pack(
+        &self,
+        work: &PendingInventoryWork,
+        active_pack: Option<&Pack>,
+    ) -> bool {
+        self.open_pending_work_with_pack(work, active_pack)
+            .is_some()
     }
 
     pub fn inventory_notifications(&self) -> Vec<PendingInventoryWork> {
+        self.inventory_notifications_with_pack(None)
+    }
+
+    pub fn inventory_notifications_with_pack(
+        &self,
+        active_pack: Option<&Pack>,
+    ) -> Vec<PendingInventoryWork> {
         self.pending_inventory
             .iter()
-            .filter_map(|w| self.open_pending_work(w))
+            .filter_map(|w| self.open_pending_work_with_pack(w, active_pack))
             .filter(|w| w.notified_revision < w.revision)
             .collect()
     }
 
     pub fn notification_snapshot(&self) -> Result<Option<InventoryNoticeSnapshot>, Diagnostic> {
+        self.notification_snapshot_with_pack(None)
+    }
+
+    pub fn notification_snapshot_with_pack(
+        &self,
+        active_pack: Option<&Pack>,
+    ) -> Result<Option<InventoryNoticeSnapshot>, Diagnostic> {
         self.validate()?;
         let open: Vec<_> = self
             .pending_inventory
             .iter()
-            .filter_map(|w| self.open_pending_work(w))
+            .filter_map(|w| self.open_pending_work_with_pack(w, active_pack))
             .collect();
         inventory_notice_snapshot(
             self.target.as_ref().map(|target| &target.environment),
@@ -3136,21 +3857,30 @@ impl InventoryState {
         snapshot_sha256: &str,
         defer: bool,
     ) -> Result<InventoryNoticeSnapshot, Diagnostic> {
+        self.acknowledge_inventory_notice_with_pack(snapshot_sha256, defer, None)
+    }
+
+    pub fn acknowledge_inventory_notice_with_pack(
+        &mut self,
+        snapshot_sha256: &str,
+        defer: bool,
+        active_pack: Option<&Pack>,
+    ) -> Result<InventoryNoticeSnapshot, Diagnostic> {
         let snapshot = self
-            .notification_snapshot()?
+            .notification_snapshot_with_pack(active_pack)?
             .filter(|snapshot| snapshot.snapshot_sha256 == snapshot_sha256)
             .ok_or_else(|| {
                 fail("Inventory notice changed or is empty; inspect the selected state's current notice before acknowledging.")
             })?;
         let work: Vec<_> = self
-            .inventory_notifications()
+            .inventory_notifications_with_pack(active_pack)
             .into_iter()
             .map(|work| WorkRevision {
                 id: work.id,
                 revision: work.revision,
             })
             .collect();
-        self.acknowledge_inventory_work(&work, defer)?;
+        self.acknowledge_inventory_work_with_pack(&work, defer, active_pack)?;
         Ok(snapshot)
     }
 
@@ -3304,6 +4034,16 @@ impl InventoryState {
         hints: Vec<InventoryHint>,
         boundary: Option<InventoryCaptureBoundary>,
     ) -> Result<usize, Diagnostic> {
+        self.record_inventory_hints_with_boundary_and_pack(environment, hints, boundary, None)
+    }
+
+    pub fn record_inventory_hints_with_boundary_and_pack(
+        &mut self,
+        environment: &EnvironmentId,
+        hints: Vec<InventoryHint>,
+        boundary: Option<InventoryCaptureBoundary>,
+        active_pack: Option<&Pack>,
+    ) -> Result<usize, Diagnostic> {
         if self
             .target
             .as_ref()
@@ -3335,10 +4075,16 @@ impl InventoryState {
                 crate::language::plan::checked_field(field)?;
             }
             let new_source = !candidate.sources.iter().any(|s| s.selectors == hint.source)
-                && !candidate.is_repo_represented(&hint.source);
+                && !candidate.is_repo_represented(&hint.source)
+                && !candidate.is_type_represented(&hint.source);
             let id = discovery::source_id(&hint.source);
-            let queued =
-                candidate.queue_inventory_work(hint.source, hint.fields, vec![], new_source)?;
+            let queued = candidate.queue_inventory_work_with_pack(
+                hint.source,
+                hint.fields,
+                vec![],
+                new_source,
+                active_pack,
+            )?;
             if queued {
                 let boundary = boundary.as_ref().filter(|_| {
                     candidate
@@ -3367,6 +4113,17 @@ impl InventoryState {
         source_types: Vec<String>,
         new_source: bool,
     ) -> Result<bool, Diagnostic> {
+        self.queue_inventory_work_with_pack(source, fields, source_types, new_source, None)
+    }
+
+    fn queue_inventory_work_with_pack(
+        &mut self,
+        source: Scope,
+        fields: Vec<String>,
+        source_types: Vec<String>,
+        new_source: bool,
+        active_pack: Option<&Pack>,
+    ) -> Result<bool, Diagnostic> {
         if !new_source && fields.is_empty() && source_types.is_empty() {
             return Ok(false);
         }
@@ -3377,6 +4134,19 @@ impl InventoryState {
                 .iter()
                 .find(|w| w.id == id)
                 .is_some_and(|w| w.new_source && !self.existence_question_open(w));
+        let stale_covered_fields: BTreeSet<String> = self
+            .pending_inventory
+            .iter()
+            .find(|w| w.id == id)
+            .filter(|w| !self.pending_fields_require_proof(w))
+            .map(|w| {
+                w.fields
+                    .iter()
+                    .filter(|f| self.field_hint_is_covered(active_pack, &w.source, f))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let work = if let Some(index) = self.pending_inventory.iter().position(|w| w.id == id) {
             &mut self.pending_inventory[index]
         } else {
@@ -3421,6 +4191,9 @@ impl InventoryState {
             if clear_stale_new_source {
                 work.new_source = false;
             }
+            if !stale_covered_fields.is_empty() {
+                work.fields.retain(|f| !stale_covered_fields.contains(f));
+            }
             work.revision = work
                 .revision
                 .checked_add(1)
@@ -3439,6 +4212,15 @@ impl InventoryState {
         work: &[WorkRevision],
         defer: bool,
     ) -> Result<(), Diagnostic> {
+        self.acknowledge_inventory_work_with_pack(work, defer, None)
+    }
+
+    pub fn acknowledge_inventory_work_with_pack(
+        &mut self,
+        work: &[WorkRevision],
+        defer: bool,
+        active_pack: Option<&Pack>,
+    ) -> Result<(), Diagnostic> {
         let mut candidate = self.clone();
         for revision in work {
             let index = candidate
@@ -3447,7 +4229,7 @@ impl InventoryState {
                 .position(|w| {
                     w.id == revision.id
                         && w.revision == revision.revision
-                        && candidate.has_open_pending_work(w)
+                        && candidate.has_open_pending_work_with_pack(w, active_pack)
                 })
                 .ok_or_else(|| {
                     fail("Inventory work changed; inspect its current revision before acknowledging.")
@@ -3467,10 +4249,20 @@ impl InventoryState {
         reason: &str,
         reviewed_at: &str,
     ) -> Result<(), Diagnostic> {
+        self.exclude_inventory_work_with_pack(work, reason, reviewed_at, None)
+    }
+
+    pub fn exclude_inventory_work_with_pack(
+        &mut self,
+        work: &[WorkRevision],
+        reason: &str,
+        reviewed_at: &str,
+        active_pack: Option<&Pack>,
+    ) -> Result<(), Diagnostic> {
         text(reason)?;
         environment::parse_time(reviewed_at)?;
         let mut candidate = self.clone();
-        candidate.acknowledge_inventory_work(work, false)?;
+        candidate.acknowledge_inventory_work_with_pack(work, false, active_pack)?;
         for revision in work {
             let entry = candidate
                 .pending_inventory
@@ -5104,22 +5896,20 @@ impl InventoryState {
         &mut self,
         leads: Vec<UnverifiedFieldLead>,
     ) -> Result<(), Diagnostic> {
+        self.add_unverified_leads_with_pack(leads, None)
+    }
+
+    pub fn add_unverified_leads_with_pack(
+        &mut self,
+        leads: Vec<UnverifiedFieldLead>,
+        active_pack: Option<&Pack>,
+    ) -> Result<(), Diagnostic> {
         let mut candidate = self.clone();
         for lead in leads {
-            let source_id = discovery::source_id(&lead.source);
-            if self
-                .query_observations
-                .iter()
-                .chain(&self.captured_observations)
-                .any(|observation| observation.confirms_field(&source_id, &lead.field))
-            {
+            if candidate.field_hint_is_covered(active_pack, &lead.source, &lead.field) {
                 continue;
             }
-            if !candidate
-                .unverified_leads
-                .iter()
-                .any(|p| p.source == lead.source && p.field == lead.field)
-            {
+            if !candidate.unverified_leads.contains(&lead) {
                 candidate.unverified_leads.push(lead);
             }
         }
@@ -5174,6 +5964,14 @@ impl InventoryState {
         &mut self,
         observation: QueryObservation,
     ) -> Result<(), Diagnostic> {
+        self.record_query_observation_with_pack(observation, None)
+    }
+
+    pub fn record_query_observation_with_pack(
+        &mut self,
+        observation: QueryObservation,
+        active_pack: Option<&Pack>,
+    ) -> Result<(), Diagnostic> {
         let mut candidate = self.clone();
         let captured = observation.caller_assertion == QueryResultAssertion::ClientHookCapture;
         let ledger = if captured {
@@ -5189,13 +5987,11 @@ impl InventoryState {
             }
             return Ok(());
         }
-        candidate.unverified_leads.retain(|lead| {
-            !observation.confirms_field(&discovery::source_id(&lead.source), &lead.field)
-        });
         ledger.push(observation);
         if captured {
             candidate.drop_covered_captures()?;
         }
+        candidate.prune_covered_unverified_leads(active_pack);
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -6413,9 +7209,14 @@ fn assess_inner(
     let (catalog_complete, parser_ids) = state.validate_inner(None)?;
     let verified_packs = verify_packs(state, packs)?;
     let indexed_packs = IndexedPacks::from_verified_map(state, &verified_packs);
+    let active_pack = state
+        .active_pack
+        .as_ref()
+        .and_then(|reference| verified_packs.get(&reference.content_digest).copied());
     assess_inner_indexed(
         state,
         &indexed_packs,
+        active_pack,
         catalog_complete,
         &parser_ids,
         include_quiet_census,
@@ -6426,6 +7227,7 @@ fn assess_inner(
 fn assess_inner_indexed(
     state: &InventoryState,
     indexed_packs: &IndexedPacks,
+    active_pack: Option<&Pack>,
     catalog_complete: bool,
     parser_ids: &BTreeSet<String>,
     include_quiet_census: bool,
@@ -6527,15 +7329,25 @@ fn assess_inner_indexed(
         && state
             .pending_inventory
             .iter()
-            .filter_map(|w| state.open_pending_work(w))
+            .filter_map(|w| state.open_pending_work_with_pack(w, active_pack))
             .all(|w| !w.new_source && w.source_types.is_empty())
         && scoped_complete
         && reconciliation == Progress::Done;
     let pending_inventory: Vec<_> = state
         .pending_inventory
         .iter()
-        .filter_map(|w| state.open_pending_work(w))
+        .filter_map(|w| state.open_pending_work_with_pack(w, active_pack))
         .collect();
+    let open_unverified_leads: Vec<_> = state
+        .unverified_leads
+        .iter()
+        .filter(|lead| !state.field_hint_is_covered(active_pack, &lead.source, &lead.field))
+        .cloned()
+        .collect();
+    let inventory_notification_count = pending_inventory
+        .iter()
+        .filter(|w| w.notified_revision < w.revision)
+        .count();
     let open =
         |is_open: fn(&SourceStatus) -> bool| expected_sources.iter().filter(|s| is_open(s)).count();
     let completion_detail = CompletionDetail {
@@ -6574,7 +7386,7 @@ fn assess_inner_indexed(
             && scoped_complete,
         discovery_mode: state.discovery_mode,
         quick_depth: state.quick_depth,
-        unverified_lead_count: state.unverified_leads.len(),
+        unverified_lead_count: open_unverified_leads.len(),
         query_observation_count: state.query_observations.len(),
         captured_observation_count: state.captured_observations.len(),
         refresh_settings: state.refresh_settings.clone(),
@@ -6617,10 +7429,10 @@ fn assess_inner_indexed(
             })
             .collect::<Result<Vec<_>, Diagnostic>>()?,
         refresh_blocked: state.refresh_blocked(),
-        inventory_notification_count: state.inventory_notifications().len(),
+        inventory_notification_count,
         settings_attention: !pending_inventory.is_empty(),
         pending_inventory,
-        unverified_leads: state.unverified_leads.clone(),
+        unverified_leads: open_unverified_leads,
         query_observations: state.query_observations.clone(),
         captured_observations: state.captured_observations.clone(),
         message: if state.discovery_mode == DiscoveryMode::Quick {
@@ -6754,6 +7566,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         Some(RetainedRun::Settle(index)) => steps.push(format!("Discovery run_index {index} must be continued or paused before another search. Use discovery-step with run_index {index} (probe in the menu) for its saved answer, or pause-discovery with run_index {index} and settle any outstanding attempt.")),
         Some(RetainedRun::Unreadable(index)) => steps.push(format!("The checkpoint of discovery run_index {index} is missing or cannot be read, so the run cannot be continued or paused. Restore that file at the state_path shown in full status, then reconcile again.")),
         Some(RetainedRun::ProducerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} was written by a different CQLmatic release, so this executable cannot continue or pause it. Preserve the inventory and checkpoint files and settle the run with its producing release before another search.")),
+        Some(RetainedRun::OwnerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} belongs to a different inventory, so this inventory cannot continue, pause or settle it. Restore the inventory at its original path, or start a fresh inventory and import a supported pack.")),
         None => {}
     }
     // A pending scout is only advised when nothing above blocks another search.
@@ -6955,6 +7768,26 @@ pub fn assess_at_verified(
     include_quiet_census: bool,
     known_evidence_digest: Option<&str>,
 ) -> Result<InventoryStatus, Diagnostic> {
+    assess_at_verified_with_active_pack(
+        state,
+        indexed_packs,
+        None,
+        validated,
+        now,
+        include_quiet_census,
+        known_evidence_digest,
+    )
+}
+
+pub fn assess_at_verified_with_active_pack(
+    state: &InventoryState,
+    indexed_packs: &IndexedPacks,
+    active_pack: Option<&Pack>,
+    validated: &mut ValidatedParsers<'_>,
+    now: &str,
+    include_quiet_census: bool,
+    known_evidence_digest: Option<&str>,
+) -> Result<InventoryStatus, Diagnostic> {
     let (catalog_complete, parser_ids) = if validated.matches(state) {
         (validated.catalog_complete, validated.catalog_ids.clone())
     } else {
@@ -6963,6 +7796,7 @@ pub fn assess_at_verified(
     let mut status = assess_inner_indexed(
         state,
         indexed_packs,
+        active_pack,
         catalog_complete,
         &parser_ids,
         include_quiet_census,

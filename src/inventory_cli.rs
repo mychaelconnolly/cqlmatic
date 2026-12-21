@@ -1,6 +1,7 @@
 //! Inventory CLI I/O. The pure inventory module never reads files or credentials.
 pub(crate) mod connections;
 mod native;
+mod residual;
 use clap::Args;
 use cqlmatic::{
     contracts::{Diagnostic, Severity},
@@ -20,6 +21,7 @@ use std::{
 
 mod native_scout;
 mod parsers;
+pub(crate) mod selectors;
 
 #[derive(Debug, Args)]
 pub struct InventoryArgs {
@@ -703,6 +705,14 @@ fn read_status(
     path: &Path,
     include_quiet_census: bool,
 ) -> Result<(InventoryState, InventoryStatus), Diagnostic> {
+    let (state, report, _) = read_status_packs(path, include_quiet_census)?;
+    Ok((state, report))
+}
+
+fn read_status_packs(
+    path: &Path,
+    include_quiet_census: bool,
+) -> Result<(InventoryState, InventoryStatus, Vec<Pack>), Diagnostic> {
     let (state, loaded) = if crate::setup_cli::private_input_exists(path)? {
         read_with_pack_reload(
             path,
@@ -719,11 +729,12 @@ fn read_status(
     };
     let report = live_status_options(
         &state,
+        path,
         &loaded,
         &discovery::timestamp(),
         include_quiet_census,
     )?;
-    Ok((state, report))
+    Ok((state, report, loaded))
 }
 
 fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
@@ -751,7 +762,15 @@ fn load_packs<T>(
 }
 
 fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
-    load_packs(state, storage::read_pack)
+    load_packs(state, |path| {
+        let mut pack = storage::read_pack(path)?;
+        if state.active_pack.as_ref().is_some_and(|active| {
+            Path::new(&active.path) == path && active.content_digest == pack.content_digest
+        }) {
+            pack.bind_selector_review(selectors::confirmed(path, &pack.content_digest));
+        }
+        Ok(pack)
+    })
 }
 
 fn protect_state(path: &Path) -> Result<(), Diagnostic> {
@@ -798,8 +817,77 @@ struct CumulativePack {
     staged_digests: BTreeMap<(String, &'static str), String>,
 }
 
+pub(crate) fn ensure_reviewed_sources(
+    pack: Option<&Pack>,
+    request: &discovery::DiscoverRequest,
+) -> Result<(), Diagnostic> {
+    let mut confirmed = BTreeSet::new();
+    if let Some(pack) = pack {
+        for row in &pack.data.sources {
+            let source = environment::source(row)?;
+            let Some(s) = &source.selectors else { continue };
+            let Some(issue) = environment::selector_issues(&source)
+                .into_iter()
+                .max_by_key(|issue| issue.invalid)
+            else {
+                continue;
+            };
+            if !request
+                .sources
+                .iter()
+                .any(|scope| s.repo == scope.repo && s.type_ == scope.type_)
+            {
+                continue;
+            }
+            if !pack.selector_reviewed(&source) || issue.invalid {
+                return Err(Diagnostic::error(
+                    if issue.invalid {
+                        "PACK_SELECTOR_INVALID"
+                    } else {
+                        "PACK_SELECTOR_REVIEW"
+                    },
+                    format!(
+                        "Review source {:?}, selectors.{} before discovery. {}",
+                        source.id, issue.property, issue.message
+                    ),
+                ));
+            }
+            confirmed.insert((s.repo.clone(), s.type_.clone()));
+        }
+    }
+    for scope in &request.sources {
+        let s = environment::Selectors {
+            repo: scope.repo.clone(),
+            type_: scope.type_.clone(),
+            ..Default::default()
+        };
+        if let Some(issue) = environment::selector_value_issues(&s).first()
+            && !confirmed.contains(&(s.repo.clone(), s.type_.clone()))
+        {
+            return Err(Diagnostic::error(
+                if issue.invalid {
+                    "PACK_SELECTOR_INVALID"
+                } else {
+                    "PACK_SELECTOR_REVIEW"
+                },
+                format!(
+                    "Review selectors.{} before discovery. {} Correct the expected source or confirm a matching literal with import-pack.",
+                    issue.property, issue.message
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cumulative_pack(state: &InventoryState) -> Result<CumulativePack, Diagnostic> {
-    let mut inputs = packs(state)?;
+    cumulative_loaded(state, packs(state)?)
+}
+
+fn cumulative_loaded(
+    state: &InventoryState,
+    mut inputs: Vec<Pack>,
+) -> Result<CumulativePack, Diagnostic> {
     inventory::assess(state, &inputs)?;
     let current = if let Some(active) = &state.active_pack {
         inputs
@@ -883,6 +971,7 @@ fn staged_predecessor_digest(pack: &Pack) -> Result<String, Diagnostic> {
 fn promote_discovery(
     state: &mut InventoryState,
     run_index: usize,
+    owner: &storage::Writer,
     completion: &mcp::VerifiedCompletion,
     now: &str,
 ) -> Result<Option<Diagnostic>, Diagnostic> {
@@ -890,6 +979,21 @@ fn promote_discovery(
         .discovery_runs
         .get(run_index)
         .expect("Only a prepared discovery run can complete");
+    let relay_check = mcp::inspect_state(Path::new(&run.state_path))
+        .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+    verify_run_reference(state, run, &relay_check)
+        .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+    let owned = mcp::inspect_inventory_owner(&relay_check, owner)
+        .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+    if mcp::is_resumable(&relay_check) && !owned {
+        return Err(discovery_run_diagnostic(
+            run_index,
+            Diagnostic::error(
+                "DISCOVERY_INVENTORY_OWNER",
+                "Discovery checkpoint does not belong to the locked inventory.",
+            ),
+        ));
+    }
     let pack = (|| {
         for (recorded, sealed) in [
             (&run.pack_path, &completion.pack_path),
@@ -927,7 +1031,8 @@ fn promote_discovery(
         }
         return Ok(None);
     }
-    let matches_predecessor = cumulative_pack(state)?.matches_predecessor(
+    let mut prior = cumulative_pack(state)?;
+    let matches_predecessor = prior.matches_predecessor(
         env!("CARGO_PKG_VERSION"),
         completion.predecessor_pack_sha256.as_deref(),
     )?;
@@ -938,6 +1043,14 @@ fn promote_discovery(
         );
         diagnostic.code = "DISCOVERY_SUPERSEDED".into();
         return Ok(Some(diagnostic));
+    }
+    if let Some(review) = selectors::carry(
+        Path::new(&run.pack_path),
+        prior.current.as_ref(),
+        &pack,
+        &BTreeSet::new(),
+    )? {
+        review.save()?;
     }
     let measurements = if run.mode == DiscoveryMode::Full {
         let (relay, report) = mcp::inspect_completed_report(Path::new(&run.state_path))?;
@@ -950,7 +1063,7 @@ fn promote_discovery(
         pruned_at: None,
         cleanup_pending: false,
         path: run.pack_path.clone(),
-        content_digest: pack.content_digest,
+        content_digest: pack.content_digest.clone(),
         input_content_digest: None,
         imported_at: now.into(),
         discovery_run: Some(run.state_path.clone()),
@@ -960,6 +1073,7 @@ fn promote_discovery(
     }
     state.active_pack = Some(reference.clone());
     state.packs.push(reference);
+    state.prune_covered_unverified_leads(Some(&pack));
     Ok(None)
 }
 
@@ -1189,11 +1303,12 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
 
 fn status_brief(
     state: &InventoryState,
+    path: &Path,
     report: &InventoryStatus,
     session_id: Option<&str>,
 ) -> Value {
     let mut brief = inventory::brief(report, session_id);
-    if let Some((index, next_action)) = status_row_limit(state) {
+    if let Some((index, next_action)) = status_row_limit(state, path) {
         brief["discovery_row_limit"] = json!({
             "run_index":index,"code":"SEARCH_ROW_LIMIT","message":ROW_LIMIT_REASON,
             "next_action":next_action
@@ -1233,18 +1348,19 @@ fn retained_row_limit(relay: &mcp::State) -> bool {
         || mcp::ended_at_row_limit(relay)
 }
 
-fn status_row_limit(state: &InventoryState) -> Option<(usize, &'static str)> {
+fn status_row_limit(state: &InventoryState, path: &Path) -> Option<(usize, &'static str)> {
     let index = state.discovery_runs.len().checked_sub(1)?;
     let run = &state.discovery_runs[index];
     if run.pruned_at.is_some() || !matches!(run.status.as_str(), "paused" | "failed") {
         return None;
     }
     let relay = inspect_selected_run_readonly(state, index).ok()?;
+    mcp::inspect_inventory_owner_path(&relay, path).ok()?;
     retained_row_limit(&relay).then(|| (index, retained_row_limit_action(&relay)))
 }
 
-fn note_status_row_limit(state: &InventoryState, report: &mut InventoryStatus) {
-    if let Some((index, next_action)) = status_row_limit(state) {
+fn note_status_row_limit(state: &InventoryState, path: &Path, report: &mut InventoryStatus) {
+    if let Some((index, next_action)) = status_row_limit(state, path) {
         report.next_actions.push(format!(
             "Discovery run {index}. {ROW_LIMIT_REASON} {next_action}"
         ));
@@ -1277,7 +1393,7 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     )?;
     let (state, mut report) = read_status(&path, !args.brief)?;
     if !args.brief {
-        note_status_row_limit(&state, &mut report);
+        note_status_row_limit(&state, &path, &mut report);
     }
     let guard_health = args
         .guard_events
@@ -1294,7 +1410,7 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
     if args.json {
         if args.brief {
-            let mut brief = status_brief(&state, &report, session_id.as_deref());
+            let mut brief = status_brief(&state, &path, &report, session_id.as_deref());
             if let Some(capture) = crate::capture_cli::feedback::status_brief_json(&capture_status)
             {
                 brief["capture"] = capture;
@@ -1367,13 +1483,13 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     if args.request.is_none() && !args.next_probe {
         let (state, mut report) = read_status(&path, !args.brief)?;
         if !args.brief {
-            note_status_row_limit(&state, &mut report);
+            note_status_row_limit(&state, &path, &mut report);
         }
         if args.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
             if args.json {
                 if args.brief {
-                    let mut brief = status_brief(&state, &report, None);
+                    let mut brief = status_brief(&state, &path, &report, None);
                     if let Some(capture) =
                         crate::capture_cli::feedback::status_brief_json(&capture_status)
                     {
@@ -1424,6 +1540,22 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     if request.schema_version != 1 {
         return Err(fail("Unsupported inventory request version."));
     }
+    if let InventoryAction::InspectNativeProof {
+        proof_file,
+        offset,
+        limit,
+    } = &request.action
+    {
+        if !args.json || args.brief {
+            return Err(fail(
+                "Use --json without --brief to inspect native proof adoption.",
+            ));
+        }
+        output(&json!({"schema_version":1,"action":native::inspect(
+            &path, Path::new(proof_file), *offset, *limit
+        )?}))?;
+        return Ok(0);
+    }
     if let InventoryAction::PrepareNativeResidual {
         source_id,
         start,
@@ -1431,6 +1563,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         max_fields,
         max_queries,
         max_seconds,
+        retry,
     } = request.action
     {
         if !args.json || args.brief {
@@ -1438,24 +1571,30 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
                 "Use --json without --brief for the complete native request.",
             ));
         }
-        let (state, status) = read_status(&path, false)?;
-        let mut follow_up = state.next_residual_discovery_request(
+        let (state, status, loaded) = read_status_packs(&path, false)?;
+        let active = cumulative_loaded(&state, loaded)?.current;
+        let (mut follow_up, residual) = residual::prepare(
+            &path,
+            &state,
             &status,
+            active.as_ref(),
+            source_id,
             start,
             end,
-            &[source_id],
             max_fields,
             max_queries,
             max_seconds,
+            retry,
         )?;
         if let Some(request) = &mut follow_up {
             // Only the requested fields are needed. Repeating a wide listing can fail
             // before the first population query.
             request.partial_listing = true;
+            ensure_reviewed_sources(active.as_ref(), request)?;
             discovery::validate_request(request)?;
             let now = discovery::timestamp();
             discovery::admit(request, None, &now)?;
-            check_retained_searches(&state, Some(request), None, &now)?;
+            check_retained_searches_for_owner(&state, Some(&path), Some(request), None, &now)?;
             if state.refresh_blocked() || state.capability_blocked() {
                 return Err(fail(
                     "Resolve outstanding inventory searches before preparing discovery.",
@@ -1463,7 +1602,8 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             }
         }
         output(&json!({"schema_version":1, "action":{
-            "request":follow_up, "executes_searches":false, "authorization_required":follow_up.is_some()
+            "request":follow_up, "executes_searches":false, "authorization_required":follow_up.is_some(),
+            "residual":residual
         }}))?;
         return Ok(0);
     }
@@ -1523,7 +1663,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     if args.json {
         if args.brief {
             let action = action_brief(&extra);
-            let mut status = status_brief(&state, &report, session_id.as_deref());
+            let mut status = status_brief(&state, &path, &report, session_id.as_deref());
             // A reconcile action carries the same next step, so the brief keeps one copy.
             if is_reconcile
                 && action.get("next_action").is_some()
@@ -1597,8 +1737,14 @@ fn sibling_blocker_action(index: usize) -> String {
     )
 }
 
-fn retained_search_blocker(state: &InventoryState, index: usize, now: &str) -> Option<String> {
-    let blocker = check_retained_searches(state, None, Some(index), now).err()?;
+fn retained_search_blocker(
+    state: &InventoryState,
+    path: &Path,
+    index: usize,
+    now: &str,
+) -> Option<String> {
+    let blocker =
+        check_retained_searches_for_owner(state, Some(path), None, Some(index), now).err()?;
     Some(
         blocker
             .pointer
@@ -1617,10 +1763,18 @@ fn inspect_next_probe_run(
     let state = load(path)?;
     let index = discovery_run_index(&state, run_index)?;
     let run = &state.discovery_runs[index];
-    let checkpoint = storage::Writer::acquire(Path::new(&run.state_path))
-        .map_err(|d| discovery_run_diagnostic(index, d))?;
-    let relay = inspect_selected_run(&state, index)?;
-    mcp::inspect_inventory_owner(&relay, owner).map_err(|d| discovery_run_diagnostic(index, d))?;
+    let relay_path = Path::new(&run.state_path);
+    if !crate::setup_cli::private_input_exists(relay_path)
+        .map_err(|d| discovery_run_diagnostic(index, d))?
+    {
+        return Err(discovery_run_failure(
+            index,
+            "Retained discovery checkpoint is missing.",
+        ));
+    }
+    let checkpoint =
+        storage::Writer::acquire(relay_path).map_err(|d| discovery_run_diagnostic(index, d))?;
+    let relay = inspect_selected_run_for_owner(&state, index, owner)?;
     let phase = match run.status.as_str() {
         "complete" | "superseded" => run.status.clone(),
         _ => relay.status.clone(),
@@ -1632,7 +1786,7 @@ fn inspect_next_probe_run(
         None
     };
     let search_blocker = (phase == "paused")
-        .then(|| retained_search_blocker(&state, index, &discovery::timestamp()))
+        .then(|| retained_search_blocker(&state, path, index, &discovery::timestamp()))
         .flatten();
     let paused_action = (phase == "paused").then(|| {
         if !mcp::has_discovery_work_after_resume(&relay) {
@@ -2429,6 +2583,118 @@ pub(crate) fn apply_and_store_capture(
     Ok(extra)
 }
 
+fn load_active_pack_for_state(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> {
+    let Some(active) = &state.active_pack else {
+        return Ok(None);
+    };
+    let pack_path = Path::new(&active.path);
+    if !crate::setup_cli::private_input_exists(pack_path)? {
+        return Err(fail(
+            "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
+        ));
+    }
+    let mut pack = storage::read_pack(pack_path)?;
+    if pack.content_digest != active.content_digest
+        || state
+            .target
+            .as_ref()
+            .is_some_and(|target| target.environment != pack.environment)
+    {
+        return Err(fail(
+            "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
+        ));
+    }
+    pack.bind_selector_review(selectors::confirmed(pack_path, &pack.content_digest));
+    Ok(Some(pack))
+}
+
+fn active_pack_from_verified<'a>(
+    state: &InventoryState,
+    packs: &'a [VerifiedPack],
+) -> Option<&'a Pack> {
+    let active = state.active_pack.as_ref()?;
+    packs
+        .iter()
+        .map(VerifiedPack::pack)
+        .find(|pack| pack.content_digest == active.content_digest)
+}
+
+/// Filters capture-time field leads against the active pack and qualifying observations and
+/// records source-only pending work without placing raw query terms in `pending_inventory`.
+pub(crate) fn record_capture_hints(
+    path: &Path,
+    environment: &cqlmatic::contracts::EnvironmentId,
+    source_hints: Vec<InventoryHint>,
+    field_leads: Vec<UnverifiedFieldLead>,
+) -> Result<(usize, usize), Diagnostic> {
+    if source_hints.is_empty() && field_leads.is_empty() {
+        return Ok((0, 0));
+    }
+    let writer = inventory_writer(path)?;
+    if !crate::setup_cli::private_input_exists(path)? {
+        return Err(fail(
+            "Confirm the exact target before recording capture hints.",
+        ));
+    }
+    let mut state = read_json::<InventoryState>(path)?;
+    if state
+        .target
+        .as_ref()
+        .is_none_or(|target| &target.environment != environment)
+    {
+        return Err(fail(
+            "Inventory hints require the exact confirmed environment.",
+        ));
+    }
+    // Under the writer lock, an exact repeat cannot add a lead or revise pending work.
+    // Only new input needs to be compared with the bound snapshot.
+    if field_leads
+        .iter()
+        .all(|lead| state.unverified_leads.contains(lead))
+        && source_hints.iter().all(|hint| {
+            hint.fields.is_empty()
+                && state
+                    .pending_inventory
+                    .iter()
+                    .any(|work| work.new_source && work.source == hint.source)
+        })
+    {
+        state.validate()?;
+        return Ok((0, 0));
+    }
+    let active_pack = load_active_pack_for_state(&state)?;
+    let (boundary, _boundary_guard) = if !source_hints.is_empty() {
+        inventory_capture_boundary(&state)
+    } else {
+        (None, None)
+    };
+    let before_leads = state.unverified_leads.len();
+    if !field_leads.is_empty() {
+        state.add_unverified_leads_with_pack(field_leads, active_pack.as_ref())?;
+    }
+    let leads_added = state.unverified_leads.len() - before_leads;
+    let new_work_revisions = if !source_hints.is_empty() {
+        state.record_inventory_hints_with_boundary_and_pack(
+            environment,
+            source_hints,
+            boundary,
+            active_pack.as_ref(),
+        )?
+    } else {
+        0
+    };
+    if leads_added == 0 && new_work_revisions == 0 {
+        return Ok((0, 0));
+    }
+    upgrade_state(&mut state);
+    state.validate()?;
+    state.updated_at = discovery::timestamp();
+    let bytes =
+        serde_json::to_vec_pretty(&state).map_err(|_| fail("Cannot serialize inventory state."))?;
+    writer.commit_bytes(&bytes, MAX_STATE_BYTES)?;
+    Ok((leads_added, new_work_revisions))
+}
+
 fn apply_and_store_with_work_budget(
     path: &Path,
     action: InventoryAction,
@@ -2497,6 +2763,14 @@ enum PruneEntry {
     Run(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PruneRole {
+    Pack,
+    Selectors,
+    Receipt,
+    Relay,
+}
+
 struct PruneUnit {
     entry: PruneEntry,
     reference: Option<usize>,
@@ -2504,16 +2778,18 @@ struct PruneUnit {
     pending: bool,
     actionable: bool,
     unowned_receipt: bool,
+    selectors_lock: bool,
     date: time::OffsetDateTime,
     bytes: u64,
 }
 
 impl PruneUnit {
     fn lock_handles(&self) -> usize {
-        match self.entry {
+        let base = match self.entry {
             PruneEntry::Import(_) => 1,
             PruneEntry::Run(_) => 3,
-        }
+        };
+        base + usize::from(self.selectors_lock)
     }
 
     fn update_markers(&self, state: &mut InventoryState, at: &str, pending: bool) {
@@ -2529,12 +2805,16 @@ impl PruneUnit {
         }
     }
 
-    fn paths(&self) -> Vec<PathBuf> {
-        let mut paths = vec![self.directory.join("pack.json")];
+    fn paths(&self) -> Vec<(PruneRole, PathBuf)> {
+        let pack = self.directory.join("pack.json");
+        let mut paths = vec![(PruneRole::Pack, pack.clone())];
+        if self.reference.is_some() {
+            paths.push((PruneRole::Selectors, pack.with_extension("selectors.json")));
+        }
         if matches!(self.entry, PruneEntry::Run(_)) {
             paths.extend([
-                self.directory.join("receipt.json"),
-                self.directory.join("relay-state.json"),
+                (PruneRole::Receipt, self.directory.join("receipt.json")),
+                (PruneRole::Relay, self.directory.join("relay-state.json")),
             ]);
         }
         paths
@@ -2877,6 +3157,45 @@ fn prune_pack(
     Ok(())
 }
 
+fn prune_selector_receipt(reference: &PackReference, path: &Path) -> Result<(), Diagnostic> {
+    let bytes = storage::read_bytes(path, 1 << 20).map_err(|error| {
+        fail(&format!(
+            "Cannot verify retained selector receipt at {}. {}",
+            path.display(),
+            error.message
+        ))
+    })?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        fail(&format!(
+            "Retained selector receipt is invalid at {}.",
+            path.display()
+        ))
+    })?;
+    let valid = value.as_object().is_some_and(|object| {
+        object.get("schema_version").and_then(Value::as_u64) == Some(1)
+            && object.get("confirmed_pack").and_then(Value::as_str)
+                == Some(reference.content_digest.as_str())
+            && object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "schema_version" | "confirmed_pack" | "selectors"
+                )
+            })
+            && object.get("selectors").is_none_or(|selectors| {
+                selectors
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+            })
+    });
+    if !valid {
+        return Err(fail(&format!(
+            "Retained selector receipt differs from its inventory reference at {}.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn detached_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(
         ".{}.cqlmatic-prune-detached",
@@ -3111,12 +3430,14 @@ impl<'a> PruneInventory<'a> {
                 pending: reference.cleanup_pending,
                 actionable: true,
                 unowned_receipt: false,
+                selectors_lock: false,
                 date: environment::parse_time(&reference.imported_at)?,
                 bytes: 0,
             };
             let artifacts = self.verify(&unit)?;
             unit.bytes = artifacts.bytes();
             unit.unowned_receipt = artifacts.unowned_receipt;
+            unit.selectors_lock = artifacts.selectors_lock;
             unit.actionable = prune_unit_actionable(&unit, &artifacts);
             units.push(unit);
         }
@@ -3191,12 +3512,14 @@ impl<'a> PruneInventory<'a> {
                 pending: run.cleanup_pending,
                 actionable: true,
                 unowned_receipt: false,
+                selectors_lock: false,
                 date,
                 bytes: 0,
             };
             let artifacts = self.verify(&unit)?;
             unit.bytes = artifacts.bytes();
             unit.unowned_receipt = artifacts.unowned_receipt;
+            unit.selectors_lock = artifacts.selectors_lock;
             unit.actionable = prune_unit_actionable(&unit, &artifacts);
             units.push(unit);
         }
@@ -3208,22 +3531,32 @@ impl<'a> PruneInventory<'a> {
             if !direct_prune_directory(&unit.directory, self.fold_case) {
                 return Err(fail("Managed snapshot directory changed during pruning."));
             }
-            let paths = unit.paths();
-            let files: Vec<_> = paths
+            let entries = unit.paths();
+            let files: Vec<_> = entries
                 .iter()
-                .map(|path| prune_artifact(path, unit.pending))
+                .map(|(role, path)| {
+                    prune_artifact(path, unit.pending).map(|(file, size)| (*role, file, size))
+                })
                 .collect::<Result<_, _>>()?;
+            let find = |role: PruneRole| {
+                files
+                    .iter()
+                    .find(|(entry_role, _, _)| *entry_role == role)
+                    .map(|(_, file, size)| (file.as_path(), *size))
+            };
+            let (pack_file, pack_bytes) = find(PruneRole::Pack).expect("prune unit has pack");
+            let selectors = find(PruneRole::Selectors);
             let mut unowned_receipt = false;
             if let PruneEntry::Run(index) = unit.entry {
-                let (relay, relay_bytes) = &files[2];
+                let (receipt_file, receipt_bytes) =
+                    find(PruneRole::Receipt).expect("run unit has receipt");
+                let (relay_file, relay_bytes) = find(PruneRole::Relay).expect("run unit has relay");
                 if relay_bytes.is_some() {
-                    let leftovers = unit
-                        .pending
-                        .then_some((files[0].0.as_path(), files[1].0.as_path()));
+                    let leftovers = unit.pending.then_some((pack_file, receipt_file));
                     let (checkpoint, eligible, reference) = inspect_prune_run(
                         self.state,
                         index,
-                        relay,
+                        relay_file,
                         leftovers,
                         &self.owner,
                         self.now,
@@ -3233,21 +3566,42 @@ impl<'a> PruneInventory<'a> {
                             "Discovery checkpoint no longer qualifies for pruning.",
                         ));
                     }
-                    unowned_receipt = checkpoint.status == "failed" && files[1].1.is_some();
-                } else if !unit.pending || files[0].1.is_some() || files[1].1.is_some() {
+                    unowned_receipt = checkpoint.status == "failed" && receipt_bytes.is_some();
+                } else if !unit.pending
+                    || pack_bytes.is_some()
+                    || selectors.is_some_and(|(_, size)| size.is_some())
+                    || receipt_bytes.is_some()
+                {
                     return Err(fail("Retained relay-state.json is missing."));
                 }
             }
             if let Some(index) = unit.reference {
-                if files[0].1.is_some() {
-                    prune_pack(self.state, &self.state.packs[index], &files[0].0)?;
+                let reference = &self.state.packs[index];
+                if pack_bytes.is_some() {
+                    prune_pack(self.state, reference, pack_file)?;
                 } else if !unit.pending {
                     return Err(fail("Retained pack.json is missing."));
                 }
+                if let Some((selectors_file, Some(_))) = selectors {
+                    prune_selector_receipt(reference, selectors_file)?;
+                }
             }
+            let selectors_lock = entries
+                .iter()
+                .find(|(role, _)| *role == PruneRole::Selectors)
+                .map(|(_, path)| {
+                    let lock_exists =
+                        crate::setup_cli::private_input_exists(&storage::writer_lock_path(path)?)?;
+                    Ok::<_, Diagnostic>(
+                        selectors.is_some_and(|(_, size)| size.is_some()) || lock_exists,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false);
             Ok(PruneArtifacts {
                 files,
                 unowned_receipt,
+                selectors_lock,
             })
         };
         verify().map_err(|error| unit.diagnostic(error))
@@ -3255,29 +3609,28 @@ impl<'a> PruneInventory<'a> {
 }
 
 struct PruneArtifacts {
-    files: Vec<(PathBuf, Option<u64>)>,
+    files: Vec<(PruneRole, PathBuf, Option<u64>)>,
     unowned_receipt: bool,
+    selectors_lock: bool,
 }
 
 impl PruneArtifacts {
-    fn removable_index(&self, index: usize) -> bool {
-        !self.unowned_receipt || index == 0
+    fn removable_role(&self, role: PruneRole) -> bool {
+        !self.unowned_receipt || matches!(role, PruneRole::Pack | PruneRole::Selectors)
     }
 
     fn bytes(&self) -> u64 {
         self.files
             .iter()
-            .enumerate()
-            .filter(|(i, _)| self.removable_index(*i))
-            .filter_map(|(_, (_, size))| *size)
+            .filter(|(role, _, _)| self.removable_role(*role))
+            .filter_map(|(_, _, size)| *size)
             .sum()
     }
 
     fn has_removable_file(&self) -> bool {
         self.files
             .iter()
-            .enumerate()
-            .any(|(i, (_, size))| self.removable_index(i) && size.is_some())
+            .any(|(role, _, size)| self.removable_role(*role) && size.is_some())
     }
 }
 
@@ -3288,8 +3641,8 @@ fn prune_unit_actionable(unit: &PruneUnit, artifacts: &PruneArtifacts) -> bool {
     if artifacts.has_removable_file() {
         return true;
     }
-    if unit.paths().iter().enumerate().any(|(i, path)| {
-        artifacts.removable_index(i)
+    if unit.paths().iter().any(|(role, path)| {
+        artifacts.removable_role(*role)
             && storage::writer_lock_path(path)
                 .ok()
                 .is_some_and(|lock| crate::setup_cli::private_input_exists(&lock).unwrap_or(false))
@@ -3363,18 +3716,26 @@ fn lock_prune_batch(
     relay_locks.sort_unstable();
     for (_, position) in relay_locks {
         let unit = &units[position];
-        let path = &unit.paths()[2];
+        let entries = unit.paths();
+        let (relay_index, (_, path)) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, (role, _))| *role == PruneRole::Relay)
+            .expect("run unit has relay");
         if !unit.pending && !crate::setup_cli::private_input_exists(path).map_err(|e| (e, false))? {
             return Err((
                 unit.diagnostic(fail("Retained relay-state.json is missing.")),
                 false,
             ));
         }
-        guards[position][2] =
+        guards[position][relay_index] =
             lock_prune_path(path).map_err(|(error, fd)| (unit.diagnostic(error), fd))?;
     }
     for (unit, guards) in units.iter().zip(&mut guards) {
-        for (path, guard) in unit.paths().iter().zip(guards).take(2) {
+        for ((role, path), guard) in unit.paths().iter().zip(guards) {
+            if *role == PruneRole::Relay {
+                continue;
+            }
             *guard = lock_prune_path(path).map_err(|(error, fd)| (unit.diagnostic(error), fd))?;
         }
     }
@@ -3445,19 +3806,15 @@ fn cleanup_prune_unit(
     guards: Vec<Option<storage::Writer>>,
     reclaimed: &mut u64,
 ) -> Result<(), Diagnostic> {
-    for (index, ((logical, (file, size)), guard)) in unit
-        .paths()
-        .into_iter()
-        .zip(artifacts.files)
-        .zip(guards)
-        .enumerate()
+    for (((role, logical), (_, file, size)), guard) in
+        unit.paths().into_iter().zip(artifacts.files).zip(guards)
     {
-        if index == 1 && artifacts.unowned_receipt {
+        if role == PruneRole::Receipt && artifacts.unowned_receipt {
             return Err(fail(
                 "An unexpected receipt.json on a failed run was preserved along with its relay-state.json.",
             ));
         }
-        if index == 2 && size.is_some() {
+        if role == PruneRole::Relay && size.is_some() {
             // The relay is the verification witness for earlier unlinks.
             storage::sync_directory(&unit.directory).map_err(|error| {
                 storage::access_error("LOCAL_IO", "could not be synced", &unit.directory, &error)
@@ -3583,7 +3940,7 @@ fn prune_inventory(
                                 .files
                                 .iter()
                                 .zip(guards)
-                                .any(|((_, size), guard)| size.is_some() && guard.is_none())
+                                .any(|((_, _, size), guard)| size.is_some() && guard.is_none())
                             {
                                 return Err(unit.diagnostic(fail(
                                     "Snapshot appeared after locking. Retry pruning.",
@@ -3600,6 +3957,9 @@ fn prune_inventory(
                 Err((error, _)) => return Err(error),
             }
         };
+        for (unit, artifacts) in units.iter_mut().zip(&verified) {
+            unit.bytes = artifacts.bytes();
+        }
         remaining_eligible =
             eligible_count.saturating_sub(units.iter().filter(|unit| !unit.pending).count());
         reclaimable = units.iter().map(|unit| unit.bytes).sum();
@@ -3659,7 +4019,7 @@ fn prune_inventory(
         "path":unit.directory, "bytes":unit.bytes, "cleanup_pending":unit.pending,
         "run_index":match unit.entry {PruneEntry::Run(index) => Some(index), PruneEntry::Import(_) => None},
     })).collect();
-    let report = live_status(&state, &packs(&state)?, &now)?;
+    let report = live_status(&state, path, &packs(&state)?, &now)?;
     let action = json!({
         "kind":"prune", "outcome":if dry_run {"preview"} else {"applied"},
         "scope":"Sibling inventory references are checked only in the same parent directory.",
@@ -3756,6 +4116,13 @@ fn apply_locked_with_capture(
         Some(state) => state,
         None => InventoryState::new(&now)?,
     };
+    let native_import = match &action {
+        InventoryAction::ImportPack {
+            native_proof_file: Some(proof),
+            ..
+        } => Some(proof.clone()),
+        _ => None,
+    };
     let selected_run = match &action {
         InventoryAction::DiscoveryStep { run_index, .. }
         | InventoryAction::DispatchDiscovery { run_index, .. }
@@ -3791,25 +4158,42 @@ fn apply_locked_with_capture(
                     if run.pruned_at.is_some() {
                         return Ok(None);
                     }
-                    storage::Writer::acquire(Path::new(&run.state_path))
+                    let relay_path = Path::new(&run.state_path);
+                    if !crate::setup_cli::private_input_exists(relay_path)
+                        .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
+                    {
+                        return Err(discovery_run_failure(
+                            index,
+                            "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
+                        ));
+                    }
+                    storage::Writer::acquire(relay_path)
                         .map(Some)
                         .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))
                 })
                 .collect::<Result<Vec<_>, _>>()?
+        } else if let Some(index) = selected_run {
+            let relay_path = Path::new(&state.discovery_runs[index].state_path);
+            if !crate::setup_cli::private_input_exists(relay_path)
+                .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
+            {
+                return Err(discovery_run_failure(
+                    index,
+                    "Retained discovery checkpoint is missing.",
+                ));
+            }
+            let mut guards: Vec<Option<storage::Writer>> =
+                (0..state.discovery_runs.len()).map(|_| None).collect();
+            guards[index] = Some(
+                storage::Writer::acquire(relay_path)
+                    .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?,
+            );
+            guards
         } else {
             vec![]
         };
         if let Some(index) = selected_run {
-            // Step and pause take their own checkpoint lock after this read-only preflight.
-            let _selected_guard = if relay_guards.is_empty() {
-                Some(
-                    storage::Writer::acquire(Path::new(&state.discovery_runs[index].state_path))
-                        .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?,
-                )
-            } else {
-                None
-            };
-            let relay = inspect_selected_run(&state, index)?;
+            let relay = inspect_selected_run_for_owner(&state, index, writer)?;
             let run = &state.discovery_runs[index];
             let phase = if matches!(run.status.as_str(), "complete" | "superseded") {
                 run.status.clone()
@@ -3892,6 +4276,7 @@ fn apply_locked_with_capture(
                 let report = if need_report {
                     Some(live_status_options(
                         &state,
+                        path,
                         &packs(&state)?,
                         &now,
                         include_quiet_census,
@@ -3919,10 +4304,36 @@ fn apply_locked_with_capture(
                 }
                 return Ok((report, reply, state));
             }
+            match &action {
+                InventoryAction::DiscoveryStep { answers, .. } => {
+                    for answer in answers {
+                        distinct_from_state(path, Path::new(&answer.result_file))?;
+                    }
+                }
+                InventoryAction::SettleCancelledDiscovery { evidence_file, .. } => {
+                    distinct_from_state(path, Path::new(evidence_file))?;
+                }
+                InventoryAction::PauseDiscovery { .. }
+                    if mcp::is_resumable(&relay)
+                        && matches!(
+                            relay.status.as_str(),
+                            "activated" | "activating" | "activation-blocked" | "failed"
+                        ) =>
+                {
+                    return Err(discovery_run_diagnostic(
+                        index,
+                        Diagnostic::error(
+                            "DISCOVERY_PHASE",
+                            "Activation or terminal failure cannot be converted into a pause.",
+                        ),
+                    ));
+                }
+                _ => {}
+            }
         }
         let mut ended_runs = Vec::new();
         let mut prior = None;
-        if !relay_guards.is_empty() {
+        if guarded_runs > 0 {
             // Validate every reference before durably associating pre-owner resumable checkpoints.
             for (index, run) in state.discovery_runs.iter().enumerate() {
                 if run.pruned_at.is_some() {
@@ -4009,8 +4420,29 @@ fn apply_locked_with_capture(
                 }));
             }
         }
+        let mut selector_review = None;
         let mut extra = if let Some(prepared) = prepared {
             prepare_discovery(path, &mut state, prepared, writer)?
+        } else if let InventoryAction::ImportPack {
+            pack_file,
+            confirm_selector_digest,
+            native_proof_file,
+            mode,
+            supersede_runs,
+        } = action
+        {
+            import_pack(
+                path,
+                writer,
+                &mut state,
+                Path::new(&pack_file),
+                confirm_selector_digest.as_deref(),
+                native_proof_file.as_deref().map(Path::new),
+                mode,
+                supersede_runs,
+                &now,
+                &mut selector_review,
+            )?
         } else {
             apply(
                 path,
@@ -4094,7 +4526,7 @@ fn apply_locked_with_capture(
                 }
             }
             if need_report || recorded.is_some() {
-                inventory::advise(&state, &mut report, retained_blocker(&state, &now));
+                inventory::advise(&state, &mut report, retained_blocker(&state, path, &now));
             }
             if let Some(recorded) = recorded {
                 let next_action = report
@@ -4130,6 +4562,16 @@ fn apply_locked_with_capture(
                 .map_err(|_| fail("Cannot serialize inventory state."))?;
             writer.commit_bytes(&bytes, MAX_STATE_BYTES)?;
         }
+        // An existing snapshot cannot gain permission through a failed import.
+        if let Some(review) = selector_review
+            && let Err(error) = review.save()
+        {
+            extra["selector_review"] = json!({"inventory_saved":true,"confirmed":false,"diagnostic":error,
+                "message":"Import saved. Selector review could not be recorded. Verify the receipt location and repeat the confirmation before using these selectors."});
+        }
+        if let Some(proof) = &native_import {
+            residual::after_import(path, &state, Path::new(proof), &mut extra);
+        }
         Ok((report, extra, state))
     })()
 }
@@ -4137,30 +4579,37 @@ fn apply_locked_with_capture(
 /// Status whose next steps account for the retained discovery runs.
 fn live_status(
     state: &InventoryState,
+    path: &Path,
     packs: &[Pack],
     now: &str,
 ) -> Result<InventoryStatus, Diagnostic> {
-    live_status_options(state, packs, now, true)
+    live_status_options(state, path, packs, now, true)
 }
 
 fn live_status_options(
     state: &InventoryState,
+    path: &Path,
     packs: &[Pack],
     now: &str,
     include_quiet_census: bool,
 ) -> Result<InventoryStatus, Diagnostic> {
     let mut report = inventory::assess_at_options(state, packs, now, include_quiet_census)?;
-    inventory::advise(state, &mut report, retained_blocker(state, now));
+    inventory::advise(state, &mut report, retained_blocker(state, path, now));
     Ok(report)
 }
 
 /// The retained discovery run that the search guard would refuse another search for.
-fn retained_blocker(state: &InventoryState, now: &str) -> Option<inventory::RetainedRun> {
+fn retained_blocker(
+    state: &InventoryState,
+    inventory_path: &Path,
+    now: &str,
+) -> Option<inventory::RetainedRun> {
     // The guard refuses a blocked capability first, without naming a run; it is advised first.
     if state.capability_blocked() {
         return None;
     }
-    let refused = check_retained_searches(state, None, None, now).err()?;
+    let refused =
+        check_retained_searches_for_owner(state, Some(inventory_path), None, None, now).err()?;
     let index: usize = refused
         .pointer
         .as_deref()?
@@ -4176,6 +4625,15 @@ fn retained_blocker(state: &InventoryState, now: &str) -> Option<inventory::Reta
         .filter(|relay| verify_run_reference(state, run, relay).is_ok());
     Some(match relay {
         None => inventory::RetainedRun::Unreadable(index),
+        Some(relay)
+            if mcp::inspect_inventory_owner_path(&relay, inventory_path)
+                .is_err_and(|diagnostic| diagnostic.code == "DISCOVERY_INVENTORY_OWNER") =>
+        {
+            inventory::RetainedRun::OwnerMismatch(index)
+        }
+        Some(relay) if mcp::inspect_inventory_owner_path(&relay, inventory_path).is_err() => {
+            inventory::RetainedRun::Unreadable(index)
+        }
         // Continuing or pausing the run needs the release that wrote its checkpoint.
         Some(relay) if mcp::require_current_producer(&relay).is_err() => {
             inventory::RetainedRun::ProducerMismatch(index)
@@ -4214,20 +4672,23 @@ fn packs_verified(state: &InventoryState) -> Result<Vec<VerifiedPack>, Diagnosti
 
 fn live_status_verified(
     state: &InventoryState,
+    path: &Path,
     indexed_packs: &IndexedPacks,
+    active_pack: Option<&Pack>,
     validated: &mut ValidatedParsers<'_>,
     now: &str,
     include_quiet_census: bool,
 ) -> Result<InventoryStatus, Diagnostic> {
-    let mut report = inventory::assess_at_verified(
+    let mut report = inventory::assess_at_verified_with_active_pack(
         state,
         indexed_packs,
+        active_pack,
         validated,
         now,
         include_quiet_census,
         None,
     )?;
-    inventory::advise(state, &mut report, retained_blocker(state, now));
+    inventory::advise(state, &mut report, retained_blocker(state, path, now));
     Ok(report)
 }
 
@@ -4466,9 +4927,12 @@ fn apply_batch_locked_with_limit(
                            diagnostic: Option<Diagnostic>|
      -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
         let indexed = IndexedPacks::build(&saved, &verified_packs)?;
+        let active_pack = active_pack_from_verified(&saved, &verified_packs);
         let report = live_status_verified(
             &saved,
+            path,
             &indexed,
+            active_pack,
             &mut saved_parsers,
             &now,
             include_quiet_census,
@@ -4499,11 +4963,13 @@ fn apply_batch_locked_with_limit(
     let settled = (|| -> Result<(InventoryStatus, Option<Vec<u8>>), Diagnostic> {
         state.validate_using_parser_cache(&mut candidate_parsers)?;
         let indexed = IndexedPacks::build(&state, &verified_packs)?;
+        let active_pack = active_pack_from_verified(&state, &verified_packs);
         let mut known_digest = None;
         let mut report = if has_pending_work {
-            let initial = inventory::assess_at_verified(
+            let initial = inventory::assess_at_verified_with_active_pack(
                 &state,
                 &indexed,
+                active_pack,
                 &mut candidate_parsers,
                 &now,
                 false,
@@ -4524,9 +4990,10 @@ fn apply_batch_locked_with_limit(
                 state.validate_using_parser_cache(&mut candidate_parsers)?;
             }
             if resolved || known_digest.is_some() || include_quiet_census {
-                inventory::assess_at_verified(
+                inventory::assess_at_verified_with_active_pack(
                     &state,
                     &indexed,
+                    active_pack,
                     &mut candidate_parsers,
                     &now,
                     include_quiet_census,
@@ -4543,16 +5010,17 @@ fn apply_batch_locked_with_limit(
                 known_digest = Some(digest);
                 state.validate_using_parser_cache(&mut candidate_parsers)?;
             }
-            inventory::assess_at_verified(
+            inventory::assess_at_verified_with_active_pack(
                 &state,
                 &indexed,
+                active_pack,
                 &mut candidate_parsers,
                 &now,
                 include_quiet_census,
                 known_digest.as_deref(),
             )?
         };
-        inventory::advise(&state, &mut report, retained_blocker(&state, &now));
+        inventory::advise(&state, &mut report, retained_blocker(&state, path, &now));
         let unchanged = if had_stored {
             !batch_state_definitely_changed(&saved, &state)
                 && state_fingerprint(&saved)? == state_fingerprint(&state)?
@@ -4793,6 +5261,21 @@ fn action_brief(action: &Value) -> Value {
     }
     if let Some(entries) = action["not_applied"].as_array() {
         let mut brief = json!({"counts":action["counts"],"not_applied_count":entries.len()});
+        if action["native_adoption"].is_object() {
+            brief["native_adoption"] = json!({
+                "requested_fields":action["native_adoption"]["requested_fields"],
+                "requested_verified_fields":action["native_adoption"]["requested_verified_fields"],
+                "requested_credited_fields":action["native_adoption"]["requested_credited_fields"],
+                "verified_fields":action["native_adoption"]["verified_fields"],
+                "credited_fields":action["native_adoption"]["credited_fields"],
+                "credited_sources":action["native_adoption"]["credited_sources"],
+                "reason_counts":action["native_adoption"]["reason_counts"],
+                "next_action":"Read import-pack without --brief or use inspect-native-proof for field dispositions; inspecting runs no search."
+            });
+        }
+        if action["residual_retry_record"].is_object() {
+            brief["residual_retry_record"] = action["residual_retry_record"].clone();
+        }
         if let Some(runs) = action["superseded_runs"].as_array() {
             brief["superseded_run_count"] = json!(runs.len());
         }
@@ -5425,7 +5908,8 @@ fn import_query_observations(
     let uncredited_fields =
         cqlmatic::app::uncredited_observation_fields(query_text, &observation.fields)?;
     let restore_audit = on_disk.is_none() && equivalent.is_none();
-    state.record_query_observation(observation.clone())?;
+    let active_pack = load_active_pack_for_state(state)?;
+    state.record_query_observation_with_pack(observation.clone(), active_pack.as_ref())?;
     if restore_audit {
         crate::setup_cli::protect_directory(&directory)?;
         let audit = ObservationAudit {
@@ -5530,11 +6014,16 @@ fn inspect_selected_run_readonly(
     .map_err(|d| discovery_run_diagnostic(index, d))
 }
 
-fn inspect_selected_run(state: &InventoryState, index: usize) -> Result<mcp::State, Diagnostic> {
+fn inspect_selected_run_for_owner(
+    state: &InventoryState,
+    index: usize,
+    owner: &storage::Writer,
+) -> Result<mcp::State, Diagnostic> {
     (|| {
         let run = &state.discovery_runs[index];
         let relay = mcp::inspect_state(Path::new(&run.state_path))?;
         verify_run_reference(state, run, &relay)?;
+        mcp::inspect_inventory_owner(&relay, owner)?;
         mcp::require_current_producer(&relay)?;
         Ok(relay)
     })()
@@ -5595,8 +6084,17 @@ fn inventory_run_evidence(
                 ));
             }
         } else {
+            let relay_path = Path::new(&run.state_path);
+            if !crate::setup_cli::private_input_exists(relay_path)
+                .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
+            {
+                return Err(discovery_run_failure(
+                    index,
+                    "Completed discovery evidence is missing.",
+                ));
+            }
             guards.push(
-                storage::Writer::acquire(Path::new(&run.state_path))
+                storage::Writer::acquire(relay_path)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?,
             );
         }
@@ -5651,6 +6149,7 @@ fn resumable_elapsed(state_path: &str) -> Result<f64, Diagnostic> {
 fn finish_discovery(
     state: &mut InventoryState,
     run_index: usize,
+    owner: &storage::Writer,
     output: &mcp::StepOutput,
     now: &str,
 ) -> Result<Option<Diagnostic>, Diagnostic> {
@@ -5658,7 +6157,7 @@ fn finish_discovery(
         let completion = output.completion.as_ref().ok_or_else(|| {
             discovery_run_failure(run_index, "Completed relay has no verified artifacts.")
         })?;
-        promote_discovery(state, run_index, completion, now)?
+        promote_discovery(state, run_index, owner, completion, now)?
     } else {
         None
     };
@@ -5705,12 +6204,16 @@ fn check_discovery_predecessor_for(
     index: usize,
     relay: &mcp::State,
 ) -> Result<(), Diagnostic> {
+    if matches!(relay.status.as_str(), "activating" | "activated") {
+        return Ok(());
+    }
+    let mut prior = cumulative_pack(state)?;
+    ensure_reviewed_sources(prior.current.as_ref(), &relay.request)?;
     if let Some(session) = &relay.session
-        && !matches!(relay.status.as_str(), "activating" | "activated")
         && let expected = session
             .verified_predecessor(&relay.pack)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
-        && !cumulative_pack(state)?.matches_predecessor(&relay.producer_version, expected)?
+        && !prior.matches_predecessor(&relay.producer_version, expected)?
     {
         return Err(discovery_run_failure(index, STALE_DISCOVERY_PREDECESSOR));
     }
@@ -5931,8 +6434,9 @@ fn preflight_prepare_discovery(
         *max_seconds,
     )?;
     discovery::check_source_count(&request)?;
-    check_retained_searches_with_prior(state, Some(&request), None, now, &mut prior)?;
+    check_retained_searches_with_prior(state, None, Some(&request), None, now, &mut prior)?;
     let prior = retained_predecessors(state, &mut prior)?.current.take();
+    ensure_reviewed_sources(prior.as_ref(), &request)?;
     discovery::admit(
         &request,
         prior.as_ref().map(|pack| pack.created_at.as_str()),
@@ -6094,7 +6598,17 @@ fn check_retained_searches(
     selected_run: Option<usize>,
     now: &str,
 ) -> Result<(), Diagnostic> {
-    check_retained_searches_with_prior(state, request, selected_run, now, &mut None)
+    check_retained_searches_with_prior(state, None, request, selected_run, now, &mut None)
+}
+
+fn check_retained_searches_for_owner(
+    state: &InventoryState,
+    owner: Option<&Path>,
+    request: Option<&discovery::DiscoverRequest>,
+    selected_run: Option<usize>,
+    now: &str,
+) -> Result<(), Diagnostic> {
+    check_retained_searches_with_prior(state, owner, request, selected_run, now, &mut None)
 }
 
 fn retained_predecessors<'a>(
@@ -6109,6 +6623,7 @@ fn retained_predecessors<'a>(
 
 fn check_retained_searches_with_prior(
     state: &InventoryState,
+    owner: Option<&Path>,
     request: Option<&discovery::DiscoverRequest>,
     selected_run: Option<usize>,
     now: &str,
@@ -6139,6 +6654,10 @@ fn check_retained_searches_with_prior(
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
         verify_run_reference(state, run, &relay)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
+        if let Some(owner) = owner {
+            mcp::inspect_inventory_owner_path(&relay, owner)
+                .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
+        }
         if selected_run == Some(index) {
             continue;
         }
@@ -6549,24 +7068,32 @@ fn apply(
             )
         }
         InventoryAction::RecordInventoryHints { environment, hints } => {
-            let changed = state.record_inventory_hints_with_boundary(
+            let active_pack = load_active_pack_for_state(state)?;
+            let changed = state.record_inventory_hints_with_boundary_and_pack(
                 &environment,
                 hints,
                 capture_boundary,
+                active_pack.as_ref(),
             )?;
             Ok(
                 json!({"new_work_revisions":changed,"evidence_kind":"unverified","executes_searches":false}),
             )
         }
         InventoryAction::AcknowledgeInventoryWork { work, defer } => {
-            state.acknowledge_inventory_work(&work, defer)?;
+            let active_pack = load_active_pack_for_state(state)?;
+            state.acknowledge_inventory_work_with_pack(&work, defer, active_pack.as_ref())?;
             Ok(json!({"deferred":defer,"executes_searches":false}))
         }
         InventoryAction::AcknowledgeInventoryNotice {
             snapshot_sha256,
             defer,
         } => {
-            let receipt = state.acknowledge_inventory_notice(&snapshot_sha256, defer)?;
+            let active_pack = load_active_pack_for_state(state)?;
+            let receipt = state.acknowledge_inventory_notice_with_pack(
+                &snapshot_sha256,
+                defer,
+                active_pack.as_ref(),
+            )?;
             Ok(json!({"acknowledged_snapshot":receipt,"deferred":defer,"executes_searches":false}))
         }
         InventoryAction::ExcludeInventoryWork {
@@ -6574,7 +7101,13 @@ fn apply(
             reason,
             reviewed_at,
         } => {
-            state.exclude_inventory_work(&work, &reason, &reviewed_at)?;
+            let active_pack = load_active_pack_for_state(state)?;
+            state.exclude_inventory_work_with_pack(
+                &work,
+                &reason,
+                &reviewed_at,
+                active_pack.as_ref(),
+            )?;
             Ok(json!({"excluded":work,"executes_searches":false}))
         }
         InventoryAction::ImportQueryObservations {
@@ -6773,7 +7306,8 @@ fn apply(
             apply_parser_fetch(state, outcome, now)
         }
         InventoryAction::InspectParserLines { .. }
-        | InventoryAction::PrepareNativeResidual { .. } => {
+        | InventoryAction::PrepareNativeResidual { .. }
+        | InventoryAction::InspectNativeProof { .. } => {
             unreachable!("handled read-only before acquiring writer lock")
         }
         InventoryAction::BindParser {
@@ -6872,6 +7406,10 @@ fn apply(
             for (_, input) in &answers {
                 distinct_from_state(path, input)?;
             }
+            let relay_guard = relay_guards
+                .get(run_index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| fail("Selected discovery lock is missing."))?;
             let relay_path = Path::new(&run.state_path);
             let checkpoint = read_json_bytes(relay_path).ok();
             let resumable = checkpoint
@@ -6879,13 +7417,15 @@ fn apply(
                 .and_then(|bytes| serde_json::from_slice::<mcp::State>(bytes).ok())
                 .is_some_and(|s| mcp::is_resumable(&s));
             let checkpoint_sha256 = checkpoint.map(|bytes| cqlmatic::sha256_hex(&bytes));
-            let result = if resumable {
-                mcp::step_resumable(relay_path, &answers)
-            } else {
-                mcp::step(relay_path, &answers)
-            };
+            let result = mcp::State::step_inventory(relay_guard, owner, &answers);
             if let Err(diagnostic) = &result
-                && diagnostic.code == "MCP_STATE_PRODUCER"
+                && matches!(
+                    diagnostic.code.as_str(),
+                    "MCP_STATE_PRODUCER"
+                        | "DISCOVERY_INVENTORY_OWNER"
+                        | "DISCOVERY_TRANSPORT"
+                        | "PACK_BUSY"
+                )
             {
                 return Err(discovery_run_diagnostic(run_index, diagnostic.clone()));
             }
@@ -6957,7 +7497,7 @@ fn apply(
                     {
                         output.status = "activating";
                     }
-                    let superseded = finish_discovery(state, run_index, &output, now)?;
+                    let superseded = finish_discovery(state, run_index, owner, &output, now)?;
                     if !stored_failure && matches!(output.status, "failed" | "activation-blocked") {
                         for diagnostic in &output.diagnostics {
                             state.failures.push(InventoryFailure {
@@ -7022,7 +7562,9 @@ fn apply(
                             let advice = if limited {
                                 Some(
                                     (relay.status == "paused")
-                                        .then(|| retained_search_blocker(state, run_index, now))
+                                        .then(|| {
+                                            retained_search_blocker(state, path, run_index, now)
+                                        })
                                         .flatten()
                                         .unwrap_or_else(|| {
                                             retained_row_limit_action(&relay).to_owned()
@@ -7125,7 +7667,11 @@ fn apply(
                 .discovery_runs
                 .get_mut(run_index)
                 .ok_or_else(|| fail("No prepared discovery to pause."))?;
-            let output = mcp::pause(Path::new(&run.state_path))
+            let relay = relay_guards
+                .get(run_index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| fail("Selected discovery lock is missing."))?;
+            let output = mcp::State::pause_inventory(relay, owner)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             run.status = output.status.into();
             run.answered = output.answered;
@@ -7145,8 +7691,13 @@ fn apply(
                 .discovery_runs
                 .get_mut(run_index)
                 .ok_or_else(|| fail("No prepared discovery to settle."))?;
-            let output = mcp::settle_cancelled(
-                Path::new(&run.state_path),
+            let relay = relay_guards
+                .get(run_index)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| fail("Selected discovery lock is missing."))?;
+            let output = mcp::State::settle_cancelled_inventory(
+                relay,
+                owner,
                 &probe_id,
                 Path::new(&evidence_file),
             )
@@ -7182,7 +7733,7 @@ fn apply(
                 run.elapsed_seconds = resumable_elapsed(&run.state_path)
                     .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             }
-            let superseded = finish_discovery(state, run_index, &output, now)?;
+            let superseded = finish_discovery(state, run_index, owner, &output, now)?;
             Ok(match superseded {
                 Some(diagnostic) => {
                     json!({"status":"incomplete","diagnostics":[diagnostic],"relay":output,"executes_searches":false})
@@ -7196,21 +7747,7 @@ fn apply(
                 }
             })
         }
-        InventoryAction::ImportPack {
-            pack_file,
-            native_proof_file,
-            mode,
-            supersede_runs,
-        } => import_pack(
-            path,
-            owner,
-            state,
-            Path::new(&pack_file),
-            native_proof_file.as_deref().map(Path::new),
-            mode,
-            supersede_runs,
-            now,
-        ),
+        InventoryAction::ImportPack { .. } => unreachable!("handled under the inventory writer"),
         InventoryAction::Reconcile { reviewed_at } => {
             cqlmatic::environment::parse_time(&reviewed_at)?;
             Ok(Value::Null)
@@ -7269,12 +7806,6 @@ fn import_run_advice(
     inventory_writer: &storage::Writer,
     now: &str,
 ) -> Result<String, Diagnostic> {
-    if mcp::require_current_producer(relay).is_err() {
-        return Ok(format!(
-            "Producer {} is an earlier build. This build cannot promote, pause, or continue runs written by an earlier build.",
-            relay.producer_version
-        ));
-    }
     match mcp::inspect_inventory_owner(relay, inventory_writer) {
         Err(diagnostic) if diagnostic.code == "DISCOVERY_INVENTORY_OWNER" => {
             return Ok("The checkpoint belongs to a different inventory.".into());
@@ -7284,6 +7815,12 @@ fn import_run_advice(
         }
         result => result?,
     };
+    if mcp::require_current_producer(relay).is_err() {
+        return Ok(format!(
+            "Producer {} is an earlier build. This build cannot promote, pause, or continue runs written by an earlier build.",
+            relay.producer_version
+        ));
+    }
     Ok(match relay.status.as_str() {
         "activated" | "activating" | "activation-blocked" => format!(
             "Promote or recover it first with discovery-step (run_index: {index}, answers: [])."
@@ -7297,7 +7834,13 @@ fn import_run_advice(
                 format!(
                     "Settle outstanding_probe_id {probe} first with its original result via next-probe or discovery-step (run_index: {index}), or with confirmed cancellation. Even after importing, settle it before another discovery search."
                 )
-            } else if let Err(blocker) = check_retained_searches(state, None, Some(index), now) {
+            } else if let Err(blocker) = check_retained_searches_for_owner(
+                state,
+                Some(&inventory_writer.identity()?),
+                None,
+                Some(index),
+                now,
+            ) {
                 if let Some(other) = blocker
                     .pointer
                     .as_deref()
@@ -7421,10 +7964,12 @@ fn import_pack(
     inventory_writer: &storage::Writer,
     state: &mut InventoryState,
     pack_file: &Path,
+    confirm_selector_digest: Option<&str>,
     native_proof_file: Option<&Path>,
     mode: ImportPackMode,
     supersede_runs: bool,
     now: &str,
+    review: &mut Option<selectors::Pending>,
 ) -> Result<Value, Diagnostic> {
     use environment::{ImportCounts, ImportUpdateResult};
 
@@ -7454,6 +7999,18 @@ fn import_pack(
                     == pack.content_digest
         })
     {
+        let approvals = selectors::review(&pack, confirm_selector_digest, true)?;
+        if !approvals.is_empty()
+            && let Some(reference) = &state.active_pack
+            && let Some(active) = crate::load_active_pack(state)?
+        {
+            *review = selectors::carry(
+                Path::new(&reference.path),
+                Some(&active),
+                &active,
+                &approvals,
+            )?;
+        }
         state.register_pack_sources(&pack)?;
         let counts = ImportCounts {
             sources_unchanged: pack.data.sources.len(),
@@ -7473,6 +8030,10 @@ fn import_pack(
     }
     let mut history = cumulative_pack(state)?;
     let previous = &history.current;
+    let replay = previous
+        .as_ref()
+        .is_some_and(|p| p.content_digest == pack.content_digest);
+    let approvals = selectors::review(&pack, confirm_selector_digest, replay)?;
     let result = match (previous, mode) {
         (Some(previous), ImportPackMode::Update) => {
             let promoted: BTreeSet<_> = state
@@ -7519,12 +8080,23 @@ fn import_pack(
     let cumulative = result.pack;
     state.register_pack_sources(&pack)?;
     let changed = previous.as_ref().is_none_or(|p| cumulative.data != p.data);
+    let existing = state
+        .active_pack
+        .as_ref()
+        .filter(|_| !changed)
+        .map(|r| Path::new(&r.path));
+
     let mut reply = json!({"history":"unknown","mode":mode,"pack_updated":changed,
         "counts":result.counts,"not_applied":result.not_applied,"sources_registered":state.sources.len()});
     let proof = native_proof_file
         .map(|proof| native::prepare(path, state, proof, &pack, &cumulative, &mut reply))
         .transpose()?
         .flatten();
+    if let Some(file) = existing
+        && !approvals.is_empty()
+    {
+        *review = selectors::carry(file, previous.as_ref(), &cumulative, &approvals)?;
+    }
     if !changed && proof.is_none() {
         if append {
             reply["already_imported"] = json!(true);
@@ -7551,19 +8123,26 @@ fn import_pack(
     let destination = directory.join("pack.json");
     let bytes = cumulative_pack_bytes(&cumulative)?;
     storage::Writer::acquire(&destination)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
+    *review = selectors::carry(
+        &destination,
+        history.current.as_ref(),
+        &cumulative,
+        &approvals,
+    )?;
     let input_content_digest =
         (cumulative.content_digest != pack.content_digest).then_some(pack.content_digest);
     let reference = PackReference {
         pruned_at: None,
         cleanup_pending: false,
         path: absolute_path(&destination)?,
-        content_digest: cumulative.content_digest,
+        content_digest: cumulative.content_digest.clone(),
         input_content_digest,
         imported_at: now.into(),
         discovery_run: None,
     };
     state.active_pack = Some(reference.clone());
     state.packs.push(reference);
+    state.prune_covered_unverified_leads(Some(&cumulative));
     // Pending-work resolution can acquire one of these same checkpoint locks.
     drop(guards);
     if !superseded.is_empty() {
@@ -8390,8 +8969,9 @@ fn expected_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic
         .filter(|source| source.expected)
         .map(|source| source.selectors.clone())
         .collect();
+    let active_pack = load_active_pack_for_state(state)?;
     for work in &state.pending_inventory {
-        if let Some(work) = state.open_pending_work(work) {
+        if let Some(work) = state.open_pending_work_with_pack(work, active_pack.as_ref()) {
             notice(&format!("Pending source: {}", source_label(&work.source)))?;
         }
     }
@@ -8870,10 +9450,11 @@ fn settings_action(state: &InventoryState, selection: &str) -> Result<InventoryA
             })
         }
         "pending" => {
+            let active_pack = load_active_pack_for_state(state)?;
             let pending: Vec<_> = state
                 .pending_inventory
                 .iter()
-                .filter_map(|w| state.open_pending_work(w))
+                .filter_map(|w| state.open_pending_work_with_pack(w, active_pack.as_ref()))
                 .collect();
             if pending.is_empty() {
                 return Err(fail("No unresolved inventory work remains."));
@@ -9040,7 +9621,8 @@ fn interactive(
         }
         Ok(())
     };
-    let notifications = state.inventory_notifications();
+    let active_pack = load_active_pack_for_state(&state)?;
+    let notifications = state.inventory_notifications_with_pack(active_pack.as_ref());
     if !notifications.is_empty() {
         warning("New sources or fields found. Review now or later in Settings *.")?;
         for entry in &notifications {

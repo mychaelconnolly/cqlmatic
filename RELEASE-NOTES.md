@@ -1,7 +1,11 @@
-# CQLmatic v0.1.19
+# CQLmatic v0.1.20
 
-The README and website now identify **"THIS IS CQL"** as a [Second Prize Winner](https://www.crowdstrike.com/en-us/legal/agentworks-hackathon/) in the 2026 CrowdStrike AgentWorks Hackathon. [CrowdStrike’s announcement](https://www.crowdstrike.com/en-us/blog/five-lessons-from-agentworks-hackathon/) highlights the agent’s reproducible tests and its willingness to return an inconclusive result.
+CQLmatic can check an unfamiliar field in an older map without crashing. A view with no repository or type can no longer hide a misspelled repository when the map has other named sources. The search guard now tells the agent when it detects a failed check.
 
-Query generation and validation are unchanged. You can inspect supported 0.1.18 discovery checkpoints and reopen inventories with saved native receipts. Import standalone one-shot receipts with the version that created them. Use the version that started a search to resume or settle it.
+Use `env import --check` to find problems across a legacy directory before writing a pack. You can make a separate repair copy or preserve reviewed extensions in a private receipt. Review flagged selector literals before adding them to an inventory.
 
-If npm still shows an older version, [install from the GitHub release](https://docs.cqlmatic.dev/setup/#install-from-github).
+Native discovery distinguishes a completed scout from an activated pack. Inventory reports which measurements earned proof, why others remain pending and when repeating the same request would leave them unchanged.
+
+If npm still shows an earlier version, [install from GitHub](https://docs.cqlmatic.dev/setup/#install-from-github).
+
+After upgrading, check the installed guard for each client. Use the release that started an unfinished discovery run to resume or settle it. See [setup](https://docs.cqlmatic.dev/setup/) and [inventory](https://docs.cqlmatic.dev/inventory/) for details.

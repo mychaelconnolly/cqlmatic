@@ -752,6 +752,15 @@ fn query_scopes(query: &str) -> Vec<Scope> {
     scopes
 }
 
+fn pack_evidence_version(state: &InventoryState) -> String {
+    let payload = json!({
+        "target": state.target.as_ref().map(|t| &t.environment),
+        "active_pack": state.active_pack.as_ref().map(|p| &p.content_digest),
+    });
+    let bytes = serde_json::to_vec(&payload).expect("pack evidence version payload serializes");
+    sha256_hex(&bytes)
+}
+
 /// Deterministic fingerprint of inventory grounding evidence relevant to
 /// `CQL_UNMAPPED_FIELD` (excludes hint-only lists like `unverified_leads` and
 /// `pending_inventory` so saving check hints does not invalidate the check record).
@@ -969,21 +978,16 @@ impl ProjectionAnalysis<'_> {
     }
 }
 
-fn direct_field_list(value: &ast::Value) -> BTreeSet<String> {
-    let values = match value {
-        ast::Value::Array(items) => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut fields = BTreeSet::new();
-    for item in values {
-        if let ast::Value::Word(name) | ast::Value::String(name) = item
-            && !name.contains('*')
-            && plan::checked_field(name).is_ok()
-        {
-            fields.insert(name.clone());
-        }
+fn exact_field_list(value: &ast::Value) -> Option<BTreeSet<&str>> {
+    let names = catalog::static_field_list(value)?;
+    if names.is_empty()
+        || names
+            .iter()
+            .any(|name| name.contains(['*', '?']) || plan::checked_field(name).is_err())
+    {
+        return None;
     }
-    fields
+    Some(names.into_iter().collect())
 }
 
 fn direct_args_only(call: &ast::Call) -> bool {
@@ -1000,30 +1004,62 @@ fn direct_args_only(call: &ast::Call) -> bool {
     call.args.iter().all(|arg| simple(&arg.value))
 }
 
-fn collect_regex_captures_from_filter(filter: &ast::Filter, mutated: &mut BTreeSet<String>) {
+fn literal_regex_pattern(value: &ast::Value) -> Option<&str> {
+    match value {
+        ast::Value::String(pattern) | ast::Value::Word(pattern) => Some(pattern.as_str()),
+        _ => None,
+    }
+}
+
+fn collect_regex_captures_from_filter(
+    filter: &ast::Filter,
+    mutated: &mut BTreeSet<String>,
+) -> bool {
     match filter {
-        ast::Filter::And(items) | ast::Filter::Or(items) => {
-            for item in items {
-                collect_regex_captures_from_filter(item, mutated);
-            }
-        }
+        ast::Filter::And(items) | ast::Filter::Or(items) => items
+            .iter()
+            .all(|item| collect_regex_captures_from_filter(item, mutated)),
         ast::Filter::Not(inner) => collect_regex_captures_from_filter(inner, mutated),
         ast::Filter::Compare {
             value: ast::Pattern::Regex { pattern, .. },
             ..
         }
         | ast::Filter::Text(ast::Pattern::Regex { pattern, .. }) => {
-            mutated.extend(validate::regex_captures(pattern));
+            let Ok(info) = validate::regex_analysis(pattern) else {
+                return false;
+            };
+            mutated.extend(info.captures);
+            true
         }
+        ast::Filter::Compare {
+            value: ast::Pattern::Parameter(_),
+            ..
+        }
+        | ast::Filter::Text(ast::Pattern::Parameter(_)) => false,
         ast::Filter::Call(call) => {
-            if let Some(resolved) = catalog::resolve(call)
-                && resolved.function.name == "regex"
-                && let Some(pattern) = resolved.arguments.get("regex").and_then(|v| v.text())
-            {
-                mutated.extend(validate::regex_captures(pattern));
+            let Some(resolved) = catalog::resolve(call) else {
+                return false;
+            };
+            if !resolved.diagnostics.is_empty() || !is_safe_filter_call(resolved.function.name) {
+                return false;
             }
+            if resolved.function.name == "regex" {
+                let Some(pattern) = resolved
+                    .arguments
+                    .get("regex")
+                    .copied()
+                    .and_then(literal_regex_pattern)
+                else {
+                    return false;
+                };
+                let Ok(info) = validate::regex_analysis(pattern) else {
+                    return false;
+                };
+                mutated.extend(info.captures);
+            }
+            true
         }
-        ast::Filter::Compare { .. } | ast::Filter::Text(_) | ast::Filter::Bool(_) => {}
+        ast::Filter::Compare { .. } | ast::Filter::Text(_) | ast::Filter::Bool(_) => true,
     }
 }
 
@@ -1066,7 +1102,7 @@ fn static_renames<'a>(
         Some(ast::Value::Array(pairs)) => pairs.len(),
         _ => 1,
     };
-    let valid = |field: &str| !field.contains('*') && plan::checked_field(field).is_ok();
+    let valid = |field: &str| !field.contains(['*', '?']) && plan::checked_field(field).is_ok();
     (expected > 0
         && bindings.len() == expected
         && bindings.iter().all(|(src, dst)| valid(src) && valid(dst)))
@@ -1091,7 +1127,11 @@ fn surviving_columns<'a>(
 ) -> Option<BTreeSet<&'a str>> {
     for step in &pipeline.steps {
         match feedback_step(step).as_ref() {
-            ast::Step::Filter(filter) => collect_regex_captures_from_filter(filter, mutated),
+            ast::Step::Filter(filter) => {
+                if !collect_regex_captures_from_filter(filter, mutated) {
+                    return None;
+                }
+            }
             ast::Step::Assign { field, value } => {
                 if catalog::assigned_aggregate(value).is_some() {
                     return None;
@@ -1100,22 +1140,26 @@ fn surviving_columns<'a>(
             }
             ast::Step::Call(call) => {
                 let resolved = catalog::resolve(call)?;
+                if !resolved.diagnostics.is_empty() {
+                    return None;
+                }
                 let args = &resolved.arguments;
                 match resolved.function.name {
                     name if is_safe_filter_call(name) => {
-                        if name == "regex"
-                            && let Some(pattern) = args.get("regex").and_then(|v| v.text())
-                        {
-                            mutated.extend(validate::regex_captures(pattern));
+                        if name == "regex" {
+                            let pattern =
+                                args.get("regex").copied().and_then(literal_regex_pattern)?;
+                            let info = validate::regex_analysis(pattern).ok()?;
+                            mutated.extend(info.captures);
                         }
                     }
                     "head" | "tail" | "sort" if direct_args_only(call) => {}
                     "table" | "select" => {
-                        let fields = direct_field_list(args.get("fields")?);
+                        let fields = exact_field_list(args.get("fields")?)?;
                         columns.retain(|field| fields.contains(*field));
                     }
                     "groupBy" | "top" if !args.contains_key("rest") => {
-                        let keys = direct_field_list(args.get("field")?);
+                        let keys = exact_field_list(args.get("field")?)?;
                         let outputs = catalog::grouped_overwrites(call)?;
                         columns.retain(|field| keys.contains(*field));
                         mutated.extend(outputs);
@@ -1155,106 +1199,100 @@ fn surviving_columns<'a>(
     Some(columns)
 }
 
-fn collect_direct_fields_from_filter(
-    filter: &ast::Filter,
-    mutated: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    match filter {
-        ast::Filter::And(items) | ast::Filter::Or(items) => {
-            for item in items {
-                collect_direct_fields_from_filter(item, mutated, out);
-            }
-        }
-        ast::Filter::Not(inner) => collect_direct_fields_from_filter(inner, mutated, out),
-        ast::Filter::Compare { field, .. } => {
-            if !is_builtin_field(field)
-                && !mutated.contains(field)
-                && !field.contains('*')
-                && plan::checked_field(field).is_ok()
-            {
-                out.insert(field.clone());
-            }
-        }
-        ast::Filter::Call(call) => {
-            if let Some(resolved) = catalog::resolve(call) {
-                collect_direct_fields_from_call(&resolved, mutated, out);
-            }
-        }
-        ast::Filter::Text(_) | ast::Filter::Bool(_) => {}
-    }
+fn query_inputs(
+    query: &str,
+    pipeline: &ast::Pipeline,
+    repository: Option<&str>,
+) -> Vec<app::QueryInputField> {
+    app::query_input_fields(pipeline, query, repository)
+        .into_iter()
+        .filter(|input| !is_builtin_field(&input.field))
+        .collect()
 }
 
-fn collect_direct_fields_from_call(
-    resolved: &catalog::ResolvedCall<'_>,
-    mutated: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    for key in ["field", "fields", "string"] {
-        if let Some(arg) = resolved.arguments.get(key) {
-            for name in direct_field_list(arg) {
-                if !is_builtin_field(&name) && !mutated.contains(&name) {
-                    out.insert(name);
-                }
-            }
-        }
-    }
-}
-
-/// Extracts directly requested input fields from a query when no matching check record
-/// is available (e.g. read-only guard or changed evidence during search execution).
-fn direct_requested_fields(query: &str, pipeline: &ast::Pipeline) -> Vec<String> {
+fn unique_input_fields(inputs: &[app::QueryInputField]) -> Vec<String> {
     let mut fields = BTreeSet::new();
-    if let Ok(leads) = app::unverified_leads(query) {
-        for lead in leads {
-            if !is_builtin_field(&lead.field)
-                && !lead.field.contains('*')
-                && plan::checked_field(&lead.field).is_ok()
-            {
-                fields.insert(lead.field);
-            }
-        }
-    }
-    let mut mutated = BTreeSet::new();
-    for step in &pipeline.steps {
-        match feedback_step(step).as_ref() {
-            ast::Step::Filter(filter) => {
-                collect_direct_fields_from_filter(filter, &mutated, &mut fields);
-                collect_regex_captures_from_filter(filter, &mut mutated);
-            }
-            ast::Step::Assign { field, .. } => {
-                mutated.insert(field.clone());
-            }
-            ast::Step::Call(call) => {
-                if let Some(resolved) = catalog::resolve(call) {
-                    if resolved.function.name == "rename" {
-                        if let Some(bindings) = static_renames(call, &resolved) {
-                            for &(source, _) in &bindings {
-                                if !is_builtin_field(source) && !mutated.contains(source) {
-                                    fields.insert(source.to_owned());
-                                }
-                            }
-                            mutated
-                                .extend(bindings.into_iter().map(|(_, target)| target.to_owned()));
-                        }
-                        continue;
-                    }
-                    collect_direct_fields_from_call(&resolved, &mutated, &mut fields);
-                    if resolved.function.name == "regex"
-                        && let Some(pattern) =
-                            resolved.arguments.get("regex").and_then(|v| v.text())
-                    {
-                        mutated.extend(validate::regex_captures(pattern));
-                    }
-                    if let Some(as_name) = resolved.arguments.get("as").and_then(|v| v.text()) {
-                        mutated.insert(as_name.to_owned());
-                    }
-                }
-            }
-            ast::Step::Case(_) | ast::Step::Match { .. } | ast::Step::Link { .. } => {}
-        }
+    for input in inputs {
+        fields.insert(input.field.clone());
     }
     fields.into_iter().take(MAX_RECORDED_FIELDS).collect()
+}
+
+/// Extracts directly requested input fields from a query using ordered input/output
+/// flow analysis (excluding produced, dropped-only, default, and unverified outputs).
+#[cfg(test)]
+fn direct_requested_fields(
+    query: &str,
+    pipeline: &ast::Pipeline,
+    repository: Option<&str>,
+) -> Vec<String> {
+    unique_input_fields(&query_inputs(query, pipeline, repository))
+}
+
+fn outcome_scopes_for_inputs(
+    inputs: &[app::QueryInputField],
+    target_fields: &[String],
+    fallback_query: &str,
+) -> (Vec<Scope>, bool) {
+    if inputs.is_empty() {
+        return (query_scopes(fallback_query), false);
+    }
+    let relevant: Vec<&app::QueryInputField> = if target_fields.is_empty() {
+        inputs.iter().collect()
+    } else {
+        inputs
+            .iter()
+            .filter(|input| target_fields.iter().any(|field| field == &input.field))
+            .collect()
+    };
+    if relevant.is_empty() {
+        return (query_scopes(fallback_query), false);
+    }
+    if relevant.iter().any(|input| {
+        input.uncertain_source || (input.scope.repo.is_none() && input.scope.type_.is_none())
+    }) {
+        return (Vec::new(), false);
+    }
+    let mut scopes = Vec::new();
+    for input in &relevant {
+        if !scopes.contains(&input.scope) {
+            scopes.push(input.scope.clone());
+        }
+    }
+    let scope_relaxed = relevant.iter().any(|input| input.relaxed_type);
+    (scopes, scope_relaxed)
+}
+
+fn scope_compatible_for_reuse(
+    query_scope: &Scope,
+    outcome_scope: &Scope,
+    status: FieldSampleStatus,
+) -> bool {
+    if (query_scope.repo.is_none() && query_scope.type_.is_none())
+        || (outcome_scope.repo.is_none() && outcome_scope.type_.is_none())
+    {
+        return false;
+    }
+    if query_scope.repo == outcome_scope.repo && query_scope.type_ == outcome_scope.type_ {
+        return true;
+    }
+    // Only populated samples from a strictly narrower scope sharing at least one
+    // explicit selector may inform a broader scope (never repo -> type, never
+    // unrelated repo/type, and never empty-in-sample -> broader scope).
+    if status != FieldSampleStatus::Populated {
+        return false;
+    }
+    let shared_repo = query_scope.repo.is_some() && query_scope.repo == outcome_scope.repo;
+    let shared_type = query_scope.type_.is_some() && query_scope.type_ == outcome_scope.type_;
+    let repo_compatible = query_scope
+        .repo
+        .as_ref()
+        .is_none_or(|r| outcome_scope.repo.as_deref() == Some(r.as_str()));
+    let type_compatible = query_scope
+        .type_
+        .as_ref()
+        .is_none_or(|t| outcome_scope.type_.as_deref() == Some(t.as_str()));
+    (shared_repo || shared_type) && repo_compatible && type_compatible
 }
 
 fn is_populated(value: &Value) -> bool {
@@ -1297,6 +1335,10 @@ pub(crate) struct AcceptedFieldOutcome {
     pub(crate) query_sha256: String,
     pub(crate) repository: String,
     pub(crate) scopes: Vec<Scope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) scope_relaxed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pack_evidence_version: Option<String>,
     pub(crate) accepted_codes: Vec<String>,
     pub(crate) field_source: FieldSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1338,9 +1380,16 @@ pub(super) fn evaluate_accepted_fields(
 
     let query_sha256 = sha256_hex(search.query.as_bytes());
     let current_ev = evidence_version(state);
+    let pack_ev = Some(pack_evidence_version(state));
     let observed_at = discovery::timestamp();
-    let scopes = query_scopes(&search.query);
     let accepted_codes: Vec<String> = directives.into_iter().map(|d| d.code).collect();
+    let inputs = parsed
+        .as_ref()
+        .map(|(pipeline, _)| query_inputs(&search.query, pipeline, Some(&search.repository)))
+        .unwrap_or_default();
+    let current_candidates = unique_input_fields(&inputs);
+    let current_candidate_set: BTreeSet<&str> =
+        current_candidates.iter().map(String::as_str).collect();
 
     let matched_record = find_check_record(state_path, &query_sha256, &search.repository);
     let (field_source, check_evidence_version, evidence_changed, target_fields) =
@@ -1348,33 +1397,40 @@ pub(super) fn evaluate_accepted_fields(
             Some(record)
                 if record.evidence_version == current_ev && !record.accepted_fields.is_empty() =>
             {
+                let validated = if parsed.is_some() {
+                    record
+                        .accepted_fields
+                        .into_iter()
+                        .filter(|field| current_candidate_set.contains(field.as_str()))
+                        .collect()
+                } else {
+                    record.accepted_fields
+                };
                 (
                     FieldSource::CheckRecord,
                     Some(record.evidence_version),
                     false,
-                    record.accepted_fields,
+                    validated,
                 )
             }
-            Some(record) => {
-                let candidates = parsed
-                    .as_ref()
-                    .map(|(pipeline, _)| direct_requested_fields(&search.query, pipeline))
-                    .unwrap_or_default();
-                (
-                    FieldSource::QueryCandidates,
-                    Some(record.evidence_version),
-                    true,
-                    candidates,
-                )
-            }
-            None => {
-                let candidates = parsed
-                    .as_ref()
-                    .map(|(pipeline, _)| direct_requested_fields(&search.query, pipeline))
-                    .unwrap_or_default();
-                (FieldSource::QueryCandidates, None, false, candidates)
-            }
+            Some(record) => (
+                FieldSource::QueryCandidates,
+                Some(record.evidence_version),
+                true,
+                current_candidates,
+            ),
+            None => (
+                FieldSource::QueryCandidates,
+                None,
+                false,
+                current_candidates,
+            ),
         };
+    let (scopes, scope_relaxed) = if parsed.is_some() {
+        outcome_scopes_for_inputs(&inputs, &target_fields, &search.query)
+    } else {
+        (query_scopes(&search.query), false)
+    };
 
     let make_indeterminate = |sample_rows: Option<u64>, reason: &str| -> Vec<AcceptedFieldSample> {
         target_fields
@@ -1407,6 +1463,8 @@ pub(super) fn evaluate_accepted_fields(
                 query_sha256,
                 repository: search.repository.clone(),
                 scopes,
+                scope_relaxed,
+                pack_evidence_version: pack_ev,
                 accepted_codes,
                 field_source,
                 check_evidence_version,
@@ -1500,6 +1558,8 @@ pub(super) fn evaluate_accepted_fields(
         query_sha256,
         repository: search.repository.clone(),
         scopes,
+        scope_relaxed,
+        pack_evidence_version: pack_ev,
         accepted_codes,
         field_source,
         check_evidence_version,
@@ -1664,37 +1724,76 @@ pub(crate) fn append_check_feedback(
         return;
     }
     let query_sha256 = sha256_hex(query.as_bytes());
-    let scopes = query_scopes(query);
-    let parsed = parse_accept_directives(query);
-    let has_accept_unmapped = parsed
-        .as_ref()
-        .is_some_and(|(_, directives)| directives.iter().any(|d| d.code == UNMAPPED_FIELD));
-    let query_fields: BTreeSet<String> = parsed
-        .as_ref()
-        .map(|(pipeline, _)| {
-            direct_requested_fields(query, pipeline)
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some((pipeline, directives)) = parse_accept_directives(query) else {
+        return;
+    };
+    let has_accept_unmapped = directives.iter().any(|d| d.code == UNMAPPED_FIELD);
+    let accept_reason = directives
+        .iter()
+        .find(|d| d.code == UNMAPPED_FIELD)
+        .map(|d| d.reason.as_str());
+    let inputs = query_inputs(query, &pipeline, Some(&environment.view));
+    let query_fields: BTreeSet<&str> = inputs.iter().map(|input| input.field.as_str()).collect();
+    if query_fields.is_empty() {
+        return;
+    }
+    // Per-field unambiguous scope in the current query (`None` when unscoped,
+    // uncertain, or spanning conflicting branch scopes).
+    let mut field_scopes: BTreeMap<&str, Option<(Scope, bool)>> = BTreeMap::new();
+    for input in &inputs {
+        let entry = if input.uncertain_source
+            || (input.scope.repo.is_none() && input.scope.type_.is_none())
+        {
+            None
+        } else {
+            Some((input.scope.clone(), input.relaxed_type))
+        };
+        field_scopes
+            .entry(input.field.as_str())
+            .and_modify(|existing| {
+                if *existing != entry {
+                    *existing = None;
+                }
+            })
+            .or_insert(entry);
+    }
+    let current_pack_ev = pack_evidence_version(state);
 
-    let matched = outcomes.into_iter().rev().find(|outcome| {
-        if outcome.repository != environment.view || outcome.fields.is_empty() {
+    let sample_applies = |outcome: &AcceptedFieldOutcome, sample: &AcceptedFieldSample| -> bool {
+        // Always revalidate saved candidates against the current query's genuine input set,
+        // even when `query_sha256` matches an earlier outcome.
+        if !query_fields.contains(sample.field.as_str()) {
+            return false;
+        }
+        if outcome
+            .pack_evidence_version
+            .as_deref()
+            .is_some_and(|saved| saved != current_pack_ev)
+        {
             return false;
         }
         if outcome.query_sha256 == query_sha256 {
             return true;
         }
-        let scope_match = !scopes.is_empty()
-            && !outcome.scopes.is_empty()
-            && scopes
+        if outcome.scope_relaxed {
+            return false;
+        }
+        let [outcome_scope] = outcome.scopes.as_slice() else {
+            return false;
+        };
+        let Some(Some((query_scope, false))) = field_scopes.get(sample.field.as_str()) else {
+            return false;
+        };
+        scope_compatible_for_reuse(query_scope, outcome_scope, sample.status)
+    };
+
+    let matched = outcomes.into_iter().rev().find(|outcome| {
+        outcome.repository == environment.view
+            && !outcome.fields.is_empty()
+            && outcome
+                .fields
                 .iter()
-                .any(|qs| outcome.scopes.iter().any(|os| scopes_overlap(qs, os)));
-        let field_overlap = outcome
-            .fields
-            .iter()
-            .any(|sample| query_fields.contains(&sample.field));
-        scope_match && field_overlap
+                .any(|sample| sample_applies(outcome, sample))
     });
     let Some(outcome) = matched else {
         return;
@@ -1703,21 +1802,28 @@ pub(crate) fn append_check_feedback(
     let relevant_fields: Vec<&AcceptedFieldSample> = outcome
         .fields
         .iter()
-        .filter(|sample| {
-            outcome.query_sha256 == query_sha256 || query_fields.contains(&sample.field)
-        })
+        .filter(|sample| sample_applies(&outcome, sample))
         .take(MAX_CHECK_DIAGNOSTIC_FIELDS)
         .collect();
     if relevant_fields.is_empty() {
         return;
     }
 
-    let has_field_concern = analysis.diagnostics.iter().any(|d| {
-        matches!(d.code.as_str(), UNMAPPED_FIELD | UNUSED_ACCEPT)
-            && relevant_fields
-                .iter()
-                .any(|sample| d.message.contains(&sample.field) || d.code == UNUSED_ACCEPT)
-    }) || !analysis.grounding.missing.is_empty();
+    let unmapped_diag_fields: BTreeSet<String> = analysis
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == UNMAPPED_FIELD)
+        .flat_map(|d| extract_fields_from_unmapped_diagnostic(&d.message, accept_reason))
+        .collect();
+    let has_unused_unmapped_accept = analysis
+        .diagnostics
+        .iter()
+        .any(|d| d.code == UNUSED_ACCEPT && d.message.contains(UNMAPPED_FIELD));
+    let has_field_concern = has_unused_unmapped_accept
+        || relevant_fields
+            .iter()
+            .any(|sample| unmapped_diag_fields.contains(&sample.field))
+        || !analysis.grounding.missing.is_empty();
     if outcome.query_sha256 != query_sha256 && !has_accept_unmapped && !has_field_concern {
         return;
     }
@@ -2376,7 +2482,7 @@ mod tests {
         ] {
             let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
             assert_eq!(
-                direct_requested_fields(query, &pipeline),
+                direct_requested_fields(query, &pipeline, None),
                 ["bar", "keep"],
                 "{query}"
             );
@@ -2405,6 +2511,117 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn wildcard_projections_and_parameterized_regex_stay_opaque() {
+        for query in [
+            r#"table(["foo*", keep])"#,
+            r#"select(["*"])"#,
+            r#"table(["foo?"])"#,
+            r#"select([?col, keep])"#,
+            r#"groupBy(["foo*"], limit=max)"#,
+            r#"regex(?pat, field=@rawstring) | table([foo, keep])"#,
+            r#"foo=* | unknownCall(x) | table([foo, keep])"#,
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, ["foo", "keep"]);
+            assert_eq!(
+                analysis.classify_field("foo"),
+                FieldOutputRelation::OpaquePipeline,
+                "{query}"
+            );
+            assert_eq!(
+                analysis.classify_field("keep"),
+                FieldOutputRelation::OpaquePipeline,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_regex_capture_in_groupby_subquery_marks_only_rewritten_key_modified() {
+        for query in [
+            r#"groupBy([untouched, rewritten], function={ untouched=/(?<rewritten>.*)/ | selectLast([rewritten]) }, limit=max)"#,
+            r#"groupBy([untouched, rewritten], function={ untouched=/(?<rewritten>.*)/ | selectLast([untouched, rewritten]) }, limit=max)"#,
+            r#"groupBy([untouched, rewritten], function={ (kind=ok AND untouched=/(?<rewritten>.*)/) | selectLast([rewritten]) }, limit=max)"#,
+            r#"groupBy([untouched, rewritten], function={ /(?<rewritten>.*)/ | selectLast([rewritten]) }, limit=max)"#,
+            r#"groupBy([untouched, rewritten], function={ untouched=/(?<rewritten>.*)/ | head(1) }, limit=max)"#,
+        ] {
+            let (pipeline, _) = parser::parse_with_line_comments(query).unwrap();
+            let analysis = analyze_output_projection(&pipeline, ["untouched", "rewritten"]);
+            assert_eq!(
+                analysis.classify_field("untouched"),
+                FieldOutputRelation::UnmodifiedOutput,
+                "{query}"
+            );
+            assert_eq!(
+                analysis.classify_field("rewritten"),
+                FieldOutputRelation::ModifiedOrAliased,
+                "{query}"
+            );
+        }
+
+        let (pure, _) = parser::parse_with_line_comments(
+            r#"groupBy([untouched], function={ kind="ok" | selectLast([untouched]) }, limit=max)"#,
+        )
+        .unwrap();
+        assert_eq!(
+            analyze_output_projection(&pure, ["untouched"]).classify_field("untouched"),
+            FieldOutputRelation::UnmodifiedOutput
+        );
+    }
+
+    #[test]
+    fn scope_reuse_rejects_unrelated_scopes_and_repo_to_type_promotion() {
+        let scope = |repo: Option<&str>, type_: Option<&str>| Scope {
+            repo: repo.map(str::to_owned),
+            type_: type_.map(str::to_owned),
+            event: None,
+        };
+        let repo_a = scope(Some("repo_a"), None);
+        let type_alpha = scope(None, Some("alpha"));
+        let type_beta = scope(None, Some("beta"));
+        let exact = scope(Some("repo_a"), Some("alpha"));
+
+        for status in [
+            FieldSampleStatus::Populated,
+            FieldSampleStatus::EmptyInSample,
+            FieldSampleStatus::Indeterminate,
+        ] {
+            assert!(scope_compatible_for_reuse(&exact, &exact, status));
+            assert!(scope_compatible_for_reuse(&repo_a, &repo_a, status));
+            assert!(scope_compatible_for_reuse(&type_alpha, &type_alpha, status));
+            // Unrelated repo/type dimensions never match.
+            assert!(!scope_compatible_for_reuse(&repo_a, &type_beta, status));
+            assert!(!scope_compatible_for_reuse(&type_beta, &repo_a, status));
+            assert!(!scope_compatible_for_reuse(&repo_a, &type_alpha, status));
+            assert!(!scope_compatible_for_reuse(&type_alpha, &repo_a, status));
+            // Never promote repo-only or type-only evidence to a narrower repo+type scope.
+            assert!(!scope_compatible_for_reuse(&exact, &repo_a, status));
+            assert!(!scope_compatible_for_reuse(&exact, &type_alpha, status));
+        }
+        // Narrower repo+type populated evidence may inform broader repo/type, never empty/indeterminate.
+        assert!(scope_compatible_for_reuse(
+            &repo_a,
+            &exact,
+            FieldSampleStatus::Populated
+        ));
+        assert!(scope_compatible_for_reuse(
+            &type_alpha,
+            &exact,
+            FieldSampleStatus::Populated
+        ));
+        assert!(!scope_compatible_for_reuse(
+            &repo_a,
+            &exact,
+            FieldSampleStatus::EmptyInSample
+        ));
+        assert!(!scope_compatible_for_reuse(
+            &type_alpha,
+            &exact,
+            FieldSampleStatus::EmptyInSample
+        ));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 //! Status words say what is done and what is still open.
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     inventory::*,
@@ -7,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -49,7 +52,7 @@ fn inventory(dir: &Path, action: Value, flags: &[&str]) -> Output {
         "request.json",
         json!({"schema_version":1,"action":action}),
     );
-    Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    cli_support::command_in(dir)
         .args(["env", "inventory", "--json", "--state"])
         .arg(state_path(dir))
         .arg("--request")
@@ -77,7 +80,7 @@ fn brief_call(dir: &Path, action: Value) -> Value {
 }
 fn status(dir: &Path, flags: &[&str]) -> Vec<u8> {
     success(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::command_in(dir)
             .arg("status")
             .args(flags)
             .arg("--state")

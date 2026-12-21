@@ -536,12 +536,13 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             | "0.1.16"
             | "0.1.17"
             | "0.1.18"
+            | "0.1.19"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
     let earlier_measurements = historical_ended_attempts
         && !matches!(
             state.producer_version.as_str(),
-            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17" | "0.1.18"
+            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17" | "0.1.18" | "0.1.19"
         );
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(state.request.repository(), &attempt.probe);
@@ -627,8 +628,10 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             return Err(tampered());
         }
         if state.producer_version != producer
-            && !(matches!(state.producer_version.as_str(), "0.1.17" | "0.1.18")
-                && state.discovery_algorithm == DISCOVERY_ALGORITHM
+            && !(matches!(
+                state.producer_version.as_str(),
+                "0.1.17" | "0.1.18" | "0.1.19"
+            ) && state.discovery_algorithm == DISCOVERY_ALGORITHM
                 && session.transport == Transport::Native)
             && (attempt.dispatch_phase.is_some()
                 || attempt.dispatch_ended_at.is_some()
@@ -1207,6 +1210,41 @@ fn require_standalone(state: &State) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+fn owner_matches_identity(owner_identity: &Path, recorded: &Path) -> Result<bool, Diagnostic> {
+    let missing_path = |err: &std::io::Error| {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    let resolved = match fs::canonicalize(recorded) {
+        Ok(path) => Some(path),
+        Err(err) if missing_path(&err) => match recorded
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            Some(parent) => match fs::canonicalize(parent) {
+                Ok(parent) => recorded.file_name().map(|name| parent.join(name)),
+                Err(err) if missing_path(&err) => None,
+                Err(err) => {
+                    return Err(error(
+                        "LOCAL_IO",
+                        &format!("Cannot resolve inventory owner directory: {err}"),
+                    ));
+                }
+            },
+            None => None,
+        },
+        Err(err) => {
+            return Err(error(
+                "LOCAL_IO",
+                &format!("Cannot resolve inventory owner: {err}"),
+            ));
+        }
+    };
+    Ok(resolved.as_deref() == Some(owner_identity))
+}
+
 fn require_inventory(state: &State, owner: &storage::Writer) -> Result<(), Diagnostic> {
     let session = state.session.as_ref().ok_or_else(|| {
         error(
@@ -1215,7 +1253,7 @@ fn require_inventory(state: &State, owner: &storage::Writer) -> Result<(), Diagn
         )
     })?;
     let matches = match session.inventory_owner.as_ref() {
-        Some(path) => owner.matches_identity(path)?,
+        Some(path) => owner_matches_identity(&owner.identity()?, path)?,
         None => false,
     };
     if !matches || session.transport != Transport::Mcp {
@@ -1259,7 +1297,24 @@ pub fn inspect_inventory_owner_path(state: &State, owner: &Path) -> Result<bool,
     let Some(recorded) = &session.inventory_owner else {
         return Ok(false);
     };
-    if recorded != owner {
+    let owner_identity = match fs::canonicalize(owner) {
+        Ok(path) => path,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            path_identity(owner)?
+        }
+        Err(err) => {
+            return Err(error(
+                "LOCAL_IO",
+                &format!("Cannot resolve inventory owner: {err}"),
+            ));
+        }
+    };
+    if !owner_matches_identity(&owner_identity, recorded)? {
         return Err(error(
             "DISCOVERY_INVENTORY_OWNER",
             "Discovery checkpoint belongs to another inventory.",
@@ -1326,6 +1381,10 @@ pub fn pause(path: &Path) -> Result<StepOutput, Diagnostic> {
         error("PACK_BUSY", "The executing process owns this discovery checkpoint. Use Ctrl-C in its owning terminal, then inspect the saved cleanup status; this command did not signal another process.")
     } else {d})?;
     let mut state = read_state(path)?;
+    pause_locked(&writer, &mut state)
+}
+
+fn pause_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Diagnostic> {
     if state.session.is_none() {
         return Err(error(
             "MCP_STATE_RESTART",
@@ -1341,7 +1400,7 @@ pub fn pause(path: &Path) -> Result<StepOutput, Diagnostic> {
             "Activation or terminal failure cannot be converted into a pause.",
         ));
     }
-    if has_in_flight(&state) {
+    if has_in_flight(state) {
         state.status = "cancel-requested".into();
     } else {
         state.status = "paused".into();
@@ -1351,8 +1410,55 @@ pub fn pause(path: &Path) -> Result<StepOutput, Diagnostic> {
             .expect("session checked")
             .pause_clock(&discovery::timestamp())?;
     }
-    store(&writer, &state)?;
-    current_output(&state)
+    store(writer, state)?;
+    current_output(state)
+}
+
+impl State {
+    /// Pause an inventory-owned checkpoint while holding the inventory lock followed by the
+    /// checkpoint lock.
+    pub fn pause_inventory(
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+    ) -> Result<StepOutput, Diagnostic> {
+        let mut state = read_state(&writer.identity()?)?;
+        if state.session.is_none() {
+            return Err(error(
+                "MCP_STATE_RESTART",
+                "Legacy discovery cannot be paused; preserve its original recovery workflow.",
+            ));
+        }
+        require_inventory(&state, owner)?;
+        pause_locked(writer, &mut state)
+    }
+
+    /// Step or promote an inventory-referenced checkpoint while holding the inventory lock
+    /// followed by the checkpoint lock.
+    pub fn step_inventory(
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+        answers: &[(String, PathBuf)],
+    ) -> Result<StepOutput, Diagnostic> {
+        let mut state = read_state(&writer.identity()?)?;
+        if state.session.is_none() {
+            return step_legacy_locked(writer, &mut state, answers);
+        }
+        require_inventory(&state, owner)?;
+        step_resumable_locked(writer, &mut state, answers)
+    }
+
+    /// Settle a cancelled hosted attempt for an inventory-owned checkpoint while holding the
+    /// inventory lock followed by the checkpoint lock.
+    pub fn settle_cancelled_inventory(
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+        probe_id: &str,
+        evidence_file: &Path,
+    ) -> Result<StepOutput, Diagnostic> {
+        let mut state = read_state(&writer.identity()?)?;
+        require_inventory(&state, owner)?;
+        settle_cancelled_locked(writer, &mut state, probe_id, evidence_file)
+    }
 }
 
 pub fn resume(path: &Path) -> Result<StepOutput, Diagnostic> {
@@ -1483,6 +1589,114 @@ pub fn step_resumable(
         drop(writer);
         return super::step(path, answers);
     }
+    step_resumable_locked(&writer, &mut state, answers)
+}
+
+fn step_legacy_locked(
+    writer: &storage::Writer,
+    state: &mut State,
+    answers: &[(String, PathBuf)],
+) -> Result<StepOutput, Diagnostic> {
+    if state.status == "failed" {
+        return advance(writer, state);
+    }
+    if answers.iter().any(|(id, _)| state.answers.contains_key(id)) {
+        return Err(error(
+            "MCP_ALREADY_ANSWERED",
+            "This probe was already answered.",
+        ));
+    }
+    if !answers.is_empty() && state.status != "needs-probes" {
+        return Err(error(
+            "MCP_UNKNOWN_PROBE",
+            "No new probes can be answered in this state.",
+        ));
+    }
+    if answers.is_empty() && matches!(state.status.as_str(), "activated" | "activating") {
+        return advance(writer, state);
+    }
+    let allowed = pending(state)?
+        .iter()
+        .map(|p| discovery::probe_id(state.request.repository(), p))
+        .collect::<BTreeSet<_>>();
+    let mut seen = BTreeSet::new();
+    for (id, _) in answers {
+        if state.answers.contains_key(id) || !seen.insert(id.clone()) {
+            return Err(error(
+                "MCP_ALREADY_ANSWERED",
+                "This probe was already answered.",
+            ));
+        }
+        if !allowed.contains(id) {
+            return Err(error(
+                "MCP_UNKNOWN_PROBE",
+                "The probe was not emitted in the current batch.",
+            ));
+        }
+    }
+    let probes = discovery::frontier_with_policy(&state.request, &successes(state)?, false)?;
+    for (id, path) in answers {
+        let probe = probes
+            .iter()
+            .find(|p| discovery::probe_id(state.request.repository(), p) == *id)
+            .expect("allowed probe exists");
+        let raw = storage::read_bytes(path, MAX_CAPTURE_BYTES as u64)?;
+        let ingested_at = discovery::timestamp();
+        let remaining = elapsed(state, &ingested_at);
+        let extended = uses_extended_framing(&raw);
+        verify_fresh_result(&raw, |hash, body| {
+            state.answers.values().any(|answer| {
+                answer.outcome == "complete"
+                    && matches_retained_measurement(&answer.raw_hex, &answer.raw_sha256, hash, body)
+            })
+        })?;
+        let normalized = remaining.and_then(|_| {
+            normalize_fresh(&raw).and_then(|value| {
+                if value.rows.len() >= 10_000 {
+                    Err(error(
+                        "SEARCH_ROW_LIMIT",
+                        "Result shape or row count exceeds the evidence budget.",
+                    ))
+                } else {
+                    Ok(value)
+                }
+            })
+        });
+        let (outcome, trace_id, diagnostic) = match normalized {
+            Ok(value) => ("complete".into(), value.trace_id, None),
+            Err(d) => ("failed".into(), None, Some(d)),
+        };
+        let failure = diagnostic.clone();
+        state.answers.insert(
+            id.clone(),
+            Answer {
+                query: probe.query.clone(),
+                start: probe.start.clone(),
+                end: probe.end.clone(),
+                repository: state.request.repository().to_owned(),
+                outcome,
+                trace_id,
+                extended_result_framing: extended,
+                exact_result_framing: true,
+                raw_hex: raw_hex(&raw),
+                raw_sha256: sha256_hex(&raw),
+                ingested_at,
+                diagnostic,
+            },
+        );
+        store(writer, state)?;
+        if let Some(d) = failure {
+            return fail_state(writer, state, d);
+        }
+    }
+    advance(writer, state)
+}
+
+fn step_resumable_locked(
+    writer: &storage::Writer,
+    state: &mut State,
+    answers: &[(String, PathBuf)],
+) -> Result<StepOutput, Diagnostic> {
     if answers.iter().any(|(id, _)| state.answers.contains_key(id)) {
         return Err(error(
             "MCP_ALREADY_ANSWERED",
@@ -1541,7 +1755,7 @@ pub fn step_resumable(
             .len()
             - 1;
         verify_fresh_result(&raw, |hash, body| {
-            reused_evidence(&state, earlier, hash, body)
+            reused_evidence(state, earlier, hash, body)
         })?;
         let normalized = complete_result(&raw, &attempt.probe, ResultFraming::Exact);
         let result = match normalized {
@@ -1559,15 +1773,15 @@ pub fn step_resumable(
                         exact_result_framing: true,
                     });
                     session.pause_clock(&now)?;
-                    let mut output = match elapsed(&state, &now) {
+                    let mut output = match elapsed(state, &now) {
                         Err(deadline) if deadline.code == "MCP_DEADLINE" => {
-                            fail_state(&writer, &mut state, deadline)?
+                            fail_state(writer, state, deadline)?
                         }
                         Err(other) => return Err(other),
                         Ok(_) => {
                             state.status = "paused".into();
-                            store(&writer, &state)?;
-                            current_output(&state)?
+                            store(writer, state)?;
+                            current_output(state)?
                         }
                     };
                     output.diagnostics.insert(0, Diagnostic::warning("DISCOVERY_ATTEMPT_ENDED", format!("Discovery attempt ended as {outcome}. Its allowance remains charged.")));
@@ -1589,7 +1803,7 @@ pub fn step_resumable(
                 {
                     // The same refused file again: report its recorded cause and keep the history for other files.
                     let diagnostic = previous.diagnostic.clone();
-                    let mut output = current_output(&state)?;
+                    let mut output = current_output(state)?;
                     output.diagnostics.insert(0, diagnostic);
                     return Ok(output);
                 }
@@ -1611,13 +1825,13 @@ pub fn step_resumable(
                     diagnostic: d.clone(),
                 });
                 state.status = "cleanup-pending".into();
-                store(&writer, &state)?;
-                let mut output = current_output(&state)?;
+                store(writer, state)?;
+                let mut output = current_output(state)?;
                 output.diagnostics.insert(0, d);
                 return Ok(output);
             }
         };
-        if let Err(d) = elapsed(&state, &now) {
+        if let Err(d) = elapsed(state, &now) {
             if d.code != "MCP_DEADLINE" {
                 return Err(d);
             }
@@ -1632,7 +1846,7 @@ pub fn step_resumable(
                 exact_result_framing: true,
             });
             session.pause_clock(&now)?;
-            return fail_state(&writer, &mut state, d);
+            return fail_state(writer, state, d);
         }
         let probe = state
             .session
@@ -1679,17 +1893,17 @@ pub fn step_resumable(
                 .expect("session checked")
                 .pause_clock(&now)?;
         }
-        store(&writer, &state)?;
+        store(writer, state)?;
     }
     if matches!(
         state.status.as_str(),
         "paused" | "cancel-requested" | "cleanup-pending"
-    ) || has_in_flight(&state)
+    ) || has_in_flight(state)
     {
-        return current_output(&state);
+        return current_output(state);
     }
-    ensure_predecessor(&state)?;
-    advance(&writer, &mut state)
+    ensure_predecessor(state)?;
+    advance(writer, state)
 }
 
 #[derive(Deserialize)]
@@ -1799,6 +2013,15 @@ pub fn settle_cancelled(
 ) -> Result<StepOutput, Diagnostic> {
     let writer = storage::Writer::acquire(path)?;
     let mut state = read_state(path)?;
+    settle_cancelled_locked(&writer, &mut state, probe_id, evidence_file)
+}
+
+fn settle_cancelled_locked(
+    writer: &storage::Writer,
+    state: &mut State,
+    probe_id: &str,
+    evidence_file: &Path,
+) -> Result<StepOutput, Diagnostic> {
     let session = state.session.as_ref().ok_or_else(tampered)?;
     if session.transport != Transport::Mcp {
         return Err(error(
@@ -1817,7 +2040,7 @@ pub fn settle_cancelled(
             )
         })?;
     let raw = storage::read_bytes(evidence_file, MAX_RESULT_BYTES as u64)?;
-    validate_cancellation(&state, attempt, probe_id, &raw)?;
+    validate_cancellation(state, attempt, probe_id, &raw)?;
     let session = state.session.as_mut().expect("session checked");
     let attempt = session.attempts.last_mut().expect("attempt checked");
     attempt.outcome = "cancelled".into();
@@ -1830,8 +2053,8 @@ pub fn settle_cancelled(
     });
     session.pause_clock(&discovery::timestamp())?;
     state.status = "paused".into();
-    store(&writer, &state)?;
-    current_output(&state)
+    store(writer, state)?;
+    current_output(state)
 }
 
 struct NativeBackend<'a, B> {
@@ -2533,7 +2756,7 @@ mod tests {
         .unwrap();
         assert_eq!(run_native(&path, &mut Native).unwrap().status, "complete");
         let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for producer in ["0.1.17", "0.1.18"] {
+        for producer in ["0.1.17", "0.1.18", "0.1.19"] {
             saved["producer_version"] = serde_json::json!(producer);
             assert_eq!(
                 saved["session"]["attempts"][0]["dispatch_phase"],
@@ -2541,7 +2764,7 @@ mod tests {
             );
             fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
-            let history = inspect_state_for_producer(&path, "0.1.19").unwrap();
+            let history = inspect_state_for_producer(&path, "0.1.20").unwrap();
             assert_eq!(history.status, "activated");
             assert!(!has_in_flight(&history));
             assert_eq!(fs::read(&path).unwrap(), before);
@@ -2580,7 +2803,7 @@ mod tests {
                 fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
                 let before = fs::read(&path).unwrap();
                 assert_eq!(
-                    inspect_state_for_producer(&path, "0.1.19")
+                    inspect_state_for_producer(&path, "0.1.20")
                         .unwrap_err()
                         .code,
                     "MCP_STATE_TAMPERED",
@@ -2648,5 +2871,258 @@ mod tests {
             "MCP_DEADLINE"
         );
         assert!(session.pause_clock("2026-01-31T23:59:59Z").is_err());
+    }
+
+    #[test]
+    fn locked_inventory_mutations_require_matching_owner_and_handle_moved_parents_and_aliases() {
+        use std::sync::atomic::AtomicU64;
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "cqlmatic-locked-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&directory.0).unwrap();
+        let owner_dir = directory.0.join("owner");
+        let copy_dir = directory.0.join("copy");
+        fs::create_dir(&owner_dir).unwrap();
+        fs::create_dir(&copy_dir).unwrap();
+        let owner_path = owner_dir.join("state.json");
+        let copy_path = copy_dir.join("state.json");
+        fs::write(&owner_path, b"{}").unwrap();
+        fs::write(&copy_path, b"{}").unwrap();
+
+        let request: DiscoverRequest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "environment": {
+                "cloud": "us1",
+                "tenant": "00000000000000000000000000000000",
+                "view": "synthetic_view"
+            },
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "sources": [{"repo": "synthetic"}],
+            "depth": "sources-only",
+            "max_queries": 4,
+            "max_seconds": 120
+        }))
+        .unwrap();
+        let state_path = directory.0.join("relay.json");
+        let pack_path = directory.0.join("pack.json");
+        let receipt_path = directory.0.join("receipt.json");
+        let owner_writer = storage::Writer::acquire(&owner_path).unwrap();
+        let init = init_inventory_resumable(
+            request.clone(),
+            &state_path,
+            &pack_path,
+            &receipt_path,
+            &owner_writer,
+        )
+        .unwrap();
+        let probe_id = init.probes[0]["probe_id"].as_str().unwrap().to_owned();
+        let relay_writer = storage::Writer::acquire(&state_path).unwrap();
+        dispatch_inventory(&relay_writer, &owner_writer, &probe_id).unwrap();
+        drop(relay_writer);
+        drop(owner_writer);
+
+        let answer_path = directory.0.join("answer.json");
+        fs::write(&answer_path, br#"{"result":[{"events":10}]}"#).unwrap();
+        let saved = inspect_state(&state_path).unwrap();
+        let mut cancel_fields = cancellation_report_fields(&saved).unwrap();
+        cancel_fields["outcome"] = json!("cancelled");
+        cancel_fields["cleanup"] = json!("confirmed");
+        cancel_fields["caller_assertion"] = json!("exact-host-attempt-terminal-cleanup");
+        let cancel_path = directory.0.join("cancel.json");
+        fs::write(&cancel_path, serde_json::to_vec(&cancel_fields).unwrap()).unwrap();
+
+        // Wrong owner fails inside the write lock for pause, step, and settlement without changing bytes.
+        let copy_writer = storage::Writer::acquire(&copy_path).unwrap();
+        let relay_writer = storage::Writer::acquire(&state_path).unwrap();
+        let before = fs::read(&state_path).unwrap();
+        assert_eq!(
+            State::pause_inventory(&relay_writer, &copy_writer)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            State::step_inventory(
+                &relay_writer,
+                &copy_writer,
+                &[(probe_id.clone(), answer_path.clone())]
+            )
+            .unwrap_err()
+            .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            State::step_inventory(&relay_writer, &copy_writer, &[])
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            State::settle_cancelled_inventory(&relay_writer, &copy_writer, &probe_id, &cancel_path)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        assert_eq!(
+            inspect_inventory_owner_path(&saved, &copy_path)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+
+        // Moving the recorded owner's parent away still yields DISCOVERY_INVENTORY_OWNER (not LOCAL_IO).
+        let moved_dir = directory.0.join("moved");
+        fs::rename(&owner_dir, &moved_dir).unwrap();
+        assert_eq!(
+            State::pause_inventory(&relay_writer, &copy_writer)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            State::step_inventory(&relay_writer, &copy_writer, &[])
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            inspect_inventory_owner_path(&saved, &copy_path)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        drop(relay_writer);
+        drop(copy_writer);
+
+        // Restoring the original parent restores ownership, including through a path alias.
+        fs::rename(&moved_dir, &owner_dir).unwrap();
+        let alias_path = {
+            #[cfg(unix)]
+            {
+                let link = directory.0.join("owner-link");
+                std::os::unix::fs::symlink(&owner_dir, &link).unwrap();
+                link.join("state.json")
+            }
+            #[cfg(not(unix))]
+            {
+                owner_dir.join(".").join("state.json")
+            }
+        };
+        assert!(inspect_inventory_owner_path(&saved, &alias_path).unwrap());
+        let alias_writer = storage::Writer::acquire(&alias_path).unwrap();
+        let relay_writer = storage::Writer::acquire(&state_path).unwrap();
+        assert_eq!(
+            State::pause_inventory(&relay_writer, &alias_writer)
+                .unwrap()
+                .status,
+            "cancel-requested"
+        );
+        assert_eq!(
+            State::settle_cancelled_inventory(
+                &relay_writer,
+                &alias_writer,
+                &probe_id,
+                &cancel_path
+            )
+            .unwrap()
+            .status,
+            "paused"
+        );
+        assert_eq!(
+            resume_inventory(&relay_writer, &alias_writer)
+                .unwrap()
+                .status,
+            "needs-probes"
+        );
+        dispatch_inventory(&relay_writer, &alias_writer, &probe_id).unwrap();
+        assert_eq!(
+            State::step_inventory(
+                &relay_writer,
+                &alias_writer,
+                &[(probe_id.clone(), answer_path.clone())]
+            )
+            .unwrap()
+            .status,
+            "complete"
+        );
+        drop(relay_writer);
+        drop(alias_writer);
+
+        // Unowned standalone format-3 checkpoints are refused by locked inventory mutations.
+        let unowned_state = directory.0.join("standalone.json");
+        let unowned_pack = directory.0.join("standalone-pack.json");
+        let unowned_receipt = directory.0.join("standalone-receipt.json");
+        init_resumable(
+            request.clone(),
+            &unowned_state,
+            &unowned_pack,
+            &unowned_receipt,
+            Transport::Mcp,
+        )
+        .unwrap();
+        let owner_writer = storage::Writer::acquire(&owner_path).unwrap();
+        let relay_writer = storage::Writer::acquire(&unowned_state).unwrap();
+        let unowned_before = fs::read(&unowned_state).unwrap();
+        assert_eq!(
+            State::pause_inventory(&relay_writer, &owner_writer)
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(
+            State::step_inventory(&relay_writer, &owner_writer, &[])
+                .unwrap_err()
+                .code,
+            "DISCOVERY_INVENTORY_OWNER"
+        );
+        assert_eq!(fs::read(&unowned_state).unwrap(), unowned_before);
+        drop(relay_writer);
+
+        // Format-2 legacy checkpoints step under the held lock and still refuse pause/settle.
+        let legacy_state = directory.0.join("legacy.json");
+        let legacy_pack = directory.0.join("legacy-pack.json");
+        let legacy_receipt = directory.0.join("legacy-receipt.json");
+        let legacy_init =
+            super::init(request, &legacy_state, &legacy_pack, &legacy_receipt).unwrap();
+        let legacy_probe = legacy_init.probes[0]["probe_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let relay_writer = storage::Writer::acquire(&legacy_state).unwrap();
+        assert_eq!(
+            State::pause_inventory(&relay_writer, &owner_writer)
+                .unwrap_err()
+                .code,
+            "MCP_STATE_RESTART"
+        );
+        assert_eq!(
+            State::settle_cancelled_inventory(
+                &relay_writer,
+                &owner_writer,
+                &legacy_probe,
+                &cancel_path
+            )
+            .unwrap_err()
+            .code,
+            "MCP_STATE_RESTART"
+        );
+        assert_eq!(
+            State::step_inventory(&relay_writer, &owner_writer, &[(legacy_probe, answer_path)])
+                .unwrap()
+                .status,
+            "complete"
+        );
     }
 }

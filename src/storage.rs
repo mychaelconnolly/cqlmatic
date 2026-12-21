@@ -1,4 +1,6 @@
 //! Protected local snapshots. All writers share one persistent lock inode.
+pub mod import;
+
 use crate::{
     contracts::Diagnostic,
     environment::{MAX_PACK_BYTES, Pack, PackData},
@@ -504,49 +506,89 @@ fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
 }
 
 pub fn legacy_data(directory: &Path) -> Result<PackData, Diagnostic> {
-    let dir = if directory.join("sources.jsonl").exists() {
-        directory.to_path_buf()
-    } else {
-        directory.join("environment")
-    };
-    let mut total = 0usize;
-    let mut load = |name: &str, optional: bool| -> Result<Vec<serde_json::Value>, Diagnostic> {
-        let path = dir.join(format!("{name}.jsonl"));
-        if optional && !path.exists() {
-            return Ok(vec![]);
+    let input = import::Input::legacy(directory);
+    input.require_valid(false)?;
+    Ok(input.data)
+}
+
+/// Publish a fresh directory only after every protected file is complete and synced.
+pub(super) fn publish_import_directory(
+    destination: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), Diagnostic> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let _writer = Writer::acquire(destination)?;
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(Diagnostic::error(
+            "IMPORT_OUTPUT",
+            "Import copy output must be a fresh directory.",
+        ));
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = parent.join(format!(
+        ".cqlmatic-import-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    #[cfg(unix)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&staging)
+        .map_err(|error| io("Cannot stage import copy", error))?;
+    let result = (|| {
+        for (name, bytes) in files {
+            if Path::new(name).components().count() != 1 || name == "." || name == ".." {
+                return Err(Diagnostic::error(
+                    "IMPORT_OUTPUT",
+                    "Import copy components need plain filenames.",
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options
+                .open(staging.join(name))
+                .map_err(|error| io("Cannot create import copy component", error))?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| io("Cannot sync import copy component", error))?;
         }
-        let raw = read_bytes(&path, MAX_PACK_BYTES)?;
-        total += raw.len();
-        if total as u64 > MAX_PACK_BYTES {
+        sync_directory(&staging).map_err(|error| io("Cannot sync staged import copy", error))?;
+        snapshot_fault(destination, "before-rename")?;
+        if fs::symlink_metadata(destination).is_ok() {
             return Err(Diagnostic::error(
-                "PACK_SIZE",
-                "Combined legacy files exceed 64 MiB.",
+                "IMPORT_OUTPUT",
+                "Import copy output must be a fresh directory.",
             ));
         }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| Diagnostic::error("PACK_UTF8", "Legacy data must be UTF-8."))?;
-        text.lines()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty())
-            .map(|(i, l)| {
-                serde_json::from_str(l).map_err(|e| {
-                    Diagnostic::error(
-                        "PACK_JSON",
-                        format!("Invalid {name}.jsonl line {}: {e}", i + 1),
-                    )
-                })
-            })
-            .collect()
-    };
-    let data = PackData {
-        sources: load("sources", false)?,
-        fields: load("fields", false)?,
-        values: load("values", true)?,
-        provenance: load("provenance", false)?,
-        annotations: load("annotations", true)?,
-    };
-    data.validate()?;
-    Ok(data)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Every import component is synced, the output is fresh, and the destination writer lock is held."
+        )]
+        fs::rename(&staging, destination)
+            .map_err(|error| io("Cannot publish import copy", error))?;
+        snapshot_fault(destination, "directory-sync")?;
+        sync_directory(parent).map_err(durability_error)
+    })();
+    if staging.exists() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Only this exclusively created import staging directory is removed after failed publication."
+        )]
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 pub fn write_receipt(path: &Path, value: &impl serde::Serialize) -> Result<(), Diagnostic> {

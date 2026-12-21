@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -15,7 +18,7 @@ use std::{
 #[path = "support/inventory_release.rs"]
 mod released;
 
-const PREVIOUS_PRODUCER: &str = "0.1.18";
+const PREVIOUS_PRODUCER: &str = "0.1.19";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -180,7 +183,10 @@ fn manifest_version(source: &Path) -> String {
 }
 
 fn verify_binary(binary: &Path, version: &str) {
-    let output = Command::new(binary).arg("--version").output().unwrap();
+    let output = cli_support::isolated_binary(binary)
+        .arg("--version")
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{} --version failed: {output:?}",
@@ -193,7 +199,7 @@ fn verify_binary(binary: &Path, version: &str) {
 }
 
 fn verify_current_profile(binary: &Path) {
-    let output = Command::new(binary)
+    let output = cli_support::isolated_binary(binary)
         .args(["catalog", "--profile"])
         .output()
         .unwrap();
@@ -445,7 +451,7 @@ fn command(binary: &Path, dir: &Path, action: Value) -> Output {
 fn command_with_flag(binary: &Path, dir: &Path, action: Value, flag: Option<&str>) -> Output {
     let request = dir.join("request.json");
     write(&request, &json!({"schema_version":1,"action":action}));
-    let mut command = Command::new(binary);
+    let mut command = cli_support::binary_in(binary, dir);
     command
         .args(["env", "inventory", "--json", "--state"])
         .arg(state(dir))
@@ -858,6 +864,12 @@ fn genuine_version_0117_timed_out_attempt_allows_unrelated_scout() {
 #[ignore = "Set CQLMATIC_V0118_BINARY to the unmodified release executable and run with CQLmatic 0.1.19 or later"]
 fn genuine_version_0118_timed_out_attempt_allows_unrelated_scout() {
     assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0118_BINARY", "0.1.18");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0119_BINARY to the unmodified release executable and run with CQLmatic 0.1.20 or later"]
+fn genuine_version_0119_timed_out_attempt_allows_unrelated_scout() {
+    assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0119_BINARY", "0.1.19");
 }
 
 fn assert_v6_timeout_allows_unrelated_scout(variable: &str, version: &str) {
@@ -1451,7 +1463,7 @@ fn earlier_discovery_expiry_is_recorded_once_with_the_guarded_action() {
     setup_with(binary, &dir.0);
     let path = synthetic_stuck_run(&dir.0, "0.1.6", false, HOSTED_FINAL_ANSWERS[2]);
     let before = fs::read(&path).unwrap();
-    let status = Command::new(binary)
+    let status = cli_support::binary_in(binary, &dir.0)
         .args(["status", "--json", "--brief", "--state"])
         .arg(state(&dir.0))
         .output()
@@ -1600,7 +1612,8 @@ fn release_binary(variable: &str, version: &str) -> PathBuf {
 }
 
 fn standalone_command(binary: &Path, path: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Output {
-    Command::new(binary)
+    let profile = path.parent().unwrap_or_else(|| Path::new("."));
+    cli_support::binary_in(binary, profile)
         .args(["env", "discover", "--mcp", "--state"])
         .arg(path)
         .args(args)
@@ -2133,7 +2146,7 @@ fn standalone_controls_keep_producer_pin_and_inventory_ownership() {
     write(&state(&dir.0), &inventory);
     reject(upgraded(), &dir.0, scout(), "MCP_STATE_PRODUCER");
     let before = snapshot(&dir.0);
-    let output = Command::new(upgraded())
+    let output = cli_support::binary_in(upgraded(), &dir.0)
         .args(["env", "discover", "--mcp", "--state"])
         .arg(&path)
         .arg("--resume")

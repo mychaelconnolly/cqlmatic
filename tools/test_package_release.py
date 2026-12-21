@@ -240,7 +240,8 @@ class ReleaseTests(unittest.TestCase):
         neutral = ('/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs',
                    '/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs')
         literals = ('git+https://', 'https://', 'http://', 'ftp://', 'file://', 'radr://5614542',
-                    'called `Result::unwrap()` on an `Err` value:', *neutral)
+                    'called `Result::unwrap()` on an `Err` value:',
+                    'env:repo:env:source:env:view:/ida nonempty ID with the documented record prefix', *neutral)
         for encoding in ('ascii', 'utf-16-le'):
             for literal in literals:
                 with self.subTest(encoding=encoding, kind='exact literal'):
@@ -258,6 +259,7 @@ class ReleaseTests(unittest.TestCase):
                         RELEASE.public_bytes(value.encode(encoding), 'synthetic prefixed path')
             for value in ('radr://5614543', 'radr://56145420',
                           neutral[0].replace('1.0.229', '1.0.230'),
+                          'env:repo:env:source:env:view:/identity/build.rs',
                           'called `Result::expect()` on an `Err` value:/assertion'):
                 with self.subTest(encoding=encoding, kind='unrecognized literal'), self.assertRaisesRegex(ValueError, 'workstation path'):
                     RELEASE.public_bytes(value.encode(encoding), 'synthetic unrecognized literal')

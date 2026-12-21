@@ -202,7 +202,13 @@ fn definite_rejection_http_status(status: u16) -> bool {
     matches!(status, 400 | 401 | 403 | 405 | 413 | 415 | 422 | 429)
 }
 
-fn lookup_instructions(repository: &str) -> Vec<String> {
+fn lookup_instructions(repository: &str, resume_unavailable: Option<&str>) -> Vec<String> {
+    let final_step = match resume_unavailable {
+        None => "After verified settlement pauses the checkpoint, run `cqlmatic env discover --execute --state STATE --resume` separately with valid credentials to continue within the original budgets.".into(),
+        Some(reason) => format!(
+            "After verified settlement closes cleanup history, resume is unavailable because {reason}; do not run `--resume` to start new searches."
+        ),
+    };
     vec![
         format!(
             "Locate the exact provider search or request record for repository '{repository}' using the protected lookup file's dispatch timestamp, exact query, and window. An unrelated identical query from another time or run does not match."
@@ -215,7 +221,7 @@ fn lookup_instructions(repository: &str) -> Vec<String> {
         ),
         "Attach a bound NativeSettlementEvidence JSON file carrying the settlement_binding fields plus a unique provider_correlation and terminal_record via `cqlmatic env discover --execute --state STATE --settle-native FILE`.".into(),
         "A bare assertion, bare HTTP 404, HTTP 202 Accepted, or elapsed local time cannot confirm non-start or cleanup. Without a trustworthy provider correlation, leave cleanup pending.".into(),
-        "After verified settlement pauses the checkpoint, run `cqlmatic env discover --execute --state STATE --resume` separately to continue within the original budgets.".into(),
+        final_step,
     ]
 }
 
@@ -562,6 +568,85 @@ fn require_native_session(state: &State) -> Result<&session::Session, Diagnostic
     Ok(session)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionBranch {
+    PackActivated,
+    ScoutOnlyNoChange,
+    AllSkippedNoChange,
+}
+
+impl CompletionBranch {
+    fn from_state(state: &State) -> Result<Option<Self>, Diagnostic> {
+        if state.status != "activated" {
+            return Ok(None);
+        }
+        match (&state.activation, &state.no_change) {
+            (Some(_), None) => Ok(Some(Self::PackActivated)),
+            (None, Some(_)) if state.request.scout_only => Ok(Some(Self::ScoutOnlyNoChange)),
+            (None, Some(_)) => Ok(Some(Self::AllSkippedNoChange)),
+            _ => Err(tampered()),
+        }
+    }
+
+    fn outcome_label(self) -> &'static str {
+        match self {
+            Self::PackActivated => "pack-activated",
+            Self::ScoutOnlyNoChange => "scout-only-no-change",
+            Self::AllSkippedNoChange => "all-skipped-no-change",
+        }
+    }
+
+    fn active_pack_updated(self) -> bool {
+        matches!(self, Self::PackActivated)
+    }
+}
+
+fn native_captures_complete(state: &State, resumable_by_this_build: bool) -> bool {
+    if !resumable_by_this_build
+        || !matches!(
+            state.status.as_str(),
+            "paused" | "needs-probes" | "cleanup-pending" | "cancel-requested"
+        )
+    {
+        return false;
+    }
+    let (candidate, report) = session::replay_native(state);
+    candidate.is_some() || (state.request.scout_only && report.status == "complete")
+}
+
+fn resume_unavailable_reason(
+    state: &State,
+    session: &session::Session,
+    resumable_by_this_build: bool,
+    expired: bool,
+    captures_complete: bool,
+    predecessor_error_code: Option<&str>,
+) -> Option<&'static str> {
+    if !resumable_by_this_build {
+        return Some("this checkpoint is read-only in this build");
+    }
+    if state.status == "failed" {
+        return Some("the run already reached terminal failure");
+    }
+    if let Some(code) = predecessor_error_code {
+        return Some(if code == "MCP_ACTIVATION_CONFLICT" {
+            "the starting pack changed (`MCP_ACTIVATION_CONFLICT`)"
+        } else {
+            "the starting pack could not be verified"
+        });
+    }
+    if captures_complete {
+        return None;
+    }
+    if expired {
+        return Some("the original active-time budget has expired");
+    }
+    if session.attempts.len() >= state.request.max_queries as usize {
+        return Some("the discovery attempt budget is exhausted");
+    }
+    None
+}
+
 /// Read-only redacted cleanup status for a native `--execute --state` checkpoint.
 /// Routine output omits tenant identifiers, raw queries, and raw provider job/correlation IDs.
 pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
@@ -633,34 +718,138 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
     let pending_total = automatic_cleanup_available + manual_settlement_required;
     let resumable_by_this_build = require_current_producer(&state).is_ok();
     let expired = session::time_limit_passed(&state, &now);
+    let completion_branch = CompletionBranch::from_state(&state)?;
+    let completion_outcome = completion_branch.map(CompletionBranch::outcome_label);
+    let active_pack_updated = match completion_branch {
+        Some(branch) => branch.active_pack_updated(),
+        None => visible_target(&state),
+    };
+    let captures_complete = native_captures_complete(&state, resumable_by_this_build);
+    let predecessor_error = if completion_branch.is_none() {
+        session::ensure_predecessor(&state).err()
+    } else {
+        None
+    };
+    let resume_unavailable = resume_unavailable_reason(
+        &state,
+        session,
+        resumable_by_this_build,
+        expired,
+        captures_complete,
+        predecessor_error.as_ref().map(|d| d.code.as_str()),
+    );
 
     let next_action = if !resumable_by_this_build {
-        format!(
-            "Checkpoint was written by CQLmatic {} and is read-only in this build ({}). Preserve the checkpoint and use its producing release for lifecycle actions.",
-            state.producer_version,
-            env!("CARGO_PKG_VERSION")
-        )
-    } else if manual_settlement_required > 0 {
-        "Export a protected local lookup record with `--write-lookup PATH`, correlate and stop the exact provider job outside CQLmatic if it started, attach bound provider evidence with `--settle-native FILE`, and then run `--resume` separately. Routine output remains redacted.".into()
-    } else if automatic_cleanup_available > 0 {
-        "Run `cqlmatic env discover --execute --state STATE --resume` to stop saved API job IDs automatically before continuing.".into()
-    } else if state.status == "paused" {
-        if expired {
-            "All attempts are settled, but the original active-time budget has expired; resume will not start new searches.".into()
+        let readonly_prefix = if state.producer_version != env!("CARGO_PKG_VERSION") {
+            format!(
+                "Checkpoint was written by CQLmatic {} and is read-only in this build ({}).",
+                state.producer_version,
+                env!("CARGO_PKG_VERSION")
+            )
         } else {
-            "All attempts are settled and the run is paused. Run `cqlmatic env discover --execute --state STATE --resume` to continue within the original budgets.".into()
+            format!(
+                "Checkpoint uses an earlier discovery plan ({}) and is read-only in this build ({}).",
+                state.discovery_algorithm,
+                env!("CARGO_PKG_VERSION")
+            )
+        };
+        match completion_branch {
+            Some(CompletionBranch::PackActivated) => format!(
+                "{readonly_prefix} Native discovery completed and activated its output pack. Preserve the checkpoint and use its producing release for lifecycle actions."
+            ),
+            Some(CompletionBranch::ScoutOnlyNoChange) => format!(
+                "{readonly_prefix} Native scout-only census completed with no active pack change; no output pack was created or activated (legacy status remains \"activated\" for completed checkpoints). Preserve the checkpoint; submit compatible scout evidence with inventory action `import-native-scout` or use its producing release for lifecycle actions."
+            ),
+            Some(CompletionBranch::AllSkippedNoChange) => format!(
+                "{readonly_prefix} Native skip-conflicts census completed with no active pack change: all census sources conflicted with narrower retained selector restrictions, the predecessor pack was left unchanged, and the census receipt was retained (legacy status remains \"activated\" for completed checkpoints). Preserve the checkpoint and use its producing release for lifecycle actions."
+            ),
+            None => format!(
+                "{readonly_prefix} Preserve the checkpoint and use its producing release for lifecycle actions."
+            ),
         }
-    } else if state.status == "activated" {
-        "Native discovery completed and activated its output pack.".into()
+    } else if manual_settlement_required > 0 {
+        if automatic_cleanup_available > 0 {
+            "Pending attempts include both saved API job IDs and unknown dispatches. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved job IDs automatically, and use `--write-lookup PATH`, provider correlation/external cleanup, and `--settle-native FILE` for unknown dispatches. Routine output remains redacted.".into()
+        } else if let Some(reason) = resume_unavailable {
+            format!(
+                "Automatic API cleanup is unavailable because no job ID was saved. Export a protected local lookup record with `--write-lookup PATH`, correlate and stop the exact provider job outside CQLmatic if it started, and attach bound provider evidence with `--settle-native FILE` to close cleanup history. Resume is unavailable afterward because {reason}. Routine output remains redacted."
+            )
+        } else {
+            "Automatic API cleanup is unavailable because no job ID was saved. Export a protected local lookup record with `--write-lookup PATH`, correlate and stop the exact provider job outside CQLmatic if it started, attach bound provider evidence with `--settle-native FILE`, and then run `--resume` separately with valid credentials. Routine output remains redacted.".into()
+        }
+    } else if automatic_cleanup_available > 0 {
+        if let Some(reason) = resume_unavailable {
+            format!(
+                "Saved API job ID cleanup is available. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs automatically (`--write-lookup` and `--settle-native` do not apply to saved job IDs); no new searches can start afterward because {reason}."
+            )
+        } else {
+            "Saved API job ID cleanup is available. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs automatically before continuing (`--write-lookup` and `--settle-native` do not apply to saved job IDs).".into()
+        }
+    } else if let Some(branch) = completion_branch {
+        match branch {
+            CompletionBranch::PackActivated => {
+                "Native discovery completed and activated its output pack.".into()
+            }
+            CompletionBranch::ScoutOnlyNoChange => {
+                "Native scout-only census completed with no active pack change; no output pack was created or activated (legacy status remains \"activated\" for completed checkpoints; inspect `completion_outcome` and `active_pack_updated`). Submit this checkpoint with inventory action `import-native-scout` (`proof_file`).".into()
+            }
+            CompletionBranch::AllSkippedNoChange => {
+                "Native skip-conflicts census completed with no active pack change: all census sources conflicted with narrower retained selector restrictions, the predecessor pack was left unchanged, and the census receipt was retained (legacy status remains \"activated\" for completed checkpoints; inspect `completion_outcome` and `active_pack_updated`).".into()
+            }
+        }
+    } else if state.status == "paused" {
+        if let Some(reason) = resume_unavailable {
+            format!(
+                "All attempts are settled and the run is paused, but resume is unavailable because {reason}; no new searches will start."
+            )
+        } else if captures_complete {
+            if state.request.scout_only {
+                "All attempts are settled and the scout census capture is already complete. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to finalize the scout checkpoint locally with no new searches and no pack activation.".into()
+            } else {
+                "All attempts are settled and all required captures are already complete. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to finalize activation locally with no new searches.".into()
+            }
+        } else {
+            "All attempts are settled and the run is paused. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to continue within the original budgets.".into()
+        }
+    } else if state.status == "activation-blocked" {
+        if predecessor_error.is_some() || inspect_activation_artifacts(&state).is_err() {
+            "Native discovery activation is blocked by a pack or receipt conflict; investigate the pack and receipt paths before retrying without `--resume`.".into()
+        } else if state.request.scout_only {
+            "Native scout-only completion is blocked (for example by a busy pack or receipt lock); no output pack was created or activated. Once the lock clears, retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish writing the scout receipt.".into()
+        } else {
+            "Native discovery activation is blocked (for example by a busy pack or receipt lock); the active pack has not been updated. Once the lock clears, retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from saved captures.".into()
+        }
+    } else if state.status == "activating" {
+        if pending_activation_conflict(&state).is_some() {
+            "Native discovery activation was interrupted and detected a pack or receipt conflict (`MCP_ACTIVATION_CONFLICT`); investigate the pack and receipt before retrying without `--resume`.".into()
+        } else if state.no_change.is_some() {
+            if state.request.scout_only {
+                "Native scout-only completion was interrupted before finalizing its receipt and checkpoint; no output pack was created or activated. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finalize the scout receipt.".into()
+            } else {
+                "Native skip-conflicts census completion was interrupted before finalizing its receipt and checkpoint; the active pack was not changed. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finalize the no-change receipt.".into()
+            }
+        } else if active_pack_updated {
+            "Native discovery activation was interrupted after the target pack became visible on disk. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to confirm durability and finalize the receipt.".into()
+        } else {
+            "Native discovery activation was interrupted before the target pack was committed. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from the frozen intent.".into()
+        }
     } else if state.status == "failed" {
         "Native discovery reached a terminal failure with no unresolved remote jobs.".into()
+    } else if let Some(reason) = resume_unavailable {
+        format!(
+            "No remote attempts are pending, and discovery cannot start new searches because {reason}."
+        )
+    } else if captures_complete {
+        "All required captures are already saved. Run `cqlmatic env discover --execute --state STATE` to finalize without starting new searches.".into()
     } else {
-        "Run `cqlmatic env discover --execute --state STATE` to continue native discovery.".into()
+        "Run `cqlmatic env discover --execute --state STATE` with valid credentials to continue native discovery.".into()
     };
 
     Ok(json!({
         "mode": "native",
         "status": state.status,
+        "completion_outcome": completion_outcome,
+        "active_pack_updated": active_pack_updated,
         "producer_version": state.producer_version,
         "resumable_by_this_build": resumable_by_this_build,
         "in_flight": session::has_in_flight(&state),
@@ -737,7 +926,19 @@ pub fn write_native_lookup(
     let repository = state.request.repository().to_owned();
     let probe_id = discovery::probe_id(&repository, &attempt.probe);
     let query_sha256 = sha256_hex(attempt.probe.query.as_bytes());
-    let instructions = lookup_instructions(&repository);
+    let now = discovery::timestamp();
+    let resumable_by_this_build = require_current_producer(&state).is_ok();
+    let expired = session::time_limit_passed(&state, &now);
+    let predecessor_error = session::ensure_predecessor(&state).err();
+    let resume_unavailable = resume_unavailable_reason(
+        &state,
+        session,
+        resumable_by_this_build,
+        expired,
+        false,
+        predecessor_error.as_ref().map(|d| d.code.as_str()),
+    );
+    let instructions = lookup_instructions(&repository, resume_unavailable);
 
     let record = NativeLookupRecord {
         format: "cqlmatic-native-lookup".into(),

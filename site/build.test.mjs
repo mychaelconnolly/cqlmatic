@@ -53,37 +53,41 @@ test('headings use fresh GitHub slugs from text, with explicit HTML anchors pres
   assert.throws(() => renderMarkdown('site/UNLISTED.md', '# Not allowed'), /Unapproved/);
 });
 
-test('README Try v0.1.19 emits the try-v0118, try-v0117 and try-v0116 compatibility anchors for historical links', t => {
-  const rendered = renderMarkdown('README.md', '# Project\n\n### Try v0.1.19\n');
-  assert.deepEqual(rendered.headings.map(heading => heading.id), ['project', 'try-v0119']);
+test('README Try v0.1.20 emits the try-v0119, try-v0118, try-v0117 and try-v0116 compatibility anchors for historical links', t => {
+  const rendered = renderMarkdown('README.md', '# Project\n\n### Try v0.1.20\n');
+  assert.deepEqual(rendered.headings.map(heading => heading.id), ['project', 'try-v0120']);
+  assert.ok(rendered.anchors.has('try-v0120'));
   assert.ok(rendered.anchors.has('try-v0119'));
   assert.ok(rendered.anchors.has('try-v0118'));
   assert.ok(rendered.anchors.has('try-v0117'));
   assert.ok(rendered.anchors.has('try-v0116'));
-  assert.match(rendered.html, /<h3 id="try-v0119"><a id="try-v0118"><\/a><a id="try-v0117"><\/a><a id="try-v0116"><\/a>Try v0\.1\.19<\/h3>/);
-  const setupRendered = renderMarkdown('docs/SETUP.md', '# Setup\n\n### Try v0.1.19\n');
+  assert.match(rendered.html, /<h3 id="try-v0120"><a id="try-v0119"><\/a><a id="try-v0118"><\/a><a id="try-v0117"><\/a><a id="try-v0116"><\/a>Try v0\.1\.20<\/h3>/);
+  const setupRendered = renderMarkdown('docs/SETUP.md', '# Setup\n\n### Try v0.1.20\n');
+  assert.equal(setupRendered.anchors.has('try-v0119'), false);
   assert.equal(setupRendered.anchors.has('try-v0118'), false);
   assert.equal(setupRendered.anchors.has('try-v0117'), false);
   assert.equal(setupRendered.anchors.has('try-v0116'), false);
-  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0118"></a>\n\n### Try v0.1.19\n'), /Duplicate anchor/);
-  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0117"></a>\n\n### Try v0.1.19\n'), /Duplicate anchor/);
-  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0116"></a>\n\n### Try v0.1.19\n'), /Duplicate anchor/);
+  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0119"></a>\n\n### Try v0.1.20\n'), /Duplicate anchor/);
+  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0118"></a>\n\n### Try v0.1.20\n'), /Duplicate anchor/);
+  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0117"></a>\n\n### Try v0.1.20\n'), /Duplicate anchor/);
+  assert.throws(() => renderMarkdown('README.md', '# Project\n\n<a id="try-v0116"></a>\n\n### Try v0.1.20\n'), /Duplicate anchor/);
 
   const root = fixture(t);
-  write(root, 'README.md', '# Project\n\n### Try v0.1.19\n');
-  write(root, 'CHANGELOG.md', '# Changelog\n\n## 0.1.18\n\n- Previous [README](README.md#try-v0118).\n\n## 0.1.17\n\n- Previous [README](README.md#try-v0117).\n\n## 0.1.0\n\n- Historical [README](README.md#try-v0116).\n');
+  write(root, 'README.md', '# Project\n\n### Try v0.1.20\n');
+  write(root, 'CHANGELOG.md', '# Changelog\n\n## 0.1.19\n\n- Previous [README](README.md#try-v0119).\n\n## 0.1.18\n\n- Previous [README](README.md#try-v0118).\n\n## 0.1.17\n\n- Previous [README](README.md#try-v0117).\n\n## 0.1.0\n\n- Historical [README](README.md#try-v0116).\n');
   const changelogBefore = digest(readFileSync(join(root, 'CHANGELOG.md')));
   buildSite({ root, commit: COMMIT });
   const dist = join(root, 'site/dist');
   const changelogHtml = readFileSync(join(dist, 'docs/changelog/index.html'), 'utf8');
+  assert.match(changelogHtml, /href="\/project\/#try-v0119"/);
   assert.match(changelogHtml, /href="\/project\/#try-v0118"/);
   assert.match(changelogHtml, /href="\/project\/#try-v0117"/);
   assert.match(changelogHtml, /href="\/project\/#try-v0116"/);
-  assert.match(readFileSync(join(dist, 'docs/project/index.html'), 'utf8'), /<h3 id="try-v0119"><a id="try-v0118"><\/a><a id="try-v0117"><\/a><a id="try-v0116"><\/a>Try v0\.1\.19<\/h3>/);
+  assert.match(readFileSync(join(dist, 'docs/project/index.html'), 'utf8'), /<h3 id="try-v0120"><a id="try-v0119"><\/a><a id="try-v0118"><\/a><a id="try-v0117"><\/a><a id="try-v0116"><\/a>Try v0\.1\.20<\/h3>/);
   assert.equal(digest(readFileSync(join(root, 'CHANGELOG.md'))), changelogBefore);
 
   write(root, 'README.md', '# Project\n\n### Try another version\n');
-  assert.throws(() => buildSite({ root, commit: COMMIT }), /Missing anchor in README\.md: try-v0118/);
+  assert.throws(() => buildSite({ root, commit: COMMIT }), /Missing anchor in README\.md: try-v0119/);
 });
 
 test('only agent-skill frontmatter is omitted, while source bytes are untouched', () => {
@@ -122,9 +126,9 @@ test('build rebases Markdown and raw HTML, binds GitHub links, and creates deter
   assert.equal((project.match(/data-theme-icon=/g) || []).length, 3);
   assert.ok(project.indexOf('<script src="/assets/theme.js">') < project.indexOf('<link rel="stylesheet"'));
   assert.doesNotMatch(project, /site\/public\/assets|Not an input/);
-  assert.match(project, /<meta name="description" content="Project README for CQLmatic 0\.1\.19\.">/);
-  assert.match(project, /CQLmatic <span>v0\.1\.19 documentation<\/span>/);
-  assert.deepEqual(JSON.parse(readFileSync(join(dist, 'BUILD.json'))), { source_commit: COMMIT, version: '0.1.19', documentation_pages: 30, hosts: HOSTS });
+  assert.match(project, /<meta name="description" content="Project README for CQLmatic 0\.1\.20\.">/);
+  assert.match(project, /CQLmatic <span>v0\.1\.20 documentation<\/span>/);
+  assert.deepEqual(JSON.parse(readFileSync(join(dist, 'BUILD.json'))), { source_commit: COMMIT, version: '0.1.20', documentation_pages: 30, hosts: HOSTS });
   assert.deepEqual(readFileSync(join(dist, 'docs/_headers')), readFileSync(join(root, 'site/public/_headers')));
   assert.ok(existsSync(join(dist, 'landing/_redirects')));
   assert.equal(existsSync(join(dist, 'docs/_redirects')), false);

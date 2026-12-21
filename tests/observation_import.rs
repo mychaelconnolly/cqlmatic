@@ -1,8 +1,10 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -25,12 +27,8 @@ impl Drop for Temp {
     }
 }
 
-fn cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    command
-        .env_remove("FALCON_CLIENT_ID")
-        .env_remove("FALCON_CLIENT_SECRET");
-    command
+fn cli() -> cli_support::IsolatedCommand {
+    cli_support::isolated_command()
 }
 
 #[test]

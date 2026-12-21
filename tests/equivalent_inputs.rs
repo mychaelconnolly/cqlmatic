@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     assess::{self, AssessOutcome, AssessRequest},
@@ -589,18 +592,7 @@ impl CliFixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        for var in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_STATE_HOME",
-            "XDG_DATA_HOME",
-            "XDG_CONFIG_HOME",
-        ] {
-            command.env(var, &self.dir);
-        }
-        command
+        cli_support::command_in(&self.dir)
     }
 
     fn state(&self) -> PathBuf {

@@ -1817,3 +1817,648 @@ fn follow_up_window_respects_earliest_start_and_seven_day_admission() {
         discovery::admit(&req, Some("2026-01-05T10:00:00Z"), end_cap).unwrap();
     }
 }
+
+fn array_pack(
+    end: &str,
+    retrieved: &str,
+    created: &str,
+    path: &str,
+    data_type: &str,
+    is_array: Option<bool>,
+) -> Pack {
+    let mut p = pack(end, retrieved, created, true, Some(0.5));
+    p.data.sources[0]["evidence"]["measured_fields"] = json!([path]);
+    p.data.fields[0]["path"] = json!(path);
+    p.data.fields[0]["data_type"] = json!(data_type);
+    match is_array {
+        Some(flag) => p.data.fields[0]["is_array"] = json!(flag),
+        None => {
+            p.data.fields[0].as_object_mut().unwrap().remove("is_array");
+        }
+    }
+    p.content_digest = p.digest().unwrap();
+    p.validate().unwrap();
+    p
+}
+
+fn check_array_query(
+    pack: &Pack,
+    query: &str,
+    require_observed: bool,
+) -> cqlmatic::contracts::Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context {
+                require_observed,
+                ..Context::default()
+            },
+        },
+        Some(pack),
+    )
+}
+
+#[test]
+fn direct_merge_aligns_qualified_array_shape_with_update_and_blocks_declared_promotion() {
+    let query = "#repo=events | array:length(items)";
+
+    // 1. Qualified observed array metadata (true, array type, or both) survives unknown
+    //    replacements identically across merge_with_notices and import_update.
+    for (label, old_type, old_flag, expected_type, expected_flag) in [
+        ("type-and-true", "array", Some(true), "array", json!(true)),
+        ("type-only", "array", None, "array", Value::Null),
+        ("true-only", "unknown", Some(true), "unknown", json!(true)),
+        (
+            "element-type-and-true",
+            "string",
+            Some(true),
+            "string",
+            json!(true),
+        ),
+    ] {
+        let old = array_pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "items[]",
+            old_type,
+            old_flag,
+        );
+        let mut fresh = array_pack(
+            "2026-01-04T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "items[]",
+            "unknown",
+            None,
+        );
+        fresh.data.fields[0]["is_array"] = Value::Null;
+        fresh.content_digest = fresh.digest().unwrap();
+        fresh.validate().unwrap();
+
+        let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+        assert!(notices.is_empty(), "{label}: {notices:?}");
+        let updated = environment::import_update(&old, &fresh, &BTreeSet::new()).unwrap();
+        assert!(
+            updated.not_applied.is_empty(),
+            "{label}: {:?}",
+            updated.not_applied
+        );
+
+        for (mode, pack) in [("merge", &merged), ("update", &updated.pack)] {
+            assert_eq!(field(pack)["data_type"], expected_type, "{label}/{mode}");
+            assert_eq!(field(pack)["is_array"], expected_flag, "{label}/{mode}");
+            let strict = check_array_query(pack, query, true);
+            assert_eq!(
+                strict.outcome,
+                Outcome::Ready,
+                "{label}/{mode}: {:?}",
+                strict.grounding
+            );
+            let lenient = check_array_query(pack, query, false);
+            assert_eq!(
+                lenient.grounding.basis["events:*:items[]"], "observed in a bounded sample",
+                "{label}/{mode}"
+            );
+        }
+    }
+
+    // 2. Explicit false (observed or declared-only) survives unknown replacements and blocks
+    //    items[] punctuation from earning strict array credit.
+    for (label, old_type, declared_only) in [
+        ("observed-unknown-false", "unknown", false),
+        ("observed-string-false", "string", false),
+        ("declared-unknown-false", "unknown", true),
+    ] {
+        let mut old = array_pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "items[]",
+            old_type,
+            Some(false),
+        );
+        if declared_only {
+            old.data.fields[0]["evidence_kind"] = json!("declared");
+            old.data.fields[0]["coverage"] = json!({"declared": true});
+            old.data.fields[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("observation_window");
+            old.data.provenance[0]["source_type"] = json!("manual-curation");
+            old.data.provenance[0]["coverage_status"] = json!("declared-only");
+            old.content_digest = old.digest().unwrap();
+            old.validate().unwrap();
+        }
+        let fresh = array_pack(
+            "2026-01-04T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "items[]",
+            "unknown",
+            None,
+        );
+        let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+        assert!(notices.is_empty(), "{label}: {notices:?}");
+        let updated = environment::import_update(&old, &fresh, &BTreeSet::new()).unwrap();
+        assert!(
+            updated.not_applied.is_empty(),
+            "{label}: {:?}",
+            updated.not_applied
+        );
+        for (mode, pack) in [("merge", &merged), ("update", &updated.pack)] {
+            assert_eq!(field(pack)["data_type"], old_type, "{label}/{mode}");
+            assert_eq!(field(pack)["is_array"], false, "{label}/{mode}");
+            let strict = check_array_query(pack, query, true);
+            assert_eq!(
+                strict.outcome,
+                Outcome::NeedsContext,
+                "{label}/{mode}: {:?}",
+                strict.grounding
+            );
+        }
+    }
+
+    // 3. Declared-only (and documented / partial / manual / stale / observed-false) arrays
+    //    keep declaration provenance separate and NEVER promote array shape onto observed data.
+    for reason in [
+        "declared-only",
+        "documented-only",
+        "partial-proof",
+        "manual-proof",
+        "not-reobserved",
+        "observed-false",
+        "stale-source",
+        "declared-source",
+    ] {
+        let mut old = array_pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "items[]",
+            "array",
+            Some(true),
+        );
+        match reason {
+            "declared-only" => {
+                old.data.fields[0]["evidence_kind"] = json!("declared");
+                old.data.fields[0]["coverage"] = json!({"declared": true});
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observation_window");
+                old.data.provenance[0]["source_type"] = json!("manual-curation");
+                old.data.provenance[0]["coverage_status"] = json!("declared-only");
+            }
+            "documented-only" => {
+                old.data.fields[0]["evidence_kind"] = json!("documented");
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coverage");
+                old.data.fields[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observation_window");
+            }
+            "partial-proof" => {
+                old.data.provenance[0]["coverage_status"] = json!("partial");
+            }
+            "manual-proof" => {
+                old.data.provenance[0]["source_type"] = json!("manual-curation");
+            }
+            "not-reobserved" => {
+                old.data.fields[0]["refresh_status"] = json!("not-reobserved");
+            }
+            "observed-false" => {
+                old.data.fields[0]["coverage"]["observed"] = json!(false);
+                old.data.fields[0]["coverage"]["rate"] = json!(0.0);
+            }
+            "stale-source" => {
+                old.data.sources[0]["inventory_status"] = json!("stale");
+            }
+            "declared-source" => {
+                old.data.sources[0]["inventory_status"] = json!("declared-only");
+            }
+            _ => unreachable!(),
+        }
+        old.content_digest = old.digest().unwrap();
+        old.validate().unwrap();
+
+        let mut fresh = array_pack(
+            "2026-01-05T00:00:00Z",
+            "2026-01-06T00:00:00Z",
+            "2026-01-06T00:00:00Z",
+            "items[]",
+            "unknown",
+            None,
+        );
+        set_start(&mut fresh, "2026-01-04T00:00:00Z");
+        fresh.data.fields[0]["is_array"] = Value::Null;
+        fresh.content_digest = fresh.digest().unwrap();
+        fresh.validate().unwrap();
+
+        let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+        assert!(notices.is_empty(), "{reason}: {notices:?}");
+        assert_eq!(field(&merged)["data_type"], "unknown", "{reason}");
+        assert!(field(&merged)["is_array"].is_null(), "{reason}");
+        let lenient = check_array_query(&merged, query, false);
+        assert_eq!(
+            lenient.grounding.basis["events:*:items[]"],
+            "query-supplied; not measured in selected pack",
+            "{reason}"
+        );
+        if reason == "declared-only" {
+            assert_eq!(field(&merged)["coverage"]["declared"], true);
+            assert!(
+                field(&merged)["provenance_ids"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&old.data.provenance[0]["id"])
+            );
+            // Historical replay preserves legacy retain_field_metadata compatibility.
+            let historical = environment::merge_historical(&old, &fresh).unwrap();
+            assert_eq!(field(&historical)["data_type"], "array");
+            assert_eq!(field(&historical)["is_array"], true);
+        }
+
+        let updated = environment::import_update(&old, &fresh, &BTreeSet::new()).unwrap();
+        assert!(
+            updated.not_applied.is_empty(),
+            "{reason}: {:?}",
+            updated.not_applied
+        );
+        assert_eq!(field(&updated.pack)["data_type"], "unknown", "{reason}");
+        assert!(field(&updated.pack)["is_array"].is_null(), "{reason}");
+        if reason == "declared-only" {
+            assert_eq!(field(&updated.pack)["coverage"]["declared"], true);
+        }
+    }
+
+    // 3b. Incoming declared-only array never promotes retained observed unknown, while a
+    //     non-bracketed qualified observed array survives an unknown replacement.
+    let obs_unknown = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "tags",
+        "unknown",
+        None,
+    );
+    let mut decl_in = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "tags",
+        "array",
+        Some(true),
+    );
+    decl_in.data.fields[0]["evidence_kind"] = json!("declared");
+    decl_in.data.fields[0]["coverage"] = json!({"declared": true});
+    decl_in.data.fields[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_window");
+    decl_in.data.provenance[0]["source_type"] = json!("manual-curation");
+    decl_in.data.provenance[0]["coverage_status"] = json!("declared-only");
+    decl_in.content_digest = decl_in.digest().unwrap();
+    decl_in.validate().unwrap();
+    let (kept_unk, notices) = environment::merge_with_notices(&obs_unknown, &decl_in).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(field(&kept_unk)["data_type"], "unknown");
+    assert!(field(&kept_unk)["is_array"].is_null());
+
+    let qual_tags = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "tags",
+        "array",
+        Some(true),
+    );
+    let unk_tags = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "tags",
+        "unknown",
+        None,
+    );
+    let (merged_tags, notices) = environment::merge_with_notices(&qual_tags, &unk_tags).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(field(&merged_tags)["data_type"], "array");
+    assert_eq!(field(&merged_tags)["is_array"], true);
+
+    // 4. Source identity isolation with remapped incoming source IDs.
+    let mut old_a = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "items[]",
+        "array",
+        Some(true),
+    );
+    let mut old_b = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "items[]",
+        "unknown",
+        Some(false),
+    );
+    old_b.data.sources[0]["id"] = json!("env:repo:other");
+    old_b.data.sources[0]["name"] = json!("other");
+    old_b.data.sources[0]["selectors"]["repo"] = json!("other");
+    old_b.data.fields[0]["id"] = json!("env:field:other:items");
+    old_b.data.fields[0]["source_id"] = json!("env:repo:other");
+    old_a.data.sources.push(old_b.data.sources[0].clone());
+    old_a.data.fields.push(old_b.data.fields[0].clone());
+    old_a.content_digest = old_a.digest().unwrap();
+    old_a.validate().unwrap();
+
+    let mut fresh_a = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "items[]",
+        "unknown",
+        None,
+    );
+    fresh_a.data.sources[0]["id"] = json!("env:repo:remapped-events");
+    fresh_a.data.fields[0]["id"] = json!("env:field:remapped-events:items");
+    fresh_a.data.fields[0]["source_id"] = json!("env:repo:remapped-events");
+    let mut fresh_b = fresh_a.clone();
+    fresh_b.data.sources[0]["id"] = json!("env:repo:remapped-other");
+    fresh_b.data.sources[0]["name"] = json!("other");
+    fresh_b.data.sources[0]["selectors"]["repo"] = json!("other");
+    fresh_b.data.fields[0]["id"] = json!("env:field:remapped-other:items");
+    fresh_b.data.fields[0]["source_id"] = json!("env:repo:remapped-other");
+    fresh_a.data.sources.push(fresh_b.data.sources[0].clone());
+    fresh_a.data.fields.push(fresh_b.data.fields[0].clone());
+    fresh_a.content_digest = fresh_a.digest().unwrap();
+    fresh_a.validate().unwrap();
+
+    let (merged, notices) = environment::merge_with_notices(&old_a, &fresh_a).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(merged.data.fields[0]["source_id"], "env:repo:events");
+    assert_eq!(merged.data.fields[0]["data_type"], "array");
+    assert_eq!(merged.data.fields[0]["is_array"], true);
+    assert_eq!(merged.data.fields[1]["source_id"], "env:repo:other");
+    assert_eq!(merged.data.fields[1]["data_type"], "unknown");
+    assert_eq!(merged.data.fields[1]["is_array"], false);
+    assert_eq!(
+        check_array_query(&merged, "#repo=events | array:length(items)", true).outcome,
+        Outcome::Ready
+    );
+    assert_eq!(
+        check_array_query(&merged, "#repo=other | array:length(items)", true).outcome,
+        Outcome::NeedsContext
+    );
+}
+
+#[test]
+fn direct_merge_resolves_array_shape_contradictions_conservatively_with_notices() {
+    let query = "#repo=events | array:length(items)";
+
+    // 1. Self-contradictory incoming (`data_type: "array"` + `is_array: false`, matched and
+    //    unmatched) and self-contradictory retained records merged with unknown incoming.
+    let old = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "items[]",
+        "unknown",
+        None,
+    );
+    let fresh = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "items[]",
+        "array",
+        Some(false),
+    );
+    let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "FIELD_ARRAY_SHAPE_CONFLICT"
+                && n.message.contains("env:repo:events")
+                && n.message.contains("items[]")),
+        "array-with-false: {notices:?}"
+    );
+    assert_eq!(field(&merged)["data_type"], "unknown", "array-with-false");
+    assert_eq!(field(&merged)["is_array"], false, "array-with-false");
+    assert_eq!(
+        check_array_query(&merged, query, true).outcome,
+        Outcome::NeedsContext,
+        "array-with-false"
+    );
+
+    // Unmatched new self-contradictory field.
+    let mut old_other = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "other",
+        "string",
+        Some(false),
+    );
+    old_other.data.fields[0]["id"] = json!("env:field:other");
+    old_other.content_digest = old_other.digest().unwrap();
+    old_other.validate().unwrap();
+    let (added, add_notices) = environment::merge_with_notices(&old_other, &fresh).unwrap();
+    assert!(
+        add_notices
+            .iter()
+            .any(|n| n.code == "FIELD_ARRAY_SHAPE_CONFLICT"),
+        "array-with-false unmatched: {add_notices:?}"
+    );
+    let added_items = added
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "items[]")
+        .unwrap();
+    assert_eq!(
+        added_items["data_type"], "unknown",
+        "array-with-false unmatched"
+    );
+    assert_eq!(added_items["is_array"], false, "array-with-false unmatched");
+    assert_eq!(
+        check_array_query(&added, query, true).outcome,
+        Outcome::NeedsContext,
+        "array-with-false unmatched"
+    );
+
+    // Self-contradictory retained merged with unknown incoming.
+    let bad_old = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "items[]",
+        "array",
+        Some(false),
+    );
+    let unknown_fresh = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "items[]",
+        "unknown",
+        None,
+    );
+    let (resolved, res_notices) =
+        environment::merge_with_notices(&bad_old, &unknown_fresh).unwrap();
+    assert!(
+        res_notices
+            .iter()
+            .any(|n| n.code == "FIELD_ARRAY_SHAPE_CONFLICT"),
+        "array-with-false bad-old: {res_notices:?}"
+    );
+    assert_eq!(
+        field(&resolved)["data_type"],
+        "unknown",
+        "array-with-false bad-old"
+    );
+    assert_eq!(
+        field(&resolved)["is_array"],
+        false,
+        "array-with-false bad-old"
+    );
+    assert_eq!(
+        check_array_query(&resolved, query, true).outcome,
+        Outcome::NeedsContext,
+        "array-with-false bad-old"
+    );
+
+    // 2. Retained vs incoming disagreements (including cross-field combinations that previously
+    //    synthesized contradictory `data_type: "array", is_array: false` or `"string", true`).
+    for (label, old_type, old_flag, new_type, new_flag, expected_type) in [
+        (
+            "false-vs-array-null",
+            "unknown",
+            Some(false),
+            "array",
+            None,
+            "unknown",
+        ),
+        (
+            "string-null-vs-true",
+            "string",
+            None,
+            "unknown",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "false-vs-array-true",
+            "unknown",
+            Some(false),
+            "array",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "string-false-vs-string-true",
+            "string",
+            Some(false),
+            "string",
+            Some(true),
+            "unknown",
+        ),
+        (
+            "string-true-vs-string-false",
+            "string",
+            Some(true),
+            "string",
+            Some(false),
+            "string",
+        ),
+        (
+            "array-true-vs-false",
+            "array",
+            Some(true),
+            "unknown",
+            Some(false),
+            "unknown",
+        ),
+        (
+            "true-vs-string-null",
+            "unknown",
+            Some(true),
+            "string",
+            None,
+            "string",
+        ),
+        (
+            "array-true-vs-string-false",
+            "array",
+            Some(true),
+            "string",
+            Some(false),
+            "string",
+        ),
+    ] {
+        let old = array_pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "items[]",
+            old_type,
+            old_flag,
+        );
+        let fresh = array_pack(
+            "2026-01-04T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "items[]",
+            new_type,
+            new_flag,
+        );
+        let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.code == "FIELD_ARRAY_SHAPE_CONFLICT"),
+            "{label}: {notices:?}"
+        );
+        assert_eq!(field(&merged)["data_type"], expected_type, "{label}");
+        assert_eq!(field(&merged)["is_array"], false, "{label}");
+        assert_eq!(
+            check_array_query(&merged, query, true).outcome,
+            Outcome::NeedsContext,
+            "{label}"
+        );
+    }
+
+    // 3. Older consistent incoming with contradictory array shape (FieldUpdate::Keep) keeps
+    //    retained evidence untouched and still surfaces FIELD_ARRAY_SHAPE_CONFLICT.
+    let newer_retained = array_pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        "items[]",
+        "unknown",
+        Some(false),
+    );
+    let older_conflicting = array_pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-06T00:00:00Z",
+        "2026-01-06T00:00:00Z",
+        "items[]",
+        "array",
+        Some(true),
+    );
+    let (kept, notices) =
+        environment::merge_with_notices(&newer_retained, &older_conflicting).unwrap();
+    assert_eq!(field(&kept), field(&newer_retained));
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "FIELD_ARRAY_SHAPE_CONFLICT"),
+        "{notices:?}"
+    );
+}

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::*,
     discovery::{self, Capture, DiscoverReport, DiscoverRequest, Probe},
@@ -12,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -481,8 +484,7 @@ fn wire_probe(wire: &Value) -> Probe {
     }
 }
 fn strict_check(dir: &Temp, pack: &Path, query: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("HOME", &dir.0)
+    cli_support::command_in(&dir.0)
         .args(["check", query, "--pack"])
         .arg(pack)
         .args(["--require-observed", "--json"])
@@ -1246,8 +1248,7 @@ impl<'a> Inventory<'a> {
     fn call(&self, action: Value) -> Value {
         let file = self.dir.path("request.json");
         write(&file, &json!({"schema_version":1,"action":action}));
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.dir.0)
+        let output = cli_support::command_in(&self.dir.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
@@ -1262,8 +1263,7 @@ impl<'a> Inventory<'a> {
         serde_json::from_slice(&output.stdout).unwrap()
     }
     fn status(&self) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.dir.0)
+        let output = cli_support::command_in(&self.dir.0)
             .args(["status", "--json", "--state"])
             .arg(self.state())
             .output()
@@ -1459,7 +1459,9 @@ fn two_runs_apply_within_run_precedence_separately() {
         &run0_world,
         0,
     );
-    assert!(read(&inventory.state())["pending_inventory"][0]["resolution"].is_null());
+    let pending = &read(&inventory.state())["pending_inventory"][0];
+    assert!(pending["resolution"].is_null());
+    assert_eq!(pending["fields"], json!(["#event.dataset", "later"]));
 
     let run1_world = World {
         total_a: 100,

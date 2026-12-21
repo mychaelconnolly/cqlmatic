@@ -1434,6 +1434,45 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     Some((outputs, retains))
 }
 
+fn filter_writes_for_aggregate(
+    filter: &crate::language::ast::Filter,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    use crate::language::ast::{Filter, Pattern};
+    match filter {
+        Filter::And(items) | Filter::Or(items) => items
+            .iter()
+            .all(|item| filter_writes_for_aggregate(item, out)),
+        Filter::Not(inner) => filter_writes_for_aggregate(inner, out),
+        Filter::Compare {
+            value: Pattern::Regex { pattern, .. },
+            ..
+        }
+        | Filter::Text(Pattern::Regex { pattern, .. }) => {
+            let Ok(info) = crate::language::validate::regex_analysis(pattern) else {
+                return false;
+            };
+            out.extend(info.captures);
+            true
+        }
+        Filter::Compare {
+            value: Pattern::Parameter(_),
+            ..
+        }
+        | Filter::Text(Pattern::Parameter(_)) => false,
+        Filter::Call(call) => crate::app::pure_filter_call(call),
+        Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => true,
+    }
+}
+
+fn filter_preserves_field(filter: &crate::language::ast::Filter, field: &str) -> bool {
+    let mut writes = BTreeSet::new();
+    filter_writes_for_aggregate(filter, &mut writes)
+        && !writes
+            .iter()
+            .any(|written| crate::app::field_change_covers(written, field))
+}
+
 /// Exact output names that more than one grouping key or direct aggregate of a `stats` or
 /// `groupBy` call writes. A value selector's copy of a grouping key equals the key, so it does not
 /// count. A call with unresolved or parameterized arguments reports none.
@@ -1474,9 +1513,10 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
                     matches!(
                         steps.split_last(),
                         Some((last, prefix))
-                            if prefix
-                                .iter()
-                                .all(|step| matches!(step.as_ref(), Step::Filter(_)))
+                            if prefix.iter().all(|step| matches!(
+                                step.as_ref(),
+                                Step::Filter(filter) if filter_preserves_field(filter, name)
+                            ))
                                 && matches!(
                                     last.as_ref(),
                                     Step::Call(call) if selector_copies(call, name)
@@ -1689,6 +1729,9 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                         outputs = branch_outputs;
                         retains &= retains_branch;
                         complete = branches_complete;
+                    }
+                    Step::Filter(filter) => {
+                        complete &= filter_writes_for_aggregate(filter, &mut outputs);
                     }
                     _ => {}
                 }
