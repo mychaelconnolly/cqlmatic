@@ -1561,9 +1561,11 @@ impl Shell {
                 ),
                 "' 2>/dev/null; exit 0",
             ),
+            // Native processes update the global exit code. Assigning a local
+            // variable in the client's script block would hide a failed launch.
             Self::PowerShell => (
-                "try { $LASTEXITCODE = 0; $o = Invoke-Expression '".into(),
-                "' 2>$null; if ($LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
+                "try { $global:LASTEXITCODE = 0; $o = Invoke-Expression '".into(),
+                "' 2>$null; if ($global:LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
             ),
             Self::Cmd => (String::new(), " 2>nul & exit 0"),
         }
@@ -4467,8 +4469,8 @@ mod tests {
         let ps_direct = command(&args, "claude-code", Shell::PowerShell).unwrap();
         let ps_buffered = Shell::PowerShell.fail_open(&ps_direct, false);
         assert!(
-            ps_buffered.contains("$LASTEXITCODE = 0; $o = Invoke-Expression")
-                && ps_buffered.contains("if ($LASTEXITCODE -eq 0 -and $o) { $o }"),
+            ps_buffered.contains("$global:LASTEXITCODE = 0; $o = Invoke-Expression")
+                && ps_buffered.contains("if ($global:LASTEXITCODE -eq 0 -and $o) { $o }"),
             "{ps_buffered}"
         );
         assert_eq!(invocation_kind(Shell::PowerShell, &ps_buffered), "wrapped");

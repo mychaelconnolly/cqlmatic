@@ -498,9 +498,9 @@ fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
                 "' 2>/dev/null; exit 0",
             ),
             ("claude-code" | "codex", true) => (
-                "try { Invoke-Expression '",
+                "try { $global:LASTEXITCODE = 0; $o = Invoke-Expression '",
                 "''",
-                "' 2>$null } catch {}; exit 0",
+                "' 2>$null; if ($global:LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
             ),
             _ => ("", "'", ""),
         };
@@ -4036,14 +4036,25 @@ fn installed_guard_runs_the_way_each_client_starts_it_and_fails_open() {
             programs
                 .push("Write-Output '> synthetic@1.0.0 guard'; & cmd.exe /c 'exit 1' #".to_owned());
         }
-        for program in programs {
+        let ask_wrapped = |program: &str| {
             let mut installer = Command::new(&executable);
             isolated(&mut installer, &dir.0)
                 .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--install", "--dry-run", "--program", &program, "--state"])
+                .args(["--install", "--dry-run", "--program", program, "--state"])
                 .arg(&state);
             let preview = report(&mut installer);
-            for output in ask(preview["command"].as_str().unwrap(), INVALID) {
+            ask(preview["command"].as_str().unwrap(), SORT_HEAD)
+        };
+        for output in ask_wrapped(&quoted) {
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(denial(Some(answer)).contains("CQL_SORT_HEAD"));
+        }
+        for program in programs {
+            for output in ask_wrapped(&program) {
                 assert!(
                     output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
                     "{program}: {output:?}"
