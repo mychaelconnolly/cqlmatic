@@ -2,10 +2,10 @@
   "version": "0.1.20",
   "binaries": {
     "darwin-arm64": {
-      "sha256": "364449758ead5f10d8c9cb2c5bd0cd5997ae0d73ee1294faaf953ce4b3bc7ddf"
+      "sha256": "c6410ec57b983c4b831452102273548f5b212622fda5cbddcb7e7c8833636d2c"
     },
     "linux-x64": {
-      "sha256": "d8c82ec116f61342ef72da13324c3cc7b2b79d5185fc415c8ebda697b8a68650"
+      "sha256": "61209efa7196f2dae797e182789ef6b7cf45d9d6bbcd34e5348171240805d48a"
     }
   }
 }

@@ -392,6 +392,8 @@ Brief status reports recorded discovery cleanup and unfinished work with fixed n
 
 An explicit full-window zero has measurement provenance but `observed: false`; it does not mean the parser cannot produce the field in another window. A fieldset sample alone is insufficient for status to promote qualifying field presence. `declared`, `measured`, `observed`, `not_reobserved`, and evidence dates must be read separately. A declared but unobserved field can remain `REVIEW` even after zero measurement satisfies its measurement requirement. Current measurement status uses the active field's own qualifying provenance, not unrelated retained history. Older, tied or unorderable contradictory field measurements cannot replace current field evidence; a rejected refresh leaves the previous snapshot intact. Full source/parser review remains separate from measurement completion.
 
+When two names for the same field have equally recent measurements that disagree on presence or rate, status counts the field as unmeasured and keeps it eligible for another measurement. For legacy records without dated windows, CQLmatic compares retrieval times. A newer legacy record or a qualified measurement can resolve a legacy tie. An update that rejects an observation also leaves the retained array shape intact.
+
 ## Cost, recovery, and freshness
 
 CQLmatic makes no model calls. Assistant orchestration, tool answers, parser interpretation, and refinements consume model tokens. Broad environments can need many runs. Narrow source/time scope controls scan cost; row caps alone do not.

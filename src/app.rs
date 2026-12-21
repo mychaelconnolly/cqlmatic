@@ -1183,6 +1183,7 @@ impl Flow {
         removed.iter().any(|removed| {
             removed == field || removed.contains("[]") && array_element(field, removed)
         }) && !self.produces(field)
+            && !self.conditional.contains(field)
     }
     fn absent(&self, field: &str) -> bool {
         self.removed_in(&self.removed, field)
@@ -1197,7 +1198,7 @@ impl Flow {
                 })
     }
     fn array_absent(&self, array: &str) -> bool {
-        !self.arrays.iter().any(|known| array_covers(known, array))
+        !self.array_produces(array)
             && (self.removed.iter().any(|removed| {
                 removed == array || removed.contains("[]") && array_covers(removed, array)
             }) || !self.unknown_namespace(array)
@@ -1412,6 +1413,42 @@ fn project(state: &mut Flow, fields: BTreeSet<String>) {
     state.unknown_enrichment = false;
     state.unknown_prefixes.clear();
     state.unverified_fields = unverified;
+}
+fn project_patterns(state: &mut Flow, patterns: &[&str]) {
+    let matches = |field: &str| {
+        patterns
+            .iter()
+            .any(|pattern| crate::catalog::field_pattern_matches(pattern, field))
+    };
+    // An explicit index can survive a projection that removes the rest of its array.
+    for &field in patterns.iter().filter(|p| !p.contains(['*', '?'])) {
+        if state.produces(field) {
+            state.derived.insert(field.into());
+        } else if state.conditional(field) {
+            state.conditional.insert(field.into());
+        }
+        if let Some(available) = &mut state.available {
+            available.insert(field.into());
+        }
+    }
+    let mut dropped = Vec::new();
+    for set in [
+        &mut state.derived,
+        &mut state.conditional,
+        &mut state.arrays,
+        &mut state.conditional_arrays,
+    ] {
+        dropped.extend(set.extract_if(.., |field| !matches(field)));
+    }
+    for field in dropped {
+        state.remove(field);
+    }
+    state.definite.retain(|field| matches(field));
+    state.unverified_fields.retain(|field| matches(field));
+    if let Some(available) = &mut state.available {
+        available.retain(|field| matches(field));
+    }
+    state.export = None;
 }
 fn split_members(state: &Flow, prefix: &str) -> BTreeSet<String> {
     let root = format!("{prefix}[]");
@@ -2151,6 +2188,15 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             }
         } else if role == crate::catalog::ArgumentRole::InputField {
             for field in fields_of(value) {
+                if matches!(resolved.function.name, "select" | "table")
+                    && name == "fields"
+                    && field.contains(['*', '?'])
+                {
+                    if state.available.is_none() || state.unverified(&field) {
+                        add_unknown(state, &field, out);
+                    }
+                    continue;
+                }
                 if resolved.function.name == "array:append"
                     && name == "array"
                     && state.array_absent(&field)
@@ -2367,13 +2413,8 @@ fn apply_captures(
     repeat: bool,
 ) {
     for capture in info.captures {
-        if repeat {
-            write_array(state, format!("{capture}[]"));
-            write(state, capture, false);
-        } else {
-            let definite = strict && info.guaranteed.contains(&capture);
-            write(state, capture, definite);
-        }
+        let definite = strict && !repeat && info.guaranteed.contains(&capture);
+        write(state, capture, definite);
     }
 }
 fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) {
@@ -3103,33 +3144,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                             names.into_iter().map(str::to_owned).collect(),
                                         );
                                     }
-                                    Some(patterns) => {
-                                        let matches = |field: &str| {
-                                            patterns.iter().any(|pattern| {
-                                                crate::catalog::field_pattern_matches(
-                                                    pattern, field,
-                                                )
-                                            })
-                                        };
-                                        let dropped: Vec<String> = state
-                                            .derived
-                                            .iter()
-                                            .chain(&state.conditional)
-                                            .filter(|field| !matches(field))
-                                            .cloned()
-                                            .collect();
-                                        state.derived.retain(|field| matches(field));
-                                        state.conditional.retain(|field| matches(field));
-                                        state.definite.retain(|field| matches(field));
-                                        state.unverified_fields.retain(|field| matches(field));
-                                        for field in dropped {
-                                            state.remove(field);
-                                        }
-                                        if let Some(available) = &mut state.available {
-                                            available.retain(|field| matches(field));
-                                        }
-                                        state.export = None;
-                                    }
+                                    Some(patterns) => project_patterns(&mut state, &patterns),
                                     None => {
                                         state.available = None;
                                         state.export = None;

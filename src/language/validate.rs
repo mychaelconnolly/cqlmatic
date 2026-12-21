@@ -482,10 +482,17 @@ impl Checker<'_> {
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
         if let Some(available) = available {
-            for field in reads
+            let patterns: Vec<_> = available
                 .iter()
-                .filter(|field| !available.contains(*field) && !element_of(available, field))
-            {
+                .filter(|f| f.contains(['*', '?']))
+                .collect();
+            for field in reads.iter().filter(|field| {
+                !available.contains(*field)
+                    && !element_of(available, field)
+                    && !patterns
+                        .iter()
+                        .any(|p| catalog::field_pattern_matches(p, field))
+            }) {
                 self.dropped.insert(field.clone());
                 let mut code = "CQL_DROPPED_FIELD";
                 let message = if removed.contains(field) {
@@ -1149,7 +1156,8 @@ impl Checker<'_> {
                     let name = c.name.to_ascii_lowercase();
                     match name.as_str() {
                         "select" => {
-                            let selected = literal_selection(c);
+                            let selected = literal_selection(c)
+                                .map(|fields| expand_projection(fields, projected.as_ref()));
                             present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
                             projected = selected;
                             projected_origin = ProjectionOrigin::Projected;
@@ -1393,7 +1401,11 @@ impl Checker<'_> {
                         } else {
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
-                            Some(outputs)
+                            Some(if name == "table" {
+                                expand_projection(outputs, incoming_projection.as_ref())
+                            } else {
+                                outputs
+                            })
                         };
                     } else if matches!(effect, Effect::Aggregate | Effect::Correlation) {
                         present.clear();
@@ -2640,7 +2652,25 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if !(spec.name == "default" && name == "field" && self.known_absent(&f)) {
+                    if matches!(spec.name, "select" | "table")
+                        && name == "fields"
+                        && f.contains(['*', '?'])
+                    {
+                        continue;
+                    }
+                    if spec.name.starts_with("array:") && name == "array" {
+                        let array = format!("{}[]", f.trim_end_matches("[]"));
+                        if self.projected_input.as_ref().is_some_and(|fields| {
+                            fields
+                                .iter()
+                                .any(|member| crate::app::array_covers(&array, member))
+                        }) {
+                            self.fields.insert(f);
+                            continue;
+                        }
+                        self.field(&array);
+                    } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
+                    {
                         self.field(&f);
                     }
                 }
@@ -5247,6 +5277,32 @@ fn argument_type(v: &Value, kind: &str) -> bool {
 }
 fn arg_fields(v: Option<&Value>) -> BTreeSet<String> {
     v.map(catalog::fields).unwrap_or_default()
+}
+/// A wildcard cannot bring back fields excluded by an earlier, closed projection.
+fn expand_projection(
+    mut selected: BTreeSet<String>,
+    available: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    if let Some(fields) = available
+        && !fields.iter().any(|f| f.contains(['*', '?']))
+    {
+        let patterns: Vec<_> = selected
+            .extract_if(.., |f| f.contains(['*', '?']))
+            .collect();
+        if !patterns.is_empty() {
+            selected.extend(
+                fields
+                    .iter()
+                    .filter(|field| {
+                        patterns
+                            .iter()
+                            .any(|p| catalog::field_pattern_matches(p, field))
+                    })
+                    .cloned(),
+            );
+        }
+    }
+    selected
 }
 /// The fields a resolved `select` call names with literal field names, or `None`.
 fn literal_selection(call: &Call) -> Option<BTreeSet<String>> {

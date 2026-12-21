@@ -368,22 +368,25 @@ impl<'a> ResidualEvidence<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MeasurementTime {
+    Legacy(Option<time::OffsetDateTime>),
+    Qualified(
+        (
+            time::OffsetDateTime,
+            time::OffsetDateTime,
+            time::OffsetDateTime,
+        ),
+    ),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RecordRank {
     Other {
         not_reobserved: bool,
     },
     Documented,
-    LegacyMeasured {
-        latest: Option<time::OffsetDateTime>,
-        observed: bool,
-        zero: bool,
-    },
-    QualifiedMeasurement {
-        key: (
-            time::OffsetDateTime,
-            time::OffsetDateTime,
-            time::OffsetDateTime,
-        ),
+    Measured {
+        key: MeasurementTime,
         observed: bool,
         zero: bool,
         rate: Option<u64>,
@@ -421,21 +424,26 @@ fn field_evidence(
                 .as_ref()
                 .is_some_and(|c| c.observed != Some(true) && c.rate == Some(0.0))
         };
-    let rank = if let Some(m) = measurement {
-        RecordRank::QualifiedMeasurement {
-            key: m.key(),
+    let rank = if measured {
+        RecordRank::Measured {
+            key: measurement.map_or_else(
+                || {
+                    MeasurementTime::Legacy(
+                        dates
+                            .iter()
+                            .filter_map(|d| environment::parse_time(d).ok())
+                            .max(),
+                    )
+                },
+                |m| MeasurementTime::Qualified(m.key()),
+            ),
             observed,
             zero: measured_zero,
-            rate: m.rate.map(f64::to_bits),
-        }
-    } else if measured {
-        RecordRank::LegacyMeasured {
-            latest: dates
-                .iter()
-                .filter_map(|d| environment::parse_time(d).ok())
-                .max(),
-            observed,
-            zero: measured_zero,
+            rate: field
+                .coverage
+                .as_ref()
+                .and_then(|c| c.rate)
+                .map(f64::to_bits),
         }
     } else if field.evidence_kind == "documented" {
         RecordRank::Documented
@@ -453,20 +461,30 @@ pub(super) struct CanonicalField {
 
 // Only disagreements at the newest measurement key can withhold credit. Use the
 // same rule while folding the status fields and while adopting native proof.
-fn update_conflict(
-    conflicting: &mut bool,
-    previous: Option<environment::FieldMeasurement>,
-    incoming: Option<environment::FieldMeasurement>,
-) {
-    if let (Some(previous), Some(incoming)) = (previous, incoming) {
-        if incoming.key() > previous.key() {
+fn update_conflict(conflicting: &mut bool, previous: RecordRank, incoming: RecordRank) {
+    if let (
+        RecordRank::Measured {
+            key: previous_key,
+            observed: previous_observed,
+            zero: previous_zero,
+            rate: previous_rate,
+        },
+        RecordRank::Measured {
+            key: incoming_key,
+            observed: incoming_observed,
+            zero: incoming_zero,
+            rate: incoming_rate,
+        },
+    ) = (previous, incoming)
+    {
+        if incoming_key > previous_key {
             *conflicting = false;
-        } else if previous.key() == incoming.key()
-            && (previous.observed != incoming.observed
-                || previous
-                    .rate
-                    .zip(incoming.rate)
-                    .is_some_and(|(left, right)| left != right))
+        } else if incoming_key == previous_key
+            && (previous_observed != incoming_observed
+                || previous_zero != incoming_zero
+                || previous_rate
+                    .zip(incoming_rate)
+                    .is_some_and(|(left, right)| f64::from_bits(left) != f64::from_bits(right)))
         {
             *conflicting = true;
         }
@@ -492,7 +510,7 @@ pub(super) fn canonical_field_winners(pack: &Pack) -> BTreeMap<(String, String),
         let entry = winners
             .entry(identity)
             .or_insert_with(|| (rank, field.clone(), measurement, false));
-        update_conflict(&mut entry.3, entry.2, measurement);
+        update_conflict(&mut entry.3, entry.0, rank);
         if (rank, &field.id) > (entry.0, &entry.1.id) {
             *entry = (rank, field, measurement, entry.3);
         }
@@ -513,7 +531,6 @@ pub(super) fn canonical_field_winners(pack: &Pack) -> BTreeMap<(String, String),
 
 struct FoldedPackField {
     rank: RecordRank,
-    measurement: Option<environment::FieldMeasurement>,
     conflicting: bool,
     winner_id: String,
     declared: bool,
@@ -669,7 +686,6 @@ pub(super) fn apply_pack_source_fields(
                     name,
                     FoldedPackField {
                         rank,
-                        measurement,
                         conflicting: false,
                         winner_id: field.id.clone(),
                         declared,
@@ -687,10 +703,9 @@ pub(super) fn apply_pack_source_fields(
                 existing.declared |= declared;
                 existing.values_saved |= values_saved;
                 existing.evidence_dates.extend(dates);
-                update_conflict(&mut existing.conflicting, existing.measurement, measurement);
+                update_conflict(&mut existing.conflicting, existing.rank, rank);
                 if (rank, &field.id) > (existing.rank, &existing.winner_id) {
                     existing.rank = rank;
-                    existing.measurement = measurement;
                     existing.winner_id = field.id.clone();
                     existing.observed = observed;
                     existing.measured = measured;

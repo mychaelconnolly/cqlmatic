@@ -1336,7 +1336,7 @@ fn generated_aliases_and_derived_names_are_excluded_from_source_field_feedback()
             "#type=synthetic | format(\"%s\", field=[A]) | table([A, _format])",
             vec!["A"],
         ),
-        // Structured outputs & regex captures (including repeat=true array outputs).
+        // Structured outputs and scalar regex captures, including repeated matches.
         (
             "#type=synthetic | parseUrl(raw_url, as=u) | table([u.host, raw_url])",
             vec!["raw_url"],
@@ -1362,8 +1362,12 @@ fn generated_aliases_and_derived_names_are_excluded_from_source_field_feedback()
             vec!["raw_msg"],
         ),
         (
-            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg, repeat=true) | table([raw_msg, extracted[0]])",
+            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg, repeat=true) | table([raw_msg, extracted])",
             vec!["raw_msg"],
+        ),
+        (
+            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg, repeat=true) | table([raw_msg, extracted[0]])",
+            vec!["extracted[0]", "raw_msg"],
         ),
         (
             "#type=synthetic | raw_msg = /(?<extracted>\\w+)/ | table([raw_msg, extracted])",

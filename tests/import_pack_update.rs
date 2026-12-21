@@ -2017,6 +2017,100 @@ fn array_measured(
 }
 
 #[test]
+fn rejected_scalar_observation_preserves_unknown_array_path_metadata() {
+    let workflow = Workflow::new();
+    let query = "#repo=example_repo #type=example_type | array:length(items)";
+    let mut old = array_measured(10, 9, "items[]", "unknown", None, "prov:newer");
+    old.data.fields[0]["is_array"] = Value::Null;
+    reseal(&mut old);
+    strict(&workflow, &old, query, 0, "ready");
+    for (end, data_type, flag, reason) in [
+        (7, "unknown", Some(false), "older-observation"),
+        (7, "string", None, "older-observation"),
+        (7, "string", Some(false), "older-observation"),
+        (9, "string", Some(false), "tied-observation"),
+    ] {
+        let incoming = array_measured(10, end, "items[]", data_type, flag, "prov:incoming");
+        let result = update(&old, &incoming);
+        assert!(
+            result
+                .not_applied
+                .iter()
+                .any(|entry| { entry.collection == "fields" && entry.reason == reason })
+        );
+        assert_eq!(result.pack.data.fields, old.data.fields);
+        strict(&workflow, &result.pack, query, 0, "ready");
+    }
+    let mut undated = array_measured(10, 7, "items[]", "string", Some(false), "prov:legacy");
+    undated.data.fields[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_window");
+    undated.data.provenance[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_window");
+    reseal(&mut undated);
+    assert_eq!(update(&old, &undated).pack.data.fields, old.data.fields);
+}
+
+#[test]
+fn rejected_scalar_observation_preserves_folded_alias_shapes() {
+    let mut old = array_measured(10, 4, "items", "unknown", None, "prov:earlier");
+    old.data.fields[0]["is_tag"] = json!(true);
+    old.data.fields[0]["is_array"] = Value::Null;
+    let mut alias = array_measured(10, 9, "#items", "array", Some(true), "prov:newer");
+    alias.data.fields[0]["id"] = json!("env:field:alias");
+    alias.data.fields[0]["is_tag"] = json!(true);
+    old.data.fields.push(alias.data.fields[0].clone());
+    old.data.provenance.extend(alias.data.provenance);
+    reseal(&mut old);
+    let mut incoming = array_measured(10, 7, "items", "string", Some(false), "prov:middle");
+    incoming.data.fields[0]["is_tag"] = json!(true);
+    reseal(&mut incoming);
+    let result = update(&old, &incoming);
+    assert!(
+        result
+            .not_applied
+            .iter()
+            .any(|entry| { entry.collection == "fields" && entry.reason == "older-observation" })
+    );
+    assert_eq!(result.pack.data.fields, old.data.fields);
+    let mut refresh = array_measured(12, 11, "items", "unknown", None, "prov:refresh");
+    refresh.data.fields[0]["is_tag"] = json!(true);
+    reseal(&mut refresh);
+    let refreshed = update(&result.pack, &refresh);
+    assert!(
+        refreshed.not_applied.is_empty(),
+        "{:?}",
+        refreshed.not_applied
+    );
+    assert_eq!(refreshed.pack.data.fields.len(), 1);
+    assert_eq!(refreshed.pack.data.fields[0]["data_type"], "array");
+    assert_eq!(refreshed.pack.data.fields[0]["is_array"], true);
+}
+
+#[test]
+fn compatible_scalar_declarations_enrich_metadata_without_replacing_observations() {
+    let old = array_measured(10, 9, "items", "unknown", None, "prov:observed");
+    let mut declaration = array_measured(10, 7, "items", "string", Some(false), "prov:declared");
+    declaration.data.fields[0]["evidence_kind"] = json!("declared");
+    declaration.data.fields[0]["coverage"] = json!({"declared":true});
+    declaration.data.fields[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_window");
+    declaration.data.provenance[0]["source_type"] = json!("manual-curation");
+    declaration.data.provenance[0]["coverage_status"] = json!("declared-only");
+    reseal(&mut declaration);
+    let result = update(&old, &declaration);
+    let mut expected = old.data.fields[0].clone();
+    expected["data_type"] = json!("string");
+    expected["is_array"] = json!(false);
+    assert_eq!(result.pack.data.fields[0], expected);
+}
+
+#[test]
 fn dated_array_shape_preserves_qualified_true_and_false_without_promoting_declarations() {
     let workflow = Workflow::new();
     let query = "#repo=example_repo #type=example_type | array:length(items)";

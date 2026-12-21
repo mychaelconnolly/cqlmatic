@@ -2817,9 +2817,17 @@ pub fn import_update(
             }
             copy_key(&mut fresh, metadata, key);
         }
-        apply_compatible_non_array_shape(metadata, &fresh);
         let shape_conflict =
             resolve_field_shape(&mut fresh, old, &retained_matches, Some(old_clock));
+        // Observed shape changes must pass the same ordering check as their measurement.
+        if shape_conflict.is_none()
+            && matches!(
+                record["evidence_kind"].as_str(),
+                Some("declared" | "documented")
+            )
+        {
+            apply_compatible_non_array_shape(metadata, record);
+        }
         preserve_declared_coverage(&mut fresh, &retained_matches);
         union_proof(
             &mut fresh,

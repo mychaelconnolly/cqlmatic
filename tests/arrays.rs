@@ -149,6 +149,104 @@ fn implicit_field_selection_cannot_be_qualified_by_a_placeholder_collision() {
 }
 
 #[test]
+fn repeated_regex_matches_do_not_produce_array_members() {
+    for options in ["repeat=true", "repeat=true, strict=false"] {
+        let prefix =
+            format!(r#"#repo=example | select(user) | regex("(?<hit>.+)", field=user, {options})"#);
+        let scalar = check(&format!("{prefix} | table([hit])"), true);
+        assert_eq!(scalar.outcome, Outcome::Ready, "{scalar:?}");
+        for (read, field) in [
+            ("table([hit[0]])", "hit[0]"),
+            ("array:length(hit)", "hit[]"),
+        ] {
+            let query = format!("{prefix} | {read}");
+            let strict = check(&query, true);
+            assert_eq!(strict.outcome, Outcome::NeedsContext, "{query}: {strict:?}");
+            assert!(strict.grounding.missing.iter().any(|s| s.contains(field)));
+            assert_eq!(check(&query, false).outcome, Outcome::NeedsFix, "{query}");
+        }
+    }
+    let result = check(
+        r#"#repo=example | regex("(?<hit>.+)", field=user, repeat=true) | table([hit[0]])"#,
+        false,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+}
+
+#[test]
+fn wildcard_projections_keep_only_matching_array_outputs() {
+    let open = check(r#"#repo=example | select(["unknown*"])"#, true);
+    assert_eq!(open.outcome, Outcome::NeedsContext);
+    for projection in [r#"select(["us*"])"#, r#"table(["us*"],limit=max)"#] {
+        for earlier in ["", "select(user) | "] {
+            let prefix = format!(
+                r#"#repo=example | {earlier}parts := splitString(user, by=",") | {projection}"#
+            );
+            for (read, field) in [
+                ("table([user, parts[0]])", "parts[0]"),
+                ("array:length(parts)", "parts[]"),
+            ] {
+                let query = format!("{prefix} | {read}");
+                let strict = check(&query, true);
+                assert_eq!(strict.outcome, Outcome::NeedsContext, "{query}: {strict:?}");
+                assert!(
+                    strict.grounding.missing.iter().any(|s| s.contains(field)),
+                    "{query}: {strict:?}"
+                );
+                assert_ne!(
+                    strict.grounding.basis[&format!("example:*:{field}")],
+                    "query-produced"
+                );
+                let result = check(&query, false);
+                assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+                assert!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("parts"))
+                );
+            }
+        }
+    }
+    let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for tail in [
+        r#"select(["parts*"]) | array:length(parts)"#,
+        r#"select(["parts[*]"]) | array:length("parts[]")"#,
+        r#"table(["*"],limit=max) | table([user,parts[0]])"#,
+        r#"select(["us*",parts[0]]) | table([user,parts[0]])"#,
+        r#"select(["us*",parts[0]]) | array:length(parts)"#,
+    ] {
+        let result = check(&format!("{prefix} | {tail}"), true);
+        assert_eq!(result.outcome, Outcome::Ready, "{tail}: {result:?}");
+    }
+    let dropped = check(
+        &format!(r#"{prefix} | select(["us*",parts[0]]) | table([parts[1]])"#),
+        true,
+    );
+    assert!(
+        dropped
+            .grounding
+            .missing
+            .iter()
+            .any(|s| s.contains("parts[1]"))
+    );
+    let conditional = check(
+        r#"#repo=example | parts := splitString(user, by=",") | select(["us*",parts[0]]) | table([parts[0]])"#,
+        false,
+    );
+    assert_eq!(conditional.outcome, Outcome::Ready, "{conditional:?}");
+    for projection in [r#"select(["*"])"#, r#"table(["*"],limit=max)"#] {
+        let query = format!("#repo=example | select(user) | {projection} | table([items[0]])");
+        assert_eq!(check(&query, false).outcome, Outcome::NeedsFix, "{query}");
+    }
+}
+
+#[test]
 fn logical_arrays_cannot_be_created_or_retained_by_literal_name_collisions() {
     for query in [
         r#"#repo=example | "spoof[]":=1 | spoof[0]=*"#,
