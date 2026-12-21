@@ -1211,6 +1211,124 @@ pub fn static_field_list(value: &Value) -> Option<Vec<&str>> {
     }
 }
 
+/// Only expand projections for names the query can read. These are candidates for
+/// filtering, never evidence that the input contains a column.
+pub(crate) struct ProjectionNames<'a> {
+    root: &'a Pipeline,
+    names: std::cell::OnceCell<BTreeSet<String>>,
+}
+
+impl<'a> ProjectionNames<'a> {
+    pub fn new(root: &'a Pipeline) -> Self {
+        Self {
+            root,
+            names: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn get(&self) -> &BTreeSet<String> {
+        self.names.get_or_init(|| {
+            let mut names = BTreeSet::from(["@timestamp".into()]);
+            projection_names(self.root, &mut names);
+            names.retain(|name| !name.contains(['*', '?']));
+            names
+        })
+    }
+}
+
+fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
+    use crate::language::ast::Filter;
+    fn filter(f: &Filter, names: &mut BTreeSet<String>) {
+        match f {
+            Filter::Compare { field, .. } => {
+                names.insert(field.clone());
+            }
+            Filter::And(xs) | Filter::Or(xs) => xs.iter().for_each(|x| filter(x, names)),
+            Filter::Not(x) => filter(x, names),
+            Filter::Call(c) => call(c, names),
+            _ => {}
+        }
+    }
+    fn call(c: &Call, names: &mut BTreeSet<String>) {
+        let Some(resolved) = resolve(c) else {
+            return;
+        };
+        let spec = resolved.function;
+        names.extend(
+            spec.default_read_fields(&resolved.arguments)
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        for (name, v) in &resolved.ordered {
+            match spec.argument_role(name) {
+                ArgumentRole::InputField | ArgumentRole::ForeignField => {
+                    for field in fields(v) {
+                        if name == "array" && spec.name.starts_with("array:") {
+                            names.insert(format!("{}[]", field.trim_end_matches("[]")));
+                        } else if matches!(spec.name, "select" | "table")
+                            && field.contains(['*', '?'])
+                        {
+                            // Whole-array operations need to know whether any index can
+                            // survive, even if the query never reads a specific index.
+                            if let Some((base, mask)) =
+                                field.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+                                && mask.contains('?')
+                                && mask.bytes().all(|b| b.is_ascii_digit() || b == b'?')
+                            {
+                                names.insert(format!("{base}[{}]", mask.replace('?', "0")));
+                            }
+                        } else {
+                            names.insert(field);
+                        }
+                    }
+                }
+                ArgumentRole::Renames => names.extend(
+                    rename_bindings(&resolved.arguments)
+                        .into_iter()
+                        .map(|(old, _)| old.to_owned()),
+                ),
+                _ => value(v, names),
+            }
+        }
+        for query in &resolved.queries {
+            value(query, names);
+        }
+    }
+    fn value(v: &Value, names: &mut BTreeSet<String>) {
+        match v {
+            Value::Word(s) => {
+                names.insert(s.clone());
+            }
+            Value::Call(c) => call(c, names),
+            Value::Query { pipeline, .. } => projection_names(pipeline, names),
+            Value::Array(xs) => xs.iter().for_each(|x| value(x, names)),
+            Value::Binary { left, right, .. } => {
+                value(left, names);
+                value(right, names);
+            }
+            Value::Unary { value: v, .. } => value(v, names),
+            _ => {}
+        }
+    }
+    for step in &pipeline.steps {
+        match step {
+            Step::Filter(f) => filter(f, names),
+            Step::Call(c) => call(c, names),
+            Step::Assign { value: v, .. } => value(v, names),
+            Step::Case(branches) => branches.iter().for_each(|p| projection_names(p, names)),
+            Step::Match { field, arms } => {
+                names.insert(field.clone());
+                for (_, p) in arms {
+                    projection_names(p, names);
+                }
+            }
+            Step::Link { field, .. } => {
+                names.insert(field.clone());
+            }
+        }
+    }
+}
+
 /// Match a whole field name, with '*' for any sequence and '?' for one character.
 pub fn field_pattern_matches(pattern: &str, text: &str) -> bool {
     if !pattern.contains(['*', '?']) {

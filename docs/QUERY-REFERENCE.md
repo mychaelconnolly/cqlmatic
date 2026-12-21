@@ -60,7 +60,9 @@ Literal text equality containing `*` lowers to an absolute anchored, capture-fre
 
 Positive regex extraction can produce named capture fields. Optional captures and captures missing from some successful alternatives remain conditional. Negation establishes no captured outputs. With `strict=false`, reused names or nullable captures, check whether an existing value can survive. With [`regex(repeat=true)`](https://library.humio.com/crowdstrike-query-language/functions-regex.html), multiple matches produce multiple events. A named capture such as `hit` is a scalar in each event. Reading `hit[0]` or using `array:length(hit)` requires independent array evidence.
 
-When checking `select` and `table`, CQLmatic keeps only the query outputs that match the projection. For example, after `parts := splitString(user, by=",")`, a projection that keeps only `user*` drops the generated parts. Adding `parts[0]` to that projection retains that index alone. If the input columns are unknown, a wildcard alone cannot establish observed fields.
+Each `select` or `table` filters the fields still available at that stage. After `select(["us*"])`, a later `select(["*"])` cannot restore a dropped field. A later assignment can recreate it. If the input columns are unknown, a wildcard alone cannot establish observed fields.
+
+For example, after `parts := splitString(user, by=",")`, a projection that keeps only `user*` drops the generated parts. Adding `parts[0]` retains that index alone. Adding `"parts[?]"` retains single-digit indices, so `parts[0]` survives and `parts[10]` drops out.
 
 ### Expressions and arguments
 

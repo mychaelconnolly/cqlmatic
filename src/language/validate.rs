@@ -20,6 +20,7 @@ pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,00
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
+        projection_names: catalog::ProjectionNames::new(pipeline),
         query,
         diagnostics: super::parser::lexical_diagnostics(query),
         fields: BTreeSet::new(),
@@ -340,6 +341,7 @@ impl PipelineState {
     }
 }
 struct Checker<'a> {
+    projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
     fields: BTreeSet<String>,
@@ -1156,8 +1158,13 @@ impl Checker<'_> {
                     let name = c.name.to_ascii_lowercase();
                     match name.as_str() {
                         "select" => {
-                            let selected = literal_selection(c)
-                                .map(|fields| expand_projection(fields, projected.as_ref()));
+                            let selected = literal_selection(c).map(|fields| {
+                                expand_projection(
+                                    fields,
+                                    projected.as_ref(),
+                                    &self.projection_names,
+                                )
+                            });
                             present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
                             projected = selected;
                             projected_origin = ProjectionOrigin::Projected;
@@ -1402,7 +1409,11 @@ impl Checker<'_> {
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
                             Some(if name == "table" {
-                                expand_projection(outputs, incoming_projection.as_ref())
+                                expand_projection(
+                                    outputs,
+                                    incoming_projection.as_ref(),
+                                    &self.projection_names,
+                                )
                             } else {
                                 outputs
                             })
@@ -5278,28 +5289,53 @@ fn argument_type(v: &Value, kind: &str) -> bool {
 fn arg_fields(v: Option<&Value>) -> BTreeSet<String> {
     v.map(catalog::fields).unwrap_or_default()
 }
-/// A wildcard cannot bring back fields excluded by an earlier, closed projection.
+/// Resolve the wildcard against concrete reads while the preceding projection is still
+/// available. Keeping the raw pattern instead would let a later '*' restore lost fields.
 fn expand_projection(
     mut selected: BTreeSet<String>,
     available: Option<&BTreeSet<String>>,
+    names: &catalog::ProjectionNames<'_>,
 ) -> BTreeSet<String> {
-    if let Some(fields) = available
-        && !fields.iter().any(|f| f.contains(['*', '?']))
+    let patterns: Vec<_> = selected
+        .extract_if(.., |f| f.contains(['*', '?']))
+        .collect();
+    if patterns.is_empty() {
+        return selected;
+    }
+    if patterns.iter().any(|p| p == "*")
+        && let Some(fields) = available
     {
-        let patterns: Vec<_> = selected
-            .extract_if(.., |f| f.contains(['*', '?']))
-            .collect();
-        if !patterns.is_empty() {
-            selected.extend(
-                fields
-                    .iter()
-                    .filter(|field| {
-                        patterns
-                            .iter()
-                            .any(|p| catalog::field_pattern_matches(p, field))
-                    })
-                    .cloned(),
-            );
+        return fields.clone();
+    }
+    let matches = |field: &str| {
+        patterns
+            .iter()
+            .any(|p| catalog::field_pattern_matches(p, field))
+    };
+    if let Some(fields) = available {
+        selected.extend(
+            fields
+                .iter()
+                .filter(|f| !f.contains(['*', '?']) && matches(f))
+                .cloned(),
+        );
+        if !fields
+            .iter()
+            .any(|f| f.contains("[]") || f.contains(['*', '?']))
+        {
+            return selected;
+        }
+    }
+    for name in names.get() {
+        if matches(name)
+            && available.is_none_or(|fields| {
+                element_of(fields, name)
+                    || fields
+                        .iter()
+                        .any(|f| f.contains(['*', '?']) && catalog::field_pattern_matches(f, name))
+            })
+        {
+            selected.insert(name.into());
         }
     }
     selected

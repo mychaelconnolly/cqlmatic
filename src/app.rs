@@ -1023,6 +1023,7 @@ impl Requirement {
     }
 }
 struct GroundingScan<'a> {
+    projection_names: crate::catalog::ProjectionNames<'a>,
     strict_query: Option<&'a str>,
     literal_equalities: bool,
     requirements: Vec<Requirement>,
@@ -1414,21 +1415,48 @@ fn project(state: &mut Flow, fields: BTreeSet<String>) {
     state.unknown_prefixes.clear();
     state.unverified_fields = unverified;
 }
-fn project_patterns(state: &mut Flow, patterns: &[&str]) {
+fn project_patterns(
+    state: &mut Flow,
+    patterns: &[&str],
+    names: &crate::catalog::ProjectionNames<'_>,
+) {
+    state.export = None;
+    if patterns.contains(&"*") {
+        return;
+    }
     let matches = |field: &str| {
         patterns
             .iter()
             .any(|pattern| crate::catalog::field_pattern_matches(pattern, field))
     };
-    // An explicit index can survive a projection that removes the rest of its array.
-    for &field in patterns.iter().filter(|p| !p.contains(['*', '?'])) {
+    // Filter open deployment inputs too, without claiming a complete column list.
+    // Materialize only concrete member names used by this query before filtering
+    // the logical array. A pattern such as parts[?] matches parts[0] but not parts[].
+    let names = names.get();
+    for field in names {
+        if !matches(field) {
+            if state.available.is_none()
+                && !(field.contains("[]")
+                    && names.iter().any(|member| {
+                        array_element(member, field) && matches(member) && !state.absent(member)
+                    }))
+            {
+                state.remove(field.clone());
+            }
+            continue;
+        }
+        if !field.contains('[') {
+            continue;
+        }
         if state.produces(field) {
-            state.derived.insert(field.into());
+            state.derived.insert(field.clone());
         } else if state.conditional(field) {
-            state.conditional.insert(field.into());
+            state.conditional.insert(field.clone());
+        } else {
+            continue;
         }
         if let Some(available) = &mut state.available {
-            available.insert(field.into());
+            available.insert(field.clone());
         }
     }
     let mut dropped = Vec::new();
@@ -1448,7 +1476,6 @@ fn project_patterns(state: &mut Flow, patterns: &[&str]) {
     if let Some(available) = &mut state.available {
         available.retain(|field| matches(field));
     }
-    state.export = None;
 }
 fn split_members(state: &Flow, prefix: &str) -> BTreeSet<String> {
     let root = format!("{prefix}[]");
@@ -1545,7 +1572,7 @@ fn apply_split(state: &mut Flow, args: &BTreeMap<String, &Value>) {
     write(state, "_index".into(), false);
 }
 fn requirements<'a>(
-    p: &Pipeline,
+    p: &'a Pipeline,
     query: &'a str,
     target: Option<String>,
     context: &'a Context,
@@ -1553,6 +1580,7 @@ fn requirements<'a>(
     grounding: &'a mut Grounding,
 ) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
     let mut out = GroundingScan {
+        projection_names: crate::catalog::ProjectionNames::new(p),
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !query.contains('?'),
         requirements: Vec::new(),
@@ -1793,6 +1821,7 @@ fn correlation_inputs(
 ) -> Option<Flow> {
     // Trace only paths that have not aggregated. The ordinary scan records all query reads.
     let mut trace = GroundingScan {
+        projection_names: crate::catalog::ProjectionNames::new(pipeline),
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
         requirements: Vec::new(),
@@ -3144,7 +3173,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                             names.into_iter().map(str::to_owned).collect(),
                                         );
                                     }
-                                    Some(patterns) => project_patterns(&mut state, &patterns),
+                                    Some(patterns) => project_patterns(
+                                        &mut state,
+                                        &patterns,
+                                        &out.projection_names,
+                                    ),
                                     None => {
                                         state.available = None;
                                         state.export = None;
