@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -13,7 +16,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -40,7 +42,7 @@ impl Temp {
     }
 
     fn run_json(&self, args: &[&str]) -> (i32, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::command_in(&self.0)
             .args(args)
             .output()
             .unwrap();
@@ -1047,4 +1049,476 @@ fn validate_rejects_forged_confirmed_work_resolution() {
             assert!(state.validate().is_err(), "{case}");
         }
     }
+}
+
+#[test]
+fn type_only_multi_repo_ambiguity_and_non_qualifying_pack_records_stay_unresolved() {
+    let s_a = scope(Some("repo_a"), Some("shared_type"));
+    let s_b = scope(Some("repo_b"), Some("shared_type"));
+    let id_a = discovery::source_id(&s_a);
+    let id_b = discovery::source_id(&s_b);
+    let pack = Pack::new(
+        environment(),
+        T1.into(),
+        PackData {
+            sources: vec![
+                json!({
+                    "id": id_a,
+                    "kind": "repo",
+                    "name": "repo_a:shared_type",
+                    "selectors": {"repo": "repo_a", "type": "shared_type"},
+                    "inventory_status": "observed-only",
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": id_b,
+                    "kind": "repo",
+                    "name": "repo_b:shared_type",
+                    "selectors": {"repo": "repo_b", "type": "shared_type"},
+                    "inventory_status": "observed-only",
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:view:selectorless",
+                    "kind": "view",
+                    "name": "selectorless-view",
+                    "selectors": {},
+                    "inventory_status": "observed-only",
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:source:restricted-a",
+                    "kind": "source",
+                    "name": "restricted-a",
+                    "selectors": {"repo": "repo_a", "type": "restricted_type", "event_family": "EventAlpha"},
+                    "inventory_status": "observed-only",
+                    "evidence": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+            ],
+            fields: vec![
+                json!({
+                    "id": "env:field:a:shared",
+                    "source_id": id_a,
+                    "path": "shared_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:b:shared",
+                    "source_id": id_b,
+                    "path": "shared_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:a:only",
+                    "source_id": id_a,
+                    "path": "repo_a_only",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:a:documented",
+                    "source_id": id_a,
+                    "path": "documented_only",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "documented",
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:a:declared",
+                    "source_id": id_a,
+                    "path": "declared_only",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "declared",
+                    "coverage": {"declared": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:a:stale",
+                    "source_id": id_a,
+                    "path": "stale_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:stale"]
+                }),
+                json!({
+                    "id": "env:field:a:not_reobserved",
+                    "source_id": id_a,
+                    "path": "not_reobserved_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "refresh_status": "not-reobserved",
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:a:neg",
+                    "source_id": id_a,
+                    "path": "neg_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": false, "rate": 0.0},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:view:only",
+                    "source_id": "env:view:selectorless",
+                    "path": "view_only_field",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+                json!({
+                    "id": "env:field:restricted:only",
+                    "source_id": "env:source:restricted-a",
+                    "path": "restricted_only",
+                    "data_type": "string",
+                    "is_tag": false,
+                    "evidence_kind": "observed",
+                    "coverage": {"observed": true},
+                    "provenance_ids": ["prov:qualified"]
+                }),
+            ],
+            provenance: vec![
+                json!({
+                    "id": "prov:qualified",
+                    "source_type": "ngsiem-api",
+                    "canonical_source": "Synthetic qualified measurement",
+                    "retrieved_at": T1,
+                    "redaction_status": "none",
+                    "coverage_status": "complete"
+                }),
+                json!({
+                    "id": "prov:stale",
+                    "source_type": "ngsiem-api",
+                    "canonical_source": "Synthetic stale measurement",
+                    "retrieved_at": T0,
+                    "redaction_status": "none",
+                    "coverage_status": "stale"
+                }),
+            ],
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+
+    let mut state = InventoryState::new(T0).unwrap();
+    state
+        .confirm(
+            environment(),
+            TargetScope::SelectedSources,
+            "Multi-repo type-only target".into(),
+            vec![s_a.clone(), s_b],
+            T0,
+        )
+        .unwrap();
+
+    let type_only = scope(None, Some("shared_type"));
+    let restricted = scope(Some("repo_a"), Some("restricted_type"));
+    assert!(!state.field_hint_is_covered(Some(&pack), &restricted, "restricted_only"));
+    assert!(state.is_type_represented(&type_only));
+    assert!(state.field_hint_is_covered(Some(&pack), &type_only, "shared_field"));
+    assert!(!state.field_hint_is_covered(Some(&pack), &type_only, "repo_a_only"));
+    for uncovered in [
+        "documented_only",
+        "declared_only",
+        "stale_field",
+        "not_reobserved_field",
+        "neg_field",
+        "view_only_field",
+        "restricted_only",
+    ] {
+        assert!(
+            !state.field_hint_is_covered(Some(&pack), &s_a, uncovered),
+            "non-qualifying field {uncovered} must stay unresolved on exact scope"
+        );
+        assert!(
+            !state.field_hint_is_covered(Some(&pack), &type_only, uncovered),
+            "non-qualifying field {uncovered} must stay unresolved on type-only scope"
+        );
+    }
+}
+
+#[test]
+fn quick_generate_filters_mapped_fields_without_false_notice() {
+    let dir = Temp::new();
+    let state_path = dir.state_path();
+    let pack_path = dir.0.join("workflow/pack.json");
+    let pack = pack_for(&[("example", "alpha", &["account"])]);
+    private_dir(pack_path.parent().unwrap());
+    Writer::acquire(&pack_path).unwrap().commit(&pack).unwrap();
+
+    let mut state = InventoryState::new(T0).unwrap();
+    state.discovery_mode = DiscoveryMode::Quick;
+    state
+        .confirm(
+            environment(),
+            TargetScope::SelectedSources,
+            "Synthetic Quick generate target".into(),
+            vec![scope(Some("example"), Some("alpha"))],
+            T0,
+        )
+        .unwrap();
+    let reference = PackReference {
+        pruned_at: None,
+        cleanup_pending: false,
+        path: pack_path.to_string_lossy().into_owned(),
+        content_digest: pack.content_digest.clone(),
+        input_content_digest: None,
+        imported_at: T1.into(),
+        discovery_run: None,
+    };
+    state.packs.push(reference.clone());
+    state.active_pack = Some(reference);
+    save_state(&state_path, &state);
+    let before = fs::read(&state_path).unwrap();
+
+    // Mapped field generates cleanly with no false CQL_QUICK_LEADS notice and no state rewrite.
+    let (code, mapped) = dir.run_json(&[
+        "generate",
+        "--intent",
+        "count events where account equals \"synthetic-value\"",
+        "--repo",
+        "example",
+        "--inventory-state",
+        state_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{mapped}");
+    assert!(!diagnostic(&mapped, "CQL_QUICK_LEADS"), "{mapped}");
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+
+    // Unmapped field still saves the unresolved hint and reports CQL_QUICK_LEADS accurately.
+    let (code, unmapped) = dir.run_json(&[
+        "generate",
+        "--intent",
+        "count events where unknown_acct equals \"synthetic-value\"",
+        "--repo",
+        "example",
+        "--inventory-state",
+        state_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{unmapped}");
+    assert!(diagnostic(&unmapped, "CQL_QUICK_LEADS"), "{unmapped}");
+    let saved = read_state(&state_path);
+    assert_eq!(saved.unverified_leads.len(), 1);
+    assert_eq!(saved.unverified_leads[0].field, "unknown_acct");
+    assert!(saved.pending_inventory.is_empty());
+}
+
+#[test]
+fn discovery_activation_reevaluates_stored_mixed_leads_and_keeps_notices_in_sync() {
+    let dir = Temp::new();
+    let state_path = dir.state_path();
+    let s_repo = scope(Some("synth_repo"), None);
+    let s_alpha = scope(Some("synth_repo"), Some("alpha_type"));
+    let s_other = scope(Some("other_repo"), Some("other_type"));
+
+    let mut state = InventoryState::new(T0).unwrap();
+    state.discovery_mode = DiscoveryMode::Quick;
+    state.quick_depth = QuickDepth::SourcesAndFields;
+    state
+        .confirm(
+            environment(),
+            TargetScope::SelectedSources,
+            "Synthetic discovery activation target".into(),
+            vec![s_alpha.clone()],
+            T0,
+        )
+        .unwrap();
+    state
+        .add_unverified_leads(vec![
+            cqlmatic::inventory::UnverifiedFieldLead {
+                source: s_repo.clone(),
+                field: "known_field".into(),
+            },
+            cqlmatic::inventory::UnverifiedFieldLead {
+                source: s_repo.clone(),
+                field: "typo_field".into(),
+            },
+        ])
+        .unwrap();
+    state.pending_inventory = serde_json::from_value(json!([
+        {
+            "id": discovery::source_id(&s_repo),
+            "source": s_repo,
+            "fields": ["known_field", "typo_field"],
+            "source_types": [],
+            "new_source": false,
+            "revision": 2,
+            "notified_revision": 2,
+            "deferred": true,
+            "after_run": 0,
+            "resolution": null
+        },
+        {
+            "id": discovery::source_id(&s_alpha),
+            "source": s_alpha,
+            "fields": ["known_field"],
+            "source_types": [],
+            "new_source": false,
+            "revision": 1,
+            "notified_revision": 0,
+            "deferred": false,
+            "after_run": 0,
+            "resolution": null
+        },
+        {
+            "id": discovery::source_id(&s_other),
+            "source": s_other,
+            "fields": ["other_field"],
+            "source_types": [],
+            "new_source": true,
+            "revision": 4,
+            "notified_revision": 1,
+            "deferred": false,
+            "after_run": 0,
+            "resolution": null
+        }
+    ]))
+    .unwrap();
+    save_state(&state_path, &state);
+
+    let run_action = |action: Value| -> Value {
+        let req = dir.0.join("action.json");
+        fs::write(
+            &req,
+            serde_json::to_vec(&json!({"schema_version": 1, "action": action})).unwrap(),
+        )
+        .unwrap();
+        let (code, reply) = dir.run_json(&[
+            "env",
+            "inventory",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{reply}");
+        reply
+    };
+
+    let mut progress = run_action(json!({
+        "kind": "prepare-discovery",
+        "start": T0,
+        "end": T1,
+        "max_queries": 30,
+        "max_seconds": 300
+    }));
+    for step in 0..30 {
+        let relay = &progress["action"]["relay"];
+        if relay["status"] == "complete" {
+            break;
+        }
+        assert_eq!(relay["status"], "needs-probes", "{relay}");
+        let probe = &relay["probes"][0];
+        let pid = &probe["probe_id"];
+        let rows = match probe["kind"].as_str().unwrap() {
+            "volume" => json!([{"events": 10}]),
+            "volume-dataset" => json!([{"total": 10}]),
+            "fieldset" => json!([{"field": "known_field"}]),
+            "value-sample" => json!([]),
+            "population" | "tag-batch" => {
+                let mut row = json!({"total": 10});
+                for (idx, field) in probe["fields"].as_array().unwrap().iter().enumerate() {
+                    row[format!("c{idx}")] = json!(if field == "known_field" { 10 } else { 0 });
+                }
+                json!([row])
+            }
+            other => panic!("unexpected probe kind {other}: {probe}"),
+        };
+        run_action(json!({"kind":"dispatch-discovery","probe_id":pid}));
+        let answer_file = dir.0.join(format!("answer-{step}.json"));
+        fs::write(
+            &answer_file,
+            serde_json::to_vec(&json!({"result":rows})).unwrap(),
+        )
+        .unwrap();
+        progress = run_action(
+            json!({"kind":"discovery-step","answers":[{"probe_id":pid,"result_file":answer_file}]}),
+        );
+    }
+    assert_eq!(progress["action"]["relay"]["status"], "complete");
+
+    let after = read_state(&state_path);
+    assert!(after.active_pack.is_some());
+    assert_eq!(after.unverified_leads.len(), 1);
+    assert_eq!(after.unverified_leads[0].field, "typo_field");
+
+    let repo_work = after
+        .pending_inventory
+        .iter()
+        .find(|w| w.id == discovery::source_id(&s_repo))
+        .unwrap();
+    assert_eq!(repo_work.fields, vec!["known_field", "typo_field"]);
+    assert_eq!(repo_work.revision, 2);
+    assert_eq!(repo_work.notified_revision, 2);
+    assert!(repo_work.deferred);
+
+    let other_work = after
+        .pending_inventory
+        .iter()
+        .find(|w| w.id == discovery::source_id(&s_other))
+        .unwrap();
+    assert_eq!(other_work.revision, 4);
+    assert_eq!(other_work.notified_revision, 1);
+
+    let active_pack_bytes = fs::read(&after.active_pack.as_ref().unwrap().path).unwrap();
+    let active_pack: Pack = serde_json::from_slice(&active_pack_bytes).unwrap();
+    let status = assess(&after, std::slice::from_ref(&active_pack)).unwrap();
+    let open = after
+        .open_pending_work_with_pack(repo_work, Some(&active_pack))
+        .unwrap();
+    assert_eq!(open.fields, vec!["typo_field"]);
+    assert_eq!(status.inventory_notification_count, 1);
+    let snap = after
+        .notification_snapshot_with_pack(Some(&active_pack))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.count, 1);
+    assert_eq!(
+        brief(&status, None)["notification_snapshot"],
+        serde_json::to_value(&snap).unwrap()
+    );
+
+    let mut ack_state = after;
+    let acked = ack_state
+        .acknowledge_inventory_notice_with_pack(&snap.snapshot_sha256, true, Some(&active_pack))
+        .unwrap();
+    assert_eq!(acked, snap);
+    assert!(
+        ack_state
+            .notification_snapshot_with_pack(Some(&active_pack))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ack_state
+            .acknowledge_inventory_notice_with_pack(&snap.snapshot_sha256, true, Some(&active_pack))
+            .is_err()
+    );
 }

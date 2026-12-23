@@ -1192,3 +1192,990 @@ fn membership_selectors_preserve_case_and_unmapped_warnings_in_the_parent_query(
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
     }
 }
+
+#[test]
+fn short_deployment_provenance_ids_do_not_panic_and_keep_six_part_fieldset_rules() {
+    let make_prov = |id: &str, source_type: &str, coverage: &str, retrieved_at: &str| {
+        json!({
+            "id": id,
+            "source_type": source_type,
+            "canonical_source": "synthetic provenance regression",
+            "retrieved_at": retrieved_at,
+            "redaction_status": "none",
+            "coverage_status": coverage
+        })
+    };
+
+    // Admissible short IDs from 2 through 5 parts, including a 4-part ID linked only to beta.
+    let short_cases = [
+        (
+            "two-part",
+            "prov:other",
+            "console-export",
+            "observed-only",
+            false,
+        ),
+        (
+            "three-part",
+            "prov:mcp:extra",
+            "mcp-observation",
+            "observed-only",
+            false,
+        ),
+        (
+            "four-part-unlinked",
+            "prov:mcp:import:0123456789abcdef",
+            "mcp-observation",
+            "observed-only",
+            false,
+        ),
+        (
+            "four-part-linked-to-other-source",
+            "prov:mcp:import:fedcba9876543210",
+            "mcp-observation",
+            "observed-only",
+            true,
+        ),
+        (
+            "five-part-fieldset-short",
+            "prov:mcp:20260101T000000Z:alpha:fieldset",
+            "mcp-observation",
+            "partial",
+            false,
+        ),
+        (
+            "manual-short",
+            "prov:manual:short",
+            "manual-curation",
+            "observed-only",
+            false,
+        ),
+    ];
+
+    for (label, pid, source_type, coverage, link_beta) in short_cases {
+        let mut src = sources();
+        if link_beta {
+            src[1]["provenance_ids"] = json!(["prov:synthetic", pid]);
+        }
+        let mut data = PackData {
+            sources: src,
+            fields: fields(),
+            provenance: vec![
+                make_prov(
+                    "prov:synthetic",
+                    "mcp-observation",
+                    "complete",
+                    "2026-01-01T00:00:00Z",
+                ),
+                make_prov(pid, source_type, coverage, "2026-01-01T00:05:00Z"),
+            ],
+            ..PackData::default()
+        };
+        if link_beta {
+            data.fields.push(json!({
+                "id": "env:field:beta:extra_linked",
+                "source_id": "env:repo:beta",
+                "path": "extra_linked",
+                "data_type": "string",
+                "is_tag": false,
+                "evidence_kind": "observed",
+                "coverage": {"observed": true},
+                "provenance_ids": [pid]
+            }));
+        }
+        let pack = Pack::new(
+            EnvironmentId {
+                cloud: Cloud::Us1,
+                tenant: "0".repeat(32),
+                view: "synthetic-view".into(),
+            },
+            "2026-01-02T00:00:00Z".into(),
+            data,
+        )
+        .unwrap();
+
+        // Unknown field returns NeedsFix + CQL_UNMAPPED_FIELD (exit 1), never panics.
+        let unknown = check(
+            "#repo=alpha_repo | missing.field=* | count()",
+            Some(&pack),
+            false,
+        );
+        assert_eq!(unknown.outcome, Outcome::NeedsFix, "{label}: {unknown:?}");
+        assert_eq!(unknown.exit_code(false), 1, "{label}");
+        let msg = one_warning(&unknown, "CQL_UNMAPPED_FIELD");
+        assert!(msg.contains("missing.field"), "{label}: {msg}");
+
+        // Known field stays ready.
+        assert_no_warning("#repo=alpha_repo | src.ip=* | count()", &pack);
+
+        // Accepted warning stays ready with info diagnostic.
+        let accepted = check(
+            "// cqlmatic accept CQL_UNMAPPED_FIELD: intentional unmapped probe\n#repo=alpha_repo | missing.field=* | count()",
+            Some(&pack),
+            false,
+        );
+        assert_eq!(accepted.outcome, Outcome::Ready, "{label}: {accepted:?}");
+        assert!(
+            accepted
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNMAPPED_FIELD" && d.severity == Severity::Info),
+            "{label}: {:?}",
+            accepted.diagnostics
+        );
+
+        // Strict mode stays NeedsContext.
+        let strict = check(
+            "#repo=alpha_repo | missing.field=* | count()",
+            Some(&pack),
+            true,
+        );
+        assert_eq!(strict.outcome, Outcome::NeedsContext, "{label}: {strict:?}");
+        assert_eq!(strict.grounding.missing, ["alpha_repo:*:missing.field"]);
+
+        // Generation withholds query on unknown field and succeeds on known field.
+        let gen_missing = app::generate(
+            GenerateRequest {
+                schema_version: 1,
+                id: None,
+                input: GenerateInput::Plan {
+                    plan: Plan {
+                        source: Scope {
+                            repo: Some("alpha_repo".into()),
+                            ..Scope::default()
+                        },
+                        filters: vec![Predicate::Exists {
+                            field: "missing.field".into(),
+                            present: true,
+                        }],
+                        steps: vec![],
+                    },
+                },
+                context: Context::default(),
+            },
+            Some(&pack),
+        );
+        assert_eq!(
+            gen_missing.outcome,
+            Outcome::NeedsFix,
+            "{label}: {gen_missing:?}"
+        );
+        assert!(gen_missing.query.is_none(), "{label}");
+        one_warning(&gen_missing, "CQL_UNMAPPED_FIELD");
+    }
+
+    // Valid 6-part unlinked main and kind fieldset proofs still govern partial vs complete coverage.
+    let partial_main = "prov:mcp:20260101T000100Z:alpha:fieldset:1";
+    let complete_kind = "prov:mcp:20260101T000200Z:alpha:kind-fieldset:2";
+    let complete_main = "prov:mcp:20260101T000300Z:alpha:fieldset:3";
+
+    let partial_pack = Pack::new(
+        EnvironmentId {
+            cloud: Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "synthetic-view".into(),
+        },
+        "2026-01-02T00:00:00Z".into(),
+        PackData {
+            sources: sources(),
+            fields: fields(),
+            provenance: vec![
+                make_prov(
+                    "prov:synthetic",
+                    "mcp-observation",
+                    "complete",
+                    "2026-01-01T00:00:00Z",
+                ),
+                make_prov(
+                    partial_main,
+                    "mcp-observation",
+                    "partial",
+                    "2026-01-01T00:01:00Z",
+                ),
+                make_prov(
+                    complete_kind,
+                    "mcp-observation",
+                    "complete",
+                    "2026-01-01T00:02:00Z",
+                ),
+                make_prov(
+                    "prov:mcp:extra",
+                    "mcp-observation",
+                    "observed-only",
+                    "2026-01-01T00:02:30Z",
+                ),
+            ],
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+    // A newer complete kind-fieldset does NOT clear an earlier partial main fieldset.
+    let advised = check(
+        "#repo=alpha_repo | missing.field=* | count()",
+        Some(&partial_pack),
+        false,
+    );
+    assert_eq!(advised.outcome, Outcome::Ready, "{:?}", advised.diagnostics);
+    one_warning(&advised, "CQL_INCOMPLETE_MAP");
+    no_warning(&advised, "CQL_UNMAPPED_FIELD");
+
+    // A strictly newer complete main 6-part fieldset DOES supersede the earlier partial main fieldset.
+    let mut completed_data = partial_pack.data.clone();
+    completed_data.provenance.push(make_prov(
+        complete_main,
+        "mcp-observation",
+        "complete",
+        "2026-01-01T00:03:00Z",
+    ));
+    let completed_pack = Pack::new(
+        partial_pack.environment.clone(),
+        "2026-01-02T00:00:00Z".into(),
+        completed_data,
+    )
+    .unwrap();
+    let blocked = check(
+        "#repo=alpha_repo | missing.field=* | count()",
+        Some(&completed_pack),
+        false,
+    );
+    assert_eq!(
+        blocked.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        blocked.diagnostics
+    );
+    one_warning(&blocked, "CQL_UNMAPPED_FIELD");
+    no_warning(&blocked, "CQL_INCOMPLETE_MAP");
+}
+
+#[test]
+fn empty_and_unscoped_selectors_cannot_validate_constrained_sources_or_leak_view_names() {
+    let base_pack = pack();
+
+    // Every selectorless / empty / restriction-only shape added alongside real mapped sources
+    // must behave identically to the base pack stripped of unscoped rows.
+    let unscoped_variants: Vec<(&str, Value)> = vec![
+        (
+            "view-null-repo",
+            json!({
+                "id": "env:view:synthetic-view",
+                "kind": "view",
+                "name": "synthetic-view",
+                "inventory_status": "observed-only",
+                "selectors": {"repo": Value::Null},
+                "evidence": {"observed": true},
+                "relationship": {"datasets": ["view_ds_a", "view_ds_b"]},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "view-empty-object",
+            json!({
+                "id": "env:view:synthetic-view",
+                "kind": "view",
+                "name": "synthetic-view",
+                "inventory_status": "observed-only",
+                "selectors": {},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "view-null-selectors",
+            json!({
+                "id": "env:view:synthetic-view",
+                "kind": "view",
+                "name": "synthetic-view",
+                "inventory_status": "observed-only",
+                "selectors": Value::Null,
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "view-absent-selectors",
+            json!({
+                "id": "env:view:synthetic-view",
+                "kind": "view",
+                "name": "synthetic-view",
+                "inventory_status": "observed-only",
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "source-empty-object",
+            json!({
+                "id": "env:source:empty",
+                "kind": "source",
+                "name": "empty-source",
+                "inventory_status": "observed-only",
+                "selectors": {},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "source-restriction-only-sourcetype",
+            json!({
+                "id": "env:source:restricted-st",
+                "kind": "source",
+                "name": "restricted-st",
+                "inventory_status": "observed-only",
+                "selectors": {"sourcetype": "raw:syslog"},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+        (
+            "source-restriction-only-event-family",
+            json!({
+                "id": "env:source:restricted-ev",
+                "kind": "source",
+                "name": "restricted-ev",
+                "inventory_status": "observed-only",
+                "selectors": {"event_family": "ProcessEvent"},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            }),
+        ),
+    ];
+
+    let constrained_queries = [
+        // Built-in @timestamp and ordinary field tested independently on unknown repo.
+        ("#repo=missing_repo | select([@timestamp])", true, false),
+        ("#repo=missing_repo | src.ip=* | count()", true, false),
+        ("#repo=missing_repo | select([@timestamp])", true, true),
+        ("#type=missing_type | select([@timestamp])", true, false),
+        ("#type=synthetic-view | count()", true, false),
+        ("#repo=synthetic-view | count()", true, false),
+        (
+            "#repo=alpha_repo #type=beta-syslog | src.ip=* | count()",
+            true,
+            false,
+        ),
+        ("#repo=alpha_repo | src.ip=* | count()", false, false),
+        ("#repo=alpha_repo | src.ip=* | count()", false, true),
+        (
+            "#repo=alpha_repo | src.ip=* | join({#repo=missing_repo | select([@timestamp])}, field=src.ip, max=10)",
+            true,
+            false,
+        ),
+    ];
+
+    for (label, extra_source) in &unscoped_variants {
+        let mut src = sources();
+        src.push(extra_source.clone());
+        let with_extra = pack_from(src, fields(), "synthetic-view");
+
+        for (query, expect_unmapped_source, strict) in constrained_queries {
+            let baseline = check(query, Some(&base_pack), strict);
+            let actual = check(query, Some(&with_extra), strict);
+            assert_eq!(
+                actual.outcome, baseline.outcome,
+                "{label} | {query} (strict={strict}): actual={actual:?} baseline={baseline:?}"
+            );
+            assert_eq!(
+                actual.exit_code(false),
+                baseline.exit_code(false),
+                "{label} | {query}"
+            );
+            assert_eq!(
+                warnings(&actual, "CQL_UNMAPPED_SOURCE"),
+                warnings(&baseline, "CQL_UNMAPPED_SOURCE"),
+                "{label} | {query}"
+            );
+            assert_eq!(
+                !warnings(&actual, "CQL_UNMAPPED_SOURCE").is_empty(),
+                expect_unmapped_source,
+                "{label} | {query}: {:?}",
+                actual.diagnostics
+            );
+            // Unscoped view datasets must never leak record-kind notices into constrained repos.
+            assert!(
+                actual
+                    .diagnostics
+                    .iter()
+                    .all(|d| d.code != "CQL_RECORD_KIND_NOTICE"
+                        && d.code != "CQL_RECORD_KIND_AMBIGUOUS"),
+                "{label} | {query}: {:?}",
+                actual.diagnostics
+            );
+            // Target view name must never be listed as a mapped selector.
+            for msg in warnings(&actual, "CQL_UNMAPPED_SOURCE") {
+                assert!(
+                    !msg.contains("Mapped selectors: #repo=alpha_repo #type=alpha-json; #repo=beta_repo #type=beta-syslog; synthetic-view"),
+                    "{label} | {query}: {msg}"
+                );
+                assert!(
+                    !msg.contains("empty-source")
+                        && !msg.contains("restricted-st")
+                        && !msg.contains("restricted-ev"),
+                    "{label} | {query}: {msg}"
+                );
+            }
+        }
+
+        // Generation must withhold queries for unknown repo identically to baseline.
+        let generated = app::generate(
+            GenerateRequest {
+                schema_version: 1,
+                id: None,
+                input: GenerateInput::Plan {
+                    plan: Plan {
+                        source: Scope {
+                            repo: Some("missing_repo".into()),
+                            ..Scope::default()
+                        },
+                        filters: vec![Predicate::Exists {
+                            field: "src.ip".into(),
+                            present: true,
+                        }],
+                        steps: vec![],
+                    },
+                },
+                context: Context::default(),
+            },
+            Some(&with_extra),
+        );
+        assert_eq!(
+            generated.outcome,
+            Outcome::NeedsFix,
+            "{label}: {generated:?}"
+        );
+        assert!(generated.query.is_none(), "{label}");
+        one_warning(&generated, "CQL_UNMAPPED_SOURCE");
+    }
+
+    // View-only pack has no basis to reject an arbitrary repo (whether selectors is null, {}, or {repo:null}),
+    // while #repo=<target-view> still emits the target-view warning without inventing a mapped selector.
+    for selectors in [Value::Null, json!({}), json!({"repo": Value::Null})] {
+        let view_only = pack_from(
+            vec![json!({
+                "id": "env:view:synthetic-view",
+                "kind": "view",
+                "name": "synthetic-view",
+                "inventory_status": "observed-only",
+                "selectors": selectors,
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            })],
+            vec![field("env:view:synthetic-view", "view_field", true)],
+            "synthetic-view",
+        );
+        let arbitrary = check(
+            "#repo=any_repo | select([@timestamp])",
+            Some(&view_only),
+            false,
+        );
+        assert_eq!(
+            arbitrary.outcome,
+            Outcome::Ready,
+            "{selectors}: {arbitrary:?}"
+        );
+        no_warning(&arbitrary, "CQL_UNMAPPED_SOURCE");
+
+        let view_as_repo = check("#repo=synthetic-view | count()", Some(&view_only), false);
+        assert_eq!(
+            view_as_repo.outcome,
+            Outcome::NeedsFix,
+            "{selectors}: {view_as_repo:?}"
+        );
+        let msg = one_warning(&view_as_repo, "CQL_UNMAPPED_SOURCE");
+        assert!(msg.contains("target view"), "{selectors}: {msg}");
+        assert!(!msg.contains("Mapped selectors:"), "{selectors}: {msg}");
+
+        // Valid view-wide evidence applies to unscoped queries only, never to constrained ones.
+        let strict_unscoped = check("view_field=* | count()", Some(&view_only), true);
+        if selectors.is_object() {
+            assert_eq!(
+                strict_unscoped.outcome,
+                Outcome::Ready,
+                "{selectors}: {strict_unscoped:?}"
+            );
+        }
+        let strict_constrained = check(
+            "#repo=any_repo | view_field=* | count()",
+            Some(&view_only),
+            true,
+        );
+        assert_eq!(
+            strict_constrained.outcome,
+            Outcome::NeedsContext,
+            "{selectors}: {strict_constrained:?}"
+        );
+    }
+
+    // Empty object {} on a non-view source CANNOT establish strict coverage even for unscoped queries,
+    // and CANNOT silence fieldless-source veto for scoped children.
+    let empty_non_view = pack_from(
+        vec![json!({
+            "id": "env:source:empty",
+            "kind": "source",
+            "name": "empty-source",
+            "inventory_status": "observed-only",
+            "selectors": {},
+            "evidence": {"observed": true},
+            "provenance_ids": ["prov:synthetic"]
+        })],
+        vec![field("env:source:empty", "shared_field", true)],
+        "synthetic-view",
+    );
+    let strict_empty = check("shared_field=* | count()", Some(&empty_non_view), true);
+    assert_eq!(
+        strict_empty.outcome,
+        Outcome::NeedsContext,
+        "{strict_empty:?}"
+    );
+    assert_eq!(strict_empty.grounding.missing, ["*:*:shared_field"]);
+
+    // Explicit supported selector on a view (kind: "view" with selectors.type) is retained.
+    let typed_view = pack_from(
+        vec![json!({
+            "id": "env:view:typed",
+            "kind": "view",
+            "name": "typed-view",
+            "inventory_status": "observed-only",
+            "selectors": {"repo": Value::Null, "type": "view-type"},
+            "evidence": {"observed": true},
+            "provenance_ids": ["prov:synthetic"]
+        })],
+        vec![field("env:view:typed", "host.name", true)],
+        "synthetic-view",
+    );
+    for strict in [false, true] {
+        let matched = check(
+            "#type=view-type | host.name=* | count()",
+            Some(&typed_view),
+            strict,
+        );
+        assert_eq!(
+            matched.outcome,
+            Outcome::Ready,
+            "strict={strict}: {matched:?}"
+        );
+        no_warning(&matched, "CQL_UNMAPPED_SOURCE");
+    }
+    let wrong_type = check("#type=other-type | count()", Some(&typed_view), false);
+    assert_eq!(wrong_type.outcome, Outcome::NeedsFix);
+    one_warning(&wrong_type, "CQL_UNMAPPED_SOURCE");
+
+    // Assess coverage checks share meaningful repo/type matching and work with typed views & empty sources.
+    let mut assess_sources = sources();
+    assess_sources.push(json!({
+        "id": "env:view:synthetic-view",
+        "kind": "view",
+        "name": "synthetic-view",
+        "inventory_status": "observed-only",
+        "selectors": {"repo": Value::Null},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    assess_sources.push(json!({
+        "id": "env:view:typed",
+        "kind": "view",
+        "name": "typed-view",
+        "inventory_status": "observed-only",
+        "selectors": {"type": "view-type"},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let assess_pack = pack_from(
+        assess_sources,
+        vec![json!({
+            "id": "env:field:view:user.name",
+            "source_id": "env:view:typed",
+            "path": "user.name",
+            "data_type": "string",
+            "is_tag": false,
+            "evidence_kind": "observed",
+            "coverage": {"observed": true, "rate": 0.25},
+            "provenance_ids": ["prov:synthetic"]
+        })],
+        "synthetic-view",
+    );
+    let assessed = cqlmatic::assess::assess(
+        cqlmatic::assess::AssessRequest {
+            schema_version: 1,
+            id: None,
+            query: "#type=view-type | groupBy([user.name], limit=max)".into(),
+            result: json!({"result": [{"user.name": "alice", "_count": "1"}]}),
+            context: Context {
+                environment: Some(assess_pack.environment.clone()),
+                ..Context::default()
+            },
+        },
+        Some(&assess_pack),
+    );
+    assert!(
+        assessed
+            .findings
+            .iter()
+            .any(|f| f.code == "RESULT_KEY_COVERAGE" && f.message.contains("user.name")),
+        "{assessed:?}"
+    );
+}
+
+#[test]
+fn partial_selector_overlap_explains_quoted_candidates_without_denial_or_strict_proof() {
+    let mut srcs = sources();
+    srcs.push(json!({
+        "id": "env:source:shared_type",
+        "kind": "source",
+        "name": "shared-type-source",
+        "inventory_status": "observed-only",
+        "selectors": {"type": "shared type"},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    srcs.push(json!({
+        "id": "env:view:typed",
+        "kind": "view",
+        "name": "typed-view",
+        "inventory_status": "observed-only",
+        "selectors": {"type": "view-type"},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let mut flds = fields();
+    flds.push(field("env:source:shared_type", "shared.host", true));
+    flds.push(field("env:view:typed", "view.host", true));
+    let pack = pack_from(srcs, flds, "synthetic-view");
+
+    // Unknown repo overlapping type-only candidates: stays Ready, no CQL_UNMAPPED_SOURCE,
+    // emits informational CQL_PARTIAL_SOURCE_MATCH with quoted candidates, no strict proof.
+    let res = check(
+        "#repo=missing_repo | select([@timestamp])",
+        Some(&pack),
+        false,
+    );
+    assert_eq!(res.outcome, Outcome::Ready, "{:?}", res.diagnostics);
+    assert_eq!(res.exit_code(true), 0, "{:?}", res.diagnostics);
+    no_warning(&res, "CQL_UNMAPPED_SOURCE");
+    let info: Vec<_> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH" && d.severity == Severity::Info)
+        .collect();
+    assert_eq!(info.len(), 1, "{:?}", res.diagnostics);
+    assert!(
+        info[0].message.contains(r#"#repo="missing_repo""#)
+            && info[0].message.contains(r#"#type="shared type""#)
+            && info[0].message.contains(r#"#type="view-type""#),
+        "{}",
+        info[0].message
+    );
+
+    // Combined unknown repo + known type-only source retains valid lenient field credit
+    // while explaining the partial repo overlap and refusing strict proof.
+    let combined = check(
+        r#"#repo=missing_repo #type="shared type" | shared.host=* | count()"#,
+        Some(&pack),
+        false,
+    );
+    assert_eq!(
+        combined.outcome,
+        Outcome::Ready,
+        "{:?}",
+        combined.diagnostics
+    );
+    no_warning(&combined, "CQL_UNMAPPED_FIELD");
+    no_warning(&combined, "CQL_UNMAPPED_SOURCE");
+    assert!(
+        combined
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH" && d.severity == Severity::Info),
+        "{:?}",
+        combined.diagnostics
+    );
+    let combined_strict = check(
+        r#"#repo=missing_repo #type="shared type" | shared.host=* | count()"#,
+        Some(&pack),
+        true,
+    );
+    assert_eq!(
+        combined_strict.outcome,
+        Outcome::NeedsContext,
+        "{:?}",
+        combined_strict.diagnostics
+    );
+
+    // Exact match (#repo=alpha_repo) does NOT emit CQL_PARTIAL_SOURCE_MATCH.
+    let exact = check("#repo=alpha_repo | src.ip=* | count()", Some(&pack), false);
+    assert_eq!(exact.outcome, Outcome::Ready);
+    assert!(
+        exact
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_PARTIAL_SOURCE_MATCH"),
+        "{:?}",
+        exact.diagnostics
+    );
+
+    // Unknown #type overlapping repo-only source explains #repo candidate without inventing a type.
+    let repo_only_pack = pack_from(
+        vec![json!({
+            "id": "env:repo:only",
+            "kind": "repo",
+            "name": "only_repo",
+            "inventory_status": "observed-only",
+            "selectors": {"repo": "only_repo"},
+            "evidence": {"observed": true},
+            "provenance_ids": ["prov:synthetic"]
+        })],
+        vec![field("env:repo:only", "src.ip", true)],
+        "synthetic-view",
+    );
+    let unknown_type = check(
+        "#type=missing_type | select([@timestamp])",
+        Some(&repo_only_pack),
+        false,
+    );
+    assert_eq!(
+        unknown_type.outcome,
+        Outcome::Ready,
+        "{:?}",
+        unknown_type.diagnostics
+    );
+    let type_info: Vec<_> = unknown_type
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH" && d.severity == Severity::Info)
+        .collect();
+    assert_eq!(type_info.len(), 1, "{:?}", unknown_type.diagnostics);
+    assert!(
+        type_info[0].message.contains(r#"#type="missing_type""#)
+            && type_info[0].message.contains(r#"#repo="only_repo""#),
+        "{}",
+        type_info[0].message
+    );
+
+    // Wide partial candidates are bounded with an omitted count and inspection hint.
+    let wide_types: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "id": format!("env:source:t{i:02}"),
+                "kind": "source",
+                "name": format!("type-{i:02}"),
+                "inventory_status": "observed-only",
+                "selectors": {"type": format!("type-{i:02}")},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            })
+        })
+        .collect();
+    let wide_pack = pack_from(wide_types, vec![], "synthetic-view");
+    let bounded = check(
+        "#repo=missing_repo | select([@timestamp])",
+        Some(&wide_pack),
+        false,
+    );
+    assert_eq!(bounded.outcome, Outcome::Ready);
+    let bounded_msg = &bounded
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH")
+        .expect("partial source match info")
+        .message;
+    assert!(bounded_msg.contains("7 omitted"), "{bounded_msg}");
+    assert!(bounded_msg.contains("env inspect"), "{bounded_msg}");
+    assert!(!bounded_msg.contains("type-11"), "{bounded_msg}");
+}
+
+#[test]
+fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_notices_stay_bounded() {
+    // 1. Stale type-only row with unrelated datasets must not contradict or emit record-kind notices
+    //    for a known repo, while still applying when that type itself is queried.
+    let mut srcs = vec![
+        json!({
+            "id": "env:repo:alpha",
+            "kind": "repo",
+            "name": "alpha_repo",
+            "inventory_status": "observed-only",
+            "selectors": {"repo": "alpha_repo"},
+            "evidence": {"observed": true},
+            "provenance_ids": ["prov:synthetic"]
+        }),
+        json!({
+            "id": "env:source:stale_type",
+            "kind": "source",
+            "name": "stale_type",
+            "inventory_status": "stale",
+            "selectors": {"type": "unrelated-type"},
+            "evidence": {"observed": true},
+            "relationship": {"datasets": ["unrelated.ds.a", "unrelated.ds.b"]},
+            "provenance_ids": ["prov:synthetic"]
+        }),
+    ];
+    let flds = vec![
+        field("env:repo:alpha", "src.ip", true),
+        field("env:source:stale_type", "src.ip", true),
+    ];
+    let pack = pack_from(srcs.clone(), flds.clone(), "synthetic-view");
+    let evidence = app::GroundingEvidence {
+        environment: &pack.environment,
+        active_pack: Some(&pack),
+        query_observations: &[],
+        captured_observations: &[],
+        capabilities: None,
+        inventory: None,
+    };
+
+    for strict in [false, true] {
+        let known = app::check_with_evidence(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: "#repo=alpha_repo | src.ip=* | count()".into(),
+                context: Context {
+                    require_observed: strict,
+                    ..Context::default()
+                },
+            },
+            Some(&pack),
+            Some(evidence),
+        );
+        assert_eq!(known.outcome, Outcome::Ready, "strict={strict}: {known:?}");
+        assert_eq!(
+            known.grounding.basis["alpha_repo:*:src.ip"],
+            "observed in a bounded sample"
+        );
+        assert!(
+            known.diagnostics.iter().all(
+                |d| d.code != "CQL_RECORD_KIND_NOTICE" && d.code != "CQL_RECORD_KIND_AMBIGUOUS"
+            ),
+            "unrelated type-only datasets leaked into known repo: {:?}",
+            known.diagnostics
+        );
+    }
+
+    // Querying the stale type directly still sees its stale status and its own datasets.
+    let stale_direct = app::check_with_evidence(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: "#type=unrelated-type | src.ip=* | count()".into(),
+            context: Context {
+                require_observed: true,
+                ..Context::default()
+            },
+        },
+        Some(&pack),
+        Some(evidence),
+    );
+    assert_eq!(stale_direct.outcome, Outcome::NeedsContext);
+    assert!(
+        stale_direct
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_RECORD_KIND_AMBIGUOUS"),
+        "{:?}",
+        stale_direct.diagnostics
+    );
+
+    // 2. Wide record-kind list on a relevant repo bounds the diagnostic message and deduplicates
+    //    shared evidence across sibling sources, while keeping full grounding.basis for inspection.
+    let wide_ds: Vec<String> = (0..120)
+        .map(|i| format!("service.dataset.{i:03}"))
+        .collect();
+    srcs.push(json!({
+        "id": "env:repo:wide_a",
+        "kind": "repo",
+        "name": "wide_repo",
+        "inventory_status": "observed-only",
+        "selectors": {"repo": "wide_repo", "type": "wide-a"},
+        "evidence": {"observed": true},
+        "relationship": {"datasets": wide_ds},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    srcs.push(json!({
+        "id": "env:repo:wide_b",
+        "kind": "repo",
+        "name": "wide_repo",
+        "inventory_status": "observed-only",
+        "selectors": {"repo": "wide_repo", "type": "wide-b"},
+        "evidence": {"observed": true},
+        "relationship": {"datasets": wide_ds},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let wide_pack = pack_from(srcs, flds, "synthetic-view");
+    let wide = check("#repo=wide_repo | count()", Some(&wide_pack), false);
+    assert_eq!(wide.outcome, Outcome::Ready);
+    let notices: Vec<_> = wide
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_RECORD_KIND_NOTICE")
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "shared identical record-kind notice should deduplicate across sibling sources: {notices:?}"
+    );
+    assert!(
+        notices[0].message.len() < 1_024,
+        "wide record-kind diagnostic must stay bounded, got {} bytes: {}",
+        notices[0].message.len(),
+        notices[0].message
+    );
+    assert!(
+        notices[0].message.contains("115 more") && notices[0].message.contains("env inspect"),
+        "{}",
+        notices[0].message
+    );
+    assert!(
+        wide.grounding.basis["env:repo:wide_a:@record-kind"].contains("service.dataset.119"),
+        "grounding.basis retains full detail for inspection"
+    );
+
+    // 3. Version guidance is issued only for applicable forms, uses calm unverified wording,
+    //    and deduplicates across repeated calls and branches.
+    let wc_expr = check(r#"x := wildcard("a*", field=user) | count()"#, None, false);
+    let wc_reqs: Vec<_> = wc_expr
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_TARGET_REQUIREMENT")
+        .collect();
+    assert_eq!(
+        wc_reqs.len(),
+        1,
+        "expression wildcard should report only the highest applicable version (1.265.0): {wc_reqs:?}"
+    );
+    assert!(
+        wc_reqs[0].message.contains("1.265.0") && wc_reqs[0].message.contains("unverified"),
+        "{}",
+        wc_reqs[0].message
+    );
+
+    let rename_single = check("rename(field=a, as=b) | count()", None, false);
+    assert!(
+        rename_single
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_TARGET_REQUIREMENT"),
+        "single-field rename should not issue field_pairs version guidance: {:?}",
+        rename_single.diagnostics
+    );
+
+    let repeated_if = check(
+        r#"x := if((a == "1"), then="y", else="n") | join({ z := if((b == "2"), then="y", else="n") }, field=a, view=other, max=10)"#,
+        None,
+        false,
+    );
+    let if_reqs: Vec<_> = repeated_if
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_TARGET_REQUIREMENT")
+        .collect();
+    assert_eq!(
+        if_reqs.len(),
+        1,
+        "identical version notices across branches must deduplicate: {if_reqs:?}"
+    );
+    assert!(
+        if_reqs[0].message.contains("unverified")
+            && if_reqs[0].message.contains("no mismatch is known"),
+        "{}",
+        if_reqs[0].message
+    );
+}

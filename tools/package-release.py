@@ -144,6 +144,8 @@ def public_bytes(data, label):
             value = value.replace(prefix, " ")
         value = re.sub(r"radr://5614542(?![0-9])", " ", value)
         value = value.replace("called `Result::unwrap()` on an `Err` value:", " ")
+        # Rust can pool the three source prefixes, the /id pointer and its validation message.
+        value = value.replace("env:repo:env:source:env:view:/ida nonempty ID with the documented record prefix", " ")
         for path in ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs",
                      "/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs"):
             value = value.replace(path, "/remapped")

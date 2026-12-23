@@ -66,25 +66,26 @@ impl BriefStream {
             if matches!(
                 d.code.as_str(),
                 "CQL_RECORD_KIND_NOTICE" | "CQL_RECORD_KIND_AMBIGUOUS"
-            ) && let Some((source_id, rest)) = split_record_kind_prefix(&d.message)
+            ) && let Some((source_prefix, rest)) = split_record_kind_prefix(&d.message)
             {
-                let ids = registry.register_many(source_id, rest);
+                let (ids, diag_sources) = resolve_diagnostic_record_kinds(
+                    source_prefix,
+                    rest,
+                    &basis_record_kinds,
+                    &mut registry,
+                );
                 if !ids.is_empty() {
                     let sev = severity_name(&d.severity).to_string();
                     let group_key = (d.code.clone(), sev.clone(), ids.clone());
                     if let Some(&idx) = grouped_index.get(&group_key) {
-                        grouped_record_kind_diags[idx]
-                            .sources
-                            .insert(source_id.to_string());
+                        grouped_record_kind_diags[idx].sources.extend(diag_sources);
                     } else {
                         let idx = grouped_record_kind_diags.len();
-                        let mut sources = BTreeSet::new();
-                        sources.insert(source_id.to_string());
                         grouped_record_kind_diags.push(GroupedRecordKindDiagnostic {
                             code: d.code.clone(),
                             severity: sev,
                             record_kinds: ids,
-                            sources,
+                            sources: diag_sources,
                         });
                         grouped_index.insert(group_key, idx);
                     }
@@ -110,7 +111,7 @@ impl BriefStream {
             .grounding
             .missing
             .iter()
-            .map(|item| compact_missing_item(item, &mut registry))
+            .map(|item| compact_missing_item(item, &basis_record_kinds, &mut registry))
             .collect();
 
         let (basis, omitted_basis_count) = compact_basis(
@@ -311,11 +312,69 @@ fn split_record_kind_prefix(text: &str) -> Option<(&str, &str)> {
     text.split_once(":@record-kind: ")
 }
 
-fn compact_missing_item(item: &str, registry: &mut RecordKindRegistry) -> String {
+fn parse_record_kind_source_ids(prefix: &str) -> Vec<&str> {
+    let trimmed = prefix.split_once(" (+").map_or(prefix, |(head, _)| head);
+    trimmed
+        .split(", ")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn resolve_diagnostic_record_kinds(
+    source_prefix: &str,
+    rest: &str,
+    basis_record_kinds: &BTreeMap<String, Vec<String>>,
+    registry: &mut RecordKindRegistry,
+) -> (Vec<String>, BTreeSet<String>) {
+    let source_ids = parse_record_kind_source_ids(source_prefix);
+    let mut from_basis = Vec::new();
+    for source_id in &source_ids {
+        let key = format!("{source_id}:@record-kind");
+        if let Some(ids) = basis_record_kinds.get(&key) {
+            for id in ids {
+                if !from_basis.contains(id) {
+                    from_basis.push(id.clone());
+                }
+            }
+        }
+    }
+    if !from_basis.is_empty() {
+        let mut sources = registry.sources_for(&from_basis);
+        if sources.is_empty() {
+            sources.extend(source_ids.into_iter().map(str::to_string));
+        }
+        return (from_basis, sources);
+    }
+    let mut ids = Vec::new();
+    let mut sources = BTreeSet::new();
+    for source_id in source_ids {
+        let registered = registry.register_many(source_id, rest);
+        if !registered.is_empty() {
+            sources.insert(source_id.to_string());
+            for id in registered {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    (ids, sources)
+}
+
+fn compact_missing_item(
+    item: &str,
+    basis_record_kinds: &BTreeMap<String, Vec<String>>,
+    registry: &mut RecordKindRegistry,
+) -> String {
     let Some((source_id, rest)) = split_record_kind_prefix(item) else {
         return item.to_string();
     };
-    let ids = registry.register_many(source_id, rest);
+    let basis_key = format!("{source_id}:@record-kind");
+    let ids = basis_record_kinds
+        .get(&basis_key)
+        .cloned()
+        .unwrap_or_else(|| registry.register_many(source_id, rest));
     if ids.is_empty() {
         return item.to_string();
     }
@@ -437,6 +496,16 @@ impl RecordKindRegistry {
         self.index.insert(key, idx);
         self.id_lookup.insert(id.clone(), idx);
         id
+    }
+
+    fn sources_for(&self, ids: &[String]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for id in ids {
+            if let Some(&idx) = self.id_lookup.get(id) {
+                out.extend(self.entries[idx].sources.iter().cloned());
+            }
+        }
+        out
     }
 
     fn short_ref_label(&self, ids: &[String]) -> String {
@@ -772,5 +841,61 @@ mod tests {
         let msg = brief["diagnostics"][0]["message"].as_str().unwrap();
         assert!(msg.contains("unverified"), "{msg}");
         assert!(!msg.to_lowercase().contains("rewrite"), "{msg}");
+    }
+
+    #[test]
+    fn deduplicated_bounded_record_kind_diagnostics_reuse_full_basis_registry_entries() {
+        let mut analysis = sample_analysis();
+        let values: Vec<String> = (0..120)
+            .map(|i| format!("service.dataset.{i:03}"))
+            .collect();
+        let visible = values.join(", ");
+        let full_evidence = format!(
+            "multiple record kinds observed (#event.dataset: {visible}); this query can include these kinds; filter or group by the kind field when you need separate results"
+        );
+        for src in [
+            "env:repo:wide:a",
+            "env:repo:wide:b",
+            "env:repo:wide:c",
+            "env:repo:wide:d",
+        ] {
+            analysis
+                .grounding
+                .basis
+                .insert(format!("{src}:@record-kind"), full_evidence.clone());
+        }
+        let mut notice = Diagnostic::error(
+            "CQL_RECORD_KIND_NOTICE",
+            "env:repo:wide:a, env:repo:wide:b, env:repo:wide:c (+1 more sources):@record-kind: multiple record kinds observed (#event.dataset: service.dataset.000, service.dataset.001, service.dataset.002, service.dataset.003, service.dataset.004; +115 more; inspect with cqlmatic env inspect or check grounding.basis for the full list); this query can include these kinds; filter or group by the kind field when you need separate results",
+        );
+        notice.severity = Severity::Info;
+        analysis.diagnostics.push(notice);
+
+        let mut stream = BriefStream::new(false);
+        let brief = stream.render(&analysis);
+        let kinds = brief["record_kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), 1, "{brief}");
+        assert_eq!(kinds[0]["visible_count"], 120);
+        assert_eq!(kinds[0]["omitted_count"], 115);
+        assert_eq!(
+            kinds[0]["sources"],
+            json!([
+                "env:repo:wide:a",
+                "env:repo:wide:b",
+                "env:repo:wide:c",
+                "env:repo:wide:d"
+            ])
+        );
+        assert_eq!(brief["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(brief["diagnostics"][0]["record_kinds"], json!(["rk-1"]));
+        assert_eq!(
+            brief["diagnostics"][0]["sources"],
+            json!([
+                "env:repo:wide:a",
+                "env:repo:wide:b",
+                "env:repo:wide:c",
+                "env:repo:wide:d"
+            ])
+        );
     }
 }

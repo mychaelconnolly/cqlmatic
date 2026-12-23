@@ -58,7 +58,15 @@ Typed conjunction decomposition allows standalone function filters. Function-con
 
 Literal text equality containing `*` lowers to an absolute anchored, capture-free regex (for example `A*B.exe` becomes `/\AA\*B\.exe\z/`). Merely quoting raw CQL `field="A*B.exe"` does not make its star literal. `glob` deliberately retains wildcard meaning. `contains` in bounded English escapes regex metacharacters for a substring search. Numeric/boolean predicate literals render as quoted filter values; generated `score > "10"` depends on the target's numeric string conversion. Compare this with a numeric expression inside `test` or an assignment. Offline acceptance does not prove conversions for every field/value.
 
-Positive regex extraction can produce named capture fields; optional captures or captures not present on every successful alternative remain conditional. Negation does not establish captured outputs. `strict=false`, repeated extraction, reused names and nullable outputs need separate effect/lineage review.
+Positive regex extraction can produce named capture fields. Optional captures and captures missing from some successful alternatives remain conditional. Negation establishes no captured outputs. With `strict=false`, reused names or nullable captures, check whether an existing value can survive. With [`regex(repeat=true)`](https://library.humio.com/crowdstrike-query-language/functions-regex.html), multiple matches produce multiple events. A named capture such as `hit` is a scalar in each event. Reading `hit[0]` or using `array:length(hit)` requires independent array evidence.
+
+Each `select` or `table` filters the fields still available at that stage. After `select(["us*"])`, a later `select(["*"])` cannot restore a dropped field. A later assignment can recreate it. If the input columns are unknown, a wildcard alone cannot establish observed fields.
+
+For example, after `parts := splitString(user, by=",")`, a projection that keeps only `user*` drops the generated parts. Adding `parts[0]` retains that index alone. Adding `"parts[?]"` retains single-digit indices, so `parts[0]` survives and `parts[10]` drops out.
+
+Successive patterns can keep a common index. For example, `select(["parts[1?]"]) | select(["parts[?2]"])` leaves `parts[12]` available to `array:length(parts)` if it exists. Dropping that last matching index removes the array from the projection.
+
+If the combination of index patterns exceeds the analysis budget, the checker reports `CQL_UNSUPPORTED_BUDGET`. Simplify the patterns or name the indices you need.
 
 ### Expressions and arguments
 

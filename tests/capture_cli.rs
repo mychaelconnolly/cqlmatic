@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{EnvironmentId, Scope},
     environment::{Pack, PackData},
@@ -64,8 +67,7 @@ impl Temp {
             json!({"schema_version":1,"action":action}).to_string(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(state)
             .arg("--request")
@@ -80,8 +82,7 @@ impl Temp {
     }
     /// Asks for the run's probe without supplying an answer.
     fn next_probe(&self) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--next-probe", "--state"])
             .arg(self.state())
             .output()
@@ -117,8 +118,7 @@ impl Temp {
         self.capture_bytes(state, client, server, &payload.to_string());
     }
     fn capture_bytes(&self, state: &Path, client: &str, server: &str, payload: &str) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let mut child = cli_support::command_in(&self.0)
             .args(["env", "capture", "--client", client, "--server"])
             .arg(server)
             .arg("--state")
@@ -227,8 +227,7 @@ fn pass_through_keeps_exact_numbers_for_reuse_in_both_delivery_orders() {
         let body = body.strip_suffix('}').unwrap();
         let response = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{body},"_meta":{{}}}}}}"#);
         let input = format!("{request}\n{response}\n");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &home.0)
+        let mut child = cli_support::command_in(&home.0)
             .args(["env", "pass-through", "--state"])
             .arg(home.state())
             .args(["--", "cat"])
@@ -326,13 +325,12 @@ const WRITTEN_CLIENTS: [(&str, &str, &str, &str); 5] = [
 ];
 
 fn isolated<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
+    cli_support::isolate(command, home);
     #[cfg(windows)]
     command.env("LOCALAPPDATA", home.join("data"));
     #[cfg(not(windows))]
     command.env_remove("LOCALAPPDATA");
     command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("state"))
@@ -341,9 +339,6 @@ fn isolated<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
         .env("APPDATA", home.join("appdata"))
         .env("ZDOTDIR", home)
         .env("BASH_ENV", home.join("bash-env"))
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME")
-        .env_remove("COPILOT_HOME")
 }
 
 fn install(home: &Path, client: &str) -> Command {
@@ -503,9 +498,9 @@ fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
                 "' 2>/dev/null; exit 0",
             ),
             ("claude-code" | "codex", true) => (
-                "try { Invoke-Expression '",
+                "try { $global:LASTEXITCODE = 0; $o = Invoke-Expression '",
                 "''",
-                "' 2>$null } catch {}; exit 0",
+                "' 2>$null; if ($global:LASTEXITCODE -eq 0 -and $o) { $o } } catch {}; exit 0",
             ),
             _ => ("", "'", ""),
         };
@@ -1697,7 +1692,11 @@ fn capture_flags_an_unmapped_source_and_counts_what_it_skips() {
     assert_eq!(pending.len(), 1, "{state}");
     assert_eq!(pending[0]["source"], json!({"type": "unmapped"}));
     assert_eq!(pending[0]["new_source"], true);
-    assert_eq!(pending[0]["fields"], json!(["user"]));
+    assert_eq!(pending[0]["fields"], json!([]));
+    assert_eq!(
+        state["unverified_leads"],
+        json!([{"source":{"type":"unmapped"},"field":"user"}])
+    );
 
     // Mapped source, but an aggregate proves nothing about its fields.
     dir.capture(search("#type=synthetic | count()", rows()));
@@ -2489,7 +2488,7 @@ fn pass_through_relays_every_message_unchanged_and_records_a_finished_search() {
         .iter()
         .map(|message| format!("{message}\n"))
         .collect::<String>();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut child = cli_support::command_in(&dir.0)
         .args(["env", "pass-through", "--state"])
         .arg(dir.state())
         .args(["--", "cat"])
@@ -2518,7 +2517,7 @@ fn pass_through_relays_every_message_unchanged_and_records_a_finished_search() {
     assert_eq!(dir.tally(), json!({"recorded": 1, "not-creditable": 1}));
 
     // A server command that cannot start is reported, not passed through.
-    let missing = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let missing = cli_support::command_in(&dir.0)
         .args([
             "env",
             "pass-through",
@@ -2549,7 +2548,7 @@ fn pass_through_answers_the_outstanding_probe_of_a_run() {
     ]
     .map(|message| format!("{message}\n"))
     .concat();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut child = cli_support::command_in(&home.0)
         .args(["env", "pass-through", "--state"])
         .arg(home.state())
         .args(["--", "cat"])
@@ -2936,7 +2935,7 @@ fn capture_answers_the_probe_of_a_resumed_earlier_run() {
     home.act_on(&state, json!({"kind":"pause-discovery","run_index":1}));
     home.act_on(&state, json!({"kind":"resume-discovery","run_index":0}));
     let reserve = |extra: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::command_in(&home.0)
             .args([
                 "env",
                 "inventory",
@@ -3347,7 +3346,11 @@ fn guard_uses_the_map_only_for_its_own_view_and_writes_nothing() {
     // An inventory the guard cannot read leaves the check of the language.
     fs::write(dir.state(), b"{").unwrap();
     assert!(note(dir.ask("claude-code", false, "third-party", INVALID)).contains("'field'"));
-    assert_eq!(dir.ask("claude-code", false, "third-party", unmapped), None);
+    let unavailable = note(dir.ask("claude-code", false, "third-party", unmapped));
+    assert!(
+        unavailable.contains("inventory map") && unavailable.contains("static"),
+        "{unavailable}"
+    );
 }
 
 #[test]
@@ -4028,15 +4031,30 @@ fn installed_guard_runs_the_way_each_client_starts_it_and_fails_open() {
             programs.push(format!(
                 "/bin/sh -c 'echo \"> synthetic@1.0.0 guard\"; exec \"$0\" \"$@\"' {missing}"
             ));
+        } else {
+            programs.push(format!("Write-Output '> synthetic@1.0.0 guard'; {missing}"));
+            programs
+                .push("Write-Output '> synthetic@1.0.0 guard'; & cmd.exe /c 'exit 1' #".to_owned());
         }
-        for program in programs {
+        let ask_wrapped = |program: &str| {
             let mut installer = Command::new(&executable);
             isolated(&mut installer, &dir.0)
                 .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--install", "--dry-run", "--program", &program, "--state"])
+                .args(["--install", "--dry-run", "--program", program, "--state"])
                 .arg(&state);
             let preview = report(&mut installer);
-            for output in ask(preview["command"].as_str().unwrap(), INVALID) {
+            ask(preview["command"].as_str().unwrap(), SORT_HEAD)
+        };
+        for output in ask_wrapped(&quoted) {
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(denial(Some(answer)).contains("CQL_SORT_HEAD"));
+        }
+        for program in programs {
+            for output in ask_wrapped(&program) {
                 assert!(
                     output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
                     "{program}: {output:?}"
@@ -4435,7 +4453,7 @@ fn capture_install_keeps_the_note_of_another_client_and_drops_it_without_capture
 fn capture_counts_its_own_failures_and_stays_silent() {
     let dir = Temp::new();
     dir.confirm();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut child = cli_support::command_in(&dir.0)
         .args([
             "env",
             "capture",

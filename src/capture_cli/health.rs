@@ -217,6 +217,7 @@ impl GuardUnknowns {
         self.unobserved_executed_calls
             .saturating_add(self.explicit_unknown_executed_calls)
             .saturating_add(self.unverified_executed_calls)
+            .saturating_add(self.non_executed_without_guard_deny)
             .saturating_add(self.missing_identity_events)
             .saturating_add(self.missing_argument_events)
             .saturating_add(self.argument_mismatches)
@@ -256,6 +257,7 @@ impl GuardHealthReport {
             "explicit_guard_timeouts": self.counts.explicit_guard_timeouts,
             "explicit_guard_other_failures": self.counts.explicit_guard_other_failures.total,
             "unobserved_executed_calls": self.counts.unobserved_executed_calls,
+            "explicit_unknown_executed_calls": self.counts.explicit_unknown_executed_calls,
             "unknown_issues": self.unknowns.total_issues(),
             "log_incomplete": self.source.log_rotated
                 || self.source.log_incomplete
@@ -618,6 +620,7 @@ impl Reconciler<'_> {
         let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
         let last_index = lines.len().saturating_sub(1);
         let mut saw_v1_marker = false;
+        let mut saw_header = false;
 
         for (index, raw_line) in lines.into_iter().enumerate() {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -656,6 +659,7 @@ impl Reconciler<'_> {
                 self.validate_format_and_version(obj, true)?;
                 self.apply_header(obj)?;
                 saw_v1_marker = true;
+                saw_header = true;
                 continue;
             }
             if obj.contains_key("format") || obj.contains_key("schema_version") {
@@ -678,6 +682,13 @@ impl Reconciler<'_> {
                 "GUARD_HEALTH_INPUT",
                 "Unrecognized guard event log; expected cqlmatic-guard-events-v1 header or versioned records.",
             ));
+        }
+        if !saw_header {
+            self.header.log_incomplete = true;
+            self.extra_warnings.push(
+                "Event log has no cqlmatic-guard-events-v1 header record; stream completeness and rotation status are unknown."
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1363,11 +1374,14 @@ impl Reconciler<'_> {
         let unknown_issues = self.unknowns.total_issues();
         let silent_pass_observable = self.header.silent_pass_observable_declared == Some(true)
             && counts.unobserved_executed_calls == 0
+            && counts.explicit_unknown_executed_calls == 0
+            && hook_scope != HookScope::PassThrough
             && !log_impaired;
 
         let explicit_total = counts.executed_with_explicit_outcome + counts.blocked_calls;
         let (coverage_status, can_determine_all_missed_checks, reason) = if !log_impaired
             && unknown_issues == 0
+            && hook_scope != HookScope::PassThrough
             && (counts.executed_calls == 0
                 || silent_pass_observable
                 || counts.unobserved_executed_calls == 0)
@@ -1388,7 +1402,10 @@ impl Reconciler<'_> {
                 )
             }
         } else if explicit_total == 0
-            && (counts.unobserved_executed_calls > 0 || log_impaired || unknown_issues > 0)
+            && (counts.unobserved_executed_calls > 0
+                || log_impaired
+                || unknown_issues > 0
+                || hook_scope == HookScope::PassThrough)
         {
             (
                 CoverageStatus::Indeterminate,
@@ -1437,6 +1454,12 @@ impl Reconciler<'_> {
             warnings.push(format!(
                 "{} executed search calls had unverified guard events due to missing arguments, argument mismatches, or conflicting outcomes.",
                 counts.unverified_executed_calls
+            ));
+        }
+        if self.unknowns.non_executed_without_guard_deny > 0 {
+            warnings.push(format!(
+                "{} non-executed search calls had no matching guard denial.",
+                self.unknowns.non_executed_without_guard_deny
             ));
         }
         if self.header.log_rotated {

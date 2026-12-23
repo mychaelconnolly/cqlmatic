@@ -1,6 +1,9 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{discovery::DiscoverRequest, environment::Pack, mcp, storage};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 const TAGS: [&str; 8] = [
     "#Cps.version",
@@ -182,8 +185,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
         ]
     );
 
-    let checked = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-        .env("LOCALAPPDATA", &relay.0)
+    let checked = cli_support::command_in(&relay.0)
         .args([
             "check",
             "source.ip=* | user.name=*",

@@ -67,6 +67,10 @@ pub struct Pack<F = Value> {
     pub created_at: String,
     pub content_digest: String,
     pub data: PackData<F>,
+    // Only the local inventory reader can supply this. A serialized pack cannot
+    // attest to the review of its own selectors.
+    #[serde(skip)]
+    pub(crate) reviewed_selectors: BTreeSet<String>,
 }
 impl Pack {
     pub fn new(
@@ -98,6 +102,7 @@ impl Pack {
             knowledge_revision: revision.into(),
             created_at,
             content_digest: String::new(),
+            reviewed_selectors: BTreeSet::new(),
             data,
         };
         p.content_digest = p.digest()?;
@@ -126,6 +131,7 @@ impl<F: Serialize> Pack<F> {
             knowledge_revision,
             created_at,
             content_digest: _,
+            reviewed_selectors: _,
             data,
         } = self;
         let view = DigestView {
@@ -179,6 +185,7 @@ impl<F: Serialize> Pack<F> {
             knowledge_revision: self.knowledge_revision,
             created_at: self.created_at,
             content_digest: self.content_digest,
+            reviewed_selectors: self.reviewed_selectors,
             data: PackData {
                 sources,
                 fields,
@@ -191,6 +198,16 @@ impl<F: Serialize> Pack<F> {
 }
 
 impl Pack {
+    pub fn selector_reviewed(&self, source: &LegacySource) -> bool {
+        !self.reviewed_selectors.is_empty()
+            && self.reviewed_selectors.contains(&selector_identity(source))
+    }
+
+    #[doc(hidden)]
+    pub fn bind_selector_review(&mut self, keys: BTreeSet<String>) {
+        self.reviewed_selectors = keys;
+    }
+
     pub fn validate(&self) -> Result<(), Diagnostic> {
         self.validate_header()?;
         // Large inventories spend comparable time hashing and checking the records.
@@ -233,6 +250,11 @@ pub struct GuardPack {
 }
 
 impl GuardPack {
+    #[doc(hidden)]
+    pub fn bind_selector_review(&mut self, keys: BTreeSet<String>) {
+        self.pack.bind_selector_review(keys);
+    }
+
     pub fn identity(&self) -> (&str, &EnvironmentId) {
         (&self.pack.content_digest, &self.pack.environment)
     }
@@ -468,6 +490,71 @@ pub struct Selectors {
     #[serde(default)]
     pub sourcetype: Option<String>,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectorIssue {
+    pub property: &'static str,
+    pub message: &'static str,
+    pub invalid: bool,
+}
+
+/// Scoped source identity survives an import ID remap. All restrictions are literal.
+pub fn selector_identity(source: &LegacySource) -> String {
+    let unscoped = source
+        .selectors
+        .as_ref()
+        .is_none_or(|s| s.repo.is_none() && s.type_.is_none());
+    sha256_hex(
+        &serde_json::to_vec(&(
+            unscoped.then_some(&source.id),
+            source.kind == "view",
+            &source.selectors,
+        ))
+        .expect("selector identity is serializable"),
+    )
+}
+
+pub fn selector_issues(source: &LegacySource) -> Vec<SelectorIssue> {
+    let Some(s) = &source.selectors else {
+        return vec![];
+    };
+    selector_value_issues(s)
+}
+
+pub fn selector_value_issues(s: &Selectors) -> Vec<SelectorIssue> {
+    let mut issues = Vec::new();
+    for (property, value) in [
+        ("repo", &s.repo),
+        ("type", &s.type_),
+        ("event_family", &s.event_family),
+        ("sourcetype", &s.sourcetype),
+    ] {
+        let Some(value) = value else { continue };
+        let literal = value.trim();
+        let invalid = literal.is_empty() || value.chars().any(char::is_control);
+        let message = if invalid {
+            "Supply a nonblank selector without control characters or omit the dimension."
+        } else if value.contains(',') {
+            "This looks like a list. One selector matches one literal value."
+        } else if ["none", "null", "n/a", "tbd", "todo", "fixme", "*"]
+            .iter()
+            .any(|word| literal.eq_ignore_ascii_case(word))
+            || literal.starts_with('<') && literal.ends_with('>')
+            || literal.starts_with("{{") && literal.ends_with("}}")
+            || literal.starts_with("${") && literal.ends_with('}')
+        {
+            "This looks like a placeholder. Verify the literal selector."
+        } else {
+            continue;
+        };
+        issues.push(SelectorIssue {
+            property,
+            message,
+            invalid,
+        });
+    }
+    issues
+}
+
 pub fn distinct_sourcetype(selectors: &Selectors) -> Option<&str> {
     selectors
         .sourcetype
@@ -1363,6 +1450,11 @@ impl<F> PackData<F> {
             if let Some(x) = &s.selectors
                 && !selectors.insert((x.repo.clone(), x.type_.clone()))
             {
+                if x.repo.is_none() && x.type_.is_none() {
+                    return Err(invalid(
+                        "Distinct unscoped sources cannot share an empty selector object. Use JSON null for sources without selectors or restrictions.",
+                    ));
+                }
                 return Err(invalid("Duplicate source selectors."));
             }
             if let Some(c) = &s.parser_contract
@@ -1663,14 +1755,13 @@ pub struct ImportUpdateResult {
 
 fn selector_key(record: &Value) -> Option<(Option<&str>, Option<&str>)> {
     let selectors = record["selectors"].as_object()?;
-    Some((
-        selectors.get("repo").and_then(Value::as_str),
-        selectors.get("type").and_then(Value::as_str),
-    ))
+    let repo = selectors.get("repo").and_then(Value::as_str);
+    let ty = selectors.get("type").and_then(Value::as_str);
+    (repo.is_some() || ty.is_some()).then_some((repo, ty))
 }
 
 fn scoped(record: &Value) -> bool {
-    selector_key(record).is_some_and(|(repo, ty)| repo.is_some() || ty.is_some())
+    selector_key(record).is_some()
 }
 
 fn duplicate_incoming_field_error(
@@ -1826,7 +1917,9 @@ fn import_ids<'a>(old: &'a PackData, fresh: &'a PackData) -> Result<ImportIds<'a
         let key = selector_key(record);
         let matched = match key {
             Some(key) => selector_indices.get(&key).copied(),
-            None => same_id.filter(|v| selector_key(v).is_none()).map(id),
+            None => same_id
+                .filter(|v| v["selectors"] == record["selectors"] && v["kind"] == record["kind"])
+                .map(id),
         };
         if let Some(prior) = same_id {
             let conflict = if key.is_none() && scoped(prior) {
@@ -2676,6 +2769,7 @@ pub fn import_update(
     }
 
     let mut folded = BTreeMap::new();
+    let mut unmatched_shape_conflicts = Vec::new();
     for record in &incoming.fields {
         let original = id(record);
         let target = ids.fields[original].as_str();
@@ -2693,6 +2787,9 @@ pub fn import_update(
         }
         let kind = UpdatedRecord::Field;
         let Some(matches) = matches else {
+            if resolve_unmatched_field_shape(&mut fresh).is_some() {
+                unmatched_shape_conflicts.push((original, target));
+            }
             let measurement = update_observation(candidate, kind, record, input_clock)?;
             let raw_key = pack_reader_measurement(candidate, kind, record, input_clock)?;
             let stripped = measurement.key.is_some() || raw_key.is_some();
@@ -2709,6 +2806,10 @@ pub fn import_update(
             continue;
         };
         let first = matches[0];
+        let retained_matches: Vec<&Value> = matches
+            .iter()
+            .map(|&index| &retained.fields[index])
+            .collect();
         let metadata = &mut data.fields[first];
         for key in ["description", "schema_variant"] {
             if !fresh[key].is_null() {
@@ -2716,17 +2817,26 @@ pub fn import_update(
             }
             copy_key(&mut fresh, metadata, key);
         }
-        if metadata["data_type"] == "unknown" && fresh["data_type"] != "array" {
-            copy_key(metadata, &fresh, "data_type");
+        let shape_conflict =
+            resolve_field_shape(&mut fresh, old, &retained_matches, Some(old_clock));
+        // Observed shape changes must pass the same ordering check as their measurement.
+        if shape_conflict.is_none()
+            && matches!(
+                record["evidence_kind"].as_str(),
+                Some("declared" | "documented")
+            )
+        {
+            apply_compatible_non_array_shape(metadata, record);
         }
-        if fresh["data_type"] == "unknown" && metadata["data_type"] != "array" {
-            copy_key(&mut fresh, metadata, "data_type");
-        }
+        preserve_declared_coverage(&mut fresh, &retained_matches);
         union_proof(
             &mut fresh,
             retained_proof(&retained.fields[first], &deployment),
         );
         if fresh == *metadata {
+            if shape_conflict.is_some() {
+                not_applied(&mut skipped, "fields", original, ARRAY_SHAPE_CONFLICT);
+            }
             continue;
         }
         let measurement = update_observation(candidate, kind, record, input_clock)?;
@@ -2753,6 +2863,9 @@ pub fn import_update(
         strip_post_clock_incoming_proofs(&mut fresh, record, &post_clock_incoming, &ids.provenance);
         *metadata = fresh;
         applied.insert(target, measurement.key.unwrap());
+        if shape_conflict.is_some() {
+            not_applied(&mut skipped, "fields", original, ARRAY_SHAPE_CONFLICT);
+        }
     }
 
     // Rewrite retained value field links for folded fields before indexing and matching values.
@@ -2830,6 +2943,11 @@ pub fn import_update(
     };
     let (clock, date_blocked) =
         protect_update_clock(old, candidate, &mut data, &clock_inputs, &mut skipped)?;
+    for (original, target) in unmatched_shape_conflicts {
+        if !date_blocked.contains(target) {
+            not_applied(&mut skipped, "fields", original, ARRAY_SHAPE_CONFLICT);
+        }
+    }
 
     for record in &incoming.values {
         let original = id(record);
@@ -3183,7 +3301,362 @@ fn field_update(
     }
 }
 
-fn retain_field_metadata(fresh: &mut Value, matches: &[&Value], provenance: &[Value]) {
+const ARRAY_SHAPE_CONFLICT: &str = "array-shape-conflict";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayShape<'a> {
+    Unknown,
+    Array {
+        data_type: Option<&'a str>,
+        has_flag: bool,
+    },
+    NonArray {
+        concrete_type: Option<&'a str>,
+        explicit_false: bool,
+    },
+    Contradictory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeConflict {
+    SelfContradictory,
+    RetainedContradictory,
+    Disagreement,
+}
+
+fn classify_array_shape(record: &Value) -> ArrayShape<'_> {
+    let data_type = record["data_type"].as_str().unwrap_or("unknown");
+    let is_array = record.get("is_array").and_then(Value::as_bool);
+    match (data_type, is_array) {
+        ("unknown", None) => ArrayShape::Unknown,
+        ("array", Some(true)) => ArrayShape::Array {
+            data_type: Some("array"),
+            has_flag: true,
+        },
+        ("array", None) => ArrayShape::Array {
+            data_type: Some("array"),
+            has_flag: false,
+        },
+        ("unknown", Some(true)) => ArrayShape::Array {
+            data_type: None,
+            has_flag: true,
+        },
+        ("unknown", Some(false)) => ArrayShape::NonArray {
+            concrete_type: None,
+            explicit_false: true,
+        },
+        ("array", Some(false)) => ArrayShape::Contradictory,
+        (other, Some(true)) => ArrayShape::Array {
+            data_type: Some(other),
+            has_flag: true,
+        },
+        (other, Some(false)) => ArrayShape::NonArray {
+            concrete_type: Some(other),
+            explicit_false: true,
+        },
+        (other, None) => ArrayShape::NonArray {
+            concrete_type: Some(other),
+            explicit_false: false,
+        },
+    }
+}
+
+fn qualified_deployment_provenance(
+    pack: &Pack,
+    ids: &[String],
+    clock: Option<time::OffsetDateTime>,
+) -> bool {
+    if linked_stale(pack, ids) {
+        return false;
+    }
+    pack.data.provenance.iter().any(|evidence| {
+        evidence["id"]
+            .as_str()
+            .is_some_and(|pid| ids.iter().any(|candidate| candidate == pid))
+            && deployment_provenance(evidence)
+            && matches!(
+                evidence["coverage_status"].as_str(),
+                Some("complete" | "observed-only" | "reconciled")
+            )
+            && clock.is_none_or(|limit| {
+                evidence["retrieved_at"]
+                    .as_str()
+                    .and_then(|s| parse_time(s).ok())
+                    .is_none_or(|retrieved| retrieved <= limit)
+            })
+    })
+}
+
+fn qualified_array_shape(pack: &Pack, record: &Value, clock: Option<time::OffsetDateTime>) -> bool {
+    let Ok(f) = field(record) else {
+        return false;
+    };
+    if f.evidence_kind != "observed"
+        || f.refresh_status.is_some()
+        || f.coverage.as_ref().and_then(|c| c.observed) == Some(false)
+        || !qualified_deployment_provenance(pack, &f.provenance_ids, clock)
+    {
+        return false;
+    }
+    let Some(src_record) = pack.data.sources.iter().find(|s| id(s) == f.source_id) else {
+        return false;
+    };
+    let Ok(src) = source(src_record) else {
+        return false;
+    };
+    !source_stale(pack, &src)
+        && matches!(
+            src.inventory_status.as_str(),
+            "inventoried" | "observed-only" | "reconciled"
+        )
+        && src.evidence.as_ref().and_then(|e| e.observed) != Some(false)
+        && qualified_deployment_provenance(pack, &src.provenance_ids, clock)
+}
+
+fn apply_compatible_non_array_shape(metadata: &mut Value, incoming: &Value) {
+    let ArrayShape::NonArray {
+        concrete_type,
+        explicit_false,
+    } = classify_array_shape(incoming)
+    else {
+        return;
+    };
+    let concrete = concrete_type.map(str::to_owned);
+    match classify_array_shape(metadata) {
+        ArrayShape::Unknown => {
+            if let Some(t) = concrete {
+                metadata["data_type"] = Value::String(t);
+            }
+            if explicit_false {
+                metadata["is_array"] = Value::Bool(false);
+            }
+        }
+        ArrayShape::NonArray {
+            concrete_type: existing_type,
+            explicit_false: existing_false,
+        } => {
+            if existing_type.is_none()
+                && let Some(t) = concrete
+            {
+                metadata["data_type"] = Value::String(t);
+            }
+            if !existing_false && explicit_false {
+                metadata["is_array"] = Value::Bool(false);
+            }
+        }
+        ArrayShape::Array { .. } | ArrayShape::Contradictory => {}
+    }
+}
+
+fn detect_shape_conflict(incoming: &Value, matches: &[&Value]) -> Option<ShapeConflict> {
+    let fresh_shape = classify_array_shape(incoming);
+    if fresh_shape == ArrayShape::Contradictory {
+        return Some(ShapeConflict::SelfContradictory);
+    }
+    let mut retained_array = false;
+    let mut retained_non_array = false;
+    for prior in matches {
+        match classify_array_shape(prior) {
+            ArrayShape::Contradictory => return Some(ShapeConflict::RetainedContradictory),
+            ArrayShape::Array { .. } => retained_array = true,
+            ArrayShape::NonArray { .. } => retained_non_array = true,
+            ArrayShape::Unknown => {}
+        }
+    }
+    if retained_array && retained_non_array {
+        return Some(ShapeConflict::RetainedContradictory);
+    }
+    match fresh_shape {
+        ArrayShape::Array { .. } if retained_non_array => Some(ShapeConflict::Disagreement),
+        ArrayShape::NonArray { .. } if retained_array => Some(ShapeConflict::Disagreement),
+        _ => None,
+    }
+}
+
+fn resolve_unmatched_field_shape(fresh: &mut Value) -> Option<ShapeConflict> {
+    if classify_array_shape(fresh) == ArrayShape::Contradictory {
+        fresh["data_type"] = Value::String("unknown".into());
+        fresh["is_array"] = Value::Bool(false);
+        Some(ShapeConflict::SelfContradictory)
+    } else {
+        None
+    }
+}
+
+fn resolve_field_shape(
+    fresh: &mut Value,
+    old: &Pack,
+    matches: &[&Value],
+    old_clock: Option<time::OffsetDateTime>,
+) -> Option<ShapeConflict> {
+    if let Some(conflict) = detect_shape_conflict(fresh, matches) {
+        if !matches!(classify_array_shape(fresh), ArrayShape::NonArray { .. }) {
+            fresh["data_type"] = Value::String("unknown".into());
+        }
+        fresh["is_array"] = Value::Bool(false);
+        return Some(conflict);
+    }
+
+    match classify_array_shape(fresh) {
+        ArrayShape::Unknown => {
+            let mut qualified_type: Option<String> = None;
+            let mut qualified_flag = false;
+            let mut retained_type: Option<String> = None;
+            let mut retained_false = false;
+            for prior in matches {
+                match classify_array_shape(prior) {
+                    ArrayShape::Array {
+                        data_type,
+                        has_flag,
+                    } => {
+                        if qualified_array_shape(old, prior, old_clock) {
+                            if qualified_type.is_none()
+                                && let Some(t) = data_type
+                            {
+                                qualified_type = Some(t.to_owned());
+                            }
+                            qualified_flag |= has_flag;
+                        }
+                    }
+                    ArrayShape::NonArray {
+                        concrete_type,
+                        explicit_false,
+                    } => {
+                        if retained_type.is_none()
+                            && let Some(t) = concrete_type
+                        {
+                            retained_type = Some(t.to_owned());
+                        }
+                        retained_false |= explicit_false;
+                    }
+                    ArrayShape::Unknown | ArrayShape::Contradictory => {}
+                }
+            }
+            if let Some(t) = qualified_type {
+                fresh["data_type"] = Value::String(t);
+            } else if let Some(t) = retained_type {
+                fresh["data_type"] = Value::String(t);
+            }
+            if qualified_flag {
+                fresh["is_array"] = Value::Bool(true);
+            } else if retained_false {
+                fresh["is_array"] = Value::Bool(false);
+            }
+        }
+        ArrayShape::Array {
+            data_type,
+            has_flag,
+        } => {
+            let mut qualified_type = data_type.map(str::to_owned);
+            let mut qualified_flag = has_flag;
+            for prior in matches {
+                if let ArrayShape::Array {
+                    data_type: prior_type,
+                    has_flag: prior_flag,
+                } = classify_array_shape(prior)
+                    && qualified_array_shape(old, prior, old_clock)
+                {
+                    if qualified_type.is_none()
+                        && let Some(t) = prior_type
+                    {
+                        qualified_type = Some(t.to_owned());
+                    }
+                    qualified_flag |= prior_flag;
+                }
+            }
+            if data_type.is_none()
+                && let Some(t) = qualified_type
+            {
+                fresh["data_type"] = Value::String(t);
+            }
+            if qualified_flag && !has_flag {
+                fresh["is_array"] = Value::Bool(true);
+            }
+        }
+        ArrayShape::NonArray {
+            concrete_type,
+            explicit_false,
+        } => {
+            let mut retained_type = concrete_type.map(str::to_owned);
+            let mut retained_false = explicit_false;
+            for prior in matches {
+                if let ArrayShape::NonArray {
+                    concrete_type: prior_type,
+                    explicit_false: prior_flag,
+                } = classify_array_shape(prior)
+                {
+                    if retained_type.is_none()
+                        && let Some(t) = prior_type
+                    {
+                        retained_type = Some(t.to_owned());
+                    }
+                    retained_false |= prior_flag;
+                }
+            }
+            if concrete_type.is_none()
+                && let Some(t) = retained_type
+            {
+                fresh["data_type"] = Value::String(t);
+            }
+            if !explicit_false && retained_false {
+                fresh["is_array"] = Value::Bool(false);
+            }
+        }
+        ArrayShape::Contradictory => unreachable!("contradiction handled above"),
+    }
+    None
+}
+
+fn preserve_declared_coverage(fresh: &mut Value, matches: &[&Value]) {
+    if !fresh
+        .pointer("/coverage/declared")
+        .is_none_or(Value::is_null)
+    {
+        return;
+    }
+    if let Some(declared) = matches
+        .iter()
+        .find_map(|prior| prior.pointer("/coverage/declared").filter(|v| !v.is_null()))
+    {
+        if !fresh["coverage"].is_object() {
+            fresh["coverage"] = serde_json::json!({});
+        }
+        fresh["coverage"]["declared"] = declared.clone();
+    }
+}
+
+fn array_shape_conflict_notice(
+    source_id: &str,
+    field_name: &str,
+    conflict: ShapeConflict,
+    applied: bool,
+) -> Diagnostic {
+    let detail = match conflict {
+        ShapeConflict::SelfContradictory => {
+            "incoming data_type and is_array flags contradict each other"
+        }
+        ShapeConflict::RetainedContradictory => "retained array shape metadata is contradictory",
+        ShapeConflict::Disagreement => "retained and incoming array shape metadata disagree",
+    };
+    let resolution = if applied {
+        "Array shape was conservatively withheld (is_array=false) instead of inferring shape from punctuation or conflicting metadata."
+    } else {
+        "Retained field evidence was kept without applying the conflicting incoming array shape."
+    };
+    Diagnostic::warning(
+        "FIELD_ARRAY_SHAPE_CONFLICT",
+        format!(
+            "Array shape conflict for source {source_id} field {field_name}: {detail}. {resolution}"
+        ),
+    )
+}
+
+fn retain_field_metadata(
+    fresh: &mut Value,
+    matches: &[&Value],
+    provenance: &[Value],
+    field_merge: FieldMerge,
+) {
     // Preserve explicit nulls on single-record refreshes. A fold can fill them from another match.
     let metadata_present = |value: &&Value| matches.len() == 1 || !value.is_null();
     if let Some(variant) = matches
@@ -3216,13 +3689,15 @@ fn retain_field_metadata(fresh: &mut Value, matches: &[&Value], provenance: &[Va
         .cloned()
         .unwrap_or_default();
     for prior in matches {
-        if fresh["data_type"] == "unknown"
-            && prior["data_type"].as_str().is_some_and(|s| s != "unknown")
-        {
-            fresh["data_type"] = prior["data_type"].clone();
-        }
-        if fresh["is_array"].is_null() && prior.get("is_array").is_some() {
-            fresh["is_array"] = prior["is_array"].clone();
+        if field_merge == FieldMerge::Historical {
+            if fresh["data_type"] == "unknown"
+                && prior["data_type"].as_str().is_some_and(|s| s != "unknown")
+            {
+                fresh["data_type"] = prior["data_type"].clone();
+            }
+            if fresh["is_array"].is_null() && prior.get("is_array").is_some() {
+                fresh["is_array"] = prior["is_array"].clone();
+            }
         }
         if let Some(declared) = prior.pointer("/coverage/declared").filter(|_| {
             fresh
@@ -3332,12 +3807,7 @@ fn merge_fields(
         .sources
         .iter()
         .enumerate()
-        .filter_map(|(index, record)| {
-            source(record)
-                .ok()?
-                .selectors
-                .map(|s| ((s.repo, s.type_), index))
-        })
+        .filter_map(|(index, record)| Some((selector_key(record)?, index)))
         .collect();
     let fresh_sources = candidate
         .data
@@ -3345,13 +3815,11 @@ fn merge_fields(
         .iter()
         .map(source)
         .collect::<Result<Vec<_>, _>>()?;
-    let positions = fresh_sources
+    let positions = candidate
+        .data
+        .sources
         .iter()
-        .map(|fresh| {
-            let selector = fresh.selectors.clone().unwrap_or_default();
-            // A pack can contain several records without selectors. Claim a retained ID once.
-            retained_positions.remove(&(selector.repo, selector.type_))
-        })
+        .map(|fresh| selector_key(fresh).and_then(|key| retained_positions.remove(&key)))
         .collect::<Vec<_>>();
     let mut used_ids = [
         &old.data.sources,
@@ -3743,6 +4211,16 @@ fn merge_fields(
                 )));
             }
             if !replace {
+                if field_merge == FieldMerge::Canonical
+                    && let Some(conflict) = detect_shape_conflict(record, matches)
+                {
+                    notices.push(array_shape_conflict_notice(
+                        source_id,
+                        &name(),
+                        conflict,
+                        false,
+                    ));
+                }
                 if matches.len() > 1 {
                     no_fold_matches.insert(id(record), matches.as_slice());
                 }
@@ -3766,16 +4244,40 @@ fn merge_fields(
             {
                 f["refresh_status"] = Value::String("not-reobserved".into());
             }
-            retain_field_metadata(&mut f, matches, &data.provenance);
-        } else if colliding_field {
-            let final_id = merge_id(
-                "env:field",
-                |counter| serde_json::to_vec(&("field", &fresh.id, source_id, counter)).unwrap(),
-                |id| !used_ids.contains(id),
-            );
-            used_ids.insert(final_id.clone());
-            field_ids.insert(fresh.id, final_id.clone());
-            f["id"] = Value::String(final_id);
+            retain_field_metadata(&mut f, matches, &data.provenance, field_merge);
+            if field_merge == FieldMerge::Canonical
+                && let Some(conflict) = resolve_field_shape(&mut f, old, matches, Some(old_clock))
+            {
+                notices.push(array_shape_conflict_notice(
+                    source_id,
+                    &name(),
+                    conflict,
+                    true,
+                ));
+            }
+        } else {
+            if colliding_field {
+                let final_id = merge_id(
+                    "env:field",
+                    |counter| {
+                        serde_json::to_vec(&("field", &fresh.id, source_id, counter)).unwrap()
+                    },
+                    |id| !used_ids.contains(id),
+                );
+                used_ids.insert(final_id.clone());
+                field_ids.insert(fresh.id, final_id.clone());
+                f["id"] = Value::String(final_id);
+            }
+            if field_merge == FieldMerge::Canonical
+                && let Some(conflict) = resolve_unmatched_field_shape(&mut f)
+            {
+                notices.push(array_shape_conflict_notice(
+                    source_id,
+                    &name(),
+                    conflict,
+                    true,
+                ));
+            }
         }
         fresh_fields.push(f);
     }

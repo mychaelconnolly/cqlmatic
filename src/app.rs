@@ -302,6 +302,7 @@ fn target_requirements(
                         },
                     )
                     .flat_map(|form| form["conditions"].as_array().into_iter().flatten());
+                let mut highest_version: Option<&str> = None;
                 for condition in entry["conditions"]
                     .as_array()
                     .into_iter()
@@ -315,23 +316,16 @@ fn target_requirements(
                     {
                         continue;
                     }
-                    let key = format!("{}:{kind}:{value}:{target:?}", spec.name);
-                    let diagnostic = if kind == "minimum_version" {
-                        if let Some(qualified) = &qualified {
-                            observed(format!(
-                                "{}: this form was observed available at {}; evidence expires at {}.",
-                                spec.name, qualified.observed_at, qualified.expires_at
-                            ))
-                        } else {
-                            note(
-                                "CQL_TARGET_REQUIREMENT",
-                                format!(
-                                    "{} requires target support documented from version {value}. Availability has not been confirmed for the selected target.",
-                                    spec.name
-                                ),
-                            )
+                    if kind == "minimum_version" {
+                        if highest_version
+                            .is_none_or(|current| version_key(value) > version_key(current))
+                        {
+                            highest_version = Some(value);
                         }
-                    } else if kind == "lifecycle" {
+                        continue;
+                    }
+                    let key = format!("{}:{kind}:{value}:{target:?}", spec.name);
+                    let diagnostic = if kind == "lifecycle" {
                         Diagnostic::warning(
                             "CQL_FUNCTION_LIFECYCLE",
                             format!(
@@ -352,6 +346,43 @@ fn target_requirements(
                         )
                     };
                     self.notice(key, diagnostic);
+                }
+                if let Some(value) = highest_version {
+                    let key = if case.is_some() {
+                        format!("{}:minimum_version:{target:?}", spec.name)
+                    } else {
+                        format!("{}:minimum_version", spec.name)
+                    };
+                    if let Some(qualified) = &qualified {
+                        if spec.requirements().is_empty() {
+                            self.notice(
+                                key,
+                                observed(format!(
+                                    "{}: this form was observed available at {}; evidence expires at {}.",
+                                    spec.name, qualified.observed_at, qualified.expires_at
+                                )),
+                            );
+                        }
+                    } else {
+                        let diagnostic = note(
+                            "CQL_TARGET_REQUIREMENT",
+                            format!(
+                                "{}: target platform version is unverified (documented from version {value}); no mismatch is known.",
+                                spec.name
+                            ),
+                        );
+                        let replace = self.diagnostics.get(&key).is_none_or(|previous| {
+                            previous.code == "CQL_TARGET_OBSERVED"
+                                || previous
+                                    .message
+                                    .split_once("(documented from version ")
+                                    .and_then(|(_, rest)| rest.split_once(')'))
+                                    .is_some_and(|(prev, _)| version_key(value) > version_key(prev))
+                        });
+                        if replace {
+                            self.diagnostics.insert(key, diagnostic);
+                        }
+                    }
                 }
             }
             let nested_target = resolved
@@ -453,6 +484,66 @@ fn inventory_requirements(query: &str) -> Result<Vec<Requirement>, Diagnostic> {
         &mut Grounding::default(),
     )
     .0)
+}
+
+/// A direct deployment input read from ordered query flow analysis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryInputField {
+    pub field: String,
+    pub scope: Scope,
+    pub uncertain_source: bool,
+    pub relaxed_type: bool,
+}
+
+/// Returns direct deployment input fields read by `pipeline`, preserving genuine reads
+/// before overwrite while excluding produced, conditional, dropped/unavailable, built-in,
+/// wildcard, and dynamically enriched/unverified outputs.
+pub fn query_input_fields(
+    pipeline: &Pipeline,
+    query: &str,
+    repository: Option<&str>,
+) -> Vec<QueryInputField> {
+    let mut seen = BTreeSet::new();
+    let mut inputs = Vec::new();
+    let (reads, _) = requirements(
+        pipeline,
+        query,
+        repository.map(str::to_owned),
+        &Context::default(),
+        &[],
+        &mut Grounding::default(),
+    );
+    for r in reads {
+        if !r.is_direct_deployment_input()
+            || r.unverified_output
+            || r.target.as_deref() != repository
+            || r.field.contains(['*', '?'])
+            || language::plan::checked_field(&r.field).is_err()
+        {
+            continue;
+        }
+        let scope = Scope {
+            repo: r.scope.repo,
+            type_: r.scope.type_,
+            event: None,
+        };
+        let key = (
+            r.field.clone(),
+            scope.repo.clone(),
+            scope.type_.clone(),
+            r.uncertain_source,
+            r.relaxed_type,
+        );
+        if seen.insert(key) {
+            inputs.push(QueryInputField {
+                field: r.field,
+                scope,
+                uncertain_source: r.uncertain_source,
+                relaxed_type: r.relaxed_type,
+            });
+        }
+    }
+    inputs
 }
 
 pub fn unverified_leads(query: &str) -> Result<Vec<UnverifiedFieldLead>, Diagnostic> {
@@ -776,6 +867,7 @@ fn finish(
     if result.outcome == Outcome::NeedsContext {
         result.diagnostics.push(Diagnostic::error("CQL_CONTEXT_REQUIRED","Resolve the missing, conflicting or stale grounding requirements; grounding.basis explains the evidence. Language acceptance remains separate."));
     }
+    let mut record_kind_groups = BTreeMap::<&str, Vec<&str>>::new();
     for (key, evidence) in &result.grounding.basis {
         if evidence
             .split(" | ")
@@ -812,21 +904,37 @@ fn finish(
                 ),
             ));
         }
-        if key.ends_with(":@record-kind")
+        if let Some(source_id) = key.strip_suffix(":@record-kind")
             && (evidence.starts_with("multiple record kinds observed (")
                 || evidence.starts_with("record-kind facet truncated ("))
         {
-            let message = format!("{key}: {evidence}");
-            result.diagnostics.push(if !context.require_observed {
-                let mut notice = Diagnostic::error("CQL_RECORD_KIND_NOTICE", message);
-                notice.severity = Severity::Info;
-                notice
-            } else if context.accept_mixed_record_kinds {
-                Diagnostic::warning("CQL_RECORD_KIND_AMBIGUOUS", message)
-            } else {
-                Diagnostic::error("CQL_RECORD_KIND_AMBIGUOUS", message)
-            });
+            record_kind_groups
+                .entry(evidence.as_str())
+                .or_default()
+                .push(source_id);
         }
+    }
+    for (evidence, source_ids) in record_kind_groups {
+        let prefix = if source_ids.len() <= 3 {
+            source_ids.join(", ")
+        } else {
+            format!(
+                "{} (+{} more sources)",
+                source_ids[..3].join(", "),
+                source_ids.len() - 3
+            )
+        };
+        let bounded = bound_record_kind_evidence(evidence);
+        let message = format!("{prefix}:@record-kind: {bounded}");
+        result.diagnostics.push(if !context.require_observed {
+            let mut notice = Diagnostic::error("CQL_RECORD_KIND_NOTICE", message);
+            notice.severity = Severity::Info;
+            notice
+        } else if context.accept_mixed_record_kinds {
+            Diagnostic::warning("CQL_RECORD_KIND_AMBIGUOUS", message)
+        } else {
+            Diagnostic::error("CQL_RECORD_KIND_AMBIGUOUS", message)
+        });
     }
     for field in dropped {
         if !report.dropped.contains(&field) {
@@ -873,6 +981,7 @@ struct Requirement {
     conditional: bool,
     origin: Origin,
     uncertain_source: bool,
+    unverified_output: bool,
     relaxed_type: bool,
     relaxed_event: bool,
     unavailable: bool,
@@ -914,6 +1023,7 @@ impl Requirement {
     }
 }
 struct GroundingScan<'a> {
+    projection_names: crate::catalog::ProjectionNames<'a>,
     strict_query: Option<&'a str>,
     literal_equalities: bool,
     requirements: Vec<Requirement>,
@@ -1070,10 +1180,34 @@ impl Flow {
         }
         self.removed.insert(field);
     }
+    fn drop_field(&mut self, field: String, names: &crate::catalog::ProjectionNames<'_>) {
+        self.definite.remove(&field);
+        self.derived.remove(&field);
+        self.conditional.remove(&field);
+        self.remove(field.clone());
+        if let Some(available) = &mut self.available {
+            available.remove(&field);
+            return;
+        }
+        // On open input only exclusions track the last projected member.
+        if let Some((base, _)) = field.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+            && let Some(names) = names.expanded()
+        {
+            let array = format!("{base}[]");
+            if names.contains(&array)
+                && !names
+                    .iter()
+                    .any(|member| array_element(member, &array) && !self.absent(member))
+            {
+                self.remove(array);
+            }
+        }
+    }
     fn removed_in(&self, removed: &BTreeSet<String>, field: &str) -> bool {
         removed.iter().any(|removed| {
             removed == field || removed.contains("[]") && array_element(field, removed)
         }) && !self.produces(field)
+            && !self.conditional.contains(field)
     }
     fn absent(&self, field: &str) -> bool {
         self.removed_in(&self.removed, field)
@@ -1088,7 +1222,9 @@ impl Flow {
                 })
     }
     fn array_absent(&self, array: &str) -> bool {
-        !self.arrays.iter().any(|known| array_covers(known, array))
+        !self.array_produces(array)
+            && !element_written(&self.derived, array)
+            && !element_written(&self.conditional, array)
             && (self.removed.iter().any(|removed| {
                 removed == array || removed.contains("[]") && array_covers(removed, array)
             }) || !self.unknown_namespace(array)
@@ -1304,6 +1440,68 @@ fn project(state: &mut Flow, fields: BTreeSet<String>) {
     state.unknown_prefixes.clear();
     state.unverified_fields = unverified;
 }
+fn project_patterns(
+    state: &mut Flow,
+    patterns: &[&str],
+    names: &crate::catalog::ProjectionNames<'_>,
+) {
+    state.export = None;
+    if patterns.contains(&"*") {
+        return;
+    }
+    let matches = |field: &str| {
+        patterns
+            .iter()
+            .any(|pattern| crate::catalog::projection_matches(pattern, field))
+    };
+    // Filter open deployment inputs too, without claiming a complete column list.
+    // Materialize concrete reads and representatives of index intersections before filtering
+    // the logical array. A pattern such as parts[?] matches parts[0] but not parts[].
+    let Some(names) = names.get() else { return };
+    for field in names {
+        if !matches(field) {
+            if state.available.is_none()
+                && !(field.contains("[]")
+                    && names.iter().any(|member| {
+                        array_element(member, field) && matches(member) && !state.absent(member)
+                    }))
+            {
+                state.remove(field.clone());
+            }
+            continue;
+        }
+        if !field.contains('[') {
+            continue;
+        }
+        if state.produces(field) {
+            state.derived.insert(field.clone());
+        } else if state.conditional(field) {
+            state.conditional.insert(field.clone());
+        } else {
+            continue;
+        }
+        if let Some(available) = &mut state.available {
+            available.insert(field.clone());
+        }
+    }
+    let mut dropped = Vec::new();
+    for set in [
+        &mut state.derived,
+        &mut state.conditional,
+        &mut state.arrays,
+        &mut state.conditional_arrays,
+    ] {
+        dropped.extend(set.extract_if(.., |field| !matches(field)));
+    }
+    for field in dropped {
+        state.remove(field);
+    }
+    state.definite.retain(|field| matches(field));
+    state.unverified_fields.retain(|field| matches(field));
+    if let Some(available) = &mut state.available {
+        available.retain(|field| matches(field));
+    }
+}
 fn split_members(state: &Flow, prefix: &str) -> BTreeSet<String> {
     let root = format!("{prefix}[]");
     state
@@ -1399,7 +1597,7 @@ fn apply_split(state: &mut Flow, args: &BTreeMap<String, &Value>) {
     write(state, "_index".into(), false);
 }
 fn requirements<'a>(
-    p: &Pipeline,
+    p: &'a Pipeline,
     query: &'a str,
     target: Option<String>,
     context: &'a Context,
@@ -1407,6 +1605,7 @@ fn requirements<'a>(
     grounding: &'a mut Grounding,
 ) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
     let mut out = GroundingScan {
+        projection_names: crate::catalog::ProjectionNames::new(p),
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !query.contains('?'),
         requirements: Vec::new(),
@@ -1425,6 +1624,11 @@ fn requirements<'a>(
         },
         &mut out,
     );
+    if out.projection_names.exceeded_budget() {
+        // Validation reports the unsupported projection. Do not infer input
+        // evidence from an incomplete scan, including during capture.
+        return (Vec::new(), Vec::new());
+    }
     (out.requirements, out.comparisons)
 }
 fn array_element(field: &str, array: &str) -> bool {
@@ -1504,6 +1708,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             uncertain_source: state.uncertain_source
                 || state.unverified(field)
                 || state.unverified(&mapped),
+            unverified_output: state.unverified(field) || state.unverified(&mapped),
             relaxed_type: state.relaxed_type,
             relaxed_event: state.relaxed_event,
             unavailable,
@@ -1530,6 +1735,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             || element_written(&state.conditional, field),
         origin: state.origin,
         uncertain_source: state.uncertain_source || state.unverified(field),
+        unverified_output: state.unverified(field),
         relaxed_type: state.relaxed_type,
         relaxed_event: state.relaxed_event,
         unavailable,
@@ -1555,6 +1761,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         conditional: state.array_conditional(&field) || element_written(&state.conditional, &field),
         origin: state.origin,
         uncertain_source: state.uncertain_source || state.unverified(&field),
+        unverified_output: state.unverified(&field),
         relaxed_type: state.relaxed_type,
         relaxed_event: state.relaxed_event,
         unavailable,
@@ -1577,6 +1784,7 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         conditional: false,
         origin: state.origin,
         uncertain_source: true,
+        unverified_output: true,
         relaxed_type: state.relaxed_type,
         relaxed_event: state.relaxed_event,
         unavailable: false,
@@ -1643,6 +1851,7 @@ fn correlation_inputs(
 ) -> Option<Flow> {
     // Trace only paths that have not aggregated. The ordinary scan records all query reads.
     let mut trace = GroundingScan {
+        projection_names: crate::catalog::ProjectionNames::new(pipeline),
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
         requirements: Vec::new(),
@@ -2038,6 +2247,15 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             }
         } else if role == crate::catalog::ArgumentRole::InputField {
             for field in fields_of(value) {
+                if matches!(resolved.function.name, "select" | "table")
+                    && name == "fields"
+                    && field.contains(['*', '?'])
+                {
+                    if state.available.is_none() || state.unverified(&field) {
+                        add_unknown(state, &field, out);
+                    }
+                    continue;
+                }
                 if resolved.function.name == "array:append"
                     && name == "array"
                     && state.array_absent(&field)
@@ -2606,6 +2824,27 @@ fn scan_subquery(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     scan_pipeline(p, state, out)
 }
 
+fn filter_has_unresolved_call(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(items) | Filter::Or(items) => items.iter().any(filter_has_unresolved_call),
+        Filter::Not(inner) => filter_has_unresolved_call(inner),
+        Filter::Call(call) => {
+            crate::catalog::resolve(call).is_none_or(|resolved| !resolved.diagnostics.is_empty())
+        }
+        Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => false,
+    }
+}
+
+fn mark_unknown_output(state: &mut Flow) {
+    state.derived.clear();
+    state.conditional.clear();
+    state.definite.clear();
+    state.arrays.clear();
+    state.conditional_arrays.clear();
+    state.available = None;
+    state.unknown_enrichment = true;
+}
+
 fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> Flow {
     let root = out.first_pipeline;
     out.first_pipeline = false;
@@ -2649,6 +2888,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     if let Ok(info) = language::validate::regex_analysis(pattern) {
                         apply_captures(&mut state, info, true, false);
                     }
+                }
+                if filter_has_unresolved_call(f) {
+                    mark_unknown_output(&mut state);
                 }
             }
             Step::Assign { field, value } => {
@@ -2713,7 +2955,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
             }
             Step::Call(c) => {
                 let exported = scan_call(c, &state, out, false);
-                if let Some(resolved) = crate::catalog::resolve(c) {
+                if let Some(resolved) =
+                    crate::catalog::resolve(c).filter(|resolved| resolved.diagnostics.is_empty())
+                {
                     let spec = resolved.function;
                     if spec.resolved_effect(&resolved.arguments) == crate::catalog::Effect::Source {
                         let tables = state.tables.clone();
@@ -2950,19 +3194,31 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         }
                         "select" | "table" => {
                             if let Some(fields) = resolved.arguments.get("fields") {
-                                project(&mut state, fields_of(fields).into_iter().collect());
+                                match crate::catalog::static_field_list(fields) {
+                                    Some(names)
+                                        if !names.iter().any(|name| name.contains(['*', '?'])) =>
+                                    {
+                                        project(
+                                            &mut state,
+                                            names.into_iter().map(str::to_owned).collect(),
+                                        );
+                                    }
+                                    Some(patterns) => project_patterns(
+                                        &mut state,
+                                        &patterns,
+                                        &out.projection_names,
+                                    ),
+                                    None => {
+                                        state.available = None;
+                                        state.export = None;
+                                    }
+                                }
                             }
                         }
                         "drop" => {
                             if let Some(fields) = resolved.arguments.get("fields") {
                                 for field in fields_of(fields) {
-                                    state.definite.remove(&field);
-                                    state.derived.remove(&field);
-                                    state.conditional.remove(&field);
-                                    state.remove(field.clone());
-                                    if let Some(available) = &mut state.available {
-                                        available.remove(&field);
-                                    }
+                                    state.drop_field(field, &out.projection_names);
                                 }
                             }
                         }
@@ -3001,17 +3257,13 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                     state.removed.clear();
                                 }
                             } else {
-                                state.derived.clear();
-                                state.conditional.clear();
-                                state.definite.clear();
-                                state.arrays.clear();
-                                state.conditional_arrays.clear();
-                                state.available = None;
-                                state.unknown_enrichment = true;
+                                mark_unknown_output(&mut state);
                             }
                         }
                         _ => {}
                     }
+                } else {
+                    mark_unknown_output(&mut state);
                 }
             }
         }
@@ -3288,11 +3540,13 @@ fn record_kind_gaps(
     for source in packs
         .iter()
         .flat_map(|decoded| &decoded.sources)
-        .filter(|source| source_overlaps_scope(source, &state.scope))
+        .filter(|source| {
+            source_overlaps_scope(source, &state.scope) && names_scope(source, &state.scope)
+        })
     {
-        if let Some(type_) = source.selectors.as_ref().and_then(|s| s.type_.as_ref()) {
+        if let Some(type_) = source.selectors.as_ref().and_then(|s| selector(s, false)) {
             let (values, ids, _) = kinds.entry("#type".into()).or_default();
-            values.insert(type_.clone());
+            values.insert(type_.to_owned());
             ids.insert(source.id.clone());
         }
         if let Some(relationship) = &source.relationship {
@@ -3363,7 +3617,8 @@ fn record_kind_gaps(
             let key = format!("{id}:@record-kind");
             record_basis(g, key.clone(), message.clone());
             if context.require_observed && !context.accept_mixed_record_kinds {
-                g.missing.push(format!("{key}: {message}"));
+                g.missing
+                    .push(format!("{key}: {}", bound_record_kind_evidence(&message)));
             }
         }
     }
@@ -3472,6 +3727,19 @@ fn ground(
             ));
         }
     }
+    let mut unreviewed = Vec::new();
+    for view in &mut decoded {
+        view.sources.retain(|source| {
+            if !environment::selector_issues(source).is_empty()
+                && !view.pack.selector_reviewed(source)
+            {
+                unreviewed.push((view.pack, source.clone()));
+                false
+            } else {
+                true
+            }
+        });
+    }
     let kind_indices: Vec<usize> = kind_packs
         .iter()
         .map(|p| {
@@ -3525,7 +3793,7 @@ fn ground(
     let pack_sources = primary.map_or(&[][..], |pack| pack.sources.as_slice());
     let mapped: Vec<_> = pack_sources
         .iter()
-        .filter(|source| source.selectors.is_some())
+        .filter(|source| source_has_repo_or_type(source))
         .collect();
     let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
     let mut field_keys = BTreeMap::new();
@@ -3616,6 +3884,15 @@ fn ground(
             .repo
             .as_deref()
             .is_some_and(|repo| Some(repo) == view && !recorded(repo, true));
+        if selected.is_empty()
+            && unreviewed.iter().any(|(input, source)| {
+                pack.is_some_and(|p| std::ptr::eq(p, *input))
+                    && source_overlaps_scope(source, &r.scope)
+                    && names_scope(source, &r.scope)
+            })
+        {
+            return Some(selected);
+        }
         if view_repo || selected.is_empty() && !mapped.is_empty() {
             None
         } else {
@@ -3661,11 +3938,24 @@ fn ground(
     let mut dropped = BTreeSet::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unmapped_selections = BTreeSet::new();
+    let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
     let mut parser_fields = BTreeMap::<bool, BTreeSet<String>>::new();
     let mut incomplete_fields = BTreeMap::<(String, IncompleteKind), AdviceGroup<'_>>::new();
     let mut measured_absent = BTreeMap::<AbsentKey, AdviceGroup<'_>>::new();
     let mut case_mismatches = BTreeSet::new();
+    let selector_notices: BTreeSet<_> = unreviewed
+        .iter()
+        .filter(|(_, source)| {
+            reads.iter().any(|r| {
+                r.origin == Origin::Deployment
+                    && (r.target.is_none() || r.target == primary_target)
+                    && (r.scope.repo.is_none() && r.scope.type_.is_none()
+                        || source_overlaps_scope(source, &r.scope) && names_scope(source, &r.scope))
+            })
+        })
+        .map(|(_, source)| format!("{:?}", source.id.chars().take(100).collect::<String>()))
+        .collect();
     for r in reads {
         let key = format!(
             "{}{}:{}:{}",
@@ -3722,6 +4012,32 @@ fn ground(
             unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
             Vec::new()
         });
+        if pack.is_some()
+            && r.origin == Origin::Deployment
+            && !r.uncertain_source
+            && (r.scope.repo.is_some() || r.scope.type_.is_some())
+            && !selected.is_empty()
+            && !selected
+                .iter()
+                .any(|source| source_matches_scope_dimensions(source, &r.scope))
+        {
+            let entry = partial_overlaps
+                .entry((r.scope.repo.clone(), r.scope.type_.clone()))
+                .or_default();
+            for source in &selected {
+                if let Some(sel) = source.selectors.as_ref().filter(|s| has_repo_or_type(s)) {
+                    if r.scope.repo.is_some() && sel.repo == r.scope.repo {
+                        entry.matched_repo = true;
+                    }
+                    if r.scope.type_.is_some() && sel.type_ == r.scope.type_ {
+                        entry.matched_type = true;
+                    }
+                    entry
+                        .candidates
+                        .insert(quoted_selector(selector(sel, true), selector(sel, false)));
+                }
+            }
+        }
         if matches!(r.origin, Origin::External | Origin::Mixed) || r.uncertain_source {
             let basis = if r.uncertain_source {
                 "source or field selection unresolved; unverified"
@@ -3908,7 +4224,8 @@ fn ground(
             } else {
                 let mut unlisted_complete = Vec::new();
                 let mut unlisted_incomplete = Vec::new();
-                let mut absent = BTreeMap::<(Option<String>, Option<String>), Vec<_>>::new();
+                let mut absent =
+                    BTreeMap::<(Option<String>, NegativeRefresh, Option<String>), Vec<_>>::new();
                 for (source, status) in coverage {
                     match status {
                         Some(MapField::Unlisted) => {
@@ -3932,8 +4249,13 @@ fn ground(
                         }
                         Some(MapField::NotObserved(negative)) => {
                             let skipped_newer = skipped_in_newer_run(p, source, negative);
+                            let refresh_kind = negative_refresh_kind(p, source, negative);
                             absent
-                                .entry((negative.observation_window.clone(), skipped_newer))
+                                .entry((
+                                    negative.observation_window.clone(),
+                                    refresh_kind,
+                                    skipped_newer,
+                                ))
                                 .or_default()
                                 .push(source);
                         }
@@ -3941,11 +4263,12 @@ fn ground(
                     }
                 }
                 let has_absent = !absent.is_empty();
-                for ((window, skipped_newer), sources) in absent {
+                for ((window, refresh_kind, skipped_newer), sources) in absent {
                     let entry = measured_absent
                         .entry(AbsentKey {
                             sources: labels(sources.iter().copied()),
                             window,
+                            refresh_kind,
                             skipped_newer,
                         })
                         .or_default();
@@ -4225,6 +4548,51 @@ fn ground(
             format!("{head}{views}{listed}"),
         ));
     }
+    for ((repo, type_), overlap) in partial_overlaps {
+        if overlap.candidates.is_empty() {
+            continue;
+        }
+        let scope_label = quoted_selector(repo.as_deref(), type_.as_deref());
+        let (shown, omitted) = bound_candidate_list(&overlap.candidates);
+        let candidates_text = if omitted > 0 {
+            format!("{shown}; {omitted} omitted")
+        } else {
+            shown
+        };
+        let inspect = if omitted > 0 {
+            " Inspect the map with cqlmatic env inspect for the complete source list."
+        } else {
+            ""
+        };
+        let message = if repo.is_some() && !overlap.matched_repo {
+            if type_.is_none() {
+                format!(
+                    "{scope_label} matches no mapped repository directly; only partial selector candidate(s) without #repo overlap ({candidates_text}). No repository was inferred; possible overlap does not confirm this source or grant strict grounding.{inspect}"
+                )
+            } else {
+                format!(
+                    "{scope_label} matches no mapped source with that #repo directly; only partial selector candidate(s) without #repo overlap ({candidates_text}). No repository was inferred; type-only field evidence remains non-strict.{inspect}"
+                )
+            }
+        } else if type_.is_some() && !overlap.matched_type {
+            if repo.is_none() {
+                format!(
+                    "{scope_label} matches no mapped type directly; only partial selector candidate(s) without #type overlap ({candidates_text}). No type was inferred; possible overlap does not confirm this source or grant strict grounding.{inspect}"
+                )
+            } else {
+                format!(
+                    "{scope_label} matches no mapped source with that #type directly; only partial selector candidate(s) without #type overlap ({candidates_text}). No type was inferred; repo-only field evidence remains non-strict.{inspect}"
+                )
+            }
+        } else {
+            format!(
+                "{scope_label} matches no single mapped source directly; only partial selector candidates overlap ({candidates_text}). Possible overlap does not confirm this pair or grant strict grounding.{inspect}"
+            )
+        };
+        let mut diagnostic = Diagnostic::warning("CQL_PARTIAL_SOURCE_MATCH", message);
+        diagnostic.severity = Severity::Info;
+        unmapped.push(diagnostic);
+    }
     let names = |fields: &BTreeSet<String>| fields.iter().cloned().collect::<Vec<_>>().join(", ");
     for (reviewed, fields) in parser_fields {
         let (code, description) = if reviewed {
@@ -4289,6 +4657,7 @@ fn ground(
         AbsentKey {
             sources,
             window,
+            refresh_kind,
             skipped_newer,
         },
         group,
@@ -4306,24 +4675,72 @@ fn ground(
                 .map(|window| format!(" during {window}"))
                 .unwrap_or_default()
         );
-        let message = if let Some(newer_window) = skipped_newer {
-            let subject = if group.fields.len() == 1 {
-                "it was"
-            } else {
-                "they were"
-            };
-            let pronoun = if group.fields.len() == 1 {
-                "it"
-            } else {
-                "them"
-            };
-            let refresh = match population_fields_hint(group.sources, &group.fields) {
-                Some(hint) => format!(" Refresh {pronoun} with population_fields: {hint}."),
-                None => " Run a targeted population_fields refresh for this source.".into(),
-            };
-            format!("{base}; {subject} skipped in the newer run ({newer_window}).{refresh}")
+        let subject = if group.fields.len() == 1 {
+            "it was"
         } else {
-            format!("{base}.")
+            "they were"
+        };
+        let pronoun = if group.fields.len() == 1 {
+            "it"
+        } else {
+            "them"
+        };
+        let refresh = || {
+            match scoped_negative_refresh_hint(&group.sources, &group.fields) {
+            Some(hint) => format!(" Refresh {pronoun} with population_fields: {hint}."),
+            None => " Disambiguate the intended source with an exact #repo and/or #type selector before running a targeted population_fields refresh.".into(),
+        }
+        };
+        let message = match (refresh_kind, skipped_newer) {
+            (NegativeRefresh::FreshDated, None) => format!("{base}."),
+            (NegativeRefresh::FreshDated | NegativeRefresh::StaleDated, Some(newer_window)) => {
+                format!(
+                    "{base}; {subject} skipped in the newer run ({newer_window}).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::StaleDated, None) => {
+                format!(
+                    "{base}; this negative observation is stale or not re-observed.{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::RelativeWindow, Some(newer_window)) => {
+                format!(
+                    "{base} (relative window; absolute dates unknown); {subject} skipped in the newer run ({newer_window}).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::RelativeWindow, None) => {
+                format!(
+                    "{base} (relative window; absolute dates unknown).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::NonUtcWindow, Some(newer_window)) => {
+                format!(
+                    "{base} (non-UTC window; absolute dates unknown); {subject} skipped in the newer run ({newer_window}).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::NonUtcWindow, None) => {
+                format!(
+                    "{base} (non-UTC window; absolute dates unknown).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::Undated, Some(newer_window)) => {
+                format!(
+                    "{base} (no observation window recorded; absolute dates unknown); {subject} skipped in the newer run ({newer_window}).{}",
+                    refresh()
+                )
+            }
+            (NegativeRefresh::Undated, None) => {
+                format!(
+                    "{base} (no observation window recorded; absolute dates unknown).{}",
+                    refresh()
+                )
+            }
         };
         unmapped.push(Diagnostic::warning("CQL_UNMAPPED_FIELD", message));
     }
@@ -4349,6 +4766,21 @@ fn ground(
             format!("Comparison on {field} is case-sensitive, and sampled map values for {field} use different letter case. Match the observed letter case, use a case-insensitive regex, or pass ignoreCase=true to in()."),
         )
     }));
+    if !selector_notices.is_empty() {
+        let omitted = selector_notices.len().saturating_sub(5);
+        let names = selector_notices
+            .into_iter()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if omitted == 0 {
+            String::new()
+        } else {
+            format!(" ({omitted} more omitted)")
+        };
+        warnings.push(Diagnostic::warning("CQL_SELECTOR_REVIEW",
+            format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
+    }
     (g, dropped, warnings)
 }
 
@@ -4370,18 +4802,68 @@ fn records_kind_field(source: &environment::LegacySource, field: &str) -> bool {
     })
 }
 
+pub(crate) fn has_repo_or_type(selectors: &environment::Selectors) -> bool {
+    selectors
+        .repo
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+        || selectors
+            .type_
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn source_has_repo_or_type(source: &environment::LegacySource) -> bool {
+    source.selectors.as_ref().is_some_and(has_repo_or_type)
+}
+
+fn is_unscoped_view_source(source: &environment::LegacySource) -> bool {
+    source.kind == "view"
+        && !source_has_repo_or_type(source)
+        && source
+            .selectors
+            .as_ref()
+            .is_some_and(environment::discovery_compatible_restrictions)
+}
+
+fn source_matches_scope_dimensions(source: &environment::LegacySource, scope: &Scope) -> bool {
+    source.selectors.as_ref().is_some_and(|s| {
+        has_repo_or_type(s)
+            && scope
+                .repo
+                .as_deref()
+                .is_none_or(|repo| selector(s, true) == Some(repo))
+            && scope
+                .type_
+                .as_deref()
+                .is_none_or(|ty| selector(s, false) == Some(ty))
+    })
+}
+
 fn selector(selectors: &environment::Selectors, repo: bool) -> Option<&str> {
-    if repo {
+    let value = if repo {
         selectors.repo.as_deref()
     } else {
         selectors.type_.as_deref()
-    }
+    };
+    value.filter(|v| !v.trim().is_empty())
 }
 
 fn selector_text(repo: Option<&str>, type_: Option<&str>) -> String {
     [
         repo.map(|repo| format!("#repo={repo}")),
         type_.map(|type_| format!("#type={type_}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+fn quoted_selector(repo: Option<&str>, type_: Option<&str>) -> String {
+    [
+        repo.map(|repo| format!("#repo={}", quote(repo))),
+        type_.map(|type_| format!("#type={}", quote(type_))),
     ]
     .into_iter()
     .flatten()
@@ -4396,7 +4878,8 @@ fn labels<'a>(sources: impl IntoIterator<Item = &'a environment::LegacySource>) 
             source
                 .selectors
                 .as_ref()
-                .map(|s| selector_text(s.repo.as_deref(), s.type_.as_deref()))
+                .filter(|s| has_repo_or_type(s))
+                .map(|s| selector_text(selector(s, true), selector(s, false)))
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| source.name.clone())
         })
@@ -4435,8 +4918,9 @@ fn field_sources<'a>(
         .filter(|source| {
             scope.repo.is_none() && scope.type_.is_none()
                 || source.selectors.as_ref().is_some_and(|s| {
-                    scope.repo.is_some() && s.repo == scope.repo
-                        || scope.type_.is_some() && s.type_ == scope.type_
+                    has_repo_or_type(s)
+                        && (scope.repo.is_some() && s.repo == scope.repo
+                            || scope.type_.is_some() && s.type_ == scope.type_)
                 })
         })
         .collect::<Vec<_>>();
@@ -4461,15 +4945,20 @@ fn field_sources<'a>(
             return !prefer_exact || exact_pair(source);
         }
         source.evidence.as_ref().and_then(|e| e.observed) != Some(false)
-            && !source.selectors.as_ref().is_some_and(|child| {
-                fielded
-                    .iter()
-                    .filter_map(|s| s.selectors.as_ref())
-                    .any(|parent| {
-                        (parent.repo.is_none() || parent.repo == child.repo)
-                            && (parent.type_.is_none() || parent.type_ == child.type_)
-                    })
-            })
+            && !source
+                .selectors
+                .as_ref()
+                .filter(|child| has_repo_or_type(child))
+                .is_some_and(|child| {
+                    fielded
+                        .iter()
+                        .filter_map(|s| s.selectors.as_ref())
+                        .filter(|parent| has_repo_or_type(parent))
+                        .any(|parent| {
+                            (parent.repo.is_none() || parent.repo == child.repo)
+                                && (parent.type_.is_none() || parent.type_ == child.type_)
+                        })
+                })
     });
     candidates
 }
@@ -4528,17 +5017,170 @@ enum IncompleteKind {
     Mixed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NegativeRefresh {
+    FreshDated,
+    StaleDated,
+    RelativeWindow,
+    NonUtcWindow,
+    Undated,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct AbsentKey {
     sources: String,
     window: Option<String>,
+    refresh_kind: NegativeRefresh,
     skipped_newer: Option<String>,
+}
+
+#[derive(Default)]
+struct PartialOverlap {
+    matched_repo: bool,
+    matched_type: bool,
+    candidates: BTreeSet<String>,
 }
 
 #[derive(Default)]
 struct AdviceGroup<'a> {
     sources: Vec<&'a environment::LegacySource>,
     fields: BTreeSet<String>,
+}
+
+fn version_key(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn bound_candidate_list(values: &BTreeSet<String>) -> (String, usize) {
+    const MAX_ITEMS: usize = 5;
+    const MAX_BYTES: usize = 240;
+    const MAX_ITEM_CHARS: usize = 160;
+    let mut shown = Vec::new();
+    let mut bytes = 0usize;
+    for value in values.iter().take(MAX_ITEMS) {
+        let clipped = if value.chars().count() <= MAX_ITEM_CHARS {
+            value.clone()
+        } else {
+            let prefix: String = value.chars().take(MAX_ITEM_CHARS - 3).collect();
+            format!("{prefix}...")
+        };
+        if !shown.is_empty() && bytes + clipped.len() > MAX_BYTES {
+            break;
+        }
+        bytes += clipped.len();
+        shown.push(clipped);
+    }
+    let omitted = values.len().saturating_sub(shown.len());
+    (shown.join("; "), omitted)
+}
+
+fn bound_record_kind_evidence(evidence: &str) -> String {
+    const MAX_EXAMPLES: usize = 5;
+    const MAX_BYTES: usize = 240;
+    const MAX_ITEM_CHARS: usize = 160;
+    const MARKERS: [&str; 2] = [
+        " | multiple record kinds observed (",
+        " | record-kind facet truncated (",
+    ];
+    const GUIDANCE_PREFIXES: [&str; 4] = [
+        "the exact #event_simpleName selector does not establish #event.dataset;",
+        "this query can include these kinds;",
+        "constrain one, group by it, or set accept_mixed_record_kinds",
+        "other kinds may exist;",
+    ];
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut cursor = 0;
+    while cursor < evidence.len() {
+        let next_split = MARKERS
+            .iter()
+            .filter_map(|marker| evidence[cursor..].find(marker).map(|pos| cursor + pos))
+            .min();
+        let Some(split_pos) = next_split else {
+            break;
+        };
+        segments.push(&evidence[start..split_pos]);
+        start = split_pos + 3;
+        cursor = start;
+    }
+    if start < evidence.len() {
+        segments.push(&evidence[start..]);
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let parsed = if let Some(rest) = segment.strip_prefix("record-kind facet truncated (") {
+            rest.split_once(": ").and_then(|(field, after)| {
+                after
+                    .rsplit_once("); other kinds may exist; ")
+                    .map(|(visible, tail)| (true, field, visible, tail))
+            })
+        } else if let Some(rest) = segment.strip_prefix("multiple record kinds observed (") {
+            rest.split_once(": ").and_then(|(field, after)| {
+                GUIDANCE_PREFIXES
+                    .iter()
+                    .find_map(|prefix| {
+                        let needle = format!("); {prefix}");
+                        after
+                            .rfind(&needle)
+                            .map(|pos| (&after[..pos], &after[pos + 3..]))
+                    })
+                    .or_else(|| after.rsplit_once("); "))
+                    .map(|(visible, tail)| (false, field, visible, tail))
+            })
+        } else {
+            None
+        };
+        let Some((truncated, field, visible_raw, tail)) = parsed else {
+            out.push(segment.to_string());
+            continue;
+        };
+        let values: Vec<&str> = if visible_raw.is_empty() {
+            Vec::new()
+        } else {
+            visible_raw.split(", ").collect()
+        };
+        if values.len() <= MAX_EXAMPLES && visible_raw.len() <= MAX_BYTES {
+            out.push(segment.to_string());
+            continue;
+        }
+        let mut examples = Vec::new();
+        let mut bytes = 0usize;
+        for value in values.iter().take(MAX_EXAMPLES) {
+            let clipped = if value.chars().count() <= MAX_ITEM_CHARS {
+                (*value).to_string()
+            } else {
+                let prefix: String = value.chars().take(MAX_ITEM_CHARS - 3).collect();
+                format!("{prefix}...")
+            };
+            if !examples.is_empty() && bytes + clipped.len() > MAX_BYTES {
+                break;
+            }
+            bytes += clipped.len();
+            examples.push(clipped);
+        }
+        let omitted = values.len().saturating_sub(examples.len());
+        let summary = if omitted > 0 {
+            format!(
+                "{}; +{omitted} more; inspect with cqlmatic env inspect or check grounding.basis for the full list",
+                examples.join(", ")
+            )
+        } else {
+            examples.join(", ")
+        };
+        if truncated {
+            out.push(format!(
+                "record-kind facet truncated ({field}: {summary}); other kinds may exist; {tail}"
+            ));
+        } else {
+            out.push(format!(
+                "multiple record kinds observed ({field}: {summary}); {tail}"
+            ));
+        }
+    }
+    out.join(" | ")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4680,18 +5322,18 @@ fn source_listing(
         let linked_source = source_pids.contains(pid);
         let linked_field = field_pids.get(pid).copied();
         let unlinked_discovery_kind = (!linked_source && linked_field.is_none())
-            .then(|| {
-                let parts: Vec<&str> = pid.split(':').collect();
-                (parts.len() >= 6
-                    && parts[0] == "prov"
-                    && matches!(parts[1], "api" | "mcp")
-                    && source_keys.contains(parts[3]))
-                .then_some(match parts[4] {
-                    "fieldset" => Some(FieldsetKind::Main),
-                    "kind-fieldset" => Some(FieldsetKind::Kind),
-                    _ => None,
-                })
-                .flatten()
+            .then(|| match pid.split(':').collect::<Vec<_>>().as_slice() {
+                ["prov", "api" | "mcp", _, source_key, "fieldset", _, ..]
+                    if source_keys.contains(*source_key) =>
+                {
+                    Some(FieldsetKind::Main)
+                }
+                ["prov", "api" | "mcp", _, source_key, "kind-fieldset", _, ..]
+                    if source_keys.contains(*source_key) =>
+                {
+                    Some(FieldsetKind::Kind)
+                }
+                _ => None,
             })
             .flatten();
         let kind = if linked_source {
@@ -4824,19 +5466,98 @@ fn skipped_in_newer_run(
         e.measured_fields.is_some() || e.discovery_depth.as_deref() == Some("sources-only")
     });
     if let Some(field_window) = field.observation_window.as_deref() {
-        let (field_start, field_end) = parse_window(field_window)?;
-        let field_retrieved = environment::field_measurement(pack, field).map(|m| m.retrieved_at);
-        let newer = source_end > field_end
-            || (has_measured_batch
-                && (source_start > field_start
-                    || (source_end == field_end
-                        && field_retrieved.is_some_and(|r| source_retrieved > r))));
-        newer.then(|| source_window.to_owned())
+        if let Some((field_start, field_end)) = parse_window(field_window) {
+            let field_retrieved =
+                environment::field_measurement(pack, field).map(|m| m.retrieved_at);
+            let newer = source_end > field_end
+                || (has_measured_batch
+                    && (source_start > field_start
+                        || (source_end == field_end
+                            && field_retrieved.is_some_and(|r| source_retrieved > r))));
+            newer.then(|| source_window.to_owned())
+        } else if has_measured_batch {
+            Some(source_window.to_owned())
+        } else {
+            None
+        }
     } else if has_measured_batch {
         Some(source_window.to_owned())
     } else {
         None
     }
+}
+
+fn negative_refresh_kind(
+    pack: &Pack,
+    source: &environment::LegacySource,
+    field: &environment::LegacyField,
+) -> NegativeRefresh {
+    let Some(window) = field.observation_window.as_deref() else {
+        return NegativeRefresh::Undated;
+    };
+    if parse_window(window).is_none() {
+        return if window.contains('/') {
+            NegativeRefresh::NonUtcWindow
+        } else {
+            NegativeRefresh::RelativeWindow
+        };
+    }
+    let stale = field.refresh_status.as_deref() == Some("not-reobserved")
+        || observation(pack, &field.provenance_ids) == Observation::Stale
+        || source.inventory_status == "stale"
+        || environment::linked_stale(pack, &source.provenance_ids);
+    if stale {
+        NegativeRefresh::StaleDated
+    } else {
+        NegativeRefresh::FreshDated
+    }
+}
+
+fn scoped_negative_refresh_hint(
+    sources: &[&environment::LegacySource],
+    fields: &BTreeSet<String>,
+) -> Option<String> {
+    if sources.is_empty() || fields.is_empty() || fields.len() > 4000 {
+        return None;
+    }
+    if fields
+        .iter()
+        .any(|field| language::plan::checked_field(field).is_err())
+    {
+        return None;
+    }
+    let mut scopes = BTreeSet::<(Option<String>, Option<String>)>::new();
+    for source in sources {
+        let sel = source.selectors.as_ref()?;
+        if !has_repo_or_type(sel) || !environment::discovery_compatible_restrictions(sel) {
+            return None;
+        }
+        let repo_ok = sel
+            .repo
+            .as_ref()
+            .is_none_or(|v| !v.trim().is_empty() && language::plan::checked_text(v).is_ok());
+        let type_ok = sel
+            .type_
+            .as_ref()
+            .is_none_or(|v| !v.trim().is_empty() && language::plan::checked_text(v).is_ok());
+        if !repo_ok || !type_ok {
+            return None;
+        }
+        scopes.insert((sel.repo.clone(), sel.type_.clone()));
+    }
+    if scopes.len() != 1 {
+        return None;
+    }
+    let (repo, type_) = scopes.into_iter().next()?;
+    let selections = vec![crate::discovery::FieldSelection {
+        source: Scope {
+            repo,
+            type_,
+            event: None,
+        },
+        fields: fields.iter().cloned().collect(),
+    }];
+    serde_json::to_string(&selections).ok()
 }
 
 fn population_fields_hint<'a>(
@@ -4972,11 +5693,13 @@ fn event_family_mismatch(selectors: &environment::Selectors, r: &Requirement) ->
 }
 
 fn source_matches_requirement(source: &environment::LegacySource, r: &Requirement) -> bool {
+    let constrained = r.scope.repo.is_some() || r.scope.type_.is_some();
     source.selectors.as_ref().is_some_and(|selectors| {
-        r.scope
-            .repo
-            .as_ref()
-            .is_none_or(|repo| selectors.repo.as_ref() == Some(repo))
+        (has_repo_or_type(selectors) || !constrained && is_unscoped_view_source(source))
+            && r.scope
+                .repo
+                .as_ref()
+                .is_none_or(|repo| selectors.repo.as_ref() == Some(repo))
             && r.scope
                 .type_
                 .as_ref()
@@ -4993,19 +5716,22 @@ fn names_scope(source: &environment::LegacySource, scope: &Scope) -> bool {
     match (&scope.repo, &scope.type_) {
         (None, None) => true,
         (repo, type_) => source.selectors.as_ref().is_some_and(|s| {
-            repo.is_some() && &s.repo == repo || type_.is_some() && &s.type_ == type_
+            has_repo_or_type(s)
+                && (repo.is_some() && &s.repo == repo || type_.is_some() && &s.type_ == type_)
         }),
     }
 }
 
 fn source_overlaps_scope(source: &environment::LegacySource, scope: &Scope) -> bool {
     // Broader source measurements and kind facets still apply to narrowed queries.
+    let constrained = scope.repo.is_some() || scope.type_.is_some();
     source.selectors.as_ref().is_some_and(|selectors| {
-        selectors
-            .repo
-            .as_ref()
-            .zip(scope.repo.as_ref())
-            .is_none_or(|(stored, query)| stored == query)
+        (has_repo_or_type(selectors) || !constrained && is_unscoped_view_source(source))
+            && selectors
+                .repo
+                .as_ref()
+                .zip(scope.repo.as_ref())
+                .is_none_or(|(stored, query)| stored == query)
             && selectors
                 .type_
                 .as_ref()
@@ -5035,7 +5761,7 @@ fn field_matches_requirement(
 
 fn supplies_array_shape(f: &environment::LegacyField, r: &Requirement, strict: bool) -> bool {
     f.is_array == Some(true)
-        || f.data_type == "array"
+        || f.is_array.is_none() && f.data_type == "array"
         || strict
             && r.field.ends_with("[]")
             && f.is_array.is_none()
@@ -5419,7 +6145,9 @@ fn query_observation_basis<'a>(
         let sources = decoded
             .sources
             .iter()
-            .filter(|source| source_overlaps_scope(source, &r.scope))
+            .filter(|source| {
+                source_overlaps_scope(source, &r.scope) && names_scope(source, &r.scope)
+            })
             .collect::<Vec<_>>();
         let fields = decoded
             .fields

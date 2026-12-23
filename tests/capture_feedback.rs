@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId},
     environment::{Pack, PackData},
@@ -9,7 +12,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
@@ -57,8 +60,7 @@ impl Temp {
             json!({"schema_version": 1, "action": action}).to_string(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
@@ -152,8 +154,7 @@ impl Temp {
     }
 
     fn capture_raw(&self, payload: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let mut child = cli_support::command_in(&self.0)
             .args([
                 "env",
                 "capture",
@@ -188,8 +189,7 @@ impl Temp {
     }
 
     fn check_json(&self, query: &str) -> (i32, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["check", query, "--json", "--inventory-state"])
             .arg(self.state())
             .output()
@@ -206,8 +206,7 @@ impl Temp {
     }
 
     fn status_json(&self, flags: &[&str]) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .arg("status")
             .arg("--json")
             .args(flags)
@@ -227,8 +226,7 @@ impl Temp {
     }
 
     fn status_text(&self) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("HOME", &self.0)
+        let output = cli_support::command_in(&self.0)
             .args(["status", "--state"])
             .arg(self.state())
             .output()
@@ -448,8 +446,7 @@ fn tally_deltas_cover_concurrent_writers_unchanged_invalid_and_failed_saves() {
             )
             .to_string();
             gate.wait();
-            let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-                .env("HOME", &home)
+            let mut child = cli_support::command_in(&home)
                 .args([
                     "env",
                     "capture",
@@ -1140,5 +1137,300 @@ fn wildcard_drop_marks_accepted_fields_outside_output_projection() {
             }),
             "{pipeline}: {follow_up}"
         );
+    }
+}
+
+#[test]
+fn generated_aliases_and_derived_names_are_excluded_from_source_field_feedback() {
+    let field_names = |status: &Value| -> Vec<String> {
+        status["capture"]["accepted_field_outcomes"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["field"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Compare bare groupBy(..., count(as=n)) against trailing consumers of `n`
+    // in fallback (guard-only / no check record), evidence-changed, and matched-check paths.
+    for pipeline in [
+        "groupBy([A, B], function=count(as=n), limit=max)",
+        "groupBy([A, B], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)",
+        "groupBy([A, B], function=count(as=n), limit=max) | table([A, B, n])",
+        "groupBy([A, B], function=count(as=n), limit=max) | n > 2",
+        "groupBy([A, B], function=count(as=n), limit=max) | n > 2 | select([A])",
+        "groupBy([A, B], function=count(as=n), limit=max) | rename(n, as=total) | sort(total)",
+    ] {
+        let query = format!(
+            "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect grouped inputs\n#type=synthetic | {pipeline}"
+        );
+        let row = json!({"A": "seen", "n": "5", "total": "5"});
+
+        // 1. Fallback path (no prior check record).
+        let fallback = Temp::new();
+        fallback.confirm_with_pack();
+        fallback.capture_silent(post_search(&query, rows_body(json!([row]))));
+        let status = fallback.status_json(&[]);
+        let entry = &status["capture"]["accepted_field_outcomes"][0];
+        assert_eq!(
+            entry["field_source"], "query-candidates",
+            "{pipeline}: {entry}"
+        );
+        assert_eq!(field_names(&status), ["A", "B"], "{pipeline}: {entry}");
+        let fields = entry["fields"].as_array().unwrap();
+        assert_eq!(fields[0]["status"], "populated", "{pipeline}: {entry}");
+        assert_eq!(fields[0]["populated_rows"], 1, "{pipeline}: {entry}");
+        if pipeline.ends_with("select([A])") {
+            assert_eq!(fields[1]["status"], "indeterminate", "{pipeline}: {entry}");
+            assert_eq!(
+                fields[1]["reason"], "outside-output-projection",
+                "{pipeline}: {entry}"
+            );
+        } else {
+            assert_eq!(
+                fields[1]["status"], "empty-in-sample",
+                "{pipeline}: {entry}"
+            );
+            assert_eq!(fields[1]["populated_rows"], 0, "{pipeline}: {entry}");
+        }
+
+        let (_, follow_up) = fallback.check_json(&format!("#type=synthetic | {pipeline}"));
+        let samples: Vec<&str> = follow_up["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CQL_CAPTURE_FIELD_SAMPLE")
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            samples
+                .iter()
+                .all(|m| !m.contains("field n ") && !m.contains("field total ")),
+            "{pipeline}: {samples:?}"
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(fallback.state()).unwrap()).unwrap();
+        let lead_names: Vec<&str> = saved["unverified_leads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["field"].as_str())
+            .collect();
+        assert!(
+            !lead_names.contains(&"n") && !lead_names.contains(&"total"),
+            "{pipeline}: {lead_names:?}"
+        );
+
+        // 2. Matched check-record path.
+        let matched = Temp::new();
+        matched.confirm_with_pack();
+        let (code, check_res) = matched.check_json(&query);
+        assert_eq!(code, 0, "{pipeline}: {check_res}");
+        matched.capture_silent(post_search(&query, rows_body(json!([row]))));
+        let status = matched.status_json(&[]);
+        assert_eq!(
+            status["capture"]["accepted_field_outcomes"][0]["field_source"], "check-record",
+            "{pipeline}: {status}"
+        );
+        assert_eq!(field_names(&status), ["A", "B"], "{pipeline}: {status}");
+
+        // 3. Evidence-changed fallback path.
+        let changed = Temp::new();
+        changed.confirm_with_pack();
+        let (code, _) = changed.check_json(&query);
+        assert_eq!(code, 0, "{pipeline}");
+        changed.capture_silent(post_search(
+            "#type=synthetic | head(1)",
+            rows_body(json!([{"other_obs": "v"}])),
+        ));
+        changed.capture_silent(post_search(&query, rows_body(json!([row]))));
+        let status = changed.status_json(&[]);
+        let latest = status["capture"]["accepted_field_outcomes"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            latest["field_source"], "query-candidates",
+            "{pipeline}: {latest}"
+        );
+        assert_eq!(latest["evidence_changed"], true, "{pipeline}: {latest}");
+        assert_eq!(field_names(&status), ["A", "B"], "{pipeline}: {latest}");
+    }
+
+    // Genuine read before overwrite is preserved and kept indeterminate.
+    {
+        let dir = Temp::new();
+        dir.confirm_with_pack();
+        let query = "// cqlmatic accept CQL_UNMAPPED_FIELD: n read before alias\n#type=synthetic | n=* | groupBy([A, B], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)";
+        dir.capture_silent(post_search(
+            query,
+            rows_body(json!([{"A": "seen", "n": "4"}])),
+        ));
+        let status = dir.status_json(&[]);
+        assert_eq!(field_names(&status), ["A", "B", "n"], "{status}");
+        let fields = status["capture"]["accepted_field_outcomes"][0]["fields"]
+            .as_array()
+            .unwrap();
+        assert_eq!(fields[0]["status"], "populated", "{status}");
+        assert_eq!(fields[1]["status"], "empty-in-sample", "{status}");
+        assert_eq!(fields[2]["status"], "indeterminate", "{status}");
+    }
+
+    // Matrix of assignments, eval, branches, nested functions, structured outputs,
+    // regex, dropped-only/default names, mixed scopes, unresolved calls and wildcard projections.
+    for (query_body, expected_fields) in [
+        // Assignment RHS reads & self-overwrite vs write-before-read.
+        ("x := lower(raw_in) | table([x])", vec!["raw_in"]),
+        ("x := lower(x) | table([x])", vec!["x"]),
+        ("x := \"const\" | x := lower(x) | table([x])", vec![]),
+        ("x := lower(y) | y := \"const\" | table([x, y])", vec!["y"]),
+        // eval ordered RHS/LHS.
+        (
+            "#type=synthetic | eval(computed = raw_a + 1, chained = computed + raw_b) | table([A, computed, chained])",
+            vec!["A", "raw_a", "raw_b"],
+        ),
+        // Branches (case / match).
+        (
+            "#type=synthetic | case { A=1 | lbl := raw_x; * | lbl := \"other\" } | table([A, lbl])",
+            vec!["A", "raw_x"],
+        ),
+        (
+            "#type=synthetic | A match { \"x\" => lbl := \"yes\"; * => lbl := \"no\" } | table([A, lbl])",
+            vec!["A"],
+        ),
+        // Nested functions & default output names.
+        (
+            "#type=synthetic | groupBy([A, B], function=[count(as=n), sum(bytes, as=total)], limit=max) | sort(n, order=desc, limit=max) | table([A, B, n, total])",
+            vec!["A", "B", "bytes"],
+        ),
+        (
+            "#type=synthetic | groupBy([A, B], function={ count(as=n) }, limit=max) | sort(n, order=desc, limit=max)",
+            vec!["A", "B"],
+        ),
+        (
+            "#type=synthetic | groupBy([A, B], function={ n := count() }, limit=max) | sort(n, order=desc, limit=max)",
+            vec!["A", "B"],
+        ),
+        (
+            "#type=synthetic | stats(function=count(as=n)) | sort(n, order=desc, limit=max)",
+            vec![],
+        ),
+        (
+            "#type=synthetic | bucket(span=1h, field=A, function=count(as=n)) | sort(n, order=desc, limit=max)",
+            vec!["A"],
+        ),
+        (
+            "#type=synthetic | top(A, percent=true) | sort(percent, order=desc, limit=max)",
+            vec!["A"],
+        ),
+        (
+            "#type=synthetic | top(A, sum=bytes) | sort(_sum, order=desc, limit=max)",
+            vec!["A", "bytes"],
+        ),
+        ("#type=synthetic | lower(A) | table([A, _lower])", vec!["A"]),
+        (
+            "#type=synthetic | format(\"%s\", field=[A]) | table([A, _format])",
+            vec!["A"],
+        ),
+        // Structured outputs and scalar regex captures, including repeated matches.
+        (
+            "#type=synthetic | parseUrl(raw_url, as=u) | table([u.host, raw_url])",
+            vec!["raw_url"],
+        ),
+        (
+            "#type=synthetic | u := parseUrl(raw_url) | table([u.host])",
+            vec!["raw_url"],
+        ),
+        (
+            "#type=synthetic | parseCsv(raw_csv, columns=[c1, c2]) | table([c1, c2])",
+            vec!["raw_csv"],
+        ),
+        (
+            "#type=synthetic | parseJson(@rawstring, prefix=\"j.\") | table([j.user, raw_extra])",
+            vec!["raw_extra"],
+        ),
+        (
+            "#type=synthetic | parts := splitString(raw_str, by=\",\") | table([parts[0]])",
+            vec!["raw_str"],
+        ),
+        (
+            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg) | table([raw_msg, extracted])",
+            vec!["raw_msg"],
+        ),
+        (
+            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg, repeat=true) | table([raw_msg, extracted])",
+            vec!["raw_msg"],
+        ),
+        (
+            "#type=synthetic | regex(\"(?<extracted>\\\\w+)\", field=raw_msg, repeat=true) | table([raw_msg, extracted[0]])",
+            vec!["extracted[0]", "raw_msg"],
+        ),
+        (
+            "#type=synthetic | raw_msg = /(?<extracted>\\w+)/ | table([raw_msg, extracted])",
+            vec!["raw_msg"],
+        ),
+        // Dropped-only & default-after-drop.
+        (
+            "#type=synthetic | drop([unused_dropped]) | table([A])",
+            vec!["A"],
+        ),
+        (
+            "#type=synthetic | drop([foo]) | default(field=foo, value=\"x\") | table([A, foo])",
+            vec!["A"],
+        ),
+        // Mixed / uncertain source scopes keep genuine inputs while excluding aliases.
+        (
+            "(#type=synthetic OR #type=other) | groupBy([A, B], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)",
+            vec!["A", "B"],
+        ),
+        (
+            "#repo=synthetic_repo (#type=alpha OR #type=beta) | groupBy([A, B], function=count(as=n), limit=max) | sort(n, order=desc, limit=max)",
+            vec!["A", "B"],
+        ),
+        (
+            "groupBy([A], function=sum(bytes, as=total), limit=max) | sort(total, order=desc, limit=max)",
+            vec!["A", "bytes"],
+        ),
+        // Unresolved call preserves prior reads and stays conservative afterward.
+        (
+            "#type=synthetic | A=* | customUnknownFunc(as=n) | sort(n, order=desc, limit=max)",
+            vec!["A"],
+        ),
+        // Wildcard projections exclude wildcard tokens and preserve prior derived exclusions.
+        (
+            "#type=synthetic | groupBy([A, B], function=count(as=n), limit=max) | table([\"*\"]) | sort(n, order=desc, limit=max)",
+            vec!["A", "B"],
+        ),
+        ("#type=synthetic | A=* | table([\"A*\", B])", vec!["A", "B"]),
+    ] {
+        let dir = Temp::new();
+        dir.confirm_with_pack();
+        let query =
+            format!("// cqlmatic accept CQL_UNMAPPED_FIELD: verify candidates\n{query_body}");
+        dir.capture_silent(post_search(
+            &query,
+            rows_body(json!([{"A": "v", "B": "v", "n": "1", "x": "v", "raw_in": "v"}])),
+        ));
+        let status = dir.status_json(&[]);
+        assert_eq!(
+            field_names(&status),
+            expected_fields,
+            "{query_body}: {status}"
+        );
+        // Wildcard projections and unresolved calls must keep output shape indeterminate.
+        if query_body.contains("customUnknownFunc") || query_body.contains("table([\"") {
+            let fields = status["capture"]["accepted_field_outcomes"][0]["fields"]
+                .as_array()
+                .unwrap();
+            assert!(
+                fields.iter().all(|f| f["status"] == "indeterminate"
+                    && f["reason"] == "output-shape-indeterminate"),
+                "{query_body}: {fields:?}"
+            );
+        }
     }
 }

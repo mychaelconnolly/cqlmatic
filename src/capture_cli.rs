@@ -12,11 +12,14 @@ mod install;
 use crate::{inventory_cli, setup_cli};
 use clap::{Args, ValueEnum};
 use cqlmatic::{
-    app, catalog,
+    app,
     contracts::{Analysis, Diagnostic, EnvironmentId, Outcome, Severity},
     discovery,
-    inventory::{InventoryAction, InventoryState, QueryObservation, QueryResultAssertion},
-    language::{ast, parser, validate},
+    inventory::{
+        self, InventoryAction, InventoryHint, InventoryState, QueryObservation,
+        QueryResultAssertion, UnverifiedFieldLead,
+    },
+    language::validate,
     mcp,
     setup::SEARCH_TOOL,
     storage,
@@ -231,35 +234,113 @@ fn search_on_other_server(hook: &Value, client: Client) -> bool {
 }
 
 const GUARD_EVENT: &str = "PreToolUse";
+const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard.";
+const GUARD_MAP_UNAVAILABLE_NOTICE: &str = "CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
+const GUARD_MAP_UNAVAILABLE_LINE: &str = "- Configured inventory map could not be loaded; only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
+const GUARD_MAP_UNAVAILABLE_DENY_NOTE: &str = "Note: the configured inventory map could not be loaded, so only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
+
+thread_local! {
+    static SUPPRESS_GUARD_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static GUARD_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
+struct SuppressGuardPanic;
+
+impl SuppressGuardPanic {
+    fn enter() -> Self {
+        GUARD_PANIC_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !SUPPRESS_GUARD_PANIC_LOG.with(std::cell::Cell::get) {
+                    previous(info);
+                }
+            }));
+        });
+        SUPPRESS_GUARD_PANIC_LOG.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for SuppressGuardPanic {
+    fn drop(&mut self) {
+        SUPPRESS_GUARD_PANIC_LOG.with(|flag| flag.set(false));
+    }
+}
 
 /// Clients whose hook runs before a search and can add a note the agent reads.
 fn guards(client: Client) -> bool {
     matches!(client, Client::ClaudeCode | Client::Codex)
 }
 
+/// Checks a recognized Claude Code or Codex pre-search call before it runs.
+///
+/// Boundary: a hook process that never starts or is killed externally cannot report its own
+/// failure. Once a recognized pre-search call reaches this function, check errors and unwinds
+/// surface as one fixed, redacted `additionalContext` notice with no permission decision, and a
+/// configured map that cannot load still runs static checks while noting lost map coverage.
 fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
+    guard_with(args, hook, default_guard_check)
+}
+
+fn guard_with<F>(args: &CaptureArgs, hook: &Value, check: F) -> Option<String>
+where
+    F: FnOnce(&CaptureArgs, String, &str) -> (Analysis, Option<InventoryState>, bool),
+{
     let call = call(hook, None, &args.server, args.client)?;
     let arguments = search_arguments(&call)?;
     let query = arguments["query_string"].as_str()?.to_owned();
     let repository = arguments["repository"]
         .as_str()
         .unwrap_or(DEFAULT_REPOSITORY);
-    let state = inventory_cli::state_path(args.state.clone()).ok()?;
-    if state.file_name().is_none() || state.is_dir() {
-        return None;
+    let _quiet_panic = SuppressGuardPanic::enter();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        evaluate_guard(args, arguments, query, repository, check)
+    })) {
+        Ok(result) => result,
+        Err(_) => Some(guard_failure_answer()),
     }
-    let (analysis, saved) = crate::guard_check(query, Some(&state), repository);
+}
+
+fn default_guard_check(
+    args: &CaptureArgs,
+    query: String,
+    repository: &str,
+) -> (Analysis, Option<InventoryState>, bool) {
+    let state = inventory_cli::state_path(args.state.clone())
+        .ok()
+        .filter(|path| path.file_name().is_some() && !path.is_dir());
+    crate::guard_check(query, state.as_deref(), repository)
+}
+
+fn evaluate_guard<F>(
+    args: &CaptureArgs,
+    arguments: &Value,
+    query: String,
+    repository: &str,
+    check: F,
+) -> Option<String>
+where
+    F: FnOnce(&CaptureArgs, String, &str) -> (Analysis, Option<InventoryState>, bool),
+{
+    let (analysis, saved, map_unavailable) = check(args, query, repository);
+    if analysis.outcome == Outcome::Error {
+        return Some(guard_failure_answer());
+    }
+    // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
+    let is_discovery_probe = saved
+        .as_ref()
+        .is_some_and(|saved| inventory_cli::run_awaiting(saved, arguments).is_some());
     if analysis.outcome == Outcome::NeedsFix {
-        // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
-        if saved
-            .as_ref()
-            .is_some_and(|saved| inventory_cli::run_awaiting(saved, arguments).is_some())
-        {
+        if is_discovery_probe {
             return None;
         }
-        return Some(deny(&analysis));
+        return Some(deny(&analysis, map_unavailable));
     }
-    note(&analysis).map(answer)
+    note(&analysis, map_unavailable && !is_discovery_probe).map(answer)
+}
+
+fn guard_failure_answer() -> String {
+    answer(GUARD_FAILURE_NOTICE.to_owned())
 }
 
 fn listed(diagnostic: &Diagnostic) -> String {
@@ -274,13 +355,16 @@ fn listed(diagnostic: &Diagnostic) -> String {
 }
 
 /// Stops a search whose query still has a blocking warning it neither fixed nor accepted.
-fn deny(analysis: &Analysis) -> String {
-    let lines = analysis
+fn deny(analysis: &Analysis, map_unavailable: bool) -> String {
+    let mut lines: Vec<String> = analysis
         .diagnostics
         .iter()
         .filter(|d| app::is_unanswered_blocking(d))
         .map(listed)
         .collect();
+    if map_unavailable {
+        lines.push(GUARD_MAP_UNAVAILABLE_DENY_NOTE.to_owned());
+    }
     let reason = fit(
         "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right to it, naming that warning's code and at least 8 non-space characters explaining why.",
         lines,
@@ -301,9 +385,9 @@ fn silent_cap(diagnostic: &Diagnostic) -> bool {
                 && diagnostic.message == validate::GROUPBY_DEFAULT_LIMIT)
 }
 
-fn note(analysis: &Analysis) -> Option<String> {
+fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
     if analysis.outcome == Outcome::Error {
-        return None;
+        return Some(GUARD_FAILURE_NOTICE.to_owned());
     }
     let issues: Vec<_> = [Severity::Error, Severity::Warning]
         .iter()
@@ -322,6 +406,9 @@ fn note(analysis: &Analysis) -> Option<String> {
         .filter(|d| app::is_accepted_blocking(d))
         .map(|d| d.code.as_str())
         .collect();
+    if issues.is_empty() && accepted.is_empty() {
+        return map_unavailable.then(|| GUARD_MAP_UNAVAILABLE_NOTICE.to_owned());
+    }
     let heading = if analysis.outcome == Outcome::Invalid {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
     } else if issues.is_empty() {
@@ -338,10 +425,10 @@ fn note(analysis: &Analysis) -> Option<String> {
         })
         .into_iter()
         .collect();
-    lines.extend(issues);
-    if lines.is_empty() {
-        return None;
+    if map_unavailable {
+        lines.push(GUARD_MAP_UNAVAILABLE_LINE.to_owned());
     }
+    lines.extend(issues);
     Some(fit(heading, lines, (200, 8_000)))
 }
 
@@ -384,6 +471,130 @@ fn fit(heading: &str, lines: Vec<String>, (most_lines, most_characters): (usize,
             return joined;
         }
         kept.pop();
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    fn test_args(client: Client, server: &str) -> CaptureArgs {
+        CaptureArgs {
+            client,
+            server: server.to_owned(),
+            state: None,
+            install: false,
+            dry_run: false,
+            program: None,
+            hooks: Vec::new(),
+            check: false,
+            guard_events: None,
+            json: false,
+        }
+    }
+
+    fn pre_search_hook(client: Client, server: &str, gateway: bool, query: &str) -> Value {
+        let token = codex_server(client, server);
+        let search_args = json!({
+            "repository": "synthetic-view",
+            "query_string": query,
+        });
+        let (tool_name, tool_input) = if gateway {
+            (
+                format!("mcp__{token}__execute_tool"),
+                json!({"name": SEARCH_TOOL, "arguments": search_args}),
+            )
+        } else {
+            (format!("mcp__{token}__{SEARCH_TOOL}"), search_args)
+        };
+        json!({
+            "hook_event_name": GUARD_EVENT,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        })
+    }
+
+    fn assert_fixed_failure_envelope(raw: Option<String>) {
+        let raw = raw.expect("expected fixed failure notice");
+        assert!(raw.is_ascii(), "{raw}");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let output = parsed["hookSpecificOutput"].as_object().unwrap();
+        assert_eq!(
+            output.keys().collect::<Vec<_>>(),
+            ["additionalContext", "hookEventName"],
+            "{parsed}"
+        );
+        assert_eq!(output["hookEventName"], GUARD_EVENT);
+        assert_eq!(output["additionalContext"], GUARD_FAILURE_NOTICE);
+        assert!(!raw.contains("secret"), "{raw}");
+        assert!(!raw.contains("/private/"), "{raw}");
+    }
+
+    #[test]
+    fn guard_surfaces_check_error_as_fixed_redacted_additional_context() {
+        for client in [Client::ClaudeCode, Client::Codex] {
+            for gateway in [false, true] {
+                let args = test_args(client, "my-server");
+                let hook = pre_search_hook(client, "my-server", gateway, "secret_query_text");
+                let reply = guard_with(&args, &hook, |_, _, _| {
+                    (
+                        Analysis::failed(
+                            None,
+                            Diagnostic::error("INTERNAL", "secret internal /private/path failure"),
+                        ),
+                        None,
+                        false,
+                    )
+                });
+                assert_fixed_failure_envelope(reply);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_catches_unwind_and_emits_fixed_redacted_additional_context() {
+        for client in [Client::ClaudeCode, Client::Codex] {
+            let args = test_args(client, "my-server");
+            let hook = pre_search_hook(client, "my-server", true, "secret_query_text");
+            let reply = guard_with(
+                &args,
+                &hook,
+                |_, _, _| -> (Analysis, Option<InventoryState>, bool) {
+                    panic!("injected guard unwind with secret /private/state.json");
+                },
+            );
+            assert_fixed_failure_envelope(reply);
+        }
+    }
+
+    #[test]
+    fn note_returns_fixed_failure_notice_on_outcome_error() {
+        let failed = Analysis::failed(None, Diagnostic::error("INTERNAL", "secret details"));
+        assert_eq!(note(&failed, false).as_deref(), Some(GUARD_FAILURE_NOTICE));
+        assert_eq!(note(&failed, true).as_deref(), Some(GUARD_FAILURE_NOTICE));
+    }
+
+    #[test]
+    fn guard_keeps_unrelated_calls_silent_even_if_checker_would_panic() {
+        let args = test_args(Client::ClaudeCode, "my-server");
+        let mut other_server = pre_search_hook(Client::ClaudeCode, "other-server", true, "x");
+        let mut other_tool = pre_search_hook(Client::ClaudeCode, "my-server", true, "x");
+        other_tool["tool_input"]["name"] = json!("list_repositories");
+        let mut missing_query = pre_search_hook(Client::ClaudeCode, "my-server", false, "x");
+        missing_query["tool_input"]
+            .as_object_mut()
+            .unwrap()
+            .remove("query_string");
+        for hook in [&mut other_server, &mut other_tool, &mut missing_query] {
+            let reply = guard_with(
+                &args,
+                hook,
+                |_, _, _| -> (Analysis, Option<InventoryState>, bool) {
+                    panic!("checker must not run on unrecognized calls");
+                },
+            );
+            assert_eq!(reply, None);
+        }
     }
 }
 
@@ -511,25 +722,51 @@ fn observe(
     }) {
         return "not-creditable";
     }
+    let disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    if hints.is_empty() {
+        if !disjunctive.is_empty() {
+            return match record_capture_hints(path, environment, disjunctive, Vec::new()) {
+                Ok((_, 0)) => "nothing-new",
+                Ok(_) => "new-source-lead",
+                Err(_) => "not-recorded",
+            };
+        }
+        return "no-single-source";
+    }
     let [hint] = hints.as_slice() else {
         return "no-single-source";
     };
     let source = hint.source.clone();
+    let field_leads: Vec<UnverifiedFieldLead> = hint
+        .fields
+        .iter()
+        .map(|field| UnverifiedFieldLead {
+            source: source.clone(),
+            field: field.clone(),
+        })
+        .collect();
     let exact_source = state
         .sources
         .iter()
         .any(|known| known.expected && known.selectors == source);
     let repo_covered = !exact_source && state.allows_observation_scope(&source);
-    if !exact_source && !repo_covered {
-        let action = InventoryAction::RecordInventoryHints {
-            environment: environment.clone(),
-            hints,
-        };
-        return match apply(path, action) {
-            Ok(extra) if extra["new_work_revisions"] == 0 => "nothing-new",
+    let type_covered = !exact_source && !repo_covered && state.is_type_represented(&source);
+    if !exact_source && !repo_covered && !type_covered {
+        let source_hints = vec![InventoryHint {
+            source,
+            fields: Vec::new(),
+        }];
+        return match record_capture_hints(path, environment, source_hints, field_leads) {
+            Ok((_, 0)) => "nothing-new",
             Ok(_) => "new-source-lead",
             Err(_) => "not-recorded",
         };
+    }
+    if type_covered {
+        if !field_leads.is_empty() {
+            let _ = record_capture_hints(path, environment, Vec::new(), field_leads);
+        }
+        return "not-creditable";
     }
     let retrieved_at = discovery::timestamp();
     // A call without `end` searched up to the moment it ran.
@@ -546,21 +783,17 @@ fn observe(
         QueryResultAssertion::ClientHookCapture,
         path.to_string_lossy().into_owned(),
     ) else {
-        // A repository-wide search over an expected typed source's repository is not a new source
-        // unless it explicitly filters a narrower type/sourcetype/event selector.
-        if repo_covered
-            && parser::parse(&search.query)
-                .is_ok_and(|pipeline| has_non_repo_source_filter(&pipeline))
-        {
-            let action = InventoryAction::RecordInventoryHints {
-                environment: environment.clone(),
-                hints,
-            };
-            return match apply(path, action) {
-                Ok(extra) if extra["new_work_revisions"] == 0 => "nothing-new",
+        // Only supported literal `#type` disjunctions establish concrete new sources; filters
+        // alone never invent pending work and raw query terms stay in filtered unverified leads.
+        if !disjunctive.is_empty() {
+            return match record_capture_hints(path, environment, disjunctive, field_leads) {
+                Ok((_, 0)) => "nothing-new",
                 Ok(_) => "new-source-lead",
                 Err(_) => "not-recorded",
             };
+        }
+        if !field_leads.is_empty() {
+            let _ = record_capture_hints(path, environment, Vec::new(), field_leads);
         }
         return "not-creditable";
     };
@@ -771,93 +1004,24 @@ fn patiently<T>(mut attempt: impl FnMut() -> Result<T, Diagnostic>) -> Result<T,
     }
 }
 
-fn is_non_repo_source_field(name: &str) -> bool {
-    matches!(name, "#type" | "#sourcetype" | "#event_simpleName")
-}
-
-fn value_mentions_non_repo_source_field(value: &ast::Value) -> bool {
-    match value {
-        ast::Value::Word(name) => is_non_repo_source_field(name),
-        ast::Value::Array(items) => items.iter().any(value_mentions_non_repo_source_field),
-        ast::Value::Call(call) => {
-            call_has_non_repo_source_filter(call)
-                || call
-                    .args
-                    .iter()
-                    .any(|arg| value_mentions_non_repo_source_field(&arg.value))
-        }
-        ast::Value::Binary { left, right, .. } => {
-            value_mentions_non_repo_source_field(left)
-                || value_mentions_non_repo_source_field(right)
-        }
-        ast::Value::Unary { value, .. } => value_mentions_non_repo_source_field(value),
-        ast::Value::Query { pipeline, .. } => has_non_repo_source_filter(pipeline),
-        ast::Value::String(_)
-        | ast::Value::Number(_)
-        | ast::Value::Bool(_)
-        | ast::Value::Parameter(_) => false,
-    }
-}
-
-fn filter_has_non_repo_source(filter: &ast::Filter) -> bool {
-    match filter {
-        ast::Filter::Compare { field, .. } => is_non_repo_source_field(field),
-        ast::Filter::And(items) | ast::Filter::Or(items) => {
-            items.iter().any(filter_has_non_repo_source)
-        }
-        ast::Filter::Not(inner) => filter_has_non_repo_source(inner),
-        ast::Filter::Call(call) => call_has_non_repo_source_filter(call),
-        ast::Filter::Text(_) | ast::Filter::Bool(_) => false,
-    }
-}
-
-fn call_has_non_repo_source_filter(call: &ast::Call) -> bool {
-    let Some(resolved) = catalog::resolve(call) else {
-        return false;
-    };
-    if resolved.function.resolved_effect(&resolved.arguments) != catalog::Effect::Filter {
-        return false;
-    }
-    match resolved.function.name {
-        "in" | "regex" | "wildcard" | "match" => {
-            resolved.arguments.get("field").is_some_and(|value| {
-                catalog::fields(value)
-                    .iter()
-                    .any(|name| is_non_repo_source_field(name))
-            })
-        }
-        "text:contains" | "text:startsWith" | "text:endsWith" => resolved
-            .arguments
-            .get("string")
-            .is_some_and(|value| value_mentions_non_repo_source_field(value)),
-        "test" => resolved
-            .arguments
-            .get("expression")
-            .is_some_and(|value| value_mentions_non_repo_source_field(value)),
-        _ => false,
-    }
-}
-
-fn has_non_repo_source_filter(pipeline: &ast::Pipeline) -> bool {
-    pipeline
-        .steps
-        .iter()
-        .any(|step| match step.semantic().as_ref() {
-            ast::Step::Filter(filter) => filter_has_non_repo_source(filter),
-            ast::Step::Call(call) => call_has_non_repo_source_filter(call),
-            ast::Step::Case(branches) => branches.iter().any(has_non_repo_source_filter),
-            ast::Step::Match { field, arms } => {
-                is_non_repo_source_field(field)
-                    || arms
-                        .iter()
-                        .any(|(_, branch)| has_non_repo_source_filter(branch))
-            }
-            ast::Step::Assign { .. } | ast::Step::Link { .. } => false,
-        })
-}
-
 fn apply(path: &Path, action: InventoryAction) -> Result<Value, Diagnostic> {
     patiently(|| inventory_cli::apply_and_store_capture(path, action.clone()))
+}
+
+fn record_capture_hints(
+    path: &Path,
+    environment: &EnvironmentId,
+    source_hints: Vec<InventoryHint>,
+    field_leads: Vec<UnverifiedFieldLead>,
+) -> Result<(usize, usize), Diagnostic> {
+    patiently(|| {
+        inventory_cli::record_capture_hints(
+            path,
+            environment,
+            source_hints.clone(),
+            field_leads.clone(),
+        )
+    })
 }
 
 /// Creates a new owner-only file, leaving nothing behind when it cannot be written in full.

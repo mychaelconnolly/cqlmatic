@@ -316,15 +316,35 @@ enum EnvCommand {
     Import {
         #[arg(long)]
         from: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
+        #[arg(long, required_unless_present_any = ["check", "repair_out"], conflicts_with_all = ["check", "repair_out"])]
+        out: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["out", "repair_out", "replace"], help = "Validate read-only and emit bounded JSON diagnostics; creates no files or locks")]
+        check: bool,
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "check", "replace"], help = "Write a strictly validated review copy and protected repair manifest in a fresh disjoint directory")]
+        repair_out: Option<PathBuf>,
+        #[arg(long, value_parser = ["preserve"], conflicts_with = "out", help = "Preserve reviewed unknown properties in a private receipt outside the evidence pack; requires --repair-out or --check")]
+        unknown_properties: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "unknown_properties",
+            help = "Explicitly approve one exact unknown path reported by --check; repeat for every path"
+        )]
+        unknown_property: Vec<String>,
         #[arg(long, help = "EnvironmentId JSON; required for legacy input")]
         environment: Option<PathBuf>,
-        #[arg(long, help = "Explicitly replace an existing output snapshot")]
+        #[arg(
+            long,
+            requires = "out",
+            help = "Explicitly replace an existing output snapshot"
+        )]
         replace: bool,
     },
     /// Print a plan, run API searches with --execute, or relay MCP probes with --mcp (exit 3 while pending).
     Discover {
+        /// Check flagged source literals against this inventory's current review receipt.
+        #[arg(long)]
+        inventory_state: Option<PathBuf>,
         #[arg(long)]
         request: Option<PathBuf>,
         #[arg(long)]
@@ -737,15 +757,19 @@ fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
 }
 
 fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> {
-    load_bound_pack(state, storage::decode_pack, |p| {
-        (&p.content_digest, &p.environment)
-    })
+    load_bound_pack(
+        state,
+        storage::decode_pack,
+        |p| (&p.content_digest, &p.environment),
+        Pack::bind_selector_review,
+    )
 }
 
 fn load_bound_pack<T>(
     state: &InventoryState,
     decode: impl FnOnce(&[u8]) -> Result<T, Diagnostic>,
     identity: impl FnOnce(&T) -> (&str, &EnvironmentId),
+    bind_review: impl FnOnce(&mut T, BTreeSet<String>),
 ) -> Result<Option<T>, Diagnostic> {
     if state.active_pack.is_none() && !state.packs.is_empty() {
         return Err(input_error(
@@ -760,7 +784,7 @@ fn load_bound_pack<T>(
             if !setup_cli::private_input_exists(file)? {
                 return Err(input_error("Active inventory pack does not exist."));
             }
-            let pack = decode(&storage::read_bytes(file, environment::MAX_PACK_BYTES)?)?;
+            let mut pack = decode(&storage::read_bytes(file, environment::MAX_PACK_BYTES)?)?;
             let (digest, environment) = identity(&pack);
             if digest != reference.content_digest
                 || state
@@ -772,6 +796,8 @@ fn load_bound_pack<T>(
                     "Active pack differs from its protected inventory reference.",
                 ));
             }
+            let keys = inventory_cli::selectors::confirmed(file, digest);
+            bind_review(&mut pack, keys);
             Ok(pack)
         })
         .transpose()
@@ -941,40 +967,15 @@ fn save_inventory_hints(
         .clone();
     let before = current.unverified_leads.len();
     if current.discovery_mode == DiscoveryMode::Quick {
-        current.add_unverified_leads(leads)?;
+        current.add_unverified_leads_with_pack(leads, active.as_ref())?;
     }
     let added = current.unverified_leads.len() - before;
-    // Query-only field names are recorded as unverified hints rather than actionable pending work.
+    // Query-only field names are filtered against covered evidence and recorded as unverified
+    // hints rather than actionable pending work.
     let mut query_field_leads = Vec::new();
     for hint in &mut hints {
         for name in std::mem::take(&mut hint.fields) {
-            let known_in_pack = active.as_ref().is_some_and(|pack| {
-                pack.data
-                    .fields
-                    .iter()
-                    .filter_map(|v| environment::field(v).ok())
-                    .any(|field| {
-                        let field_name = match field.is_tag {
-                            Some(true) => format!("#{}", field.path),
-                            Some(false) => field.path.clone(),
-                            None => return false,
-                        };
-                        field_name == name
-                            && pack
-                                .data
-                                .sources
-                                .iter()
-                                .filter_map(|v| environment::source(v).ok())
-                                .any(|source| {
-                                    source.id == field.source_id
-                                        && source.selectors.as_ref().is_some_and(|selectors| {
-                                            selectors.repo == hint.source.repo
-                                                && selectors.type_ == hint.source.type_
-                                        })
-                                })
-                    })
-            });
-            if !known_in_pack {
+            if !current.field_hint_is_covered(active.as_ref(), &hint.source, &name) {
                 query_field_leads.push(UnverifiedFieldLead {
                     source: hint.source.clone(),
                     field: name,
@@ -984,12 +985,17 @@ fn save_inventory_hints(
     }
     let before_hint_leads = current.unverified_leads.len();
     if !query_field_leads.is_empty() {
-        current.add_unverified_leads(query_field_leads)?;
+        current.add_unverified_leads_with_pack(query_field_leads, active.as_ref())?;
     }
     let hint_leads_added = current.unverified_leads.len() - before_hint_leads;
     let (boundary, _checkpoint_guard) = inventory_cli::inventory_capture_boundary(&current);
-    let changed = current.record_inventory_hints_with_boundary(&target, hints, boundary)?;
-    let notifications = current.inventory_notifications();
+    let changed = current.record_inventory_hints_with_boundary_and_pack(
+        &target,
+        hints,
+        boundary,
+        active.as_ref(),
+    )?;
+    let notifications = current.inventory_notifications_with_pack(active.as_ref());
     if added == 0 && hint_leads_added == 0 && changed == 0 {
         return Ok((0, notifications.len()));
     }
@@ -1086,7 +1092,15 @@ fn inventory_result(
     let Some(query) = query else {
         return result;
     };
-    let hints = app::inventory_hints(&query).and_then(|hints| {
+    let hints = app::inventory_hints(&query).and_then(|mut hints| {
+        for disjunctive in inventory::disjunctive_type_source_hints(&query) {
+            if !hints
+                .iter()
+                .any(|existing| existing.source == disjunctive.source)
+            {
+                hints.push(disjunctive);
+            }
+        }
         let leads = if capture_leads {
             app::unverified_leads(&query)?
         } else {
@@ -1286,29 +1300,33 @@ fn load_guard_inventory(
     selected_path: &Path,
     repository: &str,
     context: &mut Context,
-) -> (Option<GuardInventory>, Option<InventoryState>) {
+) -> (Option<GuardInventory>, Option<InventoryState>, bool) {
     let Ok(path) = std::path::absolute(selected_path) else {
-        return (None, None);
+        return (None, None, true);
     };
-    if !setup_cli::private_input_exists(&path).unwrap_or(false) {
-        return (None, None);
+    match setup_cli::private_input_exists(&path) {
+        Ok(true) => {}
+        Ok(false) => return (None, None, false),
+        Err(_) => return (None, None, true),
     }
     let mut saved_state = None;
     let loaded = inventory_cli::read_consistent(&path, |data| {
         saved_state = None;
         let state: InventoryState = serde_json::from_slice(data)
             .map_err(|_| input_error("Inventory state is invalid JSON."))?;
-        let use_for_grounding = state
+        let matching_view = state
             .target
             .as_ref()
-            .is_some_and(|target| target.environment.view == repository)
-            && (state.active_pack.is_some() || state.packs.is_empty());
+            .is_some_and(|target| target.environment.view == repository);
+        let use_for_grounding =
+            matching_view && (state.active_pack.is_some() || state.packs.is_empty());
         let active_pack = if use_for_grounding {
             state.validate_with_pack_read(|| {
                 load_bound_pack(
                     &state,
                     environment::GuardPack::decode,
                     environment::GuardPack::identity,
+                    environment::GuardPack::bind_selector_review,
                 )
             })?
         } else {
@@ -1317,10 +1335,10 @@ fn load_guard_inventory(
         };
         // Keep a valid state for the outstanding-probe exemption even if the pack is unavailable.
         saved_state = Some(state);
-        active_pack.map(|pack| (use_for_grounding, pack))
+        active_pack.map(|pack| (use_for_grounding, matching_view, pack))
     });
     match loaded {
-        Ok((true, active_pack)) => {
+        Ok((true, _, active_pack)) => {
             let state = saved_state.expect("validated state stored");
             let target = &state
                 .target
@@ -1334,9 +1352,11 @@ fn load_guard_inventory(
                     pack: active_pack,
                 }),
                 None,
+                false,
             )
         }
-        Ok((false, _)) | Err(_) => (None, saved_state),
+        Ok((false, matching_view, _)) => (None, saved_state, matching_view),
+        Err(_) => (None, saved_state, true),
     }
 }
 
@@ -1344,16 +1364,16 @@ pub(crate) fn guard_check(
     query: String,
     state: Option<&Path>,
     repository: &str,
-) -> (Analysis, Option<InventoryState>) {
+) -> (Analysis, Option<InventoryState>, bool) {
     let mut request = CheckRequest {
         schema_version: 1,
         id: None,
         query,
         context: Context::default(),
     };
-    let (quick, fallback_state) = match state {
+    let (quick, fallback_state, map_unavailable) = match state {
         Some(path) => load_guard_inventory(path, repository, &mut request.context),
-        None => (None, None),
+        None => (None, None, true),
     };
     let now = discovery::timestamp();
     let evidence = quick
@@ -1362,7 +1382,7 @@ pub(crate) fn guard_check(
     let primary = quick.as_ref().and_then(|quick| quick.pack.as_ref());
     let analysis = app::check_with_prevalidated_evidence(request, primary, evidence);
     let saved_state = quick.map(|quick| quick.state).or(fallback_state);
-    (analysis, saved_state)
+    (analysis, saved_state, map_unavailable)
 }
 
 /// Bounded line reader drains oversized records before continuing to the next request.
@@ -1884,11 +1904,7 @@ fn protect_import_inputs(
         .collect();
     if legacy {
         // Match the directory and component names read by storage::legacy_data.
-        let dir = if from.join("sources.jsonl").exists() {
-            from.to_path_buf()
-        } else {
-            from.join("environment")
-        };
+        let dir = storage::import::legacy_directory(from);
         inputs.extend(
             ["sources", "fields", "provenance", "values", "annotations"]
                 .map(|name| dir.join(format!("{name}.jsonl"))),
@@ -1954,6 +1970,9 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     (Some(state), pack)
                 }
             };
+            if let Some(warning) = inventory_cli::selectors::notice(&p)? {
+                eprintln!("{}", json!(warning));
+            }
             let shapes = || derived_value_shapes(&p, state.as_ref());
             let source_matches = |row: &Value| {
                 source.as_deref().is_none_or(|q| {
@@ -2116,28 +2135,128 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
         EnvCommand::Import {
             from,
             out,
+            check,
+            repair_out,
+            unknown_properties,
+            unknown_property,
             environment,
             replace,
         } => {
-            let explicit: Option<EnvironmentId> =
-                environment.as_deref().map(json_file).transpose()?;
+            let (explicit, identity_error): (Option<EnvironmentId>, _) =
+                match environment.as_deref().map(json_file).transpose() {
+                    Ok(identity) => (identity, None),
+                    Err(error) if check => (None, Some(error)),
+                    Err(error) => return Err(error),
+                };
             let legacy = from.is_dir();
-            let p = if legacy {
-                let e=explicit.clone().ok_or_else(||input_error("Legacy import requires --environment FILE with explicit cloud/account/view."))?;
-                Pack::new(
-                    environment::normalize_identity(e)?,
-                    discovery::timestamp(),
-                    storage::legacy_data(&from)?,
-                )?
+            let preserve = unknown_properties.is_some();
+            if preserve && repair_out.is_none() && !check {
+                return Err(input_error(
+                    "--unknown-properties preserve requires --repair-out DIR or --check.",
+                ));
+            }
+            let allow_unknown = preserve || repair_out.is_some();
+            let mut input = if legacy {
+                storage::import::Input::legacy(&from)
             } else {
-                let p = storage::read_pack(&from)?;
-                if explicit.as_ref().is_some_and(|e| e != &p.environment) {
+                match storage::import::Input::native(&from) {
+                    Ok(input) => input,
+                    Err(error) if check => {
+                        output(&storage::import::Input::failure(&from, &error), true)?;
+                        return Ok(2);
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            if let Some(error) = identity_error {
+                input.pack_error(&error);
+            }
+            if check {
+                if input.require_valid(allow_unknown).is_ok()
+                    && (!legacy || explicit.is_some() || preserve)
+                {
+                    match input.pack(explicit, discovery::timestamp(), allow_unknown) {
+                        Ok(pack) if preserve => {
+                            input.pack_validated();
+                            if let Err(error) = input.copy_files(&pack, true, &unknown_property) {
+                                input.pack_error(&error);
+                            }
+                        }
+                        Ok(_) => input.pack_validated(),
+                        Err(error) => input.pack_error(&error),
+                    }
+                }
+                let report = input.report(allow_unknown);
+                let code = if report.error_count == 0 { 0 } else { 2 };
+                output(&report, true)?;
+                return Ok(code);
+            }
+            let p = input.pack(explicit, discovery::timestamp(), allow_unknown)?;
+            input.pack_validated();
+            if let Some(directory) = repair_out {
+                let destination = prospective_path(&directory).map_err(|error| {
+                    input_error(&format!("Cannot resolve repair output: {error}"))
+                })?;
+                let original = prospective_path(&from).map_err(|error| {
+                    input_error(&format!("Cannot resolve import input: {error}"))
+                })?;
+                let selected = if legacy {
+                    prospective_path(&storage::import::legacy_directory(&from)).map_err(
+                        |error| {
+                            input_error(&format!(
+                                "Cannot resolve selected legacy input directory: {error}"
+                            ))
+                        },
+                    )?
+                } else {
+                    original.clone()
+                };
+                if [original, selected]
+                    .iter()
+                    .any(|input| destination.starts_with(input) || input.starts_with(&destination))
+                {
                     return Err(input_error(
-                        "Imported snapshot conflicts with the explicit environment.",
+                        "Repair output must be a fresh directory disjoint from the input.",
                     ));
                 }
-                p
-            };
+                if let Some(descriptor) = environment
+                    .as_deref()
+                    .filter(|path| *path != Path::new("-"))
+                {
+                    let descriptor = prospective_path(descriptor).map_err(|error| {
+                        input_error(&format!("Cannot resolve environment input: {error}"))
+                    })?;
+                    if descriptor.starts_with(&destination) || destination.starts_with(&descriptor)
+                    {
+                        return Err(input_error(
+                            "Repair output must be disjoint from the environment descriptor.",
+                        ));
+                    }
+                }
+                match std::fs::symlink_metadata(&directory) {
+                    Ok(_) => return Err(input_error("Repair output must be a fresh directory.")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(input_error(&format!(
+                            "Cannot inspect repair output: {error}"
+                        )));
+                    }
+                }
+                let files = input.copy_files(&p, preserve, &unknown_property)?;
+                let error = match input.publish_copy(&directory, &files) {
+                    Ok(()) => None,
+                    Err(error) if error.code == "PACK_DURABILITY" => Some(error),
+                    Err(error) => return Err(error),
+                };
+                output(
+                    &json!({"status":if preserve {"preserved"} else {"repaired"},"directory":directory,"pack":directory.join("pack.json"),"pack_id":p.content_digest,"activated":false,"source_files_modified":false,"durability":if error.is_some() {"unconfirmed"} else {"confirmed"},"diagnostics":error,"validation":input.report(true)}),
+                    true,
+                )?;
+                return Ok(if error.is_some() { 2 } else { 0 });
+            }
+            let out = out.ok_or_else(|| {
+                input_error("Import requires --out FILE, --check, or --repair-out DIR.")
+            })?;
             protect_import_inputs(&out, &from, environment.as_deref(), legacy)?;
             let writer = storage::Writer::acquire(&out)?;
             if out.exists() && !replace {
@@ -2145,11 +2264,18 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     "Output exists. Use a new path or explicitly pass --replace.",
                 ));
             }
-            let (report, code) = import_commit_result(&out, &p.content_digest, writer.commit(&p))?;
+            let (mut report, code) =
+                import_commit_result(&out, &p.content_digest, writer.commit(&p))?;
+            let validation = input.report(false);
+            if validation.warning_count > 0 {
+                report["validation"] =
+                    serde_json::to_value(validation).expect("import report serializes");
+            }
             output(&report, true)?;
             Ok(code)
         }
         EnvCommand::Discover {
+            inventory_state,
             request,
             execute,
             mcp: mcp_mode,
@@ -2167,6 +2293,21 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             credentials_file,
             receipt,
         } => {
+            let admit = |request: &discovery::DiscoverRequest| {
+                let active = inventory_state
+                    .as_deref()
+                    .map(|path| load_active_pack(&read_inventory_state(path)?))
+                    .transpose()?
+                    .flatten();
+                if let Some(p) = &active
+                    && p.environment != request.environment
+                {
+                    return Err(input_error(
+                        "Selector review inventory belongs to a different environment.",
+                    ));
+                }
+                inventory_cli::ensure_reviewed_sources(active.as_ref(), request)
+            };
             let controls = usize::from(cancel)
                 + usize::from(resume)
                 + usize::from(dispatch.is_some())
@@ -2239,6 +2380,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         diagnostic
                     })?
                 } else if resume {
+                    admit(&mcp::resumable_request(path)?)?;
                     mcp::resume(path)?
                 } else if let Some(id) = dispatch {
                     if !mcp_mode {
@@ -2246,6 +2388,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                             "--dispatch is owned by the MCP host; native execution reserves its own attempts.",
                         ));
                     }
+                    admit(&mcp::resumable_request(path)?)?;
                     mcp::dispatch(path, &id)?
                 } else {
                     if !mcp_mode {
@@ -2282,6 +2425,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     let receipt = receipt
                         .ok_or_else(|| input_error("--mcp init requires --receipt PATH."))?;
                     let request: discovery::DiscoverRequest = json_file(&request)?;
+                    admit(&request)?;
                     mcp::init_resumable(request, &state, &pack, &receipt, mcp::Transport::Mcp)?
                 } else {
                     if pack.is_some() || receipt.is_some() {
@@ -2313,6 +2457,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         "Native resumable discovery requires --execute --state; MCP answers require --mcp.",
                     ));
                 }
+                let initializing = request.is_some();
                 let request = if let Some(request) = request {
                     let request: discovery::DiscoverRequest = json_file(&request)?;
                     let pack = pack.ok_or_else(|| {
@@ -2321,6 +2466,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     let receipt = receipt.ok_or_else(|| {
                         input_error("Native discovery initialization requires --receipt PATH.")
                     })?;
+                    admit(&request)?;
                     mcp::init_resumable(
                         request.clone(),
                         &state,
@@ -2343,6 +2489,12 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         "This discovery belongs to the MCP host; use --mcp.",
                     ));
                 }
+                if !initializing && let Some(code) = run_offline_native_state(&state, resume)? {
+                    return Ok(code);
+                }
+                if !initializing && info["in_flight"] != true {
+                    admit(&request)?;
+                }
                 install_cancel()?;
                 let credentials =
                     network::Credentials::load(credentials_file.as_deref(), &request.environment)?;
@@ -2353,6 +2505,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 if resume {
                     if info["in_flight"] == true {
                         mcp::recover_native_cleanup(&state, &mut client)?;
+                        admit(&request)?;
                     }
                     mcp::resume(&state)?;
                 }
@@ -2376,6 +2529,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 output(&discovery::initial_plan(&r)?, true)?;
                 return Ok(0);
             }
+            admit(&r)?;
             let path = pack.ok_or_else(|| input_error("--execute requires --pack PATH."))?;
             let receipt =
                 receipt.ok_or_else(|| input_error("--execute requires a new --receipt PATH."))?;
@@ -2474,6 +2628,83 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             Ok(0)
         }
     }
+}
+
+struct OfflineNativeGuard;
+
+impl network::SearchBackend for OfflineNativeGuard {
+    fn start(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Instant,
+    ) -> Result<String, Diagnostic> {
+        Err(Diagnostic::error(
+            "AUTH_MISSING",
+            "Authenticated Falcon credentials are required before starting a native search.",
+        ))
+    }
+
+    fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+        Err(Diagnostic::error(
+            "AUTH_MISSING",
+            "Authenticated Falcon credentials are required before polling a native search.",
+        ))
+    }
+
+    fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+        Err(Diagnostic::error(
+            "AUTH_MISSING",
+            "Authenticated Falcon credentials are required before stopping a native search.",
+        ))
+    }
+}
+
+/// Handle native checkpoint states where no authenticated API action is possible, so a known
+/// pending unknown-job cleanup or terminal/local-only state is reported before credential checks.
+/// Returns `Ok(None)` whenever authenticated cleanup, resume, or search execution is required.
+fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, Diagnostic> {
+    let cleanup = mcp::native_cleanup_status(state)?;
+    let status = cleanup["status"].as_str().unwrap_or("");
+    let pending_total = cleanup["cleanup_summary"]["pending_total"]
+        .as_u64()
+        .unwrap_or(0);
+    let automatic = cleanup["cleanup_summary"]["automatic_cleanup_available"]
+        .as_u64()
+        .unwrap_or(0);
+    let manual = cleanup["cleanup_summary"]["manual_settlement_required"]
+        .as_u64()
+        .unwrap_or(0);
+
+    if resume && manual > 0 && automatic == 0 {
+        let guidance = cleanup["next_action"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or(
+                "Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, correlate and stop the exact provider job outside CQLmatic if it started, and attach bound provider evidence with --settle-native FILE.",
+            );
+        return Err(Diagnostic::error(
+            "DISCOVERY_CLEANUP_PENDING",
+            format!(
+                "The pending native attempt has no saved job ID; automatic API cleanup or retry is unsafe and no authenticated action can run. {guidance}"
+            ),
+        ));
+    }
+
+    let offline_step_only = (!resume && (pending_total > 0 || status == "paused"))
+        || matches!(status, "activated" | "activating" | "activation-blocked")
+        || (status == "failed" && pending_total == 0);
+    if !offline_step_only {
+        return Ok(None);
+    }
+
+    let mut guard = OfflineNativeGuard;
+    let result = mcp::run_native(state, &mut guard)?;
+    let code = result.exit_code();
+    output(&result, false)?;
+    Ok(Some(code))
 }
 
 fn install_cancel() -> Result<(), Diagnostic> {
@@ -2675,6 +2906,7 @@ mod tests {
         let pack = dir.join("pack.json");
         let receipt = dir.join("receipt.json");
         let first = env(EnvCommand::Discover {
+            inventory_state: None,
             request: Some(request),
             execute: false,
             mcp: true,
@@ -2698,6 +2930,7 @@ mod tests {
         assert!(!pack.exists());
         assert!(!receipt.exists());
         let pending = env(EnvCommand::Discover {
+            inventory_state: None,
             request: None,
             execute: false,
             mcp: true,

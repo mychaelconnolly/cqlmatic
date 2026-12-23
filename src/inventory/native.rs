@@ -2,6 +2,8 @@
 //! becomes a resumable, inventory-owned relay checkpoint.
 use super::*;
 use crate::discovery::{DiscoverReport, DiscoveryDepth};
+mod adoption;
+pub use adoption::{NativeAdoption, NativeFieldAdoption};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -90,12 +92,12 @@ impl NativeRun {
             .map(environment::source)
             .collect::<Result<Vec<_>, _>>()?;
         let mut field_keys = BTreeMap::new();
-        for raw in &active.data.fields {
-            let field = environment::field(raw)?;
-            if let Some(measurement) = environment::field_measurement(active, &field) {
-                field_keys.insert((field.source_id.clone(), name(&field)), measurement);
+        for (identity, field) in field_coverage::canonical_field_winners(active) {
+            if let Some(measurement) = field.measurement {
+                field_keys.insert(identity, measurement);
             }
         }
+        let measured_fields = field_coverage::canonical_field_winners(fresh);
         if !report_skipped_all(report) {
             for raw in &fresh.data.sources {
                 let measured = environment::source(raw)?;
@@ -141,17 +143,13 @@ impl NativeRun {
                 }
                 let source_matched = active_key == key;
                 let mut fields = BTreeSet::new();
-                for raw in fresh
-                    .data
-                    .fields
+                for ((_, field_name), field) in measured_fields
                     .iter()
-                    .filter(|v| v["source_id"] == measured.id)
+                    .filter(|((source_id, _), _)| source_id == &measured.id)
                 {
-                    let field = environment::field(raw)?;
-                    let Some(proof) = environment::field_measurement(fresh, &field) else {
+                    let Some(proof) = field.measurement else {
                         continue;
                     };
-                    let field_name = name(&field);
                     if field_keys
                         .get(&(candidate.id.clone(), field_name.clone()))
                         .is_some_and(|actual| {
@@ -160,7 +158,7 @@ impl NativeRun {
                                 && actual.rate == proof.rate
                         })
                     {
-                        fields.insert(field_name);
+                        fields.insert(field_name.clone());
                     }
                 }
                 // Explicit population lists can accompany a real fieldset. Only a run
@@ -247,14 +245,6 @@ fn source_skipped_in_report(
                 || skipped_candidate_id(&d.message)
                     .is_some_and(|id| id == measured_id || id == scope_id || id == candidate_id))
     })
-}
-
-fn name(field: &environment::LegacyField) -> String {
-    if field.is_tag == Some(true) && !field.path.starts_with('#') {
-        format!("#{}", field.path)
-    } else {
-        field.path.clone()
-    }
 }
 
 impl InventoryState {

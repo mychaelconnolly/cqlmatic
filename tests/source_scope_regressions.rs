@@ -170,7 +170,17 @@ fn repo_inventory_keeps_comma_bearing_types_as_exact_selectors() {
     let mut data = data();
     data.sources[0]["selectors"]["type"] = json!("KindA,KindB");
     data.sources[0]["selectors"]["sourcetype"] = json!("synthetic:inventory");
-    let pack = pack(data);
+    let mut pack = pack(data);
+    let before = check("#repo=scope_example | aid=*", &pack);
+    assert_eq!(before.outcome, Outcome::NeedsContext);
+    assert!(
+        before
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SELECTOR_REVIEW")
+    );
+    let literal = cqlmatic::environment::source(&pack.data.sources[0]).unwrap();
+    pack.bind_selector_review([cqlmatic::environment::selector_identity(&literal)].into());
     assert_ready(&check("#repo=scope_example | aid=*", &pack));
     assert_ready(&check(
         "#repo=scope_example | #type=\"KindA,KindB\" | aid=*",
@@ -1023,6 +1033,27 @@ fn measured_array_paths_require_a_current_positive_in_the_same_namespace() {
                 "{path} {condition}: {result:?}"
             );
         }
+    }
+}
+
+#[test]
+fn explicit_false_overrides_contradictory_array_type_even_before_merge() {
+    for is_array in [true, false] {
+        let mut data = population_data();
+        let mut array = measured_array_field("items[]");
+        array["data_type"] = json!("array");
+        array["is_array"] = json!(is_array);
+        data.fields.push(array);
+        let result = check("#repo=scope_example | split(items)", &pack(data));
+        assert_eq!(
+            result.outcome,
+            if is_array {
+                Outcome::Ready
+            } else {
+                Outcome::NeedsContext
+            },
+            "{result:?}"
+        );
     }
 }
 

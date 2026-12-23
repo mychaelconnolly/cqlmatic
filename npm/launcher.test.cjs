@@ -23,12 +23,12 @@ function fixture(t, body = 'process.exit(0);') {
   const packagePath = path.join(root, 'package.json');
   const executable = `#!${process.execPath}\n${body}\n`;
   const manifest = {
-    version: '0.1.19',
+    version: '0.1.20',
     binaries: { [tuple]: { sha256: createHash('sha256').update(executable).digest('hex') } },
   };
   fs.writeFileSync(launcher, launcherSource);
   fs.writeFileSync(binary, executable, { mode: 0o755 });
-  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.1.19' }));
+  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.1.20' }));
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
   return { root, launcher, binary, manifestPath, packagePath, manifest };
 }
@@ -82,13 +82,13 @@ test('rejects missing, malformed and mismatched version metadata', { skip: !supp
     ['malformed package', (f) => fs.writeFileSync(f.packagePath, '{'), /Invalid.*JSON/],
     ['missing version', (f) => fs.writeFileSync(f.packagePath, '{}'), /versions/],
     ['wrong package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.2.0"}'), /versions/],
-    ['previous package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.1.18"}'), /versions/],
+    ['previous package version', (f) => fs.writeFileSync(f.packagePath, '{"version":"0.1.19"}'), /versions/],
     ['wrong manifest version', (f) => {
       f.manifest.version = '0.2.0';
       fs.writeFileSync(f.manifestPath, JSON.stringify(f.manifest));
     }, /versions/],
     ['previous manifest version', (f) => {
-      f.manifest.version = '0.1.18';
+      f.manifest.version = '0.1.19';
       fs.writeFileSync(f.manifestPath, JSON.stringify(f.manifest));
     }, /versions/],
   ]) {
@@ -211,5 +211,27 @@ setInterval(() => {}, 1000);
       assert.equal(stdout, 'ready\ncleaned\n');
       assert.equal(stderr, '');
     });
+  }
+});
+
+test('checked-in package and native manifest align on 0.1.20 and fail closed without bundled binaries', () => {
+  const repoRoot = path.resolve(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'native-manifest.json'), 'utf8'));
+  assert.equal(pkg.version, '0.1.20');
+  assert.equal(manifest.version, '0.1.20');
+  assert.deepEqual(Object.keys(manifest.binaries || {}).sort(), ['darwin-arm64', 'linux-x64']);
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'cqlmatic.cjs'), '--version'], {
+    encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  if (!supported) {
+    assert.match(result.stderr, /Unsupported platform/);
+  } else if (typeof manifest.binaries?.[tuple]?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifest.binaries[tuple].sha256)) {
+    assert.match(result.stderr, /Invalid bundled executable digest/);
+  } else {
+    assert.match(result.stderr, /ENOENT/);
   }
 });

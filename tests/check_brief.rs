@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     capability::{CapabilityRun, CaseId},
     contracts::{Cloud, EnvironmentId, Scope},
@@ -37,15 +40,12 @@ impl Temp {
 
     fn binary(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        command
-            .env_clear()
-            .envs(std::env::vars_os().filter(|(key, _)| {
-                matches!(
-                    key.to_str(),
-                    Some("PATH" | "HOME" | "SystemRoot" | "SYSTEMROOT")
-                )
-            }));
-        command
+        command.env_clear().envs(
+            std::env::vars_os().filter(|(key, _)| {
+                matches!(key.to_str(), Some("PATH" | "SystemRoot" | "SYSTEMROOT"))
+            }),
+        );
+        cli_support::isolate(&mut command, &self.0)
             .env("LOCALAPPDATA", self.0.join("data"))
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
@@ -363,12 +363,30 @@ fn check_brief_collapses_repeated_wide_record_kinds_omits_tenant_and_preserves_p
     assert_eq!(brief["validation"], normal["validation"]);
     assert_eq!(brief["brief"], true);
 
-    // Default JSON stays intact with full record-kind lists and CQL_QUICK_TARGET (tenant present).
+    // The full list belongs in the grounding evidence, with a bounded diagnostic.
+    let basis = normal["grounding"]["basis"].as_object().unwrap();
+    let lists: Vec<_> = basis
+        .iter()
+        .filter(|(key, _)| key.ends_with(":@record-kind"))
+        .map(|(_, value)| value.as_str().unwrap())
+        .collect();
+    assert_eq!(lists.len(), 1, "{basis:?}");
+    for dataset in wide_datasets("aws.cloudtrail.service", 320) {
+        assert!(lists[0].contains(&dataset), "missing {dataset}");
+    }
+    let notices: Vec<_> = normal["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "CQL_RECORD_KIND_NOTICE")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    let notice = notices[0]["message"].as_str().unwrap();
     assert!(
-        normal_bytes.len() > 20_000,
-        "normal len={}",
-        normal_bytes.len()
+        notice.contains("+315 more") && notice.contains("env inspect"),
+        "{notice}"
     );
+    assert!(!notice.contains("aws.cloudtrail.service.319"));
     let normal_text = String::from_utf8(normal_bytes).unwrap();
     assert!(normal_text.contains(SYNTHETIC_TENANT));
     assert!(

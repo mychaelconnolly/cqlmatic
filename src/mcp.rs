@@ -1714,6 +1714,7 @@ fn inspect_checkpoint_bytes(
                         | "0.1.16"
                         | "0.1.17"
                         | "0.1.18"
+                        | "0.1.19"
                 )
         }
         3 => matches!(
@@ -1731,21 +1732,25 @@ fn inspect_checkpoint_bytes(
                 | "0.1.16"
                 | "0.1.17"
                 | "0.1.18"
+                | "0.1.19"
         ),
         _ => false,
     };
     // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
     // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, and
-    // 0.1.17, 0.1.18 and this build the current one.
+    // 0.1.17 through 0.1.19 and this build the current one.
     let plan_producer = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => {
             state.producer_version == producer
-                || matches!(state.producer_version.as_str(), "0.1.17" | "0.1.18")
+                || matches!(
+                    state.producer_version.as_str(),
+                    "0.1.17" | "0.1.18" | "0.1.19"
+                )
         }
         PREVIOUS_DISCOVERY_ALGORITHM => state.producer_version == PREVIOUS_PRODUCER,
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => state.producer_version == SEPARATE_VOLUME_PRODUCER,
         SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
-        // 0.1.14 through 0.1.18 never wrote the earlier plan; this build's own history may
+        // 0.1.14 through 0.1.19 never wrote the earlier plan; this build's own history may
         // carry it.
         _ => {
             state.producer_version == producer
@@ -1756,6 +1761,7 @@ fn inspect_checkpoint_bytes(
                         | PREVIOUS_PRODUCER
                         | "0.1.17"
                         | "0.1.18"
+                        | "0.1.19"
                 )
         }
     };
@@ -3078,11 +3084,11 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// The plan a release wrote: the current plan for 0.1.17 and 0.1.18, the previous plan for 0.1.16,
+    /// The plan a release wrote: the current plan for 0.1.17 through 0.1.19, the previous plan for 0.1.16,
     /// the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the earlier plan before it.
     fn released_plan(producer: &str) -> &'static str {
         match producer {
-            "0.1.17" | "0.1.18" => DISCOVERY_ALGORITHM,
+            "0.1.17" | "0.1.18" | "0.1.19" => DISCOVERY_ALGORITHM,
             PREVIOUS_PRODUCER => PREVIOUS_DISCOVERY_ALGORITHM,
             SEPARATE_VOLUME_PRODUCER => SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
             SAMPLELESS_PRODUCER => SAMPLELESS_DISCOVERY_ALGORITHM,
@@ -3346,6 +3352,7 @@ mod recovery_tests {
             ("0.1.16", "0.1.17"),
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
+            ("0.1.19", "0.1.20"),
         ] {
             for resumable in [false, true] {
                 let run = ready_kind(false, resumable);
@@ -3386,7 +3393,7 @@ mod recovery_tests {
 
         let outcomes = [
             "0.1.7", "0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14", "0.1.15",
-            "0.1.16", "0.1.17", "0.1.18",
+            "0.1.16", "0.1.17", "0.1.18", "0.1.19",
         ]
         .map(|producer| {
             released(&mut state, producer);
@@ -3414,6 +3421,7 @@ mod recovery_tests {
                 ("0.1.16", Err("MCP_STATE_TAMPERED".into())),
                 ("0.1.17", Err("MCP_STATE_TAMPERED".into())),
                 ("0.1.18", Err("MCP_STATE_TAMPERED".into())),
+                ("0.1.19", Err("MCP_STATE_TAMPERED".into())),
             ]
         );
     }
@@ -3521,6 +3529,7 @@ mod recovery_tests {
             (PREVIOUS_PRODUCER, "0.1.17"),
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
+            ("0.1.19", "0.1.20"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -3596,7 +3605,7 @@ mod recovery_tests {
                 json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
             fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
         };
-        // 0.1.17, 0.1.18 and the reading build share the current plan. Earlier releases retain
+        // 0.1.17 through 0.1.19 and the reading build share the current plan. Earlier releases retain
         // their own plan bindings.
         for (producer, plan, reader, admitted) in [
             ("0.1.16", DISCOVERY_ALGORITHM, "0.1.16", true),
@@ -3606,7 +3615,17 @@ mod recovery_tests {
             ("0.1.17", DISCOVERY_ALGORITHM, "0.1.19", true),
             ("0.1.18", DISCOVERY_ALGORITHM, "0.1.19", true),
             ("0.1.19", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.18", false),
+            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.20", true),
+            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.19", false),
+            ("0.1.19", EARLIER_DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.19", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.19", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.20", false),
+            (
+                "0.1.19",
+                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
+                "0.1.20",
+                false,
+            ),
             ("0.1.18", EARLIER_DISCOVERY_ALGORITHM, "0.1.19", false),
             ("0.1.18", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.19", false),
             ("0.1.18", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.19", false),
@@ -3693,6 +3712,12 @@ mod recovery_tests {
                 (result, _) => panic!("{producer} {plan} {reader}: {:?}", result.err()),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V0119_BINARY to the unmodified release executable"]
+    fn genuine_version_0119_ended_attempts_are_readable_by_a_later_producer() {
+        assert_genuine_ended_attempt_history("CQLMATIC_V0119_BINARY", "0.1.19", "0.1.20");
     }
 
     #[test]

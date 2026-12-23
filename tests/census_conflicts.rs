@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     census_conflicts::{
         self, CENSUS_NO_CHANGE, MergePlan, NO_CHANGE_STATUS, SOURCE_CONFLICT_SKIPPED,
@@ -1332,5 +1335,195 @@ fn legacy_mcp_all_skipped_no_change_and_corrupt_pack_refusal() {
         assert_eq!(err.code, "MCP_ACTIVATION_CONFLICT");
         assert_eq!(fs::read(&pack_path).unwrap(), corrupt_bytes);
         assert!(!receipt.exists());
+    }
+}
+
+#[test]
+fn native_all_skipped_and_mixed_activation_cleanup_status_and_cli_reopen() {
+    let old = make_pack(
+        OLD_CREATED,
+        PackData {
+            sources: vec![
+                make_source(
+                    "env:repo:restricted",
+                    json!({"repo": "alpha", "type": "auth_log", "event_family": "login"}),
+                    "observed-only",
+                    "prov:old:restricted",
+                    "2025-12-01T00:00:00Z/2025-12-01T01:00:00Z",
+                ),
+                make_source(
+                    "env:repo:peer",
+                    json!({"repo": "beta", "type": "net_log"}),
+                    "observed-only",
+                    "prov:old:peer",
+                    "2025-12-01T00:00:00Z/2025-12-01T01:00:00Z",
+                ),
+            ],
+            provenance: vec![
+                provenance(
+                    "prov:old:restricted",
+                    Some("2025-12-01T00:00:00Z/2025-12-01T01:00:00Z"),
+                ),
+                provenance(
+                    "prov:old:peer",
+                    Some("2025-12-01T00:00:00Z/2025-12-01T01:00:00Z"),
+                ),
+            ],
+            ..PackData::default()
+        },
+    );
+
+    // 1. All-skipped native census: predecessor unchanged, cleanup-status reports all-skipped
+    // no-change disposition rather than pack activation, and CLI reopen matches.
+    {
+        let dir = TempDir::new("native-all-skipped-status");
+        let state = dir.path("state.json");
+        let pack_path = dir.path("pack.json");
+        let receipt = dir.path("receipt.json");
+        let before = write_pack(&pack_path, &old);
+        mcp::init_resumable(
+            census_request(true),
+            &state,
+            &pack_path,
+            &receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = MockCensusBackend::new(
+            vec![json!({"#repo": "alpha", "#type": "auth_log", "events": "5"})],
+            vec![("alpha", 5)],
+        );
+        let completed = mcp::run_native(&state, &mut backend).unwrap();
+        assert_eq!(completed.status, NO_CHANGE_STATUS);
+        assert!(!completed.active_pack_updated);
+        assert_eq!(fs::read(&pack_path).unwrap(), before);
+
+        let lib_status = mcp::native_cleanup_status(&state).unwrap();
+        let cli_out = cli_support::command_in(&dir.0)
+            .args(["env", "discover", "--execute", "--state"])
+            .arg(&state)
+            .arg("--cleanup-status")
+            .output()
+            .unwrap();
+        assert_eq!(cli_out.status.code(), Some(0), "{cli_out:?}");
+        assert!(cli_out.stderr.is_empty());
+        let cli_status: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+        assert_eq!(cli_status["status"], "activated");
+        assert_eq!(cli_status["completion_outcome"], "all-skipped-no-change");
+        assert_eq!(cli_status["active_pack_updated"], false);
+        assert_eq!(
+            cli_status["completion_outcome"],
+            lib_status["completion_outcome"]
+        );
+        assert_eq!(
+            cli_status["active_pack_updated"],
+            lib_status["active_pack_updated"]
+        );
+        assert_eq!(cli_status["next_action"], lib_status["next_action"]);
+        let next = cli_status["next_action"].as_str().unwrap();
+        assert!(next.contains("no active pack change"), "{next}");
+        assert!(
+            next.contains("predecessor pack was left unchanged"),
+            "{next}"
+        );
+        assert!(!next.contains("activated its output pack"), "{next}");
+        assert!(!next.contains("import-native-scout"), "{next}");
+        assert!(!next.contains("--resume"), "{next}");
+
+        // CLI reopen (with and without --resume, without credentials) matches no-change and
+        // leaves predecessor pack bytes intact.
+        for extra in [&[][..], &["--resume"][..]] {
+            let reopen_out = cli_support::command_in(&dir.0)
+                .args(["env", "discover", "--execute", "--state"])
+                .arg(&state)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(
+                reopen_out.status.code(),
+                Some(0),
+                "{extra:?}: {reopen_out:?}"
+            );
+            assert!(reopen_out.stderr.is_empty());
+            let reopen: Value = serde_json::from_slice(&reopen_out.stdout).unwrap();
+            assert_eq!(reopen["status"], NO_CHANGE_STATUS);
+            assert_eq!(reopen["active_pack_updated"], false);
+            assert_eq!(reopen["probes"], json!([]));
+            assert_eq!(reopen["diagnostics"][0]["code"], SOURCE_CONFLICT_SKIPPED);
+            assert_eq!(reopen["diagnostics"][1]["code"], CENSUS_NO_CHANGE);
+        }
+        assert_eq!(fs::read(&pack_path).unwrap(), before);
+        let after_reopen = mcp::native_cleanup_status(&state).unwrap();
+        assert_eq!(after_reopen["completion_outcome"], "all-skipped-no-change");
+        assert_eq!(after_reopen["active_pack_updated"], false);
+
+        // Earlier-producer (0.1.19) all-skipped checkpoint stays read-only, reports
+        // all-skipped-no-change / active_pack_updated=false, and never recommends --resume.
+        let mut old_skipped: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        old_skipped["producer_version"] = json!("0.1.19");
+        let old_state = dir.path("old-all-skipped.json");
+        fs::write(&old_state, serde_json::to_vec(&old_skipped).unwrap()).unwrap();
+        let old_status = mcp::native_cleanup_status(&old_state).unwrap();
+        assert_eq!(old_status["resumable_by_this_build"], false);
+        assert_eq!(old_status["status"], "activated");
+        assert_eq!(old_status["completion_outcome"], "all-skipped-no-change");
+        assert_eq!(old_status["active_pack_updated"], false);
+        let old_next = old_status["next_action"].as_str().unwrap();
+        assert!(old_next.contains("0.1.19"), "{old_next}");
+        assert!(old_next.contains("read-only"), "{old_next}");
+        assert!(old_next.contains("no active pack change"), "{old_next}");
+        assert!(
+            !old_next.contains("activated its output pack"),
+            "{old_next}"
+        );
+        assert!(!old_next.contains("--resume"), "{old_next}");
+    }
+
+    // 2. Mixed activation: pack actually updated, cleanup-status reports pack-activated.
+    {
+        let dir = TempDir::new("native-mixed-status");
+        let state = dir.path("state.json");
+        let pack_path = dir.path("pack.json");
+        let receipt = dir.path("receipt.json");
+        let before = write_pack(&pack_path, &old);
+        mcp::init_resumable(
+            census_request(true),
+            &state,
+            &pack_path,
+            &receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = MockCensusBackend::new(
+            vec![
+                json!({"#repo": "alpha", "#type": "auth_log", "events": "5"}),
+                json!({"#repo": "beta", "#type": "net_log", "events": "7"}),
+            ],
+            vec![("alpha", 5), ("beta", 7)],
+        );
+        let completed = mcp::run_native(&state, &mut backend).unwrap();
+        assert_eq!(completed.status, "complete");
+        assert!(completed.active_pack_updated);
+        assert_ne!(fs::read(&pack_path).unwrap(), before);
+
+        let status = mcp::native_cleanup_status(&state).unwrap();
+        assert_eq!(status["status"], "activated");
+        assert_eq!(status["completion_outcome"], "pack-activated");
+        assert_eq!(status["active_pack_updated"], true);
+        let next = status["next_action"].as_str().unwrap();
+        assert!(next.contains("activated its output pack"), "{next}");
+        assert!(!next.contains("--resume"), "{next}");
+
+        let reopen_out = cli_support::command_in(&dir.0)
+            .args(["env", "discover", "--execute", "--state"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert_eq!(reopen_out.status.code(), Some(0), "{reopen_out:?}");
+        assert!(reopen_out.stderr.is_empty());
+        let reopen: Value = serde_json::from_slice(&reopen_out.stdout).unwrap();
+        assert_eq!(reopen["status"], "complete");
+        assert_eq!(reopen["active_pack_updated"], true);
+        assert_eq!(reopen["diagnostics"][0]["code"], SOURCE_CONFLICT_SKIPPED);
     }
 }

@@ -2314,8 +2314,10 @@ fn check_source_coverage(scope: &SourceCoverage, pack: &Pack, result: &mut Asses
         .filter_map(|value| environment::source(value).ok())
         .filter(|source| {
             source.selectors.as_ref().is_some_and(|selectors| {
-                repo.as_ref()
-                    .is_none_or(|repo| selectors.repo.as_ref() == Some(repo))
+                app::has_repo_or_type(selectors)
+                    && repo
+                        .as_ref()
+                        .is_none_or(|repo| selectors.repo.as_ref() == Some(repo))
                     && type_
                         .as_ref()
                         .is_none_or(|type_| selectors.type_.as_ref() == Some(type_))

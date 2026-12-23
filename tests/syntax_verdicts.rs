@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{app, contracts::*};
 
 fn assert_check_warnings(test: &str, cases: &[(&str, &[&str])]) {
@@ -5,9 +8,7 @@ fn assert_check_warnings(test: &str, cases: &[(&str, &[&str])]) {
     std::fs::create_dir_all(&data).unwrap();
     let mut failures = Vec::new();
     for (query, expected) in cases {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
-            .env("LOCALAPPDATA", &data)
-            .env("XDG_DATA_HOME", &data)
+        let output = cli_support::command_in(&data)
             .args(["check", query, "--json", "--fail-on-warning"])
             .output()
             .unwrap();

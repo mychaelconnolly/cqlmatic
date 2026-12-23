@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     environment::{Pack, PackData},
     inventory::InventoryState,
@@ -7,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -88,7 +91,7 @@ impl Inventory {
     fn run(&self, action: Value, projection: &[&str]) -> Output {
         let binary = std::env::var_os("CQLMATIC_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_cqlmatic").into());
-        Command::new(binary)
+        cli_support::binary_in(binary, &self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")

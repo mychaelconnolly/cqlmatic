@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -36,15 +39,12 @@ impl Temp {
 
     fn binary(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        command
-            .env_clear()
-            .envs(std::env::vars_os().filter(|(key, _)| {
-                matches!(
-                    key.to_str(),
-                    Some("PATH" | "HOME" | "SystemRoot" | "SYSTEMROOT")
-                )
-            }));
-        command
+        command.env_clear().envs(
+            std::env::vars_os().filter(|(key, _)| {
+                matches!(key.to_str(), Some("PATH" | "SystemRoot" | "SYSTEMROOT"))
+            }),
+        );
+        cli_support::isolate(&mut command, &self.0)
             .env("LOCALAPPDATA", self.0.join("data"))
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
@@ -282,19 +282,10 @@ fn both_modes_reuse_default_and_explicit_active_packs_for_generate_and_check() {
                     );
                 }
             }
-            if mode == DiscoveryMode::Full {
-                assert_eq!(fs::read(&path).unwrap(), before);
-            } else {
-                let saved: InventoryState =
-                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                assert!(
-                    saved
-                        .unverified_leads
-                        .iter()
-                        .any(|lead| lead.field == "user")
-                );
-            }
-            let saved: InventoryState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            // Reusing a mapped field in either mode must leave the inventory unchanged.
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let saved: InventoryState = serde_json::from_slice(&before).unwrap();
+            assert!(saved.unverified_leads.is_empty());
             assert!(saved.pending_inventory.is_empty());
         }
     }

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -38,17 +41,7 @@ impl Inventory {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            command.env(key, &self.0);
-        }
-        command
+        cli_support::command_in(&self.0)
     }
 
     fn request(&self, action: Value) -> Command {
@@ -638,7 +631,7 @@ fn merge_rewrites_preexisting_parents_even_without_a_collision() {
 }
 
 #[test]
-fn a_retained_source_is_matched_once_when_fresh_records_lack_a_repo_and_type() {
+fn unscoped_sources_with_different_ids_must_not_absorb_each_others_evidence() {
     let old = pack(CREATED, vec![record(RECORD, json!({}))]);
     let fresh = pack(
         LATER,
@@ -647,10 +640,21 @@ fn a_retained_source_is_matched_once_when_fresh_records_lack_a_repo_and_type() {
             record("env:repo:separate", json!({})),
         ],
     );
-    let merged = environment::merge(&old, &fresh).unwrap();
-    assert_eq!(merged.data.sources.len(), 2);
+    let err = environment::merge(&old, &fresh).unwrap_err();
+    assert_eq!(err.code, "PACK_INTEGRITY");
+    assert!(err.message.contains("Distinct unscoped sources"));
+    let separate = pack(
+        LATER,
+        vec![
+            record("env:repo:fresh", Value::Null),
+            record("env:repo:separate", Value::Null),
+        ],
+    );
+    let merged = environment::merge(&old, &separate).unwrap();
+    assert_eq!(merged.data.sources.len(), 3);
     assert_eq!(merged.data.sources[0]["id"], RECORD);
-    assert_eq!(merged.data.sources[1]["id"], "env:repo:separate");
+    assert_eq!(merged.data.sources[1]["id"], "env:repo:fresh");
+    assert_eq!(merged.data.sources[2]["id"], "env:repo:separate");
 }
 
 #[test]
@@ -773,7 +777,7 @@ fn legacy_history_status_keeps_retained_equal_sourcetype_label() {
     fs::write(&state, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
 
     for flags in [&["--json"][..], &["--json", "--summary"][..]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::isolated_command()
             .arg("status")
             .args(flags)
             .arg("--state")
@@ -788,7 +792,7 @@ fn legacy_history_status_keeps_retained_equal_sourcetype_label() {
             "{flags:?}: {report}"
         );
     }
-    let text = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let text = cli_support::isolated_command()
         .args(["status", "--state"])
         .arg(&state)
         .output()
@@ -799,7 +803,7 @@ fn legacy_history_status_keeps_retained_equal_sourcetype_label() {
         stdout.contains("retained sourcetype=\"example\" (discovery-compatible)"),
         "{stdout}"
     );
-    let brief = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let brief = cli_support::isolated_command()
         .args(["status", "--json", "--brief", "--state"])
         .arg(&state)
         .output()

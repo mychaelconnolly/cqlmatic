@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -40,15 +43,13 @@ impl Drop for Temp {
 }
 
 fn isolated<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
-    command
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME")
-        .env_remove("COPILOT_HOME")
+    cli_support::isolate(command, home)
         .env_remove("CQLMATIC_STATE")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
         .env("LOCALAPPDATA", home.join("data"))
+        .env("APPDATA", home.join("appdata"))
 }
 
 fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1033,4 +1034,1128 @@ fn rejects_unrecognized_logs_invalid_clients_and_warns_on_pass_through_scope() {
                 .contains("does not run the PreToolUse guard")),
         "{pt_status}"
     );
+}
+
+fn check_guard_raw(
+    home: &Path,
+    client: &str,
+    state: &Path,
+    json: bool,
+) -> (Option<i32>, String, String) {
+    let mut cmd = cqlmatic(home);
+    cmd.args(["env", "capture", "--client", client, "--server", SERVER])
+        .args(["--check", "--state"])
+        .arg(state);
+    if json {
+        cmd.arg("--json");
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+        String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+    )
+}
+
+fn legacy_unbuffered_wrapper(direct: &str) -> String {
+    if cfg!(windows) {
+        let escaped = direct.replace('\'', "''");
+        format!("try {{ Invoke-Expression '{escaped}' 2>$null }} catch {{}}; exit 0")
+    } else {
+        let escaped = direct.replace('\'', "'\\''");
+        format!("/bin/sh -c '{escaped}' 2>/dev/null; exit 0")
+    }
+}
+
+fn bare_guard_command(client: &str, exe: &Path, state: &Path) -> String {
+    let server = if client == "codex" {
+        SERVER.replace('-', "_")
+    } else {
+        SERVER.to_owned()
+    };
+    let exe_str = exe.to_str().unwrap();
+    let state_str = state.to_str().unwrap();
+    if cfg!(windows) {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        format!(
+            "& {} env capture --client {client} --server {} --state {}",
+            q(exe_str),
+            q(&server),
+            q(state_str)
+        )
+    } else {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        format!(
+            "{} env capture --client {client} --server {} --state {}",
+            q(exe_str),
+            q(&server),
+            q(state_str)
+        )
+    }
+}
+
+#[test]
+fn check_rejects_bad_timeout_shell_failure_policy_duplicates_and_malformed_settings() {
+    let expected_version = env!("CARGO_PKG_VERSION");
+    for client in ["claude-code", "codex"] {
+        let dir = Temp::new(&format!("check-config-{client}"));
+        let state = dir.state();
+        let file = settings_file(&dir.0, client);
+
+        run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        let base: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+
+        // Valid baseline passes with exact version metadata.
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{client}: {line} {stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        let ok: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ok["healthy"], true, "{ok}");
+        assert_eq!(ok["guard"], "ok", "{ok}");
+        assert_eq!(ok["needs_upgrade"], false, "{ok}");
+        assert_eq!(ok["installed_version"], expected_version, "{ok}");
+        assert_eq!(ok["expected_version"], expected_version, "{ok}");
+
+        // Valid user overrides pass --check cleanly.
+        let mut custom = base.clone();
+        custom["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(12);
+        custom["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!(false);
+        custom["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"] = json!("checking");
+        if !cfg!(windows) && client == "claude-code" {
+            custom["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!("bash");
+        }
+        fs::write(&file, serde_json::to_vec_pretty(&custom).unwrap()).unwrap();
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{client} valid overrides: {line} {stderr}");
+        let ok: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ok["healthy"], true, "{ok}");
+        assert_eq!(ok["timeout_seconds"], 5, "{ok}");
+
+        // Bad timeout, shell, failure policy, async, type, bare/legacy wrapper, and duplicates.
+        let bare = bare_guard_command(client, Path::new(env!("CARGO_BIN_EXE_cqlmatic")), &state);
+        let legacy_wrap = legacy_unbuffered_wrapper(&bare);
+        type SettingsMutator = Box<dyn Fn(&mut Value)>;
+        let mut cases: Vec<(&str, SettingsMutator)> = vec![
+            (
+                "timeout=0",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(0);
+                }),
+            ),
+            (
+                "timeout=-5",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(-5);
+                }),
+            ),
+            (
+                "timeout=string",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!("5");
+                }),
+            ),
+            (
+                "timeout=null",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = Value::Null;
+                }),
+            ),
+            (
+                "timeout=huge",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(9999);
+                }),
+            ),
+            (
+                "timeout=missing",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("timeout");
+                }),
+            ),
+            (
+                "shell=bogus",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!("bogus-shell");
+                }),
+            ),
+            (
+                "shell=number",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!(123);
+                }),
+            ),
+            (
+                "async=non-bool",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!("false");
+                }),
+            ),
+            (
+                "type=prompt",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["type"] = json!("prompt");
+                }),
+            ),
+            (
+                "type=missing",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("type");
+                }),
+            ),
+            (
+                "bare-command",
+                Box::new(move |s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = json!(bare.clone());
+                }),
+            ),
+            (
+                "legacy-unbuffered-wrapper",
+                Box::new(move |s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = json!(legacy_wrap.clone());
+                }),
+            ),
+            (
+                "duplicate-entries",
+                Box::new(|s| {
+                    let dup = s["hooks"]["PreToolUse"][0].clone();
+                    s["hooks"]["PreToolUse"].as_array_mut().unwrap().push(dup);
+                }),
+            ),
+            (
+                "duplicate-handlers-in-entry",
+                Box::new(|s| {
+                    let dup = s["hooks"]["PreToolUse"][0]["hooks"][0].clone();
+                    s["hooks"]["PreToolUse"][0]["hooks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(dup);
+                }),
+            ),
+            (
+                "valid-plus-wrong-matcher-duplicate",
+                Box::new(|s| {
+                    let mut dup = s["hooks"]["PreToolUse"][0].clone();
+                    dup["matcher"] = json!("mcp__other__.*");
+                    s["hooks"]["PreToolUse"].as_array_mut().unwrap().push(dup);
+                }),
+            ),
+        ];
+
+        if client == "claude-code" {
+            cases.push((
+                "claude-onFailure=missing",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("onFailure");
+                }),
+            ));
+            cases.push((
+                "claude-onFailure=block",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] = json!("block");
+                }),
+            ));
+            cases.push((
+                "claude-shell=wrong-platform",
+                Box::new(|s| {
+                    if cfg!(windows) {
+                        s["hooks"]["PreToolUse"][0]["hooks"][0]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("shell");
+                    } else {
+                        s["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!("powershell");
+                    }
+                }),
+            ));
+        } else {
+            cases.push((
+                "codex-shell=bash",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!("bash");
+                }),
+            ));
+            cases.push((
+                "codex-shell=powershell",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["shell"] = json!("powershell");
+                }),
+            ));
+            cases.push((
+                "codex-onFailure=block",
+                Box::new(|s| {
+                    s["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] = json!("block");
+                }),
+            ));
+        }
+
+        for (label, mutate) in cases {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            fs::write(&file, serde_json::to_vec_pretty(&mutated).unwrap()).unwrap();
+            let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+            assert_eq!(code, Some(1), "{client} {label}: {line} {stderr}");
+            assert!(stderr.is_empty(), "{stderr}");
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["healthy"], false, "{client} {label}: {answer}");
+            assert_eq!(answer["guard"], "unusable", "{client} {label}: {answer}");
+            assert_eq!(answer["needs_upgrade"], true, "{client} {label}: {answer}");
+            assert_eq!(answer["client"], client, "{client} {label}: {answer}");
+
+            let (hcode, hline, _) = check_guard_raw(&dir.0, client, &state, false);
+            assert_eq!(hcode, Some(1), "{client} {label}: {hline}");
+            assert!(
+                hline.starts_with("failed: ") && hline.contains(client),
+                "{client} {label}: {hline}"
+            );
+        }
+
+        // Malformed settings files must report unreadable-settings and be untouched by --install.
+        for (label, raw) in [
+            ("invalid-json", b"{".as_slice()),
+            ("bom-prefix", b"\xEF\xBB\xBF{\"hooks\":{}}".as_slice()),
+            ("duplicate-keys", br#"{"hooks":{},"hooks":{}}"#.as_slice()),
+            (
+                "non-object-entry",
+                br#"{"hooks":{"PreToolUse":["bad"]}}"#.as_slice(),
+            ),
+            (
+                "non-array-entry-hooks",
+                br#"{"hooks":{"PreToolUse":[{"matcher":"x","hooks":{}}]}}"#.as_slice(),
+            ),
+        ] {
+            fs::write(&file, raw).unwrap();
+            let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+            assert_eq!(code, Some(1), "{client} {label}: {line}");
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["healthy"], false, "{client} {label}: {answer}");
+            assert_eq!(
+                answer["guard"], "unreadable-settings",
+                "{client} {label}: {answer}"
+            );
+            if matches!(label, "invalid-json" | "bom-prefix" | "duplicate-keys") {
+                let install_out = run_json(
+                    cqlmatic(&dir.0)
+                        .args(["env", "capture", "--client", client, "--server", SERVER])
+                        .args(["--install", "--state"])
+                        .arg(&state),
+                );
+                assert_eq!(install_out["installed"], false, "{client} {label}");
+                assert_eq!(fs::read(&file).unwrap(), raw, "{client} {label}");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(dir.0.join("missing-target.json"), &file).unwrap();
+            let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+            assert_eq!(code, Some(1), "{client} broken symlink: {line}");
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["guard"], "unreadable-settings", "{answer}");
+        }
+    }
+}
+
+#[test]
+fn upgrade_backfills_managed_fields_deduplicates_and_is_idempotent_for_both_clients() {
+    for client in ["claude-code", "codex"] {
+        let dir = Temp::new(&format!("upgrade-backfill-{client}"));
+        let state = dir.state();
+        let file = settings_file(&dir.0, client);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let bare = bare_guard_command(client, Path::new(env!("CARGO_BIN_EXE_cqlmatic")), &state);
+        let legacy_wrap = legacy_unbuffered_wrapper(&bare);
+        let server = if client == "codex" {
+            SERVER.replace('-', "_")
+        } else {
+            SERVER.to_owned()
+        };
+        let guard_matcher = format!("mcp__{server}__.*");
+        let capture_matcher = "mcp__.+__(falcon_search_ngsiem|execute_tool)$";
+
+        // Seed degraded settings with unrelated settings/hooks, legacy wrapper, missing/bad
+        // managed fields, extra user note, and duplicate owned guard handlers.
+        let degraded = json!({
+            "theme": "synthetic",
+            "nested": {"keep": [1, 2]},
+            "hooks": {
+                "PostToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-post"}]},
+                    {"matcher": capture_matcher, "hooks": [{
+                        "command": legacy_wrap,
+                        "shell": "bogus-shell",
+                        "note": "keep-capture-note"
+                    }]}
+                ],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-pre"}]},
+                    {"matcher": guard_matcher, "hooks": [
+                        {
+                            "command": legacy_wrap,
+                            "async": true,
+                            "shell": "bogus-shell",
+                            "onFailure": "block",
+                            "note": "keep-guard-note"
+                        },
+                        {
+                            "type": "command",
+                            "command": legacy_wrap,
+                            "timeout": 0
+                        }
+                    ]},
+                    {"matcher": guard_matcher, "hooks": [{
+                        "type": "command",
+                        "command": legacy_wrap,
+                        "timeout": 5
+                    }]}
+                ]
+            }
+        });
+        fs::write(&file, serde_json::to_vec_pretty(&degraded).unwrap()).unwrap();
+
+        // Unhealthy before upgrade.
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{client}: {line}");
+        let pre: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(pre["healthy"], false, "{pre}");
+        assert_eq!(pre["guard"], "unusable", "{pre}");
+
+        // Upgrade #1 backfills managed fields, removes bad fields/duplicates, keeps unrelated data.
+        let upgraded = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(upgraded["installed"], true, "{upgraded}");
+        assert_eq!(upgraded["changed"], true, "{upgraded}");
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "synthetic");
+        assert_eq!(saved["nested"], json!({"keep": [1, 2]}));
+
+        let pre_entries = saved["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_entries.len(), 2, "{saved}");
+        assert_eq!(pre_entries[0]["hooks"][0]["command"], "echo keep-pre");
+        let guard_handlers = pre_entries[1]["hooks"].as_array().unwrap();
+        assert_eq!(guard_handlers.len(), 1, "{saved}");
+        let guard_h = &guard_handlers[0];
+        assert_eq!(guard_h["type"], "command", "{guard_h}");
+        assert_eq!(guard_h["command"], upgraded["command"], "{guard_h}");
+        assert_eq!(guard_h["timeout"], 5, "{guard_h}");
+        assert!(guard_h.get("async").is_none(), "{guard_h}");
+        assert_eq!(guard_h["note"], "keep-guard-note", "{guard_h}");
+        if client == "claude-code" {
+            assert_eq!(guard_h["onFailure"], "continue", "{guard_h}");
+        } else {
+            assert!(guard_h.get("onFailure").is_none(), "{guard_h}");
+        }
+        if cfg!(windows) && client == "claude-code" {
+            assert_eq!(guard_h["shell"], "powershell", "{guard_h}");
+        } else {
+            assert!(guard_h.get("shell").is_none(), "{guard_h}");
+        }
+
+        let post_entries = saved["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post_entries.len(), 2, "{saved}");
+        assert_eq!(post_entries[0]["hooks"][0]["command"], "echo keep-post");
+        let cap_h = &post_entries[1]["hooks"][0];
+        assert_eq!(cap_h["type"], "command", "{cap_h}");
+        assert_eq!(cap_h["async"], true, "{cap_h}");
+        assert_eq!(cap_h["note"], "keep-capture-note", "{cap_h}");
+
+        // Healthy after upgrade #1.
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{client}: {line}");
+        let healthy: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(healthy["healthy"], true, "{healthy}");
+        assert_eq!(healthy["guard"], "ok", "{healthy}");
+
+        // Upgrade #2 is idempotent and writes zero byte changes.
+        let bytes_after_first = fs::read(&file).unwrap();
+        let repeat = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(repeat["installed"], true, "{repeat}");
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(fs::read(&file).unwrap(), bytes_after_first);
+
+        // Valid user overrides survive a repair upgrade (e.g. custom timeout=11 and Unix bash shell).
+        let mut override_settings = saved.clone();
+        override_settings["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = json!(11);
+        if client == "claude-code" {
+            override_settings["hooks"]["PreToolUse"][1]["hooks"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("onFailure");
+            if !cfg!(windows) {
+                override_settings["hooks"]["PreToolUse"][1]["hooks"][0]["shell"] = json!("bash");
+            }
+        } else {
+            override_settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"] =
+                json!(legacy_wrap.clone());
+        }
+        fs::write(
+            &file,
+            serde_json::to_vec_pretty(&override_settings).unwrap(),
+        )
+        .unwrap();
+        let repaired = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(repaired["changed"], true, "{repaired}");
+        let after_repair: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let repaired_h = &after_repair["hooks"]["PreToolUse"][1]["hooks"][0];
+        assert_eq!(repaired_h["timeout"], 11, "{repaired_h}");
+        if client == "claude-code" {
+            assert_eq!(repaired_h["onFailure"], "continue", "{repaired_h}");
+            if !cfg!(windows) {
+                assert_eq!(repaired_h["shell"], "bash", "{repaired_h}");
+            }
+        }
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{client} after override repair: {line}");
+
+        // A guard entry whose matcher key was dropped is backfilled cleanly without duplicating.
+        let mut no_matcher = after_repair.clone();
+        no_matcher["hooks"]["PreToolUse"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("matcher");
+        fs::write(&file, serde_json::to_vec_pretty(&no_matcher).unwrap()).unwrap();
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{client} missing matcher: {line}");
+        let missing_m: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(missing_m["guard"], "wrong-matcher", "{missing_m}");
+        let fixed_matcher = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(fixed_matcher["changed"], true, "{fixed_matcher}");
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(0), "{client} after matcher repair: {line}");
+
+        // Repair a duplicate under the wrong matcher without touching other hooks.
+        let mut duplicate: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let entries = duplicate["hooks"]["PreToolUse"].as_array_mut().unwrap();
+        let mut extra = entries[1].clone();
+        extra["matcher"] = json!("mcp__old_spelling__.*");
+        entries.push(extra);
+        fs::write(&file, duplicate.to_string()).unwrap();
+        assert_eq!(check_guard_raw(&dir.0, client, &state, true).0, Some(1));
+        let fixed = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(fixed["changed"], true, "{fixed}");
+        assert_eq!(check_guard_raw(&dir.0, client, &state, true).0, Some(0));
+
+        // Uninstall removes owned hooks cleanly and preserves unrelated settings and hooks.
+        let removed = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", SERVER])
+                .args(["--install", "--hooks", "none", "--state"])
+                .arg(&state),
+        );
+        assert_eq!(
+            removed["hooks"],
+            json!({"capture": "removed", "guard": "removed"})
+        );
+        let final_settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(final_settings["theme"], "synthetic");
+        assert_eq!(final_settings["nested"], json!({"keep": [1, 2]}));
+        assert_eq!(
+            final_settings["hooks"]["PreToolUse"],
+            json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-pre"}]}])
+        );
+        assert_eq!(
+            final_settings["hooks"]["PostToolUse"],
+            json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-post"}]}])
+        );
+        let (code, line, _) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!(code, Some(1), "{client} after uninstall: {line}");
+        let gone: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(gone["guard"], "not-installed", "{gone}");
+    }
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_flags_old_and_unverifiable_guards_and_identifies_outdated_client_across_two_clients() {
+    let expected_version = env!("CARGO_PKG_VERSION");
+    let real_bin = env!("CARGO_BIN_EXE_cqlmatic").replace('\'', "'\\''");
+
+    for (outdated_client, current_client) in [("claude-code", "codex"), ("codex", "claude-code")] {
+        let dir = Temp::new(&format!("two-clients-{outdated_client}"));
+        let state = dir.state();
+        let old_exe = dir.0.join("old-bin/cqlmatic");
+        write_exec_script(
+            &old_exe,
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo 'cqlmatic 0.1.19'; exit 0; fi\nexec '{real_bin}' \"$@\""
+            ),
+        );
+
+        // Install outdated_client pointing at 0.1.19, and current_client pointing at current build.
+        run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    outdated_client,
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--program",
+                ])
+                .arg(format!("'{}'", old_exe.to_str().unwrap()))
+                .arg("--state")
+                .arg(&state),
+        );
+        run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    current_client,
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        let current_settings_before = fs::read(settings_file(&dir.0, current_client)).unwrap();
+
+        // Outdated client is flagged unhealthy with its client name and version mismatch.
+        let (code, line, stderr) = check_guard_raw(&dir.0, outdated_client, &state, true);
+        assert_eq!(code, Some(1), "{outdated_client}: {line} {stderr}");
+        let old_report: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(old_report["healthy"], false, "{old_report}");
+        assert_eq!(old_report["guard"], "outdated", "{old_report}");
+        assert_eq!(old_report["client"], outdated_client, "{old_report}");
+        assert_eq!(old_report["installed_version"], "0.1.19", "{old_report}");
+        assert_eq!(
+            old_report["expected_version"], expected_version,
+            "{old_report}"
+        );
+        assert_eq!(old_report["needs_upgrade"], true, "{old_report}");
+        let (hcode, hline, _) = check_guard_raw(&dir.0, outdated_client, &state, false);
+        assert_eq!(hcode, Some(1), "{hline}");
+        assert!(
+            hline.contains(outdated_client)
+                && hline.contains("0.1.19")
+                && hline.contains(&format!("--client {outdated_client}")),
+            "{hline}"
+        );
+
+        // Current client remains healthy.
+        let (code, line, _) = check_guard_raw(&dir.0, current_client, &state, true);
+        assert_eq!(code, Some(0), "{current_client}: {line}");
+        let cur_report: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(cur_report["healthy"], true, "{cur_report}");
+        assert_eq!(cur_report["guard"], "ok", "{cur_report}");
+        assert_eq!(cur_report["client"], current_client, "{cur_report}");
+        assert_eq!(
+            cur_report["installed_version"], expected_version,
+            "{cur_report}"
+        );
+
+        // Upgrading the outdated client fixes it without touching the other client's settings.
+        let upgraded = run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    outdated_client,
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        assert_eq!(upgraded["installed"], true);
+        assert_eq!(upgraded["changed"], true);
+        assert_eq!(
+            fs::read(settings_file(&dir.0, current_client)).unwrap(),
+            current_settings_before
+        );
+        let (code, line, _) = check_guard_raw(&dir.0, outdated_client, &state, true);
+        assert_eq!(code, Some(0), "{outdated_client} after upgrade: {line}");
+        let repeat = run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    outdated_client,
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        assert_eq!(repeat["changed"], false);
+    }
+
+    // Unverifiable version (stub that denies CQL_SORT_HEAD but fails --version, and mismatched newer version).
+    let dir = Temp::new("unverifiable-version");
+    let state = dir.state();
+    for (name, version_body, expected_installed) in [
+        (
+            "slow",
+            "sleep 4; echo 'cqlmatic 0.0.1'; exit 0",
+            Value::Null,
+        ),
+        ("stub", "echo 'not-cqlmatic'; exit 1", Value::Null),
+        ("newer", "echo 'cqlmatic 9.9.9'; exit 0", json!("9.9.9")),
+    ] {
+        let delay = if name == "slow" { "sleep 2" } else { ":" };
+        let exe = dir.0.join(name).join("cqlmatic");
+        write_exec_script(
+            &exe,
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then {version_body}; fi\n{delay}\nexec '{real_bin}' \"$@\""
+            ),
+        );
+        let file = settings_file(&dir.0, "claude-code");
+        let _ = fs::remove_file(&file);
+        run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    "claude-code",
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--program",
+                ])
+                .arg(format!("'{}'", exe.to_str().unwrap()))
+                .arg("--state")
+                .arg(&state),
+        );
+        let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
+        assert_eq!(code, Some(1), "{name}: {line}");
+        let report: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(report["healthy"], false, "{name}: {report}");
+        if name == "slow" {
+            assert_eq!(report["guard"], "timeout", "{report}");
+            assert_eq!(report["needs_upgrade"], false);
+            continue;
+        }
+        assert_eq!(report["guard"], "unverifiable", "{name}: {report}");
+        if name == "newer" {
+            assert_eq!(report["needs_upgrade"], false);
+            let (_, human, _) = check_guard_raw(&dir.0, "claude-code", &state, false);
+            assert!(!human.contains("--install"), "{human}");
+        }
+        assert_eq!(
+            report["installed_version"], expected_installed,
+            "{name}: {report}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
+    let dir = Temp::new("custom-launchers");
+    let special = dir.0.join("dir's space");
+    fs::create_dir_all(&special).unwrap();
+    let state = special.join("state.json");
+    let exe = special.join("cqlmatic");
+    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &exe).unwrap();
+
+    // 1. Supported `env KEY=VAL` launcher with special path.
+    let env_prog = format!(
+        "env SYNTH_MODE=1 '{}'",
+        exe.to_str().unwrap().replace('\'', "'\\''")
+    );
+    run_json(
+        cqlmatic(&dir.0)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "claude-code",
+                "--server",
+                SERVER,
+                "--install",
+                "--program",
+                &env_prog,
+                "--state",
+            ])
+            .arg(&state),
+    );
+    let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
+    assert_eq!(code, Some(0), "env launcher: {line}");
+    let checked: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(checked["healthy"], true, "{checked}");
+    assert_eq!(checked["guard"], "ok", "{checked}");
+    assert_eq!(checked["invocation"], "wrapped", "{checked}");
+
+    // 2. Supported literal double-quoted path with spaces.
+    let space_dir = dir.0.join("plain space");
+    fs::create_dir_all(&space_dir).unwrap();
+    let space_exe = space_dir.join("cqlmatic");
+    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &space_exe).unwrap();
+    let dq_prog = format!("\"{}\"", space_exe.to_str().unwrap());
+    fs::remove_file(settings_file(&dir.0, "codex")).ok();
+    run_json(
+        cqlmatic(&dir.0)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "codex",
+                "--server",
+                SERVER,
+                "--install",
+                "--program",
+                &dq_prog,
+                "--state",
+            ])
+            .arg(&state),
+    );
+    let (code, line, _) = check_guard_raw(&dir.0, "codex", &state, true);
+    assert_eq!(code, Some(0), "double-quoted launcher: {line}");
+    let checked: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(checked["healthy"], true, "{checked}");
+    assert_eq!(checked["guard"], "ok", "{checked}");
+
+    // 3. Supported `node .../cqlmatic.cjs` launcher when node is installed.
+    let node_ok = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if node_ok {
+        let shim = dir.0.join("npm-shim/cqlmatic.cjs");
+        fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        let target_json = serde_json::to_string(exe.to_str().unwrap()).unwrap();
+        fs::write(
+            &shim,
+            format!(
+                "const {{ spawnSync }} = require('node:child_process');\nconst r = spawnSync({target_json}, process.argv.slice(2), {{ stdio: 'inherit' }});\nprocess.exit(r.status ?? 1);\n"
+            ),
+        )
+        .unwrap();
+        let node_prog = format!("node '{}'", shim.to_str().unwrap().replace('\'', "'\\''"));
+        fs::remove_file(settings_file(&dir.0, "codex")).ok();
+        run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    "codex",
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--program",
+                    &node_prog,
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        let (code, line, _) = check_guard_raw(&dir.0, "codex", &state, true);
+        assert_eq!(code, Some(0), "node cqlmatic.cjs launcher: {line}");
+        let checked: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(checked["healthy"], true, "{checked}");
+        assert_eq!(checked["guard"], "ok", "{checked}");
+        assert_eq!(checked["invocation"], "wrapped", "{checked}");
+    }
+
+    // 4. Supported guard_observer.py launcher (current and outdated inner binary).
+    let python_ok = Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if python_ok {
+        let observer = Path::new(env!("CARGO_MANIFEST_DIR")).join("integrations/guard_observer.py");
+        let log = dir.0.join("observer-events.jsonl");
+        let init = Command::new("python3")
+            .arg(&observer)
+            .args(["--init"])
+            .arg(&log)
+            .arg("claude-code")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        let log_before = fs::read(&log).unwrap();
+
+        let obs_prog = format!(
+            "python3 '{}' '{}' '{}'",
+            observer.to_str().unwrap().replace('\'', "'\\''"),
+            log.to_str().unwrap().replace('\'', "'\\''"),
+            exe.to_str().unwrap().replace('\'', "'\\''"),
+        );
+        fs::remove_file(settings_file(&dir.0, "claude-code")).unwrap();
+        run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    "claude-code",
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--program",
+                    &obs_prog,
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
+        assert_eq!(code, Some(0), "observer launcher: {line}");
+        let checked: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(checked["healthy"], true, "{checked}");
+        assert_eq!(checked["guard"], "ok", "{checked}");
+        assert_eq!(checked["invocation"], "wrapped", "{checked}");
+        assert_eq!(
+            fs::read(&log).unwrap(),
+            log_before,
+            "health check must not pollute observer log"
+        );
+
+        // Plain --install without --program must preserve the observer entry as manual.
+        let preserved = run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    "claude-code",
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        assert_eq!(preserved["hooks"]["guard"], "manual", "{preserved}");
+
+        // Observer wrapping an outdated 0.1.19 binary must be flagged outdated.
+        let old_exe = dir.0.join("obs-old/cqlmatic");
+        let real_bin = env!("CARGO_BIN_EXE_cqlmatic").replace('\'', "'\\''");
+        write_exec_script(
+            &old_exe,
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo 'cqlmatic 0.1.19'; exit 0; fi\nexec '{real_bin}' \"$@\""
+            ),
+        );
+        let old_obs_prog = format!(
+            "python3 '{}' '{}' '{}'",
+            observer.to_str().unwrap().replace('\'', "'\\''"),
+            log.to_str().unwrap().replace('\'', "'\\''"),
+            old_exe.to_str().unwrap().replace('\'', "'\\''"),
+        );
+        // Upgrading via --program with the same observer script/log updates in place cleanly.
+        let swapped = run_json(
+            cqlmatic(&dir.0)
+                .args([
+                    "env",
+                    "capture",
+                    "--client",
+                    "claude-code",
+                    "--server",
+                    SERVER,
+                    "--install",
+                    "--program",
+                    &old_obs_prog,
+                    "--state",
+                ])
+                .arg(&state),
+        );
+        assert_eq!(swapped["installed"], true, "{swapped}");
+        assert_eq!(swapped["changed"], true, "{swapped}");
+        let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
+        assert_eq!(code, Some(1), "old observer launcher: {line}");
+        let old_checked: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(old_checked["healthy"], false, "{old_checked}");
+        assert_eq!(old_checked["guard"], "outdated", "{old_checked}");
+        assert_eq!(old_checked["installed_version"], "0.1.19", "{old_checked}");
+    }
+
+    // 4. Unrecognized custom wrapper must report unverifiable and NEVER execute.
+    let sentinel = dir.0.join("must-not-run");
+    let custom_wrapper = dir.0.join("custom-wrapper");
+    write_exec_script(
+        &custom_wrapper,
+        &format!("touch '{}'\necho '{{}}'", sentinel.display()),
+    );
+    fs::remove_file(settings_file(&dir.0, "codex")).unwrap();
+    run_json(
+        cqlmatic(&dir.0)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "codex",
+                "--server",
+                SERVER,
+                "--install",
+                "--program",
+            ])
+            .arg(format!("'{}'", custom_wrapper.to_str().unwrap()))
+            .arg("--state")
+            .arg(&state),
+    );
+    let (code, line, _) = check_guard_raw(&dir.0, "codex", &state, true);
+    assert_eq!(code, Some(1), "custom wrapper: {line}");
+    let checked: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(checked["healthy"], false, "{checked}");
+    assert_eq!(checked["guard"], "unverifiable", "{checked}");
+    assert!(
+        !sentinel.exists(),
+        "--check must never execute an unrecognized custom launcher"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure() {
+    let dir = Temp::new("timeout-and-silence");
+    let state = dir.state();
+    let grandchild_pid_file = dir.0.join("grandchild.pid");
+    let stalling_exe = dir.0.join("stall/cqlmatic");
+    write_exec_script(
+        &stalling_exe,
+        &format!(
+            "sleep 30 &\necho $! > '{}'\nwait",
+            grandchild_pid_file.display()
+        ),
+    );
+
+    run_json(
+        cqlmatic(&dir.0)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "claude-code",
+                "--server",
+                SERVER,
+                "--install",
+                "--hooks",
+                "guard",
+                "--program",
+            ])
+            .arg(format!("'{}'", stalling_exe.to_str().unwrap()))
+            .arg("--state")
+            .arg(&state),
+    );
+    let file = settings_file(&dir.0, "claude-code");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(1);
+    fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+
+    let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
+    assert_eq!(code, Some(1), "{line}");
+    let checked: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(checked["healthy"], false, "{checked}");
+    assert_eq!(checked["guard"], "timeout", "{checked}");
+
+    // Wait briefly for kernel reap and verify no orphan grandchild survives.
+    let pid = fs::read_to_string(&grandchild_pid_file).unwrap();
+    let dead = (0..50).any(|_| {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap()
+            .stdout;
+        let trimmed = out.trim_ascii();
+        let gone = trimmed.is_empty() || trimmed.starts_with(b"Z");
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        gone
+    });
+    assert!(
+        dead,
+        "grandchild pid {} outlived --check timeout",
+        pid.trim()
+    );
+
+    // Both direct and wrapped shell wrappers discard failure stdout and stay silent on generic failure,
+    // including for unrelated tools that share the same hook command.
+    let crashing = dir.0.join("crash/cqlmatic");
+    write_exec_script(&crashing, "echo 'PARTIAL_FAILURE_OUTPUT'\nexit 101");
+    let direct_install = run_json(
+        cqlmatic(&dir.0)
+            .args([
+                "env",
+                "capture",
+                "--client",
+                "codex",
+                "--server",
+                SERVER,
+                "--install",
+                "--dry-run",
+                "--program",
+            ])
+            .arg(format!("'{}'", crashing.to_str().unwrap()))
+            .arg("--state")
+            .arg(&state),
+    );
+    let wrapped_cmd = direct_install["command"].as_str().unwrap();
+    let unrelated_payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo hi"}
+    })
+    .to_string();
+    let pre_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": format!("mcp__{SERVER}__list_repositories"),
+        "tool_input": {}
+    })
+    .to_string();
+    for payload in [&unrelated_payload, &pre_payload] {
+        for out in run_in_shells(wrapped_cmd, payload.as_bytes(), &dir.0) {
+            assert!(
+                out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+                "{out:?}"
+            );
+        }
+    }
 }

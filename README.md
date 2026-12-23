@@ -28,17 +28,17 @@ CrowdStrike’s [November 2, 2026 hackathon winners announcement](https://www.cr
 
 **Try CQLmatic and share feedback.** Use sanitized examples to describe gaps in setup, discovery, or query writing.
 
-Version `0.1.19` guides you through setup and discovery. You can see which CrowdStrike connections are ready, choose what to check and save an optional API key on your device. See the [release notes](https://docs.cqlmatic.dev/release-notes/) for upgrade details.
+Version `0.1.20` guides you through setup and discovery. You can see which CrowdStrike connections are ready, choose what to check and save an optional API key on your device. See the [release notes](https://docs.cqlmatic.dev/release-notes/) for upgrade details.
 
-**[Try v0.1.19](#try-v0119)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Benchmarks](docs/BENCHMARKS.md) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
+**[Try v0.1.20](#try-v0120)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Benchmarks](docs/BENCHMARKS.md) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
 
 **Quick start with an agent**
 
-If npm still shows an older version, [install v0.1.19 from GitHub](docs/SETUP.md#install-from-github).
+If npm still shows an older version, [install v0.1.20 from GitHub](docs/SETUP.md#install-from-github).
 
 Ask your agent to [install CQLmatic](https://docs.cqlmatic.dev/setup/#install-with-an-agent). On macOS Apple silicon and Linux x86_64, run `npx cqlmatic@latest skill install --client CLIENT` outside a CQLmatic source checkout. Use [your client name](docs/SETUP.md#install-the-agent-skill). Start a new agent session or reload skills.
 
-On **Windows x86_64**, verify and extract the [Windows ZIP](#try-v0119) and use `cqlmatic.exe` directly. The `npx` launcher installs no global command.
+On **Windows x86_64**, verify and extract the [Windows ZIP](#try-v0120) and use `cqlmatic.exe` directly. The `npx` launcher installs no global command.
 
 **Connect to CrowdStrike's MCP server** (optional)
 
@@ -94,7 +94,7 @@ Use the [tester feedback form](https://github.com/mychaelconnolly/cqlmatic/issue
 
 ## Technical details
 
-### Try v0.1.19
+### Try v0.1.20
 
 Use the latest security patch on a supported Node.js release line: **22.x at 22.23.4 or later, 24.x at 24.22.1 or later, or 26.x at 26.12.1 or later**. These minimums include the [Node2Shell fix in Node.js's October security release](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases). End-of-life lines are excluded.
 
@@ -103,44 +103,44 @@ Run these commands from outside the CQLmatic source checkout. Inside that checko
 Replace `CLIENT` with [your client name](docs/SETUP.md#install-the-agent-skill). These two commands are enough for offline use.
 
 ```sh
-npx cqlmatic@0.1.19 --version
-npx cqlmatic@0.1.19 skill install --client CLIENT
+npx cqlmatic@0.1.20 --version
+npx cqlmatic@0.1.20 skill install --client CLIENT
 ```
 
 Start a new agent session or reload skills. To connect to CrowdStrike's MCP server and build a map, ask your agent or run these commands one at a time.
 
 ```sh
-npx cqlmatic@0.1.19 setup
-npx cqlmatic@0.1.19 env inventory
-npx cqlmatic@0.1.19 status
+npx cqlmatic@0.1.20 setup
+npx cqlmatic@0.1.20 env inventory
+npx cqlmatic@0.1.20 status
 ```
 
-The npm package bundles the native CLI for **macOS Apple silicon and Linux x86_64**. It installs no global command and uses no install-time scripts or additional binary downloads. npm may ask before caching the package. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`; Windows x86_64 uses the prebuilt ZIP below; other architectures use source builds. In the guides, replace the `cqlmatic` shorthand with `npx cqlmatic@0.1.19` when using this launcher. For strict stderr framing or supervised cancellation, use the native executable directly; see [input and output rules](USAGE.md#input-and-output-rules).
+The npm package bundles the native CLI for **macOS Apple silicon and Linux x86_64**. It installs no global command and uses no install-time scripts or additional binary downloads. npm may ask before caching the package. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`; Windows x86_64 uses the prebuilt ZIP below; other architectures use source builds. In the guides, replace the `cqlmatic` shorthand with `npx cqlmatic@0.1.20` when using this launcher. For strict stderr framing or supervised cancellation, use the native executable directly; see [input and output rules](USAGE.md#input-and-output-rules).
 
-For the companion workflow, use an AI assistant that can run CQLmatic, access protected local files, and use an authorized CrowdStrike MCP connection. A web chat with only a remote MCP connection cannot run this binary. Version `0.1.19` provides native setup adapters for **Codex, VS Code Local, Claude Code, and GitHub Copilot CLI/app/VS Code Copilot**; other capable agents have a tracked guided path. `copilot` on Windows and `gh copilot` launch the same Copilot CLI. See [the setup guide](docs/SETUP.md#native-hosts-and-effective-configuration) for each host's effective configuration and OAuth identity checks.
+For the companion workflow, use an AI assistant that can run CQLmatic, access protected local files, and use an authorized CrowdStrike MCP connection. A web chat with only a remote MCP connection cannot run this binary. Version `0.1.20` provides native setup adapters for **Codex, VS Code Local, Claude Code, and GitHub Copilot CLI/app/VS Code Copilot**; other capable agents have a tracked guided path. `copilot` on Windows and `gh copilot` launch the same Copilot CLI. See [the setup guide](docs/SETUP.md#native-hosts-and-effective-configuration) for each host's effective configuration and OAuth identity checks.
 
 Your Falcon account needs MCP and data permissions for each authorized search. See [setup](docs/SETUP.md) for roles, OAuth consent and allowlisting, and [Full and Quick discovery](docs/INVENTORY.md#full-and-quick-discovery) for coverage and cost.
 
 **Optional hooks for Claude Code and Codex** need a permanent installation. Close the client before [installing hooks](docs/SETUP.md#check-each-search-before-it-runs). The default includes capture and a pre-search guard that can block queries. Use `--hooks capture` for capture alone.
 
-For **Windows x86_64**, use the prebuilt `cqlmatic-v0.1.19-windows-x86_64.zip` from [Release v0.1.19](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.19). It contains `cqlmatic.exe`; Rust and C++ build tools are not required.
+For **Windows x86_64**, use the prebuilt `cqlmatic-v0.1.20-windows-x86_64.zip` from [Release v0.1.20](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.20). It contains `cqlmatic.exe`; Rust and C++ build tools are not required.
 
 1. Download the ZIP and `SHA256SUMS` into the same folder. In PowerShell, change to that folder and compute the ZIP's hash:
 
    ```powershell
-   Get-FileHash .\cqlmatic-v0.1.19-windows-x86_64.zip -Algorithm SHA256
+   Get-FileHash .\cqlmatic-v0.1.20-windows-x86_64.zip -Algorithm SHA256
    ```
 
 2. Compare the hash with the ZIP's entry in `SHA256SUMS`. Continue only if they match. Extract into a new folder under your user profile:
 
    ```powershell
-   Expand-Archive .\cqlmatic-v0.1.19-windows-x86_64.zip -DestinationPath "$env:LOCALAPPDATA\Programs\CQLmatic\v0.1.19"
+   Expand-Archive .\cqlmatic-v0.1.20-windows-x86_64.zip -DestinationPath "$env:LOCALAPPDATA\Programs\CQLmatic\v0.1.20"
    ```
 
 3. Check the executable and install the skill.
 
    ```powershell
-   $Cqlmatic = "$env:LOCALAPPDATA\Programs\CQLmatic\v0.1.19\cqlmatic-v0.1.19\cqlmatic.exe"
+   $Cqlmatic = "$env:LOCALAPPDATA\Programs\CQLmatic\v0.1.20\cqlmatic-v0.1.20\cqlmatic.exe"
    & $Cqlmatic --version
    & $Cqlmatic skill install --client CLIENT
    ```
@@ -183,7 +183,7 @@ After a field pack is active, **capabilities (optional)** in `env inventory` off
 
 ### Write with the saved map
 
-Generation, checking, and saved-result assessment reuse the confirmed local inventory's active pack in both Full and Quick modes. See [hosted search outcomes](docs/MCP-COMPANION.md#how-to-tell-whether-a-hosted-search-finished) for completion, error settlement and positive controls for zero results. Replace `cqlmatic` below with `npx cqlmatic@0.1.19` (outside a source checkout) or your executable path (`cqlmatic.exe` on Windows, `./target/release/cqlmatic` from source), and use `status` to inspect the active map's target, path, and remaining gaps:
+Generation, checking, and saved-result assessment reuse the confirmed local inventory's active pack in both Full and Quick modes. See [hosted search outcomes](docs/MCP-COMPANION.md#how-to-tell-whether-a-hosted-search-finished) for completion, error settlement and positive controls for zero results. Replace `cqlmatic` below with `npx cqlmatic@0.1.20` (outside a source checkout) or your executable path (`cqlmatic.exe` on Windows, `./target/release/cqlmatic` from source), and use `status` to inspect the active map's target, path, and remaining gaps:
 
 ```sh
 cqlmatic generate --request examples/generate.request.json --json

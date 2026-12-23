@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery::{
@@ -320,17 +323,7 @@ impl TempDir {
     }
 
     fn cmd(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            command.env(key, &self.0);
-        }
-        command
+        cli_support::command_in(&self.0)
     }
 
     fn write_state(&self, state: &InventoryState) {
@@ -1178,6 +1171,324 @@ fn duplicate_tag_records_in_one_pack_count_once_independently_of_order() {
     assert_eq!(counts.listed_only, 1);
     assert_eq!(counts.unmeasured, 1);
     assert_drilldown_matches_counts(&status.sources[0].fields, counts);
+}
+
+#[test]
+fn residual_blockers_distinguish_dated_quiet_sources_and_bind_shadowed_aliases() {
+    let src = default_source();
+    let sid = discovery::source_id(&src);
+    let win = window(START, NOW);
+    let at = "2026-01-02T00:05:00Z";
+    let source = json!({"id":sid,"kind":"repo","name":"synthetic_type","inventory_status":"observed-only",
+        "selectors":{"repo":"synthetic_repo","type":"synthetic_type"},
+        "evidence":{"observed":false,"observation_window":win},"provenance_ids":["prov:p"]});
+    let positive = observed_field(
+        &sid,
+        "env:field:positive",
+        "items",
+        Some(true),
+        true,
+        Some(0.5),
+        Some(&win),
+        "prov:p",
+        None,
+    );
+    let negative = observed_field(
+        &sid,
+        "env:field:negative",
+        "#items",
+        Some(true),
+        false,
+        None,
+        None,
+        "prov:p",
+        None,
+    );
+    let provenance = vec![prov(
+        "prov:p",
+        "ngsiem-api",
+        "observed-only",
+        at,
+        Some(&win),
+    )];
+    let quiet = make_pack(
+        at,
+        vec![source.clone()],
+        vec![positive.clone()],
+        provenance.clone(),
+    );
+    let evidence = cqlmatic::inventory::ResidualEvidence::new(&quiet)
+        .fields(&src, &["#items".into()], START, DAY3)
+        .unwrap();
+    assert!(
+        evidence[0].blocker.is_none(),
+        "a dated quiet source can advance without starting after pack creation"
+    );
+    let mut stale = source.clone();
+    stale["inventory_status"] = json!("stale");
+    let stale_pack = make_pack(at, vec![stale], vec![positive.clone()], provenance.clone());
+    assert_eq!(
+        cqlmatic::inventory::ResidualEvidence::new(&stale_pack)
+            .fields(&src, &["#items".into()], START, DAY3)
+            .unwrap()[0]
+            .blocker
+            .as_deref(),
+        Some("source-boundary")
+    );
+    let mut bindings = Vec::new();
+    for fields in [
+        vec![positive.clone(), negative.clone()],
+        vec![negative, positive],
+    ] {
+        let pack = make_pack(at, vec![source.clone()], fields, provenance.clone());
+        let evidence = cqlmatic::inventory::ResidualEvidence::new(&pack)
+            .fields(&src, &["#items".into()], START, DAY3)
+            .unwrap();
+        assert_eq!(evidence[0].blocker.as_deref(), Some("field-boundary"));
+        bindings.push(evidence[0].retained_sha256.clone());
+    }
+    assert_eq!(bindings[0], bindings[1]);
+    assert_ne!(bindings[0], evidence[0].retained_sha256);
+}
+
+#[test]
+fn tied_contradictory_canonical_fields_stay_unmeasured_in_both_orders() {
+    let src = default_source();
+    let sid = discovery::source_id(&src);
+    let win = window(START, NOW);
+    let positive = observed_field(
+        &sid,
+        "env:field:positive",
+        "items",
+        Some(true),
+        true,
+        Some(0.5),
+        Some(&win),
+        "prov:p",
+        None,
+    );
+    let zero = observed_field(
+        &sid,
+        "env:field:zero",
+        "#items",
+        Some(true),
+        false,
+        Some(0.0),
+        Some(&win),
+        "prov:p",
+        None,
+    );
+    for fields in [vec![positive.clone(), zero.clone()], vec![zero, positive]] {
+        let pack = make_pack(
+            NOW,
+            vec![
+                json!({"id":sid,"kind":"repo","name":"synthetic_type","inventory_status":"observed-only",
+            "selectors":{"repo":"synthetic_repo","type":"synthetic_type"},"evidence":{"observed":true,"observation_window":win},
+            "provenance_ids":["prov:p"]}),
+            ],
+            fields,
+            vec![prov(
+                "prov:p",
+                "ngsiem-api",
+                "observed-only",
+                NOW,
+                Some(&win),
+            )],
+        );
+        let mut state = prepared_state(vec![src.clone()], TargetScope::SelectedSources);
+        attach_active_pack(&mut state, &pack, "tied-fields.json");
+        let status = assess(&state, &[pack]).unwrap();
+        assert_eq!(status.sources[0].field_coverage.counts.measured, 0);
+        assert_eq!(status.sources[0].field_coverage.counts.observed, 0);
+        assert_eq!(status.sources[0].field_coverage.counts.measured_zero, 0);
+        assert_drilldown_matches_counts(
+            &status.sources[0].fields,
+            &status.sources[0].field_coverage.counts,
+        );
+    }
+}
+
+fn legacy_alias_pack(reverse: bool, observed: bool, rate: f64) -> Pack {
+    let src = default_source();
+    let sid = discovery::source_id(&src);
+    let mut fields = vec![
+        observed_field(
+            &sid,
+            "env:field:positive",
+            "items",
+            Some(true),
+            true,
+            Some(0.5),
+            None,
+            "prov:p",
+            None,
+        ),
+        observed_field(
+            &sid,
+            "env:field:other",
+            "#items",
+            Some(true),
+            observed,
+            Some(rate),
+            None,
+            "prov:p",
+            None,
+        ),
+    ];
+    if reverse {
+        fields.reverse();
+    }
+    make_pack(
+        NOW,
+        vec![json!({
+            "id":sid,"kind":"repo","name":"synthetic_type","inventory_status":"observed-only",
+            "selectors":{"repo":"synthetic_repo","type":"synthetic_type"},
+            "evidence":{"observed":true},"provenance_ids":["prov:p"]
+        })],
+        fields,
+        vec![prov("prov:p", "ngsiem-api", "observed-only", NOW, None)],
+    )
+}
+
+fn assert_legacy_alias_ties_unmeasured(reverse: bool) {
+    for (observed, rate) in [(false, 0.0), (true, 0.75)] {
+        let pack = legacy_alias_pack(reverse, observed, rate);
+        let mut state = prepared_state(vec![default_source()], TargetScope::SelectedSources);
+        attach_active_pack(&mut state, &pack, "aliases.json");
+        let status = assess(&state, &[pack]).unwrap();
+        let source = &status.sources[0];
+        assert_eq!(
+            source.field_coverage.counts.measured, 0,
+            "reverse={reverse}, observed={observed}, rate={rate}"
+        );
+        assert_eq!(source.field_coverage.counts.observed, 0);
+        assert_eq!(source.field_coverage.counts.measured_zero, 0);
+        assert_eq!(source.field_coverage.counts.unmeasured, 1);
+        assert_eq!(source.residual_unmeasured_fields(), vec!["#items"]);
+        assert_drilldown_matches_counts(&source.fields, &source.field_coverage.counts);
+    }
+}
+
+#[test]
+fn legacy_alias_ties_stay_unmeasured_forward() {
+    assert_legacy_alias_ties_unmeasured(false);
+}
+
+#[test]
+fn legacy_alias_ties_stay_unmeasured_reverse() {
+    assert_legacy_alias_ties_unmeasured(true);
+}
+
+#[test]
+fn newer_or_qualified_fields_supersede_legacy_alias_ties_in_every_order() {
+    for qualified in [false, true] {
+        for (observed, rate) in [(false, 0.0), (true, 0.75)] {
+            let mut base = legacy_alias_pack(false, observed, rate);
+            base.data.fields[1]
+                .as_object_mut()
+                .unwrap()
+                .remove("is_tag");
+            let sid = discovery::source_id(&default_source());
+            let win = window(START, NOW);
+            let winner = observed_field(
+                &sid,
+                "env:field:latest",
+                "#items",
+                Some(true),
+                false,
+                Some(0.0),
+                qualified.then_some(win.as_str()),
+                "prov:new",
+                None,
+            );
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let candidates = [&base.data.fields[0], &base.data.fields[1], &winner];
+                let fields = order.into_iter().map(|i| candidates[i].clone()).collect();
+                let mut provenance = base.data.provenance.clone();
+                provenance.push(prov(
+                    "prov:new",
+                    "ngsiem-api",
+                    "observed-only",
+                    if qualified { NOW } else { DAY3 },
+                    qualified.then_some(win.as_str()),
+                ));
+                let pack = make_pack(DAY3, base.data.sources.clone(), fields, provenance);
+                let mut state =
+                    prepared_state(vec![default_source()], TargetScope::SelectedSources);
+                attach_active_pack(&mut state, &pack, "aliases.json");
+                let status = assess(&state, &[pack]).unwrap();
+                let source = &status.sources[0];
+                assert_eq!(
+                    source.field_coverage.counts.measured, 1,
+                    "qualified={qualified}, order={order:?}"
+                );
+                assert_eq!(source.field_coverage.counts.observed, 0);
+                assert_eq!(source.field_coverage.counts.measured_zero, 1);
+                assert!(source.residual_unmeasured_fields().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn consistent_legacy_aliases_retain_measurement_credit() {
+    for reverse in [false, true] {
+        let pack = legacy_alias_pack(reverse, true, 0.5);
+        let mut state = prepared_state(vec![default_source()], TargetScope::SelectedSources);
+        attach_active_pack(&mut state, &pack, "aliases.json");
+        let status = assess(&state, &[pack]).unwrap();
+        assert_eq!(status.sources[0].field_coverage.counts.measured, 1);
+        assert_eq!(status.sources[0].field_coverage.counts.observed, 1);
+    }
+}
+
+#[test]
+fn not_reobserved_historical_zero_is_unmeasured_after_reload() {
+    let src = default_source();
+    let sid = discovery::source_id(&src);
+    let win = window(START, NOW);
+    let mut zero = observed_field(
+        &sid,
+        "env:field:zero",
+        "items",
+        Some(false),
+        false,
+        Some(0.0),
+        Some(&win),
+        "prov:pop",
+        None,
+    );
+    zero["refresh_status"] = json!("not-reobserved");
+    let pack = make_pack(
+        NOW,
+        vec![json!({
+            "id":sid,"kind":"repo","name":"synthetic_type","inventory_status":"observed-only",
+            "selectors":{"repo":"synthetic_repo","type":"synthetic_type"},
+            "evidence":{"observed":true,"observation_window":win},"provenance_ids":["prov:pop"]
+        })],
+        vec![zero],
+        vec![prov(
+            "prov:pop",
+            "ngsiem-api",
+            "observed-only",
+            NOW,
+            Some(&win),
+        )],
+    );
+    let pack: Pack = serde_json::from_slice(&serde_json::to_vec(&pack).unwrap()).unwrap();
+    let mut state = prepared_state(vec![src], TargetScope::SelectedSources);
+    attach_active_pack(&mut state, &pack, "historical-zero.json");
+    let status = assess(&state, &[pack]).unwrap();
+    assert_eq!(status.sources[0].field_coverage.counts.measured, 0);
+    assert_eq!(status.sources[0].field_coverage.counts.measured_zero, 0);
+    assert_eq!(status.sources[0].field_coverage.counts.unmeasured, 1);
 }
 
 #[test]

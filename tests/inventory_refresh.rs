@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     inventory::*,
@@ -252,10 +255,7 @@ fn manual_refresh_uses_its_verified_finite_provider_lifetimes() {
 
 #[test]
 fn manual_dispatch_emits_the_retained_verified_provider_budget() {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::{io::Write, process::Stdio};
     struct Temp(std::path::PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -277,7 +277,8 @@ fn manual_dispatch_emits_the_retained_verified_provider_budget() {
         .create_new_bytes(&host_with_lifetime(300), 64 * 1024)
         .unwrap();
     let call = |action| -> Value {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let mut command = cli_support::isolated_command();
+        let mut child = command
             .args(["env", "inventory", "--json", "--request", "-", "--state"])
             .arg(&path)
             .stdin(Stdio::piped())

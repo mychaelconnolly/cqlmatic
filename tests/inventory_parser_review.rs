@@ -1,6 +1,9 @@
 //! Parser review workflows: paged escaped flagged lines, bulk review lowering, exact snapshot
 //! bindings, large-map workload, and provably surviving parser outputs.
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, EnvironmentId, Scope},
     discovery,
@@ -45,17 +48,7 @@ impl Drop for Temp {
 }
 
 fn cli(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    for variable in [
-        "HOME",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-    ] {
-        command.env(variable, dir);
-    }
-    command
+    cli_support::command_in(dir)
 }
 
 fn run_raw(dir: &Path, action: Value, flags: &[&str]) -> Output {

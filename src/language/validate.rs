@@ -20,6 +20,7 @@ pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,00
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
+        projection_names: catalog::ProjectionNames::new(pipeline),
         query,
         diagnostics: super::parser::lexical_diagnostics(query),
         fields: BTreeSet::new(),
@@ -49,6 +50,14 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    if checker.projection_names.exceeded_budget() {
+        checker.unsupported(
+            "CQL_UNSUPPORTED_BUDGET",
+            "Array projection analysis exceeded its budget. Simplify the wildcard patterns.",
+            None,
+            false,
+        );
+    }
     let bare = super::parser::bare_comparisons(pipeline, query);
     if !bare.is_empty() {
         let mut scan = LiteralScan {
@@ -340,6 +349,7 @@ impl PipelineState {
     }
 }
 struct Checker<'a> {
+    projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
     fields: BTreeSet<String>,
@@ -482,10 +492,17 @@ impl Checker<'_> {
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
         if let Some(available) = available {
-            for field in reads
+            let patterns: Vec<_> = available
                 .iter()
-                .filter(|field| !available.contains(*field) && !element_of(available, field))
-            {
+                .filter(|f| f.contains(['*', '?']))
+                .collect();
+            for field in reads.iter().filter(|field| {
+                !available.contains(*field)
+                    && !element_of(available, field)
+                    && !patterns
+                        .iter()
+                        .any(|p| catalog::field_pattern_matches(p, field))
+            }) {
                 self.dropped.insert(field.clone());
                 let mut code = "CQL_DROPPED_FIELD";
                 let message = if removed.contains(field) {
@@ -1149,7 +1166,13 @@ impl Checker<'_> {
                     let name = c.name.to_ascii_lowercase();
                     match name.as_str() {
                         "select" => {
-                            let selected = literal_selection(c);
+                            let selected = literal_selection(c).map(|fields| {
+                                expand_projection(
+                                    fields,
+                                    projected.as_ref(),
+                                    &self.projection_names,
+                                )
+                            });
                             present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
                             projected = selected;
                             projected_origin = ProjectionOrigin::Projected;
@@ -1393,7 +1416,15 @@ impl Checker<'_> {
                         } else {
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
-                            Some(outputs)
+                            Some(if name == "table" {
+                                expand_projection(
+                                    outputs,
+                                    incoming_projection.as_ref(),
+                                    &self.projection_names,
+                                )
+                            } else {
+                                outputs
+                            })
                         };
                     } else if matches!(effect, Effect::Aggregate | Effect::Correlation) {
                         present.clear();
@@ -2640,7 +2671,25 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if !(spec.name == "default" && name == "field" && self.known_absent(&f)) {
+                    if matches!(spec.name, "select" | "table")
+                        && name == "fields"
+                        && f.contains(['*', '?'])
+                    {
+                        continue;
+                    }
+                    if spec.name.starts_with("array:") && name == "array" {
+                        let array = format!("{}[]", f.trim_end_matches("[]"));
+                        if self.projected_input.as_ref().is_some_and(|fields| {
+                            fields
+                                .iter()
+                                .any(|member| crate::app::array_covers(&array, member))
+                        }) {
+                            self.fields.insert(f);
+                            continue;
+                        }
+                        self.field(&array);
+                    } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
+                    {
                         self.field(&f);
                     }
                 }
@@ -5247,6 +5296,62 @@ fn argument_type(v: &Value, kind: &str) -> bool {
 }
 fn arg_fields(v: Option<&Value>) -> BTreeSet<String> {
     v.map(catalog::fields).unwrap_or_default()
+}
+/// Resolve the wildcard against concrete reads while the preceding projection is still
+/// available. Keeping the raw pattern instead would let a later '*' restore lost fields.
+fn expand_projection(
+    mut selected: BTreeSet<String>,
+    available: Option<&BTreeSet<String>>,
+    names: &catalog::ProjectionNames<'_>,
+) -> BTreeSet<String> {
+    let patterns: Vec<_> = selected
+        .extract_if(.., |f| f.contains(['*', '?']))
+        .collect();
+    if patterns.is_empty() {
+        return selected;
+    }
+    if patterns.iter().any(|p| p == "*")
+        && let Some(fields) = available
+    {
+        return fields.clone();
+    }
+    let Some(names) = names.get() else {
+        return available
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from(["*".into()]));
+    };
+    let matches = |field: &str| {
+        patterns
+            .iter()
+            .any(|p| catalog::projection_matches(p, field))
+    };
+    if let Some(fields) = available {
+        selected.extend(
+            fields
+                .iter()
+                .filter(|f| !f.contains(['*', '?']) && matches(f))
+                .cloned(),
+        );
+        if !fields
+            .iter()
+            .any(|f| f.contains("[]") || f.contains(['*', '?']))
+        {
+            return selected;
+        }
+    }
+    for name in names {
+        if matches(name)
+            && available.is_none_or(|fields| {
+                element_of(fields, name)
+                    || fields
+                        .iter()
+                        .any(|f| f.contains(['*', '?']) && catalog::projection_matches(f, name))
+            })
+        {
+            selected.insert(name.into());
+        }
+    }
+    selected
 }
 /// The fields a resolved `select` call names with literal field names, or `None`.
 fn literal_selection(call: &Call) -> Option<BTreeSet<String>> {

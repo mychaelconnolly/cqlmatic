@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.20
+
+- Check, generate and guard handle short provenance IDs without crashing. Unscoped views cannot hide an unmapped repository. Partial matches, uncertain selectors and undated negative observations have clearer guidance.
+- The search guard reports detected check failures. Guard health checks include the installed version. Capture distinguishes query outputs from source fields and keeps mapped hints out of pending work.
+- Inventory protects checkpoints from changes through a copied inventory. Native status distinguishes scout completion, a skipped census and pack activation.
+- Inspect proof adoption per field, keep qualified array evidence during updates and skip blocked fields when preparing residual work.
+- Validate imports with `env import --check`, write a review copy with `--repair-out` and preserve explicitly approved extensions outside the pack. Review suspect selector literals before adoption.
+- Reopen supported 0.1.19 discovery history and retained native receipts. Resume or settle unfinished work with the version that started it.
+
 ## 0.1.19
 
 - Identify the "THIS IS CQL" agent as a Second Prize Winner in the 2026 CrowdStrike AgentWorks Hackathon on the website and in the README.

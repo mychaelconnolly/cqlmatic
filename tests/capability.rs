@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     capability::{
@@ -1159,7 +1162,7 @@ fn inventory_command(directory: &std::path::Path, action: Value) -> std::process
         "request.json",
         &serde_json::to_vec(&json!({"schema_version":1,"action":action})).unwrap(),
     );
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+    let mut command = cli_support::command_in(directory);
     command
         .args(["env", "inventory", "--json", "--state"])
         .arg(directory.join("state.json"))

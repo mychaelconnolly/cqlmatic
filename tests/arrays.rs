@@ -149,6 +149,377 @@ fn implicit_field_selection_cannot_be_qualified_by_a_placeholder_collision() {
 }
 
 #[test]
+fn repeated_regex_matches_do_not_produce_array_members() {
+    for options in ["repeat=true", "repeat=true, strict=false"] {
+        let prefix =
+            format!(r#"#repo=example | select(user) | regex("(?<hit>.+)", field=user, {options})"#);
+        let scalar = check(&format!("{prefix} | table([hit])"), true);
+        assert_eq!(scalar.outcome, Outcome::Ready, "{scalar:?}");
+        for (read, field) in [
+            ("table([hit[0]])", "hit[0]"),
+            ("array:length(hit)", "hit[]"),
+        ] {
+            let query = format!("{prefix} | {read}");
+            let strict = check(&query, true);
+            assert_eq!(strict.outcome, Outcome::NeedsContext, "{query}: {strict:?}");
+            assert!(strict.grounding.missing.iter().any(|s| s.contains(field)));
+            assert_eq!(check(&query, false).outcome, Outcome::NeedsFix, "{query}");
+        }
+    }
+    let result = check(
+        r#"#repo=example | regex("(?<hit>.+)", field=user, repeat=true) | table([hit[0]])"#,
+        false,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+}
+
+#[test]
+fn wildcard_projections_keep_only_matching_array_outputs() {
+    let open = check(r#"#repo=example | select(["unknown*"])"#, true);
+    assert_eq!(open.outcome, Outcome::NeedsContext);
+    for projection in [r#"select(["us*"])"#, r#"table(["us*"],limit=max)"#] {
+        for earlier in ["", "select(user) | "] {
+            let prefix = format!(
+                r#"#repo=example | {earlier}parts := splitString(user, by=",") | {projection}"#
+            );
+            for (read, field) in [
+                ("table([user, parts[0]])", "parts[0]"),
+                ("array:length(parts)", "parts[]"),
+            ] {
+                let query = format!("{prefix} | {read}");
+                let strict = check(&query, true);
+                assert_eq!(strict.outcome, Outcome::NeedsContext, "{query}: {strict:?}");
+                assert!(
+                    strict.grounding.missing.iter().any(|s| s.contains(field)),
+                    "{query}: {strict:?}"
+                );
+                assert_ne!(
+                    strict.grounding.basis[&format!("example:*:{field}")],
+                    "query-produced"
+                );
+                let result = check(&query, false);
+                assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+                assert!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("parts"))
+                );
+            }
+        }
+    }
+    let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for tail in [
+        r#"select(["parts*"]) | array:length(parts)"#,
+        r#"select(["parts[*]"]) | array:length("parts[]")"#,
+        r#"table(["*"],limit=max) | table([user,parts[0]])"#,
+        r#"select(["us*",parts[0]]) | table([user,parts[0]])"#,
+        r#"select(["us*",parts[0]]) | array:length(parts)"#,
+    ] {
+        let result = check(&format!("{prefix} | {tail}"), true);
+        assert_eq!(result.outcome, Outcome::Ready, "{tail}: {result:?}");
+    }
+    let dropped = check(
+        &format!(r#"{prefix} | select(["us*",parts[0]]) | table([parts[1]])"#),
+        true,
+    );
+    assert!(
+        dropped
+            .grounding
+            .missing
+            .iter()
+            .any(|s| s.contains("parts[1]"))
+    );
+    let conditional = check(
+        r#"#repo=example | parts := splitString(user, by=",") | select(["us*",parts[0]]) | table([parts[0]])"#,
+        false,
+    );
+    assert_eq!(conditional.outcome, Outcome::Ready, "{conditional:?}");
+    for projection in [r#"select(["*"])"#, r#"table(["*"],limit=max)"#] {
+        let query = format!("#repo=example | select(user) | {projection} | table([items[0]])");
+        assert_eq!(check(&query, false).outcome, Outcome::NeedsFix, "{query}");
+    }
+}
+
+#[test]
+fn successive_wildcard_projections_intersect_even_with_observed_inputs() {
+    for first in [r#"select(["us*"])"#, r#"table(["us*"], limit=max)"#] {
+        for second in [r#"select(["*"])"#, r#"table(["*"], limit=max)"#] {
+            let prefix = format!("#repo=example | {first} | {second}");
+            for strict in [false, true] {
+                let dropped = check(&format!("{prefix} | table([items[0]], limit=max)"), strict);
+                assert!(
+                    dropped
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("items[0]")),
+                    "{prefix}: {dropped:?}"
+                );
+                assert_eq!(
+                    dropped.grounding.basis["example:*:items[0]"],
+                    "not exported by preceding query"
+                );
+                assert_ne!(dropped.outcome, Outcome::Ready);
+                let kept = check(&format!("{prefix} | table([user], limit=max)"), strict);
+                assert!(
+                    kept.grounding.basis["example:*:user"].starts_with("observed"),
+                    "{kept:?}"
+                );
+            }
+        }
+    }
+    for stages in [
+        r#"select(["us*"]) | select(["*er"]) | user=*"#,
+        r#"select(["us*"]) | new_field := 1 | select(["new*"]) | new_field=1"#,
+        r#"select(["us*"]) | select(["*"]) | "items[0]" := 1 | items[0]=1"#,
+        r#"select(["us*"]) | select(["*"]) | test(user == "items[0]")"#,
+        r#"select(["us*"]) | select(["*"]) | rename(field=user, as=name) | name=*"#,
+    ] {
+        let result = check(&format!("#repo=example | {stages}"), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{stages}: {result:?}");
+    }
+    let q = r#"#repo=example | select(["us*"]) | select(["*"]) | table([items[0],user],limit=max)"#;
+    let parsed = cqlmatic::language::parser::parse(q).unwrap();
+    let inputs = app::query_input_fields(&parsed, q, None);
+    assert_eq!(
+        inputs.iter().map(|f| f.field.as_str()).collect::<Vec<_>>(),
+        ["user"]
+    );
+}
+
+#[test]
+fn indexed_wildcards_preserve_just_the_matching_generated_members() {
+    let start = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for projection in [
+        r#"select(["parts[?]"])"#,
+        r#"table(["parts[?]"], limit=max) | select(["*"])"#,
+        r#"select(["parts*"]) | table(["*[?]"], limit=max)"#,
+    ] {
+        for strict in [true, false] {
+            let prefix = format!("{start} | {projection}");
+            let kept = check(&format!("{prefix} | table([parts[0]], limit=max)"), strict);
+            assert_eq!(kept.outcome, Outcome::Ready, "{prefix}: {kept:?}");
+            assert_eq!(kept.grounding.basis["example:*:parts[0]"], "query-produced");
+            let dropped = check(&format!("{prefix} | table([parts[10]], limit=max)"), strict);
+            assert!(
+                dropped
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_DROPPED_FIELD"),
+                "{prefix}: {dropped:?}"
+            );
+            assert_ne!(dropped.outcome, Outcome::Ready);
+        }
+    }
+    let both = check(
+        &format!(
+            r#"{start} | select(["parts[??]", parts[3]]) | select(["parts*"]) | table([parts[3],parts[10],parts[9]],limit=max)"#
+        ),
+        true,
+    );
+    assert_eq!(both.grounding.basis["example:*:parts[3]"], "query-produced");
+    assert_eq!(
+        both.grounding.basis["example:*:parts[10]"],
+        "query-produced"
+    );
+    assert_eq!(
+        both.grounding.basis["example:*:parts[9]"],
+        "not exported by preceding query"
+    );
+}
+
+#[test]
+fn wildcard_array_reads_respect_the_surviving_indices() {
+    for pattern in ["*", "items*", "items[?]", "items[??]"] {
+        let q = format!(r#"#repo=example | select(["{pattern}"]) | array:length(items)"#);
+        let result = check(&q, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{q}");
+        assert!(
+            result.grounding.basis["example:*:items[]"].starts_with("observed"),
+            "{q}: {result:?}"
+        );
+    }
+    let mixed = check(
+        r#"#repo=example | select(["items[?]"]) | array:length(items) | table([items[0]], limit=max)"#,
+        true,
+    );
+    assert!(
+        mixed.grounding.basis["example:*:items[0]"].starts_with("observed"),
+        "{mixed:?}"
+    );
+    let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for stages in [
+        r#"select(["parts[?]"])"#,
+        r#"select(["parts[??]"]) | select(["*"])"#,
+        r#"select(["parts[?]"]) | hint := "parts[0]""#,
+    ] {
+        let q = format!("{prefix} | {stages} | array:length(parts)");
+        let result = check(&q, true);
+        assert_eq!(result.outcome, Outcome::Ready, "{q}: {result:?}");
+        assert_eq!(
+            result.grounding.basis["example:*:parts[]"],
+            "query-produced"
+        );
+    }
+    let q =
+        format!(r#"{prefix} | select(["parts[?]"]) | select(["parts[??]"]) | array:length(parts)"#);
+    assert_eq!(check(&q, false).outcome, Outcome::NeedsFix);
+}
+
+#[test]
+fn whole_array_reads_require_a_common_member_across_projections() {
+    let start = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
+    for (stages, survives) in [
+        (r#"select(["parts[1?]"]) | select(["parts[?2]"])"#, true),
+        (r#"select(["parts[1?]"]) | drop(["parts[10]"])"#, true),
+        (r#"select(["parts?1??"]) | select(["*?2]"])"#, true),
+        (r#"table(["*[?2]"], limit=max) | select(["p*[1?]"])"#, true),
+        (
+            r#"select(["parts[1*]"]) | select(["parts[*2]"]) | drop(["parts[12]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1??]"]) | select(["parts[?2?]"]) | select(["parts[??3]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1?]", "parts[8?]"]) | select(["parts[?2]"]) | drop(["parts[12]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[?2]"]) | drop(["parts[12]"])"#,
+            false,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[2?]"]) | select(["*"])"#,
+            false,
+        ),
+        (
+            r#"select(["parts[1?]"]) | select(["parts[?2]"]) | select(["parts[?3]"])"#,
+            false,
+        ),
+    ] {
+        let q = format!("{start} | {stages} | array:length(parts)");
+        for strict in [false, true] {
+            let result = check(&q, strict);
+            assert_eq!(
+                result.outcome == Outcome::Ready,
+                survives,
+                "{q}: {result:?}"
+            );
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_DROPPED_FIELD"),
+                !survives,
+                "{q}: {result:?}"
+            );
+            assert_eq!(
+                result.grounding.basis["example:*:parts[]"],
+                if survives {
+                    "query-produced"
+                } else {
+                    "not exported by preceding query"
+                },
+                "{q}"
+            );
+        }
+    }
+    let q =
+        r#"#repo=example | select(["items[1?]"]) | select(["items[?2]"]) | array:length(items)"#;
+    let result = check(q, false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert!(result.grounding.basis["example:*:items[]"].starts_with("observed"));
+    let removed = check(
+        &q.replace("array:length", r#"drop(["items[12]"]) | array:length"#),
+        false,
+    );
+    assert_eq!(
+        removed.grounding.basis["example:*:items[]"],
+        "not exported by preceding query"
+    );
+}
+
+#[test]
+fn intersecting_projections_preserve_conditional_array_origin() {
+    let q = r#"#repo=example | parts := splitString(user, by=",") | select(["parts[1?]"]) | select(["parts[?2]"]) | array:length(parts)"#;
+    let result = check(q, true);
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert_eq!(
+        result.grounding.basis["example:*:parts[]"],
+        "query-supplied; not measured in selected pack"
+    );
+    let excluded = check(&q.replace("parts[?2]", "parts[2?]"), true);
+    assert_eq!(
+        excluded.grounding.basis["example:*:parts[]"],
+        "not exported by preceding query"
+    );
+}
+
+#[test]
+fn excessive_index_glob_combinations_are_reported_as_unsupported() {
+    let mut q =
+        String::from(r#"#repo=example | select(user) | parts := splitString(user, by=",")"#);
+    for i in 0..16 {
+        let pattern = format!("{}1{}", "?".repeat(i), "?".repeat(15 - i));
+        q.push_str(&format!(r#" | select(["parts[{pattern}]"])"#));
+    }
+    q.push_str(" | array:length(parts)");
+    let result = check(&q, true);
+    assert_eq!(result.outcome, Outcome::Unsupported);
+    let pipeline = cqlmatic::language::parser::parse(&q).unwrap();
+    assert!(app::query_input_fields(&pipeline, &q, None).is_empty());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_BUDGET")
+    );
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD")
+    );
+}
+
+#[test]
+fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
+    for first in [r#"select(["parts??"])"#, r#"table(["parts??"], limit=max)"#] {
+        let q = format!(
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | {first} | select(["*"]) | table([parts[0]], limit=max)"#
+        );
+        let result = check(&q, false);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{q}: {result:?}");
+        assert_eq!(
+            result.grounding.basis["example:*:parts[0]"],
+            "not exported by preceding query"
+        );
+    }
+}
+
+#[test]
+fn a_whole_array_read_can_follow_an_index_or_name_glob() {
+    for mask in ["*[?]", "p*[??]", "parts[1*]", "parts[?*]"] {
+        let q = format!(
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | select(["{mask}"]) | array:length(parts)"#
+        );
+        let result = check(&q, true);
+        assert_eq!(result.outcome, Outcome::Ready, "{q}: {result:?}");
+        assert_eq!(
+            result.grounding.basis["example:*:parts[]"],
+            "query-produced"
+        );
+    }
+}
+
+#[test]
 fn logical_arrays_cannot_be_created_or_retained_by_literal_name_collisions() {
     for query in [
         r#"#repo=example | "spoof[]":=1 | spoof[0]=*"#,

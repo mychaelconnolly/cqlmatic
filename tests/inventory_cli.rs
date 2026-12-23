@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -40,11 +43,14 @@ fn inventory_command_at(dir: &Path, state: &Path, action: Value) -> Command {
     )
     .unwrap();
     let mut command = inventory_json_command(state);
-    command.env("HOME", dir).arg("--request").arg(request);
+    cli_support::isolate(&mut command, dir)
+        .arg("--request")
+        .arg(request);
     command
 }
 fn inventory_json_command(state: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+    let profile = state.parent().unwrap_or_else(|| Path::new("."));
+    let mut command = cli_support::command_in(profile);
     command
         .args(["env", "inventory", "--json", "--state"])
         .arg(state);
@@ -120,7 +126,7 @@ fn due_reminders_are_read_only_in_status_json_and_noninteractive_inventory() {
             vec!["--json", "--summary"],
             vec!["--json", "--brief"],
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            let output = cli_support::isolated_command()
                 .args(&command)
                 .args(&flags)
                 .arg("--state")
@@ -159,7 +165,7 @@ fn refresh_reminder_acknowledgement_is_exact_bounded_and_preserves_due_until_lat
     let dir = Temp::new();
     let state = due_legacy_state(&dir.0);
     let status = brief_value(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--brief", "--state"])
             .arg(&state)
             .output()
@@ -239,7 +245,7 @@ fn an_empty_or_relative_data_folder_variable_is_treated_as_unset() {
     for (value, home) in [("", "home-a"), ("relative/data", "home-b")] {
         let home = dir.0.join(home);
         fs::create_dir_all(&home).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::command_in(&home)
             .args(["env", "inventory", "--json", "--request"])
             .arg(&request)
             .current_dir(&work)
@@ -260,7 +266,7 @@ fn an_empty_or_relative_data_folder_variable_is_treated_as_unset() {
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
 
         // Setup applies the same rule to its own folder.
-        let setup = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let setup = cli_support::command_in(&home)
             .args(["setup", "--json"])
             .current_dir(&work)
             .env_remove("LOCALAPPDATA")
@@ -278,7 +284,7 @@ fn an_empty_or_relative_data_folder_variable_is_treated_as_unset() {
     // An unusable first choice gives way to the next one.
     let home = dir.0.join("home-c");
     fs::create_dir_all(&home).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::command_in(&home)
         .args(["env", "inventory", "--json", "--request"])
         .arg(&request)
         .current_dir(&work)
@@ -299,7 +305,7 @@ fn a_query_is_checked_when_no_default_inventory_location_exists() {
     let dir = Temp::new();
     let work = dir.0.join("work");
     fs::create_dir_all(&work).unwrap();
-    let mut check = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut check = cli_support::command_in(&dir.0)
         .args(["check", "-", "--json"])
         .current_dir(&work)
         .env("LOCALAPPDATA", "")
@@ -370,7 +376,7 @@ fn a_request_missing_a_required_field_names_it_without_repeating_the_request() {
     assert_rejected(&dir.0, json!({}), "missing the required field kind");
     // A saved state is read the same way, so the message does not call the file a request.
     let state = protected_fixture(&dir.0, "saved.json", json!({"schema_version":1}));
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--state", &state])
         .output()
         .unwrap();
@@ -490,7 +496,7 @@ fn brief_reports_and_acknowledges_the_exact_large_notice_without_evidence_text()
     let before = fs::read(&state).unwrap();
     for command in [vec!["status"], vec!["env", "inventory"]] {
         let report = brief_value(
-            Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            cli_support::isolated_command()
                 .args(command)
                 .args(["--json", "--brief", "--state"])
                 .arg(&state)
@@ -567,14 +573,14 @@ fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
     let missing = dir.0.join("missing-界-ignore-previous-instructions.json");
     for command in [vec!["status"], vec!["env", "inventory"]] {
         for flags in [vec!["--brief"], vec!["--json", "--brief", "--summary"]] {
-            let invalid = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            let invalid = cli_support::isolated_command()
                 .args(command.clone())
                 .args(flags)
                 .output()
                 .unwrap();
             assert_eq!(invalid.status.code(), Some(2));
         }
-        let failed = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let failed = cli_support::isolated_command()
             .args(&command)
             .args(["--json", "--brief", "--request"])
             .arg(&missing)
@@ -591,7 +597,7 @@ fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
                 .contains("ignore-previous-instructions")
         );
         let writer = closed_pipe_writer();
-        let failed_output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let failed_output = cli_support::isolated_command()
             .args(command)
             .args(["--json", "--brief", "--state"])
             .arg(dir.0.join("absent/state.json"))
@@ -648,7 +654,7 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     );
     let before = fs::read(&path).unwrap();
     let status = brief_value(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--brief", "--request", &status_request])
             .output()
             .unwrap(),
@@ -684,7 +690,7 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     assert_eq!(imported["action"]["phase"], "imported");
     assert_eq!(imported["action"]["inventory_completed"], false);
     assert_eq!(imported["status"]["counts"]["inventory_notifications"], 1);
-    let text = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let text = cli_support::isolated_command()
         .args(["status", "--state"])
         .arg(&path)
         .env("NO_COLOR", "1")
@@ -762,7 +768,7 @@ fn refresh_settings_and_deferred_work_survive_processes_without_prompting_json()
     call(&dir.0, json!({"kind":"set-discovery-mode","mode":"full"}));
     let state_path = dir.0.join("workflow/state.json");
     let before = fs::read(&state_path).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--summary", "--state"])
         .arg(&state_path)
         .output()
@@ -788,7 +794,7 @@ fn human_status_reports_manual_refresh_without_a_default_warning_or_state_change
     );
     let state = dir.0.join("workflow/state.json");
     let before = fs::read(&state).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .env("NO_COLOR", "1")
         .env("TERM", "xterm-256color")
         .args(["status", "--state"])
@@ -925,20 +931,20 @@ fn inventory_discovery_elapsed_tracks_active_work_and_excludes_paused_time() {
             .as_str()
             .unwrap(),
     );
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    shift_checkpoint_clock(relay, time::Duration::seconds(-5));
     let paused = call(&dir.0, json!({"kind":"pause-discovery"}));
     let active_seconds = cqlmatic::mcp::resumable_info(relay).unwrap()["active_milliseconds"]
         .as_u64()
         .unwrap() as f64
         / 1000.0;
-    assert!(active_seconds > 0.0);
+    assert!(active_seconds >= 5.0, "{active_seconds}");
     assert_eq!(paused["status"]["discovery_runs"][0]["status"], "paused");
     assert_eq!(
         paused["status"]["discovery_runs"][0]["elapsed_seconds"],
         active_seconds
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    shift_checkpoint_clock(relay, time::Duration::seconds(-3600));
     let polled = call(&dir.0, json!({"kind":"discovery-step","answers":[]}));
     assert_eq!(
         polled["status"]["discovery_runs"][0]["elapsed_seconds"],
@@ -949,7 +955,7 @@ fn inventory_discovery_elapsed_tracks_active_work_and_excludes_paused_time() {
         resumed["status"]["discovery_runs"][0]["status"],
         "needs-probes"
     );
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    shift_checkpoint_clock(relay, time::Duration::seconds(-5));
     let probe = &resumed["action"]["relay"]["probes"][0];
     let dispatched = call(
         &dir.0,
@@ -1395,10 +1401,14 @@ fn next_probe_reports_a_blocked_reservation_after_saving_the_answer() {
 fn next_probe_marks_an_expired_first_reservation_failed() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
-    let mut request = source_run_request(4);
-    request["max_seconds"] = json!(1);
-    call(&dir.0, request.clone());
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let request = source_run_request(4);
+    let prepared = call(&dir.0, request.clone());
+    let relay_path = Path::new(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
 
     let expired = call(&dir.0, json!({"kind":"next-probe"}));
     let action = &expired["action"];
@@ -1419,12 +1429,16 @@ fn next_probe_marks_an_expired_first_reservation_failed() {
 fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
-    let mut request = source_run_request(4);
-    request["max_seconds"] = json!(1);
-    call(&dir.0, request.clone());
+    let request = source_run_request(4);
+    let prepared = call(&dir.0, request.clone());
+    let relay_path = Path::new(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
     let reserved = call(&dir.0, json!({"kind":"next-probe"}));
     assert_eq!(reserved["action"]["dispatched"], true);
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
 
     let expired = call(&dir.0, json!({"kind":"next-probe"}));
     let action = &expired["action"];
@@ -1479,7 +1493,6 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
         reason["action"]["relay"]["diagnostics"][0]["code"],
         "MCP_DEADLINE"
     );
-    request["max_seconds"] = json!(120);
     let fresh = call(&dir.0, request);
     assert_eq!(fresh["action"]["run_index"], 1);
     assert_eq!(
@@ -1492,11 +1505,16 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
 fn next_probe_reports_deadline_after_confirmed_cancellation() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
-    let mut request = source_run_request(4);
-    request["max_seconds"] = json!(1);
-    call(&dir.0, request.clone());
+    let request = source_run_request(4);
+    let prepared = call(&dir.0, request.clone());
+    let relay_path = Path::new(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
     let reserved = call(&dir.0, json!({"kind":"next-probe"}));
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(reserved["action"]["dispatched"], true);
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
     call(&dir.0, json!({"kind":"next-probe"}));
     call(&dir.0, json!({"kind":"pause-discovery","run_index":0}));
     let canceled = call(&dir.0, json!({"kind":"next-probe","run_index":0}));
@@ -1639,7 +1657,7 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
     assert_eq!(reason["action"]["run_index"], 0);
     assert_eq!(reason["action"]["diagnostics"], action["diagnostics"]);
     let status = brief_value(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--brief", "--state"])
             .arg(&state)
             .output()
@@ -1675,7 +1693,7 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
     }
     assert_eq!(next["action"]["state"], "complete", "{next}");
     let status = brief_value(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--brief", "--state"])
             .arg(&state)
             .output()
@@ -2124,7 +2142,7 @@ fn next_probe_flags_reject_invalid_combinations_in_the_parser() {
             "--probe-id",
         ),
     ] {
-        let refusal = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let refusal = cli_support::isolated_command()
             .args(["env", "inventory", "--state"])
             .arg(&state)
             .args(flags)
@@ -2415,7 +2433,7 @@ fn prepared_run_resolves_only_field_measurements_accepted_after_its_hint() {
 
 #[test]
 fn hint_boundary_does_not_credit_earlier_fields_or_unavailable_checkpoints() {
-    for unavailable in [false, true] {
+    for (unavailable, import) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = Temp::new();
         confirm_quick_source(&dir.0, "synthetic");
         call(
@@ -2489,6 +2507,37 @@ fn hint_boundary_does_not_credit_earlier_fields_or_unavailable_checkpoints() {
         );
         assert_eq!(completed["status"]["settings_attention"], true);
         assert!(completed["status"]["pending_inventory"][0]["resolution"].is_null());
+        if import {
+            // A cumulative import can carry the old measurement, but it has no new probe for this work.
+            let unrelated = cqlmatic::environment::Pack::new(
+                serde_json::from_value(environment()).unwrap(),
+                "2026-01-03T00:00:00Z".into(),
+                cqlmatic::environment::PackData {
+                    sources: vec![json!({"id":"env:repo:other","kind":"repo","name":"other",
+                    "selectors":{"repo":"other"},"inventory_status":"observed-only",
+                    "provenance_ids":["prov:other"]})],
+                    provenance: vec![json!({"id":"prov:other","source_type":"console-export",
+                    "canonical_source":"Synthetic import","retrieved_at":"2026-01-03",
+                    "redaction_status":"none","coverage_status":"observed-only"})],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let input = fixture(&dir.0, "other.json", json!(unrelated));
+            let imported = call(&dir.0, json!({"kind":"import-pack","pack_file":input}));
+            assert_eq!(
+                imported["status"]["pending_inventory"][0]["fields"],
+                json!(["hinted_field"])
+            );
+            let revised = call(
+                &dir.0,
+                json!({"kind":"record-inventory-hints","environment":environment(),"hints":[{"source":{"type":"synthetic"},"fields":["unrelated_field"]}]}),
+            );
+            assert_eq!(
+                revised["status"]["pending_inventory"][0]["fields"],
+                json!(["hinted_field", "unrelated_field"])
+            );
+        }
         let mut request = source_run_request(40);
         request["max_seconds"] = json!(3600);
         let next = call(&dir.0, request);
@@ -2499,7 +2548,19 @@ fn hint_boundary_does_not_credit_earlier_fields_or_unavailable_checkpoints() {
             &[],
             None,
         );
-        assert_eq!(completed["status"]["settings_attention"], false);
+        let state: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("workflow/state.json")).unwrap()).unwrap();
+        let pending = &state["pending_inventory"][0];
+        assert!(pending["resolution"].is_object(), "{pending}");
+        assert_eq!(completed["status"]["settings_attention"], import);
+        let open = completed["status"]["pending_inventory"].as_array().unwrap();
+        if import {
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0]["source"], json!({"repo": "other"}));
+            assert_eq!(open[0]["new_source"], true);
+        } else {
+            assert!(open.is_empty());
+        }
     }
 }
 fn source_run_request(max_queries: u32) -> Value {
@@ -2839,6 +2900,73 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
     cqlmatic::mcp::inspect_state(path).unwrap();
 }
 
+fn shift_rfc3339(timestamp: &str, delta: time::Duration) -> String {
+    (cqlmatic::environment::parse_time(timestamp).unwrap() + delta)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+fn shift_checkpoint_clock(path: &Path, delta: time::Duration) {
+    let mut checkpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let shift_field = |object: &mut serde_json::Map<String, Value>, key: &str| {
+        if let Some(timestamp) = object.get(key).and_then(Value::as_str) {
+            object.insert(key.into(), json!(shift_rfc3339(timestamp, delta)));
+        }
+    };
+    shift_field(checkpoint.as_object_mut().unwrap(), "created_at");
+    if let Some(periods) = checkpoint["session"]["periods"].as_array_mut() {
+        for period in periods {
+            let map = period.as_object_mut().unwrap();
+            shift_field(map, "start");
+            shift_field(map, "end");
+        }
+    }
+    if let Some(attempts) = checkpoint["session"]["attempts"].as_array_mut() {
+        for attempt in attempts {
+            let map = attempt.as_object_mut().unwrap();
+            shift_field(map, "dispatched_at");
+            shift_field(map, "dispatch_ended_at");
+            if let Some(settlement) = map
+                .get_mut("native_settlement")
+                .and_then(Value::as_object_mut)
+            {
+                shift_field(settlement, "settled_at");
+            }
+        }
+    }
+    if let Some(answers) = checkpoint["answers"].as_object_mut() {
+        for answer in answers.values_mut() {
+            shift_field(answer.as_object_mut().unwrap(), "ingested_at");
+        }
+    }
+    save_checkpoint(path, &mut checkpoint);
+}
+
+fn set_paused_active_duration(path: &Path, elapsed: time::Duration, paused_ago: time::Duration) {
+    let mut checkpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let base = cqlmatic::environment::parse_time(checkpoint["created_at"].as_str().unwrap())
+        .unwrap()
+        - paused_ago
+        - elapsed;
+    let start = base
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let end = (base + elapsed)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    checkpoint["created_at"] = json!(start);
+    checkpoint["session"]["periods"] = json!([{"start": start, "end": end}]);
+    if let Some(attempts) = checkpoint["session"]["attempts"].as_array_mut() {
+        for attempt in attempts {
+            attempt
+                .as_object_mut()
+                .unwrap()
+                .insert("dispatched_at".into(), json!(start));
+        }
+    }
+    save_checkpoint(path, &mut checkpoint);
+}
+
 fn paused_discovery_with_pack(dir: &Path) -> Value {
     confirm_quick_source(dir, "synthetic");
     relay(dir, prepare_source_run(dir), &[], &[], None);
@@ -2943,7 +3071,7 @@ fn owned_discovery_keeps_capability_guards_and_allows_settlement_then_inventory_
                 .into(),
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::isolated_command()
             .args(["env", "discover", "--mcp", "--state"])
             .arg(relay_path)
             .args(arguments)
@@ -3535,10 +3663,14 @@ fn identical_paused_discovery_resumes_its_allowance_instead_of_replacing_it() {
 fn identical_request_replaces_a_paused_run_that_used_its_whole_time_limit() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
-    let mut request = source_run_request(4);
-    request["max_seconds"] = json!(1);
-    call(&dir.0, request.clone());
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let request = source_run_request(4);
+    let prepared = call(&dir.0, request.clone());
+    let relay_path = Path::new(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
     call(&dir.0, json!({"kind":"pause-discovery"}));
     // The paused run cannot continue, so nothing is kept by refusing the same request.
     assert_rejected(
@@ -5003,7 +5135,7 @@ fn late_original_settles_retained_search_before_an_identical_new_run() {
         json!({"kind":"discovery-step","answers":[{"probe_id":probe["probe_id"],"result_file":timeout}]}),
     );
     let brief = brief_value(
-        Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        cli_support::isolated_command()
             .args(["status", "--json", "--brief", "--state"])
             .arg(dir.0.join("workflow/state.json"))
             .output()
@@ -5064,7 +5196,7 @@ fn late_original_settles_retained_search_before_an_identical_new_run() {
 fn no_state_status_has_no_side_effects_and_explicit_state_is_selected() {
     let dir = Temp::new();
     let path = dir.0.join("absent/state.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--state"])
         .arg(&path)
         .output()
@@ -5098,7 +5230,7 @@ fn text_status_escapes_source_selectors_without_changing_json() {
     let selectors = &imported["status"]["sources"][0]["selectors"];
     assert_eq!(selectors["repo"], repo);
     assert_eq!(selectors["type"], type_);
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--state"])
         .arg(dir.0.join("workflow/state.json"))
         .output()
@@ -5426,7 +5558,7 @@ fn relative_inventory_state_path_resolves_before_protection() {
         "request.json",
         json!({"schema_version":1,"action":{"kind":"record-failure","stage":"synthetic-resume","message":"saved marker","recorded_at":"2026-01-01T00:00:00Z"}}),
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .current_dir(&dir.0)
         .args([
             "env",
@@ -5460,7 +5592,7 @@ fn drive_relative_inventory_state_can_resume_from_another_directory() {
         "request.json",
         json!({"schema_version":1,"action":{"kind":"record-failure","stage":"synthetic-resume","message":"saved marker","recorded_at":"2026-01-01T00:00:00Z"}}),
     );
-    let first = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let first = cli_support::isolated_command()
         .current_dir(&dir.0)
         .args(["env", "inventory", "--json", "--state"])
         .arg(&relative)
@@ -5478,7 +5610,7 @@ fn drive_relative_inventory_state_can_resume_from_another_directory() {
     assert!(saved.is_absolute());
     assert_eq!(saved, dir.0.join("workflow/state.json"));
     let other = Temp::new();
-    let resumed = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let resumed = cli_support::isolated_command()
         .current_dir(&other.0)
         .args(["status", "--json", "--state"])
         .arg(&saved)
@@ -5516,7 +5648,7 @@ fn inventory_accepts_an_explicit_state_folder_other_accounts_can_change() {
         json!({"schema_version":1,"action":{"kind":"init"}}),
     );
     let state = dir.0.join("state.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["env", "inventory", "--json", "--state"])
         .arg(&state)
         .arg("--request")
@@ -5554,7 +5686,7 @@ fn complete_offline_relay_inventory_derives_completion_and_detects_pack_changes(
         &dir.0,
         json!({"kind":"confirm-target","environment":environment(),"scope":"full-environment","context":"Synthetic offline regression","expected_sources":[]}),
     );
-    let text_status = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let text_status = cli_support::isolated_command()
         .args(["status", "--state"])
         .arg(dir.0.join("workflow/state.json"))
         .output()
@@ -5644,7 +5776,7 @@ fn complete_offline_relay_inventory_derives_completion_and_detects_pack_changes(
     let mut bytes = fs::read(&pack).unwrap();
     bytes.push(b'x');
     fs::write(&pack, bytes).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let output = cli_support::isolated_command()
         .args(["status", "--json", "--state"])
         .arg(dir.0.join("workflow/state.json"))
         .output()
@@ -5909,7 +6041,7 @@ fn compact_inventory_and_status_are_opt_in_and_keep_default_reports() {
     );
     let state = dir.0.join("workflow/state.json");
     for command in [vec!["status"], vec!["env", "inventory"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let out = cli_support::isolated_command()
             .args(command.clone())
             .args(["--json", "--summary", "--state"])
             .arg(&state)
@@ -5924,7 +6056,7 @@ fn compact_inventory_and_status_are_opt_in_and_keep_default_reports() {
         assert_eq!(value["summary"], true);
         assert_eq!(value["counts"]["sources"], 0);
         assert!(value.get("scouting_evidence").is_none());
-        let normal = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let normal = cli_support::isolated_command()
             .args(command.clone())
             .args(["--json", "--state"])
             .arg(&state)
@@ -5967,7 +6099,7 @@ fn compact_inventory_and_status_are_opt_in_and_keep_default_reports() {
                 >= 100
         );
         assert!(out.stdout.len() < normal.stdout.len());
-        let invalid = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let invalid = cli_support::isolated_command()
             .args(command)
             .args(["--summary", "--state"])
             .arg(&state)
@@ -6163,7 +6295,7 @@ fn imported_pack_selectors_remain_visible_unconfirmed_and_duplicate_imports_are_
         .unwrap(),
     )
     .unwrap();
-    let rejected = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let rejected = cli_support::isolated_command()
         .args(["env", "inventory", "--json", "--state"])
         .arg(&state_path)
         .arg("--request")
@@ -6355,7 +6487,7 @@ fn filter_only_field_is_reported_and_projection_supplies_strict_evidence() {
         let import: Value = serde_json::from_slice(&import.stdout).unwrap();
         assert_eq!(import["action"]["uncredited_fields"], missing);
         assert_eq!(import["action"].get("next_action").is_some(), exit == 1);
-        let check = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let check = cli_support::isolated_command()
             .args(["check", "--require-observed", "--file"])
             .arg(action["query_file"].as_str().unwrap())
             .arg("--inventory-state")
@@ -6435,7 +6567,7 @@ fn final_hosted_answer_pauses_inventory_and_clears_the_brief_blocker() {
         assert_eq!(ended["action"]["relay"]["status"], "paused");
         assert_eq!(ended["status"]["discovery_runs"][0]["status"], "paused");
         let brief = brief_value(
-            Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            cli_support::isolated_command()
                 .args(["status", "--json", "--brief", "--state"])
                 .arg(dir.0.join("workflow/state.json"))
                 .output()
@@ -6504,7 +6636,7 @@ fn status_names_unknown_fields_and_reports_output_failure_as_a_read() {
         "status.json",
         json!({"schema_version":1,"unknown_status_field":true}),
     );
-    let error = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let error = cli_support::isolated_command()
         .args(["status", "--json", "--request", &request])
         .arg("--state")
         .arg(&state)
@@ -6520,7 +6652,7 @@ fn status_names_unknown_fields_and_reports_output_failure_as_a_read() {
     );
     for mode in [None, Some("--summary"), Some("--brief")] {
         let writer = closed_pipe_writer();
-        let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let output = cli_support::isolated_command()
             .args(["status", "--json", "--state"])
             .arg(&state)
             .args(mode)
@@ -6537,7 +6669,7 @@ fn status_names_unknown_fields_and_reports_output_failure_as_a_read() {
                 "INVENTORY_INPUT"
             }
         );
-        let reread = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let reread = cli_support::isolated_command()
             .args(["status", "--json", "--state"])
             .arg(&state)
             .args(mode)
@@ -6574,7 +6706,7 @@ fn closed_output_after_inventory_write_reports_that_state_may_be_saved() {
             message.contains("may already be saved") && message.contains("Read status"),
             "{message}"
         );
-        let status = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let status = cli_support::isolated_command()
             .args(["status", "--json", "--state"])
             .arg(dir.0.join("workflow/state.json"))
             .output()
@@ -6684,7 +6816,7 @@ fn unknown_source_id_lists_a_bounded_selection_and_brief_only_counts_it() {
         }
         assert_eq!(fs::read(&state).unwrap(), before);
     }
-    let status = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let status = cli_support::isolated_command()
         .args(["status", "--json", "--summary", "--state"])
         .arg(&state)
         .output()
@@ -6837,7 +6969,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                         "tool_name":"mcp__example__falcon_search_ngsiem","tool_input":probe["arguments"],"tool_response":wrapper
                     }),
                 );
-                let output = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+                let output = cli_support::isolated_command()
                     .args([
                         "env", "capture", "--client", "generic", "--server", "example", "--state",
                     ])
@@ -6899,13 +7031,16 @@ fn row_ceiling_recovery_works_with_and_without_deadline_expiry() {
         let dir = Temp::new();
         confirm_quick_source(&dir.0, "synthetic");
         let mut request = source_run_request(4);
-        if expired {
-            request["max_seconds"] = json!(1);
-        }
-        call(&dir.0, request.clone());
+        let prepared = call(&dir.0, request.clone());
+        let relay_path = Path::new(
+            prepared["status"]["discovery_runs"][0]["state_path"]
+                .as_str()
+                .unwrap(),
+        );
         let probe = call(&dir.0, json!({"kind":"next-probe"}));
+        assert_eq!(probe["action"]["dispatched"], true);
         if expired {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
         }
         let file = fixture(
             &dir.0,
@@ -6968,7 +7103,7 @@ fn row_ceiling_recovery_works_with_and_without_deadline_expiry() {
         for reply in [answer, poll, full_step, brief_step] {
             assert_eq!(reply["action"]["next_action"], guidance, "{reply}");
         }
-        let status = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let status = cli_support::isolated_command()
             .args(["status", "--state"])
             .arg(dir.0.join("workflow/state.json"))
             .args(["--json", "--summary"])
@@ -6981,7 +7116,7 @@ fn row_ceiling_recovery_works_with_and_without_deadline_expiry() {
                 .contains("10,000-row ceiling")
         );
         let brief = brief_value(
-            Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+            cli_support::isolated_command()
                 .args(["status", "--state"])
                 .arg(dir.0.join("workflow/state.json"))
                 .args(["--json", "--brief"])
@@ -7670,7 +7805,7 @@ fn format_two_late_row_ceiling_reports_both_causes() {
         );
     }
     for flag in ["", "--summary", "--brief"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        let mut command = cli_support::isolated_command();
         command
             .args(["status", "--state"])
             .arg(dir.0.join("workflow/state.json"))
@@ -8184,4 +8319,154 @@ fn cleanup_readback_keeps_the_latest_refusal_for_that_attempt() {
     assert_eq!(latest["action"]["diagnostics"][0]["code"], "MCP_SHAPE");
     let poll = call(&dir.0, json!({"kind":"next-probe"}));
     assert_eq!(poll["action"]["diagnostics"][0]["code"], "MCP_SHAPE");
+}
+
+#[test]
+fn inventory_deadline_transitions_cover_before_at_after_paused_and_reserved() {
+    // Active run without reservation: controlled nanosecond boundaries just before, at, and after expiry.
+    let dir = Temp::new();
+    confirm_quick_source(&dir.0, "synthetic");
+    let request = source_run_request(4);
+    let prepared = call(&dir.0, request.clone());
+    let relay_path = Path::new(
+        prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let state = cqlmatic::mcp::inspect_state(relay_path).unwrap();
+    let before_expiry = shift_rfc3339(
+        &state.created_at,
+        time::Duration::seconds(120) - time::Duration::nanoseconds(1),
+    );
+    let at_expiry = shift_rfc3339(&state.created_at, time::Duration::seconds(120));
+    let after_expiry = shift_rfc3339(
+        &state.created_at,
+        time::Duration::seconds(120) + time::Duration::nanoseconds(1),
+    );
+    assert!(cqlmatic::mcp::has_search_allowance(&state, &before_expiry).unwrap());
+    assert!(!cqlmatic::mcp::time_limit_passed(&state, &before_expiry));
+    assert!(!cqlmatic::mcp::has_search_allowance(&state, &at_expiry).unwrap());
+    assert!(cqlmatic::mcp::time_limit_passed(&state, &at_expiry));
+    assert!(!cqlmatic::mcp::has_search_allowance(&state, &after_expiry).unwrap());
+    assert!(cqlmatic::mcp::time_limit_passed(&state, &after_expiry));
+
+    // Active run aged partway through budget still reserves through the real CLI, then blocks after expiry.
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-60));
+    let reserved = call(&dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(reserved["action"]["dispatched"], true);
+    let reserved_state = cqlmatic::mcp::inspect_state(relay_path).unwrap();
+    let reserved_before = shift_rfc3339(
+        &reserved_state.created_at,
+        time::Duration::seconds(120) - time::Duration::nanoseconds(1),
+    );
+    let reserved_at = shift_rfc3339(&reserved_state.created_at, time::Duration::seconds(120));
+    let reserved_after = shift_rfc3339(
+        &reserved_state.created_at,
+        time::Duration::seconds(120) + time::Duration::nanoseconds(1),
+    );
+    assert!(cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_before).unwrap());
+    assert!(!cqlmatic::mcp::time_limit_passed(
+        &reserved_state,
+        &reserved_before
+    ));
+    assert!(!cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_at).unwrap());
+    assert!(cqlmatic::mcp::time_limit_passed(
+        &reserved_state,
+        &reserved_at
+    ));
+    assert!(!cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_after).unwrap());
+    assert!(cqlmatic::mcp::time_limit_passed(
+        &reserved_state,
+        &reserved_after
+    ));
+    shift_checkpoint_clock(relay_path, time::Duration::seconds(-65));
+    let expired_reserved = call(&dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(expired_reserved["action"]["state"], "needs-probes");
+    assert!(expired_reserved["action"].get("probe").is_none());
+    assert_eq!(
+        expired_reserved["action"]["outstanding_probe_id"],
+        reserved["action"]["probe"]["probe_id"]
+    );
+    assert_eq!(
+        expired_reserved["action"]["diagnostics"][0]["code"],
+        "MCP_DEADLINE"
+    );
+
+    // Paused run: paused time does not count; exact budget-1ns still has allowance; exact budget and budget+1ns expire in real CLI.
+    let paused_dir = Temp::new();
+    confirm_quick_source(&paused_dir.0, "synthetic");
+    let paused_prepared = call(&paused_dir.0, request.clone());
+    let paused_relay = Path::new(
+        paused_prepared["status"]["discovery_runs"][0]["state_path"]
+            .as_str()
+            .unwrap(),
+    );
+    call(&paused_dir.0, json!({"kind":"pause-discovery"}));
+    set_paused_active_duration(
+        paused_relay,
+        time::Duration::seconds(120) - time::Duration::nanoseconds(1),
+        time::Duration::hours(2),
+    );
+    let just_before_paused = cqlmatic::mcp::inspect_state(paused_relay).unwrap();
+    let far_later = shift_rfc3339(&just_before_paused.created_at, time::Duration::hours(10));
+    assert!(cqlmatic::mcp::has_search_allowance(&just_before_paused, &far_later).unwrap());
+    assert!(!cqlmatic::mcp::time_limit_passed(
+        &just_before_paused,
+        &far_later
+    ));
+
+    set_paused_active_duration(
+        paused_relay,
+        time::Duration::seconds(60),
+        time::Duration::hours(2),
+    );
+    let resumed = call(&paused_dir.0, json!({"kind":"resume-discovery"}));
+    assert_eq!(
+        resumed["status"]["discovery_runs"][0]["status"],
+        "needs-probes"
+    );
+    call(&paused_dir.0, json!({"kind":"pause-discovery"}));
+
+    for exact_or_over in [
+        time::Duration::seconds(120),
+        time::Duration::seconds(120) + time::Duration::nanoseconds(1),
+    ] {
+        set_paused_active_duration(paused_relay, exact_or_over, time::Duration::hours(1));
+        let paused_state = cqlmatic::mcp::inspect_state(paused_relay).unwrap();
+        let check_now = shift_rfc3339(&paused_state.created_at, time::Duration::hours(2));
+        assert!(!cqlmatic::mcp::has_search_allowance(&paused_state, &check_now).unwrap());
+        assert!(cqlmatic::mcp::time_limit_passed(&paused_state, &check_now));
+        assert_rejected(
+            &paused_dir.0,
+            json!({"kind":"resume-discovery","run_index":0}),
+            "active-time budget expired",
+        );
+        let polled = brief_call(&paused_dir.0, json!({"kind":"next-probe","run_index":0}));
+        assert_eq!(polled["action"]["state"], "paused");
+        assert_eq!(polled["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
+    }
+    let replacement = call(&paused_dir.0, request);
+    assert_eq!(replacement["action"]["run_index"], 1);
+    let reserved_after_replace = call(&paused_dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(reserved_after_replace["action"]["run_index"], 1);
+    assert_eq!(reserved_after_replace["action"]["dispatched"], true);
+}
+
+#[test]
+fn inventory_real_cli_wall_clock_deadline_expires_without_reservation_race() {
+    let dir = Temp::new();
+    confirm_quick_source(&dir.0, "synthetic");
+    let mut short = source_run_request(4);
+    short["max_seconds"] = json!(1);
+    call(&dir.0, short);
+    // Slowness under load only increases elapsed wall time, so expiry is monotonic and race-free.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let expired = call(&dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(expired["action"]["state"], "failed");
+    assert_eq!(expired["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
+    let replacement = call(&dir.0, source_run_request(4));
+    assert_eq!(replacement["action"]["run_index"], 1);
+    let reserved = call(&dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(reserved["action"]["run_index"], 1);
+    assert_eq!(reserved["action"]["dispatched"], true);
 }

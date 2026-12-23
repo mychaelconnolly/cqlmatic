@@ -120,6 +120,10 @@ See [setup](SETUP.md) and its [synthetic requests](../examples/setup/README.md).
 
 ## Inventory and parser recovery
 
+**A copied inventory reports `DISCOVERY_INVENTORY_OWNER`.** Return to the inventory that created the checkpoint to settle or resume the run. For independent experiments, start a new inventory and import a copy of the pack. Keep the original checkpoint and any unfinished searches intact.
+
+**A native run finished without a new pack.** Read `active_pack_updated` and `completion_outcome` from `env discover --execute --state FILE --cleanup-status`. The legacy `activated` checkpoint status also describes a completed scout or an all-skipped census. Submit a scout checkpoint with `import-native-scout`. Review skipped source restrictions before repeating a census.
+
 Inventory actions can persist partial evidence and still exit `0`. Read the action's `failure`/status and the returned checklist. A `reconcile` command does not waive unmet prerequisites.
 
 | Symptom / code | Response |

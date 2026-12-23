@@ -5,11 +5,11 @@
 If the user shares the GitHub, website or npm link and says “install this,” install the CLI and skill for the client they are using. No Falcon account or API key is needed.
 
 1. Check the user's OS, CPU and client. Ask which client only if unclear. Run on the user's machine. If you only have a remote chat, explain that limit and give the matching local steps.
-2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-v0119). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
+2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-v0120). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
 
    ```sh
-   npx cqlmatic@0.1.19 --version
-   npx cqlmatic@0.1.19 skill install --client CLIENT
+   npx cqlmatic@0.1.20 --version
+   npx cqlmatic@0.1.20 skill install --client CLIENT
    ```
 
    If npm cannot find this version, [install from GitHub](#install-from-github) and use the local command for the rest of setup.
@@ -33,7 +33,7 @@ The checks use saved evidence. MCP needs a host report with the search tool avai
 
 The MCP server handles searches. Connecting runs no search. It needs no parser API key.
 
-With a [supported, patched Node.js release](../README.md#try-v0119) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.19 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
+With a [supported, patched Node.js release](../README.md#try-v0120) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.20 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
 Run `npx` in a foreground terminal. For unattended process supervision, use the native executable directly: npm can add stderr notices, and cancellation directed only at its parent PID may not reach the command. See [input and output rules](../USAGE.md#input-and-output-rules).
 
@@ -47,30 +47,30 @@ Native setup covers **Codex CLI**, **VS Code Local**, **Claude Code**, **GitHub 
 
 ## Install from GitHub
 
-On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-v0119).
+On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-v0120).
 
-1. Download `cqlmatic-0.1.19.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.19) into a new folder you plan to keep.
-2. In that folder, run `shasum -a 256 cqlmatic-0.1.19.tgz` on macOS or `sha256sum cqlmatic-0.1.19.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
+1. Download `cqlmatic-0.1.20.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.20) into a new folder you plan to keep.
+2. In that folder, run `shasum -a 256 cqlmatic-0.1.20.tgz` on macOS or `sha256sum cqlmatic-0.1.20.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
 3. Replace `CLIENT` with [your client name](#install-the-agent-skill) and run the following commands.
 
    ```sh
-   npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./cli ./cqlmatic-0.1.19.tgz
+   npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./cli ./cqlmatic-0.1.20.tgz
    ./cli/node_modules/.bin/cqlmatic --version
    ./cli/node_modules/.bin/cqlmatic skill install --client CLIENT
    ```
 
-Use the full path to `cli/node_modules/.bin/cqlmatic` in place of `npx cqlmatic@0.1.19` or `npx cqlmatic@latest` in other commands.
+Use the full path to `cli/node_modules/.bin/cqlmatic` in place of `npx cqlmatic@0.1.20` or `npx cqlmatic@latest` in other commands.
 
 ## Install on Windows
 
-Download `cqlmatic-v0.1.19-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.19 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.19). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
+Download `cqlmatic-v0.1.20-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.1.20 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.20). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
 
-Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.19`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.19` directory contains `cqlmatic.exe`, guides, examples and licenses.
+Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.1.20`; do not overwrite an existing installation. The archive's `cqlmatic-v0.1.20` directory contains `cqlmatic.exe`, guides, examples and licenses.
 
 Replace `CLIENT` with the [client name](#install-the-agent-skill). Run the extracted executable directly. To connect to CrowdStrike's MCP server later, run `& $Cqlmatic setup`.
 
 ```powershell
-$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.19/cqlmatic-v0.1.19/cqlmatic.exe'
+$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.20/cqlmatic-v0.1.20/cqlmatic.exe'
 & $Cqlmatic --version
 & $Cqlmatic --help
 & $Cqlmatic skill install --client CLIENT
@@ -277,7 +277,7 @@ In Claude Code and Codex, CQLmatic can check every NG-SIEM search the agent make
 **Using npx?** For persistent hooks, run the install command from a stable installation, such as an extracted native release. For a user-local npm install on a supported platform, use the following from outside the source checkout. Keep this directory in place. The on-demand npx cache can disappear, so the installer refuses to register its executable unless you supply a trusted stable `--program` command instead.
 
 ```sh
-npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@0.1.19
+npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@0.1.20
 "$HOME/.local/share/cqlmatic-tools/node_modules/.bin/cqlmatic" --version
 ```
 
@@ -301,7 +301,7 @@ The guard checks the call's `query_string` and tells the agent what check found.
 
 Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: MESSAGE` when check gives no position, without the query. Errors come first, then warnings, then the informational silent-cap notes (`CQL_GROUPBY_LIMIT` for a `groupBy` without `limit`, whose documented default is 20,000 groups, and `CQL_DEFAULT_ROW_LIMIT` for an informational `sort` or `table` without `limit`). When the query accepted blocking warnings with `// cqlmatic accept CODE: why the query is right`, the first line after the heading is `- Accepted blocking warnings in this query: CODE, CODE. Verify each override is intentional.`, naming each accepted code once and leaving out the reasons. A note or a denial reason is kept within 200 lines and 8,000 characters. A longer note leaves out lines from the end, warnings before any error, keeps the accepted-codes line, and ends with `- and N more. Run cqlmatic check on the query to see all.`
 
-The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. Otherwise, or when the inventory cannot be read, it checks the query without a map, so map warnings drop out. It saves no query leads and writes no file.
+The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. When no state file exists, no map is built yet, or the call targets another view, it runs static checks without a map and stays quiet on clean queries. When a configured inventory cannot be read, or its bound active map for that view cannot be loaded, it still runs static checks—including blocking static `needs-fix` warnings—and adds a redacted notice to the denial, diagnostic note, or clean-query `additionalContext` stating that only static checks ran and source/field grounding was skipped (matched discovery probes stay exempt and quiet). It saves no query leads and writes no file.
 
 A redundant valid accept is advisory. A malformed or duplicate directive blocks the search. Explain the choice in at least eight non-space characters.
 
@@ -311,11 +311,13 @@ To see whether the installed guard runs, check it with the `--client`, `--server
 cqlmatic env capture --client CLIENT --server SERVER --check
 ```
 
-The check finds the guard entry that the installer recognizes in the client's settings and runs its registered command the way the client starts it: with `/bin/sh -c` on macOS and Linux, and with PowerShell on Windows. It gives the command a synthetic search, `#repo=synthetic | sort(_count) | head(10)`, waits up to the handler's configured timeout (at most 5 seconds), then stops the command and, on macOS and Linux, every program it started, and expects a denial that names `CQL_SORT_HEAD`. It prints one line that starts with `ok:` or `failed:` and ends with `map=ready`, `map=none` or `map=unreadable`. The map status is reported separately: `map=unreadable` means the inventory cannot be read, so the guard checks queries without its map. With `--json` it prints one JSON object with the fields `healthy`, `guard`, `map`, `client`, `command`, `settings_path` and `state_path`. It exits `0` when the guard blocked the search and `1` when it did not. The check itself writes no CQLmatic file; a launcher such as `npx` may update its own cache. A `failed:` line gives the reason and says when to install again: a missing entry, an entry that cannot block a search (asynchronous, not a `command` handler, or set to a shell other than the one the installer chose), a timeout, or a command that printed nothing because its program is missing or older than the guard.
+The check validates the hook settings and handler fields first—matcher, single non-duplicate handler, `type: "command"`, synchronous execution, client/platform `shell`, Claude Code `"onFailure": "continue"` (absent on Codex), integer `timeout` from 1 to 600 seconds, and a current fail-open wrapper—before running a recognized guard command in the client's shell (`/bin/sh -c` on macOS and Linux, or PowerShell on Windows). Recognized commands include literal CQLmatic executables, `node .../cqlmatic.cjs`, `npx cqlmatic` with an optional version, and supported `guard_observer.py` prefixes wrapping one of those launchers. It sends the synthetic search `#repo=synthetic | sort(_count) | head(10)` and expects a denial naming `CQL_SORT_HEAD`, within the configured timeout. The search and version check share one deadline capped at five seconds. Once that probe passes, it runs `--version` on the recognized CQLmatic launcher (for an observer prefix, the wrapped CQLmatic launcher) and compares it with `expected_version`. Run this for each client after an upgrade, since they may point to different programs. Review an `outdated`, `unusable`, or `unverifiable` registration before relying on it.
 
-The check shows that the registered command answers in this shell and environment. It cannot show that the running client loaded or trusted the entry, as Codex asks you to with `/hooks`, or that the client starts the command with the same `PATH`. It runs only a command the installer recognizes. For a custom entry it reports that the settings have no CQLmatic guard; to test that entry, pipe a `PreToolUse` payload into its command in the client's shell.
+The text report starts with `ok:` or `failed:`. With `--json`, check `healthy`, `guard`, `reason`, `installed_version`, `expected_version`, `needs_upgrade` and `map`. The report also identifies `invocation`, `command`, `client`, `timeout_seconds`, `elapsed_ms`, `settings_path` and `state_path`. `guard` is `ok` only when the synthetic probe passes and `installed_version` matches `expected_version`; an older version reports `outdated` (`needs_upgrade: true`), while a newer or unprobed version reports `unverifiable` (`needs_upgrade` is `false` when `installed_version` is newer than `expected_version`, and `true` when the version is missing or older). `needs_upgrade` is also `true` for `wrong-matcher`, `unusable`, `no-answer`, `invalid-answer` and `wrong-answer`, and `false` for `ok`, `no-settings`, `unreadable-settings`, `not-installed`, `launch-failed`, `check-failed` and `timeout`. A `check-failed` result means the guard or its observer reported that the search could not be checked. Reinstalling consolidates CQLmatic’s own duplicate or misplaced pre-search handlers under the selected server’s matcher and preserves unrelated handlers. Map status is independent: a guard can pass the static probe even when `map=unreadable` prevents field checks. The check leaves CQLmatic files alone (and the observer excludes the synthetic probe from its event log). A launcher such as `npx` can update its own cache.
 
-The registered command ends with exit status 0 and prints nothing when CQLmatic cannot answer: when the program is missing, when an older copy at that path rejects the arguments, or when the shell cannot parse a `--program` prefix. On macOS and Linux it also prints nothing when a `--program` prefix prints a line and then fails to start its program, and a login shell that exits at the first failing command, such as zsh with `setopt ERR_EXIT` or bash with `set -e`, does not change the exit status. The client then goes on with the call as if no hook were registered. Claude Code's guard entry also sets `"onFailure": "continue"`, so a guard that fails or runs past its 5-second `timeout` lets the call go ahead there. A `--program` prefix must print nothing to standard output when it succeeds, or the client drops the guard's note; for an npm script, use `npm --silent run NAME --`.
+The check shows that the registered command answers in this shell and environment. It cannot show that the running client loaded or trusted the entry, as Codex asks you to with `/hooks`, or that the client starts the command with the same `PATH`. It runs only recognized CQLmatic or `guard_observer.py` launchers. For an unrecognized custom launcher that targets this client, server and state, `--check` refuses to run it and reports `unverifiable`; when no handler targets them at all, it reports `not-installed` (no CQLmatic guard). To test an unrecognized custom entry, pipe a `PreToolUse` payload into its command in the client's shell.
+
+If CQLmatic recognizes the search but cannot complete the check, the guard returns a fixed, redacted failure notice (`additionalContext` with no permission decision) to the agent. If a configured inventory or its bound active map for that view is unreadable, static checks still run and the denial or `additionalContext` note reports that map grounding was skipped. A notice does not block the search. The client may still continue silently if it never starts CQLmatic, the launcher fails (the managed wrapper buffers output and exits 0 silently on failure), or the client stops the hook. A quiet hook does not prove that the query was checked. Claude Code's managed guard uses `"onFailure": "continue"` (and `"shell": "powershell"` on Windows). Keep a custom `--program` prefix quiet on standard output when it succeeds. For an npm script use `npm --silent run NAME --`.
 
 The standard executable uses a direct invocation in the shell's fail-open handler. A custom `--program` prefix keeps the additional parsing step. Installation recognizes earlier managed wrappers so you can update an existing command.
 
@@ -363,7 +365,7 @@ cqlmatic env capture --client claude-code --server example --hooks capture,guard
 
 Use the actual paths to the script and native executable. The hook shell interprets the command prefix verbatim. Review quoting and the state path before removing `--dry-run`. Close the client before changing its settings.
 
-The built-in `--check` skips custom launchers. To test this prefix offline, pipe a synthetic payload into it. Use the server name from the installation in both the tool name and `--server`. For Codex, also change the client name in the initialization, installation and test commands.
+After installation, `cqlmatic env capture --client CLIENT --server SERVER --check` recognizes supported `guard_observer.py` prefixes that wrap a recognized CQLmatic launcher (for example `python3` or Windows `py`, optional safe flags such as `-I`/`-u`/`-B`/`-s`/`-S`/`-E`, optional Unix `env VAR=VAL`, `guard_observer.py`, the log path, and a literal `cqlmatic` executable, `node .../cqlmatic.cjs`, or `npx cqlmatic`): it probes the registered observer command without writing to the event log and verifies `--version` on the wrapped CQLmatic launcher. Unrecognized custom wrappers are not executed and report `unverifiable`. You can also test the observer prefix directly before installing (or with an unrecognized launcher) by piping the synthetic payload into it. Use the server name from the installation in both the tool name and `--server`. For Codex, also change the client name in the initialization, installation and test commands.
 
 ```sh
 printf '%s\n' '{"hook_event_name":"PreToolUse","session_id":"cqlmatic-guard-health-check","tool_use_id":"cqlmatic-guard-health-check","tool_name":"mcp__example__falcon_search_ngsiem","tool_input":{"repository":"cqlmatic-guard-health-check","query_string":"#repo=synthetic | sort(_count) | head(10)"}}' | \
@@ -371,14 +373,14 @@ printf '%s\n' '{"hook_event_name":"PreToolUse","session_id":"cqlmatic-guard-heal
   env capture --client claude-code --server example
 ```
 
-Expect a denial naming `CQL_SORT_HEAD`. The observer excludes this synthetic call from the event log. After using the client, inspect `cqlmatic status --guard-events /private-dir/events.jsonl --guard-client claude-code --guard-server example`. To switch back to direct hooks, remove the custom entries with the original prefix first. Repeat any explicit `--state` on both commands.
+Expect a denial naming `CQL_SORT_HEAD`. The observer excludes this synthetic call from the event log. After using the client, inspect `cqlmatic status --guard-events /private-dir/events.jsonl --guard-client claude-code --guard-server example`. A plain `--install` without `--program` leaves an observer entry untouched as `manual`; to update the wrapped CQLmatic binary while keeping the same script and log path, rerun `--install --program` with the updated prefix. To switch back to direct hooks, remove the observer entries with the original prefix first, then install direct hooks. Repeat any explicit `--state` on both commands.
 
 ```sh
 cqlmatic env capture --client claude-code --server example --install --hooks none --program "$observer"
 cqlmatic env capture --client claude-code --server example --install --hooks capture,guard
 ```
 
-The wrapper allows four seconds for the guard subprocess inside the host's five-second limit. It forwards the guard output unchanged. It counts a subprocess timeout or launch failure against an executed search only when a matching `PostToolUse` arrives. It ignores the synthetic health probe and records a silent guard result as unknown. The log contains the tool name, timestamps, outcome and digests of the session, call and arguments. It omits query and result text. Treat digests as sensitive. The wrapper stops appending at 16 MiB. Create a new file and update the prefix before reaching that limit.
+For a recognized `PreToolUse` search call, the observer allows three seconds on Windows and four seconds elsewhere for the guard inside the host's five-second limit and terminates the child process tree on timeout or stdout over 64 KiB. It forwards child stdout only when the child exits 0 and emits either empty/whitespace output (forwarded as empty and logged as `unknown`) or strict UTF-8 JSON (no duplicate keys or non-standard constants) within 64 KiB whose only top-level key is `hookSpecificOutput` with `hookEventName: "PreToolUse"` and either a non-blank `deny` (`permissionDecision` + `permissionDecisionReason`, logged as `denied`) or a non-blank `additionalContext` (logged as `hook_failed` if it is the guard's fixed failure notice, otherwise `advisory`). Validated answers—including denials—are forwarded even if the log file is missing, unreadable, wrong-client, a symlink, or cannot be appended. On launch failure, timeout, non-zero exit (even with a denial on stdout), oversized stdout, or malformed/unexpected JSON, the observer discards child stdout, emits one fixed redacted `additionalContext` failure notice with no permission decision, and logs `launch_failed`, `timeout`, or `hook_failed`. On `PostToolUse` and `PostToolUseFailure`, it records `tool_call` (`executed: true`) for recognized searches before running capture with a 30-second timeout, and never forwards stdout or emits a `PreToolUse` notice. Unrecognized tools, servers, phases, or stdin over 16 MiB stay silent and log nothing. The observer forwards the synthetic health probe's validated answer while excluding it from the event log. Logging is opt-in to an initialized regular file matching the client header (refusing symlinks on POSIX), contains tool name, timestamps, outcome, and SHA-256 digests of session, call ID, and arguments (omitting query and result text; treat digests as sensitive), and stops appending at 16 MiB. Create a new file and update the prefix before reaching that limit.
 
 The wrapper always marks coverage incomplete. It cannot observe a host that never starts it, a kill before it records an event, or every client-side failure. An unavailable log or missing call ID can also prevent a match. Pass-through alone has no pre-search guard.
 

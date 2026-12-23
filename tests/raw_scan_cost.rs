@@ -1,10 +1,12 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::{CheckRequest, Context, Outcome, Severity},
     language::{parser, validate},
 };
 use serde_json::json;
-use std::process::Command;
 
 fn raw_scan_notes(query: &str) -> usize {
     let pipeline = parser::parse(query).unwrap();
@@ -125,7 +127,7 @@ fn typed_generation_uses_the_same_advisory_and_keeps_the_query() {
 #[test]
 fn fail_on_warning_does_not_fail_the_scan_note() {
     for fail_on_warning in [false, true] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        let mut command = cli_support::isolated_command();
         command.args(["check", "regex(\"needle\")", "--json"]);
         if fail_on_warning {
             command.arg("--fail-on-warning");

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::*,
@@ -8,7 +11,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -262,15 +265,14 @@ impl Drop for Temp {
 }
 
 fn cli(command: &str, request: &Value, pack: &Path, json_output: bool, flags: &[&str]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-    child
-        .args([command, "--request", "-", "--pack"])
+    let mut cmd = cli_support::isolated_command();
+    cmd.args([command, "--request", "-", "--pack"])
         .arg(pack)
         .args(flags);
     if json_output {
-        child.arg("--json");
+        cmd.arg("--json");
     }
-    let mut child = child
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -806,7 +808,8 @@ fn cli_merges_partial_policy_and_preserves_fail_on_warning() {
 
 #[test]
 fn jsonl_early_failures_keep_effective_flags_and_recover() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut command = cli_support::isolated_command();
+    let mut child = command
         .args([
             "check",
             "--jsonl",

@@ -1,3 +1,6 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     contracts::{Cloud, Diagnostic, EnvironmentId, Scope},
     discovery::{self, DiscoverRequest, PARTIAL_LISTING_BUDGET, PARTIAL_LISTING_METHOD},
@@ -7,7 +10,7 @@ use cqlmatic::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -77,17 +80,7 @@ impl Workspace {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            command.env(key, &self.root);
-        }
-        command
+        cli_support::command_in(&self.root)
     }
 
     fn call(&self, action: Value) -> Value {
@@ -184,6 +177,16 @@ impl Workspace {
         fields: &[&str],
         predecessor: Option<&Pack>,
     ) -> NativeArtifacts {
+        self.run_native_with_presence(request, fields, predecessor, true)
+    }
+
+    fn run_native_with_presence(
+        &self,
+        request: DiscoverRequest,
+        fields: &[&str],
+        predecessor: Option<&Pack>,
+        present: bool,
+    ) -> NativeArtifacts {
         let id = self.next_run.fetch_add(1, Ordering::Relaxed);
         let dir = self.root.join(format!("native-run-{id}"));
         fs::create_dir(&dir).unwrap();
@@ -195,6 +198,17 @@ impl Workspace {
         }
         mcp::init_resumable(request.clone(), &state, &pack, &receipt, Transport::Native).unwrap();
         let mut backend = NativeBackend::for_request(&request, fields);
+        if !present {
+            for row in backend.answers.values_mut().flatten() {
+                if let Some(object) = row.as_object_mut() {
+                    for (key, value) in object {
+                        if key.starts_with('c') && key[1..].bytes().all(|c| c.is_ascii_digit()) {
+                            *value = json!(0);
+                        }
+                    }
+                }
+            }
+        }
         let output = mcp::run_native(&state, &mut backend).unwrap();
         assert_eq!(output.status, "complete", "{:?}", output.diagnostics);
         NativeArtifacts { state, pack }
@@ -542,6 +556,426 @@ fn unproven_pack_with_measured_field(start_day: u32, end_day: u32, field_name: &
         },
     )
     .unwrap()
+}
+
+fn residual_fixture(undated_positive: bool) -> Pack {
+    let old = unproven_pack_with_measured_field(3, 4, "a_items");
+    let mut data = old.data.clone();
+    if undated_positive {
+        data.fields[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("observation_window");
+    }
+    data.fields.push(json!({
+        "id":"env:field:later","source_id":data.sources[0]["id"],"path":"z_request",
+        "is_tag":false,"data_type":"unknown","evidence_kind":"documented",
+        "provenance_ids":["prov:unproven:pop"]
+    }));
+    Pack::new(target_env(), old.created_at, data).unwrap()
+}
+
+fn residual_request(retry: bool) -> Value {
+    json!({"kind":"prepare-native-residual","source_id":discovery::source_id(&target_scope()),
+        "start":day(2),"end":day(4),"max_fields":1,"max_queries":40,"max_seconds":600,"retry":retry})
+}
+
+#[test]
+fn residual_predictable_conflict_allows_later_fields_and_reports_all_blocked() {
+    let ws = Workspace::new("residual-order");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(false));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let before = fs::read(ws.state()).unwrap();
+    let prepared = ws.call(residual_request(false));
+    assert_eq!(
+        prepared["action"]["request"]["population_fields"][0]["fields"],
+        json!(["z_request"])
+    );
+    assert_eq!(
+        prepared["action"]["residual"]["reason_counts"]["older-field-window"],
+        1
+    );
+    assert_eq!(fs::read(ws.state()).unwrap(), before);
+    let followup = ws.run_native(
+        serde_json::from_value(prepared["action"]["request"].clone()).unwrap(),
+        &[],
+        None,
+    );
+    let imported = ws.import_native(&followup);
+    assert!(
+        imported["action"]["native_adoption"]["credited_fields"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let blocked = ws.call(residual_request(false));
+    assert!(blocked["action"]["request"].is_null(), "{blocked}");
+    assert_eq!(blocked["action"]["residual"]["pending"], true);
+    assert_eq!(blocked["action"]["authorization_required"], false);
+    let deliberate = ws.call(residual_request(true));
+    assert_eq!(
+        deliberate["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    let mut newer = residual_request(false);
+    newer["end"] = json!(day(5));
+    assert_eq!(
+        ws.call(newer)["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+}
+
+#[test]
+fn residual_result_dependent_conflict_survives_reload_and_matching_positive_clears_it() {
+    let ws = Workspace::new("residual-contradiction");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(true));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let first = ws.call(residual_request(false));
+    assert_eq!(
+        first["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    let request: DiscoverRequest =
+        serde_json::from_value(first["action"]["request"].clone()).unwrap();
+    let zero = ws.run_native_with_presence(request.clone(), &[], None, false);
+    let imported = ws.import_native(&zero);
+    assert_eq!(
+        imported["action"]["native_adoption"]["reason_counts"]["conflicting-field"], 1,
+        "{imported}"
+    );
+    assert_eq!(
+        imported["action"]["residual_retry_record"]["status"],
+        "saved"
+    );
+    assert_eq!(
+        imported["status"]["sources"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["field"] == "a_items")
+            .unwrap()["observed"],
+        true
+    );
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let mut data = active.data.clone();
+    data.fields.push(
+        json!({"id":"env:field:unrelated","source_id":data.sources[0]["id"],
+        "path":"zz_misc","is_tag":false,"data_type":"unknown","evidence_kind":"documented",
+        "provenance_ids":data.fields[0]["provenance_ids"]}),
+    );
+    ws.import_plain_pack(
+        "unrelated.json",
+        &Pack::new(target_env(), active.created_at, data).unwrap(),
+    );
+    let second = ws.call(residual_request(false));
+    assert_eq!(
+        second["action"]["request"]["population_fields"][0]["fields"],
+        json!(["z_request"]),
+        "{second}"
+    );
+    assert_eq!(
+        second["action"]["residual"]["reason_counts"]["conflicting-field"],
+        1
+    );
+    let mut different_window = residual_request(false);
+    different_window["start"] = json!(day(1));
+    assert_eq!(
+        ws.call(different_window)["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    let retry = ws.call(residual_request(true));
+    assert_eq!(
+        retry["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    let positive = ws.run_native(request, &[], None);
+    let matched = ws.import_native(&positive);
+    assert!(
+        matched["action"]["native_adoption"]["credited_fields"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let remaining = ws.call(residual_request(false));
+    assert_eq!(remaining["action"]["residual"]["blocked_total"], 0);
+    assert_eq!(
+        remaining["action"]["request"]["population_fields"][0]["fields"],
+        json!(["z_request"])
+    );
+}
+
+#[test]
+fn native_adoption_pages_are_bounded_and_inspection_is_read_only() {
+    let ws = Workspace::new("native-audit-pages");
+    ws.confirm_full_selected();
+    let names: Vec<_> = (0..125).map(|i| format!("items_{i:03}")).collect();
+    let fields: Vec<_> = names.iter().map(String::as_str).collect();
+    let run = ws.run_native(native_partial_full_request(1, 2, None), &fields, None);
+    let pack: Pack = serde_json::from_slice(&fs::read(&run.pack).unwrap()).unwrap();
+    ws.import_plain_pack("before-proof.json", &pack);
+    let unattached = ws.call(json!({"kind":"inspect-native-proof","proof_file":run.state}));
+    assert_eq!(
+        unattached["action"]["native_adoption"]["credited_fields"],
+        0
+    );
+    let imported = ws.import_native(&run);
+    assert_eq!(
+        imported["action"]["pack_updated"], false,
+        "exact proof can attach without replacing data"
+    );
+    assert_eq!(imported["action"]["native_proof_added"], true);
+    let audit = &imported["action"]["native_adoption"];
+    assert_eq!(audit["fields"].as_array().unwrap().len(), 50);
+    assert!(audit["requested_fields"].as_u64().unwrap() >= 125);
+    let before = fs::read(ws.state()).unwrap();
+    let mut next = audit["next_offset"].as_u64();
+    let mut seen: BTreeSet<String> = audit["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["field"].as_str().unwrap().into())
+        .collect();
+    while let Some(offset) = next {
+        let page = ws.call(json!({"kind":"inspect-native-proof","proof_file":run.state,"offset":offset,"limit":50}));
+        let audit = &page["action"]["native_adoption"];
+        for field in audit["fields"].as_array().unwrap() {
+            assert!(seen.insert(field["field"].as_str().unwrap().into()));
+        }
+        next = audit["next_offset"].as_u64();
+    }
+    assert!(names.iter().all(|name| seen.contains(name)));
+    assert_eq!(fs::read(ws.state()).unwrap(), before);
+}
+
+#[test]
+fn invalid_and_missing_retry_history_stays_explainable_without_changing_inventory() {
+    let ws = Workspace::new("residual-invalid-history");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(true));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let retry_file = retry_sidecar(&ws);
+    fs::write(&retry_file, b"{").unwrap();
+    let before = fs::read(ws.state()).unwrap();
+    let invalid = ws.call(residual_request(false));
+    assert!(invalid["action"]["request"].is_null());
+    assert_eq!(invalid["action"]["residual"]["retry_history"], "invalid");
+    assert_eq!(invalid["action"]["residual"]["pending"], true);
+    assert_eq!(fs::read(&retry_file).unwrap(), b"{");
+    assert_eq!(
+        ws.call(residual_request(true))["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    fs::remove_file(&retry_file).unwrap();
+    let missing = ws.call(residual_request(false));
+    assert_eq!(missing["action"]["residual"]["retry_history"], "missing");
+    assert_eq!(
+        missing["action"]["residual"]["retry_history_uncertain"],
+        true
+    );
+    assert_eq!(
+        missing["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    assert_eq!(fs::read(ws.state()).unwrap(), before);
+}
+
+#[test]
+fn intentional_retry_recovers_readable_invalid_history_and_preserves_its_bytes() {
+    let ws = Workspace::new("residual-recover-history");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(true));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let retry_file = retry_sidecar(&ws);
+    fs::write(&retry_file, b"{").unwrap();
+    let prepared = ws.call(residual_request(true));
+    let run = ws.run_native(
+        serde_json::from_value(prepared["action"]["request"].clone()).unwrap(),
+        &[],
+        None,
+    );
+    let imported = ws.import_native(&run);
+    assert_eq!(
+        imported["action"]["residual_retry_record"]["status"],
+        "saved"
+    );
+    assert_eq!(
+        imported["action"]["residual_retry_record"]["history_recovered"],
+        true
+    );
+    assert_eq!(
+        fs::read(retry_file.with_extension("invalid.json")).unwrap(),
+        b"{"
+    );
+    assert!(serde_json::from_slice::<Value>(&fs::read(&retry_file).unwrap()).is_ok());
+    let after = ws.call(residual_request(false));
+    assert_eq!(after["action"]["residual"]["retry_history"], "valid");
+    assert_eq!(after["action"]["residual"]["retry_history_uncertain"], true);
+}
+
+#[test]
+fn read_only_native_inspection_and_preparation_create_no_inventory_lock() {
+    let ws = Workspace::new("native-read-only");
+    ws.confirm_full_selected();
+    let run = ws.run_native(native_partial_full_request(1, 2, None), &["items"], None);
+    let imported = ws.import_native(&run);
+    let inspection = imported["action"]["native_adoption"]["inspect"].clone();
+    assert!(inspection["offset"].is_number());
+    let lock = cqlmatic::storage::writer_lock_path(&ws.state()).unwrap();
+    fs::remove_file(&lock).unwrap();
+    let before = fs::read(ws.state()).unwrap();
+    ws.call(inspection);
+    ws.call(residual_request(false));
+    assert!(!lock.exists());
+    assert_eq!(fs::read(ws.state()).unwrap(), before);
+}
+
+fn retry_sidecar(ws: &Workspace) -> PathBuf {
+    fs::read_dir(ws.state().parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-residual-retries.json")
+        })
+        .unwrap()
+}
+
+#[test]
+fn auxiliary_sample_conflict_does_not_suppress_an_untried_full_window_positive() {
+    let ws = Workspace::new("residual-sample-conflict");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(true));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let run = ws.run_native_with_presence(
+        native_partial_full_request(2, 4, None),
+        &["a_items"],
+        None,
+        false,
+    );
+    let imported = ws.import_native(&run);
+    assert_eq!(
+        imported["action"]["native_adoption"]["reason_counts"]["conflicting-field"],
+        1
+    );
+    let next = ws.call(residual_request(false));
+    assert_eq!(
+        next["action"]["request"]["population_fields"][0]["fields"],
+        json!(["a_items"])
+    );
+    assert_eq!(next["action"]["residual"]["retry_history_uncertain"], true);
+}
+
+#[test]
+fn corrupt_retry_history_preserves_the_verified_field_blocker() {
+    let ws = Workspace::new("residual-corrupt-blocker");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(false));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    fs::write(retry_sidecar(&ws), b"{").unwrap();
+    let next = ws.call(residual_request(false));
+    assert!(next["action"]["request"].is_null());
+    assert_eq!(
+        next["action"]["residual"]["reason_counts"]["older-field-window"],
+        1
+    );
+    assert_eq!(
+        next["action"]["residual"]["reason_counts"]["retry-history-invalid"],
+        1
+    );
+}
+
+#[test]
+fn retry_history_failure_after_commit_does_not_claim_to_roll_back_the_import() {
+    let ws = Workspace::new("residual-write-failure");
+    ws.confirm_full_selected();
+    ws.import_plain_pack("initial.json", &residual_fixture(true));
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let first = ws.call(residual_request(false));
+    let request = serde_json::from_value(first["action"]["request"].clone()).unwrap();
+    let retry_file = retry_sidecar(&ws);
+    fs::remove_file(&retry_file).unwrap();
+    fs::create_dir(&retry_file).unwrap();
+    let positive = ws.run_native(request, &[], None);
+    let before = fs::read(ws.state()).unwrap();
+    let imported = ws.import_native(&positive);
+    assert_eq!(imported["action"]["pack_updated"], true);
+    assert_eq!(imported["action"]["native_proof_added"], true);
+    assert_eq!(
+        imported["action"]["residual_retry_record"]["status"],
+        "not-saved"
+    );
+    assert_eq!(
+        imported["action"]["residual_retry_record"]["inventory_saved"],
+        true
+    );
+    assert_ne!(fs::read(ws.state()).unwrap(), before);
+    assert!(retry_file.is_dir());
+    let blocked = ws.call(residual_request(false));
+    assert!(blocked["action"]["request"].is_null());
+    assert_eq!(blocked["action"]["residual"]["retry_history"], "invalid");
+}
+
+#[test]
+fn premerged_native_pack_explains_retained_older_field_without_skipped_field_records() {
+    let ws = Workspace::new("residual-premerged");
+    ws.confirm_full_selected();
+    let fixture = residual_fixture(false);
+    let mut data = fixture.data;
+    data.fields[0]["coverage"]["rate"] = json!(1.0);
+    ws.import_plain_pack(
+        "initial.json",
+        &Pack::new(target_env(), fixture.created_at, data).unwrap(),
+    );
+    let census = ws.run_native(native_sources_only_census_request(4, 5), &[], None);
+    ws.import_native(&census);
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let first = ws.call(residual_request(true));
+    let request = serde_json::from_value(first["action"]["request"].clone()).unwrap();
+    let run = ws.run_native(request, &[], Some(&active));
+    let imported = ws.import_native(&run);
+    assert!(
+        imported["action"]["not_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| record["collection"] != "fields"),
+        "{imported}"
+    );
+    let field = imported["action"]["native_adoption"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["field"] == "a_items")
+        .unwrap();
+    assert_eq!(field["reason"], "older-field");
+    assert_eq!(field["credited"], false);
+    assert_eq!(imported["action"]["native_adoption"]["requested_fields"], 1);
+    assert_eq!(
+        imported["action"]["native_adoption"]["requested_credited_fields"],
+        0
+    );
+    let repeated = ws.call(residual_request(false));
+    assert_eq!(
+        repeated["action"]["request"]["population_fields"][0]["fields"],
+        json!(["z_request"])
+    );
 }
 
 #[test]

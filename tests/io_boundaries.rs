@@ -1,10 +1,13 @@
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::storage;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -89,7 +92,7 @@ fn discovery_output_conflicts_fail_before_credentials_or_network() {
         dir.0.join(".active.json.lock"),
         blocked.join("receipt.json"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+        let out = cli_support::command_in(&dir.0)
             .args(["env", "discover", "--execute", "--request"])
             .arg(&request)
             .arg("--pack")
@@ -112,7 +115,8 @@ fn discovery_output_conflicts_fail_before_credentials_or_network() {
 #[test]
 fn human_diagnostics_cannot_execute_terminal_controls() {
     let payload = json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"steps":[{"op":"call","function":"bad\u{1b}[2J\u{7}","args":[]}]}}});
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut command = cli_support::isolated_command();
+    let mut child = command
         .args(["generate", "--request", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -133,7 +137,8 @@ fn human_diagnostics_cannot_execute_terminal_controls() {
 }
 #[test]
 fn closed_output_streams_return_errors_without_panicking() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cqlmatic"))
+    let mut command = cli_support::isolated_command();
+    let mut child = command
         .args(["generate", "--request", "-", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

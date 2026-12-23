@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::OnceLock,
 };
 
@@ -1211,18 +1211,236 @@ pub fn static_field_list(value: &Value) -> Option<Vec<&str>> {
     }
 }
 
+/// Only expand projections for names the query can read. These are candidates for
+/// filtering, never evidence that the input contains a column.
+pub(crate) struct ProjectionNames<'a> {
+    root: &'a Pipeline,
+    names: std::cell::OnceCell<Option<BTreeSet<String>>>,
+}
+
+impl<'a> ProjectionNames<'a> {
+    pub fn new(root: &'a Pipeline) -> Self {
+        Self {
+            root,
+            names: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn exceeded_budget(&self) -> bool {
+        matches!(self.names.get(), Some(None))
+    }
+
+    pub fn expanded(&self) -> Option<&BTreeSet<String>> {
+        self.names.get()?.as_ref()
+    }
+
+    pub fn get(&self) -> Option<&BTreeSet<String>> {
+        self.names
+            .get_or_init(|| {
+                let mut names = BTreeSet::from(["@timestamp".into()]);
+                projection_names(self.root, &mut names);
+                let masks: Vec<_> = names
+                    .extract_if(.., |name| name.contains(['*', '?']))
+                    .collect();
+                let arrays: Vec<_> = names
+                    .iter()
+                    .filter_map(|name| name.strip_suffix("[]").map(str::to_owned))
+                    .collect();
+                let mut budget = crate::contracts::MAX_QUERY_UTF16;
+                for base in arrays {
+                    let prefix = format!("{base}[");
+                    // A literal removal can distinguish two otherwise equivalent indices.
+                    let literals = names
+                        .range(prefix.clone()..)
+                        .take_while(|s| s.starts_with(&prefix))
+                        .filter(|s| s.ends_with(']') && !s.ends_with("[]"));
+                    let patterns: Vec<_> =
+                        masks.iter().chain(literals).map(String::as_str).collect();
+                    let members = projected_members(&prefix, &patterns, &mut budget)?;
+                    names.extend(members);
+                }
+                Some(names)
+            })
+            .as_ref()
+    }
+}
+
+/// A whole-array read may never name a concrete index. Walk the globs together
+/// and keep one member for each distinct set of matching patterns. For example,
+/// [1?] and [?2] need a shared representative [12] as well as separate ones.
+fn projected_members(prefix: &str, patterns: &[&str], budget: &mut usize) -> Option<Vec<String>> {
+    // Each position names a pattern and the byte offset of its unmatched suffix.
+    // A star can consume the character or let the next token consume it.
+    let advance = |positions: &[(usize, usize)], ch: char| {
+        let mut next = Vec::new();
+        for &(id, offset) in positions {
+            let pattern = patterns[id];
+            let suffix = &pattern[offset..];
+            let tail = suffix.trim_start_matches('*');
+            if tail.len() < suffix.len() {
+                next.push((id, pattern.len() - tail.len() - 1));
+            }
+            if let Some(rest) = tail.strip_prefix(['?', ch]) {
+                next.push((id, pattern.len() - rest.len()));
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        next
+    };
+    let mut start: Vec<_> = (0..patterns.len()).map(|id| (id, 0)).collect();
+    for ch in prefix.chars() {
+        if start.is_empty() {
+            break;
+        }
+        *budget = budget.checked_sub(start.len())?;
+        start = advance(&start, ch);
+    }
+    let mut queue = VecDeque::from([(start, String::new())]);
+    let mut seen = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    let mut members = Vec::new();
+    // Equivalent prefixes have identical continuations, even for unbounded '*'.
+    // Bound the combined state and string expansion across all arrays in the query.
+    while let Some((positions, digits)) = queue.pop_front() {
+        for digit in '0'..='9' {
+            let next = advance(&positions, digit);
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            *budget = budget.checked_sub(next.len() + digits.len() + 1)?;
+            let index = format!("{digits}{digit}");
+            let mut matches: Vec<_> = advance(&next, ']')
+                .into_iter()
+                .filter_map(|(id, pos)| {
+                    patterns[id][pos..]
+                        .trim_start_matches('*')
+                        .is_empty()
+                        .then_some(id)
+                })
+                .collect();
+            matches.dedup();
+            // Keep the empty set too. Outside a narrowing projection, dropping
+            // a literal index still leaves other possible indices.
+            if emitted.insert(matches) {
+                *budget = budget.checked_sub(prefix.len() + index.len() + 1)?;
+                members.push(format!("{prefix}{index}]"));
+            }
+            queue.push_back((next, index));
+        }
+    }
+    Some(members)
+}
+
+fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
+    use crate::language::ast::Filter;
+    fn filter(f: &Filter, names: &mut BTreeSet<String>) {
+        match f {
+            Filter::Compare { field, .. } => {
+                names.insert(field.clone());
+            }
+            Filter::And(xs) | Filter::Or(xs) => xs.iter().for_each(|x| filter(x, names)),
+            Filter::Not(x) => filter(x, names),
+            Filter::Call(c) => call(c, names),
+            _ => {}
+        }
+    }
+    fn call(c: &Call, names: &mut BTreeSet<String>) {
+        let Some(resolved) = resolve(c) else {
+            return;
+        };
+        let spec = resolved.function;
+        names.extend(
+            spec.default_read_fields(&resolved.arguments)
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        for (name, v) in &resolved.ordered {
+            match spec.argument_role(name) {
+                ArgumentRole::InputField | ArgumentRole::ForeignField | ArgumentRole::Removal => {
+                    for field in fields(v) {
+                        if name == "array" && spec.name.starts_with("array:") {
+                            names.insert(format!("{}[]", field.trim_end_matches("[]")));
+                        } else {
+                            names.insert(field);
+                        }
+                    }
+                }
+                ArgumentRole::Renames => names.extend(
+                    rename_bindings(&resolved.arguments)
+                        .into_iter()
+                        .map(|(old, _)| old.to_owned()),
+                ),
+                _ => value(v, names),
+            }
+        }
+        for query in &resolved.queries {
+            value(query, names);
+        }
+    }
+    fn value(v: &Value, names: &mut BTreeSet<String>) {
+        match v {
+            Value::Word(s) => {
+                names.insert(s.clone());
+            }
+            Value::Call(c) => call(c, names),
+            Value::Query { pipeline, .. } => projection_names(pipeline, names),
+            Value::Array(xs) => xs.iter().for_each(|x| value(x, names)),
+            Value::Binary { left, right, .. } => {
+                value(left, names);
+                value(right, names);
+            }
+            Value::Unary { value: v, .. } => value(v, names),
+            _ => {}
+        }
+    }
+    for step in &pipeline.steps {
+        match step {
+            Step::Filter(f) => filter(f, names),
+            Step::Call(c) => call(c, names),
+            Step::Assign { value: v, .. } => value(v, names),
+            Step::Case(branches) => branches.iter().for_each(|p| projection_names(p, names)),
+            Step::Match { field, arms } => {
+                names.insert(field.clone());
+                for (_, p) in arms {
+                    projection_names(p, names);
+                }
+            }
+            Step::Link { field, .. } => {
+                names.insert(field.clone());
+            }
+        }
+    }
+}
+
 /// Match a whole field name, with '*' for any sequence and '?' for one character.
 pub fn field_pattern_matches(pattern: &str, text: &str) -> bool {
+    match_pattern(pattern, text, false)
+}
+
+/// An empty array index represents all possible index widths. Only a star can
+/// cover that span. Single-character matches are checked on concrete reads.
+pub(crate) fn projection_matches(pattern: &str, field: &str) -> bool {
+    match_pattern(pattern, field, true)
+}
+
+fn match_pattern(pattern: &str, text: &str, logical_indices: bool) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern == text;
     }
     let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let mut t = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if logical_indices && ch == ']' && t.last() == Some(&Some('[')) {
+            t.push(None);
+        }
+        t.push(Some(ch));
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star = None;
     let mut match_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && t[ti].is_some_and(|ch| p[pi] == '?' || p[pi] == ch) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -1434,6 +1652,45 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     Some((outputs, retains))
 }
 
+fn filter_writes_for_aggregate(
+    filter: &crate::language::ast::Filter,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    use crate::language::ast::{Filter, Pattern};
+    match filter {
+        Filter::And(items) | Filter::Or(items) => items
+            .iter()
+            .all(|item| filter_writes_for_aggregate(item, out)),
+        Filter::Not(inner) => filter_writes_for_aggregate(inner, out),
+        Filter::Compare {
+            value: Pattern::Regex { pattern, .. },
+            ..
+        }
+        | Filter::Text(Pattern::Regex { pattern, .. }) => {
+            let Ok(info) = crate::language::validate::regex_analysis(pattern) else {
+                return false;
+            };
+            out.extend(info.captures);
+            true
+        }
+        Filter::Compare {
+            value: Pattern::Parameter(_),
+            ..
+        }
+        | Filter::Text(Pattern::Parameter(_)) => false,
+        Filter::Call(call) => crate::app::pure_filter_call(call),
+        Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => true,
+    }
+}
+
+fn filter_preserves_field(filter: &crate::language::ast::Filter, field: &str) -> bool {
+    let mut writes = BTreeSet::new();
+    filter_writes_for_aggregate(filter, &mut writes)
+        && !writes
+            .iter()
+            .any(|written| crate::app::field_change_covers(written, field))
+}
+
 /// Exact output names that more than one grouping key or direct aggregate of a `stats` or
 /// `groupBy` call writes. A value selector's copy of a grouping key equals the key, so it does not
 /// count. A call with unresolved or parameterized arguments reports none.
@@ -1474,9 +1731,10 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
                     matches!(
                         steps.split_last(),
                         Some((last, prefix))
-                            if prefix
-                                .iter()
-                                .all(|step| matches!(step.as_ref(), Step::Filter(_)))
+                            if prefix.iter().all(|step| matches!(
+                                step.as_ref(),
+                                Step::Filter(filter) if filter_preserves_field(filter, name)
+                            ))
                                 && matches!(
                                     last.as_ref(),
                                     Step::Call(call) if selector_copies(call, name)
@@ -1689,6 +1947,9 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                         outputs = branch_outputs;
                         retains &= retains_branch;
                         complete = branches_complete;
+                    }
+                    Step::Filter(filter) => {
+                        complete &= filter_writes_for_aggregate(filter, &mut outputs);
                     }
                     _ => {}
                 }

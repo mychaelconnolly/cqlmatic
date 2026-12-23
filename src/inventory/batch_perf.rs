@@ -310,6 +310,7 @@ impl IndexedPack {
             .map(|builder| IndexedPackSource {
                 source: builder.source,
                 pack: Pack {
+                    reviewed_selectors: Default::default(),
                     format_version: pack.format_version,
                     profile_id: pack.profile_id.clone(),
                     producer_version: pack.producer_version.clone(),
