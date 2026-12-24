@@ -1038,7 +1038,18 @@ pub(super) fn ensure_predecessor(state: &State) -> Result<(), Diagnostic> {
         return Ok(());
     }
     let session = state.session.as_ref().ok_or_else(tampered)?;
-    session.verified_predecessor(&state.pack).map(|_| ())
+    session
+        .verified_predecessor(&state.pack)
+        .map(|_| ())
+        .map_err(|mut diagnostic| {
+            if session.transport == Transport::Native && diagnostic.code == "LOCAL_IO" {
+                diagnostic.message = format!(
+                    "Cannot read starting pack {:?}. {}",
+                    state.pack, diagnostic.message
+                );
+            }
+            diagnostic
+        })
 }
 
 pub fn init_resumable(
@@ -2240,10 +2251,177 @@ struct NativeBackend<'a, B> {
     reserved_attempt: Option<usize>,
     answer_received_at: Option<String>,
     write_failure: Option<Diagnostic>,
+    unsaved_start: Option<(usize, Instant)>,
 }
 
-fn checkpoint_write_failed(diagnostic: &Diagnostic) -> bool {
+pub(super) fn checkpoint_write_failed(diagnostic: &Diagnostic) -> bool {
     matches!(diagnostic.code.as_str(), "LOCAL_IO" | "PACK_DURABILITY")
+}
+
+pub(super) fn add_native_resume_advice(diagnostic: &mut Diagnostic) {
+    diagnostic
+        .message
+        .truncate(diagnostic.message.trim_end_matches('.').len());
+    diagnostic.message.push_str(". Restore file access, then run cqlmatic env discover --execute --state FILE --resume with the same state file.");
+}
+
+pub fn native_checkpoint_error(
+    path: &Path,
+    diagnostic: Diagnostic,
+) -> Result<StepOutput, Diagnostic> {
+    if !checkpoint_write_failed(&diagnostic) || matches!(path.try_exists(), Ok(false)) {
+        return Err(diagnostic);
+    }
+    native_storage_reply(path, diagnostic, None, None)
+}
+
+fn native_storage_reply(
+    path: &Path,
+    mut diagnostic: Diagnostic,
+    live: Option<&State>,
+    unsaved_start: Option<usize>,
+) -> Result<StepOutput, Diagnostic> {
+    let saved = match read_state(path) {
+        Ok(state)
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.transport == Transport::Native) =>
+        {
+            Some(state)
+        }
+        Ok(_) => return Err(diagnostic),
+        Err(d) if checkpoint_write_failed(&d) => None,
+        Err(d) => return Err(d),
+    };
+    let checkpoint = format!("{path:?}");
+    if !diagnostic.message.contains(&checkpoint) {
+        diagnostic.message = format!("Native run checkpoint {checkpoint}. {}", diagnostic.message);
+    }
+    let unknown = saved
+        .as_ref()
+        .is_some_and(native_recovery::has_unknown_job_in_flight)
+        || saved.is_none() && unsaved_start.is_some();
+    if unknown {
+        diagnostic
+            .message
+            .truncate(diagnostic.message.trim_end_matches('.').len());
+        if let Some(index) = unsaved_start {
+            let attempt = live
+                .and_then(|state| state.session.as_ref())
+                .and_then(|session| session.attempts.get(index));
+            if let Some(attempt) = attempt
+                && let Some(job) = &attempt.job_id
+            {
+                diagnostic.message.push_str(&format!(
+                    ". The job ID was not saved. Job {job:?}: deletion {}",
+                    if attempt.outcome == "cancelled" {
+                        "confirmed"
+                    } else {
+                        "unconfirmed"
+                    }
+                ));
+            } else {
+                diagnostic
+                    .message
+                    .push_str(". No job started for the outstanding reservation");
+            }
+        }
+        diagnostic.message.push_str(". Restore file access, export the exact attempt with --write-lookup PATH, and attach bound terminal evidence via --settle-native FILE.");
+    } else {
+        if let Some(failure) = live
+            .or(saved.as_ref())
+            .and_then(|state| state.session.as_ref())
+            .and_then(|session| {
+                session
+                    .attempts
+                    .iter()
+                    .rfind(|a| attempt_uncertain(Transport::Native, a))
+            })
+            .and_then(|attempt| attempt.cleanup.as_ref())
+            .map(|cleanup| &cleanup.last_failure)
+        {
+            diagnostic.message.push(' ');
+            diagnostic
+                .message
+                .push_str(&network::cleanup_failure_reason(
+                    &failure.code,
+                    failure.http_status,
+                ));
+        }
+        add_native_resume_advice(&mut diagnostic);
+    }
+    if let Some(saved) = saved {
+        let status = if has_in_flight(&saved) {
+            "cleanup-pending"
+        } else if matches!(
+            saved.status.as_str(),
+            "activating" | "activation-blocked" | "activated"
+        ) {
+            "activation-blocked"
+        } else {
+            "paused"
+        };
+        return Ok(progress(
+            &saved,
+            status,
+            vec![],
+            visible_target(&saved),
+            vec![diagnostic],
+        ));
+    }
+    diagnostic
+        .message
+        .push_str(" Saved progress is unavailable while the checkpoint cannot be read.");
+    Ok(StepOutput {
+        mode: "native",
+        status: "cleanup-pending",
+        answered: 0,
+        max_queries: 0,
+        cost: Cost {
+            searches: Searches {
+                used: 0,
+                ready: 0,
+                expected_low: None,
+                minimum_all_live: None,
+                expected_high: None,
+                limit: 0,
+                below_expected_high: None,
+            },
+            answer_bytes: None,
+        },
+        probes: vec![],
+        active_pack_updated: false,
+        diagnostics: vec![diagnostic],
+        completion: None,
+        terminal_failure: false,
+        quiet_source_ids: None,
+    })
+}
+
+fn retry_native_pause(
+    writer: &storage::Writer,
+    state: &State,
+    backend: &mut impl SearchBackend,
+    deadline: Instant,
+    mut failure: Diagnostic,
+) -> Result<(), Diagnostic> {
+    let mut delay = network::FIRST_CLEANUP_WAIT;
+    while !network::CANCELLED.load(Ordering::Relaxed) && backend.cleanup_now() < deadline {
+        let wait = delay.min(deadline.saturating_duration_since(backend.cleanup_now()));
+        if backend.wait_for_cleanup_retry(wait, deadline).is_err()
+            || backend.cleanup_now() >= deadline
+            || network::CANCELLED.load(Ordering::Relaxed)
+        {
+            break;
+        }
+        match store(writer, state) {
+            Err(d) if checkpoint_write_failed(&d) => failure = d,
+            result => return result,
+        }
+        delay = network::next_cleanup_wait(delay);
+    }
+    Err(failure)
 }
 
 impl<B> NativeBackend<'_, B> {
@@ -2429,7 +2607,13 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 .expect("session checked")
                 .attempts;
             // The provider start was never called. Discard the unsent reservation on the next save.
-            if reserved.len() > attempts && checkpoint_write_failed(&diagnostic) {
+            if checkpoint_write_failed(&diagnostic) {
+                if reserved.len() > attempts && diagnostic.code == "PACK_DURABILITY" {
+                    self.unsaved_start = Some((
+                        attempts,
+                        self.backend.cleanup_now() + network::CLEANUP_WINDOW,
+                    ));
+                }
                 self.write_failure = Some(diagnostic.clone());
             }
             reserved.truncate(attempts);
@@ -2450,6 +2634,10 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 attempt.dispatch_phase = Some(network::DispatchPhase::JobStarted);
                 attempt.outcome = "started".into();
                 if let Err(d) = self.save() {
+                    self.unsaved_start = Some((
+                        attempts,
+                        self.backend.cleanup_now() + network::CLEANUP_WINDOW,
+                    ));
                     // Nothing on disk names this job yet, so only this process can stop it.
                     let confirmed =
                         stop_saved_job(self.writer, self.state, attempts, &job, self.backend);
@@ -2490,7 +2678,17 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                     "failed"
                 }
                 .into();
-                self.save()?;
+                if let Err(failure) = self.save() {
+                    if phase != network::DispatchPhase::StartAmbiguous
+                        && checkpoint_write_failed(&failure)
+                    {
+                        self.unsaved_start = Some((
+                            attempts,
+                            self.backend.cleanup_now() + network::CLEANUP_WINDOW,
+                        ));
+                    }
+                    return Err(failure);
+                }
                 Err(d)
             }
         }
@@ -2747,6 +2945,13 @@ pub fn recover_native_cleanup(
 }
 
 pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepOutput, Diagnostic> {
+    run_native_step(path, backend).or_else(|diagnostic| native_checkpoint_error(path, diagnostic))
+}
+
+fn run_native_step(
+    path: &Path,
+    backend: &mut impl SearchBackend,
+) -> Result<StepOutput, Diagnostic> {
     if backend.delegated_lifecycle() {
         return Err(error(
             "DISCOVERY_TRANSPORT",
@@ -2795,7 +3000,7 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
     }
     let remaining = elapsed(&state, &discovery::timestamp())?;
     let request = state.request.clone();
-    let (candidate, mut report, write_failure) = {
+    let (candidate, mut report, write_failure, unsaved_start) = {
         let mut checkpoint = NativeBackend {
             writer: &writer,
             state: &mut state,
@@ -2804,6 +3009,7 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             reserved_attempt: None,
             answer_received_at: None,
             write_failure: None,
+            unsaved_start: None,
         };
         let sparse_fieldset_fallback = checkpoint
             .state
@@ -2818,10 +3024,14 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             remaining,
             sparse_fieldset_fallback,
         );
-        (candidate, report, checkpoint.write_failure)
+        (
+            candidate,
+            report,
+            checkpoint.write_failure,
+            checkpoint.unsaved_start,
+        )
     };
-    if let Some(mut diagnostic) = write_failure {
-        diagnostic.message.push_str(" Restore write access, then run cqlmatic env discover --execute --state FILE --resume with the same state file.");
+    if let Some(diagnostic) = write_failure {
         let in_flight = has_in_flight(&state);
         state.status = if in_flight {
             "cleanup-pending"
@@ -2836,21 +3046,23 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
                 .expect("session checked")
                 .pause_clock(&discovery::timestamp())?;
         }
-        if let Err(save) = store(&writer, &state) {
-            if !checkpoint_write_failed(&save) {
-                return Err(save);
-            }
-            state = read_state(path).map_err(|_| diagnostic.clone())?;
-            state.status = if has_in_flight(&state) {
-                "cleanup-pending"
-            } else {
-                "paused"
-            }
-            .into();
+        let mut pause = store(&writer, &state);
+        if let Some((_, deadline)) = unsaved_start
+            && let Err(save) = &pause
+            && checkpoint_write_failed(save)
+            && read_state(path).map_or_else(
+                |d| checkpoint_write_failed(&d),
+                |saved| native_recovery::has_unknown_job_in_flight(&saved),
+            )
+        {
+            pause = retry_native_pause(&writer, &state, backend, deadline, save.clone());
         }
-        let mut output = current_output(&state)?;
-        output.diagnostics.insert(0, diagnostic);
-        return Ok(output);
+        let unrecorded = match pause {
+            Err(save) if checkpoint_write_failed(&save) => unsaved_start.map(|(index, _)| index),
+            Err(save) => return Err(save),
+            Ok(()) => None,
+        };
+        return native_storage_reply(path, diagnostic, Some(&state), unrecorded);
     }
     if has_in_flight(&state) {
         state.status = "cleanup-pending".into();

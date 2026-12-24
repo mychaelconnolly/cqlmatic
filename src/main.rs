@@ -2485,16 +2485,38 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                             "--pack and --receipt are only accepted at initialization.",
                         ));
                     }
-                    mcp::resumable_request(&state)?
+                    match mcp::resumable_request(&state) {
+                        Ok(request) => request,
+                        Err(diagnostic) => {
+                            return emit_native_discovery(mcp::native_checkpoint_error(
+                                &state, diagnostic,
+                            )?);
+                        }
+                    }
                 };
-                let info = mcp::resumable_info(&state)?;
+                let info = match mcp::resumable_info(&state) {
+                    Ok(info) => info,
+                    Err(diagnostic) => {
+                        return emit_native_discovery(mcp::native_checkpoint_error(
+                            &state, diagnostic,
+                        )?);
+                    }
+                };
                 if info["transport"] != "native" {
                     return Err(input_error(
                         "This discovery belongs to the MCP host; use --mcp.",
                     ));
                 }
-                if !initializing && let Some(code) = run_offline_native_state(&state, resume)? {
-                    return Ok(code);
+                if !initializing {
+                    match run_offline_native_state(&state, resume) {
+                        Ok(Some(code)) => return Ok(code),
+                        Ok(None) => {}
+                        Err(diagnostic) => {
+                            return emit_native_discovery(mcp::native_checkpoint_error(
+                                &state, diagnostic,
+                            )?);
+                        }
+                    }
                 }
                 if !initializing && info["in_flight"] != true {
                     admit(&request)?;
@@ -2515,9 +2537,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 } else {
                     mcp::run_native(&state, &mut client)?
                 };
-                let code = result.exit_code();
-                output(&result, false)?;
-                return Ok(code);
+                return emit_native_discovery(result);
             }
             if resume {
                 return Err(input_error("--resume requires --state PATH."));
@@ -2719,14 +2739,26 @@ fn resume_native_discovery(
     admit: impl FnOnce() -> Result<(), Diagnostic>,
 ) -> Result<mcp::StepOutput, Diagnostic> {
     if in_flight {
-        let result = mcp::recover_native_cleanup(state, backend)?;
+        let result = match mcp::recover_native_cleanup(state, backend) {
+            Ok(result) => result,
+            Err(diagnostic) => return mcp::native_checkpoint_error(state, diagnostic),
+        };
         if result.status == "cleanup-pending" || network::CANCELLED.load(Ordering::Relaxed) {
             return Ok(result);
         }
         admit()?;
     }
-    mcp::resume(state)?;
+    match mcp::resume(state) {
+        Ok(result) if result.status == "activation-blocked" => return Ok(result),
+        Ok(_) => {}
+        Err(diagnostic) => return mcp::native_checkpoint_error(state, diagnostic),
+    }
     mcp::run_native(state, backend)
+}
+
+fn emit_native_discovery(step: mcp::StepOutput) -> Result<i32, Diagnostic> {
+    output(&step, false)?;
+    Ok(step.exit_code())
 }
 
 fn install_cancel() -> Result<(), Diagnostic> {
@@ -2950,6 +2982,24 @@ mod tests {
                     message.contains("state.json") && message.contains("--resume"),
                     "{message}"
                 );
+            }
+
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::File::open(&state).is_err();
+            let blocked = unreadable.then(|| {
+                parsed_discovery(vec![
+                    "cqlmatic".into(),
+                    "env".into(),
+                    "discover".into(),
+                    "--execute".into(),
+                    "--state".into(),
+                    state.as_os_str().to_owned(),
+                    "--resume".into(),
+                ])
+            });
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if let Some(blocked) = blocked {
+                assert_eq!(blocked.unwrap(), 3);
             }
         }
 

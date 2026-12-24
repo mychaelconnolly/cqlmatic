@@ -203,6 +203,8 @@ The checkpoint binds the original request, cloud/account/view, sources, UTC wind
 
 On Windows, CQLmatic retries for a few seconds when another program holds a checkpoint, pack, receipt or inventory file open. If a native discovery checkpoint still cannot be saved, the run stops with exit `3`. Restore write access and run `cqlmatic env discover --execute --state FILE --resume` with the same checkpoint. Resume reuses saved answers. Any outstanding job still needs cleanup before the next search.
 
+If the file blocks saving a job ID or a confirmed non-start, CQLmatic retries the write within the two-minute recovery window and, if it still cannot save, reports the known outcome and directs you to `--write-lookup` and `--settle-native`.
+
 For a running native process, press Ctrl-C in its owning terminal. This interrupts the wait between cleanup attempts. An in-progress HTTP request can take until its request deadline. The checkpoint reports `cleanup-pending` with exit `3` if deletion is still unconfirmed, or `paused` if the exact job was stopped. An independent `--execute --state FILE --cancel` returns `PACK_BUSY` while the process holds the checkpoint. Native start errors distinguish exact dispatch phases:
 
 - `pre-post-failed` (`cleanup: "not-started"`): failure before a search POST was sent — including OAuth transport errors (`AUTH_TRANSPORT`), unreadable or missing-token OAuth responses (`AUTH_RESPONSE`), OAuth rejection (`AUTH_REJECTED`), re-authentication OAuth failure after a `401`-rejected start POST, or local timestamp/deadline validation. No query job started, so automatic resume is not blocked.

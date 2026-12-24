@@ -1054,6 +1054,13 @@ pub(crate) fn cleanup_failure_reason(code: &str, status: Option<u16>) -> String 
     format!("The API did not confirm job deletion ({code}{http}).{action}")
 }
 
+pub(crate) const CLEANUP_WINDOW: Duration = Duration::from_secs(120);
+pub(crate) const FIRST_CLEANUP_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) fn next_cleanup_wait(delay: Duration) -> Duration {
+    (delay * 2).min(Duration::from_secs(15))
+}
+
 pub(crate) fn retry_cleanup(
     backend: &mut impl SearchBackend,
     view: &str,
@@ -1061,8 +1068,8 @@ pub(crate) fn retry_cleanup(
     mut record_try: impl FnMut(Option<&CleanupFailure>),
 ) -> bool {
     let mut now = backend.cleanup_now();
-    let deadline = now + Duration::from_secs(120);
-    let mut backoff = Duration::from_secs(1);
+    let deadline = now + CLEANUP_WINDOW;
+    let mut backoff = FIRST_CLEANUP_WAIT;
     loop {
         let result = backend.try_stop(view, job, (now + Duration::from_secs(5)).min(deadline));
         record_try(result.as_ref().err());
@@ -1078,7 +1085,7 @@ pub(crate) fn retry_cleanup(
         if now >= deadline || CANCELLED.load(Ordering::Relaxed) {
             return false;
         }
-        backoff = (backoff * 2).min(Duration::from_secs(15));
+        backoff = next_cleanup_wait(backoff);
     }
 }
 

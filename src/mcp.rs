@@ -912,9 +912,10 @@ pub use session::{
     DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
     dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
     init_inventory_resumable, init_resumable, inspect_inventory_owner,
-    inspect_inventory_owner_path, inventory_probe, is_resumable, outstanding_probe_id,
-    outstanding_refusal, pause, recover_native_cleanup, resumable_info, resumable_request, resume,
-    resume_inventory, run_native, settle_cancelled, step_resumable, time_limit_passed,
+    inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
+    outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup, resumable_info,
+    resumable_request, resume, resume_inventory, run_native, settle_cancelled, step_resumable,
+    time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2173,6 +2174,29 @@ fn fail_state(
     store(writer, state)?;
     Ok(progress(state, "failed", vec![], false, vec![diagnostic]))
 }
+
+fn fail_activation_read(
+    writer: &storage::Writer,
+    state: &mut State,
+    mut diagnostic: Diagnostic,
+) -> Result<StepOutput, Diagnostic> {
+    if diagnostic.code == "LOCAL_IO"
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+    {
+        if !diagnostic.message.contains(&format!("{:?}", state.pack)) {
+            diagnostic.message = format!(
+                "Cannot read starting pack {:?}. {}",
+                state.pack, diagnostic.message
+            );
+        }
+        return Err(diagnostic);
+    }
+    fail_state(writer, state, diagnostic)
+}
+
 fn activate(
     writer: &storage::Writer,
     state: &mut State,
@@ -2200,12 +2224,12 @@ fn activate(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2410,12 +2434,12 @@ pub(crate) fn activate_no_change(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2590,7 +2614,15 @@ fn visible_target(state: &State) -> bool {
             .is_some_and(|bytes| sha256_hex(&bytes) == intent.pack_sha256)
     })
 }
-fn activation_blocked(state: &State, diagnostic: Diagnostic) -> StepOutput {
+fn activation_blocked(state: &State, mut diagnostic: Diagnostic) -> StepOutput {
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+        && session::checkpoint_write_failed(&diagnostic)
+    {
+        session::add_native_resume_advice(&mut diagnostic);
+    }
     progress(
         state,
         "activation-blocked",
@@ -3125,6 +3157,13 @@ mod recovery_tests {
                     &format!("synthetic-job-{}", self.starts.len())
                 );
             }
+            if self.starts.len() == 1 && self.fault_at == "no-start" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+                return Err(Diagnostic::error(
+                    "AUTH_REJECTED",
+                    "Synthetic preflight refusal.",
+                ));
+            }
             self.starts.push(query.into());
             if self.fault_at == "provider-error" {
                 return Err(Diagnostic::error("LOCAL_IO", "Cannot read search input."));
@@ -3136,6 +3175,11 @@ mod recovery_tests {
         }
 
         fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            if self.fault_at == "scout" {
+                return Ok(
+                    json!({"done":true,"cancelled":false,"metaData":{},"events":[{"#repo":"example_a","#type":"events","events":10}]}),
+                );
+            }
             Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
         }
 
@@ -3268,6 +3312,9 @@ mod recovery_tests {
             } else {
                 assert!(diagnostic.message.contains("--resume"));
             }
+            if fault_at == "stop-failed" {
+                assert!(diagnostic.message.contains("STOP_DENIED"), "{diagnostic:?}");
+            }
             let saved = inspect_state(&run.state).unwrap();
             assert_ne!(saved.status, "failed");
             assert_eq!(has_in_flight(&saved), cleanup_pending);
@@ -3325,6 +3372,92 @@ mod recovery_tests {
             "max_seconds": 120
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn blocked_native_snapshot_recovers_a_nonstart_without_terminal_evidence() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "no-start",
+            failed_saves: 6,
+            failed_stops: 0,
+            clock: Some(Instant::now()),
+        };
+        let paused = run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(
+            (paused.exit_code(), paused.status, paused.answered),
+            (3, "paused", 1)
+        );
+        assert!(paused.diagnostics[0].message.contains("--resume"));
+        assert_eq!(backend.starts.len(), 1);
+        assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
+        backend.fault_at = "";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        assert_eq!(backend.starts.len(), 3);
+    }
+
+    #[test]
+    fn blocked_native_activation_reuses_saved_answers_for_maps_and_scouts() {
+        for scout in [false, true] {
+            let run = empty_run();
+            let mut request = snapshot_test_request();
+            if scout {
+                request.sources.clear();
+                request.census = true;
+                request.scout_only = true;
+                request.scout_repository = Some("search-all".into());
+                request.max_queries = 1;
+            }
+            init_resumable(
+                request,
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let pack_writer = storage::Writer::acquire(&run.pack).unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at: if scout { "scout" } else { "" },
+                failed_saves: 0,
+                failed_stops: 0,
+                clock: None,
+            };
+            let first = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(first.status, "activation-blocked", "{first:?}");
+            let starts = backend.starts.len();
+            drop(pack_writer);
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let blocked = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(
+                (blocked.exit_code(), blocked.status, blocked.answered),
+                (3, "activation-blocked", starts)
+            );
+            assert!(blocked.diagnostics[0].message.contains("--resume"));
+            let complete = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(complete.exit_code(), 0);
+            assert_eq!(backend.starts.len(), starts);
+            assert!(run.receipt.exists());
+            assert_eq!(run.pack.exists(), !scout);
+        }
     }
 
     #[cfg(unix)]

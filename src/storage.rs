@@ -161,6 +161,15 @@ fn durability_error(error: std::io::Error) -> Diagnostic {
     )
 }
 
+fn snapshot_durability_error(path: &Path, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error(
+        "PACK_DURABILITY",
+        format!(
+            "Snapshot {path:?} is visible, but directory durability could not be confirmed: {error}."
+        ),
+    )
+}
+
 pub struct Writer {
     _lock: File,
     path: PathBuf,
@@ -419,12 +428,12 @@ impl Writer {
             .map_err(|e| io("Cannot open committed snapshot", e))?;
         file.sync_all()
             .and_then(|_| sync_directory(&self.parent))
-            .map_err(durability_error)
+            .map_err(|error| snapshot_durability_error(&self.path, error))
     }
     /// Reconfirm the directory entry of a snapshot synced before an atomic rename.
     pub fn confirm_parent_durable(&self) -> Result<(), Diagnostic> {
         snapshot_fault(&self.path, "directory-sync")?;
-        sync_directory(&self.parent).map_err(durability_error)
+        sync_directory(&self.parent).map_err(|error| snapshot_durability_error(&self.path, error))
     }
     fn commit_bytes_with(
         &self,
@@ -479,14 +488,8 @@ impl Writer {
             .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
-            sync_parent(&self.parent).map_err(|e| {
-                Diagnostic::error(
-                    "PACK_DURABILITY",
-                    format!(
-                        "Snapshot activated, but directory durability could not be confirmed: {e}"
-                    ),
-                )
-            })?;
+            sync_parent(&self.parent)
+                .map_err(|error| snapshot_durability_error(&self.path, error))?;
             Ok(())
         })();
         if temp.exists() {
@@ -552,12 +555,14 @@ fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
             false
         });
         if triggered {
+            if _stage == "directory-sync" {
+                return Err(snapshot_durability_error(
+                    _path,
+                    std::io::Error::other("injected interruption"),
+                ));
+            }
             return Err(Diagnostic::error(
-                if _stage == "directory-sync" {
-                    "PACK_DURABILITY"
-                } else {
-                    "TEST_INTERRUPTED"
-                },
+                "TEST_INTERRUPTED",
                 "Injected snapshot interruption.",
             ));
         }
