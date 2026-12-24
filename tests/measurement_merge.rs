@@ -422,6 +422,98 @@ fn an_older_consistent_measurement_is_history_without_refreshing_the_field() {
     );
 }
 
+fn check_declaration_on_retained_tags(observed: bool) {
+    let mut old = pack(
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T01:00:00Z",
+        "2026-01-05T02:00:00Z",
+        false,
+        Some(0.0),
+    );
+    let mut candidate = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-06T01:00:00Z",
+        "2026-01-06T02:00:00Z",
+        observed,
+        Some(if observed { 0.5 } else { 0.0 }),
+    );
+    for pack in [&mut old, &mut candidate] {
+        pack.data.fields[0]["is_tag"] = json!(true);
+        pack.data.sources[0]["evidence"]["measured_fields"] = json!(["#key"]);
+    }
+    let mut hash_tag = field(&old).clone();
+    hash_tag["id"] = json!("env:field:#key");
+    hash_tag["path"] = json!("#key");
+    hash_tag["coverage"]["declared"] = json!(false);
+    old.data.fields.push(hash_tag);
+    candidate.data.sources[0]["parser_contract"] = json!({
+        "source":"Synthetic parser declaration", "parser":"synthetic",
+        "retrieved_at":"2026-01-01T00:00:00Z", "declared_fields":["key"], "fields_to_tag":["key"]
+    });
+    let proof = json!("prov:contract:key");
+    candidate.data.provenance.push(json!({
+        "id":proof, "source_type":"manual-curation", "canonical_source":"Synthetic parser declaration",
+        "retrieved_at":"2026-01-01T00:00:00Z", "redaction_status":"none", "coverage_status":"declared-only"
+    }));
+    candidate.data.fields[0]["coverage"]["declared"] = json!(true);
+    candidate.data.fields[0]["is_array"] = json!(true);
+    candidate.data.fields[0]["provenance_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(proof.clone());
+    for pack in [&mut old, &mut candidate] {
+        pack.content_digest = pack.digest().unwrap();
+        pack.validate().unwrap();
+    }
+
+    if !observed {
+        let historical = environment::merge_historical(&old, &candidate).unwrap();
+        assert_eq!(historical.data.fields, old.data.fields);
+    }
+    let imported = environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
+    assert_eq!(imported.pack.data.fields, old.data.fields);
+
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .any(|d| d.code == "FIELD_MEASUREMENT_NOT_APPLIED"),
+        observed
+    );
+    let expected: Vec<_> = old
+        .data
+        .fields
+        .iter()
+        .cloned()
+        .map(|mut field| {
+            field["coverage"]["declared"] = json!(true);
+            field["provenance_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(proof.clone());
+            field
+        })
+        .collect();
+    assert_eq!(merged.data.fields, expected);
+    for key in ["evidence", "provenance_ids", "inventory_status"] {
+        assert_eq!(merged.data.sources[0][key], old.data.sources[0][key]);
+    }
+    assert_eq!(
+        merged.data.sources[0]["parser_contract"],
+        candidate.data.sources[0]["parser_contract"]
+    );
+}
+
+#[test]
+fn an_older_conflicting_measurement_still_declares_both_spellings_of_a_tag() {
+    check_declaration_on_retained_tags(true);
+}
+
+#[test]
+fn an_older_agreeing_measurement_still_declares_both_spellings_of_a_tag() {
+    check_declaration_on_retained_tags(false);
+}
+
 #[test]
 fn tied_presence_and_fill_rate_conflicts_keep_the_field_and_warn() {
     let old = pack(

@@ -28,6 +28,8 @@ struct Record {
     stale_proof: bool,
     /// The source is marked `stale`, the field `not-reobserved`.
     marked: bool,
+    /// A parser contract names the field.
+    declared: bool,
 }
 
 /// A source (`alpha`) or a field (`alpha #Vendor`). A map can hold a tag with and without its `#`.
@@ -104,8 +106,9 @@ prop_compose! {
         text in any::<bool>(),
         stale_proof in weighted(0.1),
         marked in weighted(0.1),
+        declared in any::<bool>(),
     ) -> Record {
-        Record { seen, rate, dated, text, stale_proof, marked }
+        Record { seen, rate, dated, text, stale_proof, marked, declared }
     }
 }
 
@@ -123,19 +126,20 @@ prop_compose! {
         let mut pairs = Vec::new();
         for ((source, in_run, fields), repo) in zip(sources, ["alpha", "beta", "gamma"]) {
             let in_run = in_run || pairs.is_empty();
-            let new = |seen, rate, start| {
+            let new = |seen, rate, start, declared| {
                 let dated = Some((start, end));
-                in_run.then(|| Record { seen, rate, dated, ..Record::default() })
+                in_run.then(|| Record { seen, rate, dated, declared, ..Record::default() })
             };
-            let held = source.iter().map(|source| Record { rate: None, ..*source }).collect();
-            pairs.push(Pair { name: repo.into(), held, new: new(Some(true), None, start) });
+            let plain = |source: &Record| Record { rate: None, declared: false, ..*source };
+            let held = source.iter().map(plain).collect();
+            pairs.push(Pair { name: repo.into(), held, new: new(Some(true), None, start, false) });
             // A run that looks at fields counts at least one of them.
             let counted = fields.iter().flat_map(|(_, new)| new).any(|(new, _)| new.rate.is_some());
             for ((mut held, looked), field) in zip(fields, ["#Vendor", "Vendor", "user.name"]) {
                 held.retain(|_| source.is_some());
                 let looked = looked.filter(|_| counted);
-                let new = looked.and_then(|(Record { seen, rate, .. }, last_minutes)| {
-                    new(seen, rate, if last_minutes { end - 15 } else { start })
+                let new = looked.and_then(|(Record { seen, rate, declared, .. }, last_minutes)| {
+                    new(seen, rate, if last_minutes { end - 15 } else { start }, declared)
                 });
                 pairs.push(Pair { name: format!("{repo} {field}"), held, new });
             }
@@ -177,7 +181,8 @@ fn write(data: &mut PackData, name: &str, record: &Record, run: bool, retrieved:
         "is_tag": path != field, "is_array": null, "data_type": "unknown",
         "evidence_kind": record.seen.map_or("documented", |_| "observed"),
         "observation_window": window, "provenance_ids": [proof],
-        "coverage": {"declared": null, "observed": record.seen, "rate": record.rate}});
+        "coverage": {"declared": record.declared.then_some(true), "observed": record.seen,
+            "rate": record.rate}});
     if record.marked {
         entry["refresh_status"] = json!("not-reobserved");
     }
@@ -298,6 +303,35 @@ fn the_right_result_stays() {
         };
         prop_assert_eq!(view(&merged), dates, "discovery, then the dates");
         Ok(pairs.iter().any(Pair::kept))
+    });
+}
+
+/// A parser declaration from the map or from the run is in the merged map, whichever measurement
+/// stays.
+#[test]
+fn a_declaration_is_never_lost() {
+    for_all(|(pairs, _), held, new| {
+        let Ok(merged) = environment::merge(held, new) else {
+            return Ok(false);
+        };
+        for pair in pairs {
+            let declared = pair
+                .held
+                .iter()
+                .chain(&pair.new)
+                .any(|record| record.declared);
+            let mut fields = merged
+                .data
+                .fields
+                .iter()
+                .filter(|field| name(field) == pair.name);
+            let says_so = fields.any(|field| field["coverage"]["declared"] == true);
+            prop_assert_eq!(says_so, declared, "{}: declared", pair.name);
+        }
+        let only_run = |pair: &Pair| pair.new.is_some_and(|new| new.declared) && !pair.replaced();
+        Ok(pairs
+            .iter()
+            .any(|pair| !pair.held.is_empty() && only_run(pair)))
     });
 }
 
