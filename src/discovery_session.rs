@@ -2077,6 +2077,21 @@ struct NativeBackend<'a, B> {
     backend: &'a mut B,
     replay: Option<String>,
     reserved_attempt: Option<usize>,
+    write_failure: Option<Diagnostic>,
+}
+
+fn checkpoint_write_failed(diagnostic: &Diagnostic) -> bool {
+    matches!(diagnostic.code.as_str(), "LOCAL_IO" | "PACK_DURABILITY")
+}
+
+impl<B> NativeBackend<'_, B> {
+    fn save(&mut self) -> Result<(), Diagnostic> {
+        store(self.writer, self.state).inspect_err(|diagnostic| {
+            if checkpoint_write_failed(diagnostic) {
+                self.write_failure.get_or_insert_with(|| diagnostic.clone());
+            }
+        })
+    }
 }
 
 struct CapturedBackend<'a>(&'a BTreeMap<String, discovery::Capture>);
@@ -2244,13 +2259,17 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             .attempts
             .len();
         if let Err(diagnostic) = reserve(self.writer, self.state, &id, Some(self.backend)) {
-            // The provider start was never called. Discard the unsent reservation on the next save.
-            self.state
+            let reserved = &mut self
+                .state
                 .session
                 .as_mut()
                 .expect("session checked")
-                .attempts
-                .truncate(attempts);
+                .attempts;
+            // The provider start was never called. Discard the unsent reservation on the next save.
+            if reserved.len() > attempts && checkpoint_write_failed(&diagnostic) {
+                self.write_failure = Some(diagnostic.clone());
+            }
+            reserved.truncate(attempts);
             return Err(diagnostic);
         }
         self.reserved_attempt = Some(attempts);
@@ -2267,7 +2286,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 attempt.job_id = Some(job.clone());
                 attempt.dispatch_phase = Some(network::DispatchPhase::JobStarted);
                 attempt.outcome = "started".into();
-                if let Err(d) = store(self.writer, self.state) {
+                if let Err(d) = self.save() {
                     let cleanup = self.backend.stop(
                         view,
                         &job,
@@ -2315,7 +2334,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                     "failed"
                 }
                 .into();
-                store(self.writer, self.state)?;
+                self.save()?;
                 Err(d)
             }
         }
@@ -2371,7 +2390,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         if result.is_ok() {
             record_native_cleanup(attempt);
         }
-        store(self.writer, self.state)?;
+        self.save()?;
         result
     }
     fn observed_at(&self, job: &str) -> Option<String> {
@@ -2415,13 +2434,13 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         }
         // stop records confirmed cleanup in memory before saving it. A save error can make
         // the search receipt report unconfirmed cleanup even after the job was stopped.
-        let cleanup_save_failed =
-            receipt.cleanup == "unconfirmed" && attempt.outcome == "cancelled";
+        let write_failure = self.write_failure.take();
         let mut receipt = receipt.clone();
-        if cleanup_save_failed {
+        if write_failure.is_some() && attempt.outcome == "cancelled" {
             receipt.cleanup = "confirmed".into();
         }
-        let complete = receipt.completion == "complete" && receipt.cleanup == "confirmed";
+        let cleanup_confirmed = receipt.cleanup == "confirmed";
+        let complete = receipt.completion == "complete" && cleanup_confirmed;
         attempt.receipt = Some(receipt.clone());
         if complete && let Err(d) = budget {
             attempt.outcome = "failed".into();
@@ -2454,17 +2473,14 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         } else {
             attempt.outcome = "failed".into();
         }
-        if cleanup_save_failed {
-            return if complete {
-                Err(error(
-                    storage::SNAPSHOT_WRITE,
-                    "Cannot save job cleanup to the discovery snapshot.",
-                ))
-            } else {
-                Ok(())
-            };
+        if let Some(diagnostic) = write_failure {
+            if complete || !cleanup_confirmed {
+                self.write_failure = Some(diagnostic.clone());
+                return Err(diagnostic);
+            }
+            return Ok(());
         }
-        store(self.writer, self.state)
+        self.save()
     }
     fn start_dispatch_phase(&self) -> Option<network::DispatchPhase> {
         if self.replay.is_some() {
@@ -2619,13 +2635,14 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
     }
     let remaining = elapsed(&state, &discovery::timestamp())?;
     let request = state.request.clone();
-    let (candidate, mut report) = {
+    let (candidate, mut report, write_failure) = {
         let mut checkpoint = NativeBackend {
             writer: &writer,
             state: &mut state,
             backend,
             replay: None,
             reserved_attempt: None,
+            write_failure: None,
         };
         let sparse_fieldset_fallback = checkpoint
             .state
@@ -2633,21 +2650,16 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             .as_ref()
             .expect("session checked")
             .sparse_fieldset_fallback;
-        discovery::execute_with_policy(
+        let (candidate, report) = discovery::execute_with_policy(
             &request,
             &mut checkpoint,
             Origin::Api,
             remaining,
             sparse_fieldset_fallback,
-        )
+        );
+        (candidate, report, checkpoint.write_failure)
     };
-    if let Some(diagnostic) = report.diagnostics.last()
-        && matches!(
-            diagnostic.code.as_str(),
-            storage::SNAPSHOT_WRITE | "PACK_DURABILITY"
-        )
-    {
-        let mut diagnostic = diagnostic.clone();
+    if let Some(mut diagnostic) = write_failure {
         diagnostic.message.push_str(" Restore write access, then run cqlmatic env discover --execute --state FILE --resume with the same state file.");
         let in_flight = has_in_flight(&state);
         state.status = if in_flight {
@@ -2664,25 +2676,20 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
                 .pause_clock(&discovery::timestamp())?;
         }
         if let Err(save) = store(&writer, &state) {
-            if !matches!(
-                save.code.as_str(),
-                storage::SNAPSHOT_WRITE | "PACK_DURABILITY"
-            ) {
+            if !checkpoint_write_failed(&save) {
                 return Err(save);
             }
             state = read_state(path).map_err(|_| diagnostic.clone())?;
+            state.status = if has_in_flight(&state) {
+                "cleanup-pending"
+            } else {
+                "paused"
+            }
+            .into();
         }
-        let status = if has_in_flight(&state) {
-            "cleanup-pending"
-        } else {
-            "paused"
-        };
-        let mut diagnostics = vec![diagnostic];
-        if status == "cleanup-pending" {
-            state.status = status.into();
-            diagnostics.extend(current_output(&state)?.diagnostics);
-        }
-        return Ok(progress(&state, status, vec![], false, diagnostics));
+        let mut output = current_output(&state)?;
+        output.diagnostics.insert(0, diagnostic);
+        return Ok(output);
     }
     if has_in_flight(&state) {
         state.status = "cleanup-pending".into();

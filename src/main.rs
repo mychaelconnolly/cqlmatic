@@ -2729,34 +2729,6 @@ fn install_cancel() -> Result<(), Diagnostic> {
 }
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let snapshot_recovery = match &cli.command {
-        Some(Command::Env {
-            command:
-                EnvCommand::Discover {
-                    state: Some(_),
-                    mcp: true,
-                    ..
-                },
-        }) => Some(
-            "Restore write access, then retry the same command. For --answer, resubmit the saved result without running the search again.",
-        ),
-        Some(Command::Env {
-            command:
-                EnvCommand::Discover {
-                    state: Some(_),
-                    execute: true,
-                    ..
-                },
-        }) => Some(
-            "Restore write access, then run cqlmatic env discover --execute --state FILE --resume with the same state file.",
-        ),
-        Some(Command::Env {
-            command: EnvCommand::Inventory(_),
-        }) => Some(
-            "Restore write access. Read the saved inventory status and retry the unfinished action. Reuse any saved search result.",
-        ),
-        _ => None,
-    };
     let brief = matches!(
         &cli.command,
         Some(Command::Status(inventory_cli::StatusArgs {
@@ -2798,18 +2770,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(code) => ExitCode::from(code as u8),
-        Err(mut d) => {
-            let code = if d.code == storage::SNAPSHOT_WRITE
-                && let Some(guidance) = snapshot_recovery
-            {
-                if !d.message.ends_with(guidance) {
-                    d.message.push(' ');
-                    d.message.push_str(guidance);
-                }
-                3
-            } else {
-                2
-            };
+        Err(d) => {
             let d = if brief {
                 inventory_cli::brief_failure_for(&d)
             } else {
@@ -2820,7 +2781,7 @@ fn main() -> ExitCode {
                 "{}",
                 serde_json::to_string(&d).unwrap_or_else(|_| "{\"code\":\"ERROR\"}".into())
             );
-            ExitCode::from(code)
+            ExitCode::from(2)
         }
     }
 }

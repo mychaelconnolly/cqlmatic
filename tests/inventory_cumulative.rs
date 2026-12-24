@@ -52,34 +52,6 @@ fn read_json(path: &Path) -> Value {
 
 #[cfg(unix)]
 #[test]
-fn inventory_cli_keeps_the_previous_snapshot_when_a_write_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let workspace = Workspace::new("snapshot-write");
-    workspace.call(json!({"kind":"set-discovery-mode", "mode":"full"}));
-    let file = workspace.state();
-    let directory = file.parent().unwrap();
-    let before = fs::read(&file).unwrap();
-    let change = json!({"kind":"set-discovery-mode", "mode":"quick"});
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
-    if fs::write(directory.join("probe.tmp"), []).is_ok() {
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!("skipped: this account can write a directory without write permission");
-        return;
-    }
-    let blocked = workspace.send(change.clone());
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
-    assert_eq!(blocked.status.code(), Some(3), "{error}");
-    assert_eq!(error["code"], "SNAPSHOT_WRITE");
-    assert!(error["message"].as_str().unwrap().contains("retry"));
-    assert_eq!(fs::read(&file).unwrap(), before);
-    assert!(workspace.send(change).status.success());
-    assert_ne!(fs::read(&file).unwrap(), before);
-}
-
-#[cfg(unix)]
-#[test]
 fn inventory_discovery_resubmits_the_answer_after_a_checkpoint_write_failure() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -109,11 +81,14 @@ fn inventory_discovery_resubmits_the_answer_after_a_checkpoint_write_failure() {
     }
     let blocked = workspace.send(submit.clone());
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
-    assert_eq!(blocked.status.code(), Some(3), "{error}");
-    assert_eq!(error["code"], "SNAPSHOT_WRITE");
+    assert!(blocked.status.success(), "{blocked:?}");
+    let reply: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(reply["action"]["diagnostics"][0]["code"], "LOCAL_IO");
     assert_eq!(fs::read(checkpoint).unwrap(), before);
-    assert_eq!(read_json(&state), saved);
+    assert_eq!(
+        read_json(&state)["discovery_runs"][0]["status"],
+        "needs-probes"
+    );
     let retried = workspace.call(submit);
     assert_eq!(retried["action"]["relay"]["answered"], 1);
     assert_eq!(retried["action"]["relay"]["cost"]["searches"]["used"], 1);

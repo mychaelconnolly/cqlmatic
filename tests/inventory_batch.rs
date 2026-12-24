@@ -532,7 +532,7 @@ fn a_write_failure_before_the_replacement_rolls_back_every_item() {
                 .iter()
                 .all(|outcome| outcome == "rolled-back")
         );
-        assert_eq!(reply["action"]["diagnostic"]["code"], "SNAPSHOT_WRITE");
+        assert_eq!(reply["action"]["diagnostic"]["code"], "LOCAL_IO");
     }
     assert!(
         stdout_json(&full)["status"]["sources"]
@@ -989,7 +989,7 @@ fn brief_batch_replies_fit_under_every_notice_for_every_outcome() {
         }
         let reply = brief(batch(reviews("second")), 2, "rolled-back");
         mode(0o700);
-        assert_eq!(reply["action"]["diagnostic"]["code"], "SNAPSHOT_WRITE");
+        assert_eq!(reply["action"]["diagnostic"]["code"], "LOCAL_IO");
         assert_eq!(fs::read(&f.state).unwrap(), committed);
         mode(0o300);
         let reply = brief(

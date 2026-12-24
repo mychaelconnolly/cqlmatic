@@ -52,10 +52,8 @@ fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
 }
 
-pub const SNAPSHOT_WRITE: &str = "SNAPSHOT_WRITE";
-
 fn snapshot_write_error(path: &Path, action: &str, error: std::io::Error) -> Diagnostic {
-    Diagnostic::error(SNAPSHOT_WRITE, format!("{action} {path:?}: {error}."))
+    Diagnostic::error("LOCAL_IO", format!("{action} {path:?}: {error}."))
 }
 
 fn replace_snapshot(

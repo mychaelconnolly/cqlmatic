@@ -2590,10 +2590,7 @@ fn visible_target(state: &State) -> bool {
             .is_some_and(|bytes| sha256_hex(&bytes) == intent.pack_sha256)
     })
 }
-fn activation_blocked(state: &State, mut diagnostic: Diagnostic) -> StepOutput {
-    if diagnostic.code == storage::SNAPSHOT_WRITE {
-        diagnostic.message.push_str(" Restore write access and retry activation with the same checkpoint and no new answers.");
-    }
+fn activation_blocked(state: &State, diagnostic: Diagnostic) -> StepOutput {
     progress(
         state,
         "activation-blocked",
@@ -3127,6 +3124,9 @@ mod recovery_tests {
                 );
             }
             self.starts.push(query.into());
+            if self.fault_at == "provider-error" {
+                return Err(Diagnostic::error("LOCAL_IO", "Cannot read search input."));
+            }
             if self.starts.len() == 2 && self.fault_at == "start" {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
             }
@@ -3195,6 +3195,7 @@ mod recovery_tests {
                 }
             );
             assert_eq!(output.answered, answered);
+            assert_eq!(output.diagnostics[0].code, "LOCAL_IO");
             assert!(output.diagnostics[0].message.contains("snapshot"));
             assert!(output.diagnostics[0].message.contains("--resume"));
             let saved = inspect_state(&run.state).unwrap();
@@ -3246,29 +3247,36 @@ mod recovery_tests {
     }
 
     #[test]
-    fn relay_snapshot_write_failure_allows_resubmitting_the_same_answer() {
+    fn native_snapshot_write_failure_discards_only_an_unsent_reservation() {
         let run = empty_run();
-        let initial = init_resumable(
+        init_resumable(
             snapshot_test_request(),
             &run.state,
             &run.pack,
             &run.receipt,
-            Transport::Mcp,
+            Transport::Native,
         )
         .unwrap();
-        let id = initial.probes[0]["probe_id"].as_str().unwrap();
-        let result_file = run.directory.join("answer.json");
-        fs::write(&result_file, br#"{"result":[{"events":10}]}"#).unwrap();
-        let answer = [(id.into(), result_file)];
-        dispatch(&run.state, id).unwrap();
-        let before = fs::read(&run.state).unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "",
+            failed_saves: 0,
+        };
         storage::inject_snapshot_write_failure(&run.state, 1);
-        let diagnostic = step(&run.state, &answer).unwrap_err();
-        assert_eq!(diagnostic.code, "SNAPSHOT_WRITE");
-        assert_eq!(fs::read(&run.state).unwrap(), before);
-        assert!(dispatch(&run.state, initial.probes[1]["probe_id"].as_str().unwrap()).is_err());
-        assert_eq!(step(&run.state, &answer).unwrap().answered, 1);
+        let paused = run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.cost.searches.used, 0);
+        assert!(backend.starts.is_empty());
+        resume(&run.state).unwrap();
+        backend.fault_at = "provider-error";
+        let failed = run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.terminal_failure);
+        assert_eq!(failed.diagnostics[0].code, "LOCAL_IO");
     }
+
     fn fixture(probe: &Value) -> &'static str {
         match (probe["kind"].as_str().unwrap(), probe["field"].as_str()) {
             ("volume", _) => include_str!("../examples/mcp/count.json"),

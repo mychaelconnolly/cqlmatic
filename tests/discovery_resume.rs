@@ -377,9 +377,8 @@ fn relay_cli_retries_the_saved_answer_after_a_write_failure() {
     #[cfg(windows)]
     drop(held);
     let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
-    assert_eq!(blocked.status.code(), Some(3), "{error}");
-    assert_eq!(error["code"], "SNAPSHOT_WRITE");
-    assert!(error["message"].as_str().unwrap().contains("--answer"));
+    assert_eq!(blocked.status.code(), Some(2), "{error}");
+    assert_eq!(error["code"], "LOCAL_IO");
     assert_eq!(fs::read(&run.state).unwrap(), before);
     let retried = submit();
     assert_eq!(retried.status.code(), Some(3));
@@ -1363,7 +1362,7 @@ fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
     let result = mcp::recover_native_cleanup(&run.state, &mut backend);
     fs::remove_dir(&run.state).unwrap();
     fs::rename(run.state.with_extension("saved"), &run.state).unwrap();
-    assert_eq!(result.unwrap_err().code, "SNAPSHOT_WRITE");
+    assert_eq!(result.unwrap_err().code, "LOCAL_IO");
     assert_eq!(fs::read(&run.state).unwrap(), bytes);
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
     assert!(mcp::has_in_flight(&mcp::inspect_state(&run.state).unwrap()));
@@ -1399,7 +1398,7 @@ fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
         fs::remove_dir(&run.state).unwrap();
         fs::rename(run.state.with_extension("saved"), &run.state).unwrap();
     }
-    assert_eq!(result.unwrap_err().code, "SNAPSHOT_WRITE");
+    assert_eq!(result.unwrap_err().code, "LOCAL_IO");
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
     let settled = run.saved();
     assert_eq!(settled["status"], "paused");
