@@ -250,3 +250,129 @@ pub(super) fn restore_default(
     }
     Ok((report, extra, state))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cqlmatic::{contracts::Scope, inventory::InventoryHint};
+
+    /// Runs `body` in a process of its own, whose default location is in an empty folder.
+    fn with_default_location(test: &str, body: impl FnOnce(&Path)) {
+        const FOLDER: &str = "CQLMATIC_TEST_DEFAULT_INVENTORY";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            return body(Path::new(&folder));
+        }
+        let folder = std::env::temp_dir().join(format!("cqlmatic-{test}-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("inventory_cli::default_inventory::tests::{test}"))
+            .env(FOLDER, &folder)
+            .env("LOCALAPPDATA", &folder)
+            .env("XDG_DATA_HOME", &folder)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    /// An inventory with a map of one source. Returns the content digest of that map.
+    fn build(state: &Path, type_: &str) -> String {
+        let environment = json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"});
+        let date = "2026-12-01T00:00:00Z";
+        let map = Pack::new(
+            serde_json::from_value(environment.clone()).unwrap(),
+            date.into(),
+            cqlmatic::environment::PackData {
+                sources: vec![json!({"id":"env:source:one","kind":"source","name":type_,
+                    "selectors":{"repo":"synthetic_repo","type":type_},
+                    "inventory_status":"observed-only","evidence":{"observed":true},
+                    "provenance_ids":["prov:sample"]})],
+                fields: vec![
+                    json!({"id":"env:field:one:user","source_id":"env:source:one",
+                    "path":"user","data_type":"string","is_tag":false,"evidence_kind":"observed",
+                    "coverage":{"observed":true,"rate":0.5},"provenance_ids":["prov:sample"]}),
+                ],
+                provenance: vec![json!({"id":"prov:sample","source_type":"ngsiem-api",
+                    "canonical_source":"Synthetic source measurement","retrieved_at":date,
+                    "redaction_status":"none","coverage_status":"complete"})],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let file = state.with_extension("pack.json");
+        storage::Writer::acquire(&file)
+            .unwrap()
+            .commit(&map)
+            .unwrap();
+        for action in [
+            json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+                "context":"Synthetic target",
+                "expected_sources":[{"repo":"synthetic_repo","type":type_}]}),
+            json!({"kind":"import-pack","mode":"update","pack_file":file}),
+        ] {
+            apply_request(
+                state,
+                serde_json::from_value(action).unwrap(),
+                MAX_STATE_BYTES,
+            )
+            .unwrap();
+        }
+        map.content_digest
+    }
+
+    #[test]
+    fn leads_are_saved_into_the_inventory_they_were_checked_against() {
+        with_default_location(
+            "leads_are_saved_into_the_inventory_they_were_checked_against",
+            |folder| {
+                let (old, new) = (state_path(None).unwrap(), folder.join("new.json"));
+                let old_map = build(&old, "old-parser");
+                build(&new, "new-parser");
+                let mut context = cqlmatic::contracts::Context::default();
+                let (read, _) = crate::select_inventory(None, &mut context, None).unwrap();
+                make_default(&new, true).unwrap();
+                let untouched = std::fs::read(&new).unwrap();
+                crate::save_inventory_hints(
+                    &read.unwrap(),
+                    vec![],
+                    vec![InventoryHint {
+                        source: Scope {
+                            repo: Some("synthetic_repo".into()),
+                            type_: Some("old-parser".into()),
+                            ..Scope::default()
+                        },
+                        fields: vec!["unlisted".into()],
+                    }],
+                )
+                .unwrap();
+                let saved = load(&old).unwrap();
+                assert_eq!(saved.active_pack.unwrap().content_digest, old_map);
+                assert_eq!(saved.unverified_leads.len(), 1);
+                assert_eq!(std::fs::read(&new).unwrap(), untouched);
+            },
+        );
+    }
+
+    #[test]
+    fn two_switches_at_once_never_leave_a_choice_of_the_default_location() {
+        with_default_location(
+            "two_switches_at_once_never_leave_a_choice_of_the_default_location",
+            |folder| {
+                let (old, new) = (state_path(None).unwrap(), folder.join("new.json"));
+                build(&old, "old-parser");
+                build(&new, "new-parser");
+                // The first switch names no inventory. The second one finishes before it goes on.
+                let first = state_path(None).unwrap();
+                make_default(&new, true).unwrap();
+                let (_, reply, _) = make_default(&first, true).unwrap();
+                assert_eq!(reply["changed"], false, "{reply}");
+                assert_eq!(state_path(None).unwrap(), new);
+            },
+        );
+    }
+}

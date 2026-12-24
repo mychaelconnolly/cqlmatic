@@ -40,15 +40,22 @@ impl Home {
             .fold(self.0.clone(), |path, part| path.join(part))
     }
 
+    /// The file that holds the choice, beside the default state file.
+    fn choice(&self) -> PathBuf {
+        self.default_state()
+            .with_file_name("state.json.replaced-by")
+    }
+
     fn new_state(&self) -> PathBuf {
         self.0.join("neue Übersicht").join("zustand é.json")
     }
 
-    fn isolate<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+    /// `data` is the folder of this home that holds application data.
+    fn isolate<'a>(&self, command: &'a mut Command, data: &str) -> &'a mut Command {
         cli_support::isolate(command, &self.0)
             .current_dir(&self.0)
-            .env("LOCALAPPDATA", self.0.join("data"))
-            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("LOCALAPPDATA", self.0.join(data))
+            .env("XDG_DATA_HOME", self.0.join(data))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
     }
@@ -58,8 +65,12 @@ impl Home {
     }
 
     fn send(&self, args: &[&str], input: &str) -> Output {
+        self.send_in("data", args, input)
+    }
+
+    fn send_in(&self, data: &str, args: &[&str], input: &str) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
-        self.isolate(&mut command).args(args);
+        self.isolate(&mut command, data).args(args);
         pipe(&mut command, input)
     }
 
@@ -91,16 +102,20 @@ impl Home {
     }
 
     fn confirm(&self, state: Option<&Path>, view: &str, types: &[&str]) {
-        self.act(state, confirm(view, types));
+        self.act(state, confirm(environment(view), types));
     }
 
     /// An inventory with a confirmed target and an active map of `types`.
     fn build(&self, state: Option<&Path>, view: &str, types: &[&str]) {
-        self.confirm(state, view, types);
+        self.build_for(state, environment(view), types);
+    }
+
+    fn build_for(&self, state: Option<&Path>, environment: EnvironmentId, types: &[&str]) {
+        self.act(state, confirm(environment.clone(), types));
         let pack = self.0.join(format!("{}.pack.json", types.join("-")));
         Writer::acquire(&pack)
             .unwrap()
-            .commit(&map(view, types))
+            .commit(&map(environment, types))
             .unwrap();
         self.act(
             state,
@@ -127,6 +142,10 @@ impl Home {
 
     /// Runs the installed command for `event` as the client does.
     fn hook(&self, event: &str, payload: Value) -> Output {
+        self.hook_in("data", event, payload)
+    }
+
+    fn hook_in(&self, data: &str, event: &str, payload: Value) -> Output {
         let settings: Value = serde_json::from_slice(&self.settings()).unwrap();
         let command = settings["hooks"][event][0]["hooks"][0]["command"]
             .as_str()
@@ -148,11 +167,21 @@ impl Home {
                 .env("CQLMATIC_TEST_HOOK", command);
             shell
         };
-        pipe(self.isolate(&mut shell), &payload.to_string())
+        pipe(self.isolate(&mut shell, data), &payload.to_string())
     }
 
     fn guard(&self, query: &str) -> Output {
         self.hook("PreToolUse", search("PreToolUse", query))
+    }
+
+    /// The hook check for the default state file, with the application data in `data`.
+    fn check_hooks(&self, data: &str, flags: &[&str]) -> String {
+        let default = self.default_state();
+        let mut args = vec!["env", "capture", "--client", "claude-code"];
+        args.extend(["--server", SERVER, "--state", default.to_str().unwrap()]);
+        args.push("--check");
+        args.extend(flags);
+        String::from_utf8(self.send_in(data, &args, "").stdout).unwrap()
     }
 
     /// What each command that reads the default inventory answers.
@@ -250,16 +279,16 @@ fn environment(view: &str) -> EnvironmentId {
     }
 }
 
-fn confirm(view: &str, types: &[&str]) -> Value {
-    json!({"kind":"confirm-target","environment":environment(view),"scope":"selected-sources",
+fn confirm(environment: EnvironmentId, types: &[&str]) -> Value {
+    json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
         "context":"Synthetic target","expected_sources":types.iter()
             .map(|type_| json!({"repo":"synthetic_repo","type":type_})).collect::<Vec<_>>()})
 }
 
-fn map(view: &str, types: &[&str]) -> Pack {
+fn map(environment: EnvironmentId, types: &[&str]) -> Pack {
     let date = "2026-12-01T00:00:00Z";
     Pack::new(
-        environment(view),
+        environment,
         date.into(),
         PackData {
             sources: types
@@ -385,7 +414,7 @@ fn one_switch_moves_every_reader_and_one_switch_back_restores_the_old_answers() 
         assert_eq!(checked["outcome"], "ready", "{name}: {checked}");
         assert_eq!(
             checked["grounding"]["pack_id"],
-            map("search-all", &["old-parser", "new-parser"]).content_digest,
+            map(environment("search-all"), &["old-parser", "new-parser"]).content_digest,
             "{name}: {checked}"
         );
     }
@@ -526,6 +555,14 @@ fn a_new_inventory_can_be_chosen_without_an_old_one_and_after_another_choice() {
     assert_eq!(reply["action"]["previous"], Value::Null, "{reply}");
     let reply = home.act(Some(&newer), make_default());
     assert_eq!(reply["action"]["previous"], json!(new), "{reply}");
+    // The way back to the inventory chosen before differs from the one to the default location.
+    let message = reply["action"]["message"].as_str().unwrap();
+    let (again, back) = message.split_once("restore-default").unwrap();
+    assert!(
+        again.contains("make-default") && again.matches(new.to_str().unwrap()).count() == 2,
+        "{message}"
+    );
+    assert!(back.contains(default.to_str().unwrap()), "{message}");
     let status = home.json(&["status", "--json"]);
     assert_eq!(
         status["default_inventory"],
@@ -566,11 +603,35 @@ fn the_switch_is_refused_until_the_new_inventory_can_replace_the_old_one() {
 
     let other = home.0.join("other/state.json");
     home.build(Some(&other), "another-view", &["another-parser"]);
-    let message = home.refused(Some(&other), make_default());
-    assert!(
-        message.contains("another-view") && message.contains("search-all"),
-        "{message}"
+    let present = environment("search-all");
+    let (another_tenant, another_cloud) = (home.0.join("tenant.json"), home.0.join("cloud.json"));
+    home.build_for(
+        Some(&another_tenant),
+        EnvironmentId {
+            tenant: "1".repeat(32),
+            ..present.clone()
+        },
+        &["another-parser"],
     );
+    home.build_for(
+        Some(&another_cloud),
+        EnvironmentId {
+            cloud: Cloud::Us2,
+            ..present
+        },
+        &["another-parser"],
+    );
+    for (state, differs) in [
+        (&other, "another-view"),
+        (&another_tenant, "11111111"),
+        (&another_cloud, "us2"),
+    ] {
+        let message = home.refused(Some(state), make_default());
+        assert!(
+            message.contains(differs) && message.contains("search-all"),
+            "{message}"
+        );
+    }
 
     // An inventory whose map is gone would leave every reader without one.
     let broken = home.0.join("broken/state.json");
@@ -607,7 +668,7 @@ fn a_missing_or_damaged_choice_is_named_with_the_way_back_and_nothing_falls_back
     home.build(Some(&new), "search-all", &["old-parser", "new-parser"]);
     home.act(Some(&new), make_default());
     let old_file = fs::read(&default).unwrap();
-    let choice = default.with_file_name("default-inventory.json");
+    let choice = home.choice();
     let saved_choice = fs::read(&choice).unwrap();
     let moved = new.with_extension("moved");
 
@@ -662,7 +723,7 @@ fn a_missing_or_damaged_choice_is_named_with_the_way_back_and_nothing_falls_back
         }
         for action in [
             json!({"kind":"init"}),
-            confirm("search-all", &["old-parser"]),
+            confirm(environment("search-all"), &["old-parser"]),
             make_default(),
         ] {
             explained(&action.to_string(), &home.refused(None, action.clone()));
@@ -686,6 +747,36 @@ fn a_missing_or_damaged_choice_is_named_with_the_way_back_and_nothing_falls_back
         };
         assert!(message.starts_with(reason), "{message}");
         assert!(!message.contains(named), "{message}");
+        let pack = home.0.join("old-parser-new-parser.pack.json");
+        for source in [vec![], vec!["--pack", pack.to_str().unwrap()]] {
+            let checked = |flags: &[&str]| {
+                let args = [&["check", OLD, "--json"], source.as_slice(), flags].concat();
+                let checked = home.json(&args);
+                let messages: Vec<_> = checked["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|diagnostic| diagnostic["message"].as_str())
+                    .collect();
+                messages.join("\n")
+            };
+            explained("check", &checked(&[]));
+            let brief = checked(&["--brief"]);
+            assert!(
+                brief.contains("restore-default")
+                    && !brief.contains("cqlmatic switch")
+                    && !brief.contains("zustand"),
+                "{damage}: {brief}"
+            );
+        }
+
+        // Status of the connections and the hook check name the problem and the way back too.
+        let connections = home.run(&["status", "--connections"]);
+        let connections = String::from_utf8(connections.stdout).unwrap();
+        explained("connections", &connections);
+        explained("hook check", &home.check_hooks("data", &[]));
+        let checked: Value = serde_json::from_str(&home.check_hooks("data", &["--json"])).unwrap();
+        explained("hook check", checked["map_reason"].as_str().unwrap_or(""));
 
         // The guard behaves as it does for a map it cannot read.
         let guarded = home.guard(NEW);
@@ -739,7 +830,7 @@ fn switching_back_works_when_neither_inventory_can_be_read() {
         message.contains(default.to_str().unwrap()) && message.contains("reads"),
         "{message}"
     );
-    assert!(!default.with_file_name("default-inventory.json").exists());
+    assert!(!home.choice().exists());
 }
 
 #[test]
@@ -819,7 +910,7 @@ fn an_interrupted_switch_leaves_the_earlier_choice_in_effect() {
     home.build(None, "search-all", &["old-parser"]);
     home.build(Some(&new), "search-all", &["new-parser"]);
     home.build(Some(&newer), "search-all", &["newer-parser"]);
-    let choice = default.with_file_name("default-inventory.json");
+    let choice = home.choice();
     let reads = |expected: Option<&Path>| {
         let status = home.json(&["status", "--json"]);
         assert_eq!(
@@ -856,7 +947,17 @@ fn an_interrupted_switch_leaves_the_earlier_choice_in_effect() {
         while !done.load(Ordering::Relaxed) || reads == 0 {
             let status = home.json(&["status", "--json", "--summary"]);
             let read = &status["sources"][0]["selectors"]["type"];
-            assert!(read == "new-parser" || read == "newer-parser", "{status}");
+            let named = match read.as_str() {
+                Some("new-parser") => &new,
+                Some("newer-parser") => &newer,
+                _ => panic!("{status}"),
+            };
+            // The report names the inventory it was read from.
+            assert_eq!(
+                status["default_inventory"]["state"],
+                json!(named),
+                "{status}"
+            );
             reads += 1;
         }
     });
@@ -941,4 +1042,240 @@ fn the_choice_follows_other_spellings_of_both_paths() {
     let back = home.act(Some(&upper), restore_default());
     assert_eq!(back["action"]["changed"], true, "{back}");
     assert_eq!(types(default.to_str().unwrap()), "old-parser");
+}
+
+#[test]
+fn installed_hooks_follow_the_choice_in_every_environment() {
+    let home = Home::new();
+    let (default, new) = (home.default_state(), home.new_state());
+    home.build(None, "search-all", &["old-parser"]);
+    home.install_hooks();
+    home.build(Some(&new), "search-all", &["old-parser", "new-parser"]);
+    home.act(Some(&new), make_default());
+
+    // The client may start the hooks with other data folders than the terminal has.
+    let guarded = home.hook_in("elsewhere", "PreToolUse", search("PreToolUse", NEW));
+    assert!(
+        guarded.status.success() && guarded.stdout.is_empty(),
+        "{guarded:?}"
+    );
+    home.hook_in("elsewhere", "PostToolUse", search("PostToolUse", NEW));
+    for (state, captures) in [(&default, 0), (&new, 1)] {
+        let saved: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        let found = saved["captured_observations"]
+            .as_array()
+            .map_or(0, |found| found.len());
+        assert_eq!(found, captures, "{saved}");
+    }
+    let checked: Value = serde_json::from_str(&home.check_hooks("elsewhere", &["--json"])).unwrap();
+    assert_eq!(checked["guard"], "ok", "{checked}");
+    assert_eq!(checked["map"], "ready", "{checked}");
+    assert_eq!(checked["state_path"], json!(new), "{checked}");
+
+    // There the way back names the state file, and it works as printed.
+    fs::remove_file(&new).unwrap();
+    let default = default.to_str().unwrap();
+    let status = home.send_in("elsewhere", &["status", "--json", "--state", default], "");
+    let message = refusal(&status);
+    let back = format!("restore-default with --state {default}");
+    assert!(message.contains(&back), "{message}");
+    let restored = home.send_in(
+        "elsewhere",
+        &[
+            "env",
+            "inventory",
+            "--json",
+            "--request",
+            "-",
+            "--state",
+            default,
+        ],
+        &json!({"schema_version":1,"action":restore_default()}).to_string(),
+    );
+    assert!(restored.status.success(), "{restored:?}");
+    let status = home.json(&["status", "--json"]);
+    assert_eq!(
+        status["sources"][0]["selectors"]["type"], "old-parser",
+        "{status}"
+    );
+}
+
+#[test]
+fn an_inventory_beside_the_default_one_is_not_taken_for_the_choice() {
+    let home = Home::new();
+    let default = home.default_state();
+    let beside = default.with_file_name("default-inventory.json");
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&beside), "search-all", &["new-parser"]);
+    let saved = fs::read(&beside).unwrap();
+    let read = || home.json(&["status", "--json"])["sources"][0]["selectors"]["type"].clone();
+    assert_eq!(read(), "old-parser");
+    home.act(Some(&beside), make_default());
+    assert_eq!(read(), "new-parser");
+    home.act(None, restore_default());
+    assert_eq!(read(), "old-parser");
+    assert_eq!(fs::read(&beside).unwrap(), saved);
+}
+
+#[test]
+fn a_copied_folder_is_used_as_given() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    home.act(Some(&new), make_default());
+    copy_folder(&home.0.join("data"), &home.0.join("copy"));
+    let copied = home.0.join("copy/cqlmatic/inventory/state.json");
+    let read = |data: &str, state: Option<&Path>| {
+        let mut args = vec!["status", "--json"];
+        if let Some(state) = state {
+            args.extend(["--state", state.to_str().unwrap()]);
+        }
+        let output = home.send_in(data, &args, "");
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            status["sources"][0]["selectors"]["type"].clone(),
+            status["default_inventory"]["state"].clone(),
+        )
+    };
+    for (data, state) in [("data", Some(copied.as_path())), ("copy", None)] {
+        assert_eq!(
+            read(data, state),
+            (json!("old-parser"), Value::Null),
+            "{data}"
+        );
+    }
+    assert_eq!(read("data", None), (json!("new-parser"), json!(new)));
+
+    // Taking the copied choice away leaves the original one.
+    home.act(Some(&copied), restore_default());
+    assert!(
+        !home
+            .0
+            .join("copy/cqlmatic/inventory/state.json.replaced-by")
+            .exists()
+    );
+    assert_eq!(read("data", None), (json!("new-parser"), json!(new)));
+}
+
+#[test]
+fn an_inventory_scouted_for_another_tenant_is_not_replaced() {
+    let home = Home::new();
+    let new = home.new_state();
+    let plan = home.act(
+        None,
+        json!({"kind":"prepare-scout","environment":environment("search-all"),
+            "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"}),
+    );
+    let result = home.0.join("scout.json");
+    fs::write(
+        &result,
+        json!({"result":[{"#repo":"synthetic_repo","#type":"old-parser","events":5}]}).to_string(),
+    )
+    .unwrap();
+    home.act(
+        None,
+        json!({"kind":"import-scout","result_file":result,
+            "arguments":plan["action"]["arguments"],"retrieved_at":"2026-01-02T00:00:00Z"}),
+    );
+    home.build_for(
+        Some(&new),
+        EnvironmentId {
+            tenant: "1".repeat(32),
+            ..environment("search-all")
+        },
+        &["new-parser"],
+    );
+    let message = home.refused(Some(&new), make_default());
+    assert!(
+        message.contains(&"1".repeat(32)) && message.contains(&"0".repeat(32)),
+        "{message}"
+    );
+    assert!(!home.choice().exists());
+
+    let same = home.0.join("same/state.json");
+    home.build(Some(&same), "search-all", &["new-parser"]);
+    let reply = home.act(Some(&same), make_default());
+    assert_eq!(reply["action"]["changed"], true, "{reply}");
+}
+
+#[test]
+fn connection_status_reads_the_chosen_inventory() {
+    let home = Home::new();
+    let (default, new) = (home.default_state(), home.new_state());
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    for (state, failure) in [
+        (&default, Value::Null),
+        (
+            &new,
+            json!({"code":"TEST","severity":"error","message":"Synthetic failure"}),
+        ),
+    ] {
+        let mut saved: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        saved["parser_runs"] = json!([{"started_at":"2026-12-01T00:00:00Z","max_pages":1,
+            "max_parsers":1,"max_seconds":5,"pages_completed":1,"parsers_completed":0,
+            "elapsed_seconds":0.1,"failure":failure}]);
+        fs::write(state, saved.to_string()).unwrap();
+    }
+    let named = default.to_str().unwrap();
+    let read = |expected: &str| {
+        for args in [
+            vec!["status", "--connections"],
+            vec!["status", "--connections", "--state", named],
+        ] {
+            let output = home.run(&args);
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(expected), "{args:?}: {text}");
+        }
+    };
+    read("Last parser read succeeded");
+    home.act(Some(&new), make_default());
+    read("Last parser read failed");
+    home.act(None, restore_default());
+    read("Last parser read succeeded");
+}
+
+#[test]
+fn the_choice_follows_other_spellings_without_an_earlier_inventory() {
+    let home = Home::new();
+    let (default, new) = (home.default_state(), home.new_state());
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    home.act(Some(&new), make_default());
+    assert!(!default.exists());
+    let folder = default.parent().unwrap();
+    let mut spellings = vec![folder.join("..").join("inventory/state.json")];
+    #[cfg(unix)]
+    {
+        let link = home.0.join("link");
+        std::os::unix::fs::symlink(folder, &link).unwrap();
+        spellings.push(link.join("state.json"));
+    }
+    let upper = folder.with_file_name("INVENTORY");
+    if upper.exists() {
+        spellings.push(upper.join("STATE.JSON"));
+    }
+    for state in spellings {
+        let status = home.json(&["status", "--json", "--state", state.to_str().unwrap()]);
+        assert_eq!(
+            status["default_inventory"],
+            json!({"state":new,"replaces":default}),
+            "{status}"
+        );
+        home.refused(Some(&state), json!({"kind":"init"}));
+    }
+    assert!(!default.exists());
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
