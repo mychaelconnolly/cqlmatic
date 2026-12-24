@@ -1010,6 +1010,8 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, "PACK_DURABILITY");
+        assert!(error.message.contains(&format!("{path:?}")));
+        assert!(error.message.ends_with("injected directory sync failure."));
         assert_eq!(
             read_pack(&path).unwrap().content_digest,
             replacement.content_digest

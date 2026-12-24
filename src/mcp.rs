@@ -3285,7 +3285,7 @@ mod recovery_tests {
             assert_eq!(output.answered, answered);
             let diagnostic = &output.diagnostics[0];
             let reason = if fault_at == "directory-sync" {
-                "durability"
+                "injected interruption"
             } else {
                 "os error 5"
             };
