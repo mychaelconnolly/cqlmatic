@@ -121,14 +121,12 @@ fn unmapped_source(query: &str, pack: &Pack, require_observed: bool) -> String {
     found[0].message.clone()
 }
 
-/// The selector the finding offers to a reader whose parser changed.
-fn offered(message: &str) -> &str {
-    let rest = message
-        .split_once("use a selector that does not name it: `")
-        .unwrap_or_else(|| panic!("{message}"))
-        .1;
-    rest.split_once('`').unwrap().0
+/// Every text the finding puts in backquotes, in order.
+fn offers(message: &str) -> Vec<&str> {
+    message.split('`').skip(1).step_by(2).collect()
 }
+
+const SETTLE: &str = "#repo=example | groupBy([#type], limit=max)";
 
 fn mapped_sources(result: &Analysis) -> Value {
     serde_json::to_value(result).unwrap()["grounding"]["mapped_sources"].take()
@@ -140,7 +138,7 @@ fn an_unmapped_type_dates_the_map_and_allows_for_a_parser_change() {
     let message = unmapped_source(query, &pack(), false);
     assert_eq!(
         message,
-        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: `#repo=example`. To add the new type to the map, scout again and then run discovery for the new source."
+        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: `#repo=example`. `#repo=example | groupBy([#type], limit=max)` shows which types the repository holds now. To add the new type to the map, scout again and then run discovery for the new source."
     );
     assert_eq!(message, unmapped_source(query, &pack(), true));
     assert_eq!(
@@ -162,130 +160,194 @@ fn a_type_mapped_only_for_another_repository_gets_the_same_advice() {
         message.contains("The map has #type=other-parser for: #repo=other."),
         "{message}"
     );
-    assert_eq!(offered(&message), "#repo=example");
+    assert_eq!(offers(&message), ["#repo=example", SETTLE]);
+}
+
+/// `example` with one parser that sends these datasets, and `other` with another.
+fn with_datasets(names: &[&str]) -> Pack {
+    let mut example = source("example", "example-parser");
+    example["relationship"]["datasets"] = json!(names);
+    let dataset = field(&example, "#event.dataset");
+    pack_from(
+        vec![example, source("other", "other-parser")],
+        vec![dataset],
+        vec![],
+    )
+}
+
+fn with_kinds(datasets: &[&str], modules: &[&str]) -> Pack {
+    let mut example = source("example", "example-parser");
+    example["relationship"]["record_kinds"] =
+        [("#event.dataset", datasets), ("#event.module", modules)]
+            .iter()
+            .filter(|(_, values)| !values.is_empty())
+            .map(|(field, values)| json!({"field": field, "values": values, "truncated": false}))
+            .collect();
+    let fields = vec![
+        field(&example, "#event.dataset"),
+        field(&example, "#event.module"),
+    ];
+    pack_from(
+        vec![example, source("other", "other-parser")],
+        fields,
+        vec![],
+    )
 }
 
 #[test]
-fn the_offered_selector_names_a_known_dataset_or_module_and_passes_a_check() {
-    let with = |change: &dyn Fn(&mut Value), fields: &[&str]| {
-        let mut example = source("example", "example-parser");
-        change(&mut example);
-        let fields = fields.iter().map(|path| field(&example, path)).collect();
-        pack_from(
-            vec![example, source("other", "other-parser")],
-            fields,
-            vec![],
-        )
-    };
-    let datasets = |names: &[&str]| {
-        let names = json!(names);
-        with(
-            &move |s| s["relationship"]["datasets"] = names.clone(),
-            &["#event.dataset"],
-        )
-    };
-    let kind = |field: &str, values: &[&str]| {
-        let kinds = json!([{"field": field, "values": values, "truncated": false}]);
-        with(
-            &move |s| s["relationship"]["record_kinds"] = kinds.clone(),
-            &[field],
-        )
-    };
-    let plain = with(&|_| {}, &[]);
-    let lists_dataset = with(&|_| {}, &["#event.dataset"]);
-    let both = with(
-        &|s| {
-            s["relationship"]["datasets"] = json!(["a.b"]);
-            s["relationship"]["record_kinds"] =
-                json!([{"field": "#event.module", "values": ["a"], "truncated": false}]);
-        },
-        &["#event.dataset", "#event.module"],
-    );
+fn every_offer_passes_a_check_and_names_only_a_value_the_map_has_and_the_query_allows() {
+    let two = with_datasets(&["audit", "traffic"]);
     let new = "#repo=example #type=new-parser";
-    for (pack, query, expected) in [
-        // What the map knows.
+    let whole = "#repo=example";
+    for (pack, query, expected, other_conditions) in [
+        // Without a condition of the query's own: a value the map knows.
         (
-            &datasets(&["a.b"]),
+            &two,
             new.to_owned(),
-            "#repo=example #event.dataset=a.b",
+            "#repo=example #event.dataset=audit",
+            false,
         ),
         (
-            &datasets(&["a b"]),
+            &with_datasets(&["a b"]),
             new.to_owned(),
             "#repo=example #event.dataset=\"a b\"",
+            false,
         ),
         (
-            &kind("#event.dataset", &["k.d"]),
+            &with_kinds(&["audit"], &["mod"]),
             new.to_owned(),
-            "#repo=example #event.dataset=k.d",
+            "#repo=example #event.dataset=audit",
+            false,
         ),
         (
-            &kind("#event.module", &["mod"]),
+            &with_kinds(&[], &["mod"]),
             new.to_owned(),
             "#repo=example #event.module=mod",
+            false,
         ),
-        (&both, new.to_owned(), "#repo=example #event.dataset=a.b"),
-        (&plain, new.to_owned(), "#repo=example"),
-        // What the query already has, as long as the map lists the field.
+        (&pack(), new.to_owned(), whole, false),
+        // Quotes do not stop a star from being a wildcard.
         (
-            &datasets(&["a.b", "c.d"]),
-            format!("{new} #event.dataset=\"c.d\""),
-            "#repo=example #event.dataset=c.d",
+            &with_datasets(&["prod.*", "prod.web"]),
+            new.to_owned(),
+            "#repo=example #event.dataset=prod.web",
+            false,
         ),
+        (&with_datasets(&["prod.*"]), new.to_owned(), whole, false),
+        // One plain equality with a value the map has.
         (
-            &lists_dataset,
-            format!("{new} | in(#event.dataset, values=[\"x.y\"])"),
-            "#repo=example #event.dataset=x.y",
-        ),
-        (&plain, format!("{new} #event.dataset=x.y"), "#repo=example"),
-        // A value the query rules out, or has for another source, is not one to use.
-        (
-            &lists_dataset,
-            format!("{new} #event.dataset!=x.y"),
-            "#repo=example",
+            &two,
+            format!("{new} #event.dataset=\"traffic\""),
+            "#repo=example #event.dataset=traffic",
+            false,
         ),
         (
-            &lists_dataset,
-            format!("{new} NOT #event.dataset=x.y"),
-            "#repo=example",
+            &two,
+            format!("{new} | in(#event.dataset, values=[\"traffic\"])"),
+            "#repo=example #event.dataset=traffic",
+            false,
         ),
         (
-            &lists_dataset,
+            &with_kinds(&["audit"], &["mod"]),
+            format!("{new} #event.module=mod"),
+            "#repo=example #event.module=mod",
+            false,
+        ),
+        // Any other condition: the query may rule out what the map knows.
+        (&two, format!("{new} #event.dataset!=audit"), whole, true),
+        (&two, format!("{new} NOT #event.dataset=audit"), whole, true),
+        (&two, format!("{new} #event.dataset=/^aud/"), whole, true),
+        (&two, format!("{new} #event.dataset=aud*"), whole, true),
+        (&two, format!("{new} #event.dataset=typo"), whole, true),
+        (
+            &two,
+            format!("{new} (#event.dataset=audit OR #event.dataset=traffic)"),
+            whole,
+            true,
+        ),
+        (
+            &two,
+            format!("{new} (#event.dataset=audit OR user.name=a)"),
+            whole,
+            true,
+        ),
+        (
+            &two,
+            format!("{new} | in(#event.dataset, values=[\"audit\", \"traffic\"])"),
+            whole,
+            true,
+        ),
+        (
+            &two,
+            format!("{new} #event.dataset=audit | #event.dataset!=audit"),
+            whole,
+            true,
+        ),
+        (
+            &with_kinds(&["audit"], &["mod"]),
+            format!("{new} #event.dataset=audit #event.module!=mod"),
+            whole,
+            true,
+        ),
+        // The condition of another repository's read says nothing about this one.
+        (
+            &two,
             format!(
-                "#repo=other #type=other-parser #event.dataset=x.y | join({{{new}}}, field=user.name, max=10)"
+                "#repo=other #type=other-parser #event.dataset!=audit | join({{{new}}}, field=user.name, max=10)"
             ),
-            "#repo=example",
+            "#repo=example #event.dataset=audit",
+            false,
         ),
         (
-            &lists_dataset,
+            &two,
             format!(
-                "#repo=other #type=other-parser #event.dataset=x.y | join({{{new} #event.dataset=z.w}}, field=user.name, max=10)"
+                "#repo=other #type=other-parser #event.dataset=audit | join({{{new} #event.dataset!=audit}}, field=user.name, max=10)"
             ),
-            "#repo=example",
+            whole,
+            true,
         ),
     ] {
         for strict in [false, true] {
             let result = check(&format!("{query} | count()"), Some(pack), strict);
-            let message = result
+            let message = &result
                 .diagnostics
                 .iter()
                 .find(|d| d.code == "CQL_UNMAPPED_SOURCE")
                 .unwrap_or_else(|| panic!("{query}: {result:?}"))
-                .message
-                .clone();
-            let selector = offered(&message);
+                .message;
+            let offers = offers(message);
             if !strict {
-                assert_eq!(selector, expected, "{query}: {message}");
+                assert_eq!(offers, [expected, SETTLE], "{query}: {message}");
+                assert_eq!(
+                    message.contains("`, and keep your other conditions."),
+                    other_conditions,
+                    "{query}: {message}"
+                );
             }
-            let followed = check(&format!("{selector} | count()"), Some(pack), strict);
-            assert_eq!(
-                followed.outcome,
-                Outcome::Ready,
-                "{selector} (strict={strict}): {followed:?}"
-            );
+            assert!(!offers.is_empty(), "{query}: {message}");
+            for offer in offers {
+                let followed = check(offer, Some(pack), strict);
+                assert_eq!(
+                    followed.outcome,
+                    Outcome::Ready,
+                    "{query} (strict={strict}) offers {offer}: {followed:?}"
+                );
+            }
         }
     }
-    // A check that requires observed fields refuses a field that is only declared.
+    let message = unmapped_source(new, &with_datasets(&["a.b", "c.d", "e.f"]), false);
+    assert!(
+        message.contains(
+            "does not name it: `#repo=example #event.dataset=a.b` (other #event.dataset values in the map: c.d; e.f). `#repo=example | groupBy("
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_check_that_requires_observed_fields_offers_only_what_passes_it() {
+    let new = "#repo=example #type=new-parser";
+    // A field that is only declared is not enough for this check.
     let mut example = source("example", "example-parser");
     example["relationship"]["datasets"] = json!(["a.b"]);
     let mut declared = field(&example, "#event.dataset");
@@ -296,12 +358,20 @@ fn the_offered_selector_names_a_known_dataset_or_module_and_passes_a_check() {
         (false, "#repo=example #event.dataset=a.b"),
         (true, "#repo=example"),
     ] {
-        assert_eq!(offered(&unmapped_source(new, &pack, strict)), expected);
+        let message = unmapped_source(new, &pack, strict);
+        assert_eq!(offers(&message), [expected, SETTLE]);
     }
-    let message = unmapped_source(new, &datasets(&["a.b", "c.d", "e.f"]), false);
+    // Two types in the repository: only a search that groups by type tells them apart.
+    let pack = pack_from(
+        vec![source("example", "type-a"), source("example", "type-b")],
+        vec![],
+        vec![],
+    );
+    let message = unmapped_source(new, &pack, true);
+    assert_eq!(offers(&message), [SETTLE], "{message}");
     assert!(
         message.contains(
-            "does not name it: `#repo=example #event.dataset=a.b` (other #event.dataset values in the map: c.d; e.f), or `#repo=example` alone if that finds nothing."
+            "If the parser changed, use a selector that does not name it. `#repo=example | groupBy("
         ),
         "{message}"
     );
@@ -474,6 +544,207 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
             example,
             {"selector": "#repo=other #type=other-parser", "last_observed": OBSERVED},
         ])
+    );
+}
+
+#[test]
+fn a_date_needs_events_and_is_the_end_of_the_newest_window() {
+    let early = "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z";
+    let late = "2026-03-01T00:00:00Z/2026-03-02T00:00:00Z";
+    let proofs = || {
+        vec![
+            proof(
+                "prov:early",
+                "ngsiem-api",
+                "complete",
+                Some(early),
+                "2026-02-02T00:05:00Z",
+            ),
+            proof(
+                "prov:late",
+                "ngsiem-api",
+                "observed-only",
+                Some(late),
+                "2026-03-02T00:05:00Z",
+            ),
+            proof(
+                "prov:undated",
+                "console-export",
+                "complete",
+                None,
+                "2026-04-01T00:00:00Z",
+            ),
+            proof(
+                "prov:incomplete",
+                "ngsiem-api",
+                "incomplete",
+                Some(late),
+                "2026-03-02T00:05:00Z",
+            ),
+            proof(
+                "prov:contract",
+                "manual-curation",
+                "declared-only",
+                None,
+                "2026-05-01T00:00:00Z",
+            ),
+        ]
+    };
+    for (what, status, evidence, ids, expected) in [
+        (
+            "a newer linked observation",
+            "observed-only",
+            json!({"observed": true, "observation_window": early}),
+            json!(["prov:early", "prov:late"]),
+            Some("2026-03-02T00:00:00Z"),
+        ),
+        (
+            "a newer window of the source itself",
+            "observed-only",
+            json!({"observed": true, "observation_window": late}),
+            json!(["prov:early"]),
+            Some("2026-03-02T00:00:00Z"),
+        ),
+        (
+            "a later retrieval without a window",
+            "observed-only",
+            json!({"observed": true}),
+            json!(["prov:early", "prov:undated"]),
+            Some("2026-02-02T00:00:00Z"),
+        ),
+        (
+            "an offset",
+            "observed-only",
+            json!({"observed": true, "observation_window": "2026-02-01T00:00:00+02:00/2026-02-08T01:30:00+02:00"}),
+            json!(["prov:early"]),
+            Some("2026-02-07T23:30:00Z"),
+        ),
+        (
+            "a contract next to an observation",
+            "reconciled",
+            json!({"declared": true, "observed": true, "observation_window": early}),
+            json!(["prov:early", "prov:contract"]),
+            Some("2026-02-02T00:00:00Z"),
+        ),
+        (
+            "an incomplete search that saw events",
+            "observed-only",
+            json!({"observed": true, "observation_window": early}),
+            json!(["prov:incomplete"]),
+            Some("2026-02-02T00:00:00Z"),
+        ),
+        (
+            "an incomplete search that saw none",
+            "incomplete",
+            json!({"observation_window": late}),
+            json!(["prov:incomplete"]),
+            None,
+        ),
+        (
+            "a declared-only source",
+            "declared-only",
+            json!({"declared": true, "observation_window": early}),
+            json!(["prov:early", "prov:contract"]),
+            None,
+        ),
+        (
+            "a declaration without an observation",
+            "reconciled",
+            json!({"declared": true, "observed": true, "observation_window": early}),
+            json!(["prov:contract"]),
+            None,
+        ),
+    ] {
+        let mut example = source("example", "example-parser");
+        example["inventory_status"] = json!(status);
+        example["evidence"] = evidence;
+        example["provenance_ids"] = ids;
+        let pack = pack_from(vec![example], vec![], proofs());
+        let result = check(
+            "#repo=example #type=example-parser | count()",
+            Some(&pack),
+            false,
+        );
+        assert_eq!(
+            mapped_sources(&result)[0]["last_observed"],
+            json!(expected),
+            "{what}"
+        );
+        let message = unmapped_source("#repo=example #type=new-parser", &pack, false);
+        let date = expected.unwrap_or("no dated observation");
+        assert!(
+            message.contains(&format!("example-parser ({date}).")),
+            "{what}: {message}"
+        );
+    }
+}
+
+#[test]
+fn only_types_the_query_can_select_are_listed() {
+    let types = ["type-a", "type-b", "type-c", "type-d", "type-e", "type-f"];
+    let pack = pack_from(types.map(|t| source("example", t)).to_vec(), vec![], vec![]);
+    for (query, expected) in [
+        (
+            "#repo=example | in(#type, values=[\"type-f\"])",
+            &types[5..],
+        ),
+        ("#repo=example (#type=type-e OR #type=type-f)", &types[4..]),
+        (
+            "#repo=example | #type=type-e OR #type=type-f | count()",
+            &types[4..],
+        ),
+        // A condition that does not name the types it selects.
+        ("#repo=example | #type!=type-a", &types[..]),
+        (
+            "#repo=example | groupBy([#type]) | in(#type, values=[\"type-f\"])",
+            &types[..],
+        ),
+        // The two reads share a repository. Only one of them has the condition.
+        (
+            "#repo=example | in(#type, values=[\"type-f\"]) | join({#repo=example}, field=user.name, max=10)",
+            &types[..],
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let listed = mapped_sources(&result);
+        let listed: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["selector"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|t| format!("#repo=example #type={t}"))
+            .collect();
+        assert_eq!(listed, expected, "{query}");
+    }
+}
+
+#[test]
+fn a_listed_selector_is_a_query_that_selects_the_source() {
+    let pack = pack_from(
+        vec![
+            source("mail logs", "old parser"),
+            source("mail logs", "parser*"),
+        ],
+        vec![],
+        vec![],
+    );
+    let listed = mapped_sources(&check("#repo=\"mail logs\" | count()", Some(&pack), false));
+    assert_eq!(
+        listed,
+        json!([
+            {"selector": "#repo=\"mail logs\" #type=\"old parser\"", "last_observed": OBSERVED},
+            {"selector": "#repo=\"mail logs\" #type=/\\Aparser\\*\\z/", "last_observed": OBSERVED},
+        ])
+    );
+    let selector = listed[0]["selector"].as_str().unwrap();
+    let followed = check(selector, Some(&pack), false);
+    assert_eq!(
+        mapped_sources(&followed),
+        json!([listed[0]]),
+        "{followed:?}"
     );
 }
 
