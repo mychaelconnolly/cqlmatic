@@ -55,6 +55,14 @@ impl Inventory {
             .unwrap()
     }
 
+    fn status(&self) -> Output {
+        cli_support::binary_in(env!("CARGO_BIN_EXE_cqlmatic"), &self.root)
+            .args(["status", "--json", "--state"])
+            .arg(&self.state)
+            .output()
+            .unwrap()
+    }
+
     fn read(&self) -> InventoryState {
         serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap()
     }
@@ -199,6 +207,35 @@ fn imports_refuse_damaged_or_missing_snapshots_without_changing_state() {
     fs::write(&active, &active_bytes).unwrap();
     fs::write(&retained, &active_bytes).unwrap();
     refuse("INVENTORY_EVIDENCE");
+}
+
+#[test]
+fn status_refuses_a_damaged_active_pack_and_one_of_another_environment() {
+    let inventory = Inventory::new();
+    inventory.imports();
+    let active = inventory.read().active_pack.unwrap().path;
+    let refuse = |code: &str, message: &str| {
+        let result = inventory.status();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(diagnostic["message"], message);
+    };
+    ok(inventory.status());
+
+    let mut pack: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    pack["data"]["sources"][0]["name"] = json!("Changed");
+    fs::write(&active, serde_json::to_vec(&pack).unwrap()).unwrap();
+    refuse("PACK_DIGEST", "Pack content digest does not match.");
+
+    let mut pack: Pack = serde_json::from_value(pack).unwrap();
+    pack.environment.tenant = "1".repeat(32);
+    pack.content_digest = pack.digest().unwrap();
+    fs::write(&active, serde_json::to_vec(&pack).unwrap()).unwrap();
+    refuse(
+        "INVENTORY_EVIDENCE",
+        "Referenced pack belongs to another target environment.",
+    );
 }
 
 #[test]

@@ -867,6 +867,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_retained_run_of_a_later_release_or_without_a_pack_is_replayed() {
+        let (directory, bytes, _) = completed_checkpoint();
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(retained_native_snapshot_identity(&bytes).is_some());
+        for (key, value) in [("producer_version", "999.0.0"), ("status", "paused")] {
+            let mut changed = state.clone();
+            changed[key] = json!(value);
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert!(retained_native_snapshot_identity(&bytes).is_none(), "{key}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// One source with `names` plain fields.
     struct Listed {
         names: usize,
