@@ -3106,6 +3106,7 @@ mod recovery_tests {
         stopped: Vec<String>,
         fault_at: &'static str,
         failed_saves: usize,
+        failed_stops: usize,
     }
 
     impl SearchBackend for SaveFaultBackend<'_> {
@@ -3142,6 +3143,14 @@ mod recovery_tests {
             if job == "synthetic-job-2" && self.fault_at == "stop" {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
             }
+            if job == "synthetic-job-2" && self.failed_stops > 0 {
+                self.failed_stops -= 1;
+                return Err(Diagnostic::error("HTTP_TRANSPORT", "Synthetic failure."));
+            }
+            Ok(())
+        }
+
+        fn wait_for_cleanup_retry(&mut self, _: Duration, _: Instant) -> Result<(), Diagnostic> {
             Ok(())
         }
 
@@ -3155,12 +3164,13 @@ mod recovery_tests {
 
     #[test]
     fn native_snapshot_write_failure_keeps_saved_answers_resumable() {
-        for (fault_at, failed_saves, answered, repeat_second) in [
-            ("capture", 1, 2, false),
-            ("capture", 2, 1, true),
-            ("stop", 1, 2, false),
-            ("stop", 2, 1, true),
-            ("start", 1, 1, true),
+        for (fault_at, failed_saves, failed_stops, answered, repeat_second) in [
+            ("capture", 1, 0, 2, false),
+            ("capture", 2, 0, 1, true),
+            ("stop", 1, 0, 2, false),
+            ("stop", 2, 0, 1, true),
+            ("start", 1, 0, 1, true),
+            ("start", 1, 2, 1, true),
         ] {
             let run = empty_run();
             init_resumable(
@@ -3177,6 +3187,7 @@ mod recovery_tests {
                 stopped: vec![],
                 fault_at,
                 failed_saves,
+                failed_stops,
             };
             let output = run_native(&run.state, &mut backend).unwrap();
             eprintln!(
@@ -3201,7 +3212,11 @@ mod recovery_tests {
             let saved = inspect_state(&run.state).unwrap();
             assert_ne!(saved.status, "failed");
             assert_eq!(has_in_flight(&saved), cleanup_pending);
-            assert_eq!(backend.stopped, ["synthetic-job-1", "synthetic-job-2"]);
+            assert_eq!(backend.stopped[0], "synthetic-job-1");
+            assert_eq!(
+                backend.stopped[1..],
+                vec!["synthetic-job-2"; 1 + failed_stops]
+            );
             if cleanup_pending {
                 assert_eq!(
                     resume(&run.state).unwrap_err().code,
@@ -3263,6 +3278,7 @@ mod recovery_tests {
             stopped: vec![],
             fault_at: "",
             failed_saves: 0,
+            failed_stops: 0,
         };
         storage::inject_snapshot_write_failure(&run.state, 1);
         let paused = run_native(&run.state, &mut backend).unwrap();
