@@ -1167,7 +1167,7 @@ fn recovering_an_earlier_attempt_closes_the_clock_between_cleanup_calls() {
     let periods = remaining["session"]["periods"].as_array().unwrap();
     assert_eq!(
         periods.len(),
-        saved["session"]["periods"].as_array().unwrap().len() + 1
+        saved["session"]["periods"].as_array().unwrap().len()
     );
     assert!(periods.iter().all(|period| period["end"].is_string()));
     let failure = remaining["session"]["attempts"][0]
@@ -1203,7 +1203,7 @@ fn recovering_an_earlier_attempt_closes_the_clock_between_cleanup_calls() {
     assert_eq!(settled["session"]["attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len() + 2
+        saved["session"]["periods"].as_array().unwrap().len()
     );
     assert!(
         settled["session"]["periods"]
@@ -1283,7 +1283,10 @@ fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
             cleaned["session"]["attempts"][0],
             saved["session"]["attempts"][0]
         );
-        assert_eq!(cleaned["session"]["periods"], saved["session"]["periods"]);
+        let mut periods = saved["session"]["periods"].as_array().unwrap().clone();
+        periods.last_mut().unwrap()["end"] =
+            saved["session"]["attempts"][attempts - 1]["dispatched_at"].clone();
+        assert_eq!(cleaned["session"]["periods"], json!(periods));
         assert_eq!(cleaned["request"], saved["request"]);
         for attempt in cleaned["session"]["attempts"]
             .as_array()
@@ -1296,10 +1299,7 @@ fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
         }
         let after = mcp::resumable_info(&run.state).unwrap();
         assert_eq!(after["attempts"], before["attempts"]);
-        assert!(
-            after["active_milliseconds"].as_u64().unwrap()
-                >= before["active_milliseconds"].as_u64().unwrap()
-        );
+        assert_eq!(after["active_milliseconds"], before["active_milliseconds"]);
         assert_eq!(after["in_flight"], true);
         assert!(mcp::resume(&run.state).is_err());
         assert_eq!(
@@ -1345,9 +1345,9 @@ fn native_cleanup_persists_each_job_before_later_interruption() {
     let periods = interrupted["session"]["periods"].as_array().unwrap();
     assert_eq!(
         periods.len(),
-        saved["session"]["periods"].as_array().unwrap().len() + 1
+        saved["session"]["periods"].as_array().unwrap().len()
     );
-    assert!(periods.last().unwrap()["end"].is_null());
+    assert!(periods.iter().all(|period| period["end"].is_string()));
     assert_eq!(
         mcp::recover_native_cleanup(&run.state, &mut backend)
             .unwrap()
@@ -1391,7 +1391,7 @@ fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
     assert_eq!(settled["session"]["attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len() + 1
+        saved["session"]["periods"].as_array().unwrap().len()
     );
     assert_eq!(settled["request"], saved["request"]);
     assert_eq!(backend.starts.len(), 2);
@@ -1431,7 +1431,7 @@ fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
     }
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len() + 1
+        saved["session"]["periods"].as_array().unwrap().len()
     );
     assert!(
         settled["session"]["periods"]

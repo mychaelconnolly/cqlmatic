@@ -830,12 +830,12 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
         }
         if let Some(cleanup) = &attempt.cleanup {
             let failure = &cleanup.last_failure;
+            // A resume can record a deletion failure after its last search period ended.
             let at = environment::parse_time(&failure.failed_at)?;
             if session.transport != Transport::Native
                 || attempt.job_id.is_none()
                 || cleanup.tries == 0
                 || at < last_dispatch
-                || at > now
                 || failure.code.is_empty()
                 || failure.code.len() > 64
                 || !failure
@@ -2696,15 +2696,7 @@ pub fn recover_native_cleanup(
             continue;
         };
         if !attempted_cleanup {
-            let now = discovery::timestamp();
-            close_native_idle_period(&mut state, &now)?;
-            let session = state.session.as_mut().expect("native session");
-            if session.periods.len() < MAX_ACTIVE_PERIODS {
-                session.periods.push(ActivePeriod {
-                    start: now,
-                    end: None,
-                });
-            }
+            close_native_idle_period(&mut state, &discovery::timestamp())?;
             attempted_cleanup = true;
         }
         let confirmed = stop_saved_job(&writer, &mut state, index, &job, backend);
@@ -2716,13 +2708,6 @@ pub fn recover_native_cleanup(
             record_native_cleanup(attempt);
         } else if last {
             attempt.outcome = "cleanup-pending".into();
-        }
-        if !has_in_flight(&state) {
-            state
-                .session
-                .as_mut()
-                .expect("session checked")
-                .pause_clock(&discovery::timestamp())?;
         }
         if state.status != "failed" {
             state.status = if has_in_flight(&state) {
@@ -2749,21 +2734,10 @@ pub fn recover_native_cleanup(
             ),
         ));
     }
-    let still_pending = has_in_flight(&state);
-    if still_pending {
-        state
-            .session
-            .as_mut()
-            .expect("native session")
-            .pause_clock(&discovery::timestamp())?;
-        if let Err(diagnostic) = store(&writer, &state) {
-            persistence_error.get_or_insert(diagnostic);
-        }
-    }
     if let Some(diagnostic) = persistence_error {
         return Err(diagnostic);
     }
-    if still_pending {
+    if has_in_flight(&state) {
         return Ok(native_cleanup_pending_output(&state));
     }
     if state.status == "failed" {
