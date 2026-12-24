@@ -1449,6 +1449,11 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         assert_ready(&result);
         assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
     }
+    // A question mark in a comment is no parameter.
+    let commented_equality = defaulted_equality.replace("?{name=File}", "File /* or Process? */");
+    for result in check_both(&commented_equality, &pack) {
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+    }
     let membership = r#"in(#event_simpleName,values=["File"])"#;
     for boundary in [
         r##"select([item,"#event_simpleName"])"##,

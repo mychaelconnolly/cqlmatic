@@ -969,15 +969,19 @@ enum FamilyConstraint {
         negated: bool,
     },
     All(Vec<FamilyConstraint>),
-    Any(Vec<FamilyConstraint>),
+    Any(Rc<[FamilyConstraint]>),
+    SavedRows(Box<FamilyConstraint>),
     UnprovenMembership,
 }
 impl FamilyConstraint {
-    // Whether rows of this family can pass. A saved row needs proof. A pack's named
-    // scope can still be used under a negated or an inconclusive filter.
+    // Whether rows of this family can pass. A saved row needs proof. A pack's named scope can
+    // still be used under a negated or an inconclusive filter, and `SavedRows` never limits it.
     fn admits(&self, family: Option<&str>, require_proof: bool) -> bool {
         match self {
             Self::UnprovenMembership => !require_proof,
+            Self::SavedRows(constraint) => {
+                !require_proof || constraint.admits(family, require_proof)
+            }
             Self::Literal { negated: true, .. } if !require_proof => true,
             Self::Literal {
                 names,
@@ -2822,20 +2826,77 @@ fn event_membership(call: &Call, query: &str) -> Option<FamilyConstraint> {
     Some(literal().unwrap_or(FamilyConstraint::UnprovenMembership))
 }
 
-fn collect_event_filter(filter: &Filter, query: &str, literal_equalities: bool, state: &mut Flow) {
+// The event filters that a row has to pass before a step that can add a field, and how many steps
+// that takes. A row passes a `case` or `match` when one of its arms lets it through.
+fn event_filters(
+    steps: &[Step],
+    query: &str,
+    literal_equalities: bool,
+) -> (Vec<FamilyConstraint>, usize) {
+    let mut found = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let step = step.semantic();
+        let arm = |steps: &[Step]| event_filters(steps, query, literal_equalities).0;
+        let arms: Vec<_> = match step.as_ref() {
+            Step::Case(arms) => arms.iter().map(|x| arm(&x.steps)).collect(),
+            Step::Match { field, arms } => arms
+                .iter()
+                .map(|(pattern, x)| {
+                    let mut found = arm(&x.steps);
+                    if let Some(filter) = arm_filter(field, pattern) {
+                        collect_event_filter(&filter, query, literal_equalities, &mut found);
+                    }
+                    found
+                })
+                .collect(),
+            Step::Filter(filter) => {
+                collect_event_filter(filter, query, literal_equalities, &mut found);
+                Vec::new()
+            }
+            Step::Call(call) => {
+                found.extend(event_membership(call, query));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        if !arms.is_empty() && arms.iter().all(|filters| !filters.is_empty()) {
+            let arms = FamilyConstraint::Any(arms.into_iter().map(FamilyConstraint::All).collect());
+            found.push(FamilyConstraint::SavedRows(arms.into()));
+        }
+        if !adds_no_fields(step.as_ref()) {
+            return (found, index + 1);
+        }
+    }
+    (found, steps.len())
+}
+
+// What a `match` arm says about its field. The arm `*` says nothing.
+fn arm_filter(field: &str, pattern: &Pattern) -> Option<Filter> {
+    (!matches!(pattern, Pattern::Any)).then(|| Filter::Compare {
+        field: field.into(),
+        op: "=".into(),
+        value: pattern.clone(),
+    })
+}
+
+fn collect_event_filter(
+    filter: &Filter,
+    query: &str,
+    literal_equalities: bool,
+    found: &mut Vec<FamilyConstraint>,
+) {
     match filter {
         Filter::And(filters) => {
             for filter in filters {
-                collect_event_filter(filter, query, literal_equalities, state);
+                collect_event_filter(filter, query, literal_equalities, found);
             }
         }
         // A parameter can name another event than its default.
-        Filter::Compare { .. } if !literal_equalities => {}
-        _ => {
-            if let Some(constraint) = event_constraint(filter, query, false) {
-                Rc::make_mut(&mut state.event_families).push(constraint);
-            }
-        }
+        Filter::Compare { .. } if !literal_equalities => found.extend(
+            event_constraint(filter, query, false)
+                .map(|constraint| FamilyConstraint::SavedRows(constraint.into())),
+        ),
+        _ => found.extend(event_constraint(filter, query, false)),
     }
 }
 
@@ -2861,6 +2922,8 @@ fn event_constraint(filter: &Filter, query: &str, negated: bool) -> Option<Famil
             Some(constraint)
         }
         Filter::Not(inner) => event_constraint(inner, query, !negated),
+        // `false` lets no row through.
+        Filter::Bool(passes) => (*passes == negated).then(|| FamilyConstraint::Any([].into())),
         Filter::And(filters) | Filter::Or(filters) => {
             let parts = filters.iter().map(|x| event_constraint(x, query, negated));
             if matches!(filter, Filter::Or(_)) == negated {
@@ -2921,23 +2984,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
         if let Some(query) = out.strict_query
             && index == next_event_block
         {
-            for next in &semantic_steps[index..] {
-                next_event_block += 1;
-                match next.as_ref() {
-                    Step::Filter(filter) => {
-                        collect_event_filter(filter, query, out.literal_equalities, &mut state);
-                    }
-                    Step::Call(call) => {
-                        if let Some(constraint) = event_membership(call, query) {
-                            Rc::make_mut(&mut state.event_families).push(constraint);
-                        }
-                    }
-                    _ => {}
-                }
-                if !adds_no_fields(next.as_ref()) {
-                    break;
-                }
+            let (found, steps) = event_filters(&p.steps[index..], query, out.literal_equalities);
+            if !found.is_empty() {
+                Rc::make_mut(&mut state.event_families).extend(found);
             }
+            next_event_block += steps;
         }
         if let Step::Filter(filter) = step
             && (!pure_filter(filter)
@@ -2999,16 +3050,8 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     .iter()
                     .map(|(pattern, p)| {
                         let mut branch = state.clone();
-                        if !matches!(pattern, Pattern::Any) {
-                            constrain(
-                                &mut branch,
-                                &[Step::Filter(Filter::Compare {
-                                    field: field.clone(),
-                                    op: "=".into(),
-                                    value: pattern.clone(),
-                                })],
-                                out.ignore_event,
-                            );
+                        if let Some(filter) = arm_filter(field, pattern) {
+                            constrain(&mut branch, &[Step::Filter(filter)], out.ignore_event);
                         }
                         scan_pipeline(p, branch, out)
                     })
