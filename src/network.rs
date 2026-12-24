@@ -856,6 +856,12 @@ pub trait SearchBackend {
     fn observed_at(&self, _job: &str) -> Option<String> {
         None
     }
+    /// Hands over a finished answer before its job is deleted.
+    fn answered(&mut self, _receipt: &JobReceipt) {}
+    /// Time spent on deletions so far. It does not use up the time limit.
+    fn cleanup_time(&self) -> Duration {
+        Duration::ZERO
+    }
     fn checkpoint(
         &mut self,
         _view: &str,
@@ -1064,7 +1070,7 @@ impl SearchBackend for FalconClient {
                 "HTTP_START_REJECTED" => matches!(self.last_http_status, Some(401 | 403 | 429)),
                 "HTTP_STATUS" => matches!(
                     self.last_http_status,
-                    Some(401 | 403 | 404 | 429 | 500..=599)
+                    Some(401 | 403 | 404 | 408 | 429 | 500..=599)
                 ),
                 "HTTP_RESPONSE" => self.last_response_interrupted,
                 _ => false,
@@ -1442,6 +1448,9 @@ pub(crate) fn run_job_with_bounds(
         }
         .into();
         receipt.diagnostic = Some(d);
+    }
+    if receipt.completion == "complete" {
+        backend.answered(&receipt);
     }
     if let Some(job) = &receipt.job_id {
         receipt.cleanup = if backend.delegated_lifecycle() {

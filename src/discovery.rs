@@ -3084,7 +3084,8 @@ impl<B: SearchBackend> Run<'_, B> {
             self.report.captures.push(capture.clone());
             return Ok(capture.receipt.events.clone());
         }
-        let deadline = self.deadline.expect("live execution has a deadline");
+        let deadline =
+            self.deadline.expect("live execution has a deadline") + self.backend.cleanup_time();
         if Instant::now() >= deadline {
             return Err(fail(
                 "Discovery budget exhausted; the working pack must remain unchanged.",

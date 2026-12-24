@@ -665,7 +665,7 @@ fn resume_unavailable_reason(
 pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
     let state = inspect_state(path)?;
     let session = require_native_session(&state)?;
-    let now = discovery::timestamp();
+    let now = session::clock(&state);
     let clock_at = session.native_clock_at(&now)?;
     let repo = state.request.repository();
 
@@ -953,7 +953,7 @@ pub fn write_native_lookup(
     let repository = state.request.repository().to_owned();
     let probe_id = discovery::probe_id(&repository, &attempt.probe);
     let query_sha256 = sha256_hex(attempt.probe.query.as_bytes());
-    let now = discovery::timestamp();
+    let now = session::clock(&state);
     let resumable_by_this_build = require_current_producer(&state).is_ok();
     let expired = session::time_limit_passed(&state, session.native_clock_at(&now)?);
     let predecessor_error = session::ensure_predecessor(&state).err();
@@ -1054,8 +1054,8 @@ pub fn settle_native(state_path: &Path, evidence_file: &Path) -> Result<StepOutp
             "Native settlement cannot modify an activated discovery or an activation in progress.",
         ));
     }
-    let now = discovery::timestamp();
-    session::close_native_idle_period(&mut state, &now)?;
+    session::close_native_idle_period(&mut state)?;
+    let now = session::clock(&state);
     let session = require_native_session(&state)?;
     let raw = storage::read_bytes(evidence_file, MAX_NATIVE_SETTLEMENT_BYTES)?;
     let parsed_preview: NativeSettlementEvidence = serde_json::from_slice(&raw).map_err(|_| {

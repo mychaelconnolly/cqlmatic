@@ -2174,7 +2174,7 @@ fn fail_state(
         .as_mut()
         .filter(|s| s.transport == Transport::Native)
     {
-        session.pause_clock(&discovery::timestamp())?;
+        session.pause_now()?;
     }
     state.status = "failed".into();
     state.failure = Some(diagnostic.clone());
