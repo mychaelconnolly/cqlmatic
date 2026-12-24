@@ -4363,15 +4363,221 @@ mod recovery_tests {
         }
     }
 
+    /// A run over `sources` sources that list 200 fields each. A rare kind of event has `rare` more.
+    /// The map holds `held` fields of another source already.
+    #[derive(Debug, Clone, Copy)]
+    struct Wide {
+        sources: usize,
+        cap: Option<usize>,
+        rare: usize,
+        held: usize,
+        transport: Transport,
+    }
+    impl Wide {
+        fn rows(&self, probe: &Value) -> Value {
+            let list = |prefix, names| {
+                (0..names)
+                    .map(move |n| json!({"field": format!("{prefix}.section{}.field{n}", n % 20)}))
+            };
+            match probe["kind"].as_str().unwrap() {
+                "volume-dataset" if self.rare > 0 => json!([
+                    {"#event.dataset": "common", "events": "900000", "total": "900100"},
+                    {"#event.dataset": "rare", "events": "100", "total": "900100"}
+                ]),
+                "volume-dataset" => json!([{"total": "900100"}]),
+                "fieldset" => list("Vendor", 200).collect(),
+                "kind-fieldset" => list("Rare", self.rare).collect(),
+                "tag-batch" | "population" => {
+                    let seen = if probe["kind"] == "population" {
+                        "10"
+                    } else {
+                        "0"
+                    };
+                    let mut row = json!({"total": "900100"});
+                    for column in 0..probe["fields"].as_array().unwrap().len() {
+                        row[format!("c{column}")] = json!(seen);
+                    }
+                    json!([row])
+                }
+                _ => json!([]),
+            }
+        }
+
+        fn prepare(&self) -> Run {
+            let run = empty_run();
+            let mut request = json!({"schema_version": 1, "max_queries": 1000, "max_seconds": 3600,
+                "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+                "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z",
+                "sources": (0..self.sources).map(|n| json!({"repo": format!("wide-{n}")})).collect::<Value>()});
+            if let Some(cap) = self.cap {
+                request["max_population_fields_per_source"] = json!(cap);
+            }
+            let request: DiscoverRequest = serde_json::from_value(request).unwrap();
+            if self.held > 0 {
+                let proof = json!({"id": "prov:mcp:held", "source_type": "mcp-observation",
+                    "canonical_source": "synthetic", "retrieved_at": "2025-12-03T00:00:00Z",
+                    "redaction_status": "none", "coverage_status": "observed-only"});
+                let source = json!({"id": "env:repo:held", "kind": "repo", "name": "held",
+                    "inventory_status": "observed-only", "selectors": {"repo": "held"},
+                    "provenance_ids": ["prov:mcp:held"]});
+                let field = |n| {
+                    json!({"id": format!("env:field:held:{n}"), "source_id": "env:repo:held",
+                        "path": format!("Held.field{n}"), "data_type": "string", "is_tag": false,
+                        "evidence_kind": "documented", "provenance_ids": ["prov:mcp:held"]})
+                };
+                let data = environment::PackData {
+                    sources: vec![source],
+                    fields: (0..self.held).map(field).collect(),
+                    provenance: vec![proof],
+                    ..Default::default()
+                };
+                let created = "2025-12-03T01:00:00Z".into();
+                let pack = Pack::new(request.environment.clone(), created, data).unwrap();
+                let writer = storage::Writer::acquire(&run.pack).unwrap();
+                writer.commit(&pack).unwrap();
+            }
+            init_resumable(request, &run.state, &run.pack, &run.receipt, self.transport).unwrap();
+            run
+        }
+
+        /// Answers the run one search at a time, up to its end. Returns its last output.
+        fn finish(&self, run: &Run) -> StepOutput {
+            if self.transport == Transport::Native {
+                return run_native(&run.state, &mut WideApi(&run.state, *self)).unwrap();
+            }
+            let mut output = step(&run.state, &[]).unwrap();
+            while output.status == "needs-probes" {
+                let probe = &output.probes[0];
+                let id = probe["probe_id"].as_str().unwrap().to_owned();
+                let path = run.directory.join(format!("answer-{}", output.answered));
+                let answer = serde_json::to_vec(&json!({"result": self.rows(probe)})).unwrap();
+                fs::write(&path, answer).unwrap();
+                dispatch(&run.state, &id).unwrap();
+                output = step(&run.state, &[(id, path)]).unwrap();
+            }
+            output
+        }
+
+        /// The run is finished once to learn its size. With a limit just above that size it still
+        /// finishes. With a limit below it, it stops at a field listing.
+        fn stops_when_too_large(&self) {
+            let run = self.prepare();
+            let done = self.finish(&run);
+            assert_eq!(done.status, "complete", "{self:?}: {:?}", done.diagnostics);
+            let size = fs::metadata(&run.state).unwrap().len();
+            drop(run);
+
+            let run = self.prepare();
+            STATE_BYTE_LIMIT.with(|limit| limit.set(size * 108 / 100));
+            let done = self.finish(&run);
+            assert_eq!(done.status, "complete", "{self:?}: {:?}", done.diagnostics);
+            drop(run);
+
+            for percent in [97, 50] {
+                let run = self.prepare();
+                let before = optional_bytes(&run.pack).unwrap();
+                STATE_BYTE_LIMIT.with(|limit| limit.set(size * percent / 100));
+                let stopped = self.finish(&run);
+                let state = read_state(&run.state).unwrap();
+                let session = state.session.unwrap();
+                let kinds = session.attempts.iter().map(|a| a.probe.kind.as_str());
+                let kinds = kinds.collect::<Vec<_>>();
+                let listings = kinds.iter().filter(|kind| **kind == "fieldset").count();
+                let case = format!("{self:?} at {percent}%: {kinds:?}");
+                assert_eq!(stopped.status, "failed", "{case}");
+                assert!(stopped.terminal_failure, "{case}");
+                let code = if self.sources == 1 {
+                    "DISCOVERY_MAP_FULL"
+                } else {
+                    "DISCOVERY_RUN_SIZE"
+                };
+                assert_eq!(stopped.diagnostics[0].code, code, "{case}");
+                let last = if self.rare > 0 {
+                    "kind-fieldset"
+                } else {
+                    "fieldset"
+                };
+                assert_eq!(kinds.last(), Some(&last), "{case}");
+                assert!(!kinds.contains(&"population"), "{case}");
+                assert!(
+                    percent == 97 || self.sources < 3 || listings < self.sources,
+                    "{case}"
+                );
+                assert_eq!(optional_bytes(&run.pack).unwrap(), before, "{case}");
+                assert!(!run.receipt.exists(), "{case}");
+                assert_eq!(self.finish(&run).answered, kinds.len(), "{case}");
+            }
+        }
+    }
+
+    /// The API side of a run: answers the search that the run just reserved.
+    struct WideApi<'a>(&'a Path, Wide);
+    impl SearchBackend for WideApi<'_> {
+        fn start(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            Ok(format!("job-{}", sha256_hex(&fs::read(self.0).unwrap())))
+        }
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            let state = read_state(self.0)?;
+            let probe = &state
+                .session
+                .as_ref()
+                .unwrap()
+                .attempts
+                .last()
+                .unwrap()
+                .probe;
+            let rows = self.1.rows(&serde_json::to_value(probe).unwrap());
+            Ok(json!({"done": true, "cancelled": false, "metaData": {}, "events": rows}))
+        }
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_too_large_to_save_stops_at_a_field_listing() {
+        use Transport::{Mcp, Native};
+        std::thread::scope(|scope| {
+            for (sources, cap, rare, held, transport) in [
+                (2, None, 0, 0, Mcp),
+                (2, None, 0, 0, Native),
+                (3, Some(20), 0, 0, Mcp),
+                (1, None, 0, 0, Mcp),
+                (1, Some(20), 0, 900, Mcp),
+                (1, Some(20), 0, 900, Native),
+                (1, Some(20), 300, 0, Mcp),
+            ] {
+                let run = Wide {
+                    sources,
+                    cap,
+                    rare,
+                    held,
+                    transport,
+                };
+                scope.spawn(move || run.stops_when_too_large());
+            }
+        });
+    }
+
     #[test]
     fn complete_state_size_is_preflighted_before_activation_side_effects() {
         let run = ready(true);
         let before = fs::read(&run.pack).unwrap();
         let state_before = fs::read(&run.state).unwrap();
-        STATE_BYTE_LIMIT.with(|limit| limit.set(state_before.len() as u64 + 256));
-        assert_eq!(step(&run.state, &[]).unwrap_err().code, "LOCAL_SIZE");
+        STATE_BYTE_LIMIT.with(|limit| limit.set(state_before.len() as u64 + 1000));
+        let output = step(&run.state, &[]).unwrap();
+        assert_eq!(output.status, "failed");
+        assert!(output.terminal_failure);
+        assert_eq!(output.diagnostics[0].code, "DISCOVERY_MAP_FULL");
         assert_eq!(fs::read(&run.pack).unwrap(), before);
-        assert_eq!(fs::read(&run.state).unwrap(), state_before);
+        assert!(read_state(&run.state).unwrap().activation.is_none());
         assert!(!run.receipt.exists());
     }
 
@@ -4389,13 +4595,10 @@ mod recovery_tests {
         let mut state = read_state(&run.state).unwrap();
         let writer = storage::Writer::acquire(&run.state).unwrap();
         STATE_BYTE_LIMIT.with(|limit| limit.set(intent_limit));
-        assert_eq!(
-            activate(&writer, &mut state, candidate, report)
-                .unwrap_err()
-                .code,
-            "LOCAL_SIZE"
-        );
-        assert_eq!(fs::read(&run.state).unwrap(), before);
+        let output = activate(&writer, &mut state, candidate, report).unwrap();
+        assert_eq!(output.status, "failed");
+        assert_eq!(output.diagnostics[0].code, "DISCOVERY_MAP_FULL");
+        assert!(read_state(&run.state).unwrap().activation.is_none());
         assert!(!run.pack.exists());
         assert!(!run.receipt.exists());
     }
@@ -4408,7 +4611,8 @@ mod recovery_tests {
         let state = read_state(&run.state).unwrap();
         let intent_limit = state_bytes(&state).unwrap().len() as u64 + 1;
         STATE_BYTE_LIMIT.with(|limit| limit.set(intent_limit));
-        assert_eq!(step(&run.state, &[]).unwrap_err().code, "LOCAL_SIZE");
+        let error = step(&run.state, &[]).unwrap_err();
+        assert_eq!(error.code, "DISCOVERY_RUN_SIZE");
         assert_eq!(fs::read(&run.state).unwrap(), before);
         assert!(!run.pack.exists());
         assert!(!run.receipt.exists());

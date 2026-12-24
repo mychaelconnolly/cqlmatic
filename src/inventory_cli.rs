@@ -9996,6 +9996,18 @@ mod tests {
     }
 
     #[test]
+    fn a_run_too_large_to_save_keeps_its_code_and_says_how_to_split_the_work() {
+        for (code, advice) in [
+            ("DISCOVERY_RUN_SIZE", "one source at a time"),
+            ("DISCOVERY_MAP_FULL", "separate inventory"),
+        ] {
+            let (diagnostic, next) = relay_failure(&Diagnostic::error(code, ""), false, 1000);
+            assert_eq!(diagnostic["code"], code);
+            assert!(next.contains(advice), "{next}");
+        }
+    }
+
+    #[test]
     fn brief_prune_busy_retains_code_and_numeric_run_pointer() {
         let state_busy = Diagnostic::error(
             "INVENTORY_PRUNE_BUSY",
