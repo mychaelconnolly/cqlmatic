@@ -1,5 +1,8 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+use cli_support::copy_runner;
+#[cfg(unix)]
+use cli_support::wait_until_runnable;
 
 use cqlmatic::{
     contracts::{EnvironmentId, Scope},
@@ -394,7 +397,7 @@ fn persistent_hooks_do_not_depend_on_an_evictable_npx_launcher() {
         .0
         .join("_npx/1234/node_modules/cqlmatic/native/linux-x64/cqlmatic");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &executable).unwrap();
+    copy_runner(&executable);
     let mut command = Command::new(&executable);
     isolated(&mut command, &home.0).args([
         "env",
@@ -1374,24 +1377,6 @@ fn powershell() -> Command {
     let mut shell = Command::new(root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
     shell
-}
-
-/// Copies the built executable to `executable` and returns once it can be run.
-fn copy_runner(executable: &Path) {
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), executable).unwrap();
-    wait_until_runnable(executable);
-}
-
-/// Another test's child process, started while `executable` was written, can hold it open for
-/// writing for a moment, and Linux will not run a file in that state.
-fn wait_until_runnable(executable: &Path) {
-    if cfg!(target_os = "macos") {
-        return;
-    }
-    while let Err(error) = Command::new(executable).arg("--version").output() {
-        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
 }
 
 /// The built executable under a name and folder that need quoting.
@@ -4097,7 +4082,7 @@ fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i
     if json {
         command.arg("--json");
     }
-    let output = command.output().unwrap();
+    let output = cli_support::guard_check(&mut command);
     assert!(
         output.stderr.is_empty(),
         "stderr: {}",
@@ -5186,7 +5171,7 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
             .args(["env", "capture", "--client", "codex", "--server", SERVER])
             .args(["--check", "--json", "--state"])
             .arg(&state);
-        let out = check_after_percent_upgrade.output().unwrap();
+        let out = cli_support::guard_check(&mut check_after_percent_upgrade);
         assert_eq!(out.status.code(), Some(0), "{old_exe}: {out:?}");
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(answer["healthy"], true, "{old_exe}");

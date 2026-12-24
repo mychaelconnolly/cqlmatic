@@ -248,6 +248,7 @@ fn snapshot_binary(
             "Cargo executable changed during snapshot"
         );
     }
+    cli_support::wait_until_runnable(candidate);
     verify_binary(candidate, version);
     if fs::canonicalize(source).unwrap() == fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap() {
         verify_current_profile(candidate);
@@ -335,6 +336,7 @@ fn build(source: &Path, version: &str, label: &str) -> PathBuf {
             let compiler = directory.join("compiler");
             fs::write(&compiler, format!("#!/bin/sh\nif [ \"${{CARGO_PKG_NAME:-}}\" = cqlmatic ]; then\nexport CARGO_PKG_VERSION={version} CARGO_PKG_VERSION_MAJOR={major} CARGO_PKG_VERSION_MINOR={minor} CARGO_PKG_VERSION_PATCH={patch} CARGO_PKG_VERSION_PRE=\nfi\nexec \"$@\"\n")).unwrap();
             fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+            cli_support::wait_until_runnable(&compiler);
             command.env("RUSTC_WRAPPER", compiler);
         }
         let output = command.output().unwrap();
