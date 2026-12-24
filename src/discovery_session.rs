@@ -1095,6 +1095,10 @@ fn reserve(
             "Discovery attempt budget exhausted; resume does not renew it.",
         ));
     }
+    if transport == Transport::Native {
+        // A relayed run is checked when it accepts the answer.
+        check_finished_size(state)?;
+    }
     let probe = discovery::frontier_with_policy(
         &state.request,
         &accepted_rows(state)?,
@@ -2097,6 +2101,22 @@ impl SearchBackend for CapturedBackend<'_> {
     }
     fn observed_at(&self, id: &str) -> Option<String> {
         self.0.get(id).map(|capture| capture.retrieved_at.clone())
+    }
+}
+
+/// The map and receipt this run will leave. See `discovery::rehearse`.
+pub(super) fn rehearse(state: &State) -> Result<(Pack, DiscoverReport), Diagnostic> {
+    let session = state.session.as_ref().ok_or_else(tampered)?;
+    let (request, sparse) = (&state.request, session.sparse_fieldset_fallback);
+    match session.transport {
+        Transport::Mcp => {
+            let mut answers = ReplayBackend::new(&state.answers);
+            discovery::rehearse(request, &mut answers, Origin::Mcp, sparse)
+        }
+        Transport::Native => {
+            let mut captures = CapturedBackend(&session.captures);
+            discovery::rehearse(request, &mut captures, Origin::Api, sparse)
+        }
     }
 }
 
