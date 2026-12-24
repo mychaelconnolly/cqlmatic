@@ -2669,6 +2669,7 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
                 diagnostic.code.as_str(),
                 "FIELD_MEASUREMENT_NOT_APPLIED"
                     | "SOURCE_MEASUREMENT_NOT_APPLIED"
+                    | "DISCOVERY_VALUES_NOT_APPLIED"
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)

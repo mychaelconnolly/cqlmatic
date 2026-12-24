@@ -2466,6 +2466,9 @@ fn answer_reason(code: &str) -> Option<&'static str> {
         "SOURCE_MEASUREMENT_NOT_APPLIED" => {
             "Discovery completed. The map kept source evidence. Read the full step output or receipt for the details."
         }
+        "DISCOVERY_VALUES_NOT_APPLIED" => {
+            "Discovery completed. Values for a requested field were left out. Read the full step output or receipt for the details."
+        }
         "SEARCH_ROW_LIMIT" => ROW_LIMIT_REASON,
         "MCP_TOO_LARGE" => "The search response exceeds the size limit.",
         "DISCOVERY_CANCEL_REQUESTED" => "Cancellation was requested for the outstanding search.",
