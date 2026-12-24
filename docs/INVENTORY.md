@@ -460,7 +460,7 @@ Local retry history records fields that failed to gain matching proof for a part
 
 ### Historical snapshot retention
 
-An import reads the current map and the incoming pack, verifies any new native proof, and writes a complete cumulative snapshot when the map changes. Import and status also check that retained snapshots are present and match the saved inventory. A retained measurement proof from the current release can use its saved digest and identity after the original replay. Older proofs still use full verification. A snapshot needed to reconstruct an older map or its measurements is read in full.
+An import reads the current map and the incoming pack, verifies any new native proof, and writes a complete cumulative snapshot when the map changes. Import and status report missing or changed retained snapshots. A snapshot needed to reconstruct an older map or its measurements is read in full.
 
 Send `{"schema_version":1,"action":{"kind":"prune","dry_run":true}}` with the inventory command and the state you want to inspect. Preview lists eligible snapshots, reclaimed-space estimates and reasons for keeping other snapshots. Use `keep_last` to preserve the newest eligible units. Active evidence and completed runs still needed to resolve pending work are preserved. Settled failed checkpoints remain available for diagnostics unless you opt in with `include_failed: true`.
 

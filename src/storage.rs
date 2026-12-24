@@ -155,7 +155,7 @@ pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
 }
 
 /// Checks the digest of a previously validated snapshot without building its records in memory.
-/// Noncanonical snapshots and snapshots from other writers still need the ordinary decoder.
+/// Noncanonical snapshots and snapshots from unknown writers still need the ordinary decoder.
 pub fn matches_retained_pack(
     bytes: &[u8],
     expected: &str,
@@ -168,6 +168,7 @@ pub fn matches_retained_pack(
         profile_id: &'a str,
         knowledge_revision: &'a str,
         environment: crate::contracts::EnvironmentId,
+        created_at: &'a str,
         content_digest: &'a str,
     }
 
@@ -177,12 +178,18 @@ pub fn matches_retained_pack(
     let Ok(header) = serde_json::from_str::<Header<'_>>(text) else {
         return false;
     };
-    if header.format_version != 1
-        || header.producer_version != env!("CARGO_PKG_VERSION")
-        || header.profile_id != crate::contracts::PROFILE
-        || header.knowledge_revision != crate::environment::KNOWLEDGE_REVISION
+    if (header.producer_version != env!("CARGO_PKG_VERSION")
+        && !crate::mcp::known_historical_producer(header.producer_version))
         || &header.environment != environment
         || header.content_digest != expected
+        || crate::environment::validate_pack_header(
+            header.format_version,
+            &header.environment,
+            header.profile_id,
+            header.knowledge_revision,
+            header.created_at,
+        )
+        .is_err()
     {
         return false;
     }
@@ -804,6 +811,31 @@ mod tests {
             PackData::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn retained_pack_digest_shortcut_requires_a_known_writer_and_compatible_header() {
+        let mut pack = empty("2026-01-01T00:00:00Z");
+        let old_revision = crate::environment::compatible_knowledge_revisions()
+            .find(|revision| *revision != crate::environment::KNOWLEDGE_REVISION)
+            .unwrap();
+        for (writer, revision, shortcut) in [
+            ("0.1.19", old_revision, true),
+            ("unknown", old_revision, false),
+            ("999.0.0", old_revision, false),
+            ("0.1.19", "incompatible", false),
+        ] {
+            pack.producer_version = writer.into();
+            pack.knowledge_revision = revision.into();
+            pack.content_digest = pack.digest().unwrap();
+            let bytes = serde_json::to_vec_pretty(&pack).unwrap();
+            assert_eq!(
+                matches_retained_pack(&bytes, &pack.content_digest, &pack.environment),
+                shortcut,
+                "{writer} {revision}"
+            );
+            assert_eq!(decode_pack(&bytes).is_ok(), revision == old_revision);
+        }
     }
 
     #[test]

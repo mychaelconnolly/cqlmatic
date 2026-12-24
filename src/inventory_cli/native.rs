@@ -36,16 +36,15 @@ pub(super) fn verify(state: &InventoryState) -> Result<(), Diagnostic> {
                 "The retained native measurement snapshot has changed.",
             ));
         }
-        let (environment, id) = if state.schema_version == STATE_VERSION
-            && let Some((environment, id)) = current_snapshot_identity(&bytes)
-        {
-            (environment, Cow::Borrowed(id))
-        } else {
-            #[cfg(test)]
-            RETAINED_NATIVE_REPLAYS.set(RETAINED_NATIVE_REPLAYS.get() + 1);
-            let (request, _, _, id) = mcp::verify_native_snapshot(&bytes)?;
-            (request.environment, Cow::Owned(id))
-        };
+        let (environment, id) =
+            if let Some((environment, id)) = mcp::retained_native_snapshot_identity(&bytes) {
+                (environment, Cow::Borrowed(id))
+            } else {
+                #[cfg(test)]
+                RETAINED_NATIVE_REPLAYS.set(RETAINED_NATIVE_REPLAYS.get() + 1);
+                let (request, _, _, id) = mcp::verify_native_snapshot(&bytes)?;
+                (request.environment, Cow::Owned(id))
+            };
         if state
             .target
             .as_ref()
@@ -58,50 +57,6 @@ pub(super) fn verify(state: &InventoryState) -> Result<(), Diagnostic> {
         }
     }
     Ok(())
-}
-
-// Adoption replayed these exact bytes. Older producers still need the compatibility verifier.
-fn current_snapshot_identity(bytes: &[u8]) -> Option<(cqlmatic::contracts::EnvironmentId, &str)> {
-    use cqlmatic::contracts::EnvironmentId;
-
-    #[derive(Deserialize)]
-    struct Request {
-        environment: EnvironmentId,
-    }
-
-    #[derive(Deserialize)]
-    struct Activation<'a> {
-        run_id: &'a str,
-    }
-
-    #[derive(Deserialize)]
-    struct Receipt<'a> {
-        producer_version: &'a str,
-        request: Request,
-        run_id: &'a str,
-    }
-
-    #[derive(Deserialize)]
-    struct Header<'a> {
-        format: Option<&'a str>,
-        producer_version: Option<&'a str>,
-        request: Option<Request>,
-        #[serde(borrow)]
-        activation: Option<Activation<'a>>,
-        #[serde(borrow)]
-        native_proof: Option<Receipt<'a>>,
-    }
-
-    let header: Header<'_> = serde_json::from_slice(bytes).ok()?;
-    let current = env!("CARGO_PKG_VERSION");
-    if header.format == Some("cqlmatic-mcp-state") {
-        (header.producer_version == Some(current))
-            .then_some((header.request?.environment, header.activation?.run_id))
-    } else {
-        let receipt = header.native_proof?;
-        (receipt.producer_version == current)
-            .then_some((receipt.request.environment, receipt.run_id))
-    }
 }
 
 // Adoption compares fields only for source selectors present in the verified measurements.

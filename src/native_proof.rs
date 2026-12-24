@@ -231,6 +231,80 @@ pub fn verify_native_snapshot(
     ))
 }
 
+/// Read the identity of a retained proof whose exact bytes have already been verified.
+#[doc(hidden)]
+pub fn retained_native_snapshot_identity(
+    bytes: &[u8],
+) -> Option<(crate::contracts::EnvironmentId, &str)> {
+    #[derive(Deserialize)]
+    struct Request {
+        environment: crate::contracts::EnvironmentId,
+    }
+
+    #[derive(Deserialize)]
+    struct Activation<'a> {
+        run_id: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct SessionHeader {
+        transport: Transport,
+    }
+
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        schema_version: u32,
+        producer_version: &'a str,
+        discovery_algorithm: &'a str,
+        request: Request,
+        run_id: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        schema_version: u32,
+        format: Option<&'a str>,
+        producer_version: Option<&'a str>,
+        discovery_algorithm: Option<&'a str>,
+        request: Option<Request>,
+        status: Option<&'a str>,
+        session: Option<SessionHeader>,
+        active_pack_updated: Option<bool>,
+        #[serde(borrow)]
+        activation: Option<Activation<'a>>,
+        #[serde(borrow)]
+        native_proof: Option<Receipt<'a>>,
+    }
+
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return None;
+    }
+    let header: Header<'_> = serde_json::from_slice(bytes).ok()?;
+    if header.format == Some("cqlmatic-mcp-state") {
+        let producer = header.producer_version?;
+        let algorithm = header.discovery_algorithm?;
+        let reader = env!("CARGO_PKG_VERSION");
+        (header.schema_version == 3
+            && header.status == Some("activated")
+            && header.session?.transport == Transport::Native
+            && native_checkpoint_algorithm(algorithm)
+            && (producer == reader || compatible_resumable_producer(producer))
+            && checkpoint_plan_accepts_producer(algorithm, producer, reader))
+        .then_some((header.request?.environment, header.activation?.run_id))
+    } else {
+        let receipt = header.native_proof?;
+        (header.schema_version == 1
+            && header.active_pack_updated == Some(true)
+            && native_receipt_header_supported(
+                receipt.schema_version,
+                receipt.producer_version,
+                receipt.discovery_algorithm,
+                true,
+            ))
+        .then_some((receipt.request.environment, receipt.run_id))
+    }
+}
+
 pub fn verify_native_census(bytes: &[u8]) -> Result<(DiscoverRequest, DiscoverReport), Diagnostic> {
     verify_native_census_identity(bytes).map(|(request, report, _)| (request, report))
 }
@@ -329,18 +403,30 @@ fn complete_capture(capture: &discovery::Capture) -> Result<(), Diagnostic> {
     discovery::check_measurement(&capture.probe, &receipt.events).map_err(|_| tampered())
 }
 
+fn native_receipt_header_supported(
+    schema_version: u32,
+    producer: &str,
+    algorithm: &str,
+    retained: bool,
+) -> bool {
+    schema_version == 1
+        && (algorithm == DISCOVERY_ALGORITHM && producer == env!("CARGO_PKG_VERSION")
+            || retained
+                && algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
+                && SHORT_LISTING_PRODUCERS.contains(&producer))
+}
+
 fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     let report: DiscoverReport = serde_json::from_value(header).map_err(|_| tampered())?;
     let proof = report.native_proof.as_ref().ok_or_else(tampered)?;
     let request = &proof.request;
     discovery::validate_request(request).map_err(|_| tampered())?;
-    if proof.schema_version != 1
-        || !(proof.discovery_algorithm == DISCOVERY_ALGORITHM
-            && proof.producer_version == env!("CARGO_PKG_VERSION")
-            || retained
-                && proof.discovery_algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
-                && SHORT_LISTING_PRODUCERS.contains(&proof.producer_version.as_str()))
-        || proof.request_sha256 != digest(request)
+    if !native_receipt_header_supported(
+        proof.schema_version,
+        &proof.producer_version,
+        &proof.discovery_algorithm,
+        retained,
+    ) || proof.request_sha256 != digest(request)
         || report.schema_version != 1
         || report.environment != request.environment
         || !matches!(
@@ -463,13 +549,17 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     })
 }
 
+fn native_checkpoint_algorithm(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
+    )
+}
+
 fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
     let state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), true)?;
     if state.status != "activated"
-        || !matches!(
-            state.discovery_algorithm.as_str(),
-            DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
-        )
+        || !native_checkpoint_algorithm(&state.discovery_algorithm)
         || state
             .session
             .as_ref()
@@ -755,6 +845,10 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&state).unwrap();
             verify_native_proof(&bytes, &pack).unwrap();
+            assert_eq!(
+                retained_native_snapshot_identity(&bytes).unwrap().1,
+                state["activation"]["run_id"].as_str().unwrap()
+            );
             if producer != env!("CARGO_PKG_VERSION") {
                 let mut relabelled = state.clone();
                 relabelled["producer_version"] = json!(env!("CARGO_PKG_VERSION"));
@@ -903,11 +997,17 @@ mod tests {
                     is_current,
                     "{producer} {plan}"
                 );
+                let readable = is_current
+                    || plan == SHORT_LISTING_DISCOVERY_ALGORITHM
+                        && SHORT_LISTING_PRODUCERS.contains(&producer);
                 assert_eq!(
                     verify_native_snapshot(&bytes).is_ok(),
-                    is_current
-                        || plan == SHORT_LISTING_DISCOVERY_ALGORITHM
-                            && SHORT_LISTING_PRODUCERS.contains(&producer),
+                    readable,
+                    "{producer} {plan}"
+                );
+                assert_eq!(
+                    retained_native_snapshot_identity(&bytes).is_some(),
+                    readable,
                     "{producer} {plan}"
                 );
             }
