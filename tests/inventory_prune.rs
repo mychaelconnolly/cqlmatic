@@ -164,6 +164,54 @@ fn prune(dry_run: bool) -> Value {
 }
 
 #[test]
+fn imports_refuse_damaged_or_missing_snapshots_without_changing_state() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let active = inventory.read().active_pack.unwrap().path;
+    let before = fs::read(&inventory.state).unwrap();
+    let incoming = inventory.import_action(3);
+    let refuse = |code: &str| {
+        let result = inventory.request(incoming.clone(), &[]);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(fs::read(&inventory.state).unwrap(), before);
+    };
+    let original = fs::read(&retained).unwrap();
+    fs::remove_file(&retained).unwrap();
+    refuse("INVENTORY_INPUT");
+
+    let damaged = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        let at = bytes.windows(8).position(|w| w == b"Source 1").unwrap();
+        bytes[at] = b'X';
+        bytes
+    };
+    fs::write(&retained, damaged(&original)).unwrap();
+    refuse("PACK_DIGEST");
+    fs::write(&retained, &original).unwrap();
+
+    let active_bytes = fs::read(&active).unwrap();
+    fs::write(&active, damaged(&active_bytes)).unwrap();
+    refuse("PACK_DIGEST");
+    fs::write(&active, &active_bytes).unwrap();
+    fs::write(&retained, &active_bytes).unwrap();
+    refuse("INVENTORY_EVIDENCE");
+}
+
+#[test]
+fn import_after_prune_does_not_read_the_removed_snapshot() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let result = ok(inventory.request(prune(false), &[]));
+    assert_eq!(result["action"]["removed_count"], 1);
+    assert!(!retained.exists());
+    let result = ok(inventory.request(inventory.import_action(3), &[]));
+    assert_eq!(result["action"]["pack_updated"], true);
+    assert!(inventory.read().packs[0].pruned_at.is_some());
+}
+
+#[test]
 fn prune_contract() {
     let parse = |action| {
         serde_json::from_value::<InventoryRequest>(json!({"schema_version":1,"action":action}))

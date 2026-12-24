@@ -1033,6 +1033,38 @@ fn batch_rejects_truncated_retained_native_measurement_proof_atomically() {
     assert_batch_rejects_invalid_native_measurement_proof(false);
 }
 
+#[test]
+fn import_refuses_changed_retained_proof_and_damaged_new_proof() {
+    let ws = Workspace::new("import-native-proof");
+    ws.confirm_full_selected();
+    let first = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+    let next = ws.run_native(
+        native_full_request(2, 3, None),
+        &["user", "source_ip"],
+        None,
+    );
+    ws.import_native(&first);
+    let saved = fs::read(ws.state()).unwrap();
+    let state: Value = serde_json::from_slice(&saved).unwrap();
+    let retained = state["native_runs"][0]["path"].as_str().unwrap();
+    let retained_bytes = fs::read(retained).unwrap();
+    let action = json!({"kind":"import-pack","mode":"update","pack_file":next.pack,
+        "native_proof_file":next.state});
+    let refuse = |code: &str| {
+        let output = ws.send(action.clone());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(fs::read(ws.state()).unwrap(), saved);
+    };
+    fs::write(retained, fs::read(&next.state).unwrap()).unwrap();
+    refuse("INVENTORY_INPUT");
+    fs::write(retained, retained_bytes).unwrap();
+
+    fs::write(&next.state, b"{").unwrap();
+    refuse("MCP_STATE_TAMPERED");
+}
+
 fn assert_batch_rejects_invalid_native_measurement_proof(missing: bool) {
     let ws = Workspace::new("batch-native-proof");
     ws.confirm_full_selected();

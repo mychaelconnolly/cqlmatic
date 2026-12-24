@@ -761,8 +761,15 @@ fn load_packs<T>(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static RETAINED_PACK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
     load_packs(state, |path| {
+        #[cfg(test)]
+        RETAINED_PACK_READS.set(RETAINED_PACK_READS.get() + 1);
         let mut pack = storage::read_pack(path)?;
         if state.active_pack.as_ref().is_some_and(|active| {
             Path::new(&active.path) == path && active.content_digest == pack.content_digest
@@ -10202,6 +10209,47 @@ mod tests {
             input_content_digest: None,
             discovery_run: None,
         }
+    }
+
+    #[test]
+    fn import_reads_the_active_snapshot_once() {
+        let root =
+            std::env::temp_dir().join(format!("cqlmatic-import-reads-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inventory = RevisionRun {
+            path: root.join("inventory.json"),
+            retained: vec![],
+            pending: Value::Null,
+        };
+        let environment: cqlmatic::contracts::EnvironmentId =
+            serde_json::from_str(include_str!("../examples/environment.json")).unwrap();
+        let old_path = root.join("old.json");
+        let new_path = root.join("new.json");
+        let make_pack = |name: &str| {
+            let data = environment::PackData {
+                sources: vec![json!({"id":format!("env:repo:{name}"),"kind":"source",
+                    "name":name,"inventory_status":"observed-only","selectors":{"type":name},
+                    "provenance_ids":["prov:synthetic"]})],
+                provenance: vec![
+                    json!({"id":"prov:synthetic","source_type":"mcp-observation",
+                    "canonical_source":"Synthetic pack","retrieved_at":"2026-01-01T00:00:00Z",
+                    "redaction_status":"none","coverage_status":"observed-only"}),
+                ],
+                ..Default::default()
+            };
+            Pack::new(environment.clone(), "2026-01-01T00:00:00Z".into(), data).unwrap()
+        };
+        inventory.action(json!({"kind":"confirm-target","environment":environment,
+            "scope":"selected-sources","context":"Synthetic inventory",
+            "expected_sources":[{"type":"first"},{"type":"second"}]}));
+        fixture_write(&old_path, &make_pack("first"));
+        fixture_write(&new_path, &make_pack("second"));
+        inventory.action(json!({"kind":"import-pack","pack_file":old_path}));
+
+        RETAINED_PACK_READS.set(0);
+        let reply = inventory.action(json!({"kind":"import-pack","pack_file":new_path}));
+        assert_eq!(reply["counts"]["sources_added"], 1);
+        assert_eq!(RETAINED_PACK_READS.get(), 1);
     }
 
     fn prepare_two_sources() -> Value {
