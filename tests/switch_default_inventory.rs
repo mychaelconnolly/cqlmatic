@@ -898,13 +898,9 @@ fn the_path_of_a_missing_chosen_inventory_is_not_used_for_another_one() {
         assert!(!new.exists(), "{action}");
     }
     for args in [
-        ["status", "--json", "--state", named],
-        ["env", "inventory", "--json", "--state"],
+        vec!["status", "--json", "--state", named],
+        vec!["env", "inventory", "--json", "--state", named],
     ] {
-        let mut args = args.to_vec();
-        if args[0] == "env" {
-            args.push(named);
-        }
         explained(&args.join(" "), &refusal(&home.run(&args)));
     }
     let checked = home.json(&["check", NEW, "--json", "--inventory-state", named]);
@@ -913,6 +909,15 @@ fn the_path_of_a_missing_chosen_inventory_is_not_used_for_another_one() {
         "check",
         &checked["diagnostics"].to_string().replace(r"\\", r"\"),
     );
+
+    // Every other path stays free, also one in the same folder.
+    for other in [
+        new.with_file_name("other.json"),
+        home.0.join("other").join("state.json"),
+    ] {
+        home.act(Some(&other), json!({"kind":"init"}));
+        assert!(other.exists());
+    }
 
     // After the way back the path is free, and searches are recorded in the earlier inventory.
     let reply = home.act(Some(&new), restore_default());
@@ -923,6 +928,46 @@ fn the_path_of_a_missing_chosen_inventory_is_not_used_for_another_one() {
     home.hook("PostToolUse", search("PostToolUse", NEW));
     assert_eq!(fs::read(&new).unwrap(), started);
     assert_ne!(fs::read(&default).unwrap(), earlier);
+}
+
+#[test]
+fn a_missing_chosen_inventory_is_recognized_in_other_letters() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let folder = new.parent().unwrap().to_owned();
+    let other_file = folder.join("ZUSTAND É.json");
+    if !other_file.exists() {
+        return; // This file system tells the two spellings apart.
+    }
+    home.act(Some(&new), make_default());
+    let moved = home.0.join("moved");
+    let refused = |state: &Path, action: Value| {
+        let message = home.refused(Some(state), action.clone());
+        assert!(
+            message.contains("does not exist") && message.contains("restore-default"),
+            "{} {action}: {message}",
+            state.display()
+        );
+        assert!(!new.exists(), "{} {action}", state.display());
+    };
+
+    fs::rename(&new, &moved).unwrap();
+    refused(&other_file, json!({"kind":"init"}));
+    let status = home.run(&["status", "--json", "--state", other_file.to_str().unwrap()]);
+    assert!(refusal(&status).contains("restore-default"), "{status:?}");
+    let back = home.act(Some(&other_file), restore_default());
+    assert_eq!(back["action"]["changed"], true, "{back}");
+
+    fs::rename(&moved, &new).unwrap();
+    home.act(Some(&new), make_default());
+    fs::rename(&folder, &moved).unwrap();
+    let other_folder = home.0.join("NEUE ÜBERSICHT").join(new.file_name().unwrap());
+    refused(&other_folder, json!({"kind":"init"}));
+    refused(
+        &other_folder,
+        confirm(environment("search-all"), &["new-parser"]),
+    );
 }
 
 #[test]

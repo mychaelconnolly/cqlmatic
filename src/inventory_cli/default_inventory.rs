@@ -527,6 +527,39 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_inventory_that_goes_away_is_not_started_again() {
+        with_default_location(
+            "a_chosen_inventory_that_goes_away_is_not_started_again",
+            |folder| {
+                let (old, new) = (
+                    state_path(None).unwrap(),
+                    folder.join("newer").join("state.json"),
+                );
+                build(&old, "old-parser");
+                std::fs::create_dir(new.parent().unwrap()).unwrap();
+                build(&new, "new-parser");
+                make_default(&follow(new.clone()).unwrap(), true).unwrap();
+                // An open menu has looked the inventory up before its folder goes away.
+                let selected = selected_state(None).unwrap();
+                std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
+                for action in [
+                    json!({"kind":"set-discovery-mode","mode":"full"}),
+                    json!({"kind":"batch","actions":[
+                        {"kind":"reconcile","reviewed_at":"2026-12-02T00:00:00Z"}]}),
+                ] {
+                    let result = act(
+                        &selected,
+                        serde_json::from_value(action.clone()).unwrap(),
+                        true,
+                    );
+                    assert!(!new.parent().unwrap().exists(), "{action}");
+                    assert_eq!(result.unwrap_err().code, UNUSABLE, "{action}");
+                }
+            },
+        );
+    }
+
+    #[test]
     fn two_switches_at_once_never_leave_a_choice_of_the_default_location() {
         with_default_location(
             "two_switches_at_once_never_leave_a_choice_of_the_default_location",
