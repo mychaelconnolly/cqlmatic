@@ -1407,7 +1407,7 @@ fn native_cleanup_pending_output(state: &State) -> StepOutput {
     }
     if native_recovery::has_unknown_job_in_flight(state) {
         message.push_str("A pending start has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, correlate the exact attempt in the provider's audit records, and attach terminal evidence with --settle-native FILE. Settlement keeps accepted answers. ");
-        message.push_str(native_recovery::RESTART_UNKNOWN_JOB);
+        message.push_str(&unknown_start_advice(state));
     }
     message = format!(
         "{} This checkpoint stays pending until the exact attempt is settled.",
@@ -3040,6 +3040,12 @@ fn accept_native_answer(
     Ok(())
 }
 
+fn unknown_start_advice(state: &State) -> String {
+    native_recovery::unknown_start_advice(
+        state.status != "failed" && native_run_has_search_budget(state, &discovery::timestamp()),
+    )
+}
+
 fn native_run_has_search_budget(state: &State, now: &str) -> bool {
     state
         .session
@@ -3159,7 +3165,7 @@ pub fn recover_native_cleanup(
             "DISCOVERY_CLEANUP_PENDING",
             format!(
                 "The start outcome has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, and settle the exact attempt with bound provider evidence via --settle-native FILE. {}",
-                native_recovery::RESTART_UNKNOWN_JOB
+                unknown_start_advice(&state)
             ),
         ));
     }

@@ -8,7 +8,19 @@ const MAX_LOOKUP_RECORD_BYTES: u64 = 1024 * 1024;
 const POST_CORRELATION_SKEW_SECS: i64 = 15;
 const CRASH_CORRELATION_WINDOW_SECS: i64 = 60;
 pub(super) const OPERATOR_CLEANUP_SOURCE: &str = "operator-reported";
-pub(super) const RESTART_UNKNOWN_JOB: &str = "The unknown attempt stays charged. Resuming after settlement runs the unanswered search again. You can also start a run with new state and receipt paths and the same --pack. A new pack path starts with an empty map. A new run repeats and pays for all earlier searches, and the unknown search may still be running.";
+
+/// What an unknown start costs and the ways out of it. `can_search` says whether the run can search
+/// again once the attempt is settled.
+pub(super) fn unknown_start_advice(can_search: bool) -> String {
+    let again = if can_search {
+        " Resuming after settlement runs the unanswered search again."
+    } else {
+        ""
+    };
+    format!(
+        "The unknown attempt stays charged.{again} You can also start a run with new state and receipt paths and the same --pack. A new pack path starts with an empty map. A new run repeats and pays for all earlier searches, and the unknown search may still be running."
+    )
+}
 
 fn settlement_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("NATIVE_SETTLEMENT_EVIDENCE", message.into())
@@ -771,17 +783,18 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             ),
         }
     } else if manual_settlement_required > 0 {
+        let advice = unknown_start_advice(resume_unavailable.is_none());
         if automatic_cleanup_available > 0 {
             format!(
-                "Run `--resume` with valid credentials to stop saved job IDs. If deletion is still pending, repeat `--resume` later. For starts without a job ID, use `--write-lookup PATH` to correlate the exact attempt and `--settle-native FILE` to attach terminal evidence. {RESTART_UNKNOWN_JOB}"
+                "Run `--resume` with valid credentials to stop saved job IDs. If deletion is still pending, repeat `--resume` later. For starts without a job ID, use `--write-lookup PATH` to correlate the exact attempt and `--settle-native FILE` to attach terminal evidence. {advice}"
             )
         } else if let Some(reason) = resume_unavailable {
             format!(
-                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Resume is unavailable afterward because {reason}. {RESTART_UNKNOWN_JOB}"
+                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Resume is unavailable afterward because {reason}. {advice}"
             )
         } else {
             format!(
-                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Then run `--resume` separately with valid credentials to continue with the accepted answers. {RESTART_UNKNOWN_JOB}"
+                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Then run `--resume` separately with valid credentials to continue with the accepted answers. {advice}"
             )
         }
     } else if automatic_cleanup_available > 0 {
@@ -848,7 +861,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             "Native discovery activation was interrupted before the target pack was committed. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from the frozen intent.".into()
         }
     } else if state.status == "failed" {
-        "Native discovery reached a terminal failure with no unresolved remote jobs.".into()
+        "Native discovery reached a terminal failure with no unresolved remote jobs. A new run needs new state and receipt paths.".into()
     } else if let Some(reason) = resume_unavailable {
         format!(
             "No remote attempts are pending, and discovery cannot start new searches because {reason}."
