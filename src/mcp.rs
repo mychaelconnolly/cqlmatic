@@ -3376,39 +3376,52 @@ mod recovery_tests {
 
     #[test]
     fn blocked_native_snapshot_recovers_a_nonstart_without_terminal_evidence() {
-        let run = empty_run();
-        init_resumable(
-            snapshot_test_request(),
-            &run.state,
-            &run.pack,
-            &run.receipt,
-            Transport::Native,
-        )
-        .unwrap();
-        let mut backend = SaveFaultBackend {
-            state: &run.state,
-            starts: vec![],
-            stopped: vec![],
-            fault_at: "no-start",
-            failed_saves: 6,
-            failed_stops: 0,
-            clock: Some(Instant::now()),
-        };
-        let paused = run_native(&run.state, &mut backend).unwrap();
-        assert_eq!(
-            (paused.exit_code(), paused.status, paused.answered),
-            (3, "paused", 1)
-        );
-        assert!(paused.diagnostics[0].message.contains("--resume"));
-        assert_eq!(backend.starts.len(), 1);
-        assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
-        backend.fault_at = "";
-        resume(&run.state).unwrap();
-        assert_eq!(
-            run_native(&run.state, &mut backend).unwrap().status,
-            "complete"
-        );
-        assert_eq!(backend.starts.len(), 3);
+        for (failed_saves, status) in [(6, "paused"), (1000, "cleanup-pending")] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let started = Instant::now();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at: "no-start",
+                failed_saves,
+                failed_stops: 0,
+                clock: Some(started),
+            };
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
+            assert_eq!(
+                (paused.exit_code(), paused.status, paused.answered),
+                (3, status, 1)
+            );
+            assert_eq!(backend.starts.len(), 1);
+            let message = &paused.diagnostics[0].message;
+            if status == "cleanup-pending" {
+                assert_eq!(backend.cleanup_now() - started, Duration::from_secs(120));
+                assert!(
+                    message.contains("No search was sent") && message.contains("--settle-native")
+                );
+                assert!(!message.contains("--resume"));
+            } else {
+                assert!(message.contains("--resume"));
+                assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
+                backend.fault_at = "";
+                resume(&run.state).unwrap();
+                assert_eq!(
+                    run_native(&run.state, &mut backend).unwrap().status,
+                    "complete"
+                );
+                assert_eq!(backend.starts.len(), 3);
+            }
+        }
     }
 
     #[test]

@@ -2321,10 +2321,16 @@ fn native_storage_reply(
                         "unconfirmed"
                     }
                 ));
+            } else if attempt
+                .is_some_and(|a| a.dispatch_phase == Some(network::DispatchPhase::StartRejected))
+            {
+                diagnostic
+                    .message
+                    .push_str(". The provider rejected the start and no job started");
             } else {
                 diagnostic
                     .message
-                    .push_str(". No job started for the outstanding reservation");
+                    .push_str(". No search was sent for the outstanding reservation");
             }
         }
         diagnostic.message.push_str(". Restore file access, export the exact attempt with --write-lookup PATH, and attach bound terminal evidence via --settle-native FILE.");
