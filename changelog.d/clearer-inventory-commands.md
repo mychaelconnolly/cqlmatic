@@ -1,0 +1,1 @@
+- `env inventory --json --brief` now reports a failure with the same code as the full output, such as `PACK_ENVIRONMENT_MISMATCH`. When an imported pack needs its selectors confirmed, it also gives the digest for `confirm_selector_digest`. It answered `INVENTORY_BRIEF_FAILED` for many failures, so you had to run the command again without `--brief`.

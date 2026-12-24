@@ -3,6 +3,7 @@ use super::{BTreeSet, Diagnostic, Pack, Path, PathBuf, environment, storage};
 use serde::{Deserialize, Serialize};
 
 const LIMIT: u64 = 1 << 20;
+pub(super) const CONFIRM: &str = "repeat import-pack with confirm_selector_digest set to ";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +66,15 @@ pub(super) fn review(
         }
     }
     Ok(reviewed)
+}
+
+/// The input digest that a review refusal names after the source text it quotes.
+pub(super) fn digest_to_confirm(refusal: &Diagnostic) -> Option<&str> {
+    let (_, digest) = refusal.message.strip_suffix('.')?.rsplit_once(CONFIRM)?;
+    (refusal.code == "PACK_SELECTOR_REVIEW"
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(digest)
 }
 
 pub(super) fn carry(
@@ -146,7 +156,7 @@ pub(crate) fn notice(pack: &Pack) -> Result<Option<Diagnostic>, Diagnostic> {
         (
             "PACK_SELECTOR_REVIEW",
             format!(
-                "Check all {count} flagged literals. To confirm this input, repeat import-pack with confirm_selector_digest set to {}.",
+                "Check all {count} flagged literals. To confirm this input, {CONFIRM}{}.",
                 pack.content_digest
             ),
         )

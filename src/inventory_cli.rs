@@ -154,7 +154,7 @@ fn discovery_run_diagnostic(index: usize, mut diagnostic: Diagnostic) -> Diagnos
 const OUTPUT_FAILED: &str = "Cannot emit the inventory reply. The change may already be saved. Read status before repeating the action.";
 const READ_OUTPUT_FAILED: &str =
     "Cannot emit inventory status. Restore standard output and retry the read.";
-const BRIEF_FALLBACK: &str = "Inventory brief command failed. Read the full command output.";
+const BRIEF_FALLBACK: &str = "Brief output leaves out the details. Read the full command output.";
 const INVALID_INVENTORY_JSON: &str =
     "Invalid inventory JSON or unknown fields; inspect the inventory schema.";
 
@@ -164,10 +164,6 @@ fn output(value: &impl Serialize) -> Result<(), Diagnostic> {
     writeln!(out)
         .and_then(|_| out.flush())
         .map_err(|_| fail(OUTPUT_FAILED))
-}
-
-fn brief_failure() -> Diagnostic {
-    Diagnostic::error("INVENTORY_BRIEF_FAILED", BRIEF_FALLBACK)
 }
 
 fn brief_output_failure() -> Diagnostic {
@@ -226,6 +222,14 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
         )
     } else if diagnostic.code == "INVENTORY_BRIEF_DISPATCH" {
         diagnostic.clone()
+    } else if let Some(digest) = selectors::digest_to_confirm(diagnostic) {
+        Diagnostic::error(
+            &diagnostic.code,
+            format!(
+                "Source selectors in this pack need review. Read the full command output to check them. To confirm this input, {}{digest}.",
+                selectors::CONFIRM
+            ),
+        )
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -234,7 +238,7 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
         };
         Diagnostic::error(&diagnostic.code, format!("{reason} {pointer}"))
     } else {
-        brief_failure()
+        Diagnostic::error(&diagnostic.code, BRIEF_FALLBACK)
     };
     failure.pointer = index.map(|index| format!("/discovery_runs/{index}"));
     failure
@@ -2530,7 +2534,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
             (error.code.as_str(), reason, FULL_STEP)
         }
         _ => (
-            "DISCOVERY_FAILED",
+            error.code.as_str(),
             "The discovery run failed before pack promotion.",
             FULL_STEP,
         ),
@@ -5497,10 +5501,7 @@ fn action_brief(action: &Value) -> Value {
         (failure.code, diagnostic, guidance)
     });
     let mut diagnostics = Vec::new();
-    for (from_action, values) in [
-        (true, &action["diagnostics"]),
-        (false, &action["relay"]["diagnostics"]),
-    ] {
+    for values in [&action["diagnostics"], &action["relay"]["diagnostics"]] {
         for value in values.as_array().into_iter().flatten() {
             let Ok(diagnostic) = serde_json::from_value::<Diagnostic>(value.clone()) else {
                 continue;
@@ -5511,10 +5512,10 @@ fn action_brief(action: &Value) -> Value {
                 terminal.clone()
             } else if answer_reason(&diagnostic.code).is_some() {
                 safe_answer_diagnostic(&diagnostic.code, diagnostic.severity)
-            } else if from_action && action.get("relay").is_none() {
-                json!(brief_failure_for(&diagnostic))
             } else {
-                continue;
+                let mut projected = brief_failure_for(&diagnostic);
+                projected.severity = diagnostic.severity;
+                json!(projected)
             };
             if !diagnostics
                 .iter()
@@ -5575,8 +5576,10 @@ fn action_brief(action: &Value) -> Value {
     }
     if action["run"]["failure"].is_object() {
         compact["outcome"] = json!("incomplete");
-        compact["next_action"] =
-            json!("Parser inventory is incomplete. Read the full step output for this run.");
+        let next = "Parser inventory is incomplete. Read the full step output for this run.";
+        compact["next_action"] = json!(next);
+        compact["diagnostics"] = json!([{"code":action["run"]["failure"]["code"],
+            "severity":"error","message":next}]);
     }
     for key in [
         "initialized",
