@@ -2891,7 +2891,7 @@ fn every_import_reply_says_when_the_selector_review_was_not_saved() {
 }
 
 #[test]
-fn append_restores_a_lost_confirmation_when_the_update_cannot_be_repeated() {
+fn repeating_an_update_that_gave_a_source_its_first_repo_restores_a_lost_confirmation() {
     let wf = Workflow::new();
     wf.confirm();
     let mut unscoped = simple();
@@ -2901,24 +2901,30 @@ fn append_restores_a_lost_confirmation_when_the_update_cannot_be_repeated() {
     let mut flagged = simple();
     flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
     reseal(&mut flagged);
-    let mut action = wf.import_action(&flagged, Some("update"));
-    action["confirm_selector_digest"] = json!(flagged.content_digest);
-    let saved = wf.call(action.clone());
-    let active = &saved["status"]["active_pack"];
-    assert_eq!(active["input_content_digest"], flagged.content_digest);
-    let receipt = Path::new(active["path"].as_str().unwrap()).with_extension("selectors.json");
+    let confirmed = |pack: &Pack| {
+        let mut action = wf.import_action(pack, Some("update"));
+        action["confirm_selector_digest"] = json!(pack.content_digest);
+        action
+    };
+    let saved = wf.call(confirmed(&flagged));
+    assert_eq!(saved["action"]["counts"]["reidentified"]["sources"], 1);
+    let active = saved["status"]["active_pack"]["path"].as_str().unwrap();
+    let receipt = Path::new(active).with_extension("selectors.json");
     let confirmation = fs::read(&receipt).unwrap();
     fs::remove_file(&receipt).unwrap();
     let before = fs::read(wf.state()).unwrap();
 
-    // The first update gave the source its first repository, which added it under a new ID.
-    let message = refusal(wf.run(action.clone(), &[]), "PACK_INTEGRITY");
-    assert!(message.contains("ambiguous identity"), "{message}");
-    action["mode"] = json!("append");
-    let repeat = wf.call(action);
-    assert_eq!(repeat["action"]["already_imported"], true);
+    let repeat = wf.call(confirmed(&flagged));
     assert_eq!(repeat["action"]["pack_updated"], false);
+    assert_eq!(repeat["action"]["not_applied"], json!([]));
     assert_eq!(fs::read(&receipt).unwrap(), confirmation);
+    assert_eq!(fs::read(wf.state()).unwrap(), before);
+
+    // A changed record under the same ID can mean either retained source.
+    flagged.data.sources[0]["name"] = json!("Renamed source");
+    reseal(&mut flagged);
+    let message = refusal(wf.run(confirmed(&flagged), &[]), "PACK_INTEGRITY");
+    assert!(message.contains("ambiguous identity"), "{message}");
     assert_eq!(fs::read(wf.state()).unwrap(), before);
 }
 
