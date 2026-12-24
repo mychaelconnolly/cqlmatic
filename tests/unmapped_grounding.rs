@@ -433,6 +433,9 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         "#repo=alpha_repo | drop(src.ip) | x := src.ip",
         r#"#repo=alpha_repo | drop(src.ip) | "login" | src.ip=*"#,
         "#repo=alpha_repo | drop(src.ip) | /login/ | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | text:contains(string=user.name, substring="a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | test(user.name != "a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | !test(user.name == "a") | src.ip=*"#,
         // A removal after a parser counts even when an earlier step removed the same name.
         "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | parseJson(field=user.name) | drop(src.ip) | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | rename(field=src.ip, as=new_ip) | src.ip=*",
