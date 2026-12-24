@@ -913,9 +913,9 @@ pub use session::{
     dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
     init_inventory_resumable, init_resumable, inspect_inventory_owner,
     inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
-    outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup, resumable_info,
-    resumable_request, resume, resume_inventory, run_native, settle_cancelled, step_resumable,
-    time_limit_passed,
+    native_resume_sign_in_error, outstanding_probe_id, outstanding_refusal, pause,
+    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
+    run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2169,6 +2169,13 @@ fn fail_state(
     state: &mut State,
     diagnostic: Diagnostic,
 ) -> Result<StepOutput, Diagnostic> {
+    if let Some(session) = state
+        .session
+        .as_mut()
+        .filter(|s| s.transport == Transport::Native)
+    {
+        session.pause_clock(&discovery::timestamp())?;
+    }
     state.status = "failed".into();
     state.failure = Some(diagnostic.clone());
     store(writer, state)?;

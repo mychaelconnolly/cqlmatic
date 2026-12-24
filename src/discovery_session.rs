@@ -36,6 +36,10 @@ pub(super) struct Attempt {
     pub(super) outcome: String,
     pub(super) receipt: Option<JobReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) answer_received_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_after_cleanup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cleanup: Option<NativeCleanup>,
     pub(super) terminal: Option<TerminalEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,9 +231,11 @@ impl Session {
                 [
                     Some(attempt.dispatched_at.as_str()),
                     attempt.dispatch_ended_at.as_deref(),
+                    attempt.answer_received_at.as_deref(),
                     attempt
                         .cleanup
                         .as_ref()
+                        .filter(|_| attempt.answer_received_at.is_none())
                         .map(|c| c.last_failure.failed_at.as_str()),
                 ]
                 .into_iter()
@@ -278,6 +284,20 @@ impl Session {
             }
             period.end = Some(now.into());
         }
+        Ok(())
+    }
+
+    fn open_clock(&mut self, now: String) -> Result<(), Diagnostic> {
+        if self.periods.len() >= MAX_ACTIVE_PERIODS {
+            return Err(error(
+                "LOCAL_SIZE",
+                "Discovery pause history reached its bounded limit.",
+            ));
+        }
+        self.periods.push(ActivePeriod {
+            start: now,
+            end: None,
+        });
         Ok(())
     }
 }
@@ -516,6 +536,14 @@ fn stop_saved_job(
     network::retry_cleanup(backend, &view, job, |failure| {
         let attempt = &mut state.session.as_mut().expect("native session").attempts[index];
         if let Some(failure) = failure {
+            let failed_at = discovery::timestamp();
+            let failed_at = if environment::parse_time(&failed_at).ok()
+                < environment::parse_time(&attempt.dispatched_at).ok()
+            {
+                attempt.dispatched_at.clone()
+            } else {
+                failed_at
+            };
             attempt.cleanup = Some(NativeCleanup {
                 tries: attempt
                     .cleanup
@@ -524,7 +552,7 @@ fn stop_saved_job(
                 last_failure: NativeCleanupFailure {
                     code: failure.code.clone(),
                     http_status: failure.http_status,
-                    failed_at: discovery::timestamp(),
+                    failed_at,
                 },
             });
             // Keep stopping the saved job even if an intermediate write fails.
@@ -825,6 +853,38 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 || receipt.start != attempt.probe.start
                 || receipt.end != attempt.probe.end
                 || (receipt.job_id.is_some() && receipt.job_id != attempt.job_id))
+        {
+            return Err(tampered());
+        }
+        if let Some(received) = attempt.answer_received_at.as_deref() {
+            let received = environment::parse_time(received)?;
+            if session.transport != Transport::Native
+                || attempt.outcome != "cleanup-pending"
+                || received < last_dispatch
+                || received > now
+                || !session.periods.iter().any(|period| {
+                    environment::parse_time(&period.start).is_ok_and(|start| start <= last_dispatch)
+                        && period.end.as_deref().is_none_or(|end| {
+                            environment::parse_time(end).is_ok_and(|end| received <= end)
+                        })
+                })
+                || attempt.receipt.as_ref().is_none_or(|receipt| {
+                    receipt.job_id.is_none()
+                        || receipt.completion != "complete"
+                        || receipt.cleanup != "unconfirmed"
+                })
+            {
+                return Err(tampered());
+            }
+        }
+        if attempt.retry_after_cleanup.is_some()
+            && (session.transport != Transport::Native
+                || attempt.outcome != "cleanup-pending"
+                || attempt.receipt.as_ref().is_none_or(|receipt| {
+                    receipt.job_id.is_none()
+                        || receipt.cleanup != "unconfirmed"
+                        || receipt.diagnostic.is_none()
+                }))
         {
             return Err(tampered());
         }
@@ -1267,6 +1327,8 @@ fn reserve(
             job_id: None,
             outcome: "dispatched".into(),
             receipt: None,
+            answer_received_at: None,
+            retry_after_cleanup: None,
             cleanup: None,
             terminal: None,
             native_settlement: None,
@@ -1299,6 +1361,17 @@ pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
         vec![]
     };
     let diagnostics = match status {
+        "cancel-requested"
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.transport == Transport::Native) =>
+        {
+            vec![error(
+                "DISCOVERY_CANCEL_REQUESTED",
+                &native_cleanup_pending_output(state).diagnostics[0].message,
+            )]
+        }
         "cancel-requested" => vec![error(
             "DISCOVERY_CANCEL_REQUESTED",
             "Cancel requested; current search finishing. The host owns remote cancellation and cleanup.",
@@ -1328,7 +1401,9 @@ fn native_cleanup_pending_output(state: &State) -> StepOutput {
                 failure.failed_at, cleanup.tries
             );
         }
-        message.push_str("Run --resume again later to retry deletion of the saved job. ");
+        message.push_str(
+            "Run --resume again later with credentials to retry deletion of the saved job. ",
+        );
     }
     if native_recovery::has_unknown_job_in_flight(state) {
         message.push_str("A pending start has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, correlate the exact attempt in the provider's audit records, and attach terminal evidence with --settle-native FILE. Settlement keeps accepted answers. ");
@@ -1574,6 +1649,7 @@ fn pause_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutpu
             "Activation or terminal failure cannot be converted into a pause.",
         ));
     }
+    close_native_idle_period(state, &discovery::timestamp())?;
     if has_in_flight(state) {
         state.status = "cancel-requested".into();
     } else {
@@ -1682,17 +1758,13 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
         }
         let now = discovery::timestamp();
         elapsed(state, &now)?;
-        let session = state.session.as_mut().expect("session checked");
-        if session.periods.len() >= MAX_ACTIVE_PERIODS {
-            return Err(error(
-                "LOCAL_SIZE",
-                "Discovery pause history reached its bounded limit.",
-            ));
+        if !native {
+            state
+                .session
+                .as_mut()
+                .expect("session checked")
+                .open_clock(now)?;
         }
-        session.periods.push(ActivePeriod {
-            start: now,
-            end: None,
-        });
         state.status = "needs-probes".into();
         store(writer, state)?;
     }
@@ -2250,6 +2322,7 @@ struct NativeBackend<'a, B> {
     replay: Option<String>,
     reserved_attempt: Option<usize>,
     answer_received_at: Option<String>,
+    transient_failure: bool,
     write_failure: Option<Diagnostic>,
     unsaved_start: Option<(usize, Instant)>,
 }
@@ -2273,6 +2346,33 @@ pub fn native_checkpoint_error(
         return Err(diagnostic);
     }
     native_storage_reply(path, diagnostic, None, None)
+}
+
+pub fn native_resume_sign_in_error(
+    path: &Path,
+    mut diagnostic: Diagnostic,
+) -> Result<StepOutput, Diagnostic> {
+    let writer = storage::Writer::acquire(path)?;
+    let mut state = read_state(path)?;
+    if state
+        .session
+        .as_ref()
+        .is_none_or(|session| session.transport != Transport::Native)
+    {
+        return Err(diagnostic);
+    }
+    diagnostic
+        .message
+        .push_str(" Check the credentials and run --resume again.");
+    if has_in_flight(&state) {
+        let mut output = native_cleanup_pending_output(&state);
+        output.diagnostics.push(diagnostic);
+        return Ok(output);
+    }
+    if state.status != "paused" {
+        pause_locked(&writer, &mut state)?;
+    }
+    Ok(progress(&state, "paused", vec![], false, vec![diagnostic]))
 }
 
 fn native_storage_reply(
@@ -2586,6 +2686,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         let id = discovery::probe_id_for(view, query, start, end);
         self.reserved_attempt = None;
         self.answer_received_at = None;
+        self.transient_failure = false;
         if let Some(capture) = self
             .state
             .session
@@ -2598,6 +2699,14 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             return capture.receipt.job_id.clone().ok_or_else(tampered);
         }
         self.replay = None;
+        let session = self.state.session.as_mut().expect("session checked");
+        if session
+            .periods
+            .last()
+            .is_none_or(|period| period.end.is_some())
+        {
+            session.open_clock(discovery::timestamp())?;
+        }
         let attempts = self
             .state
             .session
@@ -2645,6 +2754,11 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                         self.backend.cleanup_now() + network::CLEANUP_WINDOW,
                     ));
                     // Nothing on disk names this job yet, so only this process can stop it.
+                    self.state
+                        .session
+                        .as_mut()
+                        .expect("session checked")
+                        .pause_clock(&discovery::timestamp())?;
                     let confirmed =
                         stop_saved_job(self.writer, self.state, attempts, &job, self.backend);
                     let attempt = &mut self
@@ -2667,6 +2781,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 let phase =
                     network::resolved_start_error_phase(self.backend.start_dispatch_phase(), &d);
                 let ended_at = discovery::timestamp();
+                self.transient_failure = self.backend.search_failure_can_pass(&d);
                 let attempt = self
                     .state
                     .session
@@ -2718,7 +2833,11 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 json!({"done":true,"cancelled":false,"events":capture.receipt.events,"metaData":capture.receipt.metadata.clone().unwrap_or_else(||json!({}))}),
             );
         }
-        self.backend.poll(view, job, deadline)
+        let result = self.backend.poll_saved_search(view, job, deadline);
+        self.transient_failure = result
+            .as_ref()
+            .is_err_and(|diagnostic| self.backend.search_failure_can_pass(diagnostic));
+        result
     }
     fn stop(&mut self, view: &str, job: &str, _: std::time::Instant) -> Result<(), Diagnostic> {
         if self.replay.is_some() {
@@ -2734,7 +2853,19 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         if attempt.job_id.as_deref() != Some(job) || self.state.request.repository() != view {
             return Err(tampered());
         }
-        self.answer_received_at = Some(discovery::timestamp());
+        let now = discovery::timestamp();
+        let received =
+            if environment::parse_time(&now)? < environment::parse_time(&attempt.dispatched_at)? {
+                attempt.dispatched_at.clone()
+            } else {
+                now
+            };
+        self.state
+            .session
+            .as_mut()
+            .expect("native session")
+            .pause_clock(&received)?;
+        self.answer_received_at = Some(received);
         let confirmed = stop_saved_job(self.writer, self.state, index, job, self.backend);
         let attempt = &mut self
             .state
@@ -2782,7 +2913,6 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             .answer_received_at
             .take()
             .unwrap_or_else(discovery::timestamp);
-        let budget = elapsed(self.state, &received_at);
         let view = self.state.request.repository();
         let session = self.state.session.as_mut().expect("session checked");
         let attempt = session
@@ -2805,32 +2935,36 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         let cleanup_confirmed = receipt.cleanup == "confirmed";
         let complete = receipt.completion == "complete" && cleanup_confirmed;
         attempt.receipt = Some(receipt.clone());
-        if complete && let Err(d) = budget {
-            attempt.outcome = "failed".into();
-            return Err(d);
+        if receipt.diagnostic.as_ref().is_some_and(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "HTTP_DEADLINE" | "SEARCH_DEADLINE"
+            )
+        }) {
+            self.transient_failure = true;
         }
+        self.transient_failure &= receipt.issues.is_empty();
         if complete {
-            discovery::check_measurement(&attempt.probe, &receipt.events)?;
-            if environment::parse_time(retrieved_at)? < environment::parse_time(&attempt.probe.end)?
-            {
-                return Err(error(
-                    "DISCOVERY_EVIDENCE",
-                    "Capture predates its measurement window.",
-                ));
-            }
-            attempt.outcome = "complete".into();
-            let capture = discovery::Capture {
-                probe: attempt.probe.clone(),
-                retrieved_at: retrieved_at.into(),
+            attempt.outcome = "failed".into();
+            accept_native_answer(
+                self.state,
+                attempt_index,
                 receipt,
-            };
-            session.capture_sha256.insert(
-                id.clone(),
-                sha256_hex(&serde_json::to_vec(&capture).map_err(|_| tampered())?),
-            );
-            session.captures.insert(id, capture);
+                &received_at,
+                retrieved_at,
+            )?;
         } else if receipt.cleanup == "unconfirmed" || receipt.cleanup == "unknown-job" {
             attempt.outcome = "cleanup-pending".into();
+            if receipt.completion == "complete" {
+                attempt.answer_received_at = Some(received_at);
+            } else if receipt.cleanup == "unconfirmed"
+                && receipt
+                    .diagnostic
+                    .as_ref()
+                    .is_some_and(|diagnostic| diagnostic.code != "CANCELLED")
+            {
+                attempt.retry_after_cleanup = Some(self.transient_failure);
+            }
         } else if receipt.completion == "cancelled" && receipt.job_id.is_some() {
             attempt.outcome = "cancelled".into();
         } else {
@@ -2852,6 +2986,49 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             self.backend.start_dispatch_phase()
         }
     }
+}
+
+fn accept_native_answer(
+    state: &mut State,
+    index: usize,
+    receipt: JobReceipt,
+    received_at: &str,
+    retrieved_at: &str,
+) -> Result<(), Diagnostic> {
+    elapsed(state, received_at)?;
+    network::validate_complete_native_receipt(&receipt)?;
+    let repository = state.request.repository();
+    let session = state.session.as_mut().expect("native session");
+    let attempt = &mut session.attempts[index];
+    discovery::check_measurement(&attempt.probe, &receipt.events)?;
+    if environment::parse_time(retrieved_at)? < environment::parse_time(&attempt.probe.end)? {
+        return Err(error(
+            "DISCOVERY_EVIDENCE",
+            "Capture predates its measurement window.",
+        ));
+    }
+    let id = discovery::probe_id(repository, &attempt.probe);
+    let capture = discovery::Capture {
+        probe: attempt.probe.clone(),
+        retrieved_at: retrieved_at.into(),
+        receipt,
+    };
+    let digest = sha256_hex(&serde_json::to_vec(&capture).map_err(|_| tampered())?);
+    session.capture_sha256.insert(id.clone(), digest);
+    session.captures.insert(id, capture);
+    attempt.outcome = "complete".into();
+    Ok(())
+}
+
+fn native_run_has_search_budget(state: &State, now: &str) -> bool {
+    state
+        .session
+        .as_ref()
+        .expect("native session")
+        .attempts
+        .len()
+        < state.request.max_queries as usize
+        && elapsed(state, now).is_ok()
 }
 
 pub fn recover_native_cleanup(
@@ -2910,6 +3087,34 @@ pub fn recover_native_cleanup(
         if confirmed {
             attempt.outcome = "cancelled".into();
             record_native_cleanup(attempt);
+            let search_error = attempt.retry_after_cleanup.take().map(|retry| {
+                (
+                    retry,
+                    attempt
+                        .receipt
+                        .as_ref()
+                        .and_then(|r| r.diagnostic.clone())
+                        .expect("validated pending failure"),
+                )
+            });
+            if let Some(received) = attempt.answer_received_at.take()
+                && state.status != "failed"
+            {
+                let receipt = attempt.receipt.clone().expect("confirmed receipt");
+                if let Err(diagnostic) =
+                    accept_native_answer(&mut state, index, receipt, &received, &received)
+                {
+                    state.status = "failed".into();
+                    state.failure = Some(diagnostic);
+                }
+            }
+            if let Some((retry, diagnostic)) = search_error
+                && state.status != "failed"
+                && !(retry && native_run_has_search_budget(&state, &discovery::timestamp()))
+            {
+                state.status = "failed".into();
+                state.failure = Some(diagnostic);
+            }
         } else if last {
             attempt.outcome = "cleanup-pending".into();
         }
@@ -2988,6 +3193,7 @@ fn run_native_step(
     if state.status == "paused" {
         return current_output(&state);
     }
+    close_native_idle_period(&mut state, &discovery::timestamp())?;
     let (candidate, report) = replay_native(&state);
     if state.request.scout_only && report.status == "complete" {
         return activate_no_change(&writer, &mut state, report);
@@ -3006,7 +3212,8 @@ fn run_native_step(
     }
     let remaining = elapsed(&state, &discovery::timestamp())?;
     let request = state.request.clone();
-    let (candidate, mut report, write_failure, unsaved_start) = {
+    let started = Instant::now();
+    let (candidate, mut report, write_failure, unsaved_start, transient_failure) = {
         let mut checkpoint = NativeBackend {
             writer: &writer,
             state: &mut state,
@@ -3014,6 +3221,7 @@ fn run_native_step(
             replay: None,
             reserved_attempt: None,
             answer_received_at: None,
+            transient_failure: false,
             write_failure: None,
             unsaved_start: None,
         };
@@ -3035,6 +3243,7 @@ fn run_native_step(
             report,
             checkpoint.write_failure,
             checkpoint.unsaved_start,
+            checkpoint.transient_failure,
         )
     };
     if let Some(diagnostic) = write_failure {
@@ -3071,6 +3280,11 @@ fn run_native_step(
         return native_storage_reply(path, diagnostic, Some(&state), unrecorded);
     }
     if has_in_flight(&state) {
+        state
+            .session
+            .as_mut()
+            .expect("session checked")
+            .pause_clock(&discovery::timestamp())?;
         state.status = "cleanup-pending".into();
         store(&writer, &state)?;
         return current_output(&state);
@@ -3104,11 +3318,48 @@ fn run_native_step(
         };
     }
     // What stopped the run comes last, after warnings about sources that are finished.
-    let diagnostic = report
+    let now = discovery::timestamp();
+    let session = state.session.as_ref().expect("native session");
+    let has_budget = native_run_has_search_budget(&state, &now);
+    let all_answers_accepted = report.captures.iter().all(|capture| {
+        session
+            .captures
+            .contains_key(&discovery::probe_id(request.repository(), &capture.probe))
+    });
+    let mut diagnostic = report
         .diagnostics
         .into_iter()
         .next_back()
         .unwrap_or_else(|| error("DISCOVERY_EVIDENCE", "Native discovery did not complete."));
+    let process_timed_out = has_budget
+        && started.elapsed() >= remaining
+        && diagnostic.code == "DISCOVERY_EVIDENCE"
+        && all_answers_accepted
+        && discovery::frontier_with_policy(
+            &request,
+            &accepted_rows(&state)?,
+            session.sparse_fieldset_fallback,
+        )
+        .is_ok_and(|frontier| !frontier.is_empty());
+    if (transient_failure || process_timed_out) && has_budget {
+        if process_timed_out && !transient_failure {
+            diagnostic = error(
+                "HTTP_DEADLINE",
+                "The process reached its search deadline while the checkpoint still has search time.",
+            );
+        }
+        diagnostic
+            .message
+            .push_str(" Run --resume to keep saved answers and run the outstanding search.");
+        state
+            .session
+            .as_mut()
+            .expect("native session")
+            .pause_clock(&now)?;
+        state.status = "paused".into();
+        store(&writer, &state)?;
+        return Ok(progress(&state, "paused", vec![], false, vec![diagnostic]));
+    }
     fail_state(&writer, &mut state, diagnostic)
 }
 

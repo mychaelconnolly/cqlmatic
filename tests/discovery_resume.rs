@@ -1832,6 +1832,9 @@ fn age_checkpoint(run: &Run, closed_seconds: Option<i64>) {
         if attempt["cleanup"].is_object() {
             attempt["cleanup"]["last_failure"]["failed_at"] = json!(at(index as i64 + 2));
         }
+        if attempt["answer_received_at"].is_string() {
+            attempt["answer_received_at"] = json!(at(index as i64 + 2));
+        }
     }
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     run.save(&saved);
@@ -1843,7 +1846,7 @@ fn native_resume_charges_recorded_work_instead_of_time_away() {
     let _lock = SIGNAL.lock().unwrap();
     let mut outcomes = Vec::new();
     let cases = [
-        ("pending deletion", "complete", 3),
+        ("pending deletion", "complete", 2),
         ("pause save lost", "complete", 2),
         ("process stopped during a poll", "complete", 3),
         ("used active allowance", "MCP_DEADLINE", 1),

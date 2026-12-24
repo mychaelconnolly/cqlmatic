@@ -1,3 +1,3 @@
-- Saved native runs retry temporary job deletion failures for up to two minutes. If cleanup is still pending, the report shows the last failure and `--resume` tries deletion again before starting more searches. Earlier accepted answers remain available.
+- Saved native runs pause after a settled temporary search or sign-in failure while attempts and time remain. `--resume` keeps accepted answers and repeats only the outstanding search. Job deletion is retried for up to two minutes, and a saved finished answer is accepted once deletion is confirmed, including on a later run.
 - Saved native runs tag new searches for audit lookup by default. Use `--no-audit-correlation` to send plain queries. Rejected-query messages keep the provider's reason with the audit tag redacted.
-- Time away from an interrupted native run and cleanup on `--resume` preserve its remaining search time. Recovery uses the last recorded work to close an unfinished time period.
+- Time away from a saved native run and time spent on job deletion preserve its remaining search time. Execution and cancellation close an interrupted search period at the last saved activity.

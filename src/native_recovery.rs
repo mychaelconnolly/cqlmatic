@@ -8,7 +8,7 @@ const MAX_LOOKUP_RECORD_BYTES: u64 = 1024 * 1024;
 const POST_CORRELATION_SKEW_SECS: i64 = 15;
 const CRASH_CORRELATION_WINDOW_SECS: i64 = 60;
 pub(super) const OPERATOR_CLEANUP_SOURCE: &str = "operator-reported";
-pub(super) const RESTART_UNKNOWN_JOB: &str = "Or leave this standalone checkpoint and its files in place and start a new run with new state, pack and receipt paths. A new run repeats and pays for all earlier searches. The unknown search may still be running.";
+pub(super) const RESTART_UNKNOWN_JOB: &str = "The unknown attempt stays charged. Resuming after settlement runs the unanswered search again. You can also start a run with new state and receipt paths and the same --pack. A new pack path starts with an empty map. A new run repeats and pays for all earlier searches, and the unknown search may still be running.";
 
 fn settlement_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("NATIVE_SETTLEMENT_EVIDENCE", message.into())
@@ -785,7 +785,14 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             )
         }
     } else if automatic_cleanup_available > 0 {
-        if let Some(reason) = resume_unavailable {
+        if session.attempts.iter().any(|attempt| {
+            attempt
+                .answer_received_at
+                .as_deref()
+                .is_some_and(|received| session.remaining(&state, received).is_ok())
+        }) {
+            "Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs. Confirming deletion can recover the answer already saved for that search. If deletion is still pending, repeat `--resume` later.".into()
+        } else if let Some(reason) = resume_unavailable {
             format!(
                 "Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs. If deletion is still pending, repeat `--resume` later. No new searches can start afterward because {reason}."
             )

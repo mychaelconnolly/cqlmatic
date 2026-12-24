@@ -2522,15 +2522,25 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     admit(&request)?;
                 }
                 install_cancel()?;
-                let credentials =
-                    network::Credentials::load(credentials_file.as_deref(), &request.environment)?;
+                let credentials = match network::Credentials::load(
+                    credentials_file.as_deref(),
+                    &request.environment,
+                ) {
+                    Ok(credentials) => credentials,
+                    Err(diagnostic) if resume || info["in_flight"] == true => {
+                        let step = mcp::native_resume_sign_in_error(&state, diagnostic)
+                            .or_else(|d| mcp::native_checkpoint_error(&state, d))?;
+                        return emit_native_discovery(step);
+                    }
+                    Err(diagnostic) => return Err(diagnostic),
+                };
                 let mut client = network::FalconClient::new(&request.environment, credentials)?;
                 if no_audit_correlation {
                     client.disable_audit_correlation();
                 } else if audit_correlation {
                     client.enable_audit_correlation();
                 }
-                let result = if resume {
+                let result = if resume || info["in_flight"] == true {
                     resume_native_discovery(&state, info["in_flight"] == true, &mut client, || {
                         admit(&request)
                     })?
@@ -2718,7 +2728,8 @@ fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, D
         ));
     }
 
-    let offline_step_only = (!resume && (pending_total > 0 || status == "paused"))
+    let offline_step_only = (!resume
+        && ((pending_total > 0 && automatic == 0) || status == "paused"))
         || matches!(status, "activated" | "activating" | "activation-blocked")
         || (status == "failed" && pending_total == 0);
     if !offline_step_only {
@@ -2743,10 +2754,15 @@ fn resume_native_discovery(
             Ok(result) => result,
             Err(diagnostic) => return mcp::native_checkpoint_error(state, diagnostic),
         };
-        if result.status == "cleanup-pending" || network::CANCELLED.load(Ordering::Relaxed) {
+        if matches!(result.status, "cleanup-pending" | "failed")
+            || network::CANCELLED.load(Ordering::Relaxed)
+        {
             return Ok(result);
         }
         admit()?;
+        if network::CANCELLED.load(Ordering::Relaxed) {
+            return Ok(result);
+        }
     }
     match mcp::resume(state) {
         Ok(result) if result.status == "activation-blocked" => return Ok(result),
@@ -2931,6 +2947,9 @@ mod tests {
         request.depth = discovery::DiscoveryDepth::SourcesOnly;
         request.value_fields.clear();
         request.max_queries = 2;
+        request
+            .sources
+            .push(serde_json::from_value(json!({"repo":"synthetic_second"})).unwrap());
         mcp::init_resumable(
             request,
             &state,
@@ -3005,7 +3024,15 @@ mod tests {
 
         let deletes = backend.deletes;
         backend.deny_delete = false;
-        let complete = resume_native_discovery(&state, true, &mut backend, || Ok(())).unwrap();
+        let interrupted = resume_native_discovery(&state, true, &mut backend, || {
+            network::CANCELLED.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        network::CANCELLED.store(false, Ordering::Relaxed);
+        let interrupted = interrupted.unwrap();
+        assert_eq!((interrupted.status, interrupted.answered), ("paused", 1));
+        assert_eq!((backend.starts, backend.deletes), (1, deletes + 1));
+        let complete = resume_native_discovery(&state, false, &mut backend, || Ok(())).unwrap();
         assert_eq!((complete.status, complete.exit_code()), ("complete", 0));
         assert_eq!((backend.starts, backend.deletes), (2, deletes + 2));
         std::fs::remove_dir_all(dir).unwrap();
