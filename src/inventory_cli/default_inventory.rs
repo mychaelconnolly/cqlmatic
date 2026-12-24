@@ -554,18 +554,24 @@ mod tests {
                 // An open menu has looked the inventory up before its folder goes away.
                 let selected = selected_state(None).unwrap();
                 std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
-                for action in [
-                    json!({"kind":"set-discovery-mode","mode":"full"}),
-                    json!({"kind":"batch","actions":[
-                        {"kind":"reconcile","reviewed_at":"2026-12-02T00:00:00Z"}]}),
-                ] {
-                    let result = act(
-                        &selected,
-                        serde_json::from_value(action.clone()).unwrap(),
-                        true,
-                    );
-                    assert!(!new.parent().unwrap().exists(), "{action}");
-                    assert_eq!(result.unwrap_err().code, UNUSABLE, "{action}");
+                for found_again in [true, false] {
+                    if !found_again {
+                        // A command with another default location cannot look the choice up again.
+                        std::fs::remove_file(choice_file(&old).unwrap()).unwrap();
+                    }
+                    for action in [
+                        json!({"kind":"set-discovery-mode","mode":"full"}),
+                        json!({"kind":"batch","actions":[
+                            {"kind":"reconcile","reviewed_at":"2026-12-02T00:00:00Z"}]}),
+                    ] {
+                        let result = act(
+                            &selected,
+                            serde_json::from_value(action.clone()).unwrap(),
+                            true,
+                        );
+                        assert!(!new.parent().unwrap().exists(), "{found_again} {action}");
+                        assert_eq!(result.unwrap_err().code, UNUSABLE, "{action}");
+                    }
                 }
             },
         );
