@@ -285,6 +285,13 @@ fn every_offer_passes_a_check_and_names_only_a_value_the_map_has_and_the_query_a
             whole,
             true,
         ),
+        // Two such equalities: the offer keeps both.
+        (
+            &with_kinds(&["audit"], &["mod"]),
+            format!("{new} #event.module=mod #event.dataset=audit"),
+            "#repo=example #event.dataset=audit #event.module=mod",
+            false,
+        ),
         (
             &with_kinds(&["audit"], &["mod"]),
             format!("{new} #event.dataset=audit #event.module!=mod"),
@@ -711,6 +718,23 @@ fn only_types_the_query_can_select_are_listed() {
         (
             "#repo=example | in(#type, values=[\"type-f\"]) | join({#repo=example}, field=user.name, max=10)",
             &types[..],
+        ),
+        // Each query of a join has its own condition, and a query over the same events adds none.
+        (
+            "#repo=example | in(#type, values=[\"type-f\"]) | join({#repo=example #type=type-e}, field=user.name, max=10)",
+            &types[4..],
+        ),
+        (
+            "#repo=example #type=type-f | join({#repo=example | in(#type, values=[\"type-e\"])}, field=user.name, max=10)",
+            &types[4..],
+        ),
+        (
+            "#repo=example | in(#type, values=[\"type-f\"]) | groupBy(host.name, function={user.name=a | count()})",
+            &types[5..],
+        ),
+        (
+            "#repo=example | in(#type, values=[\"type-e\", \"type-f\"]) | case { #type=type-e | x := 1; * | x := 2 } | groupBy(user.name)",
+            &types[4..],
         ),
     ] {
         let result = check(query, Some(&pack), false);
