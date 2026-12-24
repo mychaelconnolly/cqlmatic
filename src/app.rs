@@ -1007,6 +1007,7 @@ struct Requirement {
     array: bool,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
+    types: Option<Rc<BTreeSet<String>>>,
     in_selector: Rc<Cell<bool>>,
     field: String,
     case_literals: Vec<String>,
@@ -1073,6 +1074,8 @@ struct Flow {
     field_target: Option<String>,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
+    // The types that the query's own conditions leave, if they name them.
+    types: Option<Rc<BTreeSet<String>>>,
     in_selector: Rc<Cell<bool>>,
     derived: BTreeSet<String>,
     definite: BTreeSet<String>,
@@ -1703,6 +1706,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             array: suffix.is_empty(),
             scope: state.scope.clone(),
             event_families: state.event_families.clone(),
+            types: state.types.clone(),
             in_selector: state.in_selector.clone(),
             field: mapped.clone(),
             case_literals,
@@ -1746,6 +1750,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         array: false,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        types: state.types.clone(),
         in_selector: state.in_selector.clone(),
         field: field.into(),
         case_literals,
@@ -1777,6 +1782,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         array: true,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        types: state.types.clone(),
         in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
         derived: state.array_produces(&field) || element_written(&state.derived, &field),
@@ -1799,6 +1805,7 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         array: false,
         scope: state.scope.clone(),
         event_families: state.event_families.clone(),
+        types: state.types.clone(),
         in_selector: state.in_selector.clone(),
         field: field.into(),
         case_literals: Vec::new(),
@@ -3005,6 +3012,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     if !std::mem::take(&mut out.skip_next_kind_check) && (root || state.scope == Scope::default()) {
         check_record_kinds(p, &state, out, !root);
     }
+    if let Some(types) = leading_kind_filter(p, "#type") {
+        state.types = Some(Rc::new(types));
+    }
     let semantic_steps: Vec<_> = p.steps.iter().map(Step::semantic).collect();
     let mut next_event_block = 0;
     for (index, step) in semantic_steps.iter().enumerate() {
@@ -4096,12 +4106,6 @@ fn ground(
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unmapped_selections = BTreeSet::new();
     let mut selected_sources = BTreeMap::new();
-    // One shared cell means one pipeline, so its `#type` condition holds for every read.
-    let queried_types = reads
-        .windows(2)
-        .all(|pair| Rc::ptr_eq(&pair[0].in_selector, &pair[1].in_selector))
-        .then(|| leading_kind_filter(pipeline, "#type"))
-        .flatten();
     let kind_reads: Vec<_> = reads
         .iter()
         .filter(|r| SOURCE_KINDS.contains(&r.field.as_str()))
@@ -4189,7 +4193,7 @@ fn ground(
                     .filter(|source| {
                         let type_ = source.selectors.as_ref().and_then(|s| selector(s, false));
                         names_scope(source, &r.scope)
-                            && queried_types
+                            && r.types
                                 .as_ref()
                                 .zip(type_)
                                 .is_none_or(|(types, type_)| types.contains(type_))
@@ -5171,39 +5175,40 @@ fn unmapped_type_advice(
             first_items(elsewhere.into_iter(), 5)
         )
     };
-    // A condition that is not one plain equality with a mapped value may rule out what the map has.
-    let known =
-        |field: &str, value: &str| known_kinds.get(field).is_some_and(|v| v.contains(value));
-    let keep = conditions
-        .iter()
-        .any(|(field, value)| !value.as_ref().is_some_and(|value| known(field, value)));
     let repository = exact("#repo", repo);
     let repository = repository.as_deref();
-    let narrowed = SOURCE_KINDS.iter().filter(|_| !keep).find_map(|field| {
-        let mut others = known_kinds.get(field)?.clone();
-        let value = match conditions.get(field) {
-            Some(value) => {
-                others.clear();
-                value.as_deref()?
-            }
-            None if conditions.is_empty() => others.pop_first()?,
-            None => return None,
-        };
-        let selector = format!("{} {}", repository?, exact(field, value)?);
-        accepted(&selector).then(|| {
-            let others = if others.is_empty() {
-                String::new()
-            } else {
-                let others = first_items(others.into_iter().map(str::to_owned), 5);
-                format!(" (other {field} values in the map: {others})")
-            };
-            format!(": `{selector}`{others}")
+    let narrowed = if conditions.is_empty() {
+        SOURCE_KINDS.iter().find_map(|field| {
+            let mut others = known_kinds.get(field)?.clone();
+            let value = others.pop_first()?;
+            let selector = format!("{} {}", repository?, exact(field, value)?);
+            accepted(&selector).then(|| {
+                let others = if others.is_empty() {
+                    String::new()
+                } else {
+                    let others = first_items(others.into_iter().map(str::to_owned), 5);
+                    format!(" (other {field} values in the map: {others})")
+                };
+                format!(": `{selector}`{others}")
+            })
         })
-    });
-    let keep = if keep {
-        ", and keep your other conditions"
     } else {
+        // A condition that is not one plain equality with a mapped value may rule out what the map has.
+        let own = conditions.iter().map(|(field, value)| {
+            let value = known_kinds.get(field)?.get(value.as_deref()?)?;
+            exact(field, value)
+        });
+        std::iter::once(repository.map(str::to_owned))
+            .chain(own)
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join(" "))
+            .filter(|selector| accepted(selector))
+            .map(|selector| format!(": `{selector}`"))
+    };
+    let keep = if conditions.is_empty() {
         ""
+    } else {
+        ", and keep your other conditions"
     };
     let selector = narrowed
         .or_else(|| {
