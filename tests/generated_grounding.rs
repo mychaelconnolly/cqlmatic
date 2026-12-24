@@ -62,7 +62,7 @@ fn and(all: Vec<Filter>) -> Filter {
 
 /// Terms on the event name, for a NAME that starts with START, and the names each one accepts.
 /// Pipes mark the functions, which need a pipeline stage of their own.
-const TERMS: [(Name, Accepts); 11] = [
+const TERMS: [(Name, Accepts); 12] = [
     ("TAG=START*", STARTS),
     ("TAG=/^START/", STARTS),
     ("TAG=*", |_, _| true),
@@ -74,6 +74,7 @@ const TERMS: [(Name, Accepts); 11] = [
     ("| regex(\"^START\", field=TAG) |", STARTS),
     ("| text:startsWith(TAG, substring=\"START\") |", STARTS),
     ("| test(TAG==\"NAME\") |", SAME),
+    ("| test(getField(\"TAG\")==\"NAME\") |", SAME),
 ];
 type Accepts = fn(&str, &str) -> bool;
 const SAME: Accepts = |x, name| x == name;
@@ -87,7 +88,7 @@ const CLOSED: Range<usize> = 2..4;
 const NAME: Range<usize> = 3..4;
 const LITERAL: Range<usize> = 3..6;
 const IN: Range<usize> = 4..6;
-const FUNCTIONS: Range<usize> = 4..11;
+const FUNCTIONS: Range<usize> = 4..12;
 
 fn term(rows: Range<usize>) -> impl Strategy<Value = Filter> + Clone {
     let names = select(&["ProcA", "ProcA", "ProcB", "ProcB", "DnsC", "proca"][..]);
@@ -114,12 +115,16 @@ fn other() -> Just<Filter> {
     Just(("@rawstring=x".into(), !0, !0))
 }
 
-/// Filters that say by name which events they let through, and an `or` with another field, which can
+/// Filters that list the events they let through or drop, and an `or` with another field, which can
 /// let every event through.
-fn sure() -> impl Strategy<Value = Filter> {
+fn lists() -> impl Strategy<Value = Filter> {
     let names = vec(prop_oneof![3 => term(NAME), 1 => other()], 2..=3);
-    let not_in = term(IN).prop_map(opposite);
-    prop_oneof![1 => term(CLOSED), 1 => term(IN), 1 => not_in, 2 => names.prop_map(or)]
+    prop_oneof![1 => term(IN), 1 => term(IN).prop_map(opposite), 2 => names.prop_map(or)]
+}
+
+/// Those, and a single name. All of them say by name which events they let through.
+fn sure() -> impl Strategy<Value = Filter> {
+    prop_oneof![1 => term(CLOSED), 4 => lists()]
 }
 
 /// These filters joined with `or` and `and` at any depth, and negated with this weight.
@@ -145,32 +150,33 @@ fn closed() -> impl Strategy<Value = Filter> {
     tree(prop_oneof![4 => term(CLOSED), 1 => other()].boxed(), 0)
 }
 
-/// A `case` with these arms, or a `match` on the event name, perhaps with an arm for the rest.
-fn branches(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
-    let case = vec(arm, 1..=3).prop_map(|arms| ("case", arms));
-    let event = vec(term(COMPARISONS), 1..=3);
-    let event = event.prop_map(|arms| ("#event_simpleName match", arms));
-    (prop_oneof![case, event], any::<bool>()).prop_map(|((head, mut arms), rest)| {
-        arms.extend(rest.then(|| ("*".into(), !0, 0)));
+/// A `case` with these arms, perhaps with an arm that keeps or drops the rest.
+fn case(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
+    let rest = prop_oneof![2 => Just(("*", !0, 0)), 1 => Just(("false", 0, !0))];
+    (vec(arm, 1..=3), weighted(0.6, rest)).prop_map(|(mut arms, rest)| {
+        arms.extend(rest.map(|(text, lets, drops)| (text.into(), lets, drops)));
         let texts = arms.iter().map(|x| x.0.trim_matches(['|', ' ']));
-        let case: String = texts.map(|x| format!("{x} | kind := 1; ")).collect();
-        let event = case.replace(" |", " =>").replace("#event_simpleName=", "");
-        let text = if head == "case" { case } else { event };
+        let text: String = texts.map(|x| format!("{x} | kind := 1; ")).collect();
         let (_, lets, drops) = or(arms);
-        (format!("| {head} {{ {text}}} |"), lets, drops)
+        (format!("| case {{ {text}}} |"), lets, drops)
     })
 }
 
-/// A `case` whose arms all begin with the same filter. docs/ENVIRONMENT.md says that no other
-/// restriction counts after a `case`.
-fn shared<S: Strategy<Value = Filter>>(filter: fn() -> S) -> impl Strategy<Value = Filter> {
-    let more = prop_oneof![Just(String::new()), filter().prop_map(|x| x.0)];
-    (filter(), vec(more, 1..=2)).prop_map(|((first, lets, drops), more)| {
-        let first = first.trim_matches(['|', ' ']);
-        let arms = more.iter().map(|x| format!("{first} | {x} | kind := 1; "));
-        let arms: String = arms.collect();
-        (format!("| case {{ {arms}}} |"), lets, drops)
-    })
+/// A `case` with these arms, or a `match` on the event name.
+fn branches(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
+    let event = case(term(COMPARISONS)).prop_map(|(case, lets, drops)| {
+        let event = case.replace("case", "#event_simpleName match");
+        let event = event.replace(" | kind", " => kind");
+        let event = event.replace("false =>", "* => false |");
+        (event.replace("#event_simpleName=", ""), lets, drops)
+    });
+    prop_oneof![case(arm), event]
+}
+
+/// These steps, or one with a parameter that has nothing to do with the event.
+fn steps(steps: impl Strategy<Value = Filter>) -> impl Strategy<Value = Option<Filter>> {
+    let parameter = Just(("| head(?{limit=5}) |".into(), !0, 0));
+    weighted(0.4, prop_oneof![3 => steps, 1 => parameter])
 }
 
 /// The repository and the type, or two types, that a query names, if any.
@@ -198,16 +204,17 @@ fn query(filters: &[Filter], piped: bool) -> String {
 /// A query, and the events that it lets through.
 type Query = (String, Events);
 
-/// Queries that name a source and then have these filters and some reads in any order, perhaps
-/// after a `case` or `match`.
+/// Queries that name a source and then have one or two of these filters and some reads in any order,
+/// perhaps between two of the steps that `branches` makes.
 fn queries(
     before: impl Strategy<Value = Option<Filter>>,
     filter: impl Strategy<Value = Filter>,
+    after: impl Strategy<Value = Option<Filter>>,
 ) -> impl Strategy<Value = Query> {
     let block = (vec(filter, 1..=2), reads()).prop_map(|(x, reads)| [x, reads].concat());
-    let filters = (source(), before, block.prop_shuffle(), any::<bool>());
-    filters.prop_map(|(source, before, block, piped)| {
-        let filters = [source, Vec::from_iter(before), block].concat();
+    let filters = (source(), before, block.prop_shuffle(), after, any::<bool>());
+    filters.prop_map(|(source, before, block, after, piped)| {
+        let filters = [source, Vec::from_iter(before), block, Vec::from_iter(after)].concat();
         (query(&filters, piped), and(filters).1)
     })
 }
@@ -424,6 +431,90 @@ fn an_event_filter_changes_no_finding_about_the_map() {
     });
 }
 
+/// An `or` that names repo_a in every branch, first, last or in between, alone or beside one of these
+/// types, filters on the event and other fields. One branch in four is such an `or` itself.
+fn repeating(kinds: &'static [Name]) -> impl Strategy<Value = Filter> {
+    let event = prop_oneof![3 => term(NAME), 1 => comparisons()];
+    let branch = (select(kinds), weighted(0.6, event), weighted(0.2, reads()));
+    let branch = branch.prop_map(|(kind, event, reads)| {
+        let kind = (!kind.is_empty()).then(|| named(1, kind));
+        let source = iter::once(named(0, "repo_a")).chain(kind);
+        Vec::from_iter(source.chain(event).chain(reads.into_iter().flatten()))
+    });
+    let branch = branch.prop_shuffle().prop_map(and);
+    let branch = branch.prop_recursive(2, 1, 2, |inner| {
+        let inner = (vec(inner, 2..=3).prop_map(or), weighted(0.5, comparisons()));
+        let inner = inner.prop_map(|(or, event)| Vec::from_iter(iter::once(or).chain(event)));
+        inner.prop_shuffle().prop_map(and)
+    });
+    vec(branch, 2..=3).prop_map(or)
+}
+
+/// The same branches without this filter. A branch that has no other lets every event through.
+fn without((text, lets, drops): Filter, (filter, ..): &Filter) -> Filter {
+    let [first, later] = [format!("{filter} and "), format!(" and {filter}")];
+    let text = text.replace(&first, "").replace(&later, "");
+    (text.replace(filter, "*"), lets, drops)
+}
+
+/// A query whose `or` repeats the same `#repo`, or the same `#repo` and `#type`, in every branch
+/// gets the same findings about the map as the query that writes them once in front of the `or`.
+#[test]
+fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
+    // Left out are functions, which cannot stand in an `or`, and branches that name different
+    // repositories, which is another question.
+    let source = [named(0, "repo_a"), named(1, "type_a"), named(1, "type_b")];
+    let kinds = [&[""][..], &["type_a"], &["", "type_a", "type_b"]];
+    let group = select(kinds.to_vec()).prop_flat_map(repeating);
+    let map = maps(0..4).prop_filter("knows a source", |map| !map.is_empty());
+    // The saved results are all from repo_a.
+    let event = select(&["ProcA", "ProcB"][..]);
+    let fields = subsequence(&FIELDS[..], 2..4);
+    let result = (select(&SOURCES[..3]), event, fields, Just("named"));
+    // Whether `#repo` stands in front as well, where the `or` goes, whether it is negated, and
+    // pipes. Neither query names a source in a negated `or`.
+    let not = select(&["", "", "", "", "!"][..]);
+    let style = (any::<bool>(), any::<Index>(), not, any::<bool>());
+    let inputs = (map, vec(result, 0..=5), group, reads(), style);
+    for (strict, counts) in [(false, [300, 22]), (true, [400, 28])] {
+        holds(counts, &inputs, |(map, results, group, reads, style)| {
+            let (front, place, not, piped) = style;
+            // Every branch names the repository once and a type at most once. So a type that all of
+            // them name is there as often as the repository.
+            let times = |x: &Filter| group.0.matches(&*x.0).count();
+            let shared = source.iter().filter(|x| times(x) == times(&source[0]));
+            let mut once: Vec<_> = shared.cloned().collect();
+            once.push(once.iter().fold(group.clone(), without));
+            let front = &source[..usize::from(front)];
+            let (before, after) = reads.split_at(place.index(reads.len() + 1));
+            let [once, repeated] = [&and(once), &group].map(|(or, ..)| {
+                let or = (format!("{not}{or}"), !0, !0);
+                query(&[front, before, &[or], after].concat(), piped)
+            });
+            let pack = pack(&map);
+            let saved: Vec<_> = results.iter().map(saved).collect();
+            let [expected, answer] = [&once, &repeated].map(|query| {
+                let result = check(query, strict, &pack, &saved);
+                let found = result.diagnostics.into_iter();
+                let found = found.filter(|x| !ABOUT_THE_FILTER.contains(&&*x.code));
+                let found: Vec<_> = found.map(|x| [x.code, x.message]).collect();
+                let known = result.grounding;
+                let unmet = [known.missing, known.conflicting, known.stale];
+                (result.outcome, found, unmet, known.basis)
+            });
+            prop_assert!(
+                expected == answer,
+                "\n{repeated}\nmap: {map:?}\nsaved results: {results:?}\nstrict: {strict}\ngets \
+                 {answer:#?}\nand\n{once}\ngets {expected:#?}"
+            );
+            // Only a check that sees which source the `or` names can say these.
+            let ready = expected.0 == Outcome::Ready;
+            let lacks = expected.1.iter().any(|x| x[0] == "CQL_UNMAPPED_FIELD");
+            Ok(if strict { ready } else { lacks })
+        });
+    }
+}
+
 /// A strict check calls a query ready only if, for every field the query reads, the map or a saved
 /// result shows that field in an event that the query's filters let through. The sources of the map
 /// have some of these `fields`. If there are none, the map knows just the source that the query
@@ -497,16 +588,16 @@ fn a_strict_check_needs_evidence_from_events_the_query_lets_through() {
         1 => comparisons(),
     ];
     let before = weighted(0.1, branches(term(COMPARISONS)));
-    strict([900, 30], Some(1..4), queries(before, filter));
+    strict([900, 30], Some(1..4), queries(before, filter, Just(None)));
 }
 
 /// Where only saved results show a field, every form of filter counts: a saved result is evidence
 /// only if the filters are sure to let its event through.
 #[test]
 fn a_strict_check_needs_saved_results_that_the_query_lets_through() {
-    // Left out is a `case` after the reads, because nothing but filters limits an earlier read.
     let filter = || prop_oneof![6 => sure(), 1 => function(), 1 => comparisons(), 1 => closed()];
-    let queries = queries(weighted(0.3, shared(filter)), filter());
+    let arms = || steps(branches(filter()));
+    let queries = queries(arms(), filter(), arms());
     strict([800, 45], Some(0..1), spelled(queries));
 }
 
@@ -514,7 +605,9 @@ fn a_strict_check_needs_saved_results_that_the_query_lets_through() {
 /// lets through.
 #[test]
 fn a_strict_check_accepts_saved_results_that_the_query_lets_through() {
-    strict([400, 12], None, spelled(queries(Just(None), sure())));
+    // Left out is an arm for a single name, which can leave the selection open.
+    let arms = || steps(case(lists()));
+    strict([400, 13], None, spelled(queries(arms(), sure(), arms())));
 }
 
 /// A result saved from a query is all that a strict check of that same query needs, however the
@@ -527,7 +620,8 @@ fn a_result_saved_from_a_query_supports_that_query() {
     let fields = "#event_simpleName, @rawstring, userName, hostName, portNumber";
     let select_all = format!(" | select([{fields}])");
     let end = select(vec![String::new(), " | head(5)".into(), select_all]);
-    let inputs = (spelled(queries(Just(None), filter)), end, any::<Index>());
+    let queries = queries(Just(None), filter, Just(None));
+    let inputs = (spelled(queries), end, any::<Index>());
     holds([300, 5], inputs, |((query, lets), end, event)| {
         let query = query + &end;
         let passing: Vec<_> = (0..54).filter(|event| lets >> event & 1 == 1).collect();

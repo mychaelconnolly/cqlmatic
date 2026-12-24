@@ -920,7 +920,16 @@ fn inspect_pipeline(
             }
         }
         match step {
-            Step::Filter(filter) => inspect_filter(filter, &mut state, tables, nested, false),
+            Step::Filter(filter) => {
+                filter_fields(filter, &mut state.source.fields);
+                source_selector(
+                    &app::source_first(filter),
+                    &mut state.source.repo,
+                    &mut state.source.type_,
+                    &mut state.source.uncertain,
+                );
+                inspect_filter(filter, &mut state, tables, nested, false);
+            }
             Step::Assign { field, value } => {
                 if let Some(call) = catalog::aliased_call(field, value) {
                     inspect_call(
@@ -1780,13 +1789,6 @@ fn inspect_filter(
     nested: bool,
     negated: bool,
 ) {
-    filter_fields(filter, &mut state.source.fields);
-    source_selector(
-        filter,
-        &mut state.source.repo,
-        &mut state.source.type_,
-        &mut state.source.uncertain,
-    );
     match filter {
         Filter::Call(call) => {
             if negated {
@@ -2039,6 +2041,11 @@ fn expression_fields(value: &Value, fields: &mut BTreeSet<String>) {
         }
         Value::Call(call) => {
             if let Some(resolved) = catalog::resolve(call) {
+                if resolved.function.name == "getField"
+                    && let Some(Value::String(field)) = resolved.arguments.get("source")
+                {
+                    fields.insert(field.clone());
+                }
                 for (name, value) in resolved.ordered {
                     match resolved.function.argument_role(&name) {
                         ArgumentRole::InputField => fields.extend(catalog::fields(value)),
