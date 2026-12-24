@@ -3248,7 +3248,7 @@ mod recovery_tests {
             ("start", 1, 0, 1, true),
             ("start", 1, 2, 1, true),
             ("directory-sync", 0, 0, 2, false),
-            ("stop-failed", 2, 0, 1, true),
+            ("stop-failed", 2, 0, 1, false),
             ("start", 4, 0, 1, true),
             ("start", 1000, 0, 1, true),
         ] {
