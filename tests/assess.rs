@@ -2617,12 +2617,20 @@ fn group_count_after_a_later_sort_uses_distinct_group_keys() {
         "{:?}",
         result.findings
     );
+}
 
+#[test]
+fn group_count_uses_the_row_bound_when_later_stages_hide_keys() {
     for (suffix, payload) in [
         (
             "table([other], limit=4)",
             json!({"result":[{"other":"a"},{"other":"b"}]}),
         ),
+        ("drop([x])", json!({"result":[{"other":"a"}]})),
+        ("rename(x, as=y)", json!({"result":[{"y":"a"}]})),
+        ("eval(x=1)", json!({"result":[{"x":1}]})),
+        ("lower(x, as=x)", json!({"result":[{"x":"a"},{"x":"a"}]})),
+        ("x := lower(x)", json!({"result":[{"x":"a"},{"x":"a"}]})),
         (
             r#"drop([x]) | x := "same""#,
             json!({"result":[{"x":"same"},{"x":"same"}]}),
@@ -2630,13 +2638,25 @@ fn group_count_after_a_later_sort_uses_distinct_group_keys() {
     ] {
         let query = format!("groupBy([x], function=tail(3), limit=max) | {suffix}");
         let result = assess_accepted(&query, payload);
-        assert_eq!(result.outcome, AssessOutcome::Inconclusive);
-        assert!(
-            unverified_cap(&result, &["GroupMaxLimit"]),
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
             "{query}: {:?}",
             result.findings
         );
+        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
     }
+
+    let result = assess_accepted(
+        "groupBy([x], function=tail(5), limit=8) | drop([x])",
+        json!({"result": vec![json!({"other":"a"}); 8]}),
+    );
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["intermediate groupBy cap of 8", "drop"]),
+        "{:?}",
+        result.findings
+    );
 }
 
 #[test]
@@ -2869,18 +2889,17 @@ fn a_case_that_can_drop_rows_or_change_a_grouping_key_stays_unverified() {
 }
 
 #[test]
-fn filtering_or_overwriting_group_keys_blocks_the_group_limit_check() {
-    let payload = json!({"result":[{"x":"a"},{"x":"a"}]});
-    for stage in [r#"in(x, values=["a"])"#, "lower(x, as=x)", "x := lower(x)"] {
-        let query = format!("groupBy([x], function=[tail(3)], limit=max) | {stage}");
-        let result = assess_accepted(&query, payload.clone());
-        assert_eq!(result.outcome, AssessOutcome::Inconclusive, "{query}");
-        assert!(
-            unverified_cap(&result, &["GroupMaxLimit"]),
-            "{query}: {:?}",
-            result.findings
-        );
-    }
+fn filtering_blocks_the_group_limit_check() {
+    let result = assess_accepted(
+        r#"groupBy([x], function=[tail(3)], limit=max) | in(x, values=["a"])"#,
+        json!({"result":[{"x":"a"},{"x":"a"}]}),
+    );
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["GroupMaxLimit"]),
+        "{:?}",
+        result.findings
+    );
 }
 
 #[test]
