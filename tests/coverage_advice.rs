@@ -633,18 +633,14 @@ fn tag_form_advice_respects_query_produced_fields_and_source_selection() {
 fn tag_form_advice_reports_weaker_evidence() {
     let aid = alpha_id();
     let proof = &["prov:observed"];
-    let mut historical = observed_field(&aid, "#old.field", true, Some(W1_FIELD), proof);
-    historical["refresh_status"] = json!("not-reobserved");
     let pack = tag_form_pack(
         true,
         vec![
-            historical,
             declared_field(&aid, "#declared.field", proof),
             documented_field(&aid, "#documented.field", proof),
         ],
     );
     for (field, detail) in [
-        ("old.field", "historical"),
         ("declared.field", "declared for"),
         ("documented.field", "documented for"),
     ] {
@@ -665,6 +661,51 @@ fn tag_form_advice_reports_weaker_evidence() {
             "{advice:?}",
         );
         assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
+    }
+}
+
+/// The newest run did not observe the tag again, so an incomplete listing leaves both forms open.
+#[test]
+fn a_historical_tag_form_settles_only_a_complete_listing() {
+    let mut historical = observed_field(
+        &alpha_id(),
+        "#old.field",
+        true,
+        Some(W1_FIELD),
+        &["prov:observed"],
+    );
+    historical["refresh_status"] = json!("not-reobserved");
+    for partial in [false, true] {
+        let pack = tag_form_pack(partial, vec![historical.clone()]);
+        let query = format!("{ALPHA_LABEL} old.field=*");
+        let checked = check_query(&query, Some(&pack), None, false);
+        let (outcome, code, other_code) = if partial {
+            (Outcome::Ready, "CQL_INCOMPLETE_MAP", "CQL_UNMAPPED_FIELD")
+        } else {
+            (
+                Outcome::NeedsFix,
+                "CQL_UNMAPPED_FIELD",
+                "CQL_INCOMPLETE_MAP",
+            )
+        };
+        assert_eq!(checked.outcome, outcome, "{checked:?}");
+        assert!(warnings(&checked, other_code).is_empty(), "{checked:?}");
+        let advice = warnings(&checked, code);
+        assert_eq!(advice.len(), 1, "{checked:?}");
+        assert!(
+            advice[0].contains(&format!(
+                "`#old.field`: historically recorded for {ALPHA_LABEL}."
+            )),
+            "{advice:?}"
+        );
+        if partial {
+            assert_selections(
+                &parse_population_fields(advice[0]),
+                &[(alpha_scope(), vec!["old.field"])],
+            );
+        } else {
+            assert!(!advice[0].contains("population_fields"), "{advice:?}");
+        }
     }
 }
 

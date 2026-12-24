@@ -5,7 +5,9 @@
 //! The rule: if the map holds only the other form of a name for the selected source (`#NAME` for
 //! `NAME`, or `NAME` for `#NAME`), the finding names that other form as the likely intended one, and
 //! nothing suggests measuring the missing form. This holds for complete and partial field listings
-//! alike, and on both the query is not ready.
+//! alike, and on both the query is not ready. If only an older run observed the other form, a partial
+//! listing leaves the question open: the finding still names that form, the query stays ready, and
+//! the advice is to measure the name.
 use cqlmatic::{app, contracts::*, environment::*};
 use proptest::{collection::*, option::weighted, prelude::*, sample::*, test_runner::*};
 use serde_json::{Value, from_value, json, to_value};
@@ -43,7 +45,7 @@ fn maps() -> impl Strategy<Value = Vec<Source>> {
         ("repo_b", "type_b"),
     ];
     let names = subsequence(NAMES.concat(), 0..=8);
-    let kept = select(&["observed", "documented", "tags with their #"][..]);
+    let kept = select(&["observed", "documented", "tags with their #", "historical"][..]);
     let known = vec((names, any::<bool>(), kept), 3);
     (subsequence(sources, 1..=3), known).prop_map(|(sources, known)| {
         let sources = sources.into_iter().zip(known);
@@ -82,6 +84,7 @@ fn pack(map: &[Source]) -> Pack {
             let documented = source.kept == "documented";
             let path = name.strip_prefix('#').unwrap_or(name);
             let hash = source.kept == "tags with their #";
+            let old = source.kept == "historical";
             data.fields.push(json!({
                 "id": format!("env:field:s{i}:{name}"), "source_id": format!("env:repo:s{i}"),
                 "path": if hash { name } else { path }, "data_type": "string",
@@ -89,6 +92,7 @@ fn pack(map: &[Source]) -> Pack {
                 "evidence_kind": if documented { "documented" } else { "observed" },
                 "coverage": {"observed": if documented { Value::Null } else { json!(true) }},
                 "observation_window": window, "provenance_ids": ["prov:map"],
+                "refresh_status": old.then_some("not-reobserved"),
             }));
         }
     }
@@ -232,6 +236,8 @@ fn making_queries() -> impl Strategy<Value = (Query, Name)> {
 enum Known {
     Exact,
     OtherForm,
+    /// Only the other form, and only from an older run.
+    OldForm,
     No,
 }
 
@@ -239,6 +245,7 @@ fn known(name: &str, source: &Source) -> Known {
     let has = |name: &str| source.names.contains(&name);
     match (has(name), has(&other(name))) {
         (true, _) => Known::Exact,
+        (_, true) if source.kept == "historical" => Known::OldForm,
         (_, true) => Known::OtherForm,
         _ => Known::No,
     }
@@ -255,26 +262,24 @@ struct Answer {
 }
 
 /// The answer that the rule asks for, from the table of what is in the map. A name of which the map
-/// holds neither form gets the finding of its listing: unmapped if that is complete, and otherwise
-/// incomplete, with the advice to measure it.
+/// holds neither form, or the other one only from an older run, gets the finding of its listing:
+/// unmapped if that is complete, and otherwise incomplete, with the advice to measure it.
 fn expected(reads: &[(Name, Known)], partial: bool) -> Answer {
     let these = |wanted| reads.iter().filter(move |x| x.1 == wanted).map(|x| x.0);
-    let missing: BTreeSet<_> = these(Known::No).map(String::from).collect();
-    let forms = these(Known::OtherForm).flat_map(|name| [name.into(), other(name)]);
-    let mut unmapped: BTreeSet<_> = forms.collect();
-    let incomplete = if partial {
-        missing.clone()
-    } else {
-        BTreeSet::new()
-    };
+    let forms = |known| these(known).flat_map(|name| [name.into(), other(name)]);
+    let mut unmapped: BTreeSet<String> = forms(Known::OtherForm).collect();
+    let mut incomplete: BTreeSet<_> = these(Known::No).map(String::from).collect();
+    incomplete.extend(forms(Known::OldForm));
+    let mut measure: BTreeSet<_> = these(Known::No).chain(these(Known::OldForm)).collect();
     if !partial {
-        unmapped.extend(missing);
+        unmapped.append(&mut incomplete);
+        measure.clear();
     }
     Answer {
         ready: unmapped.is_empty(),
         unmapped,
-        measure: incomplete.clone(),
         incomplete,
+        measure: measure.into_iter().map(String::from).collect(),
     }
 }
 
@@ -301,15 +306,13 @@ fn answer(result: &Analysis) -> Answer {
         let found = result.diagnostics.iter().filter(|x| x.code == code);
         found.flat_map(|x| names(&x.message)).collect()
     };
-    let measure = texts(&to_value(result).unwrap()).into_iter();
-    let measure = measure.filter(|text| text.contains("population_fields"));
+    let all = texts(&to_value(result).unwrap());
+    let measure = all.iter().filter_map(|x| x.split_once("population_fields"));
     Answer {
         ready: result.outcome == Outcome::Ready,
         unmapped: with("CQL_UNMAPPED_FIELD"),
         incomplete: with("CQL_INCOMPLETE_MAP"),
-        measure: measure
-            .flat_map(|text| names(&text).collect::<Vec<_>>())
-            .collect(),
+        measure: measure.flat_map(|(_, fields)| names(fields)).collect(),
     }
 }
 
@@ -388,7 +391,8 @@ fn try_queries(
 }
 
 fn any_other_form(_: &[Source], reads: &[(Name, Known)]) -> bool {
-    reads.iter().any(|x| x.1 == Known::OtherForm)
+    let other_forms = [Known::OtherForm, Known::OldForm];
+    reads.iter().any(|x| other_forms.contains(&x.1))
 }
 
 /// Whether some source has the other form of one of these names.
