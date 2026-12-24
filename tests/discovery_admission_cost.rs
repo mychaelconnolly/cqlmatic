@@ -1552,6 +1552,59 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     let direct = Source::live(&["#type"]).a(&[("#type", 100)]);
     assert_eq!(searches(&both, &World::of(&[("pinned", direct)])), 5);
 }
+
+/// Runs the relay as an agent does, one answer at a time, and returns its last reply. The runs in
+/// one folder share a map.
+fn relay(dir: &Temp, name: &str, r: &DiscoverRequest, world: &World) -> mcp::StepOutput {
+    let [state, receipt] =
+        ["state", "receipt"].map(|kind| dir.path(&format!("{name}-{kind}.json")));
+    let mut step = mcp::init(r.clone(), &state, &dir.path("pack.json"), &receipt).unwrap();
+    while step.status == "needs-probes" {
+        let wire = step.probes[0].clone();
+        let file = answer_file(dir, json!(world.rows(r, &wire_probe(&wire))));
+        let id = wire["probe_id"].as_str().unwrap().to_string();
+        step = mcp::step(&state, &[(id, file)]).unwrap();
+    }
+    step
+}
+/// The later count decides whether the field was seen. A value the other run found stays.
+#[test]
+fn two_runs_leave_the_same_field_and_values_in_either_order() {
+    let source = |listed: &[&str], users| {
+        Source::live(listed)
+            .full(strings(listed))
+            .w(&[("host", 100), ("user", users)])
+    };
+    let seen = source(&["host", "user"], 50).values("user", &[("word", 50)]);
+    let seen = World::of(&[("one", seen)]);
+    let gone = World::of(&[("one", source(&["host"], 0))]);
+    let extra = json!({"value_fields":["user"],
+        "population_fields":[{"source":{"repo":"one"},"fields":["host","user"]}]});
+    let later = short(request(&["one"], extra));
+    let mut earlier = later.clone();
+    earlier.start = "2026-01-01T00:00:00Z".into();
+    earlier.end = "2026-01-01T00:15:00Z".into();
+    let user = |order: [(&str, &DiscoverRequest, &World); 2]| {
+        let dir = Temp::new();
+        for (name, r, world) in order {
+            assert_eq!(relay(&dir, name, r, world).status, "complete");
+        }
+        let data = storage::read_pack(&dir.path("pack.json")).unwrap().data;
+        let user = data.fields.iter().find(|f| f["path"] == "user").unwrap();
+        let values = data.values.iter().filter(|v| v["field_id"] == user["id"]);
+        let values: Vec<_> = values.map(|v| v["value"].clone()).collect();
+        (
+            user["coverage"].clone(),
+            user["observation_window"].clone(),
+            values,
+        )
+    };
+    let (first, second) = (("earlier", &earlier, &seen), ("later", &later, &gone));
+    let (coverage, window, values) = user([first, second]);
+    assert_eq!(coverage["observed"], false);
+    assert_eq!(values, ["word"]);
+    assert_eq!(user([second, first]), (coverage, window, values));
+}
 fn wire_probe(wire: &Value) -> Probe {
     let args = &wire["mcp"]["arguments"];
     Probe {
