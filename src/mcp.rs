@@ -2858,10 +2858,11 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     if state.request.scout_only && report.status == "complete" {
         return activate_no_change(writer, state, report);
     }
+    // What stopped this step comes last, after warnings about sources that are finished.
     let diagnostic = report
         .diagnostics
         .into_iter()
-        .next()
+        .next_back()
         .expect("discovery failure has a diagnostic");
     if diagnostic.code == "MCP_PROBE_REQUIRED" {
         match pending(state) {
