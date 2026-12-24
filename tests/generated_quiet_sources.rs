@@ -1,16 +1,16 @@
 use cqlmatic::{
     contracts::{Cloud, Diagnostic, EnvironmentId, Scope},
-    discovery::source_id,
+    discovery::{DiscoveryDepth, source_id},
     environment::{Pack, PackData},
     inventory::{
-        self, DiscoveryMode, DiscoveryRun, InventoryState, NativeRun, NativeSourceReason,
-        NativeVolume, PackReference, ParserBinding, ParserPage, QuickDepth, RawSnapshot,
-        SourceReview, TargetScope,
+        self, DiscoveryMode, DiscoveryRun, InventoryState, NativeCoverage, NativeRun,
+        NativeSourceReason, NativeVolume, PackReference, ParserBinding, ParserPage, QuickDepth,
+        RawSnapshot, SourceReview, TargetScope,
     },
 };
 use proptest::{collection::vec, prelude::*, test_runner::*};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 fn known_quiet_status(source: &Value) -> bool {
     source["known_quiet"]["active"].as_bool().unwrap_or(false)
@@ -546,6 +546,90 @@ fn compare_import_orders(before: &Inventory) {
                 let run = quiet.map(|quiet| quiet.native_run_id.clone());
                 assert_eq!(run, latest.map(|index| Some(run_id(index))), "{case}");
             }
+        }
+    }
+}
+
+/// One run counted zero events and another counted events, one of them in a whole repository and the
+/// other for one of its types. Events of the type count for the repository by the same rule as
+/// between runs of one source, also when their run measured the type. Events of the repository say
+/// nothing about the type.
+#[test]
+fn events_of_one_type_count_for_its_repository_in_every_import_order() {
+    let repository = Scope {
+        type_: None,
+        ..scope(1)
+    };
+    let mut before = Inventory::new(&[]);
+    let environment = environment();
+    before
+        .state
+        .confirm(
+            environment,
+            TargetScope::FullEnvironment,
+            "Synthetic source coverage".into(),
+            vec![scope(0), scope(1), repository.clone()],
+            ORIGIN,
+        )
+        .unwrap();
+    let (repository, one_type) = (source_id(&repository), source_id(&scope(1)));
+    for case in 0..24_usize {
+        let (zero, events) = [(10, 20), (20, 20), (20, 10)][case % 3];
+        let [zero_last, zero_first, measured] = [3, 6, 12].map(|n| case / n % 2 == 1);
+        let order = if zero_first { [0, 1] } else { [1, 0] };
+        for (quiet, other) in [(&repository, &one_type), (&one_type, &repository)] {
+            let mut state = before.state.clone();
+            for index in order {
+                let after = state.discovery_runs.len();
+                let mut run = NativeRun::all_quiet(
+                    format!("{index:064}"),
+                    format!("run-{index}.json"),
+                    "0".repeat(64),
+                    after,
+                );
+                let end = [zero, events][index];
+                let id = [quiet, other][index].clone();
+                let retrieved_at = time(100 + u32::from((index == 0) == zero_last));
+                if index == 1 && measured {
+                    let coverage = NativeCoverage {
+                        end: time(end),
+                        start: Some(time(end - 5)),
+                        retrieved_at: Some(retrieved_at),
+                        depth: DiscoveryDepth::Full,
+                        listing: Some(true),
+                        fields: BTreeSet::new(),
+                        value_fields: BTreeSet::new(),
+                    };
+                    run.sources.insert(id, coverage);
+                } else {
+                    let volume = NativeVolume {
+                        events: [0, 5][index],
+                        start: time(end - 5),
+                        end: time(end),
+                        retrieved_at,
+                    };
+                    run.volumes = state.new_volumes(&run, [(id, volume)].into(), None).0;
+                }
+                run.rebind();
+                if !run.volumes.is_empty() || !run.sources.is_empty() {
+                    state.native_runs.push(run);
+                }
+            }
+            let mut inventory = Inventory {
+                state,
+                packs: before.packs.clone(),
+            };
+            let status = inventory.status(&time(160));
+            let is_quiet = |id: &str| {
+                let source = status.sources.iter().find(|source| source.source_id == id);
+                source.unwrap().quiet.is_some()
+            };
+            let expected = *quiet == one_type || zero > events && zero_last;
+            assert_eq!(
+                (is_quiet(quiet), is_quiet(other)),
+                (expected, false),
+                "zero for {quiet} until {zero}, events for {other} until {events}, zero answered last {zero_last}, zero imported first {zero_first}, events measured {measured}"
+            );
         }
     }
 }
