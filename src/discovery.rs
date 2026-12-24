@@ -323,7 +323,16 @@ pub struct DiscoverReport {
 fn fail(msg: &str) -> Diagnostic {
     Diagnostic::error("DISCOVERY_EVIDENCE", msg)
 }
+#[cfg(test)]
+thread_local! {
+    /// The time that a test sets the wall clock to.
+    pub(crate) static WALL_CLOCK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
 pub fn timestamp() -> String {
+    #[cfg(test)]
+    if let Some(time) = WALL_CLOCK.get() {
+        return time.into();
+    }
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC formats")

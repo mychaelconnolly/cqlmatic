@@ -3,7 +3,7 @@
 //! 2. A search whose job ID is saved never strands a run. Once the provider confirms that it
 //!    stopped, resuming finishes the run.
 //! 3. A start with an unknown outcome is neither repeated nor forgotten until evidence settles it.
-//! 4. An accepted answer is never lost, and its search is never sent again.
+//! 4. An answer that arrived is never lost, and its search is never sent again.
 //! 5. The finished map is the map of a run without trouble.
 //!
 //! What happened comes from the provider's own books and not from the checkpoint. Every test run
@@ -72,6 +72,8 @@ enum Poll {
     Fails,
     /// The program is killed while it waits for the answer.
     Killed,
+    /// The answer arrives, and the program is killed in the first try to stop the job.
+    KilledLater,
 }
 
 struct Killed;
@@ -88,7 +90,7 @@ struct Job {
     running: bool,
     /// CQLmatic was told that this job stopped or never started.
     over: bool,
-    /// CQLmatic got the answer and the confirmation of the stop in the same command.
+    /// CQLmatic got the answer and, then or later, the confirmation of the stop.
     accepted: bool,
 }
 
@@ -144,7 +146,7 @@ impl network::SearchBackend for Provider {
         }
         if self.jobs.iter().any(|x| x.accepted && x.search == search) {
             self.broken
-                .get_or_insert("4: a search with an accepted answer was sent again");
+                .get_or_insert("4: an answered search was sent again");
         }
         let trouble = self.ahead.next().unwrap_or(FINE);
         let (running, over, answer) = match trouble.start {
@@ -183,6 +185,10 @@ impl network::SearchBackend for Provider {
     fn stop(&mut self, _: &str, id: &str, _: std::time::Instant) -> Result<(), Diagnostic> {
         let command = self.command;
         let job = self.job(id);
+        if matches!(job.trouble.poll, Poll::KilledLater) && job.started == command {
+            job.running &= !job.trouble.gone;
+            panic::resume_unwind(Box::new(Killed));
+        }
         if job.failed_stops.len() < job.trouble.failed_stops {
             job.failed_stops.insert(command);
         }
@@ -190,7 +196,7 @@ impl network::SearchBackend for Provider {
             job.running &= !job.trouble.gone;
             return Err(Diagnostic::error("HTTP_CLEANUP", "The stop failed."));
         }
-        job.accepted |= job.answered == Some(command);
+        job.accepted |= job.answered.is_some();
         (job.running, job.over) = (false, true);
         Ok(())
     }
@@ -411,13 +417,13 @@ fn go(troubles: &[Trouble], hours: i64) -> Result<[bool; 5], String> {
         ));
     }
     let lost = |x: &Job| matches!(x.trouble.start, Start::Lost { .. });
-    let killed = |x: &Job| matches!(x.trouble.poll, Poll::Killed);
-    let first = jobs.iter().position(|x| !x.accepted);
+    let killed = |x: &Job| matches!(x.trouble.poll, Poll::Killed | Poll::KilledLater);
+    let waited = |x: &Job| lost(x) || killed(x) || !x.failed_stops.is_empty();
+    let first = jobs.iter().position(|x| !x.accepted || waited(x));
     Ok([
+        jobs.iter().any(waited),
         jobs.iter()
-            .any(|x| lost(x) || killed(x) || !x.failed_stops.is_empty()),
-        jobs.iter()
-            .any(|x| x.trouble.start == Start::Works && !x.accepted),
+            .any(|x| x.trouble.start == Start::Works && (!x.accepted || waited(x))),
         jobs.iter().any(lost),
         first.is_some_and(|x| x > 0),
         first.is_some() && !refused,
@@ -433,7 +439,7 @@ fn finish(run: &mut Run, troubles: &[Trouble], hours: i64) -> Result<(), &'stati
         // Without `--resume` a command shows where the run is.
         if let Some(now) = run.command(false) {
             if now.answered < run.provider.accepted() {
-                return Err("4: an accepted answer is lost");
+                return Err("4: an answer is lost");
             }
             match now.status {
                 "complete" => return Ok(()),
@@ -528,7 +534,11 @@ fn stops(poll: impl Strategy<Value = Poll>, most: usize) -> impl Strategy<Value 
 /// However often a stop fails, and after the program was killed, a run goes on where it was.
 #[test]
 fn a_run_finishes_when_its_searches_stop_at_last() {
-    let poll = prop_oneof![Just(Poll::Works), Just(Poll::Killed)];
+    let poll = prop_oneof![
+        Just(Poll::Works),
+        Just(Poll::Killed),
+        Just(Poll::KilledLater)
+    ];
     holds(12, [3, 3, 0, 4, 3], 0, stops(poll, 4));
 }
 

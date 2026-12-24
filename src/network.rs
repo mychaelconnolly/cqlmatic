@@ -2182,27 +2182,46 @@ mod tests {
     }
 
     #[test]
-    fn terminal_poll_statuses_keep_their_classification() {
-        for (status, retryable) in [(400, false), (403, true), (404, true)] {
-            let (base, paths, server) = run_loopback_mock(vec![MockReply::Json(status, json!({}))]);
+    fn terminal_replies_keep_their_classification() {
+        let status = |status| MockReply::Json(status, json!({}));
+        let broken_off = MockReply::Raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"done\":",
+        );
+        let unreadable =
+            MockReply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{");
+        for (name, reply, code, retryable) in [
+            ("start 400", status(400), "HTTP_START_REJECTED", false),
+            ("start 403", status(403), "HTTP_START_REJECTED", true),
+            ("start 429", status(429), "HTTP_START_REJECTED", true),
+            ("poll 400", status(400), "HTTP_STATUS", false),
+            ("poll 403", status(403), "HTTP_STATUS", true),
+            ("poll 404", status(404), "HTTP_STATUS", true),
+            ("poll 408", status(408), "HTTP_STATUS", true),
+            ("poll broken off", broken_off, "HTTP_RESPONSE", true),
+            ("poll unreadable", unreadable, "HTTP_RESPONSE", false),
+        ] {
+            let (base, paths, server) = run_loopback_mock(vec![reply]);
             let mut client =
                 FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
             client.token = Some((
                 "synthetic-token".into(),
                 Instant::now() + Duration::from_secs(3600),
             ));
-            let failure = client
-                .poll(
-                    "search-all",
-                    "example-job",
-                    Instant::now() + Duration::from_secs(10),
-                )
-                .unwrap_err();
-            assert_eq!(failure.code, "HTTP_STATUS");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let failure = if name.starts_with("start") {
+                let (from, to) = ("2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z");
+                client
+                    .start("search-all", "count()", from, to, deadline)
+                    .err()
+            } else {
+                client.poll("search-all", "example-job", deadline).err()
+            };
+            let failure = failure.expect(name);
+            assert_eq!(failure.code, code, "{name}");
             assert_eq!(
                 client.search_failure_can_pass(&failure),
                 retryable,
-                "{status}"
+                "{name}"
             );
             server.join().unwrap();
             assert_eq!(paths.lock().unwrap().len(), 1);
