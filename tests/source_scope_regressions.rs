@@ -1804,6 +1804,11 @@ fn strict_checks_admit_only_saved_rows_that_could_pass_the_event_filter() {
             r#"| regex("colou?r", field=host) | #event_simpleName=EventB"#,
             [false, false, true],
         ),
+        (
+            r#"| cidr(host, subnet="10.0.0.0/8") | #event_simpleName=EventB | head(?{limit=5})"#,
+            [false, false, true],
+        ),
+        ("| false", [false, false, false]),
     ] {
         for (saved, admitted) in [&none, &a, &b].into_iter().zip(admits) {
             for query in [
@@ -1863,6 +1868,87 @@ fn a_filter_shared_by_every_arm_still_limits_saved_rows() {
         for (saved, admitted) in [&a, &b].into_iter().zip(admits) {
             assert_strict(&query, &pack, saved, admitted);
         }
+    }
+}
+
+#[test]
+fn a_case_or_match_lets_through_the_events_of_its_arms() {
+    let pack = pack(data());
+    let saved = ["A", "B", "C"]
+        .map(|name| saved_result(&format!("#event_simpleName=Event{name} host=*"), "host"));
+    // For each step, whether a row of EventA, EventB and EventC can pass it.
+    for (step, admits) in [
+        (
+            "case { in(EVENT, values=[EventA]); in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "case { (EVENT=EventA or EVENT=EventB); (EVENT=EventB or EVENT=EventA) }",
+            [true, true, false],
+        ),
+        (
+            "case { aid=x | (EVENT=EventA or EVENT=EventB); in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "case { !in(EVENT, values=[EventA]); !in(EVENT, values=[EventA,EventB]) }",
+            [false, true, true],
+        ),
+        (
+            "case { case { in(EVENT, values=[EventA]); aid=x }; in(EVENT, values=[EventB]) }",
+            [true, true, true],
+        ),
+        (
+            "case { case { in(EVENT, values=[EventA]) }; in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "aid match { x => in(EVENT, values=[EventA]); * => in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        ("case { in(EVENT, values=[EventA]); * }", [true, true, true]),
+        (
+            "aid match { x => in(EVENT, values=[EventA]); * => * }",
+            [true, true, true],
+        ),
+        (
+            "case { in(EVENT, values=[EventA]); * | false }",
+            [true, false, false],
+        ),
+        // Only the filters at the start of an arm count.
+        (
+            r#"case { in(EVENT, values=[EventA]); kind := "b" | in(EVENT, values=[EventB]) }"#,
+            [true, true, true],
+        ),
+    ] {
+        let step = step.replace("EVENT", "#event_simpleName");
+        for (saved, admitted) in saved.iter().zip(admits) {
+            for query in [
+                format!("#repo={REPO} | {step} | host=* | count()"),
+                format!("#repo={REPO} host=* | {step} | count()"),
+            ] {
+                assert_strict(&query, &pack, saved, admitted);
+            }
+        }
+    }
+    // Arms that compare the event in different ways leave a later read unresolved, not an earlier one.
+    for step in [
+        "case { #event_simpleName=EventA; #event_simpleName=EventB }",
+        "case { #event_simpleName=EventA; #event_simpleName=EventB } | head(?{limit=5})",
+        "#event_simpleName match { EventA => *; EventB => * }",
+        "#event_simpleName match { EventA => *; EventB => *; * => false }",
+    ] {
+        for (saved, admitted) in saved.iter().zip([true, true, false]) {
+            let query = format!("#repo={REPO} host=* | {step} | count()");
+            assert_strict(&query, &pack, saved, admitted);
+        }
+    }
+    // The same filter in every arm limits later reads wherever it stands in the arm.
+    for (saved, admitted) in saved.iter().zip([true, false, false]) {
+        let arm = "in(#event_simpleName, values=[EventA])";
+        let step = format!(r#"case {{ kind := "a" | {arm}; kind := "b" | {arm} }}"#);
+        let query = format!("#repo={REPO} | {step} | host=* | count()");
+        assert_strict(&query, &pack, saved, admitted);
     }
 }
 
