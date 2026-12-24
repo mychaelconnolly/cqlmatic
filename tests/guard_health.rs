@@ -282,7 +282,7 @@ fn direct_unix_fail_open_handles_special_paths_missing_binary_and_errexit() {
     fs::create_dir(&special).unwrap();
     let state = special.join("state.json");
     let copied_exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &copied_exe).unwrap();
+    cli_support::copy_runner(&copied_exe);
 
     let mut install_cmd = Command::new(&copied_exe);
     isolated(&mut install_cmd, &dir.0)
@@ -1597,12 +1597,23 @@ fn upgrade_backfills_managed_fields_deduplicates_and_is_idempotent_for_both_clie
     }
 }
 
+/// Writes a script that can be run at once. `sh` writes it: a file that this process writes can
+/// still be open in a child process that another test starts at that moment, and Linux will not
+/// run such a file. `copy_runner` waits by running the file, but one of these scripts must not run.
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success());
 }
 
 #[cfg(unix)]
@@ -1797,7 +1808,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     fs::create_dir_all(&special).unwrap();
     let state = special.join("state.json");
     let exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &exe).unwrap();
+    cli_support::copy_runner(&exe);
 
     // 1. Supported `env KEY=VAL` launcher with special path.
     let env_prog = format!(
@@ -1831,7 +1842,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     let space_dir = dir.0.join("plain space");
     fs::create_dir_all(&space_dir).unwrap();
     let space_exe = space_dir.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &space_exe).unwrap();
+    cli_support::copy_runner(&space_exe);
     let dq_prog = format!("\"{}\"", space_exe.to_str().unwrap());
     fs::remove_file(settings_file(&dir.0, "codex")).ok();
     run_json(
