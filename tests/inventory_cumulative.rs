@@ -1059,6 +1059,10 @@ fn import_refuses_changed_retained_proof_and_damaged_new_proof() {
     };
     fs::write(retained, fs::read(&next.state).unwrap()).unwrap();
     refuse("INVENTORY_INPUT");
+    let mut reformatted = retained_bytes.clone();
+    reformatted.push(b'\n');
+    fs::write(retained, reformatted).unwrap();
+    refuse("INVENTORY_INPUT");
     fs::write(retained, retained_bytes).unwrap();
 
     fs::write(&next.state, b"{").unwrap();
@@ -1585,6 +1589,15 @@ fn stale_carried_documented_partial_field_cannot_downgrade_later_complete_listin
 
 #[test]
 fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_measurement_proof() {
+    assert_plain_pack_needs_proof_after_relay(false);
+}
+
+#[test]
+fn legacy_relay_snapshot_supplies_its_fields_after_import() {
+    assert_plain_pack_needs_proof_after_relay(true);
+}
+
+fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
     let ws = Workspace::new("relay-full-then-plain-unproven-field");
     ws.confirm_full_selected();
 
@@ -1592,6 +1605,16 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
     let source = &after_relay["status"]["sources"][0];
     assert_eq!(source["field_coverage"]["listing"], "complete", "{source}");
     assert_eq!(source["measurements"], "done", "{source}");
+
+    if legacy {
+        let mut saved = read_json(&ws.state());
+        let fields = saved["discovery_runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("measured_fields");
+        assert!(fields.is_some());
+        write_json(&ws.state(), &saved);
+    }
 
     let after_plain = ws.import_plain_pack(
         "unproven-later.json",
@@ -1603,9 +1626,10 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
         "older-observation"
     );
     let source = &after_plain["status"]["sources"][0];
-    let unproven_field = source["fields"]
-        .as_array()
-        .unwrap()
+    let fields = source["fields"].as_array().unwrap();
+    let user = fields.iter().find(|f| f["field"] == "user").unwrap();
+    assert!(user.get("needs_measurement_proof").is_none(), "{user}");
+    let unproven_field = fields
         .iter()
         .find(|f| f["field"] == "z_unproven")
         .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));

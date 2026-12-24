@@ -194,6 +194,8 @@ fn imports_refuse_damaged_or_missing_snapshots_without_changing_state() {
     let active_bytes = fs::read(&active).unwrap();
     fs::write(&active, damaged(&active_bytes)).unwrap();
     refuse("PACK_DIGEST");
+    fs::write(&active, &original).unwrap();
+    refuse("INVENTORY_EVIDENCE");
     fs::write(&active, &active_bytes).unwrap();
     fs::write(&retained, &active_bytes).unwrap();
     refuse("INVENTORY_EVIDENCE");
@@ -209,6 +211,16 @@ fn import_after_prune_does_not_read_the_removed_snapshot() {
     let result = ok(inventory.request(inventory.import_action(3), &[]));
     assert_eq!(result["action"]["pack_updated"], true);
     assert!(inventory.read().packs[0].pruned_at.is_some());
+}
+
+#[test]
+fn import_accepts_a_reformatted_retained_pack() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let pack = storage::read_pack(&retained).unwrap();
+    fs::write(retained, serde_json::to_vec(&pack).unwrap()).unwrap();
+    let result = ok(inventory.request(inventory.import_action(3), &[]));
+    assert_eq!(result["action"]["pack_updated"], true);
 }
 
 #[test]

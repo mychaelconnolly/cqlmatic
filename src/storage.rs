@@ -154,6 +154,94 @@ pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
     Ok(p)
 }
 
+/// Checks the digest of a previously validated snapshot without building its records in memory.
+/// Noncanonical snapshots and snapshots from other writers still need the ordinary decoder.
+pub fn matches_retained_pack(
+    bytes: &[u8],
+    expected: &str,
+    environment: &crate::contracts::EnvironmentId,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header<'a> {
+        format_version: u32,
+        producer_version: &'a str,
+        profile_id: &'a str,
+        knowledge_revision: &'a str,
+        environment: crate::contracts::EnvironmentId,
+        content_digest: &'a str,
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<Header<'_>>(text) else {
+        return false;
+    };
+    if header.format_version != 1
+        || header.producer_version != env!("CARGO_PKG_VERSION")
+        || header.profile_id != crate::contracts::PROFILE
+        || header.knowledge_revision != crate::environment::KNOWLEDGE_REVISION
+        || &header.environment != environment
+        || header.content_digest != expected
+    {
+        return false;
+    }
+    let digest_field = format!("\"content_digest\": \"{expected}\"");
+    let Some((before, after)) = text.split_once(&digest_field) else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    const BUFFER_BYTES: usize = 64 * 1024;
+    let mut digest = Sha256::new();
+    let mut buffer = Vec::with_capacity(BUFFER_BYTES);
+    let mut append = |chunk: &[u8]| {
+        if buffer.len() + chunk.len() > BUFFER_BYTES {
+            digest.update(&buffer);
+            buffer.clear();
+        }
+        if chunk.len() > BUFFER_BYTES {
+            digest.update(chunk);
+        } else {
+            buffer.extend_from_slice(chunk);
+        }
+    };
+    compact_json_chunks(before.as_bytes(), &mut append);
+    append(br#""content_digest":"""#);
+    compact_json_chunks(after.as_bytes(), append);
+    digest.update(&buffer);
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex == expected
+}
+
+fn compact_json_chunks(bytes: &[u8], mut append: impl FnMut(&[u8])) {
+    let mut in_string = false;
+    for part in bytes.split_inclusive(|&byte| byte == b'"') {
+        if in_string {
+            append(part);
+            if let Some(prefix) = part.strip_suffix(b"\"") {
+                in_string = prefix
+                    .iter()
+                    .rev()
+                    .take_while(|&&byte| byte == b'\\')
+                    .count()
+                    % 2
+                    != 0;
+            }
+        } else {
+            for token in part.split(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t')) {
+                if !token.is_empty() {
+                    append(token);
+                }
+            }
+            in_string = part.ends_with(b"\"");
+        }
+    }
+}
+
 fn durability_error(error: std::io::Error) -> Diagnostic {
     Diagnostic::error(
         "PACK_DURABILITY",

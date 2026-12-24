@@ -460,11 +460,13 @@ Local retry history records fields that failed to gain matching proof for a part
 
 ### Historical snapshot retention
 
+An import reads the current map and the incoming pack, verifies any new native proof, and writes a complete cumulative snapshot when the map changes. Import and status also check that retained snapshots are present and match the saved inventory. A retained measurement proof from the current release can use its saved digest and identity after the original replay. Older proofs still use full verification. A snapshot needed to reconstruct an older map or its measurements is read in full.
+
 Send `{"schema_version":1,"action":{"kind":"prune","dry_run":true}}` with the inventory command and the state you want to inspect. Preview lists eligible snapshots, reclaimed-space estimates and reasons for keeping other snapshots. Use `keep_last` to preserve the newest eligible units. Active evidence and completed runs still needed to resolve pending work are preserved. Settled failed checkpoints remain available for diagnostics unless you opt in with `include_failed: true`.
 
 Set `dry_run: false` to apply. The action marks up to 64 units at a time and reports `remaining_eligible`. Repeat to drain a larger history. An interrupted cleanup can be retried. Once cleanup finishes, restoring a backup at the old path does not authorize a later prune to remove it. Full output gives the disposition of each selected unit and includes any cleanup warnings. Summary and brief replies report counts and bytes. A busy writer temporarily blocks removal.
 
-Pruning preserves run indices, saved proofs and the active pack, while removing the selected raw historical packs, checkpoints and receipts. Keep a backup if you need to open those older snapshots directly, replay their saved discovery evidence or inspect their raw diagnostics. References from live sibling inventories protect shared snapshots when the sibling state file is in the same parent directory. Copies stored elsewhere are outside that scan. Files outside managed snapshot directories, and unrelated files inside them, stay in place.
+Pruning frees disk space and reduces the amount of retained snapshot data later commands must check. It preserves run indices, saved native proofs and the active pack while removing the selected historical packs, relay checkpoints and relay receipts. Keep a backup if you need to open those older snapshots directly, replay their saved discovery evidence or inspect their raw diagnostics. References from live sibling inventories protect shared snapshots when the sibling state file is in the same parent directory. Copies stored elsewhere are outside that scan. Files outside managed snapshot directories, and unrelated files inside them, stay in place.
 
 ## Saved-query observations and unverified leads
 
