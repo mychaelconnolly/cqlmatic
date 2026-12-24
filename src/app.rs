@@ -4712,16 +4712,14 @@ fn ground(
         })
         .collect::<Vec<_>>();
     if let Some(p) = pack {
-        let mut dates = BTreeMap::<String, Option<time::OffsetDateTime>>::new();
-        for source in selected_sources.into_values() {
-            let date = dates.entry(labels([source])).or_default();
-            *date = last_observed(p, source).max(*date);
-        }
-        let mut dates: Vec<_> = dates.into_iter().collect();
-        dates.sort_by_key(|(_, date)| *date);
+        let mut dates: Vec<_> = selected_sources
+            .into_values()
+            .map(|source| (last_observed(p, source), labels([source])))
+            .collect();
+        dates.sort();
         g.mapped_sources = dates
             .into_iter()
-            .map(|(selector, date)| MappedSource {
+            .map(|(date, selector)| MappedSource {
                 selector,
                 last_observed: date.and_then(utc_text),
             })
@@ -5081,7 +5079,7 @@ fn unmapped_type_advice(
             quote(value)
         }
     };
-    let mut types = BTreeMap::<&str, Option<time::OffsetDateTime>>::new();
+    let mut types = Vec::new();
     let mut known_kinds = BTreeMap::<&str, BTreeSet<&String>>::new();
     let mut elsewhere = BTreeSet::new();
     for source in mapped {
@@ -5095,8 +5093,7 @@ fn unmapped_type_advice(
             continue;
         }
         if let Some(name) = selector(selectors, false) {
-            let date = types.entry(name).or_default();
-            *date = last_observed(pack, source).max(*date);
+            types.push((name, last_observed(pack, source)));
         }
         if let Some(relationship) = &source.relationship {
             known_kinds
@@ -5111,10 +5108,10 @@ fn unmapped_type_advice(
             }
         }
     }
-    let mut types: Vec<_> = types.into_iter().collect();
-    types.sort_by_key(|(name, _)| {
+    types.sort_by_key(|&(name, _)| {
         let same = name.chars().zip(type_.chars());
-        std::cmp::Reverse(same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count())
+        let same = same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+        (std::cmp::Reverse(same), name)
     });
     let types = first_items(
         types.into_iter().map(|(name, date)| {
@@ -5149,12 +5146,12 @@ fn unmapped_type_advice(
                 let others = first_items(known.into_iter().cloned(), 5);
                 format!(" (other {field} values in the map: {others})")
             };
-            format!("{selector}{others}, or {repository} alone if that finds nothing")
+            format!("`{selector}`{others}, or `{repository}` alone if that finds nothing")
         })
     });
     format!(
         " Types in the map for #repo={repo} and when it last observed each: {types}.{elsewhere} Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: {}. To add the new type to the map, scout again and then run discovery for the new source.",
-        narrowed.unwrap_or(repository)
+        narrowed.unwrap_or_else(|| format!("`{repository}`"))
     )
 }
 

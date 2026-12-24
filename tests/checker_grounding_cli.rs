@@ -481,7 +481,7 @@ fn unscoped_view_unknown_repo_blocks_check_generate_and_both_guards() {
             .unwrap();
         assert!(
             reason.contains("#type is the name of the parser")
-                && reason.contains("does not name it: #repo=alpha_repo"),
+                && reason.contains("does not name it: `#repo=alpha_repo`"),
             "{reason}"
         );
 

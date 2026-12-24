@@ -124,15 +124,10 @@ fn unmapped_source(query: &str, pack: &Pack, require_observed: bool) -> String {
 /// The selector the finding offers to a reader whose parser changed.
 fn offered(message: &str) -> &str {
     let rest = message
-        .split_once("use a selector that does not name it: ")
+        .split_once("use a selector that does not name it: `")
         .unwrap_or_else(|| panic!("{message}"))
         .1;
-    let end = [" (other ", ", or #repo=", ". To add"]
-        .iter()
-        .filter_map(|end| rest.find(end))
-        .min()
-        .unwrap();
-    &rest[..end]
+    rest.split_once('`').unwrap().0
 }
 
 fn mapped_sources(result: &Analysis) -> Value {
@@ -145,7 +140,7 @@ fn an_unmapped_type_dates_the_map_and_allows_for_a_parser_change() {
     let message = unmapped_source(query, &pack(), false);
     assert_eq!(
         message,
-        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: #repo=example. To add the new type to the map, scout again and then run discovery for the new source."
+        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: `#repo=example`. To add the new type to the map, scout again and then run discovery for the new source."
     );
     assert_eq!(message, unmapped_source(query, &pack(), true));
     assert_eq!(
@@ -286,7 +281,7 @@ fn the_offered_selector_names_a_known_dataset_or_module_and_passes_a_check() {
     let message = unmapped_source(new, &datasets(&["a.b", "c.d", "e.f"]), false);
     assert!(
         message.contains(
-            "does not name it: #repo=example #event.dataset=a.b (other #event.dataset values in the map: c.d; e.f), or #repo=example alone if that finds nothing."
+            "does not name it: `#repo=example #event.dataset=a.b` (other #event.dataset values in the map: c.d; e.f), or `#repo=example` alone if that finds nothing."
         ),
         "{message}"
     );
@@ -323,6 +318,9 @@ fn an_unknown_repository_or_a_type_alone_keeps_its_answer() {
         let result = check(query, Some(&pack), false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
         assert!(result.diagnostics.is_empty(), "{query}: {result:?}");
+        // Which types a partial name selects is not known. `#type=*` leaves the whole repository.
+        let dated = !mapped_sources(&result).is_null();
+        assert_eq!(dated, query.contains("#type=*"), "{query}: {result:?}");
     }
     let unmapped = check("#repo=example #type=new-parser | count()", None, false);
     assert_eq!(unmapped.outcome, Outcome::Ready, "{unmapped:?}");
@@ -355,10 +353,10 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
     let mut later = source("example", "later-parser");
     later["evidence"]["observation_window"] = json!("2026-02-01T00:00:00Z/2026-02-02T00:00:00Z");
     // An import without a window: the newest retrieval of an observation counts, a parser
-    // declaration does not.
+    // declaration or a search without a complete answer does not.
     let mut undated = source("example", "undated-parser");
     undated["evidence"] = json!({"observed": true});
-    undated["provenance_ids"] = json!(["prov:old", "prov:new", "prov:declared"]);
+    undated["provenance_ids"] = json!(["prov:old", "prov:new", "prov:declared", "prov:incomplete"]);
     let mut quiet = source("example", "quiet-parser");
     quiet["evidence"]["observed"] = json!(false);
     let pack = pack_from(
@@ -391,6 +389,13 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
                 "declared-only",
                 None,
                 "2026-05-01T00:00:00Z",
+            ),
+            proof(
+                "prov:incomplete",
+                "ngsiem-api",
+                "incomplete",
+                None,
+                "2026-05-02T00:00:00Z",
             ),
         ],
     );
@@ -449,6 +454,23 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
             example,
             {"selector": "#repo=other #type=other-parser", "last_observed": OBSERVED},
         ])
+    );
+}
+
+#[test]
+fn a_source_without_a_repository_is_not_listed_for_a_repository() {
+    let mut type_only = source("example", "loose-parser");
+    type_only["selectors"] = json!({"type": "loose-parser"});
+    let pack = pack_from(
+        vec![source("example", "example-parser"), type_only],
+        vec![],
+        vec![],
+    );
+    let result = check("#repo=example | count()", Some(&pack), false);
+    assert_eq!(
+        mapped_sources(&result),
+        json!([{"selector": "#repo=example #type=example-parser", "last_observed": OBSERVED}]),
+        "{result:?}"
     );
 }
 
