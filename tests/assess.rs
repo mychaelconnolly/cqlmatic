@@ -2804,8 +2804,45 @@ fn single_group_reducer_that_may_emit_no_row_suggests_a_list() {
         result.findings
     );
 
-    let result = assess_accepted(&query.replace("limit=max", "limit=10"), payload);
-    assert_eq!(result.outcome, AssessOutcome::NoFindings);
+    // A known cap counts the same groups. The note says so without changing the outcome.
+    let notes = |query: &str| {
+        let result = assess_accepted(query, payload.clone());
+        assert_eq!(result.outcome, AssessOutcome::NoFindings, "{result:?}");
+        let notes = result.findings.into_iter();
+        let notes = notes.filter(|finding| finding.code == "RESULT_UPSTREAM_CAP_UNVERIFIED");
+        notes.map(|note| note.message).collect::<Vec<_>>()
+    };
+    for (query, cap) in [
+        (
+            "groupBy([x], function=max(y), limit=10)",
+            "explicit groupBy cap of 10,",
+        ),
+        (
+            "groupBy([x], function=max(y))",
+            "default groupBy cap of 20000,",
+        ),
+    ] {
+        let notes = notes(query);
+        assert_eq!(notes.len(), 1, "{query}: {notes:?}");
+        for part in [cap, "without a row", "function=[max(x)]"] {
+            assert!(notes[0].contains(part), "{query}: {notes:?}");
+        }
+    }
+    for query in [
+        "groupBy([x], function=[max(y)], limit=10)",
+        "groupBy([x], function=count(as=_max), limit=10)",
+        "groupBy([x], function=count(as=_max))",
+    ] {
+        assert!(notes(query).is_empty(), "{query}");
+    }
+    // Without a row, the advice about empty results is enough.
+    let empty = assess_accepted("groupBy([x], limit=10)", json!({"result":[]}));
+    let codes = empty.findings.iter().map(|finding| finding.code.as_str());
+    assert!(
+        !codes
+            .collect::<Vec<_>>()
+            .contains(&"RESULT_UPSTREAM_CAP_UNVERIFIED")
+    );
 }
 
 #[test]
