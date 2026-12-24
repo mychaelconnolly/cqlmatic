@@ -110,6 +110,7 @@ struct MockBackend {
     fail_on_start_call: Option<usize>,
     crash_on_start_call: Option<usize>,
     crash_on_poll_call: Option<usize>,
+    fail_first_stop_of: Option<&'static str>,
     start_error_code: Option<&'static str>,
     reported_phase: Option<DispatchPhase>,
     poll_count: usize,
@@ -162,7 +163,14 @@ impl SearchBackend for MockBackend {
     }
 
     fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+        let fail = self.fail_first_stop_of == Some(job) && !self.stops.iter().any(|id| id == job);
         self.stops.push(job.into());
+        if fail {
+            return Err(Diagnostic::error(
+                "HTTP_TRANSPORT",
+                "Synthetic connection lost",
+            ));
+        }
         Ok(())
     }
 
@@ -177,6 +185,26 @@ impl SearchBackend for MockBackend {
     fn start_dispatch_phase(&self) -> Option<DispatchPhase> {
         self.reported_phase
     }
+}
+
+#[test]
+fn finished_native_search_survives_a_transient_delete_failure() {
+    let _lock = SIGNAL.lock().unwrap();
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = MockBackend {
+        fail_first_stop_of: Some("native-job-2"),
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(step.status, "complete", "{}", json!(step));
+    assert_eq!(step.answered, 2);
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(
+        backend.stops,
+        ["native-job-1", "native-job-2", "native-job-2"]
+    );
+    assert!(run.pack.exists());
+    assert!(run.receipt.exists());
 }
 
 fn binding_from_lookup(lookup_path: &Path) -> NativeLookupRecord {
