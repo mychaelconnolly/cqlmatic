@@ -267,7 +267,8 @@ pub fn native_volumes(
 impl InventoryState {
     /// The latest run for a source, if it counted zero events. That is the inventory's own last
     /// run, or a native run imported after it. Among those a zero counts only when it is newer than
-    /// all events: its window ends after theirs, and it was answered after them.
+    /// all events: its window ends after theirs, and it was answered after them. Events of one type
+    /// also count for a source that selects the whole repository.
     pub(super) fn latest_zero(&self, source_id: &str) -> Option<Zero<'_>> {
         let relay = self
             .discovery_runs
@@ -275,22 +276,28 @@ impl InventoryState {
             .enumerate()
             .rfind(|(_, run)| run.source_ids.iter().any(|id| id == source_id));
         let time = |value: &str| environment::parse_time(value).ok();
+        let selectors = &self.source(source_id)?.selectors;
+        let counted = self.sources.iter();
+        let counted = counted.filter(|other| covers(selectors, &other.selectors));
+        let counted = Vec::from_iter(counted.map(|other| &other.id));
         let (mut zeros, mut events) = (Vec::new(), Vec::new());
         for run in self
             .native_runs
             .iter()
             .filter(|run| relay.is_none_or(|(index, _)| index < run.after_relay))
         {
-            if let Some(volume) = run.volumes.get(source_id) {
-                let at = (time(&volume.end), time(&volume.retrieved_at));
-                if volume.events == 0 {
-                    zeros.push((at, Zero::native(run, volume)));
-                } else {
-                    events.push(at);
+            for id in &counted {
+                if let Some(volume) = run.volumes.get(*id) {
+                    let at = (time(&volume.end), time(&volume.retrieved_at));
+                    if volume.events > 0 {
+                        events.push(at);
+                    } else if *id == source_id {
+                        zeros.push((at, Zero::native(run, volume)));
+                    }
+                } else if let Some(credited) = run.sources.get(*id) {
+                    let answered = credited.retrieved_at.as_ref().unwrap_or(&credited.end);
+                    events.push((time(&credited.end), time(answered)));
                 }
-            } else if let Some(credited) = run.sources.get(source_id) {
-                let answered = credited.retrieved_at.as_ref().unwrap_or(&credited.end);
-                events.push((time(&credited.end), time(answered)));
             }
         }
         if !zeros.is_empty() || !events.is_empty() {
