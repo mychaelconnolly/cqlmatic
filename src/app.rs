@@ -7,7 +7,7 @@ use crate::{
 };
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -3463,40 +3463,46 @@ fn record_basis(grounding: &mut Grounding, key: String, evidence: String) {
     }
 }
 
+fn single(values: BTreeSet<String>) -> Option<String> {
+    (values.len() == 1)
+        .then(|| values.into_iter().next())
+        .flatten()
+}
+
 fn kind_filter_value(filter: &Filter, field: &str) -> Option<String> {
+    kind_filter_values(filter, field).and_then(single)
+}
+
+/// The values of `field` that the filter lets through, when it names them all.
+fn kind_filter_values(filter: &Filter, field: &str) -> Option<BTreeSet<String>> {
     match filter {
         Filter::Compare {
             field: candidate,
             op,
             value,
         } if candidate == field && op == "=" => match value {
-            Pattern::Text(text) if !text.contains('*') => Some(text.clone()),
+            Pattern::Text(text) if !text.contains('*') => Some([text.clone()].into()),
             _ => None,
         },
-        Filter::And(filters) => {
-            let values = filters
-                .iter()
-                .filter_map(|filter| kind_filter_value(filter, field))
-                .collect::<BTreeSet<_>>();
-            (values.len() == 1)
-                .then(|| values.into_iter().next())
-                .flatten()
-        }
-        Filter::Or(filters) => {
-            let values = filters
-                .iter()
-                .map(|filter| kind_filter_value(filter, field))
-                .collect::<Option<BTreeSet<_>>>()?;
-            (values.len() == 1)
-                .then(|| values.into_iter().next())
-                .flatten()
-        }
-        Filter::Call(call) => positive_kind_call(call, field),
+        Filter::And(filters) => filters
+            .iter()
+            .filter_map(|filter| kind_filter_values(filter, field))
+            .reduce(|a, b| &a & &b),
+        Filter::Or(filters) => filters
+            .iter()
+            .map(|filter| kind_filter_values(filter, field))
+            .reduce(|a, b| Some(&a? | &b?))
+            .flatten(),
+        Filter::Call(call) => positive_kind_values(call, field),
         _ => None,
     }
 }
 
 fn positive_kind_call(call: &Call, field: &str) -> Option<String> {
+    positive_kind_values(call, field).and_then(single)
+}
+
+fn positive_kind_values(call: &Call, field: &str) -> Option<BTreeSet<String>> {
     let resolved = crate::catalog::resolve(call)?;
     if !resolved.diagnostics.is_empty()
         || call_assigns_fields(call)
@@ -3515,7 +3521,7 @@ fn positive_kind_call(call: &Call, field: &str) -> Option<String> {
             != Some(true) =>
         {
             let values = resolved.arguments.get("values")?.string_array()?;
-            (values.len() == 1 && !values[0].contains('*')).then(|| values[0].clone())
+            (!values.iter().any(|value| value.contains('*'))).then(|| values.into_iter().collect())
         }
         _ => None,
     }
@@ -3567,7 +3573,7 @@ fn transparent_kind_filter(filter: &Filter) -> bool {
     }
 }
 
-fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<String> {
+fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<BTreeSet<String>> {
     let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
     for step in semantic_steps.iter() {
         let step = step.as_ref();
@@ -3576,16 +3582,16 @@ fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<String> {
                 if !transparent_kind_filter(filter) {
                     return None;
                 }
-                if let Some(value) = kind_filter_value(filter, field) {
-                    return Some(value);
+                if let Some(values) = kind_filter_values(filter, field) {
+                    return Some(values);
                 }
             }
             Step::Call(call) => {
                 if !call_adds_no_fields(call) {
                     return None;
                 }
-                if let Some(value) = positive_kind_call(call, field) {
-                    return Some(value);
+                if let Some(values) = positive_kind_values(call, field) {
+                    return Some(values);
                 }
             }
             _ => break,
@@ -3642,7 +3648,7 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
                 if !branches.is_empty()
                     && branches
                         .iter()
-                        .all(|branch| leading_kind_filter(branch, field).is_some()) =>
+                        .all(|branch| leading_kind_filter(branch, field).and_then(single).is_some()) =>
             {
                 return true;
             }
@@ -4088,8 +4094,19 @@ fn ground(
     let mut listing_cache = BTreeMap::<&str, SourceListing>::new();
     let mut dropped = BTreeSet::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
-    let mut unmapped_selections = BTreeMap::<_, BTreeMap<String, String>>::new();
+    let mut unmapped_selections = BTreeSet::new();
     let mut selected_sources = BTreeMap::new();
+    // One shared cell means one pipeline, so its `#type` condition holds for every read.
+    let queried_types = reads
+        .windows(2)
+        .all(|pair| Rc::ptr_eq(&pair[0].in_selector, &pair[1].in_selector))
+        .then(|| leading_kind_filter(pipeline, "#type"))
+        .flatten();
+    let kind_reads: Vec<_> = reads
+        .iter()
+        .filter(|r| SOURCE_KINDS.contains(&r.field.as_str()))
+        .map(|r| (r.scope.repo.clone(), r.field.clone()))
+        .collect();
     let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
     let mut tag_form_groups = BTreeMap::<TagFormSources<'_>, BTreeSet<String>>::new();
@@ -4162,22 +4179,21 @@ fn ground(
             continue;
         }
         let selected = select(&r).unwrap_or_else(|| {
-            let kinds = unmapped_selections
-                .entry((r.scope.repo.clone(), r.scope.type_.clone()))
-                .or_default();
-            if SOURCE_KINDS.contains(&r.field.as_str())
-                && let Some(value) = leading_kind_filter(pipeline, &r.field)
-                && r.case_literals.contains(&value)
-            {
-                kinds.insert(r.field.clone(), value);
-            }
+            unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
             Vec::new()
         });
         if !r.uncertain_source && (r.scope.repo.is_some() || r.scope.type_.is_some()) {
             selected_sources.extend(
                 selected
                     .iter()
-                    .filter(|source| names_scope(source, &r.scope))
+                    .filter(|source| {
+                        let type_ = source.selectors.as_ref().and_then(|s| selector(s, false));
+                        names_scope(source, &r.scope)
+                            && queried_types
+                                .as_ref()
+                                .zip(type_)
+                                .is_none_or(|(types, type_)| types.contains(type_))
+                    })
                     .map(|source| (source.id.as_str(), *source)),
             );
         }
@@ -4711,10 +4727,25 @@ fn ground(
             Diagnostic::warning("CQL_UNEXPORTED_FIELD", message)
         })
         .collect::<Vec<_>>();
-    if let Some(p) = pack {
+    let observations: HashMap<_, _> = pack
+        .filter(|_| !selected_sources.is_empty() || !unmapped_selections.is_empty())
+        .into_iter()
+        .flat_map(|p| &p.data.provenance)
+        .filter(|proof| is_deployment_provenance(proof))
+        .filter_map(|proof| Some((proof["id"].as_str()?, proof)))
+        .collect();
+    if !selected_sources.is_empty() {
         let mut dates: Vec<_> = selected_sources
             .into_values()
-            .map(|source| (last_observed(p, source), labels([source])))
+            .map(|source| {
+                let selectors = source.selectors.as_ref();
+                let selector = [("#repo", true), ("#type", false)]
+                    .iter()
+                    .filter_map(|&(field, is_repo)| exact(field, selector(selectors?, is_repo)?))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (last_observed(source, &observations), selector)
+            })
             .collect();
         dates.sort();
         g.mapped_sources = dates
@@ -4726,7 +4757,7 @@ fn ground(
             .collect();
     }
     let mut unmapped = Vec::new();
-    for ((repo, type_), kinds) in unmapped_selections {
+    for (repo, type_) in unmapped_selections {
         let lacking: Vec<_> = [(repo.as_deref(), true), (type_.as_deref(), false)]
             .into_iter()
             .filter_map(|(value, is_repo)| {
@@ -4767,21 +4798,37 @@ fn ground(
                 )
             })
             .collect();
-        if let (Some(p), Some(repo), Some(type_)) = (pack, &repo, &type_)
+        if let (Some(repo), Some(type_)) = (&repo, &type_)
             && recorded(repo, true)
         {
-            // Only a selector that a check of its own accepts on this map is worth offering.
-            let accepted = |selector: &str| {
-                language::parser::parse(selector).is_ok_and(|pipeline| {
+            // Only a query that a check of its own accepts on this map is worth offering.
+            let accepted = |query: &str| {
+                language::parser::parse(query).is_ok_and(|pipeline| {
                     let checked = Some(prevalidated.unwrap_or_default());
                     let (g, _, warnings) =
-                        ground(&pipeline, selector, context, pack, evidence, checked);
+                        ground(&pipeline, query, context, pack, evidence, checked);
                     g.missing.is_empty()
+                        && g.conflicting.is_empty()
                         && g.stale.is_empty()
                         && !warnings.iter().any(is_unanswered_blocking)
                 })
             };
-            let advice = unmapped_type_advice(p, &mapped, repo, type_, &kinds, accepted);
+            // The value each condition of this selection asks for, if it is one plain equality.
+            let conditions = kind_reads
+                .iter()
+                .filter(|(scope, _)| scope.as_ref().is_none_or(|scope| scope == repo))
+                .map(|(_, field)| {
+                    let once = kind_reads
+                        .iter()
+                        .filter(|(_, other)| other == field)
+                        .count()
+                        == 1;
+                    let values = leading_kind_filter(pipeline, field).filter(|_| once);
+                    (field.as_str(), values.and_then(single))
+                })
+                .collect();
+            let advice =
+                unmapped_type_advice(&observations, &mapped, repo, type_, &conditions, accepted);
             unmapped.push(Diagnostic::warning(
                 "CQL_UNMAPPED_SOURCE",
                 format!("{head}{views}{advice}"),
@@ -5065,22 +5112,15 @@ const SOURCE_KINDS: [&str; 2] = ["#event.dataset", "#event.module"];
 /// What to do about a `#type` that the map lacks for a repository it has. A misspelled type and a
 /// changed parser look the same, so the text serves both readers.
 fn unmapped_type_advice(
-    pack: &Pack,
+    observations: &Observations<'_>,
     mapped: &[&environment::LegacySource],
     repo: &str,
     type_: &str,
-    queried_kinds: &BTreeMap<String, String>,
+    conditions: &BTreeMap<&str, Option<String>>,
     accepted: impl Fn(&str) -> bool,
 ) -> String {
-    let literal = |value: &str| {
-        if environment::plain_event_name(value) {
-            value.to_owned()
-        } else {
-            quote(value)
-        }
-    };
     let mut types = Vec::new();
-    let mut known_kinds = BTreeMap::<&str, BTreeSet<&String>>::new();
+    let mut known_kinds = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut elsewhere = BTreeSet::new();
     for source in mapped {
         let Some(selectors) = &source.selectors else {
@@ -5093,18 +5133,21 @@ fn unmapped_type_advice(
             continue;
         }
         if let Some(name) = selector(selectors, false) {
-            types.push((name, last_observed(pack, source)));
+            types.push((name, *source));
         }
         if let Some(relationship) = &source.relationship {
-            known_kinds
-                .entry("#event.dataset")
-                .or_default()
-                .extend(&relationship.datasets);
-            for kind in &relationship.record_kinds {
-                known_kinds
-                    .entry(&kind.field)
-                    .or_default()
-                    .extend(&kind.values);
+            let datasets = ("#event.dataset", &relationship.datasets);
+            let kinds = relationship.record_kinds.iter();
+            for (field, values) in kinds
+                .map(|k| (k.field.as_str(), &k.values))
+                .chain([datasets])
+            {
+                // Quotes do not stop a star from being a wildcard.
+                let plain = values
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|v| !v.contains('*'));
+                known_kinds.entry(field).or_default().extend(plain);
             }
         }
     }
@@ -5114,8 +5157,8 @@ fn unmapped_type_advice(
         (std::cmp::Reverse(same), name)
     });
     let types = first_items(
-        types.into_iter().map(|(name, date)| {
-            let date = date.and_then(utc_text);
+        types.into_iter().map(|(name, source)| {
+            let date = last_observed(source, observations).and_then(utc_text);
             format!("{name} ({})", date.as_deref().unwrap_or(UNDATED))
         }),
         10,
@@ -5128,31 +5171,73 @@ fn unmapped_type_advice(
             first_items(elsewhere.into_iter(), 5)
         )
     };
-    let repository = format!("#repo={}", literal(repo));
-    let narrowed = SOURCE_KINDS.iter().find_map(|field| {
-        let mut known = known_kinds.remove(field).unwrap_or_default();
-        let value = match queried_kinds.get(*field) {
+    // A condition that is not one plain equality with a mapped value may rule out what the map has.
+    let known =
+        |field: &str, value: &str| known_kinds.get(field).is_some_and(|v| v.contains(value));
+    let keep = conditions
+        .iter()
+        .any(|(field, value)| !value.as_ref().is_some_and(|value| known(field, value)));
+    let repository = exact("#repo", repo);
+    let repository = repository.as_deref();
+    let narrowed = SOURCE_KINDS.iter().filter(|_| !keep).find_map(|field| {
+        let mut others = known_kinds.get(field)?.clone();
+        let value = match conditions.get(field) {
             Some(value) => {
-                known.clear();
-                value
+                others.clear();
+                value.as_deref()?
             }
-            None => known.pop_first()?,
+            None if conditions.is_empty() => others.pop_first()?,
+            None => return None,
         };
-        let selector = format!("{repository} {field}={}", literal(value));
+        let selector = format!("{} {}", repository?, exact(field, value)?);
         accepted(&selector).then(|| {
-            let others = if known.is_empty() {
+            let others = if others.is_empty() {
                 String::new()
             } else {
-                let others = first_items(known.into_iter().cloned(), 5);
+                let others = first_items(others.into_iter().map(str::to_owned), 5);
                 format!(" (other {field} values in the map: {others})")
             };
-            format!("`{selector}`{others}, or `{repository}` alone if that finds nothing")
+            format!(": `{selector}`{others}")
         })
     });
+    let keep = if keep {
+        ", and keep your other conditions"
+    } else {
+        ""
+    };
+    let selector = narrowed
+        .or_else(|| {
+            repository
+                .filter(|repository| accepted(repository))
+                .map(|repository| format!(": `{repository}`{keep}"))
+        })
+        .unwrap_or_default();
+    // A check that requires observed fields wants the field that tells record kinds apart as well.
+    let types_now = ["", ", #event.dataset", ", #event.module"]
+        .iter()
+        .filter_map(|kind| {
+            Some(format!(
+                "{} | groupBy([#type{kind}], limit=max)",
+                repository?
+            ))
+        })
+        .find(|query| accepted(query))
+        .map(|query| format!(" `{query}` shows which types the repository holds now."))
+        .unwrap_or_default();
     format!(
-        " Types in the map for #repo={repo} and when it last observed each: {types}.{elsewhere} Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: {}. To add the new type to the map, scout again and then run discovery for the new source.",
-        narrowed.unwrap_or_else(|| format!("`{repository}`"))
+        " Types in the map for #repo={repo} and when it last observed each: {types}.{elsewhere} Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it{selector}.{types_now} To add the new type to the map, scout again and then run discovery for the new source."
     )
+}
+
+/// `field=value` as query text that means exactly this value.
+fn exact(field: &str, value: &str) -> Option<String> {
+    if environment::plain_event_name(value) {
+        return Some(format!("{field}={value}"));
+    }
+    match language::plan::equality(field, &Scalar::Text(value.into())) {
+        Ok(Filter::Compare { value, .. }) => Some(format!("{field}={}", value.render())),
+        _ => None,
+    }
 }
 
 const UNDATED: &str = "no dated observation";
@@ -5787,30 +5872,49 @@ fn provenance_time_key(
     (window_end.or(retrieved), retrieved)
 }
 
-/// The end of the window in which the map last saw events of `source`, or without a window the
-/// newest retrieval of an observation. A parser declaration or a zero measurement is neither.
-fn last_observed(pack: &Pack, source: &environment::LegacySource) -> Option<time::OffsetDateTime> {
+/// Observations of the deployment by provenance id. Parser declarations are not among them.
+type Observations<'a> = HashMap<&'a str, &'a serde_json::Value>;
+
+/// When the map last observed events of `source`: the newest window end of the source and of its
+/// linked observations, or without any window their newest retrieval.
+fn last_observed(
+    source: &environment::LegacySource,
+    observations: &Observations<'_>,
+) -> Option<time::OffsetDateTime> {
     let evidence = source.evidence.as_ref();
-    if evidence.and_then(|e| e.observed) == Some(false) {
+    let observed = evidence.and_then(|e| e.observed);
+    if observed == Some(false) || source.inventory_status == "declared-only" {
         return None;
     }
-    evidence
-        .and_then(|e| e.observation_window.as_deref())
-        .and_then(parse_window)
+    let linked: Vec<_> = source
+        .provenance_ids
+        .iter()
+        .filter_map(|id| observations.get(id.as_str()))
+        .collect();
+    let answered: Vec<_> = linked
+        .iter()
+        .filter(|proof| {
+            matches!(
+                proof["coverage_status"].as_str(),
+                Some("complete" | "observed-only" | "reconciled" | "partial" | "stale")
+            )
+        })
+        .collect();
+    // A search without a complete answer still dates events that the source says it saw.
+    let own = evidence
+        .filter(|_| !answered.is_empty() || observed == Some(true) && !linked.is_empty())
+        .and_then(|e| e.observation_window.as_deref());
+    answered
+        .iter()
+        .filter_map(|proof| proof["observation_window"].as_str())
+        .chain(own)
+        .filter_map(parse_window)
         .map(|(_, end)| end)
+        .max()
         .or_else(|| {
-            pack.data
-                .provenance
+            answered
                 .iter()
-                .filter(|proof| {
-                    is_deployment_provenance(proof)
-                        && matches!(
-                            proof["coverage_status"].as_str(),
-                            Some("complete" | "observed-only" | "reconciled" | "partial" | "stale")
-                        )
-                        && source.provenance_ids.iter().any(|id| proof["id"] == *id)
-                })
-                .filter_map(|proof| provenance_time_key(proof).0)
+                .filter_map(|proof| parse_time_or_date(proof["retrieved_at"].as_str()?))
                 .max()
         })
 }

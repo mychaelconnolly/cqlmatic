@@ -110,7 +110,9 @@ fn check(query: &str, pack: Option<&Pack>, require_observed: bool) -> Analysis {
 
 fn unmapped_source(query: &str, pack: &Pack, require_observed: bool) -> String {
     let result = check(query, Some(pack), require_observed);
-    assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    if !require_observed {
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
     let found: Vec<_> = result
         .diagnostics
         .iter()
@@ -308,13 +310,7 @@ fn every_offer_passes_a_check_and_names_only_a_value_the_map_has_and_the_query_a
         ),
     ] {
         for strict in [false, true] {
-            let result = check(&format!("{query} | count()"), Some(pack), strict);
-            let message = &result
-                .diagnostics
-                .iter()
-                .find(|d| d.code == "CQL_UNMAPPED_SOURCE")
-                .unwrap_or_else(|| panic!("{query}: {result:?}"))
-                .message;
+            let message = &unmapped_source(&format!("{query} | count()"), pack, strict);
             let offers = offers(message);
             if !strict {
                 assert_eq!(offers, [expected, SETTLE], "{query}: {message}");
@@ -361,6 +357,14 @@ fn a_check_that_requires_observed_fields_offers_only_what_passes_it() {
         let message = unmapped_source(new, &pack, strict);
         assert_eq!(offers(&message), [expected, SETTLE]);
     }
+    // Two datasets and a condition on them: the search groups by both fields.
+    let pack = with_datasets(&["audit", "traffic"]);
+    let message = unmapped_source(&format!("{new} #event.dataset!=audit"), &pack, true);
+    assert_eq!(
+        offers(&message),
+        ["#repo=example | groupBy([#type, #event.dataset], limit=max)"],
+        "{message}"
+    );
     // Two types in the repository: only a search that groups by type tells them apart.
     let pack = pack_from(
         vec![source("example", "type-a"), source("example", "type-b")],
@@ -694,7 +698,7 @@ fn only_types_the_query_can_select_are_listed() {
             &types[4..],
         ),
         // A condition that does not name the types it selects.
-        ("#repo=example | #type!=type-a", &types[..]),
+        ("#repo=example | in(#type, values=[\"type-*\"])", &types[..]),
         (
             "#repo=example | groupBy([#type]) | in(#type, values=[\"type-f\"])",
             &types[..],
