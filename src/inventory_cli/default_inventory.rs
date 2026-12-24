@@ -59,6 +59,15 @@ impl Selected {
         ))
     }
 
+    /// Refuses a chosen inventory that does not exist. Installed hooks would use a new one there at
+    /// once, with an empty map or for another tenant.
+    pub(super) fn require(&self) -> Result<(), Diagnostic> {
+        match &self.replaces {
+            Some(location) if is_gone(&self.path) => Err(self.missing(location)),
+            _ => Ok(()),
+        }
+    }
+
     /// Adds the chosen file and the way back to a failure to read it.
     pub(crate) fn explain(&self, mut error: Diagnostic) -> Diagnostic {
         if let Some(location) = &self.replaces {
@@ -156,13 +165,8 @@ pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
             named,
         },
     };
-    // Also when a command names the chosen file itself: installed hooks would use a new inventory
-    // there at once, with an empty map or for another tenant.
-    if let Some(location) = &selected.replaces
-        && is_gone(&selected.path)
-    {
-        return Err(selected.missing(location));
-    }
+    // Also when a command names the chosen file itself.
+    selected.require()?;
     Ok(selected)
 }
 

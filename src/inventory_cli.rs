@@ -2960,6 +2960,8 @@ fn act(
             default_inventory::restore_default(&selected.named, include_quiet_census)
         }
         action => {
+            // A menu can stay open while the chosen file goes away.
+            selected.require()?;
             let (mut report, extra, state) = apply_request_options(
                 &selected.path,
                 action,
