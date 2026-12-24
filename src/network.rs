@@ -306,6 +306,7 @@ pub struct FalconClient {
     token: Option<(String, Instant)>,
     last_start_phase: Option<DispatchPhase>,
     last_http_status: Option<u16>,
+    last_response_interrupted: bool,
     last_oauth_retry_after: Option<Duration>,
     audit_correlation: bool,
     next_audit_key: Option<String>,
@@ -399,17 +400,16 @@ fn http_status_error(method: &Method, status: reqwest::StatusCode, detail: &str)
         format!("API returned HTTP {}. {}", status.as_u16(), detail),
     )
 }
-#[derive(Clone, Copy)]
-enum ResponseKind {
+enum ResponseKind<'a> {
     Start,
-    SavedPoll,
+    Get(&'a mut bool),
     Other,
 }
 
 fn response_body<T: DeserializeOwned>(
     mut body: impl Read,
     content_length: Option<u64>,
-    kind: ResponseKind,
+    mut kind: ResponseKind<'_>,
 ) -> Result<T, Diagnostic> {
     let parsed = (|| {
         if content_length.is_some_and(|n| n > MAX_RESPONSE) {
@@ -423,12 +423,10 @@ fn response_body<T: DeserializeOwned>(
             .take(MAX_RESPONSE + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| {
-                let code = if matches!(kind, ResponseKind::SavedPoll) {
-                    "HTTP_TRANSPORT"
-                } else {
-                    "HTTP_RESPONSE"
-                };
-                Diagnostic::error(code, "Cannot read the complete HTTP response.")
+                if let ResponseKind::Get(interrupted) = &mut kind {
+                    **interrupted = true;
+                }
+                Diagnostic::error("HTTP_RESPONSE", "Cannot read the complete HTTP response.")
             })?;
         if bytes.len() as u64 > MAX_RESPONSE {
             return Err(Diagnostic::error(
@@ -475,6 +473,7 @@ impl FalconClient {
             token: None,
             last_start_phase: None,
             last_http_status: None,
+            last_response_interrupted: false,
             last_oauth_retry_after: None,
             audit_correlation: true,
             next_audit_key: None,
@@ -498,6 +497,7 @@ impl FalconClient {
             token: None,
             last_start_phase: None,
             last_http_status: None,
+            last_response_interrupted: false,
             last_oauth_retry_after: None,
             audit_correlation: true,
             next_audit_key: None,
@@ -596,6 +596,7 @@ impl FalconClient {
         retry_get: bool,
     ) -> Result<T, Diagnostic> {
         self.last_http_status = None;
+        self.last_response_interrupted = false;
         self.last_oauth_retry_after = None;
         let mut retry = 0;
         let mut reauthenticated = false;
@@ -649,10 +650,7 @@ impl FalconClient {
                 Ok(response) => {
                     let status = response.status();
                     self.last_http_status = Some(status.as_u16());
-                    if status.as_u16() == 401
-                        && !reauthenticated
-                        && (method != Method::GET || retry_get)
-                    {
+                    if status.as_u16() == 401 && !reauthenticated {
                         self.token = None;
                         reauthenticated = true;
                         continue;
@@ -745,8 +743,8 @@ impl FalconClient {
                     let content_length = response.content_length();
                     let kind = if method == Method::POST {
                         ResponseKind::Start
-                    } else if method == Method::GET && !retry_get {
-                        ResponseKind::SavedPoll
+                    } else if method == Method::GET {
+                        ResponseKind::Get(&mut self.last_response_interrupted)
                     } else {
                         ResponseKind::Other
                     };
@@ -838,14 +836,6 @@ pub trait SearchBackend {
         deadline: Instant,
     ) -> Result<String, Diagnostic>;
     fn poll(&mut self, view: &str, job: &str, deadline: Instant) -> Result<Value, Diagnostic>;
-    fn poll_saved_search(
-        &mut self,
-        view: &str,
-        job: &str,
-        deadline: Instant,
-    ) -> Result<Value, Diagnostic> {
-        self.poll(view, job, deadline)
-    }
     fn stop(&mut self, view: &str, job: &str, deadline: Instant) -> Result<(), Diagnostic>;
     fn try_stop(&mut self, view: &str, job: &str, deadline: Instant) -> Result<(), CleanupFailure> {
         self.stop(view, job, deadline).map_err(CleanupFailure::from)
@@ -1038,15 +1028,12 @@ impl SearchBackend for FalconClient {
         }
     }
     fn poll(&mut self, view: &str, job: &str, deadline: Instant) -> Result<Value, Diagnostic> {
-        self.poll_search(view, job, deadline, true)
-    }
-    fn poll_saved_search(
-        &mut self,
-        view: &str,
-        job: &str,
-        deadline: Instant,
-    ) -> Result<Value, Diagnostic> {
-        self.poll_search(view, job, deadline, false)
+        let url = self.endpoint(&["humio", "api", "v1", "repositories", view, "queryjobs", job]);
+        let mut snapshot = self.request(Method::GET, url, None, deadline, true)?;
+        if let Some(key) = &self.active_audit_key {
+            redact_audit_snapshot(&mut snapshot, key);
+        }
+        Ok(snapshot)
     }
     fn stop(&mut self, view: &str, job: &str, deadline: Instant) -> Result<(), Diagnostic> {
         self.try_stop(view, job, deadline)
@@ -1079,25 +1066,9 @@ impl SearchBackend for FalconClient {
                     self.last_http_status,
                     Some(401 | 403 | 404 | 429 | 500..=599)
                 ),
+                "HTTP_RESPONSE" => self.last_response_interrupted,
                 _ => false,
             }
-    }
-}
-
-impl FalconClient {
-    fn poll_search(
-        &mut self,
-        view: &str,
-        job: &str,
-        deadline: Instant,
-        retry_get: bool,
-    ) -> Result<Value, Diagnostic> {
-        let url = self.endpoint(&["humio", "api", "v1", "repositories", view, "queryjobs", job]);
-        let mut snapshot = self.request(Method::GET, url, None, deadline, retry_get)?;
-        if let Some(key) = &self.active_audit_key {
-            redact_audit_snapshot(&mut snapshot, key);
-        }
-        Ok(snapshot)
     }
 }
 
@@ -1889,12 +1860,14 @@ mod tests {
             .code,
             "HTTP_RESPONSE_LIMIT"
         );
+        let mut interrupted = false;
         assert_eq!(
-            response_body::<Value>(TruncatedBody, None, ResponseKind::SavedPoll)
+            response_body::<Value>(TruncatedBody, None, ResponseKind::Get(&mut interrupted))
                 .unwrap_err()
                 .code,
-            "HTTP_TRANSPORT"
+            "HTTP_RESPONSE"
         );
+        assert!(interrupted);
     }
 
     #[test]
@@ -2209,15 +2182,8 @@ mod tests {
     }
 
     #[test]
-    fn saved_poll_statuses_are_classified_without_automatic_repeats() {
-        for (status, retryable) in [
-            (400, false),
-            (401, true),
-            (403, true),
-            (404, true),
-            (429, true),
-            (503, true),
-        ] {
+    fn terminal_poll_statuses_keep_their_classification() {
+        for (status, retryable) in [(400, false), (403, true), (404, true)] {
             let (base, paths, server) = run_loopback_mock(vec![MockReply::Json(status, json!({}))]);
             let mut client =
                 FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
@@ -2226,7 +2192,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(3600),
             ));
             let failure = client
-                .poll_saved_search(
+                .poll(
                     "search-all",
                     "example-job",
                     Instant::now() + Duration::from_secs(2),
@@ -2241,6 +2207,114 @@ mod tests {
             server.join().unwrap();
             assert_eq!(paths.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn saved_polls_retry_transient_errors_before_the_run_pauses() {
+        let done = json!({"done":true,"cancelled":false,"metaData":{},"events":[]});
+        let client = |base| {
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(4));
+            client.token = Some((
+                "synthetic-token".into(),
+                Instant::now() + Duration::from_secs(3600),
+            ));
+            client
+        };
+        let poll = |client: &mut FalconClient| {
+            client.poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(4),
+            )
+        };
+        for status in [429, 503] {
+            let (base, paths, server) = run_loopback_mock(vec![
+                MockReply::Json(status, json!({})),
+                MockReply::Json(200, done.clone()),
+            ]);
+            assert_eq!(poll(&mut client(base)).unwrap(), done, "{status}");
+            server.join().unwrap();
+            assert_eq!(paths.lock().unwrap().len(), 2);
+
+            let (base, paths, server) =
+                run_loopback_mock((0..3).map(|_| MockReply::Json(status, json!({}))).collect());
+            let mut client = client(base);
+            let failure = poll(&mut client).unwrap_err();
+            assert_eq!(failure.code, "HTTP_STATUS");
+            assert!(client.search_failure_can_pass(&failure), "{status}");
+            assert_eq!(paths.lock().unwrap().len(), 3, "{status}");
+            server.join().unwrap();
+        }
+
+        for (status, response, succeeded) in [(200, done.clone(), true), (401, json!({}), false)] {
+            let (base, paths, server) = run_loopback_mock(vec![
+                MockReply::Json(401, json!({})),
+                MockReply::Json(
+                    200,
+                    json!({"access_token":"renewed-token","expires_in":3600}),
+                ),
+                MockReply::Json(status, response),
+            ]);
+            let mut client = client(base);
+            let result = poll(&mut client);
+            if succeeded {
+                assert_eq!(result.unwrap(), done);
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.code, "HTTP_STATUS");
+                assert!(client.search_failure_can_pass(&failure));
+            }
+            let paths = paths.lock().unwrap();
+            assert_eq!(paths.len(), 3);
+            assert_eq!(paths[1], "POST /oauth2/token HTTP/1.1");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn native_poll_recovers_if_the_connection_is_refused_once() {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let base = Url::parse(&format!("http://{address}/")).unwrap();
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(4));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(125));
+            let listener = TcpListener::bind(address).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0; 4096];
+            assert!(stream.read(&mut buffer).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let start = Instant::now();
+        assert_eq!(
+            client
+                .poll("search-all", "example-job", start + Duration::from_secs(4))
+                .unwrap(),
+            json!({})
+        );
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        server.join().unwrap();
+
+        let start = Instant::now();
+        let failure = client
+            .poll("search-all", "example-job", start + Duration::from_secs(4))
+            .unwrap_err();
+        assert_eq!(failure.code, "HTTP_TRANSPORT");
+        assert!(client.search_failure_can_pass(&failure));
+        assert!(start.elapsed() >= Duration::from_millis(750));
     }
     struct Fake {
         snapshots: std::collections::VecDeque<Value>,

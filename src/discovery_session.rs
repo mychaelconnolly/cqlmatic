@@ -2702,11 +2702,11 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         }
         self.replay = None;
         let session = self.state.session.as_mut().expect("session checked");
-        if session
+        let opened = session
             .periods
             .last()
-            .is_none_or(|period| period.end.is_some())
-        {
+            .is_none_or(|period| period.end.is_some());
+        if opened {
             session.open_clock(discovery::timestamp())?;
         }
         let attempts = self
@@ -2734,6 +2734,14 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 self.write_failure = Some(diagnostic.clone());
             }
             reserved.truncate(attempts);
+            if opened {
+                self.state
+                    .session
+                    .as_mut()
+                    .expect("session checked")
+                    .periods
+                    .pop();
+            }
             return Err(diagnostic);
         }
         self.reserved_attempt = Some(attempts);
@@ -2835,7 +2843,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 json!({"done":true,"cancelled":false,"events":capture.receipt.events,"metaData":capture.receipt.metadata.clone().unwrap_or_else(||json!({}))}),
             );
         }
-        let result = self.backend.poll_saved_search(view, job, deadline);
+        let result = self.backend.poll(view, job, deadline);
         self.transient_failure = result
             .as_ref()
             .is_err_and(|diagnostic| self.backend.search_failure_can_pass(diagnostic));

@@ -3560,12 +3560,18 @@ mod recovery_tests {
             failed_stops: 0,
             clock: None,
         };
-        storage::inject_snapshot_write_failure(&run.state, 1);
-        let paused = run_native(&run.state, &mut backend).unwrap();
-        assert_eq!(paused.status, "paused");
-        assert_eq!(paused.cost.searches.used, 0);
-        assert!(backend.starts.is_empty());
-        resume(&run.state).unwrap();
+        for _ in 0..3 {
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(paused.status, "paused");
+            assert_eq!(paused.cost.searches.used, 0);
+            assert!(backend.starts.is_empty());
+            let saved: Value =
+                serde_json::from_slice(&storage::read_bytes(&run.state, MAX_PACK_BYTES).unwrap())
+                    .unwrap();
+            assert_eq!(saved["session"]["periods"].as_array().unwrap().len(), 1);
+            resume(&run.state).unwrap();
+        }
         backend.fault_at = "provider-error";
         let failed = run_native(&run.state, &mut backend).unwrap();
         assert_eq!(failed.status, "failed");
