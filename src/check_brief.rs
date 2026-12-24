@@ -4,6 +4,7 @@
 //! and grounding requirements while omitting tenant identifiers, lifting invariant inventory
 //! context once, and sharing bounded record-kind summaries across diagnostics and grounding.
 
+use crate::inventory_cli::default_inventory;
 use cqlmatic::contracts::{Analysis, Diagnostic, Severity};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -214,7 +215,7 @@ fn render_diagnostic(d: &Diagnostic) -> Value {
     let message = if d.code == "CQL_TARGET_REQUIREMENT" && d.severity == Severity::Info {
         format_version_requirement(&d.message).unwrap_or_else(|| d.message.clone())
     } else {
-        d.message.clone()
+        default_inventory::brief_message(d).unwrap_or_else(|| d.message.clone())
     };
     let mut obj = Map::new();
     obj.insert("code".into(), json!(&d.code));

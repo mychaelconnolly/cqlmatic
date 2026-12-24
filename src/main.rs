@@ -18,6 +18,7 @@ use cqlmatic::{
     inventory::{self, DiscoveryMode, InventoryHint, InventoryState, UnverifiedFieldLead},
     mcp, network, sha256_hex, storage, value_shapes,
 };
+use inventory_cli::default_inventory::Selected;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -636,7 +637,7 @@ fn pack(common: &Common) -> Result<Option<Pack>, Diagnostic> {
 }
 
 struct SavedInventory {
-    path: PathBuf,
+    selected: Selected,
     state: InventoryState,
     active_pack: Option<Pack>,
 }
@@ -650,46 +651,61 @@ impl SavedInventory {
     }
 }
 
-fn select_inventory(
-    selected_path: Option<&Path>,
-    context: &mut Context,
-    pack: Option<&Pack>,
-) -> Result<(Option<SavedInventory>, bool), Diagnostic> {
-    let path = if let Some(path) = selected_path {
+/// The inventory that grounds a request, if there is one.
+fn find_inventory(named: Option<&Path>) -> Result<Option<Selected>, Diagnostic> {
+    let path = if let Some(path) = named {
         std::path::absolute(path)
             .map_err(|_| input_error("Cannot resolve inventory state path."))?
     } else {
         // With no place to look for a default inventory, there is none.
         match inventory_cli::default_state_path() {
             Ok(path) => path,
-            Err(_) => return Ok((None, false)),
+            Err(_) => return Ok(None),
         }
     };
-    if !setup_cli::private_input_exists(&path)? {
-        return if selected_path.is_some() {
-            Err(input_error("Selected inventory state does not exist."))
-        } else {
-            Ok((None, false))
+    inventory_cli::default_inventory::follow(path).map(Some)
+}
+
+fn select_inventory(
+    named: Option<&Path>,
+    context: &mut Context,
+    pack: Option<&Pack>,
+) -> Result<(Option<SavedInventory>, bool), Diagnostic> {
+    match find_inventory(named)? {
+        Some(selected) => read_inventory(&selected, named.is_some(), context, pack),
+        None => Ok((None, false)),
+    }
+}
+
+/// `strict` says that the command names the inventory, so it must be there and usable.
+fn read_inventory(
+    selected: &Selected,
+    strict: bool,
+    context: &mut Context,
+    pack: Option<&Pack>,
+) -> Result<(Option<SavedInventory>, bool), Diagnostic> {
+    let path = selected.path.as_path();
+    if !setup_cli::private_input_exists(path).map_err(|error| selected.explain(error))? {
+        return match &selected.replaces {
+            Some(location) => Err(selected.missing(location)),
+            None if strict => Err(input_error("Selected inventory state does not exist.")),
+            None => Ok((None, false)),
         };
     }
     let (selection, active_pack) = inventory_cli::read_with_pack_reload(
-        &path,
+        path,
         |data| {
             let mut candidate_context = context.clone();
-            let (selection, applied) = prepare_inventory_selection(
-                &path,
-                data,
-                selected_path.is_some(),
-                &mut candidate_context,
-                pack,
-            )?;
+            let (selection, applied) =
+                prepare_inventory_selection(selected, data, strict, &mut candidate_context, pack)?;
             Ok((selection, applied, candidate_context))
         },
         |(selection, _, _)| match selection {
             Some(quick) => load_active_pack(&quick.state),
             None => Ok(None),
         },
-    )?;
+    )
+    .map_err(|error| selected.explain(error))?;
     let (mut quick, target_applied, candidate_context) = selection;
     if let Some(quick) = &mut quick {
         quick.active_pack = active_pack;
@@ -699,7 +715,7 @@ fn select_inventory(
 }
 
 fn prepare_inventory_selection(
-    path: &Path,
+    selected: &Selected,
     data: &[u8],
     strict: bool,
     context: &mut Context,
@@ -757,7 +773,7 @@ fn prepare_inventory_selection(
         return Ok((None, false));
     }
     let quick = SavedInventory {
-        path: path.to_path_buf(),
+        selected: selected.clone(),
         state,
         active_pack: None,
     };
@@ -765,9 +781,9 @@ fn prepare_inventory_selection(
     Ok((Some(quick), target_applied))
 }
 
-fn read_inventory_state(path: &Path) -> Result<InventoryState, Diagnostic> {
-    let data = storage::read_bytes(path, inventory::MAX_STATE_BYTES)?;
-    parse_inventory_state(&data)
+fn read_inventory_state(selected: &Selected) -> Result<InventoryState, Diagnostic> {
+    inventory_cli::read_consistent(&selected.path, parse_inventory_state)
+        .map_err(|error| selected.explain(error))
 }
 
 fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
@@ -825,10 +841,11 @@ fn load_bound_pack<T>(
 }
 
 /// The saved inventory and its active pack, from one consistent read.
-fn inventory_active_pack(selected: Option<PathBuf>) -> Result<(InventoryState, Pack), Diagnostic> {
-    let explicit = selected.is_some();
-    let path = inventory_cli::state_path(selected)?;
-    if !setup_cli::private_input_exists(&path)? {
+fn inventory_active_pack(named: Option<PathBuf>) -> Result<(InventoryState, Pack), Diagnostic> {
+    let explicit = named.is_some();
+    let selected = inventory_cli::selected_state(named)?;
+    let path = selected.path.as_path();
+    if !setup_cli::private_input_exists(path).map_err(|error| selected.explain(error))? {
         return Err(input_error(if explicit {
             "Selected inventory state does not exist."
         } else {
@@ -836,7 +853,8 @@ fn inventory_active_pack(selected: Option<PathBuf>) -> Result<(InventoryState, P
         }));
     }
     let (state, pack) =
-        inventory_cli::read_with_pack_reload(&path, parse_inventory_state, load_active_pack)?;
+        inventory_cli::read_with_pack_reload(path, parse_inventory_state, load_active_pack)
+            .map_err(|error| selected.explain(error))?;
     let pack = pack.ok_or_else(|| {
         input_error(
             "The inventory has no active pack yet. Run `cqlmatic status --json --summary` for the next inventory step, or pass a pack FILE.",
@@ -951,18 +969,18 @@ fn save_inventory_hints(
     leads: Vec<UnverifiedFieldLead>,
     mut hints: Vec<InventoryHint>,
 ) -> Result<(usize, usize), Diagnostic> {
-    let parent = quick
-        .path
+    let path = quick.selected.path.as_path();
+    let parent = path
         .parent()
         .ok_or_else(|| input_error("Quick inventory state needs a parent directory."))?;
     setup_cli::protect_directory(parent)?;
-    let writer = storage::Writer::acquire(&quick.path)?;
-    if !setup_cli::private_input_exists(&quick.path)? {
+    let writer = storage::Writer::acquire(path)?;
+    if !setup_cli::private_input_exists(path)? {
         return Err(input_error(
             "Quick inventory disappeared before leads could be saved.",
         ));
     }
-    let mut current = read_inventory_state(&quick.path)?;
+    let mut current = read_inventory_state(&quick.selected)?;
     if current.discovery_mode != quick.state.discovery_mode {
         return Err(input_error(
             "Quick inventory mode changed before leads could be saved.",
@@ -1150,7 +1168,7 @@ fn inventory_result(
 }
 
 fn inventory_notice(diagnostic: Diagnostic) -> Diagnostic {
-    if diagnostic.severity == Severity::Warning {
+    if diagnostic.severity == Severity::Warning || diagnostic.code == "INVENTORY_DEFAULT" {
         diagnostic
     } else {
         Diagnostic::error(
@@ -1210,8 +1228,14 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
     let base_context = request.context.clone();
     let query = request.query.clone();
     let explicit_view = base_context.environment.as_ref().map(|e| e.view.as_str());
+    // One lookup for the whole check, so a switch in the meantime cannot mix two inventories.
+    let found = find_inventory(common.inventory_state.as_deref());
     let mut capture_wait = capture_cli::feedback::wait_before_check(
-        common.inventory_state.as_deref(),
+        found
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|selected| selected.path.as_path()),
         &query,
         explicit_view,
     );
@@ -1222,14 +1246,21 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             query: query.clone(),
             context: base.clone(),
         };
-        let (quick, target_applied, notice) =
-            match select_inventory(common.inventory_state.as_deref(), &mut req.context, pack) {
-                Ok((quick, applied)) => (quick, applied, None),
-                Err(d) => (None, false, Some(inventory_notice(d))),
-            };
+        let read = match &found {
+            Ok(Some(selected)) => {
+                let strict = common.inventory_state.is_some();
+                read_inventory(selected, strict, &mut req.context, pack)
+            }
+            Ok(None) => Ok((None, false)),
+            Err(d) => Err(d.clone()),
+        };
+        let (quick, target_applied, notice) = match read {
+            Ok((quick, applied)) => (quick, applied, None),
+            Err(d) => (None, false, Some(inventory_notice(d))),
+        };
         let fingerprint = quick
             .as_ref()
-            .map(|quick| capture_cli::feedback::SnapshotFingerprint::capture(&quick.path));
+            .map(|quick| capture_cli::feedback::SnapshotFingerprint::capture(&quick.selected.path));
         let capability_now = discovery::timestamp();
         let capability_context = req.context.execution_context_id.clone();
         let evidence = quick.as_ref().map(|quick| {
@@ -1253,7 +1284,7 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             .map(|target| target.environment.view.as_str());
         if capture_cli::feedback::should_reload_before_hints(
             &mut capture_wait,
-            &loaded.path,
+            &loaded.selected.path,
             &query,
             view,
             fp,
@@ -1278,9 +1309,14 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
         save_hints.then(|| query.clone()),
     );
     if let Some(quick) = quick.as_ref() {
-        capture_cli::feedback::record_check_acceptance(&quick.path, &quick.state, &query, &result);
+        capture_cli::feedback::record_check_acceptance(
+            &quick.selected.path,
+            &quick.state,
+            &query,
+            &result,
+        );
         capture_cli::feedback::append_check_feedback(
-            &quick.path,
+            &quick.selected,
             &quick.state,
             &query,
             &capture_wait,
@@ -2322,7 +2358,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             let admit = |request: &discovery::DiscoverRequest| {
                 let inventory = inventory_state
                     .as_deref()
-                    .map(read_inventory_state)
+                    .map(|named| {
+                        let selected =
+                            inventory_cli::default_inventory::follow(named.to_path_buf())?;
+                        read_inventory_state(&selected)
+                    })
                     .transpose()?;
                 if let Some(target) = inventory.as_ref().and_then(|state| state.target.as_ref())
                     && environment::normalize_identity(target.environment.clone())?
@@ -3495,7 +3535,7 @@ mod tests {
             )
             .unwrap();
         let earlier = SavedInventory {
-            path: path.clone(),
+            selected: Selected::given(path.clone()),
             state: initial.clone(),
             active_pack: None,
         };
@@ -3539,7 +3579,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((added, notifications), (0, 2));
-        let saved = read_inventory_state(&path).unwrap();
+        let saved = read_inventory_state(&Selected::given(path.clone())).unwrap();
         assert_eq!(
             serde_json::to_value(&saved.refresh_attempts).unwrap(),
             serde_json::to_value(&imported.refresh_attempts).unwrap()

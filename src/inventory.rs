@@ -90,6 +90,8 @@ pub struct InventoryRequest {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InventoryAction {
     Init {},
+    MakeDefault {},
+    RestoreDefault {},
     Prune {
         dry_run: bool,
         #[serde(default, deserialize_with = "deserialize_keep_last")]
@@ -1618,9 +1620,21 @@ pub struct InventoryStatus {
     pub next_actions: Vec<String>,
     pub covered_queries_usable: bool,
     pub active_pack: Option<PackReference>,
+    /// Present only for an inventory that was chosen as the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_inventory: Option<DefaultInventory>,
     /// The retained discovery run that blocks another search, when the caller checked it.
     #[serde(skip)]
     pub(crate) retained_run_blocker: Option<RetainedRun>,
+}
+
+/// The state file chosen as the default inventory and the default location it stands in for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DefaultInventory {
+    pub state: String,
+    pub replaces: String,
 }
 
 /// What the progress words cover and what is still open, derived from the rest of the status.
@@ -2336,7 +2350,7 @@ impl QueryObservation {
 
 /// Compact opt-in status. Full reports retain their existing JSON contract.
 pub fn summary(status: &InventoryStatus) -> Value {
-    json!({
+    let mut summary = json!({
         "schema_version":status.schema_version,"summary":true,"blank_canvas":status.blank_canvas,
         "full_map_complete":status.full_map_complete,"selected_scope_complete":status.selected_scope_complete,
         "quick_scope_complete":status.quick_scope_complete,"discovery_mode":status.discovery_mode,"quick_depth":status.quick_depth,
@@ -2375,7 +2389,11 @@ pub fn summary(status: &InventoryStatus) -> Value {
             row
         }).collect::<Vec<_>>(),
         "active_pack":status.active_pack,"covered_queries_usable":status.covered_queries_usable,"next_actions":status.next_actions
-    })
+    });
+    if let Some(chosen) = &status.default_inventory {
+        summary["default_inventory"] = json!(chosen);
+    }
+    summary
 }
 
 /// Fixed vocabulary and opaque references only; no retained evidence becomes agent instructions.
@@ -5821,16 +5839,14 @@ impl InventoryState {
         *self = candidate;
         Ok(())
     }
+    /// The environment that this inventory was confirmed or scouted for, when it is another one.
+    pub fn other_environment(&self, environment: &EnvironmentId) -> Option<&EnvironmentId> {
+        let confirmed = self.target.iter().map(|target| &target.environment);
+        let scouted = self.scouting.iter().map(|scout| &scout.plan.environment);
+        confirmed.chain(scouted).find(|known| *known != environment)
+    }
     fn validate_scout_environment(&self, environment: &EnvironmentId) -> Result<(), Diagnostic> {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| &target.environment != environment)
-            || self
-                .scouting
-                .iter()
-                .any(|scout| &scout.plan.environment != environment)
-        {
+        if self.other_environment(environment).is_some() {
             return Err(fail("Start a new state for a different environment."));
         }
         Ok(())
@@ -7576,6 +7592,7 @@ fn assess_inner_indexed(
         next_actions: vec![],
         covered_queries_usable: true,
         active_pack: state.active_pack.clone(),
+        default_inventory: None,
         retained_run_blocker: None,
     };
     advise(state, &mut status, None);

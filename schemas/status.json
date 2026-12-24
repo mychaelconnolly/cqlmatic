@@ -262,6 +262,23 @@
         "scout_awaiting_capture"
       ]
     },
+    "DefaultInventory": {
+      "description": "The state file chosen as the default inventory and the default location it stands in for.",
+      "type": "object",
+      "properties": {
+        "replaces": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "replaces"
+      ]
+    },
     "Diagnostic": {
       "type": "object",
       "properties": {
@@ -841,6 +858,17 @@
         },
         "covered_queries_usable": {
           "type": "boolean"
+        },
+        "default_inventory": {
+          "description": "Present only for an inventory that was chosen as the default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DefaultInventory"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "discovery_mode": {
           "$ref": "#/$defs/DiscoveryMode"

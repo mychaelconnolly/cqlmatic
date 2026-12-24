@@ -1,7 +1,9 @@
 //! Inventory CLI I/O. The pure inventory module never reads files or credentials.
 pub(crate) mod connections;
+pub(crate) mod default_inventory;
 mod native;
 mod residual;
+use self::default_inventory::Selected;
 use clap::Args;
 use cqlmatic::{
     contracts::{Diagnostic, Scope, Severity},
@@ -186,6 +188,9 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
         .as_deref()
         .and_then(|prefix| diagnostic.message.strip_prefix(prefix))
         .unwrap_or(&diagnostic.message);
+    let message = message
+        .split_once(default_inventory::CHOSEN_NOTE)
+        .map_or(message, |(reason, _)| reason);
     let mut failure = if message == OUTPUT_FAILED
         && matches!(
             diagnostic.code.as_str(),
@@ -246,6 +251,7 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
 
 const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
+const INVENTORY_EXISTS: &str = "Inventory already exists; ";
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
@@ -287,10 +293,10 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         {
             "The discovery run index is out of range."
         }
-        (
-            "INVENTORY_INPUT",
-            "Inventory already exists; resume it or select a new --state path.",
-        ) => "Inventory already exists.",
+        ("INVENTORY_INPUT", msg) if msg.starts_with(INVENTORY_EXISTS) => {
+            "Inventory already exists."
+        }
+        ("INVENTORY_DEFAULT", _) => "The chosen default inventory cannot be used.",
         ("INVENTORY_INPUT", "Evidence input must differ from inventory state.") => {
             "The evidence and state must be separate files."
         }
@@ -648,7 +654,15 @@ fn local_data_dir() -> Result<PathBuf, Diagnostic> {
     }
 }
 
+/// The inventory to read or write: the named or the default one, or the one chosen in its place.
+pub(crate) fn selected_state(explicit: Option<PathBuf>) -> Result<Selected, Diagnostic> {
+    default_inventory::follow(state_location(explicit)?)
+}
 pub(crate) fn state_path(explicit: Option<PathBuf>) -> Result<PathBuf, Diagnostic> {
+    selected_state(explicit).map(|selected| selected.path)
+}
+/// The path as given, before a chosen default inventory is followed.
+pub(crate) fn state_location(explicit: Option<PathBuf>) -> Result<PathBuf, Diagnostic> {
     let path = explicit.map_or_else(default_state_path, Ok)?;
     let path =
         std::path::absolute(path).map_err(|_| fail("Cannot resolve inventory state path."))?;
@@ -1222,6 +1236,13 @@ fn promote_discovery(
 
 fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
     let mut out = io::stdout().lock();
+    if let Some(chosen) = &status.default_inventory {
+        let line = format!(
+            "Default inventory: {}, chosen in place of {}",
+            chosen.state, chosen.replaces
+        );
+        writeln!(out, "{}", crate::human(&line)).map_err(|_| fail(OUTPUT_FAILED))?;
+    }
     writeln!(
         out,
         "Inventory refresh: manual only{}; lookback: {}; pending work: {}{}",
@@ -1451,6 +1472,9 @@ fn status_brief(
     session_id: Option<&str>,
 ) -> Value {
     let mut brief = inventory::brief(report, session_id);
+    if report.default_inventory.is_some() {
+        brief["default_inventory"] = json!("chosen");
+    }
     if let Some((index, next_action)) = status_row_limit(state, path) {
         brief["discovery_row_limit"] = json!({
             "run_index":index,"code":"SEARCH_ROW_LIMIT","message":ROW_LIMIT_REASON,
@@ -1530,13 +1554,16 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
         ));
     }
     let session_id = request.as_ref().and_then(|r| r.session_id.clone());
-    let path = state_path(
+    let selected = selected_state(
         args.state
             .or_else(|| request.and_then(|r| r.state.map(PathBuf::from))),
     )?;
-    let (state, mut report) = read_status(&path, !args.brief)?;
+    let path = selected.path.as_path();
+    let (state, mut report) =
+        read_status(path, !args.brief).map_err(|error| selected.explain(error))?;
+    report.default_inventory = selected.report();
     if !args.brief {
-        note_status_row_limit(&state, &path, &mut report);
+        note_status_row_limit(&state, path, &mut report);
     }
     let guard_health = args
         .guard_events
@@ -1546,14 +1573,14 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
                 events_path,
                 args.guard_client,
                 args.guard_server.as_deref(),
-                Some(&path),
+                Some(&selected),
             )
         })
         .transpose()?;
-    let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
+    let capture_status = crate::capture_cli::feedback::read_status(&selected, &state);
     if args.json {
         if args.brief {
-            let mut brief = status_brief(&state, &path, &report, session_id.as_deref());
+            let mut brief = status_brief(&state, path, &report, session_id.as_deref());
             if let Some(capture) = crate::capture_cli::feedback::status_brief_json(&capture_status)
             {
                 brief["capture"] = capture;
@@ -1616,23 +1643,46 @@ fn interactive_result(result: Result<i32, Diagnostic>) -> Result<i32, Diagnostic
 }
 
 pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
-    let path = state_path(args.state)?;
+    let named = state_location(args.state.clone())?;
+    let request = args
+        .request
+        .as_deref()
+        .map(read_inventory_request)
+        .transpose()?;
+    // The way back must work when the chosen inventory or the choice itself cannot be read.
+    let selected = match &request {
+        Some(InventoryRequest {
+            action: InventoryAction::RestoreDefault {},
+            ..
+        }) => Selected::given(default_inventory::restorable(&named)?),
+        _ => default_inventory::follow(named)?,
+    };
+    run_on(&selected, request, args).map_err(|error| selected.explain_if_unreadable(error))
+}
+
+fn run_on(
+    selected: &Selected,
+    request: Option<InventoryRequest>,
+    args: InventoryArgs,
+) -> Result<i32, Diagnostic> {
+    let path = selected.path.as_path();
     if args.setup_key {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(fail("Run env inventory --setup-key in your own terminal."));
         }
-        return interactive_result(setup_parser_key(&path, &load(&path)?).map(|()| 0));
+        return interactive_result(setup_parser_key(path, &load(path)?).map(|()| 0));
     }
-    if args.request.is_none() && !args.next_probe {
-        let (state, mut report) = read_status(&path, !args.brief)?;
+    if request.is_none() && !args.next_probe {
+        let (state, mut report) = read_status(path, !args.brief)?;
+        report.default_inventory = selected.report();
         if !args.brief {
-            note_status_row_limit(&state, &path, &mut report);
+            note_status_row_limit(&state, path, &mut report);
         }
         if args.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            let capture_status = crate::capture_cli::feedback::read_status(&path, &state);
+            let capture_status = crate::capture_cli::feedback::read_status(selected, &state);
             if args.json {
                 if args.brief {
-                    let mut brief = status_brief(&state, &path, &report, None);
+                    let mut brief = status_brief(&state, path, &report, None);
                     if let Some(capture) =
                         crate::capture_cli::feedback::status_brief_json(&capture_status)
                     {
@@ -1661,7 +1711,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             }
             return Ok(0);
         }
-        return interactive_result(interactive(&path, state, report));
+        return interactive_result(interactive(selected, state, report));
     }
     let request = if args.next_probe {
         InventoryRequest {
@@ -1678,7 +1728,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             },
         }
     } else {
-        read_inventory_request(args.request.as_deref().expect("request checked"))?
+        request.expect("request checked")
     };
     if request.schema_version != 1 {
         return Err(fail("Unsupported inventory request version."));
@@ -1695,7 +1745,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             ));
         }
         output(&json!({"schema_version":1,"action":native::inspect(
-            &path, Path::new(proof_file), *offset, *limit
+            path, Path::new(proof_file), *offset, *limit
         )?}))?;
         return Ok(0);
     }
@@ -1714,11 +1764,11 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
                 "Use --json without --brief for the complete native request.",
             ));
         }
-        let (state, status, loaded) = read_status_packs(&path, false)?;
+        let (state, status, loaded) = read_status_packs(path, false)?;
         let history = CumulativePack::from_packs(&state, loaded)?;
         let active = history.current();
         let (mut follow_up, residual) = residual::prepare(
-            &path,
+            path,
             &state,
             &status,
             active,
@@ -1738,7 +1788,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             discovery::validate_request(request)?;
             let now = discovery::timestamp();
             discovery::admit(request, None, &now)?;
-            check_retained_searches_for_owner(&state, Some(&path), Some(request), None, &now)?;
+            check_retained_searches_for_owner(&state, Some(path), Some(request), None, &now)?;
             if state.refresh_blocked() || state.capability_blocked() {
                 return Err(fail(
                     "Resolve outstanding inventory searches before preparing discovery.",
@@ -1762,7 +1812,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     } = request.action
     {
         return parsers::inspect_lines(
-            &path,
+            path,
             &parser_id,
             &parser_sha256,
             source_id.as_deref(),
@@ -1775,7 +1825,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         );
     }
     if let InventoryAction::NextProbe { run_index, answer } = request.action {
-        let mut action = next_probe(&path, run_index, answer, args.brief)?;
+        let mut action = next_probe(path, run_index, answer, args.brief)?;
         if args.brief {
             action
                 .as_object_mut()
@@ -1802,12 +1852,11 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         _ => None,
     };
     let is_reconcile = matches!(request.action, InventoryAction::Reconcile { .. });
-    let (report, extra, state) =
-        apply_request_options(&path, request.action, WORK_EVIDENCE_BYTES, !args.brief)?;
+    let (report, extra, state) = act(selected, request.action, !args.brief)?;
     if args.json {
         if args.brief {
             let action = action_brief(&extra);
-            let mut status = status_brief(&state, &path, &report, session_id.as_deref());
+            let mut status = status_brief(&state, path, &report, session_id.as_deref());
             // A reconcile action carries the same next step, so the brief keeps one copy.
             if is_reconcile
                 && action.get("next_action").is_some()
@@ -2895,6 +2944,43 @@ fn apply_request(
     work_budget: u64,
 ) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
     apply_request_options(path, action, work_budget, true)
+}
+
+/// Applies one action to the inventory that the command found when it started.
+fn act(
+    selected: &Selected,
+    action: InventoryAction,
+    include_quiet_census: bool,
+) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
+    match action {
+        InventoryAction::MakeDefault {} => {
+            default_inventory::make_default(selected, include_quiet_census)
+        }
+        InventoryAction::RestoreDefault {} => {
+            default_inventory::restore_default(&selected.named, include_quiet_census)
+        }
+        action => {
+            // A menu can stay open while the chosen file goes away.
+            selected.require()?;
+            let (mut report, extra, state) = apply_request_options(
+                &selected.path,
+                action,
+                WORK_EVIDENCE_BYTES,
+                include_quiet_census,
+            )
+            .map_err(|error| match &selected.replaces {
+                Some(location) if error.message.starts_with(INVENTORY_EXISTS) => fail(&format!(
+                    "{INVENTORY_EXISTS}{} is chosen as the default in place of {}. Resume it, select a new --state path, or {} to use the inventory at the default location again.",
+                    selected.path.display(),
+                    location.display(),
+                    default_inventory::way_back(location)
+                )),
+                _ => error,
+            })?;
+            report.default_inventory = selected.report();
+            Ok((report, extra, state))
+        }
+    }
 }
 
 fn apply_request_options(
@@ -4256,9 +4342,12 @@ fn prune_projection(action: &Value) -> Value {
 }
 
 fn inventory_writer(path: &Path) -> Result<storage::Writer, Diagnostic> {
+    default_inventory::refuse_new_start(path)?;
     protect_state(path)?;
     let writer = storage::Writer::acquire(path)?;
     protect_state(path)?;
+    // Its lock file now tells whether another spelling of the path means the same file.
+    default_inventory::refuse_new_start(path)?;
     Ok(writer)
 }
 
@@ -6969,6 +7058,9 @@ fn apply(
 ) -> Result<Value, Diagnostic> {
     match action {
         InventoryAction::Prune { .. } => unreachable!("prune has its own writer path"),
+        InventoryAction::MakeDefault {} | InventoryAction::RestoreDefault {} => {
+            unreachable!("the choice of the default inventory has its own file and writer")
+        }
         InventoryAction::NextProbe { .. } => {
             Err(fail("Pass next-probe as a CLI inventory request."))
         }
@@ -7211,9 +7303,9 @@ fn apply(
         }
         InventoryAction::Init {} => {
             if path.exists() {
-                return Err(fail(
-                    "Inventory already exists; resume it or select a new --state path.",
-                ));
+                return Err(fail(&format!(
+                    "{INVENTORY_EXISTS}resume it or select a new --state path."
+                )));
             }
             Ok(json!({"initialized":true,"executes_searches":false}))
         }
@@ -8718,8 +8810,9 @@ fn parser_setup_guide() -> Result<(), Diagnostic> {
 }
 
 pub(crate) fn setup_default_parser_key() -> Result<(), Diagnostic> {
-    let path = state_path(None)?;
-    setup_parser_key(&path, &load(&path)?)
+    let selected = selected_state(None)?;
+    let state = load(&selected.path).map_err(|error| selected.explain(error))?;
+    setup_parser_key(&selected.path, &state)
 }
 
 fn setup_parser_key(path: &Path, state: &InventoryState) -> Result<(), Diagnostic> {
@@ -9838,10 +9931,11 @@ fn capability_action(state: &InventoryState) -> Result<Option<InventoryAction>, 
 }
 
 fn interactive(
-    path: &Path,
+    selected: &Selected,
     mut state: InventoryState,
     mut report: InventoryStatus,
 ) -> Result<i32, Diagnostic> {
+    let path = selected.path.as_path();
     let mut pending_reminder = report
         .refresh_reminder
         .as_ref()
@@ -9891,9 +9985,10 @@ fn interactive(
                 revision: w.revision,
             })
             .collect();
-        (report, _) = apply_and_store(
-            path,
+        (report, _, _) = act(
+            selected,
             InventoryAction::AcknowledgeInventoryWork { work, defer },
+            true,
         )?;
         state = load(path)?;
     }
@@ -10133,7 +10228,7 @@ fn interactive(
     if !matches!(action, InventoryAction::Prune { dry_run: true, .. }) {
         acknowledge_reminder(pending_reminder.take())?;
     }
-    let (report, extra) = apply_and_store(path, action)?;
+    let (report, extra, _) = act(selected, action, true)?;
     match choice {
         "later" => notice("Reminder delayed by 30 days.")?,
         "lookback" => notice("Refresh time range saved.")?,
