@@ -145,7 +145,7 @@ fn an_unmapped_type_dates_the_map_and_allows_for_a_parser_change() {
     let message = unmapped_source(query, &pack(), false);
     assert_eq!(
         message,
-        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after that looks exactly like this. If the parser changed, use a selector that does not name it: #repo=example. To add the new type to the map, scout again and then run discovery for the new source."
+        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: #repo=example. To add the new type to the map, scout again and then run discovery for the new source."
     );
     assert_eq!(message, unmapped_source(query, &pack(), true));
     assert_eq!(

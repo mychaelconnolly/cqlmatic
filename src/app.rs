@@ -3567,31 +3567,31 @@ fn transparent_kind_filter(filter: &Filter) -> bool {
     }
 }
 
-fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> bool {
+fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<String> {
     let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
     for step in semantic_steps.iter() {
         let step = step.as_ref();
         match step {
             Step::Filter(filter) => {
                 if !transparent_kind_filter(filter) {
-                    return false;
+                    return None;
                 }
-                if kind_filter_value(filter, field).is_some() {
-                    return true;
+                if let Some(value) = kind_filter_value(filter, field) {
+                    return Some(value);
                 }
             }
             Step::Call(call) => {
                 if !call_adds_no_fields(call) {
-                    return false;
+                    return None;
                 }
-                if positive_kind_call(call, field).is_some() {
-                    return true;
+                if let Some(value) = positive_kind_call(call, field) {
+                    return Some(value);
                 }
             }
             _ => break,
         }
     }
-    false
+    None
 }
 
 fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
@@ -3642,7 +3642,7 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
                 if !branches.is_empty()
                     && branches
                         .iter()
-                        .all(|branch| leading_kind_filter(branch, field)) =>
+                        .all(|branch| leading_kind_filter(branch, field).is_some()) =>
             {
                 return true;
             }
@@ -4088,7 +4088,8 @@ fn ground(
     let mut listing_cache = BTreeMap::<&str, SourceListing>::new();
     let mut dropped = BTreeSet::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
-    let mut unmapped_selections = BTreeSet::new();
+    let mut unmapped_selections = BTreeMap::<_, BTreeMap<String, String>>::new();
+    let mut selected_sources = BTreeMap::new();
     let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
     let mut tag_form_groups = BTreeMap::<TagFormSources<'_>, BTreeSet<String>>::new();
@@ -4161,9 +4162,25 @@ fn ground(
             continue;
         }
         let selected = select(&r).unwrap_or_else(|| {
-            unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
+            let kinds = unmapped_selections
+                .entry((r.scope.repo.clone(), r.scope.type_.clone()))
+                .or_default();
+            if SOURCE_KINDS.contains(&r.field.as_str())
+                && let Some(value) = leading_kind_filter(pipeline, &r.field)
+                && r.case_literals.contains(&value)
+            {
+                kinds.insert(r.field.clone(), value);
+            }
             Vec::new()
         });
+        if !r.uncertain_source && (r.scope.repo.is_some() || r.scope.type_.is_some()) {
+            selected_sources.extend(
+                selected
+                    .iter()
+                    .filter(|source| names_scope(source, &r.scope))
+                    .map(|source| (source.id.as_str(), *source)),
+            );
+        }
         if pack.is_some()
             && r.origin == Origin::Deployment
             && !r.uncertain_source
@@ -4694,8 +4711,24 @@ fn ground(
             Diagnostic::warning("CQL_UNEXPORTED_FIELD", message)
         })
         .collect::<Vec<_>>();
+    if let Some(p) = pack {
+        let mut dates = BTreeMap::<String, Option<time::OffsetDateTime>>::new();
+        for source in selected_sources.into_values() {
+            let date = dates.entry(labels([source])).or_default();
+            *date = last_observed(p, source).max(*date);
+        }
+        let mut dates: Vec<_> = dates.into_iter().collect();
+        dates.sort_by_key(|(_, date)| *date);
+        g.mapped_sources = dates
+            .into_iter()
+            .map(|(selector, date)| MappedSource {
+                selector,
+                last_observed: date.and_then(utc_text),
+            })
+            .collect();
+    }
     let mut unmapped = Vec::new();
-    for (repo, type_) in unmapped_selections {
+    for ((repo, type_), kinds) in unmapped_selections {
         let lacking: Vec<_> = [(repo.as_deref(), true), (type_.as_deref(), false)]
             .into_iter()
             .filter_map(|(value, is_repo)| {
@@ -4736,6 +4769,27 @@ fn ground(
                 )
             })
             .collect();
+        if let (Some(p), Some(repo), Some(type_)) = (pack, &repo, &type_)
+            && recorded(repo, true)
+        {
+            // Only a selector that a check of its own accepts on this map is worth offering.
+            let accepted = |selector: &str| {
+                language::parser::parse(selector).is_ok_and(|pipeline| {
+                    let checked = Some(prevalidated.unwrap_or_default());
+                    let (g, _, warnings) =
+                        ground(&pipeline, selector, context, pack, evidence, checked);
+                    g.missing.is_empty()
+                        && g.stale.is_empty()
+                        && !warnings.iter().any(is_unanswered_blocking)
+                })
+            };
+            let advice = unmapped_type_advice(p, &mapped, repo, type_, &kinds, accepted);
+            unmapped.push(Diagnostic::warning(
+                "CQL_UNMAPPED_SOURCE",
+                format!("{head}{views}{advice}"),
+            ));
+            continue;
+        }
         let kept = |is_repo: bool| !lacking.iter().any(|(_, lacks)| *lacks == is_repo);
         let sharing: Vec<_> = mapped
             .iter()
@@ -5005,6 +5059,126 @@ fn ground(
             format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
     }
     (g, dropped, warnings)
+}
+
+/// Fields that tell a repository's sources apart without naming the parser, the preferred one first.
+const SOURCE_KINDS: [&str; 2] = ["#event.dataset", "#event.module"];
+
+/// What to do about a `#type` that the map lacks for a repository it has. A misspelled type and a
+/// changed parser look the same, so the text serves both readers.
+fn unmapped_type_advice(
+    pack: &Pack,
+    mapped: &[&environment::LegacySource],
+    repo: &str,
+    type_: &str,
+    queried_kinds: &BTreeMap<String, String>,
+    accepted: impl Fn(&str) -> bool,
+) -> String {
+    let literal = |value: &str| {
+        if environment::plain_event_name(value) {
+            value.to_owned()
+        } else {
+            quote(value)
+        }
+    };
+    let mut types = BTreeMap::<&str, Option<time::OffsetDateTime>>::new();
+    let mut known_kinds = BTreeMap::<&str, BTreeSet<&String>>::new();
+    let mut elsewhere = BTreeSet::new();
+    for source in mapped {
+        let Some(selectors) = &source.selectors else {
+            continue;
+        };
+        if selector(selectors, true) != Some(repo) {
+            if selector(selectors, false) == Some(type_) {
+                elsewhere.insert(selector_text(selector(selectors, true), None));
+            }
+            continue;
+        }
+        if let Some(name) = selector(selectors, false) {
+            let date = types.entry(name).or_default();
+            *date = last_observed(pack, source).max(*date);
+        }
+        if let Some(relationship) = &source.relationship {
+            known_kinds
+                .entry("#event.dataset")
+                .or_default()
+                .extend(&relationship.datasets);
+            for kind in &relationship.record_kinds {
+                known_kinds
+                    .entry(&kind.field)
+                    .or_default()
+                    .extend(&kind.values);
+            }
+        }
+    }
+    let mut types: Vec<_> = types.into_iter().collect();
+    types.sort_by_key(|(name, _)| {
+        let same = name.chars().zip(type_.chars());
+        std::cmp::Reverse(same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count())
+    });
+    let types = first_items(
+        types.into_iter().map(|(name, date)| {
+            let date = date.and_then(utc_text);
+            format!("{name} ({})", date.as_deref().unwrap_or(UNDATED))
+        }),
+        10,
+    );
+    let elsewhere = if elsewhere.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The map has #type={type_} for: {}.",
+            first_items(elsewhere.into_iter(), 5)
+        )
+    };
+    let repository = format!("#repo={}", literal(repo));
+    let narrowed = SOURCE_KINDS.iter().find_map(|field| {
+        let mut known = known_kinds.remove(field).unwrap_or_default();
+        let value = match queried_kinds.get(*field) {
+            Some(value) => {
+                known.clear();
+                value
+            }
+            None => known.pop_first()?,
+        };
+        let selector = format!("{repository} {field}={}", literal(value));
+        accepted(&selector).then(|| {
+            let others = if known.is_empty() {
+                String::new()
+            } else {
+                let others = first_items(known.into_iter().cloned(), 5);
+                format!(" (other {field} values in the map: {others})")
+            };
+            format!("{selector}{others}, or {repository} alone if that finds nothing")
+        })
+    });
+    format!(
+        " Types in the map for #repo={repo} and when it last observed each: {types}.{elsewhere} Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: {}. To add the new type to the map, scout again and then run discovery for the new source.",
+        narrowed.unwrap_or(repository)
+    )
+}
+
+const UNDATED: &str = "no dated observation";
+
+/// The mapped sources behind a check and when the map last observed each, as one short line.
+pub fn map_last_observed(grounding: &Grounding) -> Option<String> {
+    let sources = grounding.mapped_sources.iter().map(|source| {
+        let selector = &source.selector;
+        match &source.last_observed {
+            Some(date) => format!("{selector} at {date}"),
+            None => format!("{selector} ({UNDATED})"),
+        }
+    });
+    (sources.len() > 0).then(|| first_items(sources, 5))
+}
+
+fn first_items(items: impl ExactSizeIterator<Item = String>, most: usize) -> String {
+    let more = items.len().saturating_sub(most);
+    let mut shown: Vec<_> = items.take(most).collect();
+    if more > 0 {
+        shown.push(format!("{more} more"));
+    }
+    shown.join("; ")
 }
 
 fn listed(field: &environment::LegacyField) -> bool {
@@ -5614,6 +5788,40 @@ fn provenance_time_key(
         .map(|(_, end)| end);
     let retrieved = proof["retrieved_at"].as_str().and_then(parse_time_or_date);
     (window_end.or(retrieved), retrieved)
+}
+
+/// The end of the window in which the map last saw events of `source`, or without a window the
+/// newest retrieval of an observation. A parser declaration or a zero measurement is neither.
+fn last_observed(pack: &Pack, source: &environment::LegacySource) -> Option<time::OffsetDateTime> {
+    let evidence = source.evidence.as_ref();
+    if evidence.and_then(|e| e.observed) == Some(false) {
+        return None;
+    }
+    evidence
+        .and_then(|e| e.observation_window.as_deref())
+        .and_then(parse_window)
+        .map(|(_, end)| end)
+        .or_else(|| {
+            pack.data
+                .provenance
+                .iter()
+                .filter(|proof| {
+                    is_deployment_provenance(proof)
+                        && matches!(
+                            proof["coverage_status"].as_str(),
+                            Some("complete" | "observed-only" | "reconciled" | "partial" | "stale")
+                        )
+                        && source.provenance_ids.iter().any(|id| proof["id"] == *id)
+                })
+                .filter_map(|proof| provenance_time_key(proof).0)
+                .max()
+        })
+}
+
+fn utc_text(date: time::OffsetDateTime) -> Option<String> {
+    date.checked_to_offset(time::UtcOffset::UTC)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 fn source_listing(
