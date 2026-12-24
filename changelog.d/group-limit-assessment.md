@@ -1,3 +1,3 @@
-- `assess` uses the returned rows to check `groupBy` limits when later stages preserve the groups. Below 20,000 countable groups, `limit=max` now gives an informational note. Use a list such as `function=[max(x)]` if the sub-aggregation can omit a group. A numeric or default grouping cap can pass after a sort if the returned rows are below both limits.
+- `assess` uses returned rows to check grouping and row limits when later stages preserve the relevant rows and keys. This covers default limits before a final projection or sort. A finding names a later stage that may hide the rows. Use a list such as `function=[max(x)]` if the sub-aggregation can omit a group.
 - `sort`, `head`, `tail`, and `table` with `limit=max` also give an informational note below 200 rows when later stages preserve the rows.
-- Countable `collect` lists below the default 2,000-value limit no longer make assessment inconclusive.
+- Countable `collect` lists below the default 2,000-value limit can pass when later stages preserve all rows. Large collected outputs and an uncountable timestamp list remain inconclusive.
