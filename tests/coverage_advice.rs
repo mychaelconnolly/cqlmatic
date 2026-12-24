@@ -8,8 +8,8 @@ use cqlmatic::{
     environment::{self, Pack, PackData},
     inventory::{
         DiscoveryMode, DiscoveryRun, InventoryState, PackReference, ParserBinding,
-        ParserDeclarations, ParserSnapshot, PendingInventoryWork, QueryObservation,
-        QueryResultAssertion, QuickDepth, RawSnapshot, TargetScope, WorkResolution,
+        ParserDeclarations, ParserPage, ParserSnapshot, PendingInventoryWork, QueryObservation,
+        QueryResultAssertion, QuickDepth, RawSnapshot, TargetScope, WorkResolution, parse_parser,
     },
     storage::Writer,
 };
@@ -1135,51 +1135,174 @@ fn tag_form_advice_does_not_treat_zero_measurement_as_a_known_form() {
     }
 }
 
+/// An inventory whose one source is bound to a parser with this script and these tags.
+fn inventory_with_parser(temp: &Temp, pack: &Pack, script: &str, tags: &[&str]) -> InventoryState {
+    let saved = |response: Value| {
+        RawSnapshot::new(response.to_string().as_bytes(), "2026-01-02T00:00:00Z").unwrap()
+    };
+    let page = ParserPage {
+        offset: 0,
+        limit: 100,
+        snapshot: saved(json!({"resources":["example-parser"],
+            "meta":{"pagination":{"offset":0,"total":1}}})),
+    };
+    let detail = saved(
+        json!({"resources":[{"id":"example-parser","name":"example-parser",
+        "script":script,"fields_to_tag":tags}]}),
+    );
+    let parser_sha256 = detail.sha256.clone();
+    let parser = parse_parser("example-parser", detail).unwrap();
+    let mut state = base_inventory(vec![alpha_scope()], pack, &temp.pack_path("pack.json"));
+    state
+        .import_parser_inventory(vec![page], vec![parser])
+        .unwrap();
+    state
+        .sources
+        .iter_mut()
+        .find(|s| s.id == alpha_id())
+        .unwrap()
+        .binding = Some(ParserBinding::Parser {
+        parser_id: "example-parser".into(),
+        parser_sha256,
+        reviewed_at: "2026-01-02T00:05:00Z".into(),
+        evidence: "Example parser inspected".into(),
+        semantics: vec![],
+    });
+    state
+}
+
+/// The source's parser writes the requested form, and the map has no current observation of the other.
+#[test]
+fn a_bound_parser_outweighs_a_form_without_a_current_observation() {
+    let temp = Temp::new();
+    let aid = alpha_id();
+    let proof = &["prov:observed"];
+    let mut old = observed_field(&aid, "#old.name", true, Some(W1_FIELD), proof);
+    old["refresh_status"] = json!("not-reobserved");
+    let script = "documented.name := 1 | declared.name := 1 | old.name := 1 \
+                  | tagged.name := 1 | tagged.only := 1";
+    for (partial, script, code) in [
+        (false, script.to_owned(), "CQL_PARSER_DECLARATION"),
+        (true, script.to_owned(), "CQL_PARSER_DECLARATION"),
+        (
+            true,
+            format!("parseJson() | {script}"),
+            "CQL_PARSER_UNREVIEWED",
+        ),
+    ] {
+        let pack = tag_form_pack(
+            partial,
+            vec![
+                documented_field(&aid, "#documented.name", proof),
+                declared_field(&aid, "#declared.name", proof),
+                old.clone(),
+                documented_field(&aid, "tagged.name", proof),
+                documented_field(&aid, "#tagged.only", proof),
+            ],
+        );
+        let state = inventory_with_parser(&temp, &pack, &script, &["tagged.name", "tagged.only"]);
+        let evidence = Some(evidence_for(&pack, Some(&state)));
+        for (field, other, basis) in [
+            ("documented.name", "#documented.name", "documented"),
+            ("declared.name", "#declared.name", "declared"),
+            ("old.name", "#old.name", "historically recorded"),
+            ("#tagged.name", "tagged.name", "documented"),
+        ] {
+            let query = format!("{ALPHA_LABEL} | {field}=*");
+            let checked = check_query(&query, Some(&pack), evidence, false);
+            assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+            let notice = warnings(&checked, code);
+            assert_eq!(notice.len(), 1, "{checked:?}");
+            assert!(
+                notice[0].contains(&format!("declares {field}, but"))
+                    && notice[0].contains(&format!("`{other}` as {basis}")),
+                "{notice:?}"
+            );
+            for blocked in ["CQL_UNMAPPED_FIELD", "CQL_INCOMPLETE_MAP"] {
+                assert!(warnings(&checked, blocked).is_empty(), "{checked:?}");
+            }
+            // Strict checks need an observation, whatever the parser declares.
+            let strict = check_query(&query, Some(&pack), evidence, true);
+            assert_ne!(strict.outcome, Outcome::Ready, "{strict:?}");
+            assert!(warnings(&strict, code).is_empty(), "{strict:?}");
+        }
+        // Fields with the same evidence share one notice.
+        let together = check_query(
+            &format!("{ALPHA_LABEL} | documented.name=* | #tagged.name=* | declared.name=*"),
+            Some(&pack),
+            evidence,
+            false,
+        );
+        let notices = warnings(&together, code);
+        assert_eq!(notices.len(), 2, "{together:?}");
+        assert!(
+            notices.iter().any(|notice| {
+                notice.contains("declares #tagged.name, documented.name, but")
+                    && notice.contains("`tagged.name`, `#documented.name` as documented")
+            }),
+            "{notices:?}"
+        );
+        // This parser writes only the tag, so nothing speaks for the plain form.
+        let plain = check_query(
+            &format!("{ALPHA_LABEL} | tagged.only=*"),
+            Some(&pack),
+            evidence,
+            false,
+        );
+        assert_eq!(plain.outcome, Outcome::NeedsFix, "{plain:?}");
+        assert!(warnings(&plain, code).is_empty(), "{plain:?}");
+        let advice = warnings(&plain, "CQL_UNMAPPED_FIELD");
+        assert!(
+            advice.len() == 1 && advice[0].contains("`#tagged.only`"),
+            "{plain:?}"
+        );
+
+        // With the inventory, the command and the search hook let the query through.
+        write_inventory(&temp, &state, &pack, &temp.pack_path("pack.json"));
+        let query = format!("{ALPHA_LABEL} documented.name=failure");
+        let state_path = temp.state_path();
+        let args = [
+            "check",
+            "--inventory-state",
+            state_path.to_str().unwrap(),
+            &query,
+        ];
+        let output = run_cli(&temp, &args, None);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let guard = run_guard(&temp, "synthetic-view", &query).expect("context");
+        let hook = &guard["hookSpecificOutput"];
+        assert!(hook["permissionDecision"].is_null(), "{guard:?}");
+        for text in [
+            std::str::from_utf8(&output.stderr).unwrap(),
+            hook["additionalContext"].as_str().unwrap(),
+        ] {
+            assert!(
+                text.contains(code) && text.contains("`#documented.name` as documented"),
+                "{text}"
+            );
+        }
+
+        // A typed plan cannot accept a warning, so a blocking one would withhold the query.
+        let plan = json!({"schema_version":1,"input":{"mode":"plan","plan":{
+            "source":{"repo":"alpha_repo","type":"alpha-json"},
+            "filters":[{"op":"exists","field":"documented.name"}],
+            "steps":[{"op":"count","as":"_count"}]}}});
+        let generated = app::generate_with_evidence(
+            serde_json::from_value(plan).unwrap(),
+            Some(&pack),
+            evidence,
+        );
+        assert!(generated.query.is_some(), "{generated:?}");
+    }
+}
+
 #[test]
 fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
     let temp = Temp::new();
     for partial in [false, true] {
-        let pack = tag_form_pack(
-            partial,
-            vec![documented_field(
-                &alpha_id(),
-                "#parser.weak",
-                &["prov:observed"],
-            )],
-        );
-        let mut state = base_inventory(vec![alpha_scope()], &pack, &temp.pack_path("pack.json"));
-        let snapshot = RawSnapshot::new(
-            br#"{"resources":[{"id":"example-parser","name":"example-parser","script":"event.outcome := 1 | parser.extra := 1 | parser.weak := 1"}],"errors":[]}"#,
-            "2026-01-02T00:00:00Z",
-        ).unwrap();
-        let parser_sha256 = snapshot.sha256.clone();
-        state.parsers.push(ParserSnapshot {
-            id: "example-parser".into(),
-            name: "example-parser".into(),
-            snapshot,
-            declarations: ParserDeclarations {
-                fields: vec![
-                    "event.outcome".into(),
-                    "parser.extra".into(),
-                    "parser.weak".into(),
-                ],
-                fields_to_tag: vec![],
-                array_fields: vec![],
-                review_lines: vec![],
-            },
-        });
-        state
-            .sources
-            .iter_mut()
-            .find(|s| s.id == alpha_id())
-            .unwrap()
-            .binding = Some(ParserBinding::Parser {
-            parser_id: "example-parser".into(),
-            parser_sha256,
-            reviewed_at: "2026-01-02T00:05:00Z".into(),
-            evidence: "Example parser inspected".into(),
-            semantics: vec![],
-        });
+        let pack = tag_form_pack(partial, vec![]);
+        let state =
+            inventory_with_parser(&temp, &pack, "event.outcome := 1 | parser.extra := 1", &[]);
         let evidence = Some(evidence_for(&pack, Some(&state)));
         let declared = check_query(
             &format!("{ALPHA_LABEL} parser.extra=*"),
@@ -1203,20 +1326,6 @@ fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
             warnings(&strict_declared, "CQL_PARSER_DECLARATION").is_empty(),
             "{strict_declared:?}"
         );
-        for strict in [false, true] {
-            let weak = check_query(
-                &format!("{ALPHA_LABEL} parser.weak=*"),
-                Some(&pack),
-                evidence,
-                strict,
-            );
-            let advice = warnings(&weak, "CQL_UNMAPPED_FIELD");
-            assert_eq!(advice.len(), 1, "{weak:?}");
-            assert!(
-                advice[0].contains("`#parser.weak`") && advice[0].contains("documented"),
-                "{advice:?}"
-            );
-        }
         let checked = check_query(
             &format!("{ALPHA_LABEL} event.outcome=failure"),
             Some(&pack),
