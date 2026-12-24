@@ -206,7 +206,8 @@ fn a_native_scout_of_another_environment_is_refused_before_and_after_confirmatio
     confirmed.action(confirm_action(&elsewhere));
     let state = confirmed.0.join("inventory/state.json");
     let before = fs::read(&state).unwrap();
-    refused(confirmed.send(import));
+    let message = refused(confirmed.send(import));
+    assert!(message.contains("different confirmed cloud"), "{message}");
     refused(confirmed.send(native_scout_action(&environment)));
     assert_eq!(fs::read(&state).unwrap(), before);
     confirmed.action(native_scout_action(&elsewhere));
