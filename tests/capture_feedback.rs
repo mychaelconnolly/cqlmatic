@@ -87,6 +87,10 @@ impl Temp {
     /// Confirms target and attaches a valid active pack where `#type=synthetic`
     /// has only `known` observed (so `A` and `B` trigger `CQL_UNMAPPED_FIELD`).
     fn confirm_with_pack(&self) {
+        self.confirm_with_tag_forms(&[]);
+    }
+
+    fn confirm_with_tag_forms(&self, tags: &[&str]) {
         self.confirm();
         let pack_path = self.0.join("workflow/pack.json");
         let source_id = cqlmatic::discovery::source_id(&cqlmatic::contracts::Scope {
@@ -111,7 +115,7 @@ impl Temp {
                     "evidence": {"observed": true},
                     "provenance_ids": ["prov:synthetic:fieldset"]
                 })],
-                fields: vec![json!({
+                fields: std::iter::once(json!({
                     "id": "env:field:synthetic:known",
                     "source_id": source_id,
                     "path": "known",
@@ -120,7 +124,20 @@ impl Temp {
                     "evidence_kind": "observed",
                     "coverage": {"observed": true},
                     "provenance_ids": ["prov:synthetic:fieldset"]
-                })],
+                }))
+                .chain(tags.iter().map(|name| {
+                    json!({
+                        "id": format!("env:field:synthetic:#{name}"),
+                        "source_id": source_id,
+                        "path": name,
+                        "data_type": "string",
+                        "is_tag": true,
+                        "evidence_kind": "observed",
+                        "coverage": {"observed": true},
+                        "provenance_ids": ["prov:synthetic:fieldset"]
+                    })
+                }))
+                .collect(),
                 provenance: vec![json!({
                     "id": "prov:synthetic:fieldset",
                     "source_type": "ngsiem-api",
@@ -662,6 +679,42 @@ fn guard_remains_strictly_read_only() {
     assert_eq!(fs::read(dir.state()).unwrap(), before_state);
     assert!(!dir.feedback_dir().exists());
     assert!(!dir.captures_dir().exists());
+}
+
+#[test]
+fn accepted_field_form_advice_records_the_requested_fields() {
+    let dir = Temp::new();
+    dir.confirm_with_tag_forms(&["A", "B"]);
+    let query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect the plain fields\n#type=synthetic | table([known, A, B])";
+    let (code, checked) = dir.check_json(query);
+    assert_eq!(code, 0, "{checked}");
+    dir.capture_silent(post_search(query, rows_body(json!([{"known": "example"}]))));
+
+    let status = dir.status_json(&[]);
+    let outcome = &status["capture"]["accepted_field_outcomes"][0];
+    assert_eq!(outcome["field_source"], "check-record", "{status}");
+    let fields: Vec<_> = outcome["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["A", "B"]);
+    let (_, rechecked) = dir.check_json(query);
+    assert!(
+        rechecked["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && diagnostic["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Accepted field B")
+            }),
+        "{rechecked}"
+    );
 }
 
 #[test]

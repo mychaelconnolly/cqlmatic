@@ -626,14 +626,12 @@ fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
         }));
         let pack = pack_from(sources(), fields, "synthetic-view");
         let message = one_warning(&check(query, Some(&pack), false), "CQL_UNMAPPED_FIELD");
+        assert!(message.starts_with(&format!("{field} ")), "{message}");
         if let Some(other_form) = other_form {
-            assert!(message.contains(&format!("form of `{field}`")), "{message}");
             assert!(
-                message.ends_with(&format!("Use `{other_form}` there.")),
+                message.contains(&format!("form `{other_form}`")),
                 "{message}"
             );
-        } else {
-            assert!(message.starts_with(&format!("{field} ")), "{message}");
         }
     }
     let mut fields = fields();
@@ -680,7 +678,9 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         "datasets": ["audit", "auth"],
         "record_kinds": [{"field": "#event.kind", "values": ["login", "logout"], "truncated": false}]
     });
-    let pack = pack_from(sources, fields(), "synthetic-view");
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.kind", true));
+    let pack = pack_from(sources, fields, "synthetic-view");
     for query in [
         "#repo=alpha_repo | #event.dataset=auth | count()",
         "#repo=alpha_repo | #event.kind=login | count()",

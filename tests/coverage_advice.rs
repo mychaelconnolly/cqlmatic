@@ -452,7 +452,7 @@ fn tag_form_advice_replaces_unmapped_and_incomplete_advice() {
             assert!(advice[0].contains("observed"), "{advice:?}");
             assert!(advice[0].contains(ALPHA_LABEL), "{advice:?}");
             assert!(
-                advice[0].ends_with(&format!("Use `{replacement}` there.")),
+                advice[0].ends_with(&format!("Use `{replacement}` for {ALPHA_LABEL}.")),
                 "{advice:?}"
             );
             assert!(
@@ -645,8 +645,8 @@ fn tag_form_advice_reports_weaker_evidence() {
     );
     for (field, detail) in [
         ("old.field", "historical"),
-        ("declared.field", "declares"),
-        ("documented.field", "documents"),
+        ("declared.field", "declared for"),
+        ("documented.field", "documented for"),
     ] {
         let checked = check_query(
             &format!("{ALPHA_LABEL} {field}=*"),
@@ -713,7 +713,9 @@ fn tag_form_advice_is_nonblocking_when_another_source_has_no_fields() {
             assert!(advice[0].contains(text), "{advice:?}");
         }
         assert!(
-            advice[0].contains("Use `#event.outcome` there. The map cannot tell whether"),
+            advice[0].contains(&format!(
+                "Use `#event.outcome` for {ALPHA_LABEL}. The map cannot tell whether"
+            )),
             "{advice:?}",
         );
         assert!(!advice[0].contains("population_fields"), "{advice:?}");
@@ -739,23 +741,145 @@ fn tag_form_advice_is_nonblocking_when_another_source_has_no_fields() {
 #[test]
 fn tag_form_advice_measures_only_open_partial_sources() {
     for partial in [false, true] {
-        let pack = tag_form_pack_with_second_source(partial, true, &["other.field"]);
-        let checked = check_query(BOTH_TYPES_QUERY, Some(&pack), None, false);
+        let mut data = tag_form_pack_with_second_source(partial, true, &["other.field"]).data;
+        data.fields.push(observed_field(
+            &alpha_id(),
+            "#event.reason",
+            true,
+            Some(W1_FIELD),
+            &["prov:observed"],
+        ));
+        let pack = make_pack("2026-01-02T00:06:00Z", data);
+        let query = format!("{BOTH_TYPES_QUERY} event.reason=*");
+        let checked = check_query(&query, Some(&pack), None, false);
         assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
         let advice = warnings(&checked, "CQL_INCOMPLETE_MAP");
         assert_eq!(advice.len(), 1, "{checked:?}");
-        for text in ["`#event.outcome`", "alpha-json", SECOND_TYPE] {
+        for text in [
+            "`#event.outcome`",
+            "`#event.reason`",
+            "alpha-json",
+            SECOND_TYPE,
+        ] {
             assert!(advice[0].contains(text), "{advice:?}");
         }
         assert_selections(
             &parse_population_fields(advice[0]),
             &[(
                 scope(Some("alpha_repo"), Some(SECOND_TYPE)),
-                vec!["event.outcome"],
+                vec!["event.outcome", "event.reason"],
             )],
         );
         assert!(warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty());
     }
+}
+
+#[test]
+fn tag_form_advice_does_not_measure_legacy_sources_with_discovery_pending() {
+    let temp = Temp::new();
+    let pack = tag_form_pack_with_second_source(false, false, &["other.field"]);
+    let other = scope(Some("alpha_repo"), Some(SECOND_TYPE));
+    let inventory = base_inventory(vec![other], &pack, &temp.pack_path("pack.json"));
+    let evidence = Some(evidence_for(&pack, Some(&inventory)));
+    let legacy = check_query(
+        &format!("#type={SECOND_TYPE} event.outcome=failure"),
+        Some(&pack),
+        evidence,
+        false,
+    );
+    assert!(warnings(&legacy, "CQL_INCOMPLETE_MAP")[0].contains("legacy import"));
+    let checked = check_query(BOTH_TYPES_QUERY, Some(&pack), evidence, false);
+    assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+    let advice = warnings(&checked, "CQL_INCOMPLETE_MAP");
+    assert_eq!(advice.len(), 1, "{checked:?}");
+    assert!(
+        advice[0].contains(SECOND_TYPE) && advice[0].contains("`#event.outcome`"),
+        "{advice:?}"
+    );
+    assert!(!advice[0].contains("population_fields"), "{advice:?}");
+}
+
+#[test]
+fn tag_form_advice_groups_fields_so_the_guard_can_show_all_of_them() {
+    let temp = Temp::new();
+    let fields = [
+        "event.action",
+        "event.code",
+        "event.kind",
+        "event.outcome",
+        "event.reason",
+        "event.result",
+    ];
+    let mut data = PackData {
+        provenance: tag_form_pack(false, Vec::new()).data.provenance,
+        ..PackData::default()
+    };
+    for index in 0..60 {
+        let repo = format!("example_repo_{index:02}");
+        let id = discovery::source_id(&scope(Some(&repo), Some("example-json")));
+        data.sources.push(source_record(
+            &id,
+            Some(&repo),
+            Some("example-json"),
+            &["prov:observed"],
+            Some(W1_SOURCE),
+            None,
+        ));
+        for (index, name) in fields.iter().enumerate() {
+            let path = if index % 2 == 0 {
+                format!("#{name}")
+            } else {
+                name.to_string()
+            };
+            data.fields.push(observed_field(
+                &id,
+                &path,
+                true,
+                Some(W1_FIELD),
+                &["prov:observed"],
+            ));
+        }
+    }
+    let pack = make_pack("2026-01-02T00:06:00Z", data);
+    let query_fields = fields
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if index % 2 == 0 {
+                name.to_string()
+            } else {
+                format!("#{name}")
+            }
+        })
+        .collect::<Vec<_>>();
+    let query = format!("groupBy([{}], limit=max)", query_fields.join(", "));
+    let checked = check_query(&query, Some(&pack), None, false);
+    let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+    assert_eq!(advice.len(), 1, "{:?}", checked.diagnostics);
+    let mut sorted_fields = query_fields;
+    sorted_fields.sort();
+    assert!(
+        advice[0].starts_with(&format!("{} are ", sorted_fields.join(", "))),
+        "{advice:?}"
+    );
+
+    let path = temp.pack_path("pack.json");
+    let state = base_inventory(Vec::new(), &pack, &path);
+    write_inventory(&temp, &state, &pack, &path);
+    let guard = run_guard(&temp, "synthetic-view", &query).expect("denial");
+    assert_eq!(guard["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = guard["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    for (index, name) in fields.iter().enumerate() {
+        let alternate = if index % 2 == 0 {
+            format!("#{name}")
+        } else {
+            name.to_string()
+        };
+        assert!(reason.contains(&format!("`{alternate}`")), "{reason}");
+    }
+    assert!(!reason.contains("and 2 more"), "{reason}");
 }
 
 #[test]
@@ -784,8 +908,9 @@ fn tag_form_advice_names_every_source_with_the_other_form() {
         let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
         assert_eq!(advice.len(), 1, "{checked:?}");
         assert!(
-            advice[0].contains("observed `#event.outcome`, the tag form of `event.outcome`, for #repo=alpha_repo #type=alpha-json.")
-                && advice[0].contains("documents `#event.outcome`, the tag form of `event.outcome`, for #repo=alpha_repo #type=alpha-other."),
+            advice[0].contains("observed for #repo=alpha_repo #type=alpha-json")
+                && advice[0].contains("documented for #repo=alpha_repo #type=alpha-other")
+                && advice[0].ends_with(&format!("Use `#event.outcome` for {ALPHA_LABEL}.")),
             "{advice:?}",
         );
     }
@@ -854,8 +979,49 @@ fn tag_form_advice_keeps_the_old_answer_when_the_requested_form_is_listed() {
             );
             assert!(warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty());
             assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
+            if strict {
+                assert!(
+                    !checked.grounding.basis["alpha_repo:alpha-json:event.outcome"]
+                        .contains("skipped")
+                );
+            }
         }
+
+        let second = discovery::source_id(&scope(Some("alpha_repo"), Some(SECOND_TYPE)));
+        let mut parent = documented_field(&second, "event", &["prov:observed"]);
+        parent["data_type"] = json!("object");
+        let mut data = tag_form_pack_with_second_source(partial, partial, &[]).data;
+        data.fields.push(parent);
+        let pack = make_pack("2026-01-02T00:06:00Z", data);
+        let checked = check_query(BOTH_TYPES_QUERY, Some(&pack), None, false);
+        assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+        assert!(warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty());
+        assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
     }
+}
+
+#[test]
+fn strict_tag_form_advice_skips_conditional_query_writes() {
+    let pack = tag_form_pack(false, Vec::new());
+    let checked = check_query(
+        &format!("{ALPHA_LABEL} | case {{ event.outcome := 1; * }} | event.outcome=1"),
+        Some(&pack),
+        None,
+        true,
+    );
+    assert_eq!(checked.outcome, Outcome::NeedsContext, "{checked:?}");
+    assert!(
+        checked
+            .grounding
+            .missing
+            .iter()
+            .any(|key| key.ends_with(":event.outcome")),
+        "{checked:?}"
+    );
+    assert!(
+        warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty(),
+        "{checked:?}"
+    );
 }
 
 #[test]
@@ -932,10 +1098,17 @@ fn tag_form_advice_does_not_treat_zero_measurement_as_a_known_form() {
 fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
     let temp = Temp::new();
     for partial in [false, true] {
-        let pack = tag_form_pack(partial, Vec::new());
+        let pack = tag_form_pack(
+            partial,
+            vec![documented_field(
+                &alpha_id(),
+                "#parser.weak",
+                &["prov:observed"],
+            )],
+        );
         let mut state = base_inventory(vec![alpha_scope()], &pack, &temp.pack_path("pack.json"));
         let snapshot = RawSnapshot::new(
-            br#"{"resources":[{"id":"example-parser","name":"example-parser","script":"event.outcome := 1 | parser.extra := 1"}],"errors":[]}"#,
+            br#"{"resources":[{"id":"example-parser","name":"example-parser","script":"event.outcome := 1 | parser.extra := 1 | parser.weak := 1"}],"errors":[]}"#,
             "2026-01-02T00:00:00Z",
         ).unwrap();
         let parser_sha256 = snapshot.sha256.clone();
@@ -944,7 +1117,11 @@ fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
             name: "example-parser".into(),
             snapshot,
             declarations: ParserDeclarations {
-                fields: vec!["event.outcome".into(), "parser.extra".into()],
+                fields: vec![
+                    "event.outcome".into(),
+                    "parser.extra".into(),
+                    "parser.weak".into(),
+                ],
                 fields_to_tag: vec![],
                 array_fields: vec![],
                 review_lines: vec![],
@@ -974,6 +1151,31 @@ fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
             1,
             "{declared:?}"
         );
+        let strict_declared = check_query(
+            &format!("{ALPHA_LABEL} parser.extra=*"),
+            Some(&pack),
+            evidence,
+            true,
+        );
+        assert_eq!(strict_declared.outcome, Outcome::NeedsContext);
+        assert!(
+            warnings(&strict_declared, "CQL_PARSER_DECLARATION").is_empty(),
+            "{strict_declared:?}"
+        );
+        for strict in [false, true] {
+            let weak = check_query(
+                &format!("{ALPHA_LABEL} parser.weak=*"),
+                Some(&pack),
+                evidence,
+                strict,
+            );
+            let advice = warnings(&weak, "CQL_UNMAPPED_FIELD");
+            assert_eq!(advice.len(), 1, "{weak:?}");
+            assert!(
+                advice[0].contains("`#parser.weak`") && advice[0].contains("documented"),
+                "{advice:?}"
+            );
+        }
         let checked = check_query(
             &format!("{ALPHA_LABEL} event.outcome=failure"),
             Some(&pack),
