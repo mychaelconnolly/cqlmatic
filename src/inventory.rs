@@ -1548,8 +1548,20 @@ pub struct ScoutSummary {
     pub native_provenance: Option<NativeScoutProvenance>,
 }
 
+/// The commands add these sections to a full status after serializing it.
+#[cfg(test)]
+fn command_sections(schema: &mut schemars::Schema) {
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    properties.unwrap().extend([
+        ("capture".into(), json!({"type":"object",
+            "description":"What the capture hook recorded for this inventory. Action replies leave it out."})),
+        ("guard_health".into(), json!({"type":"object",
+            "description":"Added by `status --guard-events FILE`."})),
+    ]);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(transform = command_sections))]
 #[serde(deny_unknown_fields)]
 pub struct InventoryStatus {
     pub schema_version: u32,

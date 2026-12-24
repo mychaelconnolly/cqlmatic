@@ -212,8 +212,8 @@ Use the single execution descriptor returned by `next-probe` directly. For other
 | `unclassified_parser_ids` | Catalog IDs still needing bindings or explicit exclusions. |
 | `field_coverage` | Overall counts and listing coverage. Per-source `field_coverage` includes `listing`, `counts` and optional follow-up guidance. Declared names may also be measured. |
 | `sources[].native_measurement` | Optional adopted run, depth, end time and bounded completion. A missing listing result differs from a truncated one. |
+| `capture` | Added by `status` and by `env inventory` without an action. What the capture hook recorded: the tally, active writes and the last committed snapshot. See [scrappy mode](INVENTORY.md#scrappy-mode-capture-the-agents-searches). |
 | `guard_health` | Added by `status --guard-events FILE`. Aggregate executed calls, matched decisions, explicit failures and unknowns. See [guard events](SETUP.md#check-for-missing-guard-decisions). |
-
 | `sources` | Per-source evidence and next actions, described below. |
 | `discovery_runs`, `parser_runs` | Run windows/budgets, progress, paths/hashes, and retained outcomes/failures. A discovery run keeps every selected ID in `source_ids`; optional `quiet_source_ids` lists, in request order, the selected sources whose accepted volume answer in the run's window was zero. It is omitted when empty and written only for runs of the current discovery plan. |
 | `failures` | Recorded history; not necessarily a current completion blocker if later evidence resolves it. |
