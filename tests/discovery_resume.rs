@@ -196,8 +196,8 @@ impl SearchBackend for Fake {
         }
         if self.fail_cleanup || self.fail_stop_job.as_deref() == Some(job) {
             return Err(Diagnostic::error(
-                "HTTP_TRANSPORT",
-                "Synthetic failed cleanup",
+                "STOP_DENIED",
+                "Synthetic deletion refusal",
             ));
         }
         if self.cancel_after == Some(self.stops) {
@@ -1151,7 +1151,7 @@ fn earlier_native_cancellation_without_receipt_remains_uncertain() {
 }
 
 #[test]
-fn recovering_an_earlier_attempt_keeps_time_running_until_all_jobs_settle() {
+fn recovering_an_earlier_attempt_closes_the_clock_between_cleanup_calls() {
     let _lock = SIGNAL.lock().unwrap();
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend, saved) = native_cleanup_history(2);
@@ -1163,8 +1163,20 @@ fn recovering_an_earlier_attempt_keeps_time_running_until_all_jobs_settle() {
         "cleanup-pending"
     );
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
-    let remaining = run.saved();
-    assert_eq!(remaining["session"]["periods"], saved["session"]["periods"]);
+    let mut remaining = run.saved();
+    let periods = remaining["session"]["periods"].as_array().unwrap();
+    assert_eq!(
+        periods.len(),
+        saved["session"]["periods"].as_array().unwrap().len() + 1
+    );
+    assert!(periods.iter().all(|period| period["end"].is_string()));
+    let failure = remaining["session"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cleanup")
+        .unwrap();
+    assert_eq!(failure["tries"], 1);
+    assert_eq!(failure["last_failure"]["code"], "STOP_DENIED");
     assert_eq!(
         remaining["session"]["attempts"][0],
         saved["session"]["attempts"][0]
@@ -1191,7 +1203,7 @@ fn recovering_an_earlier_attempt_keeps_time_running_until_all_jobs_settle() {
     assert_eq!(settled["session"]["attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len()
+        saved["session"]["periods"].as_array().unwrap().len() + 2
     );
     assert!(
         settled["session"]["periods"]
@@ -1330,10 +1342,12 @@ fn native_cleanup_persists_each_job_before_later_interruption() {
         interrupted["session"]["attempts"][1],
         saved["session"]["attempts"][1]
     );
+    let periods = interrupted["session"]["periods"].as_array().unwrap();
     assert_eq!(
-        interrupted["session"]["periods"],
-        saved["session"]["periods"]
+        periods.len(),
+        saved["session"]["periods"].as_array().unwrap().len() + 1
     );
+    assert!(periods.last().unwrap()["end"].is_null());
     assert_eq!(
         mcp::recover_native_cleanup(&run.state, &mut backend)
             .unwrap()
@@ -1377,7 +1391,7 @@ fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
     assert_eq!(settled["session"]["attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len()
+        saved["session"]["periods"].as_array().unwrap().len() + 1
     );
     assert_eq!(settled["request"], saved["request"]);
     assert_eq!(backend.starts.len(), 2);
@@ -1417,7 +1431,7 @@ fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
     }
     assert_eq!(
         settled["session"]["periods"].as_array().unwrap().len(),
-        saved["session"]["periods"].as_array().unwrap().len()
+        saved["session"]["periods"].as_array().unwrap().len() + 1
     );
     assert!(
         settled["session"]["periods"]
@@ -1480,8 +1494,14 @@ fn native_cleanup_preserves_terminal_failure_and_refuses_activation_history() {
     for fail_cleanup in [true, false] {
         backend.fail_cleanup = fail_cleanup;
         let output = mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
-        assert_eq!(output.status, "failed");
-        assert_eq!(output.diagnostics[0].code, "MCP_DEADLINE");
+        if fail_cleanup {
+            assert_eq!(output.status, "cleanup-pending");
+            assert_eq!(output.exit_code(), 3);
+            assert!(output.diagnostics[0].message.contains("STOP_DENIED"));
+        } else {
+            assert_eq!(output.status, "failed");
+            assert_eq!(output.diagnostics[0].code, "MCP_DEADLINE");
+        }
         let state = mcp::inspect_state(&run.state).unwrap();
         assert_eq!(state.status, "failed");
         assert_eq!(mcp::has_in_flight(&state), fail_cleanup);

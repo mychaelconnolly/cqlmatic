@@ -8,6 +8,7 @@ const MAX_LOOKUP_RECORD_BYTES: u64 = 1024 * 1024;
 const POST_CORRELATION_SKEW_SECS: i64 = 15;
 const CRASH_CORRELATION_WINDOW_SECS: i64 = 60;
 pub(super) const OPERATOR_CLEANUP_SOURCE: &str = "operator-reported";
+pub(super) const RESTART_UNKNOWN_JOB: &str = "Or leave this standalone checkpoint and its files in place and start a new run with new state, pack and receipt paths. A new run repeats and pays for all earlier searches. The unknown search may still be running.";
 
 fn settlement_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("NATIVE_SETTLEMENT_EVIDENCE", message.into())
@@ -653,6 +654,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
     let state = inspect_state(path)?;
     let session = require_native_session(&state)?;
     let now = discovery::timestamp();
+    let clock_at = session.native_clock_at(&now)?;
     let repo = state.request.repository();
 
     let mut automatic_cleanup_available = 0usize;
@@ -686,6 +688,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
                 "outcome": attempt.outcome,
                 "known_job": attempt.job_id.is_some(),
                 "cleanup_state": cleanup_state,
+                "cleanup": attempt.cleanup,
                 "repository": repo,
                 "query_sha256": query_sha256,
                 "start": attempt.probe.start,
@@ -717,7 +720,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
 
     let pending_total = automatic_cleanup_available + manual_settlement_required;
     let resumable_by_this_build = require_current_producer(&state).is_ok();
-    let expired = session::time_limit_passed(&state, &now);
+    let expired = session::time_limit_passed(&state, clock_at);
     let completion_branch = CompletionBranch::from_state(&state)?;
     let completion_outcome = completion_branch.map(CompletionBranch::outcome_label);
     let active_pack_updated = match completion_branch {
@@ -769,21 +772,25 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
         }
     } else if manual_settlement_required > 0 {
         if automatic_cleanup_available > 0 {
-            "Pending attempts include both saved API job IDs and unknown dispatches. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved job IDs automatically, and use `--write-lookup PATH`, provider correlation/external cleanup, and `--settle-native FILE` for unknown dispatches. Routine output remains redacted.".into()
+            format!(
+                "Run `--resume` with valid credentials to stop saved job IDs. If deletion is still pending, repeat `--resume` later. For starts without a job ID, use `--write-lookup PATH` to correlate the exact attempt and `--settle-native FILE` to attach terminal evidence. {RESTART_UNKNOWN_JOB}"
+            )
         } else if let Some(reason) = resume_unavailable {
             format!(
-                "Automatic API cleanup is unavailable because no job ID was saved. Export a protected local lookup record with `--write-lookup PATH`, correlate and stop the exact provider job outside CQLmatic if it started, and attach bound provider evidence with `--settle-native FILE` to close cleanup history. Resume is unavailable afterward because {reason}. Routine output remains redacted."
+                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Resume is unavailable afterward because {reason}. {RESTART_UNKNOWN_JOB}"
             )
         } else {
-            "Automatic API cleanup is unavailable because no job ID was saved. Export a protected local lookup record with `--write-lookup PATH`, correlate and stop the exact provider job outside CQLmatic if it started, attach bound provider evidence with `--settle-native FILE`, and then run `--resume` separately with valid credentials. Routine output remains redacted.".into()
+            format!(
+                "No job ID was saved. Export a protected lookup record with `--write-lookup PATH`, correlate and stop the exact provider job if it started, and attach bound terminal evidence with `--settle-native FILE`. Then run `--resume` separately with valid credentials to continue with the accepted answers. {RESTART_UNKNOWN_JOB}"
+            )
         }
     } else if automatic_cleanup_available > 0 {
         if let Some(reason) = resume_unavailable {
             format!(
-                "Saved API job ID cleanup is available. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs automatically (`--write-lookup` and `--settle-native` do not apply to saved job IDs); no new searches can start afterward because {reason}."
+                "Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs. If deletion is still pending, repeat `--resume` later. No new searches can start afterward because {reason}."
             )
         } else {
-            "Saved API job ID cleanup is available. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs automatically before continuing (`--write-lookup` and `--settle-native` do not apply to saved job IDs).".into()
+            "Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs before continuing. If deletion is still pending, repeat `--resume` later.".into()
         }
     } else if let Some(branch) = completion_branch {
         match branch {
@@ -855,7 +862,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
         "in_flight": session::has_in_flight(&state),
         "attempts": session.attempts.len(),
         "max_queries": state.request.max_queries,
-        "active_milliseconds": session.active_millis(&now)?,
+        "active_milliseconds": session.active_millis(clock_at)?,
         "max_seconds": state.request.max_seconds,
         "time_limit_passed": expired,
         "request_sha256": state.request_sha256,
@@ -928,7 +935,7 @@ pub fn write_native_lookup(
     let query_sha256 = sha256_hex(attempt.probe.query.as_bytes());
     let now = discovery::timestamp();
     let resumable_by_this_build = require_current_producer(&state).is_ok();
-    let expired = session::time_limit_passed(&state, &now);
+    let expired = session::time_limit_passed(&state, session.native_clock_at(&now)?);
     let predecessor_error = session::ensure_predecessor(&state).err();
     let resume_unavailable = resume_unavailable_reason(
         &state,
@@ -1027,6 +1034,8 @@ pub fn settle_native(state_path: &Path, evidence_file: &Path) -> Result<StepOutp
             "Native settlement cannot modify an activated discovery or an activation in progress.",
         ));
     }
+    let now = discovery::timestamp();
+    session::close_native_idle_period(&mut state, &now)?;
     let session = require_native_session(&state)?;
     let raw = storage::read_bytes(evidence_file, MAX_NATIVE_SETTLEMENT_BYTES)?;
     let parsed_preview: NativeSettlementEvidence = serde_json::from_slice(&raw).map_err(|_| {
@@ -1065,7 +1074,6 @@ pub fn settle_native(state_path: &Path, evidence_file: &Path) -> Result<StepOutp
         ));
     }
 
-    let now = discovery::timestamp();
     let evidence = validate_native_settlement(&state, session, attempt_index, attempt, &raw, &now)?;
     let file_identity = path_identity(evidence_file)?;
     let record = NativeSettlementRecord {
@@ -1083,13 +1091,6 @@ pub fn settle_native(state_path: &Path, evidence_file: &Path) -> Result<StepOutp
     attempt.outcome = evidence.settlement_kind.outcome_label().into();
     attempt.native_settlement = Some(record);
 
-    if !session::has_in_flight(&state) {
-        state
-            .session
-            .as_mut()
-            .expect("native session checked")
-            .pause_clock(&now)?;
-    }
     if state.status != "failed" {
         state.status = if session::has_in_flight(&state) {
             "cleanup-pending"

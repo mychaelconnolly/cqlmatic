@@ -21,7 +21,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Mutation<T> = (&'static str, Box<dyn Fn(&mut T)>);
@@ -102,6 +102,18 @@ impl Drop for Run {
     }
 }
 
+fn cleanup_status_cli(run: &Run) -> Value {
+    let output = cli_support::command_in(&run.directory)
+        .args(["env", "discover", "--execute", "--state"])
+        .arg(&run.state)
+        .arg("--cleanup-status")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[derive(Default)]
 struct MockBackend {
     starts: Vec<String>,
@@ -111,6 +123,11 @@ struct MockBackend {
     crash_on_start_call: Option<usize>,
     crash_on_poll_call: Option<usize>,
     fail_first_stop_of: Option<&'static str>,
+    blocked_stop: Option<(&'static str, u16)>,
+    cleanup_clock: Option<Instant>,
+    cleanup_waits: Vec<Duration>,
+    cancel_cleanup_wait: bool,
+    wait_for_search_deadline: bool,
     start_error_code: Option<&'static str>,
     reported_phase: Option<DispatchPhase>,
     poll_count: usize,
@@ -174,6 +191,48 @@ impl SearchBackend for MockBackend {
         Ok(())
     }
 
+    fn try_stop(
+        &mut self,
+        view: &str,
+        job: &str,
+        deadline: Instant,
+    ) -> Result<(), network::CleanupFailure> {
+        if let Some((blocked, status)) = self.blocked_stop
+            && blocked == job
+        {
+            self.stops.push(job.into());
+            return Err(network::CleanupFailure::from_http_status(status));
+        }
+        self.stop(view, job, deadline).map_err(Into::into)
+    }
+
+    fn cleanup_now(&self) -> Instant {
+        self.cleanup_clock.unwrap_or_else(Instant::now)
+    }
+
+    fn wait_for_cleanup_retry(
+        &mut self,
+        delay: Duration,
+        deadline: Instant,
+    ) -> Result<(), Diagnostic> {
+        self.cleanup_waits.push(delay);
+        let wake = self.cleanup_now() + delay;
+        if wake > deadline {
+            return Err(Diagnostic::error(
+                "HTTP_DEADLINE",
+                "Synthetic cleanup deadline",
+            ));
+        }
+        if self.cancel_cleanup_wait {
+            network::CANCELLED.store(true, Ordering::Relaxed);
+        }
+        if self.wait_for_search_deadline {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        self.cleanup_clock = Some(wake);
+        Ok(())
+    }
+
     fn observed_at(&self, job: &str) -> Option<String> {
         let n: i64 = job.strip_prefix("native-job-")?.parse().ok()?;
         let base = cqlmatic::environment::parse_time("2026-01-01T01:01:00Z").ok()?;
@@ -196,6 +255,7 @@ fn finished_native_search_survives_a_transient_delete_failure() {
         ..Default::default()
     };
     let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    println!("{}", json!(step));
     assert_eq!(step.status, "complete", "{}", json!(step));
     assert_eq!(step.answered, 2);
     assert_eq!(backend.starts.len(), 2);
@@ -205,6 +265,184 @@ fn finished_native_search_survives_a_transient_delete_failure() {
     );
     assert!(run.pack.exists());
     assert!(run.receipt.exists());
+}
+
+#[test]
+fn accepted_native_answers_and_cleanup_reason_survive_two_cleanup_windows() {
+    let _lock = SIGNAL.lock().unwrap();
+    let run = Run::new(Transport::Native, 3);
+    let mut backend = MockBackend {
+        blocked_stop: Some(("native-job-2", 503)),
+        cleanup_clock: Some(Instant::now()),
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(step.status, "cleanup-pending");
+    assert_eq!(step.exit_code(), 3);
+    assert_eq!(step.answered, 1);
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(
+        backend.cleanup_waits[..4],
+        [1, 2, 4, 8].map(Duration::from_secs)
+    );
+    assert!(
+        backend
+            .cleanup_waits
+            .iter()
+            .skip(4)
+            .all(|delay| *delay == Duration::from_secs(15))
+    );
+    assert_eq!(
+        backend.cleanup_waits.iter().sum::<Duration>(),
+        Duration::from_secs(120)
+    );
+    let message = &step.diagnostics[0].message;
+    assert!(
+        message.contains("HTTP 503") && message.contains("--resume again later"),
+        "{message}"
+    );
+
+    let retry = mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
+    assert_eq!((retry.status, retry.exit_code()), ("cleanup-pending", 3));
+    assert!(retry.probes.is_empty());
+    assert_eq!(backend.starts.len(), 2);
+    let saved = run.saved();
+    let attempt = &saved["session"]["attempts"][1];
+    assert_eq!(saved["session"]["captures"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        attempt["cleanup"]["tries"],
+        2 * (backend.cleanup_waits.len() / 2)
+    );
+    let failure_at = attempt["cleanup"]["last_failure"]["failed_at"]
+        .as_str()
+        .unwrap();
+    assert!(retry.diagnostics[0].message.contains(failure_at));
+    let status = cleanup_status_cli(&run);
+    assert_eq!(status["pending_attempts"][0]["cleanup"], attempt["cleanup"]);
+    assert_eq!(
+        status["pending_attempts"][0]["cleanup"]["last_failure"]["http_status"],
+        503
+    );
+    assert!(
+        status["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("repeat `--resume` later")
+    );
+    assert!(!status.to_string().contains("native-job-2"));
+
+    backend.blocked_stop = None;
+    let recovered = mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
+    assert_eq!((recovered.status, recovered.answered), ("paused", 1));
+    mcp::resume(&run.state).unwrap();
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "complete"
+    );
+    assert_eq!(backend.starts.len(), 3);
+    assert_eq!(backend.starts[1], backend.starts[2]);
+    assert_ne!(backend.starts[0], backend.starts[2]);
+    assert!(run.pack.exists());
+}
+
+#[test]
+fn cleanup_wait_uses_the_original_search_deadline_for_the_finished_answer() {
+    let _lock = SIGNAL.lock().unwrap();
+    let mut request = mcp::resumable_request(&Run::new(Transport::Native, 2).state).unwrap();
+    request.sources.truncate(1);
+    request.max_seconds = 1;
+    let run = Run::with_request(Transport::Native, request);
+    let mut backend = MockBackend {
+        fail_first_stop_of: Some("native-job-1"),
+        wait_for_search_deadline: true,
+        ..Default::default()
+    };
+    let final_step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(final_step.status, "complete", "{}", json!(final_step));
+    assert_eq!(final_step.answered, 1);
+    assert!(
+        mcp::native_cleanup_status(&run.state).unwrap()["time_limit_passed"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(backend.starts.len(), 1);
+}
+
+#[test]
+fn cleanup_refusal_and_cancellation_are_visible_without_a_second_search() {
+    let _lock = SIGNAL.lock().unwrap();
+    for (status, cancel) in [(403, false), (202, true)] {
+        let run = Run::new(Transport::Native, 2);
+        let mut backend = MockBackend {
+            blocked_stop: Some(("native-job-1", status)),
+            cancel_cleanup_wait: cancel,
+            ..Default::default()
+        };
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        network::CANCELLED.store(false, Ordering::Relaxed);
+        assert_eq!(step.exit_code(), 3);
+        assert_eq!(backend.starts.len(), 1);
+        assert_eq!(backend.stops, ["native-job-1"]);
+        assert_eq!(backend.cleanup_waits.len(), usize::from(cancel));
+        let message = &step.diagnostics[0].message;
+        assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        if status == 403 {
+            assert!(message.contains("permission to stop jobs"), "{message}");
+        }
+        assert_eq!(step.answered, 0);
+    }
+}
+
+#[test]
+fn opt_out_is_accepted_only_for_saved_native_execution() {
+    let run = Run::new(Transport::Native, 2);
+    let invoke = |args: &[&str], expected: &str| {
+        let output = cli_support::command_in(&run.directory)
+            .args(["env", "discover"])
+            .args(args)
+            .current_dir(&run.directory)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(expected)
+                || String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    };
+    invoke(
+        &[
+            "--execute",
+            "--state",
+            "state.json",
+            "--no-audit-correlation",
+            "--credentials-file",
+            "missing.json",
+        ],
+        "AUTH_FILE",
+    );
+    for flag in ["--audit-correlation", "--no-audit-correlation"] {
+        for options in [
+            &["--execute"][..],
+            &["--mcp", "--state", "state.json"],
+            &["--execute", "--state", "state.json", "--cleanup-status"],
+            &["--execute", "--state", "state.json", "--cancel"],
+        ] {
+            let mut args = options.to_vec();
+            args.push(flag);
+            invoke(&args, "only when executing or resuming");
+        }
+    }
+    invoke(
+        &[
+            "--execute",
+            "--state",
+            "state.json",
+            "--no-audit-correlation",
+            "--audit-correlation",
+        ],
+        "cannot be used with",
+    );
 }
 
 fn binding_from_lookup(lookup_path: &Path) -> NativeLookupRecord {
@@ -352,6 +590,41 @@ fn age_native_checkpoint(run: &Run, closed_seconds: Option<i64>) {
     saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
     run.save(&saved);
     mcp::inspect_state(&run.state).unwrap();
+}
+
+#[test]
+fn audit_settlement_keeps_the_time_left_before_an_unknown_start() {
+    let _lock = SIGNAL.lock().unwrap();
+    let run = Run::new(Transport::Native, 3);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run, None);
+
+    let lookup = run.directory.join("lookup.json");
+    mcp::write_native_lookup(&run.state, &lookup).unwrap();
+    let lookup = binding_from_lookup(&lookup);
+    let evidence = not_started_evidence(
+        &lookup,
+        "example-provider-trace",
+        &lookup.dispatched_at,
+        &lookup.dispatched_at,
+        b"example rejected start",
+    );
+    let settlement = run.write_evidence("settlement.json", &evidence);
+    assert_eq!(
+        mcp::settle_native(&run.state, &settlement).unwrap().status,
+        "paused"
+    );
+    mcp::resume(&run.state).unwrap();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(step.status, "complete");
+    assert_eq!(backend.starts.len(), 3);
 }
 
 #[test]
@@ -1164,7 +1437,7 @@ fn budget_exhaustion_spent_clock_and_changed_predecessor_block_progress_after_se
             .status,
         "cleanup-pending"
     );
-    age_native_checkpoint(&run_clock, None);
+    age_native_checkpoint(&run_clock, Some(130));
     let lookup_clock_path = run_clock.directory.join("lookup-clock.json");
     mcp::write_native_lookup(&run_clock.state, &lookup_clock_path).unwrap();
     let lookup_clock = binding_from_lookup(&lookup_clock_path);
@@ -1723,7 +1996,7 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
         assert!(paused_action.contains("unavailable"), "{paused_action}");
         assert!(!paused_action.contains("--resume"), "{paused_action}");
 
-        // 3b. Active-time budget expired while paused.
+        // 3b. Active-time allowance was spent before the pause.
         let run_expired = Run::new(Transport::Native, 4);
         let mut backend_expired = MockBackend {
             fail_on_start_call: Some(1),
@@ -1737,7 +2010,7 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
                 .status,
             "cleanup-pending"
         );
-        age_native_checkpoint(&run_expired, None);
+        age_native_checkpoint(&run_expired, Some(130));
         let lookup_exp = run_expired.directory.join("expired-lookup.json");
         mcp::write_native_lookup(&run_expired.state, &lookup_exp).unwrap();
         let rec_exp = binding_from_lookup(&lookup_exp);

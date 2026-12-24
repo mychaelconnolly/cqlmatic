@@ -247,6 +247,8 @@ Durable discovery step output contains `mode` (`mcp` or `native`), `status`, `an
 
 Output status `complete` exits `0`; `needs-probes`, `paused`, `cancel-requested`, `cleanup-pending` and `activation-blocked` exit `3`; failures exit `2`. Persisted states also include `activating` and `activated`. Cancellation is separate from provider termination: use exact bound host settlement evidence for MCP, and real saved-job cleanup for native execution. The checkpoint is producer-managed sensitive storage, not an editable request. See [cancel/resume contracts](ENVIRONMENT.md#cancel-and-resume-discovery) and [MCP lifecycle](MCP-COMPANION.md) for flags, strict settlement fields and frozen activation recovery.
 
+When a native `--resume` cannot confirm deletion of a saved job, it returns the usual `cleanup-pending` step with exit `3`. Its diagnostic includes the last recorded deletion failure and tells the caller when to repeat `--resume`. `--cleanup-status` exposes the optional `pending_attempts[].cleanup` object. It contains `tries` and `last_failure`, with `code`, `http_status` and `failed_at` when a failure was recorded. `http_status` is `null` when no status was available. The report excludes provider error bodies.
+
 ## Result assessment
 
 Send `{schema_version:1, id?, query:STRING, result:ENTIRE_SAVED_MCP_JSON, context?:{}}`. A valid request includes the entire payload, not only rows. `--query-file`/`--result` is an alternative adapter, not this wrapper. Assessment requests reject duplicate object keys, including inside `result`, and require one JSON document. Saved-result files separately support identical host-rendered repeats.

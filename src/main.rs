@@ -394,9 +394,12 @@ enum EnvCommand {
         cleanup_status: bool,
         #[arg(
             long,
-            help = "Prefix new saved native job queries with a per-attempt comment for audit lookup"
+            conflicts_with = "no_audit_correlation",
+            help = "Tag new saved native job queries for audit lookup (the default)"
         )]
         audit_correlation: bool,
+        #[arg(long, help = "Send saved native job queries without the audit tag")]
+        no_audit_correlation: bool,
         #[arg(
             long,
             value_name = "PATH",
@@ -2287,6 +2290,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             settle_cancelled,
             cleanup_status,
             audit_correlation,
+            no_audit_correlation,
             write_lookup,
             settle_native,
             pack,
@@ -2315,11 +2319,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 + usize::from(cleanup_status)
                 + usize::from(write_lookup.is_some())
                 + usize::from(settle_native.is_some());
-            if audit_correlation
+            if (audit_correlation || no_audit_correlation)
                 && (!execute || state.is_none() || mcp_mode || controls > usize::from(resume))
             {
                 return Err(input_error(
-                    "Use --audit-correlation only for native --execute --state jobs on a supporting host.",
+                    "Use --audit-correlation or --no-audit-correlation only when executing or resuming a native --execute --state run.",
                 ));
             }
             if controls > 1
@@ -2499,17 +2503,18 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 let credentials =
                     network::Credentials::load(credentials_file.as_deref(), &request.environment)?;
                 let mut client = network::FalconClient::new(&request.environment, credentials)?;
-                if audit_correlation {
+                if no_audit_correlation {
+                    client.disable_audit_correlation();
+                } else if audit_correlation {
                     client.enable_audit_correlation();
                 }
-                if resume {
-                    if info["in_flight"] == true {
-                        mcp::recover_native_cleanup(&state, &mut client)?;
-                        admit(&request)?;
-                    }
-                    mcp::resume(&state)?;
-                }
-                let result = mcp::run_native(&state, &mut client)?;
+                let result = if resume {
+                    resume_native_discovery(&state, info["in_flight"] == true, &mut client, || {
+                        admit(&request)
+                    })?
+                } else {
+                    mcp::run_native(&state, &mut client)?
+                };
                 let code = result.exit_code();
                 output(&result, false)?;
                 return Ok(code);
@@ -2707,6 +2712,23 @@ fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, D
     Ok(Some(code))
 }
 
+fn resume_native_discovery(
+    state: &Path,
+    in_flight: bool,
+    backend: &mut impl network::SearchBackend,
+    admit: impl FnOnce() -> Result<(), Diagnostic>,
+) -> Result<mcp::StepOutput, Diagnostic> {
+    if in_flight {
+        let result = mcp::recover_native_cleanup(state, backend)?;
+        if result.status == "cleanup-pending" || network::CANCELLED.load(Ordering::Relaxed) {
+            return Ok(result);
+        }
+        admit()?;
+    }
+    mcp::resume(state)?;
+    mcp::run_native(state, backend)
+}
+
 fn install_cancel() -> Result<(), Diagnostic> {
     // ctrlc accepts one handler per process; installing once and reusing it keeps repeated
     // discovery calls in one process (for example in-process retries) from failing spuriously.
@@ -2838,6 +2860,85 @@ mod tests {
     }
 
     #[test]
+    fn native_resume_reports_failed_delete_before_admission_or_search() {
+        struct Backend {
+            starts: usize,
+            deletes: usize,
+            deny_delete: bool,
+        }
+
+        impl network::SearchBackend for Backend {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Instant,
+            ) -> Result<String, Diagnostic> {
+                self.starts += 1;
+                Ok("example-job".into())
+            }
+            fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+                Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":"5"}]}))
+            }
+            fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+                assert_eq!(job, "example-job");
+                self.deletes += 1;
+                if self.deny_delete {
+                    return Err(Diagnostic::error("STOP_DENIED", "Synthetic reason"));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_directory();
+        let state = dir.join("state.json");
+        let mut request: discovery::DiscoverRequest =
+            serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+        request.depth = discovery::DiscoveryDepth::SourcesOnly;
+        request.value_fields.clear();
+        request.max_queries = 2;
+        mcp::init_resumable(
+            request,
+            &state,
+            &dir.join("pack.json"),
+            &dir.join("receipt.json"),
+            mcp::Transport::Native,
+        )
+        .unwrap();
+        let mut backend = Backend {
+            starts: 0,
+            deletes: 0,
+            deny_delete: true,
+        };
+        assert_eq!(
+            mcp::run_native(&state, &mut backend).unwrap().status,
+            "cleanup-pending"
+        );
+        let pending = resume_native_discovery(&state, true, &mut backend, || {
+            panic!("Admission must follow confirmed cleanup")
+        })
+        .unwrap();
+        assert_eq!(pending.exit_code(), 3);
+        let report = serde_json::to_value(&pending).unwrap();
+        assert_eq!(report["status"], "cleanup-pending");
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("STOP_DENIED")
+        );
+        assert_eq!((backend.starts, backend.deletes), (1, 2));
+
+        backend.deny_delete = false;
+        let complete = resume_native_discovery(&state, true, &mut backend, || Ok(())).unwrap();
+        assert_eq!((complete.status, complete.exit_code()), ("complete", 0));
+        assert_eq!((backend.starts, backend.deletes), (2, 4));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn receipt_failure_keeps_activation_state_and_marks_operation_failed() {
         let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
         let mut report = discovery::DiscoverReport {
@@ -2918,6 +3019,7 @@ mod tests {
             settle_cancelled: None,
             cleanup_status: false,
             audit_correlation: false,
+            no_audit_correlation: false,
             write_lookup: None,
             settle_native: None,
             pack: Some(pack.clone()),
@@ -2942,6 +3044,7 @@ mod tests {
             settle_cancelled: None,
             cleanup_status: false,
             audit_correlation: false,
+            no_audit_correlation: false,
             write_lookup: None,
             settle_native: None,
             pack: None,

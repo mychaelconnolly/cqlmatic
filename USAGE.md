@@ -251,7 +251,7 @@ Supply `--from FILE_OR_DIRECTORY` with exactly one of `--out FILE` for normal im
 | --- | --- | --- |
 | Plan only | `--request FILE` | No credentials or search; prints initial probes, deferred stages, budgets. This is the default. Pack/receipt/credential flags do not make it execute. |
 | Native API execution | `--request FILE --execute --pack FILE --receipt NEW_FILE` | Add a new `--state FILE` for durable checkpoints; optional protected credentials file, otherwise Falcon environment variables. |
-| Native audit correlation | `--execute --state FILE --audit-correlation` | Prefixes new starts with one per-attempt comment line for audit lookup. Repeat on resume. The logical query digest stays unchanged. |
+| Native audit correlation | `--execute --state FILE` | Tags each new start for audit lookup, including on resume. Use `--no-audit-correlation` to send plain queries for that invocation. `--audit-correlation` explicitly selects the default. |
 | Native cleanup status | `--execute --state FILE --cleanup-status` | Redacted offline status for pending native attempts. |
 | Native lookup export | `--execute --state FILE --write-lookup NEW_FILE` | Protected offline lookup for an unknown job. Keeps the logical query and digest, with separate tagged dispatch text when present. |
 | Native settlement | `--execute --state FILE --settle-native FILE` | Imports strict exact-attempt evidence offline. Requires unique correlation and separate terminal proof. |

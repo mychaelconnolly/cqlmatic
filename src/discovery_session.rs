@@ -3,6 +3,8 @@ use super::*;
 use crate::network::{self, JobReceipt};
 use std::sync::atomic::Ordering;
 
+const MAX_ACTIVE_PERIODS: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Transport {
@@ -33,6 +35,8 @@ pub(super) struct Attempt {
     pub(super) job_id: Option<String>,
     pub(super) outcome: String,
     pub(super) receipt: Option<JobReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cleanup: Option<NativeCleanup>,
     pub(super) terminal: Option<TerminalEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_settlement: Option<native_recovery::NativeSettlementRecord>,
@@ -40,6 +44,21 @@ pub(super) struct Attempt {
     pub(super) no_start_confirmed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rejected_results: Vec<RejectedResult>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NativeCleanup {
+    tries: u32,
+    last_failure: NativeCleanupFailure,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeCleanupFailure {
+    code: String,
+    http_status: Option<u16>,
+    failed_at: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,6 +212,48 @@ impl Session {
         Ok(self.active_nanos(now)? / 1_000_000)
     }
 
+    pub(super) fn native_clock_at<'a>(&'a self, now: &'a str) -> Result<&'a str, Diagnostic> {
+        let Some(period) = self
+            .periods
+            .last()
+            .filter(|p| self.transport == Transport::Native && p.end.is_none())
+        else {
+            return Ok(now);
+        };
+        let steps = self
+            .attempts
+            .iter()
+            .flat_map(|attempt| {
+                [
+                    Some(attempt.dispatched_at.as_str()),
+                    attempt.dispatch_ended_at.as_deref(),
+                    attempt
+                        .cleanup
+                        .as_ref()
+                        .map(|c| c.last_failure.failed_at.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .chain(
+                self.captures
+                    .values()
+                    .map(|capture| capture.retrieved_at.as_str()),
+            );
+        let wall_time = environment::parse_time(now)?;
+        let mut latest = (
+            environment::parse_time(&period.start)?,
+            period.start.as_str(),
+        );
+        for step in steps {
+            let time = environment::parse_time(step)?;
+            if time > latest.0 && time <= wall_time {
+                latest = (time, step);
+            }
+        }
+        Ok(latest.1)
+    }
+
     pub(crate) fn remaining(&self, state: &State, now: &str) -> Result<Duration, Diagnostic> {
         if environment::parse_time(now)? < environment::parse_time(&state.created_at)? {
             return Err(tampered());
@@ -219,6 +280,18 @@ impl Session {
         }
         Ok(())
     }
+}
+
+pub(super) fn close_native_idle_period(state: &mut State, now: &str) -> Result<(), Diagnostic> {
+    if let Some(session) = state
+        .session
+        .as_mut()
+        .filter(|s| s.transport == Transport::Native)
+    {
+        let end = session.native_clock_at(now)?.to_owned();
+        session.pause_clock(&end)?;
+    }
+    Ok(())
 }
 
 /// Check whether the run has time left to settle, complete, or reserve a search.
@@ -432,6 +505,36 @@ fn record_native_cleanup(attempt: &mut Attempt) {
     receipt.cleanup = "confirmed".into();
 }
 
+fn stop_saved_job(
+    writer: &storage::Writer,
+    state: &mut State,
+    index: usize,
+    job: &str,
+    backend: &mut impl SearchBackend,
+) -> bool {
+    let view = state.request.repository().to_owned();
+    network::retry_cleanup(backend, &view, job, |failure| {
+        let attempt = &mut state.session.as_mut().expect("native session").attempts[index];
+        if let Some(failure) = failure {
+            attempt.cleanup = Some(NativeCleanup {
+                tries: attempt
+                    .cleanup
+                    .as_ref()
+                    .map_or(1, |history| history.tries.saturating_add(1)),
+                last_failure: NativeCleanupFailure {
+                    code: failure.code.clone(),
+                    http_status: failure.http_status,
+                    failed_at: discovery::timestamp(),
+                },
+            });
+            // Keep stopping the saved job even if an intermediate write fails.
+            let _ = store(writer, state);
+        } else if let Some(cleanup) = &mut attempt.cleanup {
+            cleanup.tries = cleanup.tries.saturating_add(1);
+        }
+    })
+}
+
 pub fn resumable_request(path: &Path) -> Result<DiscoverRequest, Diagnostic> {
     let state = read_state(path)?;
     if state.session.is_none() {
@@ -452,7 +555,7 @@ pub fn resumable_info(path: &Path) -> Result<Value, Diagnostic> {
     let now = discovery::timestamp();
     Ok(
         json!({"transport":session.transport,"status":state.status,"attempts":session.attempts.len(),
-        "max_queries":state.request.max_queries,"active_milliseconds":session.active_millis(&now)?,
+        "max_queries":state.request.max_queries,"active_milliseconds":session.active_millis(session.native_clock_at(&now)?)?,
         "max_seconds":state.request.max_seconds,"in_flight":has_in_flight(&state),
         "request_sha256":state.request_sha256,
         "current_attempt":session.attempts.last().map(|a| json!({"probe_id":discovery::probe_id(state.request.repository(),&a.probe),"dispatched_at":a.dispatched_at,"outcome":a.outcome,"repository":state.request.repository(),"query_sha256":sha256_hex(a.probe.query.as_bytes()),"start":a.probe.start,"end":a.probe.end,"known_job":a.job_id.is_some()}))}),
@@ -487,7 +590,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
     if state.schema_version != 3
         || session.binding_sha256 != binding(state, session)?
         || session.periods.is_empty()
-        || session.periods.len() > 4096
+        || session.periods.len() > MAX_ACTIVE_PERIODS
         || session.attempts.len() > state.request.max_queries as usize
         || (session.transport == Transport::Mcp && !session.captures.is_empty())
         || (session.transport == Transport::Native && !state.answers.is_empty())
@@ -724,6 +827,27 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 || (receipt.job_id.is_some() && receipt.job_id != attempt.job_id))
         {
             return Err(tampered());
+        }
+        if let Some(cleanup) = &attempt.cleanup {
+            let failure = &cleanup.last_failure;
+            let at = environment::parse_time(&failure.failed_at)?;
+            if session.transport != Transport::Native
+                || attempt.job_id.is_none()
+                || cleanup.tries == 0
+                || at < last_dispatch
+                || at > now
+                || failure.code.is_empty()
+                || failure.code.len() > 64
+                || !failure
+                    .code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || failure
+                    .http_status
+                    .is_some_and(|status| !(100..=999).contains(&status))
+            {
+                return Err(tampered());
+            }
         }
         if attempt.outcome == "completed"
             && (session.transport != Transport::Mcp
@@ -1132,6 +1256,7 @@ fn reserve(
             job_id: None,
             outcome: "dispatched".into(),
             receipt: None,
+            cleanup: None,
             terminal: None,
             native_settlement: None,
             no_start_confirmed: false,
@@ -1141,6 +1266,14 @@ fn reserve(
 }
 
 pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
+    if state.status == "cleanup-pending"
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+    {
+        return Ok(native_cleanup_pending_output(state));
+    }
     let status = match state.status.as_str() {
         "paused" => "paused",
         "cancel-requested" => "cancel-requested",
@@ -1161,15 +1294,41 @@ pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
         )],
         "cleanup-pending" => vec![error(
             "DISCOVERY_CLEANUP_PENDING",
-            if native_recovery::has_unknown_job_in_flight(state) {
-                "The outstanding native attempt has no saved job ID; automatic cleanup or retry is unsafe. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, stop the exact job outside CQLmatic if it started, and attach bound provider settlement evidence with --settle-native FILE."
-            } else {
-                "The outstanding job must have bound terminal cleanup evidence before another attempt can start."
-            },
+            "The outstanding job must have bound terminal cleanup evidence before another attempt can start.",
         )],
         _ => vec![],
     };
     Ok(progress(state, status, probes, false, diagnostics))
+}
+
+fn native_cleanup_pending_output(state: &State) -> StepOutput {
+    let mut message = String::new();
+    let session = state.session.as_ref().expect("native session");
+    if let Some(attempt) = session
+        .attempts
+        .iter()
+        .rfind(|attempt| attempt.job_id.is_some() && attempt_uncertain(Transport::Native, attempt))
+    {
+        if let Some(cleanup) = &attempt.cleanup {
+            let failure = &cleanup.last_failure;
+            let reason = network::cleanup_failure_reason(&failure.code, failure.http_status);
+            message = format!(
+                "{reason} Last failure at {} after {} cleanup tries. ",
+                failure.failed_at, cleanup.tries
+            );
+        }
+        message.push_str("Run --resume again later to retry deletion of the saved job. ");
+    }
+    if native_recovery::has_unknown_job_in_flight(state) {
+        message.push_str("A pending start has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, correlate the exact attempt in the provider's audit records, and attach terminal evidence with --settle-native FILE. Settlement keeps accepted answers. ");
+        message.push_str(native_recovery::RESTART_UNKNOWN_JOB);
+    }
+    message = format!(
+        "{} This checkpoint stays pending until the exact attempt is settled.",
+        message.trim_end()
+    );
+    let diagnostic = Diagnostic::error("DISCOVERY_CLEANUP_PENDING", message);
+    progress(state, "cleanup-pending", vec![], false, vec![diagnostic])
 }
 
 /// Read the exact outstanding MCP probe or the first ready probe without reserving it.
@@ -1482,12 +1641,14 @@ pub fn resume_inventory(
 }
 
 fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Diagnostic> {
-    if state.session.is_none() {
+    let Some(session) = &state.session else {
         return Err(error(
             "MCP_STATE_RESTART",
             "Legacy discovery cannot acquire a renewed resume allowance.",
         ));
-    }
+    };
+    let native = session.transport == Transport::Native;
+    close_native_idle_period(state, &discovery::timestamp())?;
     ensure_predecessor(state)?;
     if matches!(state.status.as_str(), "activated" | "activating" | "failed") {
         return advance(writer, state);
@@ -1498,8 +1659,8 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
             "Settle the exact outstanding attempt before resuming; no search was started.",
         ));
     }
-    if state.status == "paused" {
-        if state.session.as_ref().expect("session checked").transport == Transport::Native {
+    if state.status == "paused" || (native && state.status == "needs-probes") {
+        if native {
             let (candidate, report) = replay_native(state);
             if state.request.scout_only && report.status == "complete" {
                 return activate_no_change(writer, state, report);
@@ -1511,7 +1672,7 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
         let now = discovery::timestamp();
         elapsed(state, &now)?;
         let session = state.session.as_mut().expect("session checked");
-        if session.periods.len() >= 4096 {
+        if session.periods.len() >= MAX_ACTIVE_PERIODS {
             return Err(error(
                 "LOCAL_SIZE",
                 "Discovery pause history reached its bounded limit.",
@@ -2077,6 +2238,7 @@ struct NativeBackend<'a, B> {
     backend: &'a mut B,
     replay: Option<String>,
     reserved_attempt: Option<usize>,
+    answer_received_at: Option<String>,
     write_failure: Option<Diagnostic>,
 }
 
@@ -2239,6 +2401,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
     ) -> Result<String, Diagnostic> {
         let id = discovery::probe_id_for(view, query, start, end);
         self.reserved_attempt = None;
+        self.answer_received_at = None;
         if let Some(capture) = self
             .state
             .session
@@ -2287,27 +2450,20 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 attempt.dispatch_phase = Some(network::DispatchPhase::JobStarted);
                 attempt.outcome = "started".into();
                 if let Err(d) = self.save() {
-                    let cleanup = self.backend.stop(
-                        view,
-                        &job,
-                        std::time::Instant::now() + Duration::from_secs(5),
-                    );
-                    let attempt = self
+                    // Nothing on disk names this job yet, so only this process can stop it.
+                    let confirmed =
+                        stop_saved_job(self.writer, self.state, attempts, &job, self.backend);
+                    let attempt = &mut self
                         .state
                         .session
                         .as_mut()
                         .expect("session checked")
-                        .attempts
-                        .last_mut()
-                        .expect("reserved");
-                    attempt.outcome = if cleanup.is_ok() {
-                        "cancelled"
-                    } else {
-                        "cleanup-pending"
-                    }
-                    .into();
-                    if cleanup.is_ok() {
+                        .attempts[attempts];
+                    if confirmed {
+                        attempt.outcome = "cancelled".into();
                         record_native_cleanup(attempt);
+                    } else {
+                        attempt.outcome = "cleanup-pending".into();
                     }
                     return Err(d);
                 }
@@ -2360,45 +2516,49 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         }
         self.backend.poll(view, job, deadline)
     }
-    fn stop(
-        &mut self,
-        view: &str,
-        job: &str,
-        deadline: std::time::Instant,
-    ) -> Result<(), Diagnostic> {
+    fn stop(&mut self, view: &str, job: &str, _: std::time::Instant) -> Result<(), Diagnostic> {
         if self.replay.is_some() {
             return Ok(());
         }
-        let result = self.backend.stop(view, job, deadline);
-        let attempt = self
+        let index = self.reserved_attempt.ok_or_else(tampered)?;
+        let attempt = &self
+            .state
+            .session
+            .as_ref()
+            .expect("native session")
+            .attempts[index];
+        if attempt.job_id.as_deref() != Some(job) || self.state.request.repository() != view {
+            return Err(tampered());
+        }
+        self.answer_received_at = Some(discovery::timestamp());
+        let confirmed = stop_saved_job(self.writer, self.state, index, job, self.backend);
+        let attempt = &mut self
             .state
             .session
             .as_mut()
-            .expect("session checked")
-            .attempts
-            .last_mut()
-            .ok_or_else(tampered)?;
-        if attempt.job_id.as_deref() != Some(job) {
-            return Err(tampered());
-        }
-        attempt.outcome = if result.is_ok() {
-            "cancelled"
-        } else {
-            "cleanup-pending"
-        }
-        .into();
-        if result.is_ok() {
+            .expect("native session")
+            .attempts[index];
+        if confirmed {
+            attempt.outcome = "cancelled".into();
             record_native_cleanup(attempt);
+            self.save()
+        } else {
+            attempt.outcome = "cleanup-pending".into();
+            self.save()?;
+            Err(error(
+                "HTTP_CLEANUP",
+                "The API did not confirm job deletion.",
+            ))
         }
-        self.save()?;
-        result
     }
     fn observed_at(&self, job: &str) -> Option<String> {
+        let session = self.state.session.as_ref()?;
         self.replay
             .as_ref()
-            .and_then(|id| self.state.session.as_ref()?.captures.get(id))
+            .and_then(|id| session.captures.get(id))
             .map(|c| c.retrieved_at.clone())
             .or_else(|| self.backend.observed_at(job))
+            .or_else(|| self.answer_received_at.clone())
     }
     fn checkpoint(
         &mut self,
@@ -2410,17 +2570,16 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             return Ok(());
         };
         let id = discovery::probe_id_for(view, &receipt.query, &receipt.start, &receipt.end);
-        if self
-            .state
-            .session
-            .as_ref()
-            .expect("session checked")
-            .captures
-            .contains_key(&id)
-        {
+        let session = self.state.session.as_ref().expect("native session");
+        if session.captures.contains_key(&id) {
             return Ok(());
         }
-        let budget = elapsed(self.state, &discovery::timestamp());
+        let received_at = self
+            .answer_received_at
+            .take()
+            .unwrap_or_else(discovery::timestamp);
+        let budget = elapsed(self.state, &received_at);
+        let view = self.state.request.repository();
         let session = self.state.session.as_mut().expect("session checked");
         let attempt = session
             .attempts
@@ -2536,16 +2695,23 @@ pub fn recover_native_cleanup(
         let Some(job) = attempt.job_id.clone() else {
             continue;
         };
-        attempted_cleanup = true;
-        let result = backend.stop(
-            state.request.repository(),
-            &job,
-            std::time::Instant::now() + Duration::from_secs(5),
-        );
+        if !attempted_cleanup {
+            let now = discovery::timestamp();
+            close_native_idle_period(&mut state, &now)?;
+            let session = state.session.as_mut().expect("native session");
+            if session.periods.len() < MAX_ACTIVE_PERIODS {
+                session.periods.push(ActivePeriod {
+                    start: now,
+                    end: None,
+                });
+            }
+            attempted_cleanup = true;
+        }
+        let confirmed = stop_saved_job(&writer, &mut state, index, &job, backend);
         let session = state.session.as_mut().expect("session checked");
         let last = index + 1 == session.attempts.len();
         let attempt = &mut session.attempts[index];
-        if result.is_ok() {
+        if confirmed {
             attempt.outcome = "cancelled".into();
             record_native_cleanup(attempt);
         } else if last {
@@ -2570,15 +2736,35 @@ pub fn recover_native_cleanup(
         if let Err(diagnostic) = store(&writer, &state) {
             persistence_error.get_or_insert(diagnostic);
         }
+        if network::CANCELLED.load(Ordering::Relaxed) {
+            break;
+        }
     }
     if !attempted_cleanup {
-        return Err(error(
+        return Err(Diagnostic::error(
             "DISCOVERY_CLEANUP_PENDING",
-            "The start outcome has no known job ID; automatic cleanup or retry is unsafe. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, and settle with bound provider evidence via --settle-native FILE.",
+            format!(
+                "The start outcome has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, and settle the exact attempt with bound provider evidence via --settle-native FILE. {}",
+                native_recovery::RESTART_UNKNOWN_JOB
+            ),
         ));
+    }
+    let still_pending = has_in_flight(&state);
+    if still_pending {
+        state
+            .session
+            .as_mut()
+            .expect("native session")
+            .pause_clock(&discovery::timestamp())?;
+        if let Err(diagnostic) = store(&writer, &state) {
+            persistence_error.get_or_insert(diagnostic);
+        }
     }
     if let Some(diagnostic) = persistence_error {
         return Err(diagnostic);
+    }
+    if still_pending {
+        return Ok(native_cleanup_pending_output(&state));
     }
     if state.status == "failed" {
         return advance(&writer, &mut state);
@@ -2642,6 +2828,7 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             backend,
             replay: None,
             reserved_attempt: None,
+            answer_received_at: None,
             write_failure: None,
         };
         let sparse_fieldset_fallback = checkpoint
