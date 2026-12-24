@@ -2076,6 +2076,15 @@ fn observe_limit(
         {
             return None;
         }
+        let group_keys = group
+            .arguments
+            .get("field")
+            .map(|field| catalog::fields(field));
+        if later.iter().any(|step| {
+            matches!(step, Step::Case(_)) && !keeps_rows(step, group_keys.as_ref(), rows.len())
+        }) {
+            return None;
+        }
         if !group
             .arguments
             .get("function")
@@ -2094,6 +2103,18 @@ fn observe_limit(
 }
 
 fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
+    if let Step::Case(branches) = step {
+        return branches.iter().any(validate::retains_every_row)
+            && branches.iter().all(|branch| {
+                let steps = match branch.steps.split_first() {
+                    Some((Step::Filter(filter), rest)) if comparison_only(filter) => rest,
+                    _ => branch.steps.as_slice(),
+                };
+                steps
+                    .iter()
+                    .all(|step| keeps_rows(step.semantic().as_ref(), keys, rows))
+            });
+    }
     let disjoint =
         |field: &str| keys.is_none_or(|keys| keys.iter().all(|key| !fields_overlap(key, field)));
     let aliased;
