@@ -586,10 +586,66 @@ fn age_native_checkpoint(run: &Run, closed_seconds: Option<i64>) {
         {
             attempt["dispatch_ended_at"] = json!(at(t + 2));
         }
+        if attempt["cleanup"].is_object() {
+            attempt["cleanup"]["last_failure"]["failed_at"] = json!(at(t + 2));
+        }
     }
     saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
     run.save(&saved);
     mcp::inspect_state(&run.state).unwrap();
+}
+
+#[test]
+fn repeated_native_cleanup_preserves_the_time_left_for_searches() {
+    let _lock = SIGNAL.lock().unwrap();
+    let run = Run::new(Transport::Native, 3);
+    let mut backend = MockBackend {
+        blocked_stop: Some(("native-job-1", 403)),
+        cleanup_clock: Some(Instant::now()),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run, Some(115));
+    let periods = run.saved()["session"]["periods"].clone();
+    assert_eq!(
+        mcp::native_cleanup_status(&run.state).unwrap()["active_milliseconds"],
+        115_000
+    );
+    backend.blocked_stop = Some(("native-job-1", 503));
+    let mut observed = Vec::new();
+    for _ in 0..3 {
+        let step = mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
+        assert_eq!((step.status, step.exit_code()), ("cleanup-pending", 3));
+        let status = mcp::native_cleanup_status(&run.state).unwrap();
+        observed.push((
+            status["active_milliseconds"].clone(),
+            run.saved()["session"]["periods"].clone(),
+        ));
+    }
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(observed, vec![(json!(115_000), periods.clone()); 3]);
+
+    backend.blocked_stop = None;
+    assert_eq!(
+        mcp::recover_native_cleanup(&run.state, &mut backend)
+            .unwrap()
+            .status,
+        "paused"
+    );
+    assert_eq!(run.saved()["session"]["periods"], periods);
+    assert_eq!(
+        mcp::native_cleanup_status(&run.state).unwrap()["active_milliseconds"],
+        115_000
+    );
+    mcp::resume(&run.state).unwrap();
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "complete"
+    );
+    assert_eq!(backend.starts.len(), 3);
 }
 
 #[test]
