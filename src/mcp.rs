@@ -3217,7 +3217,7 @@ mod recovery_tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(
                     self.state.with_file_name("pack.json"),
-                    fs::Permissions::from_mode(0),
+                    fs::Permissions::from_mode(0o000),
                 )
                 .unwrap();
             }
@@ -3476,7 +3476,7 @@ mod recovery_tests {
             .unwrap()
             .commit(&pack)
             .unwrap();
-        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o000)).unwrap();
         let denied = fs::File::open(&run.pack).is_err();
         fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
         if !denied {
