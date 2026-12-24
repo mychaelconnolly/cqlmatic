@@ -1005,6 +1005,56 @@ fn append_uses_input_digest_after_promotion_without_masking_cumulative_conflicts
 }
 
 #[test]
+fn status_shows_whether_the_last_import_was_saved() {
+    let saved_as = |workflow: &Workflow, pack: &Pack| {
+        let file = workflow.0.join("submitted.json");
+        write_json(&file, pack);
+        let mut command = workflow.command();
+        command.args(["env", "inspect", "--summary"]).arg(file);
+        let pack_id = success(command.output().unwrap())["pack_id"].clone();
+        let mut command = workflow.command();
+        command.args(["status", "--json", "--summary", "--state"]);
+        let status = success(command.arg(workflow.state()).output().unwrap());
+        let active = &status["active_pack"];
+        let digest = active
+            .get("input_content_digest")
+            .or(active.get("content_digest"));
+        assert!(pack_id.is_string());
+        digest == Some(&pack_id)
+    };
+    let first = simple();
+    let later = pack(
+        5,
+        PackData {
+            sources: vec![source(
+                "env:repo:other",
+                json!({"repo":"other"}),
+                "prov:other",
+            )],
+            provenance: vec![proof("prov:other", 4)],
+            ..PackData::default()
+        },
+    );
+    for mode in ["append", "update"] {
+        let workflow = Workflow::new();
+        workflow.confirm();
+        for pack in [&first, &later] {
+            assert!(!saved_as(&workflow, pack), "{mode}");
+            let reply = workflow.import(pack, Some(mode));
+            assert_eq!(reply["action"]["pack_updated"], true, "{mode}");
+            assert!(saved_as(&workflow, pack), "{mode}");
+
+            let before = fs::read(workflow.state()).unwrap();
+            let repeat = workflow.import(pack, Some(mode));
+            assert_eq!(repeat["action"]["pack_updated"], false, "{mode}");
+            assert_eq!(fs::read(workflow.state()).unwrap(), before, "{mode}");
+        }
+        // Only the last import can be recognized.
+        assert!(!saved_as(&workflow, &first), "{mode}");
+    }
+}
+
+#[test]
 fn update_reevaluates_replayed_inputs_and_unchanged_evidence() {
     let workflow = Workflow::new();
     workflow.confirm();
