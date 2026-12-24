@@ -256,6 +256,13 @@ fn the_offered_selector_names_a_known_dataset_or_module_and_passes_a_check() {
             ),
             "#repo=example",
         ),
+        (
+            &lists_dataset,
+            format!(
+                "#repo=other #type=other-parser #event.dataset=x.y | join({{{new} #event.dataset=z.w}}, field=user.name, max=10)"
+            ),
+            "#repo=example",
+        ),
     ] {
         for strict in [false, true] {
             let result = check(&format!("{query} | count()"), Some(pack), strict);
@@ -277,6 +284,19 @@ fn the_offered_selector_names_a_known_dataset_or_module_and_passes_a_check() {
                 "{selector} (strict={strict}): {followed:?}"
             );
         }
+    }
+    // A check that requires observed fields refuses a field that is only declared.
+    let mut example = source("example", "example-parser");
+    example["relationship"]["datasets"] = json!(["a.b"]);
+    let mut declared = field(&example, "#event.dataset");
+    declared["evidence_kind"] = json!("declared");
+    declared["coverage"] = json!({"declared": true});
+    let pack = pack_from(vec![example], vec![declared], vec![]);
+    for (strict, expected) in [
+        (false, "#repo=example #event.dataset=a.b"),
+        (true, "#repo=example"),
+    ] {
+        assert_eq!(offered(&unmapped_source(new, &pack, strict)), expected);
     }
     let message = unmapped_source(new, &datasets(&["a.b", "c.d", "e.f"]), false);
     assert!(
@@ -386,7 +406,7 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
             proof(
                 "prov:declared",
                 "manual-curation",
-                "declared-only",
+                "complete",
                 None,
                 "2026-05-01T00:00:00Z",
             ),
