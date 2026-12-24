@@ -48,6 +48,29 @@ impl Selected {
             replaces: replaces.display().to_string(),
         })
     }
+
+    /// Adds the chosen file and the way back to a failure to read it.
+    pub(crate) fn explain(&self, mut error: Diagnostic) -> Diagnostic {
+        if let Some(location) = &self.replaces {
+            error.message.push_str(&format!(
+                "{CHOSEN_NOTE}{}. Repair it, or {} to use the inventory at {} again.",
+                self.path.display(),
+                way_back(location),
+                location.display()
+            ));
+        }
+        error
+    }
+
+    /// The same for a failure that can have another cause than the chosen file.
+    pub(super) fn explain_if_unreadable(&self, error: Diagnostic) -> Diagnostic {
+        if self.replaces.is_some()
+            && read_status(&self.path, false).is_err_and(|found| found.message == error.message)
+        {
+            return self.explain(error);
+        }
+        error
+    }
 }
 
 /// The file that says which inventory stands in for `state`.
@@ -97,7 +120,7 @@ fn unusable(message: String) -> Diagnostic {
 }
 
 /// How to use the inventory at `location` again.
-fn way_back(location: &Path) -> String {
+pub(super) fn way_back(location: &Path) -> String {
     if state_location(None).is_ok_and(|default| same_state_file(&default, location)) {
         "send the inventory action restore-default without --state".into()
     } else {
@@ -136,25 +159,10 @@ pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
 }
 
 /// The default location, when `state` is the inventory chosen in its place.
-pub(super) fn replaced_by(state: &Path) -> Option<PathBuf> {
+fn replaced_by(state: &Path) -> Option<PathBuf> {
     let location = state_location(None).ok()?;
     let choice = choice_beside(&location).ok()??;
     same_state_file(state, &choice.state).then_some(location)
-}
-
-/// Adds the chosen file and the way back to a failure to read it.
-pub(super) fn explain(state: &Path, mut error: Diagnostic) -> Diagnostic {
-    if !error.message.contains(CHOSEN_NOTE)
-        && let Some(location) = replaced_by(state)
-    {
-        error.message.push_str(&format!(
-            "{CHOSEN_NOTE}{}. Repair it, or {} to use the inventory at {} again.",
-            state.display(),
-            way_back(&location),
-            location.display()
-        ));
-    }
-    error
 }
 
 /// Whether a failure names the chosen inventory or the choice itself, with the way back.
@@ -162,7 +170,7 @@ pub(crate) fn is_explained(error: &Diagnostic) -> bool {
     error.code == UNUSABLE || error.message.contains(CHOSEN_NOTE)
 }
 
-/// What brief output says instead of a failure that names the chosen inventory by its path.
+/// What brief output says instead of a failure that names a file of the inventory.
 pub(crate) fn brief_message(error: &Diagnostic) -> Option<String> {
     const BACK: &str = "send the inventory action restore-default to use the inventory at the default location again.";
     if error.code == UNUSABLE {
@@ -170,10 +178,21 @@ pub(crate) fn brief_message(error: &Diagnostic) -> Option<String> {
             "The chosen default inventory cannot be used. Put its file back, or {BACK} Full output names the file."
         ));
     }
-    let (reason, _) = error.message.split_once(CHOSEN_NOTE)?;
-    Some(format!(
-        "{reason} This inventory is chosen as the default. Repair it, or {BACK} Full output names the file."
-    ))
+    let (reason, chosen) = match error.message.split_once(CHOSEN_NOTE) {
+        Some((reason, _)) => (reason, true),
+        None => (error.message.as_str(), false),
+    };
+    let reason = match reason.split_once("Storage location ") {
+        Some((before, _)) => format!("{before}The storage location is inaccessible."),
+        None if chosen => reason.to_owned(),
+        None => return None,
+    };
+    let back = if chosen {
+        format!(" This inventory is chosen as the default. Repair it, or {BACK}")
+    } else {
+        String::new()
+    };
+    Some(format!("{reason}{back} Full output names the file."))
 }
 
 pub(super) fn make_default(
@@ -240,7 +259,7 @@ pub(super) fn make_default(
         fail(&format!(
             "The present default inventory {} cannot be read, so its environment cannot be compared. Repair it, or move it away if it is no longer needed. {}",
             current.path.display(),
-            error.message
+            current.explain(error).message
         ))
     })?;
     if let Some(present) = previous
@@ -264,7 +283,7 @@ pub(super) fn make_default(
     writer.commit_bytes(&bytes, MAX_CHOICE_BYTES)?;
 
     let mut message = format!(
-        "Everything that uses the default inventory now uses {named}, including hooks that are already installed. "
+        "Everything that uses the default inventory now uses {named}. That includes installed hooks when the program they start is this release or a later one. An older program at a fixed path goes on with the earlier map until you update it. "
     );
     message.push_str(&if previous.is_some() {
         format!("{} stays as it was. ", current.path.display())
@@ -313,6 +332,26 @@ pub(super) fn restorable(named: &Path) -> Result<PathBuf, Diagnostic> {
     }
 }
 
+/// Gives a file that is not a choice a free name beside it.
+fn set_aside(file: &Path) -> io::Result<PathBuf> {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".unreadable");
+    let mut kept = PathBuf::from(&name);
+    let mut number = 2;
+    while std::fs::symlink_metadata(&kept).is_ok() {
+        let mut next = name.clone();
+        next.push(format!("-{number}"));
+        kept = next.into();
+        number += 1;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The caller holds the writer lock of the choice, and no file has the new name."
+    )]
+    std::fs::rename(file, &kept)?;
+    Ok(kept)
+}
+
 pub(super) fn restore_default(
     named: &Path,
     include_quiet_census: bool,
@@ -323,22 +362,30 @@ pub(super) fn restore_default(
         choice_file(&location).ok_or_else(|| fail("Cannot resolve inventory state path."))?;
     let changed = std::fs::symlink_metadata(&file).is_ok();
     let mut previous = None;
+    let mut kept = String::new();
     if changed {
         let _writer = inventory_writer(&file)?;
-        previous = choice_beside(&location)
-            .ok()
-            .flatten()
-            .map(|choice| choice.state);
         let directory = file.parent().expect("The choice file is in a directory");
-        storage::remove_in(directory, &file)
-            .and_then(|()| storage::sync_directory(directory))
-            .map_err(|error| {
-                storage::access_error("LOCAL_IO", "cannot be removed", &file, &error)
-            })?;
+        match choice_beside(&location) {
+            Ok(choice) => {
+                previous = choice.map(|choice| choice.state);
+                storage::remove_in(directory, &file)
+            }
+            Err(_) => set_aside(&file).map(|name| {
+                kept = format!(
+                    " The file that could not be read as a choice is now {}.",
+                    name.display()
+                );
+            }),
+        }
+        .and_then(|()| storage::sync_directory(directory))
+        .map_err(|error| {
+            storage::access_error("LOCAL_IO", "cannot be taken away", &file, &error)
+        })?;
     }
     let (state, report) = read_status(&location, include_quiet_census).map_err(|mut error| {
         error.message = format!(
-            "Everything that uses the default inventory reads {named} again, but that file has a problem. {}",
+            "Everything that uses the default inventory reads {named} again, but that file has a problem. {}{kept}",
             error.message
         );
         error
@@ -354,6 +401,7 @@ pub(super) fn restore_default(
     if !crate::setup_cli::private_input_exists(&location)? {
         message.push_str(" There is no inventory there yet.");
     }
+    message.push_str(&kept);
     let mut extra = json!({"kind":"restore-default","changed":changed,"previous":previous,
         "message":message,"executes_searches":false});
     if !changed {

@@ -671,15 +671,12 @@ pub(crate) fn state_location(explicit: Option<PathBuf>) -> Result<PathBuf, Diagn
     Ok(path)
 }
 pub(crate) fn load_existing(path: &Path) -> Result<Option<InventoryState>, Diagnostic> {
-    let read = || {
-        if !crate::setup_cli::private_input_exists(path)? {
-            return Ok(None);
-        }
-        let state: InventoryState = read_json(path)?;
-        state.validate()?;
-        Ok(Some(state))
-    };
-    read().map_err(|error| default_inventory::explain(path, error))
+    if !crate::setup_cli::private_input_exists(path)? {
+        return Ok(None);
+    }
+    let state: InventoryState = read_json(path)?;
+    state.validate()?;
+    Ok(Some(state))
 }
 fn load(path: &Path) -> Result<InventoryState, Diagnostic> {
     match load_existing(path)? {
@@ -701,13 +698,6 @@ pub(crate) fn read_with_pack_reload<S, P>(
 }
 
 pub(crate) fn read_consistent<T>(
-    path: &Path,
-    read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
-) -> Result<T, Diagnostic> {
-    read_settled(path, read).map_err(|error| default_inventory::explain(path, error))
-}
-
-fn read_settled<T>(
     path: &Path,
     mut read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
@@ -1569,7 +1559,8 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
             .or_else(|| request.and_then(|r| r.state.map(PathBuf::from))),
     )?;
     let path = selected.path.as_path();
-    let (state, mut report) = read_status(path, !args.brief)?;
+    let (state, mut report) =
+        read_status(path, !args.brief).map_err(|error| selected.explain(error))?;
     report.default_inventory = selected.report();
     if !args.brief {
         note_status_row_limit(&state, path, &mut report);
@@ -1652,7 +1643,7 @@ fn interactive_result(result: Result<i32, Diagnostic>) -> Result<i32, Diagnostic
 }
 
 pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
-    let named = state_location(args.state)?;
+    let named = state_location(args.state.clone())?;
     let request = args
         .request
         .as_deref()
@@ -1666,6 +1657,14 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         }) => Selected::given(default_inventory::restorable(&named)?),
         _ => default_inventory::follow(named)?,
     };
+    run_on(&selected, request, args).map_err(|error| selected.explain_if_unreadable(error))
+}
+
+fn run_on(
+    selected: &Selected,
+    request: Option<InventoryRequest>,
+    args: InventoryArgs,
+) -> Result<i32, Diagnostic> {
     let path = selected.path.as_path();
     if args.setup_key {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -1680,7 +1679,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             note_status_row_limit(&state, path, &mut report);
         }
         if args.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            let capture_status = crate::capture_cli::feedback::read_status(&selected, &state);
+            let capture_status = crate::capture_cli::feedback::read_status(selected, &state);
             if args.json {
                 if args.brief {
                     let mut brief = status_brief(&state, path, &report, None);
@@ -1712,7 +1711,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             }
             return Ok(0);
         }
-        return interactive_result(interactive(&selected, state, report));
+        return interactive_result(interactive(selected, state, report));
     }
     let request = if args.next_probe {
         InventoryRequest {
@@ -1853,7 +1852,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
         _ => None,
     };
     let is_reconcile = matches!(request.action, InventoryAction::Reconcile { .. });
-    let (report, extra, state) = act(&selected, request.action, !args.brief)?;
+    let (report, extra, state) = act(selected, request.action, !args.brief)?;
     if args.json {
         if args.brief {
             let action = action_brief(&extra);
@@ -2966,7 +2965,16 @@ fn act(
                 action,
                 WORK_EVIDENCE_BYTES,
                 include_quiet_census,
-            )?;
+            )
+            .map_err(|error| match &selected.replaces {
+                Some(location) if error.message.starts_with(INVENTORY_EXISTS) => fail(&format!(
+                    "{INVENTORY_EXISTS}{} is chosen as the default in place of {}. Resume it, select a new --state path, or {} to use the inventory at the default location again.",
+                    selected.path.display(),
+                    location.display(),
+                    default_inventory::way_back(location)
+                )),
+                _ => error,
+            })?;
             report.default_inventory = selected.report();
             Ok((report, extra, state))
         }
@@ -7290,14 +7298,9 @@ fn apply(
         }
         InventoryAction::Init {} => {
             if path.exists() {
-                return Err(fail(&match default_inventory::replaced_by(path) {
-                    None => format!("{INVENTORY_EXISTS}resume it or select a new --state path."),
-                    Some(location) => format!(
-                        "{INVENTORY_EXISTS}{} is chosen as the default in place of {}. Resume it, select a new --state path, or send the inventory action restore-default without --state to use the inventory at the default location again.",
-                        path.display(),
-                        location.display()
-                    ),
-                }));
+                return Err(fail(&format!(
+                    "{INVENTORY_EXISTS}resume it or select a new --state path."
+                )));
             }
             Ok(json!({"initialized":true,"executes_searches":false}))
         }
@@ -8802,8 +8805,9 @@ fn parser_setup_guide() -> Result<(), Diagnostic> {
 }
 
 pub(crate) fn setup_default_parser_key() -> Result<(), Diagnostic> {
-    let path = state_path(None)?;
-    setup_parser_key(&path, &load(&path)?)
+    let selected = selected_state(None)?;
+    let state = load(&selected.path).map_err(|error| selected.explain(error))?;
+    setup_parser_key(&selected.path, &state)
 }
 
 fn setup_parser_key(path: &Path, state: &InventoryState) -> Result<(), Diagnostic> {

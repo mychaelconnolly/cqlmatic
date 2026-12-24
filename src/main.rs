@@ -685,7 +685,7 @@ fn read_inventory(
     pack: Option<&Pack>,
 ) -> Result<(Option<SavedInventory>, bool), Diagnostic> {
     let path = selected.path.as_path();
-    if !setup_cli::private_input_exists(path)? {
+    if !setup_cli::private_input_exists(path).map_err(|error| selected.explain(error))? {
         return if strict {
             Err(input_error("Selected inventory state does not exist."))
         } else {
@@ -704,7 +704,8 @@ fn read_inventory(
             Some(quick) => load_active_pack(&quick.state),
             None => Ok(None),
         },
-    )?;
+    )
+    .map_err(|error| selected.explain(error))?;
     let (mut quick, target_applied, candidate_context) = selection;
     if let Some(quick) = &mut quick {
         quick.active_pack = active_pack;
@@ -780,8 +781,9 @@ fn prepare_inventory_selection(
     Ok((Some(quick), target_applied))
 }
 
-fn read_inventory_state(path: &Path) -> Result<InventoryState, Diagnostic> {
-    inventory_cli::read_consistent(path, parse_inventory_state)
+fn read_inventory_state(selected: &Selected) -> Result<InventoryState, Diagnostic> {
+    inventory_cli::read_consistent(&selected.path, parse_inventory_state)
+        .map_err(|error| selected.explain(error))
 }
 
 fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
@@ -839,10 +841,11 @@ fn load_bound_pack<T>(
 }
 
 /// The saved inventory and its active pack, from one consistent read.
-fn inventory_active_pack(selected: Option<PathBuf>) -> Result<(InventoryState, Pack), Diagnostic> {
-    let explicit = selected.is_some();
-    let path = inventory_cli::state_path(selected)?;
-    if !setup_cli::private_input_exists(&path)? {
+fn inventory_active_pack(named: Option<PathBuf>) -> Result<(InventoryState, Pack), Diagnostic> {
+    let explicit = named.is_some();
+    let selected = inventory_cli::selected_state(named)?;
+    let path = selected.path.as_path();
+    if !setup_cli::private_input_exists(path).map_err(|error| selected.explain(error))? {
         return Err(input_error(if explicit {
             "Selected inventory state does not exist."
         } else {
@@ -850,7 +853,8 @@ fn inventory_active_pack(selected: Option<PathBuf>) -> Result<(InventoryState, P
         }));
     }
     let (state, pack) =
-        inventory_cli::read_with_pack_reload(&path, parse_inventory_state, load_active_pack)?;
+        inventory_cli::read_with_pack_reload(path, parse_inventory_state, load_active_pack)
+            .map_err(|error| selected.explain(error))?;
     let pack = pack.ok_or_else(|| {
         input_error(
             "The inventory has no active pack yet. Run `cqlmatic status --json --summary` for the next inventory step, or pass a pack FILE.",
@@ -976,7 +980,7 @@ fn save_inventory_hints(
             "Quick inventory disappeared before leads could be saved.",
         ));
     }
-    let mut current = read_inventory_state(path)?;
+    let mut current = read_inventory_state(&quick.selected)?;
     if current.discovery_mode != quick.state.discovery_mode {
         return Err(input_error(
             "Quick inventory mode changed before leads could be saved.",
@@ -2357,7 +2361,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     .map(|named| {
                         let selected =
                             inventory_cli::default_inventory::follow(named.to_path_buf())?;
-                        read_inventory_state(&selected.path)
+                        read_inventory_state(&selected)
                     })
                     .transpose()?;
                 if let Some(target) = inventory.as_ref().and_then(|state| state.target.as_ref())
@@ -3575,7 +3579,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((added, notifications), (0, 2));
-        let saved = read_inventory_state(&path).unwrap();
+        let saved = read_inventory_state(&Selected::given(path.clone())).unwrap();
         assert_eq!(
             serde_json::to_value(&saved.refresh_attempts).unwrap(),
             serde_json::to_value(&imported.refresh_attempts).unwrap()

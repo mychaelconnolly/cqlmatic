@@ -544,7 +544,9 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         Err((health, reason)) => (*health, reason.clone(), None, GUARD_TIMEOUT_SECONDS, None),
     };
     let read = inventory.and_then(|selected| {
-        if !setup_cli::private_input_exists(&selected.path)? {
+        if !setup_cli::private_input_exists(&selected.path)
+            .map_err(|error| selected.explain(error))?
+        {
             return Ok(None);
         }
         Ok(crate::read_inventory(&selected, true, &mut Context::default(), None)?.0)
@@ -557,26 +559,26 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     let healthy = guard == Health::Ok;
     let needs_upgrade = guard.needs_upgrade(installed_version.as_deref());
     if args.json {
-        crate::line(
-            &json!({
-                "healthy": healthy,
-                "guard": guard,
-                "reason": reason,
-                "needs_upgrade": needs_upgrade,
-                "installed_version": installed_version,
-                "expected_version": CURRENT_VERSION,
-                "map": map,
-                "map_reason": map_error.as_ref().map(|error| &error.message),
-                "client": client_name,
-                "command": registered.as_ref().ok().map(|reg| reg.command.as_str()),
-                "invocation": registered.as_ref().ok().map(|reg| reg.invocation),
-                "timeout_seconds": registered.as_ref().ok().map(|reg| reg.timeout_seconds),
-                "elapsed_ms": elapsed_ms,
-                "settings_path": path,
-                "state_path": state,
-            })
-            .to_string(),
-        )?;
+        let mut report = json!({
+            "healthy": healthy,
+            "guard": guard,
+            "reason": reason,
+            "needs_upgrade": needs_upgrade,
+            "installed_version": installed_version,
+            "expected_version": CURRENT_VERSION,
+            "map": map,
+            "client": client_name,
+            "command": registered.as_ref().ok().map(|reg| reg.command.as_str()),
+            "invocation": registered.as_ref().ok().map(|reg| reg.invocation),
+            "timeout_seconds": registered.as_ref().ok().map(|reg| reg.timeout_seconds),
+            "elapsed_ms": elapsed_ms,
+            "settings_path": path,
+            "state_path": state,
+        });
+        if let Some(error) = &map_error {
+            report["map_reason"] = json!(error.message);
+        }
+        crate::line(&report.to_string())?;
     } else {
         let settings = path.display();
         let install = format!(
