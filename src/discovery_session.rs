@@ -3186,6 +3186,7 @@ fn run_native_step(
         return advance(&writer, &mut state);
     }
     if has_in_flight(&state) {
+        close_native_idle_period(&mut state, &discovery::timestamp())?;
         state.status = "cleanup-pending".into();
         store(&writer, &state)?;
         return current_output(&state);
@@ -3254,7 +3255,9 @@ fn run_native_step(
             "paused"
         }
         .into();
-        if !in_flight {
+        if in_flight {
+            close_native_idle_period(&mut state, &discovery::timestamp())?;
+        } else {
             state
                 .session
                 .as_mut()
