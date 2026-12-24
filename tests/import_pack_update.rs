@@ -2751,6 +2751,51 @@ fn discovery_requires_the_current_literal_review_and_carries_it_through_promotio
 }
 
 #[test]
+fn brief_import_refusals_keep_the_full_code_and_the_digest_to_confirm() {
+    let wf = Workflow::new();
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut invalid = flagged.clone();
+    invalid.data.sources[0]["selectors"]["type"] = json!(" ");
+    reseal(&mut invalid);
+    let mut mismatched = wf.import_action(&flagged, None);
+    mismatched["confirm_selector_digest"] = json!("0".repeat(64));
+    let brief = |action: Value, code: &str| {
+        refusal(wf.run(action.clone(), &[]), code);
+        let message = refusal(wf.run(action, &["--brief"]), code);
+        for private in [SOURCE, "alpha", &target().tenant, wf.0.to_str().unwrap()] {
+            assert!(!message.contains(private), "{message}");
+        }
+        assert!(
+            message.contains("Read the full command output"),
+            "{message}"
+        );
+        message
+    };
+
+    brief(
+        wf.import_action(&flagged, None),
+        "PACK_ENVIRONMENT_MISMATCH",
+    );
+    wf.confirm();
+    brief(mismatched, "PACK_SELECTOR_MISMATCH");
+    let message = brief(wf.import_action(&invalid, None), "PACK_SELECTOR_INVALID");
+    assert!(!message.contains("confirm_selector_digest"), "{message}");
+
+    let message = brief(wf.import_action(&flagged, None), "PACK_SELECTOR_REVIEW");
+    let digest = message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| word.len() == 64)
+        .unwrap();
+    assert_eq!(digest, flagged.content_digest);
+    let mut confirmed = wf.import_action(&flagged, None);
+    confirmed["confirm_selector_digest"] = json!(digest);
+    let reply = success(wf.run(confirmed, &["--brief"]));
+    assert_eq!(reply["action"]["not_applied_count"], 0, "{reply}");
+}
+
+#[test]
 fn unconfirmed_type_only_placeholder_cannot_hide_an_unknown_repository() {
     let wf = Workflow::new();
     let mut input = simple();
