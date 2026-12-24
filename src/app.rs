@@ -4421,7 +4421,10 @@ fn ground(
                             .entry(basis)
                             .or_default()
                             .insert(source.id.as_str());
-                        continue;
+                        // A form that only an older run observed leaves an incomplete listing open.
+                        if basis != TagFormEvidence::Historical {
+                            continue;
+                        }
                     }
                     match status {
                         Some(MapField::Unlisted) => {
