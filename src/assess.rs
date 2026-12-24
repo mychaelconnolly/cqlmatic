@@ -2165,13 +2165,12 @@ fn observe_limit<'a>(
     later: &'a [Step],
     rows: &[serde_json::Map<String, JsonValue>],
 ) -> Option<LimitEvidence<'a>> {
-    if let CapUnit::Groups(keys) = &cap.unit
-        && let Some(blocker) = later
+    let key_blocker = match &cap.unit {
+        CapUnit::Groups(keys) => later
             .iter()
-            .find(|step| !keeps_rows(step.semantic().as_ref(), Some(keys), rows.len()))
-    {
-        return Some(LimitEvidence::Blocked(stage_label(blocker)));
-    }
+            .find(|step| !keeps_rows(step.semantic().as_ref(), Some(keys), rows.len())),
+        _ => None,
+    };
     if cap.info.stage == "groupBy" && !matches!(cap.unit, CapUnit::Unknown) {
         let group = catalog::resolve(call)?;
         if !group.diagnostics.is_empty()
@@ -2183,9 +2182,11 @@ fn observe_limit<'a>(
             .arguments
             .get("field")
             .map(|field| catalog::fields(field));
-        if let Some(blocker) = later.iter().find(|step| {
-            matches!(step, Step::Case(_)) && !keeps_rows(step, group_keys.as_ref(), rows.len())
-        }) {
+        if matches!(cap.unit, CapUnit::Rows)
+            && let Some(blocker) = later.iter().find(|step| {
+                matches!(step, Step::Case(_)) && !keeps_rows(step, group_keys.as_ref(), rows.len())
+            })
+        {
             return Some(LimitEvidence::Blocked(stage_label(blocker)));
         }
         if !group
@@ -2196,13 +2197,20 @@ fn observe_limit<'a>(
             return Some(LimitEvidence::MayOmitGroups);
         }
     }
-    let (count, unit) = count_cap(&cap.unit, rows)?;
+    let unit = if key_blocker.is_some() {
+        &CapUnit::Rows
+    } else {
+        &cap.unit
+    };
+    let (count, unit) = count_cap(unit, rows)?;
     let bound = if cap.setting.is_some() {
         cap_spec(&cap.info.stage)?.default
     } else {
         cap.info.cap
     };
-    (count < bound).then_some(LimitEvidence::Below { count, unit, bound })
+    (count < bound)
+        .then_some(LimitEvidence::Below { count, unit, bound })
+        .or_else(|| key_blocker.map(|step| LimitEvidence::Blocked(stage_label(step))))
 }
 
 fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
