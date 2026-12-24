@@ -380,6 +380,319 @@ fn run_guard(temp: &Temp, repository: &str, query: &str) -> Option<Value> {
     (!output.stdout.is_empty()).then(|| serde_json::from_slice(&output.stdout).unwrap())
 }
 
+fn tag_form_pack(partial: bool, other_fields: Vec<Value>) -> Pack {
+    let aid = alpha_id();
+    let mut data = PackData {
+        sources: vec![source_record(
+            &aid,
+            Some("alpha_repo"),
+            Some("alpha-json"),
+            if partial {
+                &["prov:observed", "prov:fieldset"]
+            } else {
+                &["prov:observed"]
+            },
+            Some(W1_SOURCE),
+            None,
+        )],
+        fields: vec![
+            observed_field(
+                &aid,
+                "#event.outcome",
+                true,
+                Some(W1_FIELD),
+                &["prov:observed"],
+            ),
+            observed_field(&aid, "user.name", true, Some(W1_FIELD), &["prov:observed"]),
+        ],
+        provenance: vec![prov(
+            "prov:observed",
+            "ngsiem-api",
+            "complete",
+            "2026-01-02T00:05:00Z",
+            Some(W1_FIELD),
+        )],
+        ..PackData::default()
+    };
+    if partial {
+        data.provenance.push(prov(
+            "prov:fieldset",
+            "ngsiem-api",
+            "partial",
+            "2026-01-02T00:06:00Z",
+            Some(W1_FIELD),
+        ));
+    }
+    data.fields.extend(other_fields);
+    make_pack("2026-01-02T00:06:00Z", data)
+}
+
+#[test]
+fn tag_form_advice_replaces_unmapped_and_incomplete_advice() {
+    for partial in [false, true] {
+        let pack = tag_form_pack(partial, Vec::new());
+        for (filter, replacement) in [
+            ("event.outcome=failure", "#event.outcome"),
+            ("#user.name=example", "user.name"),
+        ] {
+            let query = format!("{ALPHA_LABEL} {filter}");
+            let checked = check_query(&query, Some(&pack), None, false);
+            assert_eq!(
+                checked.outcome,
+                Outcome::NeedsFix,
+                "{:?}",
+                checked.diagnostics
+            );
+            let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+            assert_eq!(advice.len(), 1, "{checked:?}");
+            assert!(
+                advice[0].contains(&format!("`{replacement}`")),
+                "{advice:?}"
+            );
+            assert!(advice[0].contains("observed"), "{advice:?}");
+            assert!(advice[0].contains(ALPHA_LABEL), "{advice:?}");
+            assert!(
+                checked
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("population_fields"))
+            );
+        }
+        for strict in [false, true] {
+            let matching = check_query(
+                &format!("{ALPHA_LABEL} #event.outcome=failure user.name=example"),
+                Some(&pack),
+                None,
+                strict,
+            );
+            assert_eq!(matching.outcome, Outcome::Ready, "{matching:?}");
+        }
+
+        let missing = check_query(
+            &format!("{ALPHA_LABEL} missing.field=*"),
+            Some(&pack),
+            None,
+            false,
+        );
+        if partial {
+            assert_eq!(missing.outcome, Outcome::Ready);
+            assert_eq!(
+                warnings(&missing, "CQL_INCOMPLETE_MAP"),
+                [format!(
+                    "missing.field is not listed in the map for {ALPHA_LABEL}; the map is incomplete (partial field listing). Measure it directly with population_fields: [{{\"source\":{{\"repo\":\"alpha_repo\",\"type\":\"alpha-json\"}},\"fields\":[\"missing.field\"]}}]."
+                )],
+            );
+        } else {
+            assert_eq!(missing.outcome, Outcome::NeedsFix);
+            assert_eq!(
+                warnings(&missing, "CQL_UNMAPPED_FIELD"),
+                [format!(
+                    "missing.field is not observed, documented or declared in the map for {ALPHA_LABEL}."
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn tag_form_advice_applies_to_reads_and_preserves_strict_grounding() {
+    let pack = tag_form_pack(true, Vec::new());
+    for read in [
+        "event.outcome=failure",
+        "| groupBy([event.outcome], limit=max)",
+        "| select([event.outcome])",
+        "| table([event.outcome], limit=10)",
+        "| count(event.outcome)",
+        r#"| regex("^failure", field=event.outcome)"#,
+        "(event.outcome=failure or user.name=example)",
+    ] {
+        for strict in [false, true] {
+            let checked = check_query(&format!("{ALPHA_LABEL} {read}"), Some(&pack), None, strict);
+            assert_eq!(
+                checked.outcome,
+                if strict {
+                    Outcome::NeedsContext
+                } else {
+                    Outcome::NeedsFix
+                },
+                "{read}, strict={strict}: {checked:?}",
+            );
+            let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+            assert_eq!(advice.len(), 1, "{read}, strict={strict}: {checked:?}");
+            assert!(advice[0].contains("`#event.outcome`"), "{advice:?}");
+            assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
+        }
+    }
+    let mixed = check_query(
+        &format!("{ALPHA_LABEL} event.outcome=* missing.field=*"),
+        Some(&pack),
+        None,
+        false,
+    );
+    let measurements = warnings(&mixed, "CQL_INCOMPLETE_MAP");
+    assert_eq!(measurements.len(), 1);
+    assert_selections(
+        &parse_population_fields(measurements[0]),
+        &[(alpha_scope(), vec!["missing.field"])],
+    );
+}
+
+#[test]
+fn tag_form_advice_respects_query_produced_fields_and_source_selection() {
+    let aid = alpha_id();
+    let bid = beta_id();
+    let pack = tag_form_pack(
+        true,
+        vec![observed_field(
+            &aid,
+            "#counted",
+            true,
+            Some(W1_FIELD),
+            &["prov:observed"],
+        )],
+    );
+    for write in [
+        r#"| event.outcome := "derived" | event.outcome=derived"#,
+        "| count(as=counted) | counted>0",
+    ] {
+        for strict in [false, true] {
+            let checked = check_query(&format!("{ALPHA_LABEL} {write}"), Some(&pack), None, strict);
+            assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+            assert!(warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty());
+        }
+    }
+
+    let mut data = pack.data;
+    data.sources.push(source_record(
+        &bid,
+        Some("beta_repo"),
+        Some("beta-syslog"),
+        &["prov:observed"],
+        Some(W1_SOURCE),
+        None,
+    ));
+    data.fields.push(observed_field(
+        &bid,
+        "event.outcome",
+        true,
+        Some(W1_FIELD),
+        &["prov:observed"],
+    ));
+    let pack = make_pack("2026-01-02T00:06:00Z", data);
+    for query in [
+        format!("{BETA_LABEL} event.outcome=failure"),
+        "event.outcome=failure".to_owned(),
+    ] {
+        let checked = check_query(&query, Some(&pack), None, false);
+        assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+    }
+    let checked = check_query(
+        &format!("{ALPHA_LABEL} event.outcome=failure"),
+        Some(&pack),
+        None,
+        false,
+    );
+    assert_eq!(checked.outcome, Outcome::NeedsFix, "{checked:?}");
+    assert!(
+        warnings(&checked, "CQL_UNMAPPED_FIELD")
+            .iter()
+            .any(|advice| advice.contains(ALPHA_LABEL) && advice.contains("`#event.outcome`"))
+    );
+    let checked = check_query(
+        &format!("{BETA_LABEL} #user.name=example"),
+        Some(&pack),
+        None,
+        false,
+    );
+    assert_eq!(
+        warnings(&checked, "CQL_UNMAPPED_FIELD"),
+        [format!(
+            "#user.name is not observed, documented or declared in the map for {BETA_LABEL}."
+        )],
+    );
+}
+
+#[test]
+fn tag_form_advice_reports_weaker_evidence() {
+    let aid = alpha_id();
+    let proof = &["prov:observed"];
+    let mut historical = observed_field(&aid, "#old.field", true, Some(W1_FIELD), proof);
+    historical["refresh_status"] = json!("not-reobserved");
+    let pack = tag_form_pack(
+        true,
+        vec![
+            historical,
+            declared_field(&aid, "#declared.field", proof),
+            documented_field(&aid, "#documented.field", proof),
+            observed_field(&aid, "#absent.field", false, Some(W1_FIELD), proof),
+        ],
+    );
+    for (field, detail) in [
+        ("old.field", "historical"),
+        ("declared.field", "declares"),
+        ("documented.field", "documents"),
+        ("absent.field", "measured but did not observe"),
+    ] {
+        let checked = check_query(
+            &format!("{ALPHA_LABEL} {field}=*"),
+            Some(&pack),
+            None,
+            false,
+        );
+        let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+        assert_eq!(advice.len(), 1, "{checked:?}");
+        assert!(advice[0].contains(&format!("`#{field}`")), "{advice:?}");
+        assert!(advice[0].contains(detail), "{advice:?}");
+        assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
+    }
+}
+
+#[test]
+fn tag_form_advice_reaches_cli_and_guard() {
+    let temp = Temp::new();
+    let pack = tag_form_pack(true, Vec::new());
+    let path = temp.pack_path("pack.json");
+    let state = base_inventory(vec![alpha_scope()], &pack, &path);
+    write_inventory(&temp, &state, &pack, &path);
+
+    let query = format!("{ALPHA_LABEL} event.outcome=failure");
+    let path = path.to_str().unwrap();
+    for flags in [vec![], vec!["--json", "--brief"]] {
+        let mut args = vec!["check", "--pack", path, &query];
+        let structured = !flags.is_empty();
+        args.extend(flags);
+        let output = run_cli(&temp, &args, None);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = String::from_utf8(if structured {
+            output.stdout
+        } else {
+            output.stderr
+        })
+        .unwrap();
+        assert!(text.contains("CQL_UNMAPPED_FIELD"), "{text}");
+        assert!(text.contains("`#event.outcome`"), "{text}");
+        assert!(!text.contains("population_fields"), "{text}");
+    }
+    let guard = run_guard(&temp, "synthetic-view", &query).expect("denial");
+    let output = &guard["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    let reason = output["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("CQL_UNMAPPED_FIELD"), "{reason}");
+    assert!(reason.contains("`#event.outcome`"), "{reason}");
+    assert!(!reason.contains("population_fields"), "{reason}");
+
+    let accepted = check_query(
+        &format!(
+            "// cqlmatic accept CQL_UNMAPPED_FIELD: the field appears after the parser change\n{query}"
+        ),
+        Some(&pack),
+        None,
+        false,
+    );
+    assert_eq!(accepted.outcome, Outcome::Ready, "{accepted:?}");
+    assert!(accepted.diagnostics.iter().any(app::is_accepted_blocking));
+}
+
 #[test]
 fn partial_fieldset_advises_before_measurement_then_distinguishes_real_from_typo() {
     let aid = alpha_id();
