@@ -49,6 +49,16 @@ impl Selected {
         })
     }
 
+    /// The refusal when the chosen inventory, which stands in for `location`, does not exist.
+    pub(crate) fn missing(&self, location: &Path) -> Diagnostic {
+        unusable(format!(
+            "The inventory chosen as the default, {}, does not exist. Put that file back, or {} to use the inventory at {} again.",
+            self.path.display(),
+            way_back(location),
+            location.display()
+        ))
+    }
+
     /// Adds the chosen file and the way back to a failure to read it.
     pub(crate) fn explain(&self, mut error: Diagnostic) -> Diagnostic {
         if let Some(location) = &self.replaces {
@@ -134,28 +144,27 @@ pub(super) fn way_back(location: &Path) -> String {
 /// The inventory to use for the state file that a command names: the one chosen in its place, or
 /// the file itself. The choice of the chosen inventory's own location is not followed.
 pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
-    let Some(choice) = choice_beside(&named)? else {
-        return Ok(Selected {
+    let selected = match choice_beside(&named)? {
+        Some(choice) => Selected {
+            named,
+            path: choice.state,
+            replaces: Some(choice.replaces),
+        },
+        None => Selected {
             replaces: replaced_by(&named),
             path: named.clone(),
             named,
-        });
+        },
     };
-    if std::fs::symlink_metadata(&choice.state)
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    // Also when a command names the chosen file itself: installed hooks would use a new inventory
+    // there at once, with an empty map or for another tenant.
+    if let Some(location) = &selected.replaces
+        && std::fs::symlink_metadata(&selected.path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        return Err(unusable(format!(
-            "The inventory chosen as the default, {}, does not exist. Put that file back, or {} to use the inventory at {} again.",
-            choice.state.display(),
-            way_back(&named),
-            choice.replaces.display()
-        )));
+        return Err(selected.missing(location));
     }
-    Ok(Selected {
-        named,
-        path: choice.state,
-        replaces: Some(choice.replaces),
-    })
+    Ok(selected)
 }
 
 /// The default location, when `state` is the inventory chosen in its place.

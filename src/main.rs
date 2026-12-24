@@ -686,10 +686,10 @@ fn read_inventory(
 ) -> Result<(Option<SavedInventory>, bool), Diagnostic> {
     let path = selected.path.as_path();
     if !setup_cli::private_input_exists(path).map_err(|error| selected.explain(error))? {
-        return if strict {
-            Err(input_error("Selected inventory state does not exist."))
-        } else {
-            Ok((None, false))
+        return match &selected.replaces {
+            Some(location) => Err(selected.missing(location)),
+            None if strict => Err(input_error("Selected inventory state does not exist.")),
+            None => Ok((None, false)),
         };
     }
     let (selection, active_pack) = inventory_cli::read_with_pack_reload(

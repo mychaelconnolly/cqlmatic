@@ -1610,7 +1610,11 @@ fn a_check_that_waited_names_a_chosen_inventory_that_is_gone() {
     home.act(Some(&new), make_default());
     let moved = new.with_extension("moved");
     let pack = home.0.join("new-parser.pack.json");
-    for source in [vec![], vec!["--pack", pack.to_str().unwrap()]] {
+    for source in [
+        vec![],
+        vec!["--pack", pack.to_str().unwrap()],
+        vec!["--inventory-state", new.to_str().unwrap()],
+    ] {
         let capture = running_capture(&new);
         let args = [&["check", NEW, "--json"], source.as_slice()].concat();
         let checked = std::thread::scope(|scope| {
