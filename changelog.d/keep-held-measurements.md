@@ -1,0 +1,1 @@
+- Mapping an older time window after a newer one no longer fails after its last search. Discovery keeps the map's later results, applies the rest of the run and warns where the two disagree. The same holds for undated results and for a census with `skip_conflicts`.
