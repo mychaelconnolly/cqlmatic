@@ -674,18 +674,23 @@ fn incomplete_key_coverage_lists_observed_sibling_paths_only() {
 
 #[test]
 fn filter_fields_also_check_pack_coverage() {
-    let result = assess::assess(
-        AssessRequest {
-            schema_version: 1,
-            id: None,
-            query: "#repo=example a.b.user=\"synthetic\" | count()".into(),
-            result: json!({"result":[{"_count":"24"}]}),
-            context: Context::default(),
-        },
-        Some(&coverage_pack()),
-    );
-    assert_eq!(result.outcome, AssessOutcome::Advisory);
-    finding(&result, "RESULT_KEY_COVERAGE", Severity::Warning);
+    for filter in [
+        r#"a.b.user="synthetic""#,
+        r#"| test(getField("a.b.user") == "synthetic")"#,
+    ] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("#repo=example {filter} | count()"),
+                result: json!({"result":[{"_count":"24"}]}),
+                context: Context::default(),
+            },
+            Some(&coverage_pack()),
+        );
+        assert_eq!(result.outcome, AssessOutcome::Advisory, "{filter}");
+        finding(&result, "RESULT_KEY_COVERAGE", Severity::Warning);
+    }
 }
 
 #[test]

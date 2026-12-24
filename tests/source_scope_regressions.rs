@@ -1923,6 +1923,10 @@ fn strict_checks_admit_only_saved_rows_that_could_pass_the_event_filter() {
             r#"| test(#event_simpleName == "EventB")"#,
             [false, false, false],
         ),
+        (
+            r##"| test(getField("#event_simpleName") == "EventB")"##,
+            [false, false, false],
+        ),
         // An event named inside another query, or as text, filters no rows here.
         (
             "| join(query={#repo=scope_example #event_simpleName=EventB}, field=aid)",
