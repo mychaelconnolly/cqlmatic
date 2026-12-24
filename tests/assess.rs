@@ -2615,6 +2615,51 @@ fn field_computations_keep_rows_when_group_keys_stay_visible() {
 }
 
 #[test]
+fn a_case_with_a_catch_all_can_keep_every_group() {
+    let rows = (0..5)
+        .map(|i| json!({"x": format!("x_{i}"), "_count": 1, "severity": "low"}))
+        .collect::<Vec<_>>();
+    let result = assess_accepted(
+        r#"groupBy([x], limit=max) | case { _count > 3 | severity := "high"; * | severity := "low" }"#,
+        json!({"result": rows}),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+    finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
+}
+
+#[test]
+fn a_case_that_can_drop_rows_or_change_a_grouping_key_stays_unverified() {
+    for stage in [
+        r#"case { _count > 3 | severity := "high"; _count <= 3 | severity := "low" }"#,
+        r#"case { _count > 3 | x=a | severity := "high"; * | severity := "low" }"#,
+        r#"case { _count > 3 | x := "rewritten"; * | severity := "low" }"#,
+        r#"case { _count > 3 | count(); * }"#,
+        r#"case { x=/(?<x>a)/ | severity := "high"; * | severity := "low" }"#,
+    ] {
+        let result = assess(
+            &format!("groupBy([x], limit=max) | {stage}"),
+            grouped_x_rows(5),
+        );
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::Inconclusive,
+            "{stage}: {:?}",
+            result.findings
+        );
+        assert!(
+            unverified_cap(&result, &["GroupMaxLimit"]),
+            "{stage}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
 fn filtering_or_overwriting_group_keys_blocks_the_group_limit_check() {
     let payload = json!({"result":[{"x":"a"},{"x":"a"}]});
     for stage in [r#"in(x, values=["a"])"#, "lower(x, as=x)", "x := lower(x)"] {
