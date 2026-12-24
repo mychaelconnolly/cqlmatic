@@ -1,0 +1,1 @@
+- Checks now name the tag or plain field form when the selected source has only that form, such as `#event.outcome` for `event.outcome`. Previously, the warning omitted the alternate name or suggested measuring the missing form on a partial field listing.

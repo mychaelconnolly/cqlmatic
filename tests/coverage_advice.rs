@@ -504,6 +504,7 @@ fn tag_form_advice_applies_to_reads_and_preserves_strict_grounding() {
         "| table([event.outcome], limit=10)",
         "| count(event.outcome)",
         r#"| regex("^failure", field=event.outcome)"#,
+        r#"| test(getField("event.outcome") == "failure")"#,
         "(event.outcome=failure or user.name=example)",
     ] {
         for strict in [false, true] {
@@ -523,6 +524,18 @@ fn tag_form_advice_applies_to_reads_and_preserves_strict_grounding() {
             assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
         }
     }
+    let repeated_source = check_query(
+        &format!("(({ALPHA_LABEL} event.outcome=failure) or ({ALPHA_LABEL} user.name=example))"),
+        Some(&pack),
+        None,
+        false,
+    );
+    assert!(
+        warnings(&repeated_source, "CQL_UNMAPPED_FIELD")
+            .iter()
+            .any(|advice| advice.contains("`#event.outcome`")),
+        "{repeated_source:?}",
+    );
     let mixed = check_query(
         &format!("{ALPHA_LABEL} event.outcome=* missing.field=*"),
         Some(&pack),
@@ -610,6 +623,25 @@ fn tag_form_advice_respects_query_produced_fields_and_source_selection() {
             "#user.name is not observed, documented or declared in the map for {BETA_LABEL}."
         )],
     );
+
+    let measured_zero = observed_field(
+        &aid,
+        "event.outcome",
+        false,
+        Some(W1_FIELD),
+        &["prov:observed"],
+    );
+    let pack = tag_form_pack(true, vec![measured_zero]);
+    let checked = check_query(
+        &format!("{ALPHA_LABEL} event.outcome=failure"),
+        Some(&pack),
+        None,
+        false,
+    );
+    let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+    assert_eq!(advice.len(), 1, "{checked:?}");
+    assert!(advice[0].contains(W1_FIELD), "{advice:?}");
+    assert!(!advice[0].contains("#event.outcome"), "{advice:?}");
 }
 
 #[test]
