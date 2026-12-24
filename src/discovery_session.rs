@@ -111,7 +111,8 @@ pub(super) fn binding(state: &State, session: &Session) -> Result<String, Diagno
     // Each plan keeps its own binding, so relabelling a checkpoint as another plan reads as
     // tampered. The earlier plan appends nothing.
     match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
+        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
+        SHORT_LISTING_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         PREVIOUS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
         SAMPLELESS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v3"),
@@ -537,12 +538,13 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             | "0.1.17"
             | "0.1.18"
             | "0.1.19"
+            | "0.1.20"
     ) && state.producer_version != producer;
     // Releases before 0.1.14 checked measurements by earlier rules.
     let earlier_measurements = historical_ended_attempts
         && !matches!(
             state.producer_version.as_str(),
-            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17" | "0.1.18" | "0.1.19"
+            "0.1.14" | "0.1.15" | "0.1.16" | "0.1.17" | "0.1.18" | "0.1.19" | "0.1.20"
         );
     for (index, attempt) in session.attempts.iter().enumerate() {
         let id = discovery::probe_id(state.request.repository(), &attempt.probe);
@@ -551,7 +553,8 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
         }
         if let Some(key) = &attempt.audit_key
             && (session.transport != Transport::Native
-                || state.discovery_algorithm != DISCOVERY_ALGORITHM
+                || ![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
+                    .contains(&state.discovery_algorithm.as_str())
                 || *key
                     != audit_key(
                         session,
@@ -628,10 +631,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             return Err(tampered());
         }
         if state.producer_version != producer
-            && !(matches!(
-                state.producer_version.as_str(),
-                "0.1.17" | "0.1.18" | "0.1.19"
-            ) && state.discovery_algorithm == DISCOVERY_ALGORITHM
+            && !(state.discovery_algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
                 && session.transport == Transport::Native)
             && (attempt.dispatch_phase.is_some()
                 || attempt.dispatch_ended_at.is_some()
@@ -1538,6 +1538,20 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
 
 /// Read the cause of the last ended attempt in a paused or time-expired run.
 pub fn ended_at_row_limit(state: &State) -> bool {
+    last_unusable_answer(state).is_some_and(|(query, rows)| rows > discovery::row_limit(query))
+}
+
+/// Whether that attempt found more field names than an earlier release accepts from a listing. It
+/// sent the listing without a limit, so every repeat ends the same way.
+pub fn ended_on_unlimited_listing(state: &State) -> bool {
+    last_unusable_answer(state).is_some_and(|(query, rows)| {
+        query.ends_with(" | fieldset()") && rows > discovery::MAX_FIELDS_PER_SOURCE
+    })
+}
+
+/// The query and the row count of the last ended attempt in a paused or time-expired run, if its
+/// answer was complete but unusable.
+fn last_unusable_answer(state: &State) -> Option<(&str, usize)> {
     if state.status != "paused"
         && !(state.status == "failed"
             && state
@@ -1545,20 +1559,16 @@ pub fn ended_at_row_limit(state: &State) -> bool {
                 .as_ref()
                 .is_some_and(|d| d.code == "MCP_DEADLINE"))
     {
-        return false;
+        return None;
     }
-    state
-        .session
-        .as_ref()
-        .and_then(|session| session.attempts.last())
-        .filter(|attempt| attempt.outcome == "completed-unusable")
-        .and_then(|attempt| attempt.terminal.as_ref())
-        .and_then(|evidence| {
-            capture_bytes(&evidence.raw_hex, &evidence.raw_sha256)
-                .ok()
-                .and_then(|raw| normalize_classified(&raw, true, evidence.framing()).ok())
-        })
-        .is_some_and(|result| result.rows.len() >= 10_000)
+    let attempt = state.session.as_ref()?.attempts.last()?;
+    if attempt.outcome != "completed-unusable" {
+        return None;
+    }
+    let evidence = attempt.terminal.as_ref()?;
+    let raw = capture_bytes(&evidence.raw_hex, &evidence.raw_sha256).ok()?;
+    let result = normalize_classified(&raw, true, evidence.framing()).ok()?;
+    Some((&attempt.probe.query, result.rows.len()))
 }
 
 fn complete_result(
@@ -1567,7 +1577,7 @@ fn complete_result(
     framing: ResultFraming,
 ) -> Result<Normalized, Diagnostic> {
     let normalized = normalize_classified(raw, true, framing)?;
-    if normalized.rows.len() >= 10000 {
+    if normalized.rows.len() > discovery::row_limit(&probe.query) {
         return Err(error(
             "SEARCH_ROW_LIMIT",
             "Result exceeds the evidence row budget.",
@@ -1656,7 +1666,7 @@ fn step_legacy_locked(
         })?;
         let normalized = remaining.and_then(|_| {
             normalize_fresh(&raw).and_then(|value| {
-                if value.rows.len() >= 10_000 {
+                if value.rows.len() > discovery::row_limit(&probe.query) {
                     Err(error(
                         "SEARCH_ROW_LIMIT",
                         "Result shape or row count exceeds the evidence budget.",
@@ -2120,13 +2130,22 @@ pub(super) fn rehearse(state: &State) -> Result<(Pack, DiscoverReport), Diagnost
     }
 }
 
+/// Saved captures must be consumed with the probe sequence of their own plan.
+fn replay_graph(plan: &str) -> discovery::Graph {
+    match plan {
+        PREVIOUS_DISCOVERY_ALGORITHM => discovery::Graph::Previous,
+        SHORT_LISTING_DISCOVERY_ALGORITHM => discovery::Graph::ShortListing,
+        _ => discovery::Graph::Current,
+    }
+}
+
 pub(super) fn replay_native(state: &State) -> (Option<Pack>, DiscoverReport) {
     let session = state.session.as_ref().expect("native session checked");
     replay_captures_for_plan(
         &state.request,
         &session.captures,
         session.sparse_fieldset_fallback,
-        state.discovery_algorithm == PREVIOUS_DISCOVERY_ALGORITHM,
+        replay_graph(&state.discovery_algorithm),
         false,
     )
 }
@@ -2137,7 +2156,7 @@ pub(super) fn replay_native_offline(state: &State) -> (Option<Pack>, DiscoverRep
         &state.request,
         &session.captures,
         session.sparse_fieldset_fallback,
-        state.discovery_algorithm == PREVIOUS_DISCOVERY_ALGORITHM,
+        replay_graph(&state.discovery_algorithm),
         true,
     )
 }
@@ -2146,15 +2165,17 @@ pub(super) fn replay_captures(
     request: &DiscoverRequest,
     captures: &BTreeMap<String, discovery::Capture>,
     sparse_fieldset_fallback: bool,
+    plan: &str,
 ) -> (Option<Pack>, DiscoverReport) {
-    replay_captures_for_plan(request, captures, sparse_fieldset_fallback, false, true)
+    let graph = replay_graph(plan);
+    replay_captures_for_plan(request, captures, sparse_fieldset_fallback, graph, true)
 }
 
 fn replay_captures_for_plan(
     request: &DiscoverRequest,
     captures: &BTreeMap<String, discovery::Capture>,
     sparse_fieldset_fallback: bool,
-    previous: bool,
+    graph: discovery::Graph,
     offline: bool,
 ) -> (Option<Pack>, DiscoverReport) {
     let (candidate, mut report) = if offline {
@@ -2163,23 +2184,16 @@ fn replay_captures_for_plan(
             &mut CapturedBackend(captures),
             captures,
             sparse_fieldset_fallback,
-            previous,
-        )
-    } else if previous {
-        discovery::execute_v5_with_policy(
-            request,
-            &mut CapturedBackend(captures),
-            Origin::Api,
-            Duration::from_secs(request.max_seconds),
-            sparse_fieldset_fallback,
+            graph,
         )
     } else {
-        discovery::execute_with_policy(
+        discovery::execute_graph(
             request,
             &mut CapturedBackend(captures),
             Origin::Api,
             Duration::from_secs(request.max_seconds),
             sparse_fieldset_fallback,
+            graph,
         )
     };
     if report.status == "complete" {
@@ -2777,7 +2791,11 @@ mod tests {
         .unwrap();
         assert_eq!(run_native(&path, &mut Native).unwrap().status, "complete");
         let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for producer in ["0.1.17", "0.1.18", "0.1.19"] {
+        saved["discovery_algorithm"] = serde_json::json!(SHORT_LISTING_DISCOVERY_ALGORITHM);
+        let state: State = serde_json::from_value(saved.clone()).unwrap();
+        saved["session"]["binding_sha256"] =
+            serde_json::json!(binding(&state, state.session.as_ref().unwrap()).unwrap());
+        for producer in SHORT_LISTING_PRODUCERS {
             saved["producer_version"] = serde_json::json!(producer);
             assert_eq!(
                 saved["session"]["attempts"][0]["dispatch_phase"],
@@ -2785,14 +2803,11 @@ mod tests {
             );
             fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
-            let history = inspect_state_for_producer(&path, "0.1.20").unwrap();
+            let history = inspect_state_for_producer(&path, "0.1.21").unwrap();
             assert_eq!(history.status, "activated");
             assert!(!has_in_flight(&history));
             assert_eq!(fs::read(&path).unwrap(), before);
-            assert_eq!(
-                require_current_producer(&history).is_err(),
-                env!("CARGO_PKG_VERSION") != producer
-            );
+            assert!(require_current_producer(&history).is_err());
 
             for case in [
                 "earlier-producer",
@@ -2824,7 +2839,7 @@ mod tests {
                 fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
                 let before = fs::read(&path).unwrap();
                 assert_eq!(
-                    inspect_state_for_producer(&path, "0.1.20")
+                    inspect_state_for_producer(&path, "0.1.21")
                         .unwrap_err()
                         .code,
                     "MCP_STATE_TAMPERED",

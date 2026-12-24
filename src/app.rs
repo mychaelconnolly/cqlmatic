@@ -5375,7 +5375,11 @@ fn source_listing(
         && let Some(listing) = inv.latest_field_listing(id)
     {
         let key = Some((Some(listing.end), Some(listing.retrieved)));
-        if listing.complete {
+        let complete = listing.complete.unwrap_or_else(|| {
+            crate::discovery::source_listing_coverage(pack, &source.provenance_ids)
+                != crate::discovery::ListingCoverage::Partial
+        });
+        if complete {
             latest_complete_main = latest_complete_main.max(key);
         } else {
             latest_partial = latest_partial.max(key);
