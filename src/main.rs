@@ -2429,10 +2429,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     return Ok(0);
                 }
                 let file = settle_native.expect("control checked");
-                let result = mcp::settle_native(path, &file)?;
-                let code = result.exit_code();
-                output(&result, false)?;
-                return Ok(code);
+                return emit_native_discovery(path, mcp::settle_native(path, &file)?);
             }
             if cancel || dispatch.is_some() || settle_cancelled.is_some() || (resume && mcp_mode) {
                 if mcp_mode == execute || (mcp_mode && credentials_file.is_some()) {
@@ -2555,18 +2552,20 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     match mcp::resumable_request(&state) {
                         Ok(request) => request,
                         Err(diagnostic) => {
-                            return emit_native_discovery(mcp::native_checkpoint_error(
-                                &state, diagnostic,
-                            )?);
+                            return emit_native_discovery(
+                                &state,
+                                mcp::native_checkpoint_error(&state, diagnostic)?,
+                            );
                         }
                     }
                 };
                 let info = match mcp::resumable_info(&state) {
                     Ok(info) => info,
                     Err(diagnostic) => {
-                        return emit_native_discovery(mcp::native_checkpoint_error(
-                            &state, diagnostic,
-                        )?);
+                        return emit_native_discovery(
+                            &state,
+                            mcp::native_checkpoint_error(&state, diagnostic)?,
+                        );
                     }
                 };
                 if info["transport"] != "native" {
@@ -2576,12 +2575,13 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 }
                 if !initializing {
                     match run_offline_native_state(&state, resume) {
-                        Ok(Some(code)) => return Ok(code),
+                        Ok(Some(step)) => return emit_native_discovery(&state, step),
                         Ok(None) => {}
                         Err(diagnostic) => {
-                            return emit_native_discovery(mcp::native_checkpoint_error(
-                                &state, diagnostic,
-                            )?);
+                            return emit_native_discovery(
+                                &state,
+                                mcp::native_checkpoint_error(&state, diagnostic)?,
+                            );
                         }
                     }
                 }
@@ -2597,7 +2597,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     Err(diagnostic) if resume || info["in_flight"] == true => {
                         let step = mcp::native_resume_sign_in_error(&state, diagnostic)
                             .or_else(|d| mcp::native_checkpoint_error(&state, d))?;
-                        return emit_native_discovery(step);
+                        return emit_native_discovery(&state, step);
                     }
                     Err(diagnostic) => return Err(diagnostic),
                 };
@@ -2614,7 +2614,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 } else {
                     mcp::run_native(&state, &mut client)?
                 };
-                return emit_native_discovery(result);
+                return emit_native_discovery(&state, result);
             }
             if resume {
                 return Err(input_error("--resume requires --state PATH."));
@@ -2768,7 +2768,10 @@ impl network::SearchBackend for OfflineNativeGuard {
 /// Handle native checkpoint states where no authenticated API action is possible, so a known
 /// pending unknown-job cleanup or terminal/local-only state is reported before credential checks.
 /// Returns `Ok(None)` whenever authenticated cleanup, resume, or search execution is required.
-fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, Diagnostic> {
+fn run_offline_native_state(
+    state: &Path,
+    resume: bool,
+) -> Result<Option<mcp::StepOutput>, Diagnostic> {
     let cleanup = mcp::native_cleanup_status(state)?;
     let status = cleanup["status"].as_str().unwrap_or("");
     let pending_total = cleanup["cleanup_summary"]["pending_total"]
@@ -2805,10 +2808,7 @@ fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, D
     }
 
     let mut guard = OfflineNativeGuard;
-    let result = mcp::run_native(state, &mut guard)?;
-    let code = result.exit_code();
-    output(&result, false)?;
-    Ok(Some(code))
+    mcp::run_native(state, &mut guard).map(Some)
 }
 
 fn resume_native_discovery(
@@ -2840,9 +2840,25 @@ fn resume_native_discovery(
     mcp::run_native(state, backend)
 }
 
-fn emit_native_discovery(step: mcp::StepOutput) -> Result<i32, Diagnostic> {
-    output(&step, false)?;
-    Ok(step.exit_code())
+fn emit_native_discovery(state: &Path, step: mcp::StepOutput) -> Result<i32, Diagnostic> {
+    let code = step.exit_code();
+    if code == 2 {
+        if let Some(diagnostic) = step.diagnostics.first() {
+            emit_failure(diagnostic);
+        }
+        let _ = output(&mcp::native_failure_report(state, json!(step)), false);
+    } else {
+        output(&step, false)?;
+    }
+    Ok(code)
+}
+
+fn emit_failure(diagnostic: &Diagnostic) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}",
+        serde_json::to_string(diagnostic).unwrap_or_else(|_| "{\"code\":\"ERROR\"}".into())
+    );
 }
 
 fn install_cancel() -> Result<(), Diagnostic> {
@@ -2867,6 +2883,18 @@ fn install_cancel() -> Result<(), Diagnostic> {
 }
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let native_state = match &cli.command {
+        Some(Command::Env {
+            command:
+                EnvCommand::Discover {
+                    execute: true,
+                    mcp: false,
+                    state: Some(path),
+                    ..
+                },
+        }) => Some(path.clone()),
+        _ => None,
+    };
     let brief = matches!(
         &cli.command,
         Some(Command::Status(inventory_cli::StatusArgs {
@@ -2914,11 +2942,13 @@ fn main() -> ExitCode {
             } else {
                 d
             };
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{}",
-                serde_json::to_string(&d).unwrap_or_else(|_| "{\"code\":\"ERROR\"}".into())
-            );
+            emit_failure(&d);
+            if let Some(path) = native_state
+                && d.code != "OUTPUT_IO"
+            {
+                let report = json!({"mode": "native", "status": "error", "diagnostics": [d]});
+                let _ = output(&mcp::native_failure_report(&path, report), false);
+            }
             ExitCode::from(2)
         }
     }

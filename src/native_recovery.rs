@@ -665,7 +665,55 @@ fn resume_unavailable_reason(
 pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
     let state = inspect_state(path)?;
     let session = require_native_session(&state)?;
-    let now = session::clock(&state);
+    native_cleanup_status_for(&state, session)
+}
+
+/// Complete the report of a saved native command that ends with exit code 2 with what its checkpoint
+/// holds. Fields the report already has stay. Reading takes no lock and changes nothing, and without
+/// a readable checkpoint the report stays as it is.
+pub fn native_failure_report(path: &Path, mut report: Value) -> Value {
+    let busy = report["diagnostics"][0]["code"] == "PACK_BUSY";
+    if let Ok(state) = inspect_state(path)
+        && let Ok(session) = require_native_session(&state)
+        && let Ok(mut status) = native_cleanup_status_for(&state, session)
+        && let Some(fields) = report.as_object_mut()
+    {
+        if busy {
+            // The process that holds the checkpoint is doing what the saved state would ask for.
+            status["next_action"] = json!(
+                "Another command is using this checkpoint. Wait until it ends, or press Ctrl-C in its terminal. Then repeat this command."
+            );
+        }
+        fields
+            .entry("answered")
+            .or_insert_with(|| json!(state.answers.len() + session.captures.len()));
+        fields
+            .entry("max_queries")
+            .or_insert_with(|| status["max_queries"].take());
+        // With an activation intent, a missing or unreadable target cannot confirm no update.
+        if state.activation.is_none() || status["active_pack_updated"] == true {
+            fields
+                .entry("active_pack_updated")
+                .or_insert_with(|| status["active_pack_updated"].take());
+        }
+        fields.insert(
+            "checkpoint".into(),
+            json!({
+                "status": status["status"].take(),
+                "in_flight": status["in_flight"].take(),
+                "cleanup_summary": status["cleanup_summary"].take(),
+                "next_action": status["next_action"].take(),
+            }),
+        );
+    }
+    report
+}
+
+fn native_cleanup_status_for(
+    state: &State,
+    session: &session::Session,
+) -> Result<Value, Diagnostic> {
+    let now = session::clock(state);
     let clock_at = session.native_clock_at(&now)?;
     let repo = state.request.repository();
 
@@ -731,22 +779,22 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
     }
 
     let pending_total = automatic_cleanup_available + manual_settlement_required;
-    let resumable_by_this_build = require_current_producer(&state).is_ok();
-    let expired = session::time_limit_passed(&state, clock_at);
-    let completion_branch = CompletionBranch::from_state(&state)?;
+    let resumable_by_this_build = require_current_producer(state).is_ok();
+    let expired = session::time_limit_passed(state, clock_at);
+    let completion_branch = CompletionBranch::from_state(state)?;
     let completion_outcome = completion_branch.map(CompletionBranch::outcome_label);
     let active_pack_updated = match completion_branch {
         Some(branch) => branch.active_pack_updated(),
-        None => visible_target(&state),
+        None => visible_target(state),
     };
-    let captures_complete = native_captures_complete(&state, resumable_by_this_build);
+    let captures_complete = native_captures_complete(state, resumable_by_this_build);
     let predecessor_error = if completion_branch.is_none() {
-        session::ensure_predecessor(&state).err()
+        session::ensure_predecessor(state).err()
     } else {
         None
     };
     let resume_unavailable = resume_unavailable_reason(
-        &state,
+        state,
         session,
         resumable_by_this_build,
         expired,
@@ -778,7 +826,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             Some(CompletionBranch::AllSkippedNoChange) => format!(
                 "{readonly_prefix} Native skip-conflicts census completed with no active pack change: all census sources conflicted with narrower retained selector restrictions, the predecessor pack was left unchanged, and the census receipt was retained (legacy status remains \"activated\" for completed checkpoints). Preserve the checkpoint and use its producing release for lifecycle actions."
             ),
-            None if ended_all_quiet(&state) => {
+            None if ended_all_quiet(state) => {
                 format!("{readonly_prefix} {}", native_proof::ALL_QUIET_IMPORT)
             }
             None => format!(
@@ -805,7 +853,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             attempt
                 .answer_received_at
                 .as_deref()
-                .is_some_and(|received| session.remaining(&state, received).is_ok())
+                .is_some_and(|received| session.remaining(state, received).is_ok())
         }) {
             "Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to stop saved API job IDs. Confirming deletion can recover the answer already saved for that search. If deletion is still pending, repeat `--resume` later.".into()
         } else if let Some(reason) = resume_unavailable {
@@ -842,7 +890,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             "All attempts are settled and the run is paused. Run `cqlmatic env discover --execute --state STATE --resume` with valid credentials to continue within the original budgets.".into()
         }
     } else if state.status == "activation-blocked" {
-        if predecessor_error.is_some() || inspect_activation_artifacts(&state).is_err() {
+        if predecessor_error.is_some() || inspect_activation_artifacts(state).is_err() {
             "Native discovery activation is blocked by a pack or receipt conflict; investigate the pack and receipt paths before retrying without `--resume`.".into()
         } else if state.request.scout_only {
             "Native scout-only completion is blocked (for example by a busy pack or receipt lock); no output pack was created or activated. Once the lock clears, retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish writing the scout receipt.".into()
@@ -850,7 +898,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             "Native discovery activation is blocked (for example by a busy pack or receipt lock); the active pack has not been updated. Once the lock clears, retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from saved captures.".into()
         }
     } else if state.status == "activating" {
-        if pending_activation_conflict(&state).is_some() {
+        if pending_activation_conflict(state).is_some() {
             "Native discovery activation was interrupted and detected a pack or receipt conflict (`MCP_ACTIVATION_CONFLICT`); investigate the pack and receipt before retrying without `--resume`.".into()
         } else if state.no_change.is_some() {
             if state.request.scout_only {
@@ -863,7 +911,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
         } else {
             "Native discovery activation was interrupted before the target pack was committed. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from the frozen intent.".into()
         }
-    } else if ended_all_quiet(&state) {
+    } else if ended_all_quiet(state) {
         native_proof::ALL_QUIET_IMPORT.into()
     } else if state.status == "failed" {
         "Native discovery reached a terminal failure with no unresolved remote jobs. A new run needs new state and receipt paths.".into()
@@ -884,7 +932,7 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
         "active_pack_updated": active_pack_updated,
         "producer_version": state.producer_version,
         "resumable_by_this_build": resumable_by_this_build,
-        "in_flight": session::has_in_flight(&state),
+        "in_flight": session::has_in_flight(state),
         "attempts": session.attempts.len(),
         "max_queries": state.request.max_queries,
         "active_milliseconds": session.active_millis(clock_at)?,
