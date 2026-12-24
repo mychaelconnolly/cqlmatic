@@ -1809,10 +1809,88 @@ fn age_checkpoint(run: &Run, closed_seconds: Option<i64>) {
         .enumerate()
     {
         attempt["dispatched_at"] = json!(at(index as i64 + 1));
+        if attempt["cleanup"].is_object() {
+            attempt["cleanup"]["last_failure"]["failed_at"] = json!(at(index as i64 + 2));
+        }
     }
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     run.save(&saved);
     mcp::inspect_state(&run.state).unwrap();
+}
+
+#[test]
+fn native_resume_charges_recorded_work_instead_of_time_away() {
+    let _lock = SIGNAL.lock().unwrap();
+    let mut outcomes = Vec::new();
+    let cases = [
+        ("pending deletion", "complete", 3),
+        ("pause save lost", "complete", 2),
+        ("process stopped during a poll", "complete", 3),
+        ("used active allowance", "MCP_DEADLINE", 1),
+    ];
+    for (case, _, _) in cases {
+        let run = Run::new(Transport::Native, 4);
+        let mut backend = Fake::for_run(&run);
+        let needs_cleanup = match case {
+            "pending deletion" => {
+                backend.fail_stop_job = Some("native-job-1".into());
+                assert_eq!(
+                    mcp::run_native(&run.state, &mut backend).unwrap().status,
+                    "cleanup-pending"
+                );
+                backend.fail_stop_job = None;
+                true
+            }
+            "process stopped during a poll" => {
+                backend.interrupt_poll = true;
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run_native(
+                        &run.state,
+                        &mut backend
+                    )))
+                    .is_err()
+                );
+                true
+            }
+            _ => {
+                backend.cancel_after = Some(1);
+                assert_eq!(
+                    mcp::run_native(&run.state, &mut backend).unwrap().status,
+                    "paused"
+                );
+                network::CANCELLED.store(false, Ordering::Relaxed);
+                let mut saved = run.saved();
+                saved["status"] = json!("needs-probes");
+                run.save(&saved);
+                false
+            }
+        };
+        age_checkpoint(&run, None);
+        if case == "used active allowance" {
+            let mut saved = run.saved();
+            saved["created_at"] = json!("2026-01-01T23:00:00Z");
+            saved["session"]["periods"][0]["start"] = saved["created_at"].clone();
+            saved["session"]["binding_sha256"] = json!(binding(&saved));
+            run.save(&saved);
+        }
+        if needs_cleanup {
+            assert_eq!(
+                mcp::recover_native_cleanup(&run.state, &mut backend)
+                    .unwrap()
+                    .status,
+                "paused"
+            );
+        }
+        let outcome = mcp::resume(&run.state)
+            .and_then(|_| mcp::run_native(&run.state, &mut backend))
+            .map(|result| result.status.to_owned())
+            .unwrap_or_else(|diagnostic| diagnostic.code);
+        outcomes.push((case, outcome, backend.starts.len()));
+    }
+    assert_eq!(
+        outcomes,
+        cases.map(|(case, status, starts)| (case, status.to_owned(), starts))
+    );
 }
 
 #[test]
