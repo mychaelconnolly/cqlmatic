@@ -2041,6 +2041,11 @@ fn expression_fields(value: &Value, fields: &mut BTreeSet<String>) {
         }
         Value::Call(call) => {
             if let Some(resolved) = catalog::resolve(call) {
+                if resolved.function.name == "getField"
+                    && let Some(Value::String(field)) = resolved.arguments.get("source")
+                {
+                    fields.insert(field.clone());
+                }
                 for (name, value) in resolved.ordered {
                     match resolved.function.argument_role(&name) {
                         ArgumentRole::InputField => fields.extend(catalog::fields(value)),
