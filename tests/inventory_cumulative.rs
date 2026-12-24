@@ -1033,6 +1033,42 @@ fn batch_rejects_truncated_retained_native_measurement_proof_atomically() {
     assert_batch_rejects_invalid_native_measurement_proof(false);
 }
 
+#[test]
+fn import_refuses_changed_retained_proof_and_damaged_new_proof() {
+    let ws = Workspace::new("import-native-proof");
+    ws.confirm_full_selected();
+    let first = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+    let next = ws.run_native(
+        native_full_request(2, 3, None),
+        &["user", "source_ip"],
+        None,
+    );
+    ws.import_native(&first);
+    let saved = fs::read(ws.state()).unwrap();
+    let state: Value = serde_json::from_slice(&saved).unwrap();
+    let retained = state["native_runs"][0]["path"].as_str().unwrap();
+    let retained_bytes = fs::read(retained).unwrap();
+    let action = json!({"kind":"import-pack","mode":"update","pack_file":next.pack,
+        "native_proof_file":next.state});
+    let refuse = |code: &str| {
+        let output = ws.send(action.clone());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(fs::read(ws.state()).unwrap(), saved);
+    };
+    fs::write(retained, fs::read(&next.state).unwrap()).unwrap();
+    refuse("INVENTORY_INPUT");
+    let mut reformatted = retained_bytes.clone();
+    reformatted.push(b'\n');
+    fs::write(retained, reformatted).unwrap();
+    refuse("INVENTORY_INPUT");
+    fs::write(retained, retained_bytes).unwrap();
+
+    fs::write(&next.state, b"{").unwrap();
+    refuse("MCP_STATE_TAMPERED");
+}
+
 fn assert_batch_rejects_invalid_native_measurement_proof(missing: bool) {
     let ws = Workspace::new("batch-native-proof");
     ws.confirm_full_selected();
@@ -1553,6 +1589,15 @@ fn stale_carried_documented_partial_field_cannot_downgrade_later_complete_listin
 
 #[test]
 fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_measurement_proof() {
+    assert_plain_pack_needs_proof_after_relay(false);
+}
+
+#[test]
+fn legacy_relay_snapshot_supplies_its_fields_after_import() {
+    assert_plain_pack_needs_proof_after_relay(true);
+}
+
+fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
     let ws = Workspace::new("relay-full-then-plain-unproven-field");
     ws.confirm_full_selected();
 
@@ -1560,6 +1605,16 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
     let source = &after_relay["status"]["sources"][0];
     assert_eq!(source["field_coverage"]["listing"], "complete", "{source}");
     assert_eq!(source["measurements"], "done", "{source}");
+
+    if legacy {
+        let mut saved = read_json(&ws.state());
+        let fields = saved["discovery_runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("measured_fields");
+        assert!(fields.is_some());
+        write_json(&ws.state(), &saved);
+    }
 
     let after_plain = ws.import_plain_pack(
         "unproven-later.json",
@@ -1571,9 +1626,10 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
         "older-observation"
     );
     let source = &after_plain["status"]["sources"][0];
-    let unproven_field = source["fields"]
-        .as_array()
-        .unwrap()
+    let fields = source["fields"].as_array().unwrap();
+    let user = fields.iter().find(|f| f["field"] == "user").unwrap();
+    assert!(user.get("needs_measurement_proof").is_none(), "{user}");
+    let unproven_field = fields
         .iter()
         .find(|f| f["field"] == "z_unproven")
         .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));

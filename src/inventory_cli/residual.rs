@@ -292,12 +292,15 @@ pub(super) fn prepare(
     Ok((request, detail))
 }
 
-fn update(path: &Path, state: &InventoryState, proof: &Path) -> Result<(usize, bool), Diagnostic> {
-    let active = cumulative_pack(state)?
-        .current
-        .ok_or_else(|| fail("No active pack for residual retry history."))?;
-    let (request, audit) = native::audit_snapshot(state, proof, &active)?;
-    let index = inventory::ResidualEvidence::new(&active);
+fn update(
+    path: &Path,
+    state: &InventoryState,
+    proof: &Path,
+    active: Option<&Pack>,
+) -> Result<(usize, bool), Diagnostic> {
+    let active = active.ok_or_else(|| fail("No active pack for residual retry history."))?;
+    let (request, audit) = native::audit_snapshot(state, proof, active)?;
+    let index = inventory::ResidualEvidence::new(active);
     let (start, end) = interval(&request.start, &request.end)?;
     let (destination, owner, target) = identity(path, state)?;
     let (mut saved, invalid) = match read(&destination, &owner, &target) {
@@ -417,8 +420,14 @@ fn update(path: &Path, state: &InventoryState, proof: &Path) -> Result<(usize, b
 }
 
 /// Called with the inventory owner lock held, only after its durable commit succeeds.
-pub(super) fn after_import(path: &Path, state: &InventoryState, proof: &Path, reply: &mut Value) {
-    reply["residual_retry_record"] = match update(path, state, proof) {
+pub(super) fn after_import(
+    path: &Path,
+    state: &InventoryState,
+    proof: &Path,
+    active: Option<&Pack>,
+    reply: &mut Value,
+) {
+    reply["residual_retry_record"] = match update(path, state, proof, active) {
         Ok((count, recovered)) => json!({"status":"saved","records":count,"inventory_saved":true,
             "history_recovered":recovered}),
         Err(_) => json!({"status":"not-saved","inventory_saved":true,

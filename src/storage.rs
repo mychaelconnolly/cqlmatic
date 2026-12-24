@@ -154,6 +154,101 @@ pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
     Ok(p)
 }
 
+/// Checks the digest of a previously validated snapshot without building its records in memory.
+/// Noncanonical snapshots and snapshots from unknown writers still need the ordinary decoder.
+pub fn matches_retained_pack(
+    bytes: &[u8],
+    expected: &str,
+    environment: &crate::contracts::EnvironmentId,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header<'a> {
+        format_version: u32,
+        producer_version: &'a str,
+        profile_id: &'a str,
+        knowledge_revision: &'a str,
+        environment: crate::contracts::EnvironmentId,
+        created_at: &'a str,
+        content_digest: &'a str,
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<Header<'_>>(text) else {
+        return false;
+    };
+    if (header.producer_version != env!("CARGO_PKG_VERSION")
+        && !crate::mcp::known_historical_producer(header.producer_version))
+        || &header.environment != environment
+        || header.content_digest != expected
+        || crate::environment::validate_pack_header(
+            header.format_version,
+            &header.environment,
+            header.profile_id,
+            header.knowledge_revision,
+            header.created_at,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let digest_field = format!("\"content_digest\": \"{expected}\"");
+    let Some((before, after)) = text.split_once(&digest_field) else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    const BUFFER_BYTES: usize = 64 * 1024;
+    let mut digest = Sha256::new();
+    let mut buffer = Vec::with_capacity(BUFFER_BYTES);
+    let mut append = |chunk: &[u8]| {
+        if buffer.len() + chunk.len() > BUFFER_BYTES {
+            digest.update(&buffer);
+            buffer.clear();
+        }
+        if chunk.len() > BUFFER_BYTES {
+            digest.update(chunk);
+        } else {
+            buffer.extend_from_slice(chunk);
+        }
+    };
+    compact_json_chunks(before.as_bytes(), &mut append);
+    append(br#""content_digest":"""#);
+    compact_json_chunks(after.as_bytes(), append);
+    digest.update(&buffer);
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex == expected
+}
+
+fn compact_json_chunks(bytes: &[u8], mut append: impl FnMut(&[u8])) {
+    let mut in_string = false;
+    for part in bytes.split_inclusive(|&byte| byte == b'"') {
+        if in_string {
+            append(part);
+            if let Some(prefix) = part.strip_suffix(b"\"") {
+                in_string = prefix
+                    .iter()
+                    .rev()
+                    .take_while(|&&byte| byte == b'\\')
+                    .count()
+                    % 2
+                    != 0;
+            }
+        } else {
+            for token in part.split(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t')) {
+                if !token.is_empty() {
+                    append(token);
+                }
+            }
+            in_string = part.ends_with(b"\"");
+        }
+    }
+}
+
 fn durability_error(error: std::io::Error) -> Diagnostic {
     Diagnostic::error(
         "PACK_DURABILITY",
@@ -716,6 +811,31 @@ mod tests {
             PackData::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn retained_pack_digest_shortcut_requires_a_known_writer_and_compatible_header() {
+        let mut pack = empty("2026-01-01T00:00:00Z");
+        let old_revision = crate::environment::compatible_knowledge_revisions()
+            .find(|revision| *revision != crate::environment::KNOWLEDGE_REVISION)
+            .unwrap();
+        for (writer, revision, shortcut) in [
+            ("0.1.19", old_revision, true),
+            ("unknown", old_revision, false),
+            ("999.0.0", old_revision, false),
+            ("0.1.19", "incompatible", false),
+        ] {
+            pack.producer_version = writer.into();
+            pack.knowledge_revision = revision.into();
+            pack.content_digest = pack.digest().unwrap();
+            let bytes = serde_json::to_vec_pretty(&pack).unwrap();
+            assert_eq!(
+                matches_retained_pack(&bytes, &pack.content_digest, &pack.environment),
+                shortcut,
+                "{writer} {revision}"
+            );
+            assert_eq!(decode_pack(&bytes).is_ok(), revision == old_revision);
+        }
     }
 
     #[test]
