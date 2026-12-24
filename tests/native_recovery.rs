@@ -130,7 +130,7 @@ struct MockBackend {
     cleanup_checkpoint: Option<PathBuf>,
     cancel_cleanup_wait: bool,
     signal_after_stop: bool,
-    wait_for_search_deadline: bool,
+    cleanup_delay: Option<Duration>,
     use_wall_time: bool,
     start_error_code: Option<&'static str>,
     reported_phase: Option<DispatchPhase>,
@@ -246,8 +246,8 @@ impl SearchBackend for MockBackend {
         if self.cancel_cleanup_wait {
             network::CANCELLED.store(true, Ordering::Relaxed);
         }
-        if self.wait_for_search_deadline {
-            std::thread::sleep(Duration::from_millis(1100));
+        if let Some(delay) = self.cleanup_delay {
+            std::thread::sleep(delay);
         }
         self.cleanup_clock = Some(wake);
         Ok(())
@@ -462,11 +462,11 @@ fn cleanup_wait_uses_the_original_search_deadline_for_the_finished_answer() {
     let _lock = SIGNAL.lock().unwrap();
     let mut request = mcp::resumable_request(&Run::new(Transport::Native, 2).state).unwrap();
     request.sources.truncate(1);
-    request.max_seconds = 1;
+    request.max_seconds = 3;
     let run = Run::with_request(Transport::Native, request);
     let mut backend = MockBackend {
         fail_first_stop_of: Some("native-job-1"),
-        wait_for_search_deadline: true,
+        cleanup_delay: Some(Duration::from_millis(3200)),
         ..Default::default()
     };
     let final_step = mcp::run_native(&run.state, &mut backend).unwrap();
@@ -483,11 +483,11 @@ fn cleanup_wait_uses_the_original_search_deadline_for_the_finished_answer() {
 fn cleanup_wait_that_exhausts_the_process_deadline_can_resume() {
     let _lock = SIGNAL.lock().unwrap();
     let mut request = mcp::resumable_request(&Run::new(Transport::Native, 2).state).unwrap();
-    request.max_seconds = 1;
+    request.max_seconds = 3;
     let run = Run::with_request(Transport::Native, request);
     let mut backend = MockBackend {
         fail_first_stop_of: Some("native-job-1"),
-        wait_for_search_deadline: true,
+        cleanup_delay: Some(Duration::from_millis(3200)),
         ..Default::default()
     };
     let paused = mcp::run_native(&run.state, &mut backend).unwrap();
@@ -498,7 +498,12 @@ fn cleanup_wait_that_exhausts_the_process_deadline_can_resume() {
     assert_eq!(backend.starts.len(), 1);
     mcp::resume(&run.state).unwrap();
     let complete = mcp::run_native(&run.state, &mut backend).unwrap();
-    assert_eq!((complete.status, complete.answered), ("complete", 2));
+    assert_eq!(
+        (complete.status, complete.answered),
+        ("complete", 2),
+        "{}",
+        json!(complete)
+    );
     assert_eq!(backend.starts.len(), 2);
 }
 
