@@ -4290,7 +4290,7 @@ fn ground(
                     continue;
                 }
                 Err(basis) => {
-                    if context.require_observed || pack.is_none() {
+                    if pack.is_none() {
                         record_basis(&mut g, key.clone(), basis);
                         if context.require_observed {
                             g.missing.push(key);
@@ -4322,24 +4322,30 @@ fn ground(
             let coverage = candidates
                 .iter()
                 .map(|s| {
-                    (
-                        *s,
-                        primary.is_some_and(|p| p.has_fields(&s.id)).then(|| {
-                            map_field(
-                                records.get(s.id.as_str()).map_or(&[][..], Vec::as_slice),
-                                &read,
-                                &r.field,
-                            )
-                        }),
-                    )
+                    let fields = records.get(s.id.as_str()).map_or(&[][..], Vec::as_slice);
+                    let status = primary
+                        .is_some_and(|p| p.has_fields(&s.id))
+                        .then(|| map_field(fields, &read, &r.field));
+                    let other_form =
+                        if matches!(status, Some(MapField::Unlisted | MapField::NotObserved(_)))
+                            && r.is_direct_deployment_input()
+                            && s.selectors
+                                .as_ref()
+                                .is_none_or(|sel| !event_family_mismatch(sel, &r))
+                        {
+                            other_form_evidence(p, s, fields, &read, &r.field)
+                        } else {
+                            None
+                        };
+                    (*s, status, other_form)
                 })
                 .collect::<Vec<_>>();
 
             // A declaration can explain an otherwise unlisted input only at the
             // exact bound source. Explicit absence and strict checks take priority.
             if lenient
-                && let [(source, Some(MapField::Unlisted | MapField::OtherForm(_)) | None)] =
-                    coverage.as_slice()
+                && let [(source, Some(MapField::Unlisted) | None, other_form)] = coverage.as_slice()
+                && *other_form != Some(TagFormEvidence::Observed)
                 && r.is_direct_deployment_input()
                 && !r.in_selector.get()
                 && !r.uncertain_source
@@ -4372,9 +4378,12 @@ fn ground(
                 continue;
             }
 
+            let has_other_form = coverage
+                .iter()
+                .any(|(_, _, other_form)| other_form.is_some());
             if coverage
                 .iter()
-                .any(|(_, status)| matches!(status, Some(MapField::Listed)))
+                .any(|(_, status, _)| matches!(status, Some(MapField::Listed)))
             {
                 None
             } else if r.in_selector.get() {
@@ -4385,33 +4394,34 @@ fn ground(
                 Some("recorded kind field".into())
             } else if candidates.is_empty() {
                 Some("no mapped source matched selection".into())
-            } else if let Some(reason) = coverage.iter().find_map(|(_, status)| match status {
+            } else if let Some(reason) = coverage.iter().find_map(|(_, status, _)| match status {
                 Some(MapField::Covered(reason)) => Some(*reason),
                 _ => None,
             }) {
                 Some(reason.into())
-            } else if r.is_direct_deployment_input()
-                && let Some(message) = tag_form_advice(p, &r, &coverage)
-            {
-                tag_form_messages.insert(message);
+            } else if !has_other_form && !lenient {
                 None
-            } else if !lenient {
-                None
-            } else if coverage.iter().any(|(_, status)| status.is_none()) {
+            } else if !has_other_form && coverage.iter().any(|(_, status, _)| status.is_none()) {
                 let sources = labels(
                     coverage
                         .iter()
-                        .filter_map(|(s, status)| status.is_none().then_some(*s)),
+                        .filter_map(|(s, status, _)| status.is_none().then_some(*s)),
                 );
                 Some(format!("selected source has no field records ({sources})"))
             } else {
                 let mut unlisted_complete = Vec::new();
                 let mut unlisted_incomplete = Vec::new();
+                let mut fieldless = Vec::new();
+                let mut other_form_sources = BTreeMap::<TagFormEvidence, Vec<_>>::new();
                 let mut absent =
                     BTreeMap::<(Option<String>, NegativeRefresh, Option<String>), Vec<_>>::new();
-                for (source, status) in coverage {
+                for (source, status, other_form) in coverage {
+                    if let Some(basis) = other_form {
+                        other_form_sources.entry(basis).or_default().push(source);
+                        continue;
+                    }
                     match status {
-                        Some(MapField::Unlisted | MapField::OtherForm(_)) => {
+                        Some(MapField::Unlisted) => {
                             let listing =
                                 *listing_cache.entry(source.id.as_str()).or_insert_with(|| {
                                     let all_source_fields =
@@ -4430,7 +4440,7 @@ fn ground(
                                 }
                             }
                         }
-                        Some(MapField::NotObserved(negative)) => {
+                        Some(MapField::NotObserved(negative)) if !has_other_form => {
                             let skipped_newer = skipped_in_newer_run(p, source, negative);
                             let refresh_kind = negative_refresh_kind(p, source, negative);
                             absent
@@ -4442,6 +4452,7 @@ fn ground(
                                 .or_default()
                                 .push(source);
                         }
+                        None => fieldless.push(source),
                         _ => {}
                     }
                 }
@@ -4458,7 +4469,15 @@ fn ground(
                     entry.sources.extend(sources);
                     entry.fields.insert(r.field.clone());
                 }
-                if !unlisted_incomplete.is_empty() {
+                if has_other_form {
+                    tag_form_messages.insert(tag_form_advice(
+                        &r.field,
+                        other_form_sources,
+                        fieldless,
+                        &unlisted_incomplete,
+                    ));
+                    None
+                } else if !unlisted_incomplete.is_empty() {
                     let has_partial = unlisted_incomplete
                         .iter()
                         .any(|(_, listing)| *listing == SourceListing::Partial);
@@ -4516,6 +4535,9 @@ fn ground(
             record_basis(&mut g, key.clone(), basis);
         };
         if let Some(basis) = observation_error {
+            if context.require_observed {
+                g.missing.push(key.clone());
+            }
             record(basis);
             continue;
         }
@@ -4804,8 +4826,8 @@ fn ground(
             ),
         ));
     }
-    for message in tag_form_messages {
-        unmapped.push(Diagnostic::warning("CQL_UNMAPPED_FIELD", message));
+    for (code, message) in tag_form_messages {
+        unmapped.push(Diagnostic::warning(code, message));
     }
     for ((sources, kind), group) in incomplete_fields {
         let verb = if group.fields.len() == 1 { "is" } else { "are" };
@@ -5153,7 +5175,6 @@ enum MapField<'a> {
     Listed,
     Covered(&'static str),
     Unlisted,
-    OtherForm(&'a environment::LegacyField),
     NotObserved(&'a environment::LegacyField),
 }
 
@@ -5185,80 +5206,93 @@ fn map_field<'a>(
             && path_contains(path, read)
     }) {
         MapField::Covered("covered by documented parent")
-    } else if let Some(other) = records.iter().find_map(|(path, record)| {
-        (path.starts_with('#') != read.starts_with('#')
-            && record.path.trim_start_matches('#') == field.trim_start_matches('#'))
-        .then_some(*record)
-    }) {
-        MapField::OtherForm(other)
     } else {
         MapField::Unlisted
     }
 }
 
-fn tag_form_advice(
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TagFormEvidence {
+    Historical,
+    Declared,
+    Documented,
+    Observed,
+}
+
+fn other_form_evidence(
     pack: &Pack,
-    r: &Requirement,
-    coverage: &[(&environment::LegacySource, Option<MapField<'_>>)],
-) -> Option<String> {
-    if coverage
+    source: &environment::LegacySource,
+    fields: &[(String, &environment::LegacyField)],
+    read: &str,
+    field: &str,
+) -> Option<TagFormEvidence> {
+    fields
         .iter()
-        .any(|(_, field)| matches!(field, Some(MapField::NotObserved(_))))
-    {
-        return None;
-    }
-    let (source, other, historical) = coverage
-        .iter()
-        .filter_map(|(source, field)| {
-            let Some(MapField::OtherForm(other)) = field else {
-                return None;
-            };
-            if !source_matches_requirement(source, r)
-                || source
-                    .selectors
-                    .as_ref()
-                    .is_some_and(|selectors| event_family_mismatch(selectors, r))
-            {
-                return None;
-            }
-            let historical = pack_field_presence(pack, other, source, false).0 == Presence::Stale;
-            Some((*source, *other, historical))
+        .filter(|(path, other)| {
+            listed(other)
+                && path.starts_with('#') != read.starts_with('#')
+                && other.path.trim_start_matches('#') == field.trim_start_matches('#')
         })
-        .max_by_key(|(_, other, historical)| {
-            (!historical && field_is_observed(other), listed(other))
-        })?;
-    let (form, other_name) = if let Some(plain) = r.field.strip_prefix('#') {
+        .map(|(_, other)| {
+            if pack_field_presence(pack, other, source, false).0 == Presence::Stale {
+                TagFormEvidence::Historical
+            } else if field_is_observed(other) {
+                TagFormEvidence::Observed
+            } else if other.evidence_kind == "documented" {
+                TagFormEvidence::Documented
+            } else {
+                TagFormEvidence::Declared
+            }
+        })
+        .max()
+}
+
+fn tag_form_advice<'a>(
+    field: &str,
+    sources_by_evidence: BTreeMap<TagFormEvidence, Vec<&'a environment::LegacySource>>,
+    fieldless: Vec<&'a environment::LegacySource>,
+    incomplete: &[(&'a environment::LegacySource, SourceListing)],
+) -> (&'static str, String) {
+    let (form, other_name) = if let Some(plain) = field.strip_prefix('#') {
         ("plain field form", plain.to_owned())
     } else {
-        ("tag form", format!("#{}", r.field))
+        ("tag form", format!("#{field}"))
     };
-    let observed = !historical && field_is_observed(other);
-    let basis = if historical {
-        "The map has a historical record of"
-    } else if observed {
-        "The map observed"
-    } else if other.evidence_kind == "declared"
-        || other
-            .coverage
-            .as_ref()
-            .is_some_and(|c| c.declared == Some(true))
-    {
-        "The map declares"
-    } else if other.evidence_kind == "documented" {
-        "The map documents"
-    } else {
-        "The map measured but did not observe"
-    };
-    let action = if observed {
-        format!("Use `{other_name}`.")
-    } else {
-        format!("Check whether the query should use `{other_name}`.")
-    };
-    Some(format!(
-        "{basis} `{other_name}`, the {form} of `{}`, for {}. {action}",
-        r.field,
-        labels([source]),
-    ))
+    let mut message = sources_by_evidence
+        .into_iter()
+        .rev()
+        .map(|(evidence, sources)| {
+            let basis = match evidence {
+                TagFormEvidence::Observed => "The map observed",
+                TagFormEvidence::Documented => "The map documents",
+                TagFormEvidence::Declared => "The map declares",
+                TagFormEvidence::Historical => "The map has a historical record of",
+            };
+            format!(
+                "{basis} `{other_name}`, the {form} of `{field}`, for {}.",
+                labels(sources)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if fieldless.is_empty() && incomplete.is_empty() {
+        return ("CQL_UNMAPPED_FIELD", message);
+    }
+    let unknown = labels(
+        fieldless
+            .into_iter()
+            .chain(incomplete.iter().map(|(source, _)| *source)),
+    );
+    message.push_str(&format!(
+        " The map cannot tell whether `{field}` exists for {unknown}."
+    ));
+    let partial = incomplete
+        .iter()
+        .filter_map(|(source, listing)| (*listing == SourceListing::Partial).then_some(*source));
+    if let Some(hint) = population_fields_hint(partial, &BTreeSet::from([field.to_owned()])) {
+        message.push_str(&format!(" Measure it with population_fields: {hint}."));
+    }
+    ("CQL_INCOMPLETE_MAP", message)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -6215,17 +6249,16 @@ impl<'a> FieldFilter<'a> {
             if r.array && trimmed.ends_with("[]") {
                 array_reqs_set.insert(trimmed);
             }
+            let read = map_path(&r.field, r.field.starts_with('#'));
+            for (idx, byte) in read.bytes().enumerate() {
+                if byte == b'.' || byte == b'[' {
+                    doc_parent_prefixes.insert(read[..idx].to_owned());
+                }
+            }
             if lenient {
-                let read = map_path(&r.field, r.field.starts_with('#'));
                 if read.ends_with("[]") {
                     array_map_set.insert(read.clone());
                 }
-                for (idx, byte) in read.bytes().enumerate() {
-                    if byte == b'.' || byte == b'[' {
-                        doc_parent_prefixes.insert(read[..idx].to_owned());
-                    }
-                }
-                doc_parent_prefixes.insert(read.clone());
                 needed_map_paths.insert(read);
             }
         }
@@ -6279,7 +6312,9 @@ impl<'a> FieldFilter<'a> {
         {
             return true;
         }
-        if !self.lenient {
+        let document_container =
+            evidence == Some("documented") && matches!(data_type, Some("object" | "array"));
+        if !self.lenient && !document_container {
             return false;
         }
         let tag = is_tag == Some(true) || raw_path.starts_with('#');
@@ -6295,9 +6330,7 @@ impl<'a> FieldFilter<'a> {
         {
             return true;
         }
-        evidence == Some("documented")
-            && matches!(data_type, Some("object" | "array"))
-            && self.doc_parent_prefixes.contains(norm.as_ref())
+        document_container && self.doc_parent_prefixes.contains(norm.as_ref())
     }
 }
 

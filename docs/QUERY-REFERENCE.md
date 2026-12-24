@@ -26,7 +26,7 @@ Strict grounding normally requires qualifying source and field provenance with `
 
 Inspect `grounding.basis` for each read's evidence and any `CQL_UNMAPPED_FIELD skipped` reason, such as an `in()` source selector, metadata, a recorded kind field, missing source or field coverage, a documented parent or an array element record.
 
-If the map holds only the tag or only the plain field for the selected source, `CQL_UNMAPPED_FIELD` names that form and its evidence. On partial listings, the warning replaces `CQL_INCOMPLETE_MAP` measurement advice for that field. In strict mode, the warning accompanies the existing grounding requirement.
+If the map lists only the tag or only the plain field, the warning names that form, its evidence and the selected sources that list it. When another selected source has no field records or an incomplete listing with neither form, the advice is nonblocking `CQL_INCOMPLETE_MAP`. Any suggested measurement is scoped to partial listings that lack both forms. Otherwise the advice is blocking `CQL_UNMAPPED_FIELD`. In strict mode, either warning accompanies the existing grounding requirement.
 
 `CQL_VALUE_CASE` warns in ordinary mode when a case-sensitive `=`, `!=` or `in()` literal matches a selected field's sampled string only after folding ASCII letter case. The warning omits the samples and is advisory. Use the intended spelling or choose case-insensitive matching where appropriate. `--fail-on-warning` returns exit 1 for a warning even when the outcome is `ready`. Tag fields (`#...`) are excluded from `CQL_VALUE_CASE`.
 

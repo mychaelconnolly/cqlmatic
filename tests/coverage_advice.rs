@@ -756,6 +756,24 @@ fn tag_form_advice_names_every_source_with_the_other_form() {
             assert!(advice[0].contains(text), "{advice:?}");
         }
         assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
+
+        let second = discovery::source_id(&scope(Some("alpha_repo"), Some(SECOND_TYPE)));
+        let mut data = pack.data;
+        data.fields.retain(|record| record["source_id"] != second);
+        data.fields.push(documented_field(
+            &second,
+            "#event.outcome",
+            &["prov:observed"],
+        ));
+        let mixed = make_pack("2026-01-02T00:06:00Z", data);
+        let checked = check_query(BOTH_TYPES_QUERY, Some(&mixed), None, false);
+        let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+        assert_eq!(advice.len(), 1, "{checked:?}");
+        assert!(
+            advice[0].contains("observed `#event.outcome`, the tag form of `event.outcome`, for #repo=alpha_repo #type=alpha-json.")
+                && advice[0].contains("documents `#event.outcome`, the tag form of `event.outcome`, for #repo=alpha_repo #type=alpha-other."),
+            "{advice:?}",
+        );
     }
 }
 
@@ -838,21 +856,32 @@ fn tag_form_advice_uses_an_observed_tag_when_the_plain_form_was_measured_zero() 
                 &["prov:observed"],
             );
             let pack = tag_form_pack(partial, vec![measured_zero]);
-            let checked = check_query(
-                &format!("{ALPHA_LABEL} event.outcome=failure"),
-                Some(&pack),
-                None,
-                false,
-            );
-            let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
-            assert_eq!(advice.len(), 1, "{checked:?}");
-            assert!(advice[0].contains("`#event.outcome`"), "{advice:?}");
-            assert!(
-                checked
-                    .diagnostics
-                    .iter()
-                    .all(|d| !d.message.contains("population_fields"))
-            );
+            for strict in [false, true] {
+                let checked = check_query(
+                    &format!("{ALPHA_LABEL} event.outcome=failure"),
+                    Some(&pack),
+                    Some(evidence_for(&pack, None)),
+                    strict,
+                );
+                assert_eq!(
+                    checked.outcome,
+                    if strict {
+                        Outcome::NeedsContext
+                    } else {
+                        Outcome::NeedsFix
+                    },
+                    "{checked:?}"
+                );
+                let advice = warnings(&checked, "CQL_UNMAPPED_FIELD");
+                assert_eq!(advice.len(), 1, "{checked:?}");
+                assert!(advice[0].contains("`#event.outcome`"), "{advice:?}");
+                assert!(
+                    checked
+                        .diagnostics
+                        .iter()
+                        .all(|d| !d.message.contains("population_fields"))
+                );
+            }
         }
     }
 }

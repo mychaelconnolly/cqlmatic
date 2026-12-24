@@ -70,7 +70,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `CQL_ANSWER_REQUIRED` | The outcome is `needs-fix`: a [blocking warning](QUERY-REFERENCE.md#blocking-warnings) remains. Fix each one, or accept it with `// cqlmatic accept CODE: why the query is right` only when the query is right as written. |
 | `CQL_UNUSED_ACCEPT` | The comment is valid but the warning no longer applies. Remove the comment. This advisory allows the search and still counts for `--fail-on-warning`. |
 | `CQL_INVALID_ACCEPT` | Remove or correct malformed or duplicate comments. Name a blocking warning and explain the decision in at least eight non-space characters. |
-| `CQL_INCOMPLETE_MAP` | Check spelling and the source's listing coverage. For fields listed in this warning, measure them using `population_fields`. A known alternative tag or plain field form appears under `CQL_UNMAPPED_FIELD`. |
+| `CQL_INCOMPLETE_MAP` | Check spelling and the sources' listing coverage. If the warning names a tag or plain field form, look for the sources that list it and the sources where the requested form is still unknown. Use the suggested `population_fields` selection when present. An incomplete list cannot establish absence. |
 | `CQL_PARSER_UNREVIEWED`, `CQL_PARSER_DECLARATION` | Inspect the parser binding and measure the field before relying on population. |
 | `CQL_CAPTURE_FIELD_SAMPLE` | Compare the populated count to the returned rows. An empty sample is inconclusive about other events. |
 | Other `CQL_UNSUPPORTED_*` / capability findings | Read the referenced catalog record and [query reference](QUERY-REFERENCE.md). Some forms are intentionally outside the static profile. |
