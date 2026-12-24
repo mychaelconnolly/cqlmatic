@@ -697,6 +697,10 @@ fn only_types_the_query_can_select_are_listed() {
             "#repo=example | #type=type-e OR #type=type-f | count()",
             &types[4..],
         ),
+        (
+            "#repo=example (#type=type-e OR #type=type-f) (#type=type-f OR #type=type-a)",
+            &types[5..],
+        ),
         // A condition that does not name the types it selects.
         ("#repo=example | in(#type, values=[\"type-*\"])", &types[..]),
         (
