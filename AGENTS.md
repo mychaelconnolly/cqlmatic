@@ -55,7 +55,7 @@ Review regenerated schemas with request/result types and callers. Ordinary tests
 
 1. State requested behavior, assumptions, owned files and a success check before non-trivial changes. Trace callers, fixtures, schemas, examples and documentation before choosing the diff.
 2. Reuse existing helpers, the semantic plan and the renderer. Keep one Cargo package and current module boundaries. Prefer standard-library features and installed dependencies; avoid speculative abstractions and unrelated cleanup.
-3. Add a focused regression for non-trivial behavior. Preserve validation, error handling and compatibility. Run focused checks while editing, then the full commands above before handoff.
+3. Add a focused regression for non-trivial behavior. If the change decides what a check, a generated query, an import or a merge reports, also consider a [test with generated inputs](docs/DEVELOPMENT.md#tests-with-generated-inputs). Preserve validation, error handling and compatibility. Run focused checks while editing, then the full commands above before handoff.
 4. Give concurrent agents explicit file ownership. Never revert another contributor's work. Inspect the combined diff and stage explicit paths.
 5. Report what changed, checks actually run, remaining limits and the next action. Distinguish verified facts from assumptions.
 
