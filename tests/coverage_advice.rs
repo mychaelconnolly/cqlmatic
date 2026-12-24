@@ -452,6 +452,10 @@ fn tag_form_advice_replaces_unmapped_and_incomplete_advice() {
             assert!(advice[0].contains("observed"), "{advice:?}");
             assert!(advice[0].contains(ALPHA_LABEL), "{advice:?}");
             assert!(
+                advice[0].ends_with(&format!("Use `{replacement}` there.")),
+                "{advice:?}"
+            );
+            assert!(
                 checked
                     .diagnostics
                     .iter()
@@ -654,6 +658,12 @@ fn tag_form_advice_reports_weaker_evidence() {
         assert_eq!(advice.len(), 1, "{checked:?}");
         assert!(advice[0].contains(&format!("`#{field}`")), "{advice:?}");
         assert!(advice[0].contains(detail), "{advice:?}");
+        assert!(
+            advice[0].ends_with(&format!(
+                "Check whether the query should use `#{field}` there."
+            )),
+            "{advice:?}",
+        );
         assert!(warnings(&checked, "CQL_INCOMPLETE_MAP").is_empty());
     }
 }
@@ -702,6 +712,10 @@ fn tag_form_advice_is_nonblocking_when_another_source_has_no_fields() {
         for text in ["`#event.outcome`", "alpha-json", SECOND_TYPE] {
             assert!(advice[0].contains(text), "{advice:?}");
         }
+        assert!(
+            advice[0].contains("Use `#event.outcome` there. The map cannot tell whether"),
+            "{advice:?}",
+        );
         assert!(!advice[0].contains("population_fields"), "{advice:?}");
         assert!(warnings(&checked, "CQL_UNMAPPED_FIELD").is_empty());
 

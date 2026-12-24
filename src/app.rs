@@ -5258,6 +5258,11 @@ fn tag_form_advice<'a>(
     } else {
         ("tag form", format!("#{field}"))
     };
+    let action = if sources_by_evidence.contains_key(&TagFormEvidence::Observed) {
+        format!(" Use `{other_name}` there.")
+    } else {
+        format!(" Check whether the query should use `{other_name}` there.")
+    };
     let mut message = sources_by_evidence
         .into_iter()
         .rev()
@@ -5275,6 +5280,7 @@ fn tag_form_advice<'a>(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    message.push_str(&action);
     if fieldless.is_empty() && incomplete.is_empty() {
         return ("CQL_UNMAPPED_FIELD", message);
     }
