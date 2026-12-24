@@ -238,6 +238,7 @@ impl InventoryState {
                 "Native census belongs to a different confirmed cloud, account or default view.",
             ));
         }
+        self.validate_scout_environment(&verified.request.environment)?;
         // confirm-target accepts only the environment of the prepared scout.
         if self
             .scout_plan
@@ -248,7 +249,6 @@ impl InventoryState {
                 "Native census belongs to a different cloud, account or default view than the prepared scout. Prepare the scout again for the environment of the census, or import it into a new state.",
             ));
         }
-        self.validate_scout_environment(&verified.request.environment)?;
         if proof.run_id != verified.run_id
             || Some(&proof.job_id) != verified.capture.receipt.job_id.as_ref()
         {

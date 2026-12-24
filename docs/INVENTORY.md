@@ -422,7 +422,7 @@ Revisit snapshots after ingestion, access, or parser changes. New parser hashes 
 
 Use `"mode": "update"` to revise source names and descriptions, import qualified newer observations, or replace selectors on sources without discovery measurements. If a discovery-measured source has different restrictions, only its name and description can change. Update imports and ordinary discovery compare measurement windows and retrieval times the same way. A dated positive can replace an undated positive. An undated positive stays against a dated negative. An undated negative requires a window starting after the retained evidence boundary. Omitted records, source reviews, parser bindings, and earlier snapshots are retained. A metadata-only update keeps the snapshot's observation clock. New imports with a future `created_at` are refused.
 
-Full JSON replies report `mode`, `pack_updated`, per-collection `counts`, and `not_applied` entries with the collection, incoming ID, and reason. Summary replies show the first 20 entries and `not_applied_count`. Brief replies give import counts. A replay or update that leaves the active pack data unchanged keeps that snapshot active. A pack alone cannot supply missing discovery workflow history.
+Full JSON replies report `mode`, `pack_updated`, per-collection `counts`, and `not_applied` entries with the collection, incoming ID, and reason. Summary replies show the first 20 entries and `not_applied_count`. Brief replies give import counts and `pack_updated`, and `already_imported` when an `append` found nothing new. A replay or update that leaves the active pack data unchanged keeps that snapshot active. A pack alone cannot supply missing discovery workflow history.
 
 ### Check an interrupted import
 

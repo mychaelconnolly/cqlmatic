@@ -5424,6 +5424,16 @@ fn action_brief(action: &Value) -> Value {
     }
     if let Some(entries) = action["not_applied"].as_array() {
         let mut brief = json!({"counts":action["counts"],"not_applied_count":entries.len()});
+        for key in ["pack_updated", "already_imported"] {
+            if let Some(value) = action.get(key) {
+                brief[key] = value.clone();
+            }
+        }
+        if let Some(review) = action.get("selector_review") {
+            let failure = &review["diagnostic"];
+            brief["diagnostics"] = json!([{"code":failure["code"],"severity":failure["severity"],
+                "message":review["message"]}]);
+        }
         if action["native_adoption"].is_object() {
             brief["native_adoption"] = json!({
                 "requested_fields":action["native_adoption"]["requested_fields"],
