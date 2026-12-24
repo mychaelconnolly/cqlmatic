@@ -7578,9 +7578,9 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 if optional_map { "Full-environment map: " } else { "" }
             )
         } else if optional_map {
-            "Full-environment map: Import any saved response with import-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization and a finite host budget.".into()
+            "Full-environment map: Import any saved response with import-scout, or a completed native scout with import-native-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization and a finite host budget.".into()
         } else {
-            "Import any saved response with import-scout first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
+            "Import any saved response with import-scout, or a completed native scout with import-native-scout, first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
         });
     }
     if steps.is_empty() && state.target.is_none() {
@@ -7589,7 +7589,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         } else if quick {
             "Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu) for that view, then import-scout before confirm-target. Relay only with explicit authorization."
         } else {
-            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget before prepare-scout (scout in the menu)."
+            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu), then import-scout before confirm-target. With API credentials, use prepare-native-scout and import-native-scout instead."
         }.into());
     }
     let blocked = !steps.is_empty();

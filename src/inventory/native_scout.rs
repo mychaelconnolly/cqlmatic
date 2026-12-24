@@ -202,14 +202,9 @@ impl InventoryState {
         }
         self.validate_scout_environment(&plan.environment)?;
         validate_scout_plan(plan)?;
-        if plan.arguments.repository != "search-all"
-            || self
-                .target
-                .as_ref()
-                .is_none_or(|target| target.environment != plan.environment)
-        {
+        if plan.arguments.repository != "search-all" {
             return Err(fail(
-                "A native scout request requires its confirmed target and an explicit search-all plan.",
+                "A native scout request requires an explicit search-all plan.",
             ));
         }
         let max_seconds = plan
@@ -234,13 +229,23 @@ impl InventoryState {
         proof: NativeScoutProof,
     ) -> Result<bool, Diagnostic> {
         proof.validate()?;
-        let target = self
+        if self
             .target
             .as_ref()
-            .ok_or_else(|| fail("Confirm the inventory target before adopting a native scout."))?;
-        if target.environment != verified.request.environment {
+            .is_some_and(|target| target.environment != verified.request.environment)
+        {
             return Err(fail(
                 "Native census belongs to a different confirmed cloud, account or default view.",
+            ));
+        }
+        // confirm-target accepts only the environment of the prepared scout.
+        if self
+            .scout_plan
+            .as_ref()
+            .is_some_and(|plan| plan.environment != verified.request.environment)
+        {
+            return Err(fail(
+                "Native census belongs to a different cloud, account or default view than the prepared scout. Prepare the scout again for the environment of the census, or import it into a new state.",
             ));
         }
         self.validate_scout_environment(&verified.request.environment)?;
