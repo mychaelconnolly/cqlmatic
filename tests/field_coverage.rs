@@ -1593,7 +1593,7 @@ fn partial_listing_stays_separate_from_population_coverage_and_avoids_repeat_cap
         "{next}"
     );
     assert!(next.contains("partial field listing"), "{next}");
-    assert!(next.contains("without repeating capped listings"), "{next}");
+    assert!(next.contains("Do not repeat the capped listing"), "{next}");
     let follow_up = state
         .next_residual_discovery_request(&status, START.into(), NOW.into(), &[], 100, 200, 900)
         .unwrap()
@@ -3048,4 +3048,216 @@ fn unproven_measured_fields_keep_distinct_residual_guidance_across_surfaces() {
     assert_eq!(s5_sum["field_coverage"]["residual_action"], s5_next);
     assert_eq!(s5_sum["completion_detail"]["next_action"], s5_next);
     assert_eq!(s5_brief["completion_detail"]["next_action"], s5_next);
+}
+
+/// A map of the default source with measured names, names that were only listed, and the budget of
+/// a listing that stopped early.
+fn wide_pack(measured: &[&str], listed: &[&str], partial_budget: Option<&str>) -> Pack {
+    let sid = discovery::source_id(&default_source());
+    let win = window(START, NOW);
+    let mut fields: Vec<_> = measured
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let id = format!("env:field:m:{i}");
+            let rate = Some(0.5);
+            observed_field(
+                &sid,
+                &id,
+                name,
+                Some(false),
+                true,
+                rate,
+                Some(&win),
+                "prov:pop",
+                None,
+            )
+        })
+        .collect();
+    fields.extend(listed.iter().enumerate().map(|(i, name)| {
+        let id = format!("env:field:l:{i}");
+        documented_field(&sid, &id, name, Some(false), Some(&win), "prov:fs", None)
+    }));
+    let mut listing = prov("prov:fs", "ngsiem-api", "observed-only", NOW, Some(&win));
+    if let Some(budget) = partial_budget {
+        listing = partial_fieldset_prov("prov:fs", NOW, &win);
+        listing["sampling"]["budget"] = json!(budget);
+    }
+    make_pack(
+        NOW,
+        vec![json!({
+            "id": sid, "kind": "repo", "name": "synthetic_type", "inventory_status": "observed-only",
+            "selectors": {"repo": "synthetic_repo", "type": "synthetic_type"},
+            "evidence": {"observed": true, "observation_window": win, "measured_fields": measured},
+            "provenance_ids": ["prov:vol", "prov:fs"],
+        })],
+        fields,
+        vec![
+            prov("prov:vol", "ngsiem-api", "observed-only", NOW, Some(&win)),
+            prov("prov:pop", "ngsiem-api", "observed-only", NOW, Some(&win)),
+            listing,
+        ],
+    )
+}
+
+#[test]
+fn four_thousand_measured_fields_finish_a_source_with_a_complete_listing() {
+    let names: Vec<_> = (0..4_050).map(|i| format!("Vendor.f_{i:04}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let sid = discovery::source_id(&default_source());
+    let assess_wide = |measured: usize, proven: usize, declared: &str| {
+        let dir = TempDir::new("wide-complete");
+        let pack = wide_pack(&names[..measured], &names[measured..], None);
+        let mut state = prepared_state(vec![default_source()], TargetScope::SelectedSources);
+        let parser = make_parser("p_wide", &format!("{declared} := \"a\""), &[]);
+        state
+            .import_parser_inventory(vec![make_catalog_page(&["p_wide"])], vec![parser.clone()])
+            .unwrap();
+        state.sources[0].binding = Some(ParserBinding::Parser {
+            parser_id: parser.id,
+            parser_sha256: parser.snapshot.sha256,
+            reviewed_at: NOW.into(),
+            evidence: "Synthetic reviewed parser binding".into(),
+            semantics: vec![],
+        });
+        attach_active_pack(&mut state, &pack, "wide.json");
+        attach_synthetic_native_run(
+            &mut state,
+            &dir.0,
+            &sid,
+            DiscoveryDepth::Full,
+            Some(true),
+            names[..proven].iter().map(|&name| name.into()).collect(),
+        );
+        assess_at(&state, &[pack], NOW).unwrap()
+    };
+
+    // One measurement is missing, and any one of the 51 names completes the source.
+    let status = assess_wide(3_999, 3_999, names[0]);
+    let source = &status.sources[0];
+    assert_eq!(source.measurements, Progress::Pending);
+    assert_eq!(source.field_coverage.counts.listed_only, 51);
+    let next = source.field_coverage.residual_action.as_deref().unwrap();
+    assert!(
+        next.contains("1 residual unmeasured field (1 listed-only)"),
+        "{next}"
+    );
+    let next = status.field_coverage.residual_action.as_deref().unwrap();
+    assert!(
+        next.contains("1 unmeasured field (1 listed-only)"),
+        "{next}"
+    );
+
+    let status = assess_wide(4_000, 4_000, names[0]);
+    let source = &status.sources[0];
+    assert_eq!(source.field_coverage.listing, FieldListingStatus::Complete);
+    assert_eq!(source.measurements, Progress::Done);
+    assert_eq!(source.field_coverage.counts.listed_only, 50);
+    assert_eq!(source.field_coverage.residual_action, None);
+    let next = status.field_coverage.residual_action.as_deref().unwrap();
+    assert!(
+        next.starts_with("50 listed names need no measurement"),
+        "{next}"
+    );
+    assert_eq!(
+        status
+            .completion_detail
+            .as_ref()
+            .unwrap()
+            .expected_sources_open
+            .measurements,
+        0
+    );
+
+    // A measured field that no run proves still counts as open.
+    let status = assess_wide(4_000, 3_999, names[0]);
+    assert_eq!(status.sources[0].measurements, Progress::Pending);
+
+    // So does a field that the parser declares and the listing does not have.
+    let status = assess_wide(4_000, 4_000, "Vendor.rare");
+    let source = &status.sources[0];
+    assert_eq!(source.field_coverage.counts.declared_only, 1);
+    assert_eq!(source.measurements, Progress::Pending);
+    let next = source.field_coverage.residual_action.as_deref().unwrap();
+    assert!(
+        next.contains("1 residual unmeasured field (1 declared-only)"),
+        "{next}"
+    );
+}
+
+#[test]
+fn a_listing_with_the_limit_of_an_earlier_release_asks_for_another_run() {
+    let short = "The field listing stopped at the 4,000-name limit of an earlier release";
+    for mode in [DiscoveryMode::Full, DiscoveryMode::Quick] {
+        for (budget, earlier) in [
+            ("4000-retained/4001-sentinel", true),
+            (PARTIAL_LISTING_BUDGET, false),
+        ] {
+            let pack = wide_pack(&["user.name"], &["Vendor.id"], Some(budget));
+            let mut state = prepared_state(vec![default_source()], TargetScope::SelectedSources);
+            state.discovery_mode = mode;
+            attach_active_pack(&mut state, &pack, "wide.json");
+            let status = assess_at(&state, std::slice::from_ref(&pack), NOW).unwrap();
+            let source = &status.sources[0];
+            assert_eq!(source.field_coverage.listing, FieldListingStatus::Partial);
+            for (action, advice) in [
+                (
+                    &source.field_coverage.residual_action,
+                    "Run discovery for this source again.",
+                ),
+                (
+                    &status.field_coverage.residual_action,
+                    "Run discovery again for 1 expected source",
+                ),
+                (
+                    &status.completion_detail.as_ref().unwrap().next_action,
+                    "Run discovery again for 1 expected source",
+                ),
+            ] {
+                let action = action.as_deref().unwrap();
+                assert_eq!(action.contains(short), earlier, "{budget} {action}");
+                assert_eq!(action.contains(advice), earlier, "{budget} {action}");
+                assert_eq!(
+                    action.contains("not repeat the capped listing"),
+                    !earlier,
+                    "{budget} {action}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_follow_up_of_a_wide_source_takes_the_most_useful_names_first() {
+    let mut names: Vec<_> = (0..4_100).map(|i| format!("Vendor.f_{i:04}")).collect();
+    names.extend(["user.name", "source.ip"].map(String::from));
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let pack = wide_pack(&["host.name"], &names, None);
+    let parser = make_parser("p_wide", "Vendor.z_declared := \"a\"", &[]);
+    let mut state = prepared_state(vec![default_source()], TargetScope::SelectedSources);
+    state
+        .import_parser_inventory(vec![make_catalog_page(&["p_wide"])], vec![parser.clone()])
+        .unwrap();
+    state.sources[0].binding = Some(ParserBinding::Parser {
+        parser_id: parser.id,
+        parser_sha256: parser.snapshot.sha256,
+        reviewed_at: NOW.into(),
+        evidence: "Synthetic reviewed parser binding".into(),
+        semantics: vec![],
+    });
+    attach_active_pack(&mut state, &pack, "wide.json");
+    let status = assess_at(&state, std::slice::from_ref(&pack), NOW).unwrap();
+    let request = state
+        .next_residual_discovery_request(&status, START.into(), NOW.into(), &[], 4, 200, 900)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request.population_fields[0].fields,
+        [
+            "Vendor.z_declared",
+            "source.ip",
+            "user.name",
+            "Vendor.f_0000"
+        ]
+    );
 }

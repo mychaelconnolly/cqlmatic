@@ -328,7 +328,7 @@ impl Writer {
         if bytes.len().saturating_add(1) as u64 > MAX_PACK_BYTES {
             return Err(Diagnostic::error(
                 "PACK_SIZE",
-                "Pack exceeds the 64 MiB storage budget.",
+                "Pack exceeds the 256 MiB storage budget.",
             ));
         }
         self.commit_bytes_with(&bytes, stage, sync_parent)

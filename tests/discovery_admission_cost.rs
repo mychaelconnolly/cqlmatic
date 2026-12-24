@@ -202,6 +202,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v7");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
@@ -530,9 +533,10 @@ fn as_plan_request(dir: &Temp, index: usize, plan: &str, change: impl Fn(&mut Va
     saved["request_sha256"] = json!(sha256_hex(&serde_json::to_vec(&typed).unwrap()));
     saved["request"] = serde_json::to_value(&typed).unwrap();
     saved["discovery_algorithm"] = json!(plan);
-    // Only 0.1.16 wrote v5, 0.1.15 wrote v4, and 0.1.14 wrote the sampleless plan; the earlier
-    // plan here is this build's own history.
+    // 0.1.17 to 0.1.20 wrote v6. Only 0.1.16 wrote v5, 0.1.15 wrote v4, and 0.1.14 wrote the
+    // sampleless plan; the earlier plan here is this build's own history.
     saved["producer_version"] = json!(match plan {
+        "bounded-discovery-v6" => "0.1.20",
         "bounded-discovery-v5" => "0.1.16",
         "bounded-discovery-v4" => "0.1.15",
         "bounded-discovery-v3" => "0.1.14",
@@ -593,9 +597,10 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
             (None, None)
         );
         status(&dir);
-        // The same history as the plans of 0.1.16, 0.1.15 or 0.1.14 keeps each plan's own
+        // The same history as the plans of 0.1.20, 0.1.16, 0.1.15 or 0.1.14 keeps each plan's own
         // unclipped figures; 0.1.16 combined volume and dataset, 0.1.14 took no value sample.
         for (plan, low, most) in [
+            ("bounded-discovery-v6", 3, 20),
             ("bounded-discovery-v5", 3, 20),
             ("bounded-discovery-v4", 4, 21),
             ("bounded-discovery-v3", 4, 20),
@@ -638,8 +643,8 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
     }
 
     // A repository source: the sampleless plan keeps Quick's (4, 4, 21), 0.1.15 with its value
-    // sample keeps (4, 4, 22), and 0.1.16 plus the current plan list datasets with the volume,
-    // (3, 3, 21).
+    // sample keeps (4, 4, 22), and 0.1.16, 0.1.20 plus the current plan list datasets with the
+    // volume, (3, 3, 21).
     let dir = Temp::new();
     confirm(
         &dir,
@@ -652,6 +657,8 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         let cost = mcp::cost(&mcp::inspect_state(path).unwrap(), 0).searches;
         (cost.expected_low, cost.minimum_all_live, cost.expected_high)
     };
+    assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
+    as_plan_request(&dir, 0, "bounded-discovery-v6", |_| {});
     assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
     as_plan_request(&dir, 0, "bounded-discovery-v5", |_| {});
     assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
@@ -968,6 +975,8 @@ fn count(probes: &[Probe], kind: &str) -> usize {
 fn plain(prefix: &str, n: usize) -> Vec<String> {
     (1..=n).map(|index| format!("{prefix}{index:04}")).collect()
 }
+/// A listing of exactly 10,000 rows counts as cut off.
+const CUT_OFF: usize = 10_000;
 
 // ---------------------------------------------------------------------------------------------
 // Exact facet reuse
@@ -1530,13 +1539,12 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
         ))),
         (3, 3, 209)
     );
-    assert_eq!(
-        estimate(&request(
-            &["synthetic"],
-            json!({"value_fields":["#event.dataset"]})
-        )),
-        (4, 4, 210)
-    );
+    // Most: a listing that stopped at its limit does not name the requested tag, which then takes
+    // a population search over the full window beside those of the listed fields.
+    let r = request(&["synthetic"], json!({"value_fields":["#event.dataset"]}));
+    assert_eq!(estimate(&r), (4, 4, 211));
+    let cut_off = busiest(plain("p", CUT_OFF - 1), false, &[]);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", cut_off)])), 211);
     assert_eq!(estimate(&pinned).0, 3);
     let mut both = quick(&[], json!({"value_fields":["#type","#event.dataset"]}));
     both.sources = pinned.sources.clone();
@@ -1597,7 +1605,7 @@ fn a_warning_does_not_end_a_run_that_needs_more_searches() {
     let ready = Source::live(&["host"]).w(&[("host", 100)]);
     let late = ready.clone().values("user", &[("late", 1)]);
     let mut wide = ready.clone();
-    wide.sample = (0..4001).map(|n| format!("f{n:04}")).collect();
+    wide.sample = plain("f", CUT_OFF);
     let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
     for (code, extra, first) in [
         (
@@ -1607,7 +1615,7 @@ fn a_warning_does_not_end_a_run_that_needs_more_searches() {
         ),
         (
             "DISCOVERY_PARTIAL_LISTING",
-            json!({"partial_listing":true,"max_population_fields_per_source":20}),
+            json!({"max_population_fields_per_source":20}),
             &wide,
         ),
         (
@@ -1766,7 +1774,7 @@ fn rows_for(query: &str, quiet: &[&str]) -> Value {
             1000
         };
         json!([{"total":total}])
-    } else if query.ends_with("fieldset()") {
+    } else if query.contains("| fieldset()") {
         json!([{"field":"#Vendor"}])
     } else if query.contains("stats([count(as=total)") {
         let fields: Vec<&str> = query
@@ -1893,6 +1901,63 @@ fn two_live_or_quiet() {
     let mut again = serde_json::to_vec_pretty(&parsed).unwrap();
     again.push(b'\n');
     assert_eq!(again, bytes);
+}
+
+#[test]
+fn next_probe_maps_a_source_with_thousands_of_names() {
+    // The rows of the listing, and whether it can hold every name.
+    for (rows, complete) in [(4_001, true), (CUT_OFF, false)] {
+        let dir = Temp::new();
+        confirm(&dir, "sources-and-fields", &[json!({"repo":"wide_repo"})]);
+        call(&dir, prepare_action(&[], START, END, 40));
+        let mut step = next_probe(&dir, None, true);
+        while step["state"] == "probe" {
+            let query = step["probe"]["arguments"]["query_string"].as_str().unwrap();
+            let answer = if query.contains("| fieldset()") {
+                let names = (0..rows).map(|i| json!({"field":format!("Vendor.f_{i:05}")}));
+                Value::Array(names.collect())
+            } else {
+                rows_for(query, &[])
+            };
+            let file = answer_file(&dir, answer);
+            step = next_probe(&dir, Some((&step["probe"]["probe_id"], &file)), true);
+        }
+        assert_eq!(step["state"], "complete", "{rows}: {step}");
+        if complete {
+            assert!(step.get("diagnostics").is_none(), "{rows}: {step}");
+        } else {
+            assert_eq!(
+                step["diagnostics"],
+                json!([{"code":"DISCOVERY_PARTIAL_LISTING","severity":"warning","message":
+                    "Discovery completed. A source can have more field names than its field listing returned. The map holds the returned names, and other names are not proven absent."}]),
+                "{rows}"
+            );
+        }
+        // A query can use the last name of the listing. Only a complete listing rejects others.
+        let last = format!("Vendor.f_{:05}", rows - 1);
+        let unknown = if complete {
+            "CQL_UNMAPPED_FIELD"
+        } else {
+            "CQL_INCOMPLETE_MAP"
+        };
+        for (field, expected) in [(last.as_str(), None), ("Vendor.other", Some(unknown))] {
+            let output = cli_support::command_in(&dir.0)
+                .args(["check", "--json", "--inventory-state"])
+                .arg(dir.state())
+                .arg(format!("#repo=wide_repo | {field}=* | count()"))
+                .output()
+                .unwrap();
+            let checked: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let codes: Vec<&str> = checked["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["severity"] == "warning")
+                .map(|d| d["code"].as_str().unwrap())
+                .collect();
+            assert_eq!(codes, Vec::from_iter(expected), "{rows} {field}: {checked}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2054,8 +2119,9 @@ fn reachable_cost_matrix() {
         json!(["user"])
     );
 
-    // (b) Quick with an explicit selection that omits every requested stratified kind: no facet
-    // and no rare listing can occur in a completed run.
+    // (b) Quick with an explicit selection that omits every requested stratified kind: beside a
+    // complete listing no facet and no rare listing can occur in a completed run. A listing that
+    // stopped at its limit proves no kind absent, so each takes a facet, which finds no events.
     let stratified = [
         "#event_simpleName",
         "#type",
@@ -2073,14 +2139,21 @@ fn reachable_cost_matrix() {
         r
     };
     let r = omitting(short(quick(&["synthetic"], json!({}))));
-    assert_eq!(estimate(&r), (5, 5, 5));
+    assert_eq!(estimate(&r), (5, 5, 10));
+    let mut cut_off = Source::live(&[]).w(&[("user", 10)]);
+    cut_off.sample = plain("p", CUT_OFF);
+    let cut_off = World::of(&[("synthetic", cut_off)]);
+    let probes = witness(&r, &cut_off).0;
+    assert_eq!(probes.len(), 10, "{:?}", kinds(&probes));
+    assert_eq!(count(&probes, "record-kind-facet"), 5);
     let user = Source::live(&["user"])
         .a(&[("user", 10)])
         .w(&[("user", 10)]);
     let probes = witness(&r, &World::of(&[("synthetic", user.clone())])).0;
     assert_eq!(probes.len(), 5);
     let r = omitting(quick(&["synthetic"], json!({})));
-    assert_eq!(estimate(&r), (5, 5, 6));
+    assert_eq!(estimate(&r), (5, 5, 10));
+    assert_eq!(searches(&r, &cut_off), 10);
     // The selected name is sampled even where the recent listing did not name it.
     let unlisted = Source::live(&["other"]).w(&[("user", 10)]);
     assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 5);
@@ -2226,7 +2299,8 @@ fn reachable_cost_matrix() {
 #[test]
 fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     // Finding 1: Quick explicit selection omitting a requested kind fails right after
-    // the tag batch proves it positive (3 charges), never reserving facets or rare fieldsets.
+    // the tag batch proves it positive (3 charges), before any facet or rare fieldset. The stated
+    // maximum has room for facets, because the listing can stop at its limit.
     let dir = Temp::new();
     confirm(&dir, "sources-and-fields", &[json!({"repo":"demo"})]);
     let ids = source_ids(&dir);
@@ -2243,7 +2317,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     action["population_fields"] = json!([{"source":{"repo":"demo"},"fields":["user"]}]);
     let prepared = call(&dir, action);
     assert_eq!(
-        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 5,
+        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 10,
         "{prepared}"
     );
 
@@ -2344,7 +2418,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
 fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     // Full with explicit 22 fields (event.kind, custom.kind, 18 plain, #Vendor, #ecs.version):
     // proven max is 12 across fallback, 2-listed-kind, and 1-listed-kind paths, each with the
-    // value sample of its fixed selection.
+    // value sample of its fixed selection, and 13 beside a listing that stopped at its limit.
     let mut selected = vec!["event.kind".to_string(), "custom.kind".to_string()];
     selected.extend(plain("ord.", 18));
     selected.push("#Vendor".into());
@@ -2355,9 +2429,12 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     );
     r.population_fields =
         serde_json::from_value(json!([{"source":{"repo":"demo"},"fields":selected}])).unwrap();
-    assert_eq!(estimate(&r), (5, 5, 12));
+    assert_eq!(estimate(&r), (5, 5, 13));
     let shown = discovery::initial_plan(&r).unwrap();
-    assert_eq!(shown["searches"]["expected_high"], 12);
+    assert_eq!(shown["searches"]["expected_high"], 13);
+    assert_eq!(shown["searches"]["below_expected_high"], true);
+    r.max_queries = 13;
+    let shown = discovery::initial_plan(&r).unwrap();
     assert_eq!(shown["searches"]["below_expected_high"], false);
 
     // Path 1: sparse fallback (3 + 1 + 6 + 1 + 1 = 12).
@@ -2413,7 +2490,14 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event.kind", &[("a", 10)])
         .facet("#event_simpleName", &[("a", 10)])
         .facet("event.kind", &[("a", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", one)])), 12);
+    assert_eq!(searches(&r, &World::of(&[("demo", one.clone())])), 12);
+
+    // Path 4: a listing that stopped at its limit names 1 plain kind, and the requested one takes
+    // its facet without being listed (3 + 0 + 6 + 3 + 1 = 13).
+    let mut cut_off = one;
+    cut_off.sample = plain("p", CUT_OFF - 1);
+    cut_off.sample.push("event.kind".into());
+    assert_eq!(searches(&r, &World::of(&[("demo", cut_off)])), 13);
 
     // Capped automatic over a 15-minute window with `cap` custom tagged kinds:
     // mandatory same-window tags occupy slots and reuse the tag batch. Every tag positive fills

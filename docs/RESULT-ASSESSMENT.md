@@ -40,7 +40,7 @@ Saved-result files may contain whitespace-separated identical JSON repeats produ
 
 Timeout/deadline text, tool errors, incomplete flags and malformed metadata/rows cannot become successful empty observations. Recognized completeness indicators are evaluated both at top level and inside metadata; flags are conservative, including floating-point values that decode to zero. Any non-null top-level or metadata `error`/`errors` value is treated as a tool error. A non-empty `result.error` string is classified from that string alone: the hosted cutoff is a timeout, and other errors are tool errors, regardless of `isError` or keys inside `details`. Normalization validates shape and flags, not the remote search's completeness.
 
-The raw result-file limit is 8 MiB. Full request/JSONL input is limited to 1 MiB, so a larger permitted saved result should use the file-pair mode. At **10,000 or more rows**, assessment is inconclusive (`RESULT_ROW_LIMIT`); discovery rejects such a response rather than activating a pack. The common normalizer does not itself impose that row-count rule.
+The raw result-file limit is 8 MiB. Full request/JSONL input is limited to 1 MiB, so a larger permitted saved result should use the file-pair mode. At **10,000 or more rows**, assessment is inconclusive (`RESULT_ROW_LIMIT`); discovery rejects such a response rather than activating a pack, except a field listing of up to 20,000 rows. The common normalizer does not itself impose that row-count rule.
 
 ## Result fields and outcomes
 

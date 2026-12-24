@@ -286,6 +286,7 @@ fn binding_hash(saved: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     match saved["discovery_algorithm"].as_str().unwrap() {
+        "bounded-discovery-v7" => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
         "bounded-discovery-v6" => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         "bounded-discovery-v5" => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         "bounded-discovery-v4" => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
@@ -1797,6 +1798,8 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
         );
         let mut saved = run.saved();
         saved["producer_version"] = json!("0.1.19");
+        saved["discovery_algorithm"] = json!("bounded-discovery-v6");
+        saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
         run.save(&saved);
         let old_activated = mcp::native_cleanup_status(&run.state).unwrap();
         assert_eq!(old_activated["resumable_by_this_build"], false);
@@ -1824,6 +1827,8 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
         );
         let mut pending_saved = pending.saved();
         pending_saved["producer_version"] = json!("0.1.19");
+        pending_saved["discovery_algorithm"] = json!("bounded-discovery-v6");
+        pending_saved["session"]["binding_sha256"] = json!(binding_hash(&pending_saved));
         pending.save(&pending_saved);
         let old_pending = mcp::native_cleanup_status(&pending.state).unwrap();
         assert_eq!(old_pending["resumable_by_this_build"], false);
