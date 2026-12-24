@@ -228,7 +228,7 @@ All requests use `schema_version: 1` and `action.kind`; unknown fields fail. Sup
 | `submit-capability` | Exact `run_id`, `attempt_id`, `execution_context_id`, protected `settlement_file`, UTC `retrieved_at`; optional protected `result_file`, required for a completed attempt. Imports the exact-attempt settlement and entire matching capture when available. Unresolved termination remains blocked. |
 | `pause-capabilities` | Exact `run_id`. Safely settled work pauses; unresolved termination retains its active-time charge and blocks later inventory dispatch. |
 | `resume-capabilities` | Exact `run_id`, `execution_context_id`. Resumes the retained run with its original remaining allowance. |
-| `import-pack` | `pack_file`, optional `mode` (`append` by default or `update`), and optional `supersede_runs` (defaults to `false`). Requires a valid pack matching the confirmed environment. Append adds compatible history. Update can revise matched records while preserving discovery scope and measurement ordering. Changed imports activate a new snapshot. Valid selectors register as visible, unconfirmed sources. Update accepts an optional `native_proof_file` for measurement credit. |
+| `import-pack` | `pack_file`, optional `mode` (`append` by default or `update`), and optional `supersede_runs` (defaults to `false`). Requires a valid pack matching the confirmed environment. Append adds compatible history. Update can revise matched records while preserving discovery scope and measurement ordering. Changed imports activate a new snapshot. If an import was interrupted, [check whether it was saved](#check-an-interrupted-import). Valid selectors register as visible, unconfirmed sources. Update accepts an optional `native_proof_file` for measurement credit. |
 | `prune` | Required `dry_run`, optional `keep_last` (0–1000, default 0), and optional `include_failed` (default `false`). Previews or removes eligible historical snapshots from an existing inventory. |
 | `reconcile` | `reviewed_at`. Saves the current evidence fingerprint; it does not mark pending work done. |
 | `record-failure` | `stage`, nullable `source_id`, `message`, `recorded_at`. Appends an explicit local failure; a supplied source ID must exist. |
@@ -423,6 +423,16 @@ Revisit snapshots after ingestion, access, or parser changes. New parser hashes 
 Use `"mode": "update"` to revise source names and descriptions, import qualified newer observations, or replace selectors on sources without discovery measurements. If a discovery-measured source has different restrictions, only its name and description can change. Update imports and ordinary discovery compare measurement windows and retrieval times the same way. A dated positive can replace an undated positive. An undated positive stays against a dated negative. An undated negative requires a window starting after the retained evidence boundary. Omitted records, source reviews, parser bindings, and earlier snapshots are retained. A metadata-only update keeps the snapshot's observation clock. New imports with a future `created_at` are refused.
 
 Full JSON replies report `mode`, `pack_updated`, per-collection `counts`, and `not_applied` entries with the collection, incoming ID, and reason. Summary replies show the first 20 entries and `not_applied_count`. Brief replies give import counts. A replay or update that leaves the active pack data unchanged keeps that snapshot active. A pack alone cannot supply missing discovery workflow history.
+
+### Check an interrupted import
+
+An `import-pack` that is stopped before it replies may already be saved. Check before the next import or discovery run, because either can replace the active pack.
+
+1. Run `cqlmatic env inspect FILE --summary` on the pack file you imported and read its `pack_id`.
+2. Run `cqlmatic status --json --summary`, with the same `--state FILE` if you use one, and look at `active_pack`. Read its `input_content_digest`, or its `content_digest` when there is no `input_content_digest`.
+3. If the two values are equal, the pack is saved. If they differ, or there is no `active_pack`, the import was not saved or the pack added nothing new. Send the same import again.
+
+Sending the same import again right away is harmless. When the pack is already saved, the reply has `pack_updated: false` and the inventory stays as it is. Don't repeat an older `update` import after a newer import, because it can bring older values back. The digest covers only the pack. After an interrupted import with `native_proof_file`, send the same import again even when the values are equal.
 
 ### Review literal selectors
 
