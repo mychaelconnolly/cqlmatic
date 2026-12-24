@@ -223,12 +223,8 @@ fn defaults_and_maxima_for_row_limited_stages_are_recorded() {
     );
     let group_max = assess("groupBy([user], limit=max)", rows(1));
     assert!(group_max.caps.is_empty());
-    assert_eq!(group_max.outcome, AssessOutcome::Inconclusive);
-    finding(
-        &group_max,
-        "RESULT_UPSTREAM_CAP_UNVERIFIED",
-        Severity::Warning,
-    );
+    assert_eq!(group_max.outcome, AssessOutcome::NoFindings);
+    finding(&group_max, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
     let explicit_top = assess("top(user, limit=3)", rows(3));
     assert_eq!(explicit_top.caps[0].cap, 3);
     assert_eq!(explicit_top.outcome, AssessOutcome::NoFindings);
@@ -2278,8 +2274,25 @@ fn unverified_cap(result: &AssessResult, parts: &[&str]) -> bool {
 }
 
 #[test]
-fn group_max_limit_is_an_unknown_target_ceiling_in_every_position() {
+fn group_max_limit_is_unverified_when_returned_rows_do_not_bound_groups() {
     for (query, payload) in [
+        ("groupBy([x], limit=max)", grouped_x_rows(20_000)),
+        (
+            "groupBy([x], limit=max) | sort(_count)",
+            grouped_x_rows(200),
+        ),
+        (
+            "groupBy([x], limit=max) | x=a | sort(_count)",
+            grouped_x_rows(1),
+        ),
+        (
+            "groupBy([x], limit=max) | top(_count, limit=10)",
+            json!({"result":[{"_count":"1"}]}),
+        ),
+        (
+            "groupBy([x], function={ keep=true | tail(1) }, limit=max)",
+            grouped_x_rows(1),
+        ),
         (
             "groupBy([x], limit=max) | sort(_count, limit=5)",
             grouped_x_rows(5),
@@ -2289,7 +2302,6 @@ fn group_max_limit_is_an_unknown_target_ceiling_in_every_position() {
             grouped_x_rows(5),
         ),
         ("groupBy([x], limit=max) | head(5)", grouped_x_rows(5)),
-        ("groupBy([x], limit=max)", grouped_x_rows(5)),
         (
             "groupBy([x], limit=max) | count()",
             json!({"result":[{"_count":5}]}),
@@ -2331,9 +2343,76 @@ fn group_max_limit_is_an_unknown_target_ceiling_in_every_position() {
 }
 
 #[test]
+fn below_group_limits_when_later_stages_keep_all_rows() {
+    for group in [
+        "groupBy([x])",
+        "groupBy([x], limit=6)",
+        "groupBy([x], limit=max)",
+    ] {
+        for suffix in [
+            "sort(_count)",
+            "sort(_count, limit=6) | head(6) | tail(6)",
+            "select([x, _count]) | table([x, _count], limit=6)",
+        ] {
+            let query = format!("{group} | {suffix}");
+            let result = assess_accepted(&query, grouped_x_rows(5));
+            assert_eq!(
+                result.outcome,
+                AssessOutcome::NoFindings,
+                "{query}: {:?}",
+                result.findings
+            );
+            finding(&result, "RESULT_COMPLETENESS_UNATTESTED", Severity::Info);
+        }
+    }
+}
+
+#[test]
+fn group_count_after_a_later_sort_uses_distinct_group_keys() {
+    let query = "groupBy([x], function=tail(3), limit=2) | sort(x, type=string, limit=4)";
+    let result = assess_accepted(query, json!({"result":[{"x":"a"},{"x":"a"},{"x":"a"}]}));
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+
+    let result = assess_accepted(query, json!({"result":[{"x":"a"},{"x":"a"},{"x":"b"}]}));
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["intermediate groupBy cap of 2"]),
+        "{:?}",
+        result.findings
+    );
+
+    let query = "groupBy([x], function=tail(3), limit=max) | table([other], limit=4)";
+    let result = assess_accepted(query, json!({"result":[{"other":"a"},{"other":"b"}]}));
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["GroupMaxLimit"]),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn smallest_later_row_limit_must_be_above_returned_rows() {
+    let result = assess_accepted(
+        "groupBy([x], limit=max) | head(5) | sort(_count, limit=6)",
+        grouped_x_rows(5),
+    );
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["GroupMaxLimit"]),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
 fn limit_max_never_asserts_a_numeric_cap_for_any_stage() {
     for (stage, query) in [
-        ("groupBy", "groupBy([user], limit=max)"),
         ("sort", "sort(user, limit=max)"),
         ("head", "head(limit=max)"),
         ("tail", "tail(limit=max)"),
