@@ -69,8 +69,12 @@ enum CapUnit {
 }
 
 #[derive(Clone, Copy)]
-enum GroupLimitEvidence {
-    Below(usize, &'static str),
+enum LimitEvidence {
+    Below {
+        count: usize,
+        unit: &'static str,
+        bound: usize,
+    },
     MayOmitGroups,
 }
 
@@ -381,28 +385,31 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
             format!("{function}() writes dynamically named fields; output-column checks cover only statically known and observed columns."),
         );
     }
-    let group_limit = if inspection.issues.is_empty() {
-        visible_group_limit(&pipeline, caps, &normalized.rows)
+    let visible_caps = if inspection.issues.is_empty() {
+        visible_limits(&pipeline, caps, &normalized.rows)
     } else {
-        None
+        BTreeMap::new()
     };
-    for cap in caps {
-        let evidence = group_limit
-            .filter(|(group_cap, _)| std::ptr::eq(cap, *group_cap))
-            .map(|(_, evidence)| evidence);
-        if let Some(GroupLimitEvidence::Below(count, unit)) = evidence {
+    for (index, cap) in caps.iter().enumerate() {
+        let evidence = visible_caps.get(&index).copied();
+        if let Some(LimitEvidence::Below { count, unit, bound }) = evidence {
             if cap.kind == CapKind::Unverified {
-                result.info(
-                    "RESULT_UPSTREAM_CAP_UNVERIFIED",
+                let message = if cap.info.stage == "groupBy" {
                     format!(
                         "groupBy(limit=max) returned {count} {unit}, below the 20,000-group default. The target's maximum is unknown. Memory limits can truncate earlier."
-                    ),
-                );
+                    )
+                } else {
+                    format!(
+                        "{}(limit=max) returned {count} {unit}, below the {bound}-row default. The target's maximum is unknown.",
+                        cap.info.stage
+                    )
+                };
+                result.info("RESULT_UPSTREAM_CAP_UNVERIFIED", message);
             }
             continue;
         }
         let group_output_help = match evidence {
-            Some(GroupLimitEvidence::MayOmitGroups) => GROUP_OUTPUT_HELP,
+            Some(LimitEvidence::MayOmitGroups) => GROUP_OUTPUT_HELP,
             _ => "",
         };
         let rest_row = match &cap.rest {
@@ -2004,57 +2011,89 @@ fn collect_call_caps(call: &Call, final_stage: bool, nested: bool, caps: &mut Ve
     }
 }
 
-fn visible_group_limit<'a>(
+fn visible_limits(
     pipeline: &Pipeline,
-    caps: &'a [LimitingStage],
+    caps: &[LimitingStage],
     rows: &[serde_json::Map<String, JsonValue>],
-) -> Option<(&'a LimitingStage, GroupLimitEvidence)> {
+) -> BTreeMap<usize, LimitEvidence> {
+    let mut evidence = BTreeMap::new();
     if rows.is_empty() {
-        return None;
+        return evidence;
     }
-    let (index, group) = pipeline
-        .steps
+    let candidates = caps
         .iter()
         .enumerate()
-        .rev()
-        .find_map(|(index, step)| match step {
-            Step::Call(call) if call.name.eq_ignore_ascii_case("groupBy") => Some((index, call)),
+        .filter(|(_, cap)| {
+            cap.setting.is_some()
+                || (cap.info.stage == "groupBy" && cap.kind == CapKind::Silent && !cap.final_stage)
+        })
+        .map(|(index, cap)| (cap.start, (index, cap)))
+        .collect::<BTreeMap<_, _>>();
+    if candidates.is_empty() {
+        return evidence;
+    }
+    for (index, step) in pipeline.steps.iter().enumerate().rev() {
+        let semantic = step.semantic();
+        let step = semantic.as_ref();
+        let call = match step {
+            Step::Call(call) => Some(call),
+            Step::Assign { value, .. } => catalog::assigned_aggregate(value)
+                .filter(|call| !call.name.eq_ignore_ascii_case("groupBy")),
             _ => None,
-        })?;
-    let cap = caps
-        .iter()
-        .find(|cap| cap.info.stage == "groupBy" && cap.start == group.start)?;
-    let limit = match cap.kind {
-        CapKind::Unverified if cap.setting.is_some() => GROUP_DEFAULT_LIMIT,
-        CapKind::Silent if !cap.final_stage => cap.info.cap,
-        _ => return None,
-    };
-    let keys = match &cap.unit {
-        CapUnit::Rows => None,
-        CapUnit::Groups(keys) => Some(keys),
-        CapUnit::Unknown => return None,
-    };
-    let group = catalog::resolve(group)?;
-    if !group.diagnostics.is_empty()
-        || group.arguments.values().any(|value| has_parameter(value))
-        || !pipeline.steps[index + 1..]
+        };
+        if let Some(call) = call
+            && let Some(&(cap_index, cap)) = candidates.get(&call.start)
+            && call.name.eq_ignore_ascii_case(&cap.info.stage)
+            && let Some(observed) = observe_limit(cap, call, &pipeline.steps[index + 1..], rows)
+        {
+            evidence.insert(cap_index, observed);
+        }
+        // This stage's own limit is visible even if it hides earlier limits.
+        if !keeps_rows(step, None, rows.len()) {
+            break;
+        }
+    }
+    evidence
+}
+
+fn observe_limit(
+    cap: &LimitingStage,
+    call: &Call,
+    later: &[Step],
+    rows: &[serde_json::Map<String, JsonValue>],
+) -> Option<LimitEvidence> {
+    if let CapUnit::Groups(keys) = &cap.unit
+        && !later
             .iter()
-            .all(|step| keeps_group_rows(step.semantic().as_ref(), keys, rows.len()))
+            .all(|step| keeps_rows(step.semantic().as_ref(), Some(keys), rows.len()))
     {
         return None;
     }
-    if !group
-        .arguments
-        .get("function")
-        .is_none_or(|value| emits_group(value))
-    {
-        return Some((cap, GroupLimitEvidence::MayOmitGroups));
+    if cap.info.stage == "groupBy" && !matches!(cap.unit, CapUnit::Unknown) {
+        let group = catalog::resolve(call)?;
+        if !group.diagnostics.is_empty()
+            || group.arguments.values().any(|value| has_parameter(value))
+        {
+            return None;
+        }
+        if !group
+            .arguments
+            .get("function")
+            .is_none_or(|value| emits_group(value))
+        {
+            return Some(LimitEvidence::MayOmitGroups);
+        }
     }
     let (count, unit) = count_cap(&cap.unit, rows)?;
-    (count < limit).then_some((cap, GroupLimitEvidence::Below(count, unit)))
+    let bound = if cap.setting.is_some() {
+        cap_spec(&cap.info.stage)?.default
+    } else {
+        cap.info.cap
+    };
+    (count < bound).then_some(LimitEvidence::Below { count, unit, bound })
 }
 
-fn keeps_group_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
+fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
     let disjoint =
         |field: &str| keys.is_none_or(|keys| keys.iter().all(|key| !fields_overlap(key, field)));
     let aliased;
@@ -2169,6 +2208,9 @@ fn selector_limit(resolved: &catalog::ResolvedCall<'_>) -> Option<usize> {
     let spec = cap_spec(resolved.function.name)?;
     match resolved.arguments.get("limit") {
         None => Some(spec.default),
+        Some(value) if value.text() == Some("max") && spec.max_setting.is_some() => {
+            Some(spec.default)
+        }
         Some(value) => usize::try_from(value.unsigned_integer()?).ok(),
     }
 }
