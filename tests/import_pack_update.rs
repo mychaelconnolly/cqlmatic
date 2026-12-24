@@ -2891,6 +2891,38 @@ fn every_import_reply_says_when_the_selector_review_was_not_saved() {
 }
 
 #[test]
+fn append_restores_a_lost_confirmation_when_the_update_cannot_be_repeated() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut unscoped = simple();
+    unscoped.data.sources[0]["selectors"] = json!({"sourcetype":"example_sourcetype"});
+    reseal(&mut unscoped);
+    wf.import(&unscoped, None);
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut action = wf.import_action(&flagged, Some("update"));
+    action["confirm_selector_digest"] = json!(flagged.content_digest);
+    let saved = wf.call(action.clone());
+    let active = &saved["status"]["active_pack"];
+    assert_eq!(active["input_content_digest"], flagged.content_digest);
+    let receipt = Path::new(active["path"].as_str().unwrap()).with_extension("selectors.json");
+    let confirmation = fs::read(&receipt).unwrap();
+    fs::remove_file(&receipt).unwrap();
+    let before = fs::read(wf.state()).unwrap();
+
+    // The first update gave the source its first repository, which added it under a new ID.
+    let message = refusal(wf.run(action.clone(), &[]), "PACK_INTEGRITY");
+    assert!(message.contains("ambiguous identity"), "{message}");
+    action["mode"] = json!("append");
+    let repeat = wf.call(action);
+    assert_eq!(repeat["action"]["already_imported"], true);
+    assert_eq!(repeat["action"]["pack_updated"], false);
+    assert_eq!(fs::read(&receipt).unwrap(), confirmation);
+    assert_eq!(fs::read(wf.state()).unwrap(), before);
+}
+
+#[test]
 fn unconfirmed_type_only_placeholder_cannot_hide_an_unknown_repository() {
     let wf = Workflow::new();
     let mut input = simple();

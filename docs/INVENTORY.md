@@ -432,7 +432,9 @@ An `import-pack` that is stopped before it replies may already be saved. Check b
 2. Run `cqlmatic status --json --summary`, with the same `--state FILE` if you use one, and look at `active_pack`. Read its `input_content_digest`, or its `content_digest` when there is no `input_content_digest`.
 3. If the two values are equal, the pack is saved. If they differ, or there is no `active_pack`, the import was not saved or the pack added nothing new. Send the same import again.
 
-Sending the same import again right away is harmless. When the pack is already saved, the reply has `pack_updated: false` and the inventory stays as it is. Don't repeat an older `update` import after a newer import, because it can bring older values back. The digest covers only the pack. After an interrupted import with `native_proof_file`, send the same import again even when the values are equal.
+Sending the same import again right away doesn't change a pack that is already saved. The reply has `pack_updated: false`. One kind of `update` is refused the second time, with `PACK_INTEGRITY` and "ambiguous identity": one that gave a source its first `repo` or `type` selector. The inventory stays as it is then too. Don't repeat an older `update` import after a newer import, because it can bring older values back.
+
+The digest covers only the pack. After an interrupted import with `confirm_selector_digest` or `native_proof_file`, send the same import again even when the values are equal. If they are equal and the `update` is refused as above, send the pack and its `confirm_selector_digest` with `"mode": "append"`. That saves the confirmation and leaves the pack as it is.
 
 ### Review literal selectors
 
