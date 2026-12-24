@@ -4,7 +4,7 @@ mod native;
 mod residual;
 use clap::Args;
 use cqlmatic::{
-    contracts::{Diagnostic, Severity},
+    contracts::{Diagnostic, Scope, Severity},
     discovery,
     environment::{self, Pack},
     inventory::{self, *},
@@ -806,12 +806,15 @@ fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
                 "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
             ));
         }
-        if state
-            .active_pack
-            .as_ref()
-            .is_some_and(|active| Path::new(&active.path) == path)
-        {
-            pack.bind_selector_review(selectors::confirmed(path, &pack.content_digest));
+        if state.active_pack.as_ref().is_some_and(|active| {
+            Path::new(&active.path) == path && active.content_digest == pack.content_digest
+        }) {
+            pack.bind_selector_review(selectors::confirmed(
+                state,
+                path,
+                &pack.content_digest,
+                &pack.data.sources,
+            ));
         }
         Ok(needed.then_some(pack))
     })
@@ -883,16 +886,51 @@ struct CumulativePack {
     staged_digests: BTreeMap<(String, &'static str), String>,
 }
 
+/// What can still confirm a `#repo` and `#type` that look like placeholders.
+fn census_advice(state: Option<&InventoryState>, selectors: &environment::Selectors) -> String {
+    let Some(state) = state else {
+        return "Pass --inventory-state FILE of the inventory that imported a census with this source, or that confirmed it with import-pack.".into();
+    };
+    if state.target.is_none() {
+        return "This inventory has no confirmed target, so its census cannot confirm the source. Use confirm-target first.".into();
+    }
+    let source = [("#repo", &selectors.repo), ("#type", &selectors.type_)]
+        .into_iter()
+        .filter_map(|(tag, value)| value.as_ref().map(|value| format!("{tag}={value:?}")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "No imported census in this inventory has events for {source}. Correct the source, import a census that has it, or confirm the literal with import-pack."
+    )
+}
+
 pub(crate) fn ensure_reviewed_sources(
+    state: Option<&InventoryState>,
     pack: Option<&Pack>,
     request: &discovery::DiscoverRequest,
 ) -> Result<(), Diagnostic> {
+    let selectors = |scope: &Scope| environment::Selectors {
+        repo: scope.repo.clone(),
+        type_: scope.type_.clone(),
+        ..Default::default()
+    };
+    // Only a flagged source needs the census, which can be large.
+    let census = state
+        .filter(|_| {
+            request
+                .sources
+                .iter()
+                .any(|scope| !environment::selector_value_issues(&selectors(scope)).is_empty())
+        })
+        .map(InventoryState::census_sources)
+        .unwrap_or_default();
     let mut confirmed = BTreeSet::new();
     if let Some(pack) = pack {
         for row in &pack.data.sources {
             let source = environment::source(row)?;
             let Some(s) = &source.selectors else { continue };
-            let Some(issue) = environment::selector_issues(&source)
+            let Some(issue) = census
+                .open_issues(s)
                 .into_iter()
                 .max_by_key(|issue| issue.invalid)
             else {
@@ -906,41 +944,38 @@ pub(crate) fn ensure_reviewed_sources(
                 continue;
             }
             if !pack.selector_reviewed(&source) || issue.invalid {
-                return Err(Diagnostic::error(
-                    if issue.invalid {
-                        "PACK_SELECTOR_INVALID"
-                    } else {
-                        "PACK_SELECTOR_REVIEW"
-                    },
-                    format!(
-                        "Review source {:?}, selectors.{} before discovery. {}",
-                        source.id, issue.property, issue.message
-                    ),
-                ));
+                let mut message = format!(
+                    "Review source {:?}, selectors.{} before discovery. {}",
+                    source.id, issue.property, issue.message
+                );
+                if issue.invalid {
+                    return Err(Diagnostic::error("PACK_SELECTOR_INVALID", message));
+                }
+                if matches!(issue.property, "repo" | "type") {
+                    message = format!("{message} {}", census_advice(state, s));
+                }
+                return Err(Diagnostic::error("PACK_SELECTOR_REVIEW", message));
             }
             confirmed.insert((s.repo.clone(), s.type_.clone()));
         }
     }
     for scope in &request.sources {
-        let s = environment::Selectors {
-            repo: scope.repo.clone(),
-            type_: scope.type_.clone(),
-            ..Default::default()
-        };
-        if let Some(issue) = environment::selector_value_issues(&s).first()
+        let s = selectors(scope);
+        if let Some(issue) = census.open_issues(&s).first()
             && !confirmed.contains(&(s.repo.clone(), s.type_.clone()))
         {
-            return Err(Diagnostic::error(
-                if issue.invalid {
-                    "PACK_SELECTOR_INVALID"
-                } else {
-                    "PACK_SELECTOR_REVIEW"
-                },
-                format!(
-                    "Review selectors.{} before discovery. {} Correct the expected source or confirm a matching literal with import-pack.",
-                    issue.property, issue.message
-                ),
-            ));
+            let message = format!(
+                "Review selectors.{} before discovery. {}",
+                issue.property, issue.message
+            );
+            return Err(if issue.invalid {
+                Diagnostic::error("PACK_SELECTOR_INVALID", message)
+            } else {
+                Diagnostic::error(
+                    "PACK_SELECTOR_REVIEW",
+                    format!("{message} {}", census_advice(state, &s)),
+                )
+            });
         }
     }
     Ok(())
@@ -1678,7 +1713,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             // Only the requested fields are needed. Repeating a wide listing can fail
             // before the first population query.
             request.partial_listing = true;
-            ensure_reviewed_sources(active, request)?;
+            ensure_reviewed_sources(Some(&state), active, request)?;
             discovery::validate_request(request)?;
             let now = discovery::timestamp();
             discovery::admit(request, None, &now)?;
@@ -2729,7 +2764,12 @@ fn load_active_pack_for_state(state: &InventoryState) -> Result<Option<Pack>, Di
             "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
         ));
     }
-    pack.bind_selector_review(selectors::confirmed(pack_path, &pack.content_digest));
+    pack.bind_selector_review(selectors::confirmed(
+        state,
+        pack_path,
+        &pack.content_digest,
+        &pack.data.sources,
+    ));
     Ok(Some(pack))
 }
 
@@ -6383,7 +6423,7 @@ fn check_discovery_predecessor_for(
         return Ok(());
     }
     let mut prior = cumulative_pack(state)?;
-    ensure_reviewed_sources(prior.current(), &relay.request)?;
+    ensure_reviewed_sources(Some(state), prior.current(), &relay.request)?;
     if let Some(session) = &relay.session
         && let expected = session
             .verified_predecessor(&relay.pack)
@@ -6613,7 +6653,7 @@ fn preflight_prepare_discovery(
     discovery::check_source_count(&request)?;
     check_retained_searches_with_prior(state, None, Some(&request), None, now, &mut prior)?;
     let prior = retained_predecessors(state, &mut prior)?.take_current();
-    ensure_reviewed_sources(prior.as_ref(), &request)?;
+    ensure_reviewed_sources(Some(state), prior.as_ref(), &request)?;
     discovery::admit(
         &request,
         prior.as_ref().map(|pack| pack.created_at.as_str()),
@@ -8153,7 +8193,7 @@ fn import_pack(
     use environment::{ImportCounts, ImportUpdateResult};
 
     distinct_from_state(path, pack_file)?;
-    let pack = storage::read_pack(pack_file)?;
+    let mut pack = storage::read_pack(pack_file)?;
     if state
         .target
         .as_ref()
@@ -8164,6 +8204,11 @@ fn import_pack(
             "Confirm the exact matching environment before importing a pack.",
         ));
     }
+    pack.bind_selector_review(selectors::census(
+        state,
+        &pack.data.sources,
+        &BTreeSet::new(),
+    ));
     let append = mode == ImportPackMode::Append;
     if append && native_proof_file.is_some() {
         return Err(fail("Native proof requires import-pack mode update."));
