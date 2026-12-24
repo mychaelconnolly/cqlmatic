@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -38,6 +39,18 @@ fn scope(type_: &str) -> Scope {
         repo: Some(REPO.into()),
         type_: Some(type_.into()),
         event: None,
+    }
+}
+fn type_only(type_: &str) -> Scope {
+    Scope {
+        repo: None,
+        ..scope(type_)
+    }
+}
+fn repo_only(repo: &str) -> Scope {
+    Scope {
+        repo: Some(repo.into()),
+        ..Scope::default()
     }
 }
 fn census(rows: &[(&str, &str, u64)]) -> Value {
@@ -154,12 +167,16 @@ impl Inventory {
         success(self.run(&action))
     }
     fn scout(&self, environment: &EnvironmentId, rows: &Value) {
+        self.scout_window(environment, rows, [START, END, AFTER]);
+    }
+    fn scout_window(&self, environment: &EnvironmentId, rows: &Value, times: [&str; 3]) {
+        let [start, end, retrieved_at] = times;
         self.call(
-            json!({"kind":"prepare-scout","environment":environment,"start":START,"end":END}),
+            json!({"kind":"prepare-scout","environment":environment,"start":start,"end":end}),
         );
         let file = self.file("census.json");
         write(&file, &json!({"result":rows}));
-        self.call(json!({"kind":"import-scout","result_file":file,"retrieved_at":AFTER}));
+        self.call(json!({"kind":"import-scout","result_file":file,"retrieved_at":retrieved_at}));
     }
     fn confirm(&self, environment: &EnvironmentId, expected: &[Scope]) {
         self.call(
@@ -235,6 +252,27 @@ impl Inventory {
         }
         let output = command.output().unwrap();
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+    }
+    /// What the search guard tells the agent before this search, if anything.
+    fn guard(&self, query: &str) -> Option<String> {
+        const SERVER: &str = "synthetic-server";
+        let call = json!({"session_id":"synthetic-session","tool_use_id":"call-1","cwd":"/",
+            "hook_event_name":"PreToolUse","tool_name":format!("mcp__{SERVER}__falcon_search_ngsiem"),
+            "tool_input":{"repository":environment().view,"query_string":query,"start":START,"end":END}});
+        let mut child = cli_support::command_in(&self.0)
+            .args(["env", "capture", "--client", "claude-code"])
+            .args(["--server", SERVER, "--state"])
+            .arg(self.state())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(call.to_string().as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (!output.stdout.is_empty()).then(|| String::from_utf8(output.stdout).unwrap())
     }
     /// Every check of the `none` source reads like the same check of the `alert` source.
     fn assert_checks_like_any_other_source(&self) {
@@ -390,21 +428,38 @@ fn refresh(dir: &Inventory) {
 
 #[test]
 fn every_imported_census_confirms_its_types() {
-    for (name, import) in [
-        (
-            "import-scout",
-            (|dir| {
-                dir.scout(&environment(), &census(&[(REPO, "none", 1)]));
-                dir.confirm(&environment(), &[scope("none")]);
-            }) as fn(&Inventory),
-        ),
-        ("import-native-scout", native_scout),
-        ("imported refresh", refresh),
-    ] {
+    let scout = |dir: &Inventory, rows: Value, wanted: Scope| {
+        dir.scout(&environment(), &rows);
+        dir.confirm(&environment(), &[wanted]);
+    };
+    let imports: [(&str, Scope, &dyn Fn(&Inventory)); 6] = [
+        ("import-scout", scope("none"), &|dir| {
+            scout(dir, census(&[(REPO, "none", 1)]), scope("none"));
+        }),
+        ("import-native-scout", scope("none"), &native_scout),
+        ("imported refresh", scope("none"), &refresh),
+        ("a census before the latest one", scope("none"), &|dir| {
+            scout(dir, census(&[(REPO, "none", 1)]), scope("none"));
+            dir.scout_window(
+                &environment(),
+                &census(&[(REPO, "none", 0), (REPO, "alert", 5)]),
+                [END, "2026-01-03T00:00:00Z", "2026-01-03T00:00:01Z"],
+            );
+        }),
+        ("events without a repository", type_only("none"), &|dir| {
+            let rows = json!([{"#repo":null,"#type":"none","events":1}]);
+            scout(dir, rows, type_only("none"));
+        }),
+        ("a count as text", scope("none"), &|dir| {
+            let rows = json!([{"#repo":REPO,"#type":"none","events":"1"}]);
+            scout(dir, rows, scope("none"));
+        }),
+    ];
+    for (name, wanted, import) in imports {
         let dir = Inventory::new();
         import(&dir);
         let input = dir.file("input.json");
-        write(&input, &hand_written(&json!(scope("none"))));
+        write(&input, &hand_written(&json!(wanted)));
         let action = json!({"kind":"import-pack","pack_file":input});
         assert!(dir.run(&action).status.success(), "{name}");
         assert!(dir.prepare().status.success(), "{name}");
@@ -422,98 +477,31 @@ struct Refused {
     says: &'static str,
 }
 
-#[test]
-fn only_the_exact_counted_source_of_the_confirmed_target_is_confirmed() {
-    const REVIEW: &str = "PACK_SELECTOR_REVIEW";
-    const NO_EVENTS: &str = "No imported census in this inventory has events for \
-        #repo=\"synthetic_alerts\" #type=\"none\".";
-    let refused =
-        |name: &'static str, rows: Option<Value>, wanted: &str, says: &'static str| Refused {
-            name,
-            wanted: scope(wanted),
-            census: rows.map(|rows| (environment(), rows)),
-            confirmed: true,
-            code: REVIEW,
-            says,
-        };
-    let cases = [
-        refused("no census", None, "none", NO_EVENTS),
-        refused(
-            "zero events",
-            Some(census(&[(REPO, "none", 0), (REPO, "alert", 5)])),
-            "none",
-            NO_EVENTS,
-        ),
-        refused(
-            "another repository",
-            Some(census(&[("synthetic_other", "none", 5)])),
-            "none",
-            NO_EVENTS,
-        ),
-        refused(
-            "another spelling",
-            Some(census(&[(REPO, "None", 5), (REPO, "none ", 5)])),
-            "none",
-            NO_EVENTS,
-        ),
-        refused(
-            "events without a type",
-            Some(json!([
-                {"#repo":REPO,"events":5},
-                {"#repo":REPO,"#type":null,"events":5},
-                {"#repo":REPO,"#type":"","events":5}
-            ])),
-            "none",
-            NO_EVENTS,
-        ),
-        refused(
-            "events without a type, asked for as null",
-            Some(json!([
-                {"#repo":REPO,"events":5},
-                {"#repo":REPO,"#type":null,"events":5}
-            ])),
-            "null",
-            "No imported census in this inventory has events for \
-             #repo=\"synthetic_alerts\" #type=\"null\".",
-        ),
-        Refused {
-            confirmed: false,
-            ..refused(
-                "a census without a confirmed target",
-                Some(census(&[(REPO, "none", 5)])),
-                "none",
-                "This inventory has no confirmed target",
-            )
-        },
-        Refused {
-            census: Some((tenant('1'), census(&[(REPO, "none", 5)]))),
-            code: "CLI_INPUT",
-            ..refused(
-                "another tenant",
-                None,
-                "none",
-                "Selector review inventory belongs to a different environment.",
-            )
-        },
-        Refused {
-            code: "PACK_SELECTOR_INVALID",
-            ..refused(
-                "an invalid value that the census counted",
-                Some(census(&[(REPO, "no\tne", 5)])),
-                "no\tne",
-                "Supply a nonblank selector without control characters",
-            )
-        },
-    ];
-    for case in cases {
-        let name = case.name;
+const REVIEW: &str = "PACK_SELECTOR_REVIEW";
+
+/// An inventory of the confirmed environment with these census rows.
+fn refused(name: &'static str, rows: Option<Value>, wanted: Scope, says: &'static str) -> Refused {
+    Refused {
+        name,
+        wanted,
+        census: rows.map(|rows| (environment(), rows)),
+        confirmed: true,
+        code: REVIEW,
+        says,
+    }
+}
+
+impl Refused {
+    /// Discovery on every route and `import-pack` refuse the source and change nothing.
+    fn check(self) {
+        let name = self.name;
         let dir = Inventory::new();
-        let sources = [case.wanted.clone()];
-        let own = case.census.as_ref().map_or(environment(), |c| c.0.clone());
-        if let Some((environment, rows)) = &case.census {
+        let sources = [self.wanted.clone()];
+        let own = self.census.as_ref().map_or(environment(), |c| c.0.clone());
+        if let Some((environment, rows)) = &self.census {
             dir.scout(environment, rows);
         }
-        if case.confirmed {
+        if self.confirmed {
             dir.confirm(&own, &sources);
         }
         let routes: [&[&str]; 3] = [
@@ -523,13 +511,13 @@ fn only_the_exact_counted_source_of_the_confirmed_target_is_confirmed() {
         ];
         for args in routes {
             let (code, message) = refusal(dir.discover(args, &sources, true));
-            assert_eq!(code, case.code, "{name}: {message}");
-            assert!(message.contains(case.says), "{name}: {message}");
+            assert_eq!(code, self.code, "{name}: {message}");
+            assert!(message.contains(self.says), "{name}: {message}");
 
             // Without an inventory the text names the one that can confirm the source.
             let (code, message) = refusal(dir.discover(args, &sources, false));
-            let invalid = case.code == "PACK_SELECTOR_INVALID";
-            assert_eq!(code, if invalid { case.code } else { REVIEW }, "{name}");
+            let invalid = self.code == "PACK_SELECTOR_INVALID";
+            assert_eq!(code, if invalid { self.code } else { REVIEW }, "{name}");
             assert_eq!(
                 message.contains("Pass --inventory-state FILE of the inventory that imported"),
                 !invalid,
@@ -537,19 +525,150 @@ fn only_the_exact_counted_source_of_the_confirmed_target_is_confirmed() {
             );
             assert!(!dir.file("run.json").exists(), "{name}");
         }
-        if own != environment() || !case.confirmed {
-            continue;
+        if own != environment() || !self.confirmed {
+            return;
         }
         let saved = fs::read(dir.state()).unwrap();
         let (code, message) = refusal(dir.prepare());
-        assert_eq!(code, case.code, "{name}: {message}");
-        assert!(message.contains(case.says), "{name}: {message}");
+        assert_eq!(code, self.code, "{name}: {message}");
+        assert!(message.contains(self.says), "{name}: {message}");
         let input = dir.file("input.json");
-        write(&input, &hand_written(&json!(case.wanted)));
+        write(&input, &hand_written(&json!(self.wanted)));
         let action = json!({"kind":"import-pack","pack_file":input});
-        assert_eq!(refusal(dir.run(&action)).0, case.code, "{name}");
+        assert_eq!(refusal(dir.run(&action)).0, self.code, "{name}");
         assert_eq!(fs::read(dir.state()).unwrap(), saved, "{name}");
     }
+}
+
+#[test]
+fn only_the_exact_counted_source_of_the_confirmed_target_is_confirmed() {
+    const NO_EVENTS: &str = "No imported census in this inventory has events for \
+        #repo=\"synthetic_alerts\" #type=\"none\".";
+    let other_view = EnvironmentId {
+        view: "synthetic_other_view".into(),
+        ..environment()
+    };
+    let cases = [
+        refused("no census", None, scope("none"), NO_EVENTS),
+        refused(
+            "zero events",
+            Some(census(&[(REPO, "none", 0), (REPO, "alert", 5)])),
+            scope("none"),
+            NO_EVENTS,
+        ),
+        refused(
+            "another repository",
+            Some(census(&[("synthetic_other", "none", 5)])),
+            scope("none"),
+            NO_EVENTS,
+        ),
+        refused(
+            "another spelling",
+            Some(census(&[(REPO, "None", 5), (REPO, "none ", 5)])),
+            scope("none"),
+            NO_EVENTS,
+        ),
+        refused(
+            "events without a type",
+            Some(json!([
+                {"#repo":REPO,"events":5},
+                {"#repo":REPO,"#type":null,"events":5},
+                {"#repo":REPO,"#type":"","events":5}
+            ])),
+            scope("none"),
+            NO_EVENTS,
+        ),
+        refused(
+            "events without a type, asked for as null",
+            Some(json!([
+                {"#repo":REPO,"events":5},
+                {"#repo":REPO,"#type":null,"events":5}
+            ])),
+            scope("null"),
+            "No imported census in this inventory has events for \
+             #repo=\"synthetic_alerts\" #type=\"null\".",
+        ),
+        Refused {
+            confirmed: false,
+            ..refused(
+                "a census without a confirmed target",
+                Some(census(&[(REPO, "none", 5)])),
+                scope("none"),
+                "This inventory has no confirmed target",
+            )
+        },
+        Refused {
+            census: Some((tenant('1'), census(&[(REPO, "none", 5)]))),
+            code: "CLI_INPUT",
+            ..refused(
+                "another tenant",
+                None,
+                scope("none"),
+                "Selector review inventory belongs to a different environment.",
+            )
+        },
+        Refused {
+            census: Some((other_view, census(&[(REPO, "none", 5)]))),
+            code: "CLI_INPUT",
+            ..refused(
+                "another view of the same tenant",
+                None,
+                scope("none"),
+                "Selector review inventory belongs to a different environment.",
+            )
+        },
+        Refused {
+            code: "PACK_SELECTOR_INVALID",
+            ..refused(
+                "an invalid value that the census counted",
+                Some(census(&[(REPO, "no\tne", 5)])),
+                scope("no\tne"),
+                "Supply a nonblank selector without control characters",
+            )
+        },
+    ];
+    for case in cases {
+        case.check();
+    }
+}
+
+#[test]
+fn a_census_row_whose_tag_is_not_text_confirms_nothing() {
+    refused(
+        "repository",
+        Some(json!([{"#repo":123,"#type":"none","events":"100"}])),
+        type_only("none"),
+        "No imported census in this inventory has events for #type=\"none\".",
+    )
+    .check();
+    refused(
+        "type",
+        Some(json!([{"#repo":"none","#type":["alert"],"events":5}])),
+        repo_only("none"),
+        "No imported census in this inventory has events for #repo=\"none\".",
+    )
+    .check();
+}
+
+#[test]
+fn a_refused_source_with_one_tag_names_the_counted_sources_that_have_both() {
+    refused(
+        "type",
+        Some(census(&[(REPO, "none", 5), ("synthetic_other", "none", 0)])),
+        type_only("none"),
+        "Verify the literal selector. The census has \
+         #repo=\"synthetic_alerts\" #type=\"none\": name both, or confirm",
+    )
+    .check();
+    let rows = ["a", "b", "c", "d", "e"].map(|type_| ("none", type_, 1));
+    refused(
+        "repository",
+        Some(census(&[&rows[..], &[(REPO, "f", 1)]].concat())),
+        repo_only("none"),
+        "The census has #repo=\"none\" #type=\"a\", #repo=\"none\" #type=\"b\", \
+         #repo=\"none\" #type=\"c\" and 2 more: name both, or confirm",
+    )
+    .check();
 }
 
 #[test]
@@ -569,4 +688,23 @@ fn the_census_does_not_confirm_other_selectors_of_the_source() {
     success(import(
         json!({"repo":REPO,"type":"none","sourcetype":"synthetic"}),
     ));
+}
+
+#[test]
+fn the_search_guard_accepts_a_source_only_while_the_census_confirms_it() {
+    let dir = Inventory::new();
+    dir.scout(&environment(), &census(&[(REPO, "none", 5)]));
+    dir.confirm(&environment(), &[scope("none")]);
+    let input = dir.file("input.json");
+    write(&input, &hand_written(&json!(scope("none"))));
+    dir.call(json!({"kind":"import-pack","pack_file":input}));
+    let query = format!("#repo={REPO} #type=none | count()");
+    assert_eq!(dir.guard(&query), None);
+
+    let mut state: InventoryState =
+        serde_json::from_slice(&fs::read(dir.state()).unwrap()).unwrap();
+    state.scouting.clear();
+    write(&dir.state(), &state);
+    let warned = dir.guard(&query).unwrap();
+    assert!(warned.contains("CQL_SELECTOR_REVIEW"), "{warned}");
 }
