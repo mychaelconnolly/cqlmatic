@@ -3126,24 +3126,33 @@ fn scout_contains_source(scout: &ScoutEvidence, source_id: &str) -> bool {
         return false;
     };
     result.rows.iter().any(|row| {
-        let selectors = census_scope(row);
+        let selectors = Scope {
+            repo: row
+                .get("#repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            type_: row
+                .get("#type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            event: None,
+        };
         (selectors.repo.is_some() || selectors.type_.is_some())
             && discovery::source_id(&selectors) == source_id
     })
 }
 
 /// The census groups by the raw tags, so an event without one leaves its key out of the row.
-fn census_scope(row: &Map<String, Value>) -> Scope {
-    let tag = |key| {
-        row.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    Scope {
-        repo: tag("#repo"),
-        type_: tag("#type"),
-        event: None,
+fn census_tag(row: &Map<String, Value>, key: &str) -> Result<Option<String>, Diagnostic> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(fail(
+            "Census selectors and source-type metadata must be strings.",
+        )),
     }
 }
 
@@ -3183,6 +3192,20 @@ impl CensusSources {
             issues.retain(|issue| issue.invalid || !matches!(issue.property, "repo" | "type"));
         }
         issues
+    }
+
+    /// The counted sources with both tags that agree with the only tag of these selectors.
+    pub fn with_other_tag(
+        &self,
+        selectors: &Selectors,
+    ) -> impl Iterator<Item = &(Option<String>, Option<String>)> {
+        self.0
+            .iter()
+            .filter(|(repo, type_)| match (&selectors.repo, &selectors.type_) {
+                (Some(_), None) => *repo == selectors.repo && type_.is_some(),
+                (None, Some(_)) => *type_ == selectors.type_ && repo.is_some(),
+                _ => false,
+            })
     }
 }
 
@@ -4970,9 +4993,11 @@ impl InventoryState {
                 continue;
             };
             for row in &result.rows {
-                if census_events(row).is_some_and(|events| events > 0) {
-                    let source = census_scope(row);
-                    sources.0.insert((source.repo, source.type_));
+                // A tag that is not text does not say which source the row counted.
+                if let (Ok(repo), Ok(type_)) = (census_tag(row, "#repo"), census_tag(row, "#type"))
+                    && census_events(row).is_some_and(|events| events > 0)
+                {
+                    sources.0.insert((repo, type_));
                 }
             }
         }
@@ -6813,26 +6838,14 @@ fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
     }
     let mut sources = BTreeMap::<String, (Scope, BTreeSet<String>, u64)>::new();
     for row in result.rows {
-        let selector = |key| -> Result<Option<String>, Diagnostic> {
-            match row.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) if s.is_empty() => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
-                _ => Err(fail(
-                    "Census selectors and source-type metadata must be strings.",
-                )),
-            }
-        };
         let source = Scope {
-            repo: selector("#repo")?,
-            type_: selector("#type")?,
+            repo: census_tag(&row, "#repo")?,
+            type_: census_tag(&row, "#type")?,
             event: None,
         };
         scope_ok(&source)?;
-        let source_type = selector("@sourcetype")?;
-        let events = row
-            .get("events")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        let source_type = census_tag(&row, "@sourcetype")?;
+        let events = census_events(&row)
             .ok_or_else(|| fail("Census rows require nonnegative events counts."))?;
         let entry =
             sources

@@ -426,13 +426,15 @@ fn refresh(dir: &Inventory) {
     write(&dir.state(), &state);
 }
 
+type Import<'a> = &'a dyn Fn(&Inventory);
+
 #[test]
 fn every_imported_census_confirms_its_types() {
     let scout = |dir: &Inventory, rows: Value, wanted: Scope| {
         dir.scout(&environment(), &rows);
         dir.confirm(&environment(), &[wanted]);
     };
-    let imports: [(&str, Scope, &dyn Fn(&Inventory)); 6] = [
+    let imports: [(&str, Scope, Import); 6] = [
         ("import-scout", scope("none"), &|dir| {
             scout(dir, census(&[(REPO, "none", 1)]), scope("none"));
         }),

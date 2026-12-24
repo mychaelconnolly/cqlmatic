@@ -887,18 +887,39 @@ struct CumulativePack {
 }
 
 /// What can still confirm a `#repo` and `#type` that look like placeholders.
-fn census_advice(state: Option<&InventoryState>, selectors: &environment::Selectors) -> String {
+fn census_advice(
+    state: Option<&InventoryState>,
+    census: &CensusSources,
+    selectors: &environment::Selectors,
+) -> String {
     let Some(state) = state else {
         return "Pass --inventory-state FILE of the inventory that imported a census with this source, or that confirmed it with import-pack.".into();
     };
     if state.target.is_none() {
         return "This inventory has no confirmed target, so its census cannot confirm the source. Use confirm-target first.".into();
     }
-    let source = [("#repo", &selectors.repo), ("#type", &selectors.type_)]
-        .into_iter()
-        .filter_map(|(tag, value)| value.as_ref().map(|value| format!("{tag}={value:?}")))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let source = |repo: &Option<String>, type_: &Option<String>| {
+        [("#repo", repo), ("#type", type_)]
+            .into_iter()
+            .filter_map(|(tag, value)| value.as_ref().map(|value| format!("{tag}={value:?}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let counted = census
+        .with_other_tag(selectors)
+        .map(|(repo, type_)| source(repo, type_))
+        .collect::<Vec<_>>();
+    if !counted.is_empty() {
+        let named = counted[..counted.len().min(3)].join(", ");
+        let more = match counted.len().saturating_sub(3) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return format!(
+            "The census has {named}{more}: name both, or confirm the literal with import-pack."
+        );
+    }
+    let source = source(&selectors.repo, &selectors.type_);
     format!(
         "No imported census in this inventory has events for {source}. Correct the source, import a census that has it, or confirm the literal with import-pack."
     )
@@ -952,7 +973,7 @@ pub(crate) fn ensure_reviewed_sources(
                     return Err(Diagnostic::error("PACK_SELECTOR_INVALID", message));
                 }
                 if matches!(issue.property, "repo" | "type") {
-                    message = format!("{message} {}", census_advice(state, s));
+                    message = format!("{message} {}", census_advice(state, &census, s));
                 }
                 return Err(Diagnostic::error("PACK_SELECTOR_REVIEW", message));
             }
@@ -973,7 +994,7 @@ pub(crate) fn ensure_reviewed_sources(
             } else {
                 Diagnostic::error(
                     "PACK_SELECTOR_REVIEW",
-                    format!("{message} {}", census_advice(state, &s)),
+                    format!("{message} {}", census_advice(state, &census, &s)),
                 )
             });
         }
