@@ -130,6 +130,9 @@ impl BriefStream {
         grounding.insert("missing".into(), json!(missing));
         grounding.insert("conflicting".into(), json!(&analysis.grounding.conflicting));
         grounding.insert("stale".into(), json!(&analysis.grounding.stale));
+        if let Some(line) = cqlmatic::app::map_last_observed(&analysis.grounding) {
+            grounding.insert("map_last_observed".into(), json!(line));
+        }
         grounding.insert("basis".into(), Value::Object(basis));
         if omitted_basis_count > 0 {
             grounding.insert("omitted_basis_count".into(), json!(omitted_basis_count));
@@ -727,6 +730,7 @@ mod tests {
                 missing: vec![],
                 conflicting: vec![],
                 stale: vec![],
+                mapped_sources: vec![],
             },
             interpretation: Interpretation {
                 path: "raw-cql".into(),
