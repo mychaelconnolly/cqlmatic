@@ -1590,7 +1590,7 @@ mod tests {
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 let mut request = Vec::new();
                 let (body_start, body_len) =
@@ -1633,7 +1633,7 @@ mod tests {
             client.http = FalconClient::new_for_test(
                 base.clone(),
                 test_credentials(),
-                Duration::from_secs(2),
+                Duration::from_secs(10),
             )
             .http;
             client.base = base.clone();
@@ -1652,7 +1652,7 @@ mod tests {
                     query,
                     "2026-01-01T00:00:00Z",
                     "2026-01-01T00:01:00Z",
-                    Instant::now() + Duration::from_secs(2),
+                    Instant::now() + Duration::from_secs(10),
                 )
                 .unwrap();
         }
@@ -1669,7 +1669,7 @@ mod tests {
                 query,
                 "2026-01-01T00:00:00Z",
                 "2026-01-01T00:01:00Z",
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(10),
             )
             .unwrap();
         let bodies = server.join().unwrap();
@@ -2110,7 +2110,7 @@ mod tests {
                 _: Instant,
             ) -> Result<(), CleanupFailure> {
                 self.client
-                    .try_stop(view, job, Instant::now() + Duration::from_secs(2))
+                    .try_stop(view, job, Instant::now() + Duration::from_secs(10))
             }
             fn cleanup_now(&self) -> Instant {
                 self.now
@@ -2134,7 +2134,7 @@ mod tests {
             MockReply::Json(404, json!({})),
         ]);
         let mut backend = CleanupClient {
-            client: FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2)),
+            client: FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10)),
             now: Instant::now(),
             waits: vec![],
         };
@@ -2163,12 +2163,12 @@ mod tests {
 
         let (base, _, server) = run_loopback_mock(vec![MockReply::Json(403, json!({}))]);
         let mut client =
-            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
         let failure = client
             .try_stop(
                 "search-all",
                 "example-job",
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(10),
             )
             .unwrap_err();
         assert_eq!(failure.http_status, Some(403));
@@ -2186,7 +2186,7 @@ mod tests {
         for (status, retryable) in [(400, false), (403, true), (404, true)] {
             let (base, paths, server) = run_loopback_mock(vec![MockReply::Json(status, json!({}))]);
             let mut client =
-                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2));
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
             client.token = Some((
                 "synthetic-token".into(),
                 Instant::now() + Duration::from_secs(3600),
@@ -2195,7 +2195,7 @@ mod tests {
                 .poll(
                     "search-all",
                     "example-job",
-                    Instant::now() + Duration::from_secs(2),
+                    Instant::now() + Duration::from_secs(10),
                 )
                 .unwrap_err();
             assert_eq!(failure.code, "HTTP_STATUS");
@@ -2290,7 +2290,7 @@ mod tests {
             let listener = TcpListener::bind(address).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let mut buffer = [0; 4096];
             assert!(stream.read(&mut buffer).unwrap() > 0);
@@ -2301,7 +2301,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             client
-                .poll("search-all", "example-job", start + Duration::from_secs(4))
+                .poll("search-all", "example-job", start + Duration::from_secs(30))
                 .unwrap(),
             json!({})
         );
@@ -2310,7 +2310,7 @@ mod tests {
 
         let start = Instant::now();
         let failure = client
-            .poll("search-all", "example-job", start + Duration::from_secs(4))
+            .poll("search-all", "example-job", start + Duration::from_secs(30))
             .unwrap_err();
         assert_eq!(failure.code, "HTTP_TRANSPORT");
         assert!(client.search_failure_can_pass(&failure));

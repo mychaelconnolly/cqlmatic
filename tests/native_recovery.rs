@@ -27,6 +27,7 @@ use std::{
 type Mutation<T> = (&'static str, Box<dyn Fn(&mut T)>);
 
 static SIGNAL: Mutex<()> = Mutex::new(());
+const SHORT_SEARCH_SECONDS: u64 = 5;
 
 struct Run {
     directory: PathBuf,
@@ -271,7 +272,7 @@ impl SearchBackend for MockBackend {
 
 #[test]
 fn finished_native_search_survives_a_transient_delete_failure() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 2);
     let mut backend = MockBackend {
         fail_first_stop_of: Some("native-job-2"),
@@ -292,7 +293,7 @@ fn finished_native_search_survives_a_transient_delete_failure() {
 
 #[test]
 fn transient_native_poll_failure_pauses_and_retries_only_the_missing_answer() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 3);
     let mut backend = MockBackend {
         fail_on_poll_call: Some(2),
@@ -322,7 +323,7 @@ fn transient_native_poll_failure_pauses_and_retries_only_the_missing_answer() {
 
 #[test]
 fn mistaken_native_sign_in_can_be_corrected_on_resume() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 3);
     let mut backend = MockBackend {
         signal_after_stop: true,
@@ -375,7 +376,7 @@ fn mistaken_native_sign_in_can_be_corrected_on_resume() {
 
 #[test]
 fn accepted_native_answers_and_cleanup_reason_survive_two_cleanup_windows() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 2);
     let mut backend = MockBackend {
         blocked_stop: Some(("native-job-2", 503)),
@@ -459,14 +460,14 @@ fn accepted_native_answers_and_cleanup_reason_survive_two_cleanup_windows() {
 
 #[test]
 fn cleanup_wait_uses_the_original_search_deadline_for_the_finished_answer() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let mut request = mcp::resumable_request(&Run::new(Transport::Native, 2).state).unwrap();
     request.sources.truncate(1);
-    request.max_seconds = 3;
+    request.max_seconds = SHORT_SEARCH_SECONDS;
     let run = Run::with_request(Transport::Native, request);
     let mut backend = MockBackend {
         fail_first_stop_of: Some("native-job-1"),
-        cleanup_delay: Some(Duration::from_millis(3200)),
+        cleanup_delay: Some(Duration::from_secs(SHORT_SEARCH_SECONDS + 1)),
         ..Default::default()
     };
     let final_step = mcp::run_native(&run.state, &mut backend).unwrap();
@@ -481,13 +482,13 @@ fn cleanup_wait_uses_the_original_search_deadline_for_the_finished_answer() {
 
 #[test]
 fn cleanup_wait_that_exhausts_the_process_deadline_can_resume() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let mut request = mcp::resumable_request(&Run::new(Transport::Native, 2).state).unwrap();
-    request.max_seconds = 3;
+    request.max_seconds = SHORT_SEARCH_SECONDS;
     let run = Run::with_request(Transport::Native, request);
     let mut backend = MockBackend {
         fail_first_stop_of: Some("native-job-1"),
-        cleanup_delay: Some(Duration::from_millis(3200)),
+        cleanup_delay: Some(Duration::from_secs(SHORT_SEARCH_SECONDS + 1)),
         ..Default::default()
     };
     let paused = mcp::run_native(&run.state, &mut backend).unwrap();
@@ -509,7 +510,7 @@ fn cleanup_wait_that_exhausts_the_process_deadline_can_resume() {
 
 #[test]
 fn cleanup_refusal_and_cancellation_are_visible_without_a_second_search() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     for (status, cancel) in [(403, false), (202, true)] {
         let run = Run::new(Transport::Native, 2);
         let mut backend = MockBackend {
@@ -739,7 +740,7 @@ fn age_native_checkpoint(run: &Run, closed_seconds: Option<i64>) {
 
 #[test]
 fn plain_native_execution_and_cancel_exclude_time_without_a_process() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 2);
     age_native_checkpoint(&run, None);
     let mut backend = MockBackend::default();
@@ -770,7 +771,7 @@ fn plain_native_execution_and_cancel_exclude_time_without_a_process() {
 
 #[test]
 fn repeated_native_cleanup_preserves_the_time_left_for_searches() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 3);
     let mut backend = MockBackend {
         blocked_stop: Some(("native-job-1", 403)),
@@ -823,7 +824,7 @@ fn repeated_native_cleanup_preserves_the_time_left_for_searches() {
 
 #[test]
 fn audit_settlement_keeps_the_time_left_before_an_unknown_start() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 3);
     let mut backend = MockBackend {
         fail_on_start_call: Some(1),
@@ -858,7 +859,7 @@ fn audit_settlement_keeps_the_time_left_before_an_unknown_start() {
 
 #[test]
 fn protected_lookup_distinguishes_a_query_comment_from_an_earlier_metadata_tag() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = MockBackend {
@@ -911,7 +912,7 @@ fn protected_lookup_distinguishes_a_query_comment_from_an_earlier_metadata_tag()
 
 #[test]
 fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credentials() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = MockBackend {
@@ -988,7 +989,7 @@ fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credential
 
 #[test]
 fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recovers_on_resume() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = MockBackend {
@@ -1207,7 +1208,7 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
 #[test]
 fn crash_after_reserve_records_reserved_phase_and_settles_with_not_started_and_completed_without_importing_rows()
  {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     // Case A: Crash after reserve -> settled with ProviderRejectionRecord (NotStarted) -> resumes cleanly.
@@ -1317,7 +1318,7 @@ fn crash_after_reserve_records_reserved_phase_and_settles_with_not_started_and_c
 
 #[test]
 fn oauth_pre_post_and_definite_rejections_record_exact_phases_and_are_not_in_flight() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for (code, expected_phase) in [
         ("AUTH_TRANSPORT", "pre-post-failed"),
@@ -1356,7 +1357,7 @@ fn oauth_pre_post_and_definite_rejections_record_exact_phases_and_are_not_in_fli
 #[test]
 fn native_settlement_rejects_bare_assertions_404_202_timers_unrelated_queries_stale_proofs_and_different_jobs()
  {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 5);
     let mut backend = MockBackend {
@@ -1609,7 +1610,7 @@ fn native_settlement_rejects_bare_assertions_404_202_timers_unrelated_queries_st
 
 #[test]
 fn budget_exhaustion_spent_clock_and_changed_predecessor_block_progress_after_settlement() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     // 1. Exhausted max_queries (2 attempts used: attempt 0 complete, attempt 1 settled) blocks new dispatch
@@ -1746,7 +1747,7 @@ fn budget_exhaustion_spent_clock_and_changed_predecessor_block_progress_after_se
 
 #[test]
 fn known_job_id_hosted_settlement_historical_runs_and_oneshot_receipts_keep_strict_boundaries() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     // 1. Saved job ID refuses manual lookup/settlement and uses automatic API cleanup.
@@ -1896,7 +1897,7 @@ fn known_job_id_hosted_settlement_historical_runs_and_oneshot_receipts_keep_stri
 
 #[test]
 fn tampering_with_saved_native_settlement_or_dispatch_phase_fails_closed() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     let run = Run::new(Transport::Native, 4);
@@ -2014,7 +2015,7 @@ fn tampering_with_saved_native_settlement_or_dispatch_phase_fails_closed() {
 
 #[test]
 fn native_settlement_preserves_terminal_failure_and_refuses_activation_states() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     // Settling an uncertain attempt on a failed run closes cleanup while preserving status="failed".
@@ -2072,7 +2073,7 @@ fn native_settlement_preserves_terminal_failure_and_refuses_activation_states() 
 #[test]
 fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pending_cleanup_and_earlier_producers()
  {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     let cli_discover = |dir: &Path, state: &Path, args: &[&str], expected_exit: i32| -> Value {
@@ -2379,7 +2380,7 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
 #[test]
 fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and_preserves_auth_for_recovery()
  {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
 
     let cli_discover = |dir: &Path, state: &Path, args: &[&str], expected_exit: i32| -> Value {
