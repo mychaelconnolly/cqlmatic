@@ -188,8 +188,8 @@ All requests use `schema_version: 1` and `action.kind`; unknown fields fail. Sup
 | Action | Required inputs and effect |
 | --- | --- |
 | `init` | No action fields. Creates a new inventory; refuses an existing state. Resume with other actions instead. |
-| `make-default` | No action fields; send it to the inventory to choose, with its `--state`. Everything that uses the default inventory uses that one from then on, without installing hooks again. Refuses an inventory without a confirmed target or active pack, or of another environment than the one it replaces. See [rebuild beside the default inventory](#rebuild-a-map-beside-the-default-inventory). |
-| `restore-default` | No action fields; send it without `--state`. Uses the inventory at the default location again. Works when the chosen inventory is missing or damaged. |
+| `make-default` | No action fields; send it to the inventory to choose, with its `--state`. Everything that uses the default inventory uses that one from then on, without installing hooks again. Refuses an inventory without a confirmed target or active pack, or of another environment than the one it replaces was confirmed or scouted for. See [rebuild beside the default inventory](#rebuild-a-map-beside-the-default-inventory). |
+| `restore-default` | No action fields; send it without `--state`. Uses the inventory at the default location again. With `--state FILE` it takes back the choice beside that file. Works when the chosen inventory or the choice itself is missing or damaged. |
 | `set-discovery-mode` | `mode` (`full` or `quick`), optional `quick_depth` (`sources-only` or default `sources-and-fields`). Saves the preference without starting searches. |
 | `set-refresh-settings` | `automatic` and `lookback` (`24h`, `7d`, `14d`, `30d`). Saves settings independently of discovery mode. Automatic refresh is unavailable; attempts to enable it fail. Manual refresh and encountered-source notices remain available. |
 | `prepare-refresh` | Exact host `session_id`, protected `host_evidence_file`, and optional `automatic` (default false). Retains a shallow manual census attempt for the confirmed view. Automatic requests fail regardless of saved preferences. Preparation neither dispatches nor executes a search. |
@@ -490,38 +490,42 @@ Pruning frees disk space and reduces the amount of retained snapshot data later 
 
 Build a new map in its own inventory when the one in use should keep answering until the new one is ready.
 
-1. Give the new inventory a state file in a folder of its own. Pass that file as `--state` on every inventory command that builds it. Commands without `--state`, and hooks installed for the default inventory, go on using the present one.
+1. Give the new inventory a state file in a folder of its own. Choose a folder where it can stay: its saved files are recorded with their full path. Pass that file as `--state` on every inventory command that builds it. Commands without `--state`, and hooks installed for the default inventory, go on using the present one.
 
    ```sh
    cqlmatic env inventory --state PATH_TO_NEW_INVENTORY/state.json --request examples/inventory/init.request.json --json
    ```
 
-2. Compare the two. `status` and `check` answer from the new one when you name it.
+2. Build its map with the [full inventory steps](#full-inventory-steps) and the new `--state`: confirm the target, then run discovery. Before a relay discovery run, [remove the installed hooks](SETUP.md#the-guard-while-you-rebuild-a-map) and install them again when it is finished.
+
+3. Compare the two. `status` and `check` answer from the new one when you name it.
 
    ```sh
    cqlmatic status --state PATH_TO_NEW_INVENTORY/state.json --json --summary
    cqlmatic check "QUERY" --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
    ```
 
-3. Switch. Save `{"schema_version":1,"action":{"kind":"make-default"}}` as `make-default.json` and send it to the new inventory.
+4. Switch. Save `{"schema_version":1,"action":{"kind":"make-default"}}` as `make-default.json` and send it to the new inventory.
 
    ```sh
    cqlmatic env inventory --state PATH_TO_NEW_INVENTORY/state.json --request make-default.json --json
    ```
 
-4. To switch back, send `{"schema_version":1,"action":{"kind":"restore-default"}}` without `--state`.
+5. To switch back, send `{"schema_version":1,"action":{"kind":"restore-default"}}` without `--state`.
 
-From the switch on, `status`, `env inventory`, `env inspect`, `check`, `generate`, `assess`, captures, check feedback and installed hooks use the new inventory wherever they used the default one. That includes commands that name the default state file with `--state` or `--inventory-state`, as installed hooks do. Any other named state file is used as given. No inventory is moved, copied or changed. The choice is the file `default-inventory.json` beside the default state file. It names the chosen state file by its absolute path. It is replaced in one step, so an interrupted switch leaves the earlier choice in effect.
+From the switch on, `status`, `env inventory`, `env inspect`, `check`, `generate`, `assess`, captures, check feedback and installed hooks use the new inventory wherever they used the default one. That includes commands that name the default state file with `--state` or `--inventory-state`, as installed hooks do. Any other named state file is used as given. A command that is already running when you switch finishes with the inventory it started with. No inventory is moved, copied or changed.
 
-The new inventory needs a confirmed target and an active pack. Its cloud, tenant and view must equal those of the inventory it replaces, if that one has a confirmed target. Its map may be unfinished. The reply then lists the open work in `action.still_open`. `status` names the file it reads and the default location it stands in for, in `default_inventory` or in the first line of the text report.
+The choice is the file `state.json.replaced-by` beside the default state file. It names both state files by their absolute paths. It is replaced in one step, so an interrupted switch leaves the earlier choice in effect. It counts only in the folder it was made in: in a copied or moved folder, the state file there is used as given.
+
+The new inventory needs a confirmed target and an active pack. Its cloud, tenant and view must equal those of the inventory it replaces, if that one has a confirmed target or imported scouting. Its map may be unfinished. The reply then lists the open work in `action.still_open`. `status` names the file it reads and the default location it stands in for, in `default_inventory` or in the first line of the text report.
 
 While another inventory is chosen, actions at the default location change the chosen one. `init` there is refused because the inventory exists. To start again at the default location, send `restore-default` first.
 
-If the chosen state file is later missing or damaged, commands stop and name that file and the way back. They do not use the earlier map instead. Put the file back or send `restore-default`. The search guard goes on with static checks and says that it has no map.
+If the chosen state file is later missing, or the choice cannot be read, commands stop with `INVENTORY_DEFAULT` and name the file and the way back. They stop for a damaged state file too, except `check`, `generate` and `assess` with a valid `--pack` and no `--inventory-state`. These use the pack, and a notice names the damaged file. No command uses the earlier map instead. Put the file back or send `restore-default`. The search guard goes on with static checks and says that it has no map.
 
 A saved parser key belongs to the inventory it was saved for. Save it for the new one with `env inventory --setup-key --state PATH_TO_NEW_INVENTORY/state.json`. Until the switch, the search guard checks against the present map; see [the guard during a rebuild](SETUP.md#the-guard-while-you-rebuild-a-map).
 
-Keep the earlier inventory for as long as you may want to go back. To delete it after the switch, delete its `state.json` and the `inventory-*` folders beside it. Keep `default-inventory.json`, which holds the choice, and `state.json.captures/hooks.json`, the note about installed hooks. Move or rename the new inventory only after `restore-default`, then send `make-default` with the new path.
+Keep both inventories where they are. You can return to the earlier one at any time, and its `inventory-*` folders can be shared with other state files in the same folder.
 
 ## Saved-query observations and unverified leads
 
@@ -600,7 +604,7 @@ The report's last next action names the search tool the hook records, such as `m
 
 When an installation leaves the capture hook in place for a client whose settings it writes, it notes that beside the inventory state in `state.json.captures/hooks.json`, as `{"client": CLIENT, "server": SERVER, "hooks": ["capture", "guard"]}` with the hooks it left. An installation that leaves no capture hook, with `--hooks none` or `--hooks guard`, removes the note when it names the same registration. The report also calls out cases where the installer cannot confirm the installed hooks. `--dry-run` writes no note. The note is advisory: a hook removed by hand leaves it behind. Hooks installed for the default inventory keep their note at the default location, also while another inventory is chosen as the default.
 
-The registered command names the absolute path of the inventory state, given or default, so the hook records into the same inventory whatever directory and environment the client starts it with. A hook that names the default location follows a [later choice of the default inventory](#rebuild-a-map-beside-the-default-inventory). For `claude-code` and `codex`, a shell wrapper suppresses output from failed invocations and lets the client continue. Check the [guard status](SETUP.md#check-for-missing-guard-decisions) separately for each client. On Windows the `claude-code` entries also set `"shell": "powershell"`, so the hooks run the same way with or without Git Bash. The three Copilot clients read the same file and share one entry.
+The registered command names the absolute path of the inventory state, given or default, so the hook records into the same inventory whatever directory and environment the client starts it with. If you [choose another inventory](#rebuild-a-map-beside-the-default-inventory) in place of that state later, the hook follows the choice. For `claude-code` and `codex`, a shell wrapper suppresses output from failed invocations and lets the client continue. Check the [guard status](SETUP.md#check-for-missing-guard-decisions) separately for each client. On Windows the `claude-code` entries also set `"shell": "powershell"`, so the hooks run the same way with or without Git Bash. The three Copilot clients read the same file and share one entry.
 
 | `--client` | Hook event and where it is registered | `SERVER` | `--install` |
 | --- | --- | --- | --- |

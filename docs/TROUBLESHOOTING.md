@@ -148,7 +148,7 @@ Inventory actions can persist partial evidence and still exit `0`. Read the acti
 | Parser refresh reopens work | Catalog import/fetch replaces the snapshot. Changed/missing hashes invalidate bindings/exclusions; a partial replacement can reopen earlier work. Retain authorized captures and import the intended complete catalog. |
 | Declared zero field has `measured:true`, `observed:false` | The zero measurement can be done while interpretation/observation remains reviewable. Do not mark the declaration observed. |
 | `INVENTORY_EVIDENCE`, changed/missing active snapshot | Restore the exact retained snapshot if available or explicitly import new evidence. Do not update stored digests by hand. |
-| `INVENTORY_DEFAULT` | The inventory chosen as the default is missing, or the file that holds the choice cannot be read. The message names the file. Put it back, or send `{"schema_version":1,"action":{"kind":"restore-default"}}` without `--state` to use the inventory at the default location again. |
+| `INVENTORY_DEFAULT` | The inventory chosen as the default is missing, or the file that holds the choice cannot be read. Full output names the file. Put it back, or send `{"schema_version":1,"action":{"kind":"restore-default"}}` as the message says, normally without `--state`, to use the inventory at the default location again. |
 | `INVENTORY_INPUT`, wrong source ID/window/binding | Use source IDs returned by status and the complete action schema. An environment switch needs separate workflow state. |
 | Historical failure still listed after recovery | Failures are retained history. Use current evidence/status, not the presence of any old failure alone, to judge remaining work. |
 
