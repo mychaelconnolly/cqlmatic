@@ -4097,7 +4097,7 @@ fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i
     if json {
         command.arg("--json");
     }
-    let output = command.output().unwrap();
+    let output = cli_support::guard_check(&mut command);
     assert!(
         output.stderr.is_empty(),
         "stderr: {}",
@@ -5186,7 +5186,7 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
             .args(["env", "capture", "--client", "codex", "--server", SERVER])
             .args(["--check", "--json", "--state"])
             .arg(&state);
-        let out = check_after_percent_upgrade.output().unwrap();
+        let out = cli_support::guard_check(&mut check_after_percent_upgrade);
         assert_eq!(out.status.code(), Some(0), "{old_exe}: {out:?}");
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(answer["healthy"], true, "{old_exe}");
