@@ -356,7 +356,7 @@ enum EnvCommand {
     },
     /// Print a plan, run API searches with --execute, or relay MCP probes with --mcp (exit 3 while pending).
     Discover {
-        /// Check flagged source literals against this inventory's current review receipt.
+        /// Check flagged source literals against this inventory's imported census and current review receipt.
         #[arg(long)]
         inventory_state: Option<PathBuf>,
         #[arg(long)]
@@ -781,7 +781,7 @@ fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> 
     load_bound_pack(
         state,
         storage::decode_pack,
-        |p| (&p.content_digest, &p.environment),
+        |p| (&p.content_digest, &p.environment, &p.data.sources),
         Pack::bind_selector_review,
     )
 }
@@ -789,7 +789,7 @@ fn load_active_pack(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> 
 fn load_bound_pack<T>(
     state: &InventoryState,
     decode: impl FnOnce(&[u8]) -> Result<T, Diagnostic>,
-    identity: impl FnOnce(&T) -> (&str, &EnvironmentId),
+    identity: impl FnOnce(&T) -> (&str, &EnvironmentId, &[Value]),
     bind_review: impl FnOnce(&mut T, BTreeSet<String>),
 ) -> Result<Option<T>, Diagnostic> {
     if state.active_pack.is_none() && !state.packs.is_empty() {
@@ -806,7 +806,7 @@ fn load_bound_pack<T>(
                 return Err(input_error("Active inventory pack does not exist."));
             }
             let mut pack = decode(&storage::read_bytes(file, environment::MAX_PACK_BYTES)?)?;
-            let (digest, environment) = identity(&pack);
+            let (digest, environment, sources) = identity(&pack);
             if digest != reference.content_digest
                 || state
                     .target
@@ -817,7 +817,7 @@ fn load_bound_pack<T>(
                     "Active pack differs from its protected inventory reference.",
                 ));
             }
-            let keys = inventory_cli::selectors::confirmed(file, digest);
+            let keys = inventory_cli::selectors::confirmed(state, file, digest, sources);
             bind_review(&mut pack, keys);
             Ok(pack)
         })
@@ -2320,19 +2320,24 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             _json: _,
         } => {
             let admit = |request: &discovery::DiscoverRequest| {
-                let active = inventory_state
+                let inventory = inventory_state
                     .as_deref()
-                    .map(|path| load_active_pack(&read_inventory_state(path)?))
-                    .transpose()?
-                    .flatten();
-                if let Some(p) = &active
-                    && p.environment != request.environment
+                    .map(read_inventory_state)
+                    .transpose()?;
+                if let Some(target) = inventory.as_ref().and_then(|state| state.target.as_ref())
+                    && environment::normalize_identity(target.environment.clone())?
+                        != environment::normalize_identity(request.environment.clone())?
                 {
                     return Err(input_error(
                         "Selector review inventory belongs to a different environment.",
                     ));
                 }
-                inventory_cli::ensure_reviewed_sources(active.as_ref(), request)
+                let active = inventory
+                    .as_ref()
+                    .map(load_active_pack)
+                    .transpose()?
+                    .flatten();
+                inventory_cli::ensure_reviewed_sources(inventory.as_ref(), active.as_ref(), request)
             };
             let controls = usize::from(cancel)
                 + usize::from(resume)
