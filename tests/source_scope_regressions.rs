@@ -400,6 +400,150 @@ fn only_groups_that_name_a_source_can_leave_it_unresolved() {
     }
 }
 
+/// An `or` that repeats its source in every branch, and the same query with the source in front.
+const REPEATED_SOURCES: [[&str; 2]; 12] = [
+    [
+        "((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB))",
+        "#repo=scope_example (E=EventA or E=EventB)",
+    ],
+    [
+        "((E=EventA #repo=scope_example) or (aid=x #repo=scope_example))",
+        "#repo=scope_example (E=EventA or aid=x)",
+    ],
+    [
+        "((#repo=scope_example #type=KindA E=EventA) or (#repo=scope_example #type=KindA E=EventB))",
+        "#repo=scope_example #type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example #type=KindA) or (#repo=scope_example #type=KindB E=EventB))",
+        "#repo=scope_example (#type=KindA or (#type=KindB E=EventB))",
+    ],
+    [
+        "((#type=KindA E=EventA) or (#type=KindA E=EventB))",
+        "#type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example (E=EventA or E=EventB)) or (#repo=scope_example aid=x))",
+        "#repo=scope_example ((E=EventA or E=EventB) or aid=x)",
+    ],
+    [
+        "(((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB)) or (#repo=scope_example aid=x))",
+        "#repo=scope_example (E=EventA or E=EventB or aid=x)",
+    ],
+    [
+        "(#repo=scope_example or (#repo=scope_example E=EventA))",
+        "#repo=scope_example (* or E=EventA)",
+    ],
+    [
+        "#type=KindA | ((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB))",
+        "#type=KindA | #repo=scope_example (E=EventA or E=EventB)",
+    ],
+    [
+        "#repo=scope_example | ((#type=KindA E=EventA) or (#type=KindA E=EventB))",
+        "#repo=scope_example | #type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example E!=EventA) or (#repo=scope_example E=EventA))",
+        "#repo=scope_example (E!=EventA or E=EventA)",
+    ],
+    [
+        "((#repo=elsewhere E=EventA) or (#repo=elsewhere E=EventB))",
+        "#repo=elsewhere (E=EventA or E=EventB)",
+    ],
+];
+
+#[test]
+fn a_source_that_every_branch_repeats_counts_as_written_once() {
+    let mut data = data();
+    let mut other = data.sources[0].clone();
+    data.sources[0]["selectors"]["type"] = json!("KindA");
+    other["id"] = json!("env:source:KindB");
+    other["selectors"]["type"] = json!("KindB");
+    data.sources.push(other);
+    data.fields.push(observation("env:source:KindB", "onlyB"));
+    let pack = pack(data);
+    let saved = saved_result("#event_simpleName=EventA saved=*", "saved");
+    for forms in REPEATED_SOURCES {
+        for read in ["misspelled", "aid", "onlyB", "saved"] {
+            for require_observed in [false, true] {
+                let [repeated, once] = forms.map(|filter| {
+                    let filter = filter.replace("E=", "#event_simpleName=");
+                    let filter = filter.replace("E!=", "#event_simpleName!=");
+                    let result = app::check_with_evidence(
+                        CheckRequest {
+                            schema_version: 1,
+                            id: None,
+                            query: format!("{filter} | {read}=* | count()"),
+                            context: Context {
+                                require_observed,
+                                ..Context::default()
+                            },
+                        },
+                        Some(&pack),
+                        Some(app::GroundingEvidence {
+                            query_observations: std::slice::from_ref(&saved),
+                            ..pack_evidence(&pack, None)
+                        }),
+                    );
+                    let findings = result.diagnostics.into_iter();
+                    let findings: Vec<_> = findings.map(|d| [d.code, d.message]).collect();
+                    // Some of the first forms also read the event.
+                    let mut basis = result.grounding.basis;
+                    basis.retain(|key, _| key.ends_with(&format!(":{read}")));
+                    (result.outcome, findings, basis)
+                });
+                assert_eq!(repeated, once, "{} reads {read}", forms[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_or_is_compared_with_the_map_when_every_branch_names_the_same_repository() {
+    let pack = pack(data());
+    for (branches, compared) in [
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=scope_example aid=x)",
+            true,
+        ),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=elsewhere aid=x)",
+            false,
+        ),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=scope_example aid=x) or aid=y",
+            false,
+        ),
+        ("(#repo=scope_example EVENT_A) or aid=x", false),
+        ("aid=x or (aid=x #repo=scope_example)", false),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo!=scope_example aid=x)",
+            false,
+        ),
+    ] {
+        let branches = branches.replace("EVENT_", "#event_simpleName=Event");
+        let result = check_ordinary(&format!("({branches}) | misspelled=*"), &pack, &[]);
+        assert_eq!(
+            reports_unmapped(&result, "misspelled"),
+            compared,
+            "{branches}: {:?}",
+            result.grounding
+        );
+    }
+    let repeated = "((#repo=scope_example EVENT_A) or (#repo=scope_example EVENT_C))";
+    for filter in [
+        repeated,
+        &format!("case {{ {repeated}; #repo=scope_example (EVENT_A or EVENT_C) }}"),
+    ] {
+        let filter = filter.replace("EVENT_", "#event_simpleName=Event");
+        for (event, admitted) in [("EventA", true), ("EventB", false)] {
+            let saved = saved_result(&format!("#event_simpleName={event} host=*"), "host");
+            let query = format!("{filter} | host=* | count()");
+            assert_strict(&query, &pack, &saved, admitted);
+        }
+    }
+}
+
 #[test]
 fn an_unresolved_event_still_limits_strict_checks_and_captures() {
     let mut data = data();

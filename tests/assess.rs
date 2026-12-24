@@ -689,6 +689,44 @@ fn filter_fields_also_check_pack_coverage() {
 }
 
 #[test]
+fn a_source_that_every_branch_repeats_also_checks_pack_coverage() {
+    for (filter, checked) in [
+        (
+            "((#repo=example a.b.user=x) or (#repo=example a.b.user=y))",
+            true,
+        ),
+        (
+            "((#repo=example a.b.user=x) or (#repo=elsewhere a.b.user=y))",
+            false,
+        ),
+        (
+            "((#repo=example #type=other a.b.user=x) or (#repo=example #type=other a.b.user=y))",
+            false,
+        ),
+        ("(a.b.user=x or (a.b.user=x #repo=example))", false),
+    ] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("{filter} | count()"),
+                result: json!({"result":[{"_count":"24"}]}),
+                context: Context::default(),
+            },
+            Some(&coverage_pack()),
+        );
+        let codes = result.findings.iter().map(|f| f.code.as_str());
+        let found = codes.filter(|code| *code == "RESULT_KEY_COVERAGE").count();
+        assert_eq!(
+            found,
+            usize::from(checked),
+            "{filter}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
 fn empty_results_still_report_key_coverage_from_pack() {
     let result = assess::assess(
         AssessRequest {
