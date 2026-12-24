@@ -1007,7 +1007,7 @@ struct Requirement {
     array: bool,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
-    types: Option<Rc<BTreeSet<String>>>,
+    types: Option<Rc<Names>>,
     in_selector: Rc<Cell<bool>>,
     field: String,
     case_literals: Vec<String>,
@@ -1074,8 +1074,8 @@ struct Flow {
     field_target: Option<String>,
     scope: Scope,
     event_families: Rc<Vec<FamilyConstraint>>,
-    // The types that the query's own conditions leave, if they name them.
-    types: Option<Rc<BTreeSet<String>>>,
+    // The types that the filters at the start of the query let through, if they name types.
+    types: Option<Rc<Names>>,
     in_selector: Rc<Cell<bool>>,
     derived: BTreeSet<String>,
     definite: BTreeSet<String>,
@@ -3012,8 +3012,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     if !std::mem::take(&mut out.skip_next_kind_check) && (root || state.scope == Scope::default()) {
         check_record_kinds(p, &state, out, !root);
     }
-    if let Some(types) = leading_kind_filter(p, "#type") {
-        state.types = Some(Rc::new(types));
+    if let Some(types) = first_filters(p, "#type") {
+        let outer = state.types.as_deref().cloned();
+        state.types = Some(Rc::new(outer.into_iter().fold(types, Names::and)));
     }
     let semantic_steps: Vec<_> = p.steps.iter().map(Step::semantic).collect();
     let mut next_event_block = 0;
@@ -3473,46 +3474,46 @@ fn record_basis(grounding: &mut Grounding, key: String, evidence: String) {
     }
 }
 
-fn single(values: BTreeSet<String>) -> Option<String> {
-    (values.len() == 1)
-        .then(|| values.into_iter().next())
-        .flatten()
-}
-
 fn kind_filter_value(filter: &Filter, field: &str) -> Option<String> {
-    kind_filter_values(filter, field).and_then(single)
-}
-
-/// The values of `field` that the filter lets through, when it names them all.
-fn kind_filter_values(filter: &Filter, field: &str) -> Option<BTreeSet<String>> {
     match filter {
         Filter::Compare {
             field: candidate,
             op,
             value,
         } if candidate == field && op == "=" => match value {
-            Pattern::Text(text) if !text.contains('*') => Some([text.clone()].into()),
+            Pattern::Text(text) if !text.contains('*') => Some(text.clone()),
             _ => None,
         },
-        Filter::And(filters) => filters
-            .iter()
-            .filter_map(|filter| kind_filter_values(filter, field))
-            .reduce(|a, b| &a & &b),
-        Filter::Or(filters) => filters
-            .iter()
-            .map(|filter| kind_filter_values(filter, field))
-            .reduce(|a, b| Some(&a? | &b?))
-            .flatten(),
-        Filter::Call(call) => positive_kind_values(call, field),
+        Filter::And(filters) => {
+            let values = filters
+                .iter()
+                .filter_map(|filter| kind_filter_value(filter, field))
+                .collect::<BTreeSet<_>>();
+            (values.len() == 1)
+                .then(|| values.into_iter().next())
+                .flatten()
+        }
+        Filter::Or(filters) => {
+            let values = filters
+                .iter()
+                .map(|filter| kind_filter_value(filter, field))
+                .collect::<Option<BTreeSet<_>>>()?;
+            (values.len() == 1)
+                .then(|| values.into_iter().next())
+                .flatten()
+        }
+        Filter::Call(call) => positive_kind_call(call, field),
         _ => None,
     }
 }
 
 fn positive_kind_call(call: &Call, field: &str) -> Option<String> {
-    positive_kind_values(call, field).and_then(single)
+    let values = exact_in_values(call, field)?;
+    (values.len() == 1).then(|| values[0].clone())
 }
 
-fn positive_kind_values(call: &Call, field: &str) -> Option<BTreeSet<String>> {
+/// The values of an `in()` on `field`, if each of them stands for itself only.
+fn exact_in_values(call: &Call, field: &str) -> Option<Vec<String>> {
     let resolved = crate::catalog::resolve(call)?;
     if !resolved.diagnostics.is_empty()
         || call_assigns_fields(call)
@@ -3531,10 +3532,89 @@ fn positive_kind_values(call: &Call, field: &str) -> Option<BTreeSet<String>> {
             != Some(true) =>
         {
             let values = resolved.arguments.get("values")?.string_array()?;
-            (!values.iter().any(|value| value.contains('*'))).then(|| values.into_iter().collect())
+            (!values.iter().any(|value| value.contains('*'))).then_some(values)
         }
         _ => None,
     }
+}
+
+/// These values of a field, or every value except these.
+#[derive(Clone)]
+struct Names {
+    listed: BTreeSet<String>,
+    except: bool,
+}
+impl Names {
+    fn contain(&self, value: &str) -> bool {
+        self.listed.contains(value) != self.except
+    }
+
+    fn opposite(mut self) -> Self {
+        self.except = !self.except;
+        self
+    }
+
+    fn and(mut self, mut other: Self) -> Self {
+        if self.except && !other.except {
+            std::mem::swap(&mut self, &mut other);
+        }
+        if self.except {
+            self.listed.extend(other.listed);
+        } else {
+            self.listed.retain(|value| other.contain(value));
+        }
+        self
+    }
+}
+
+/// The values of `field` that pass every filter before the first other step, or nothing when the
+/// filters leave them open.
+fn first_filters(pipeline: &Pipeline, field: &str) -> Option<Names> {
+    let mut passing = None;
+    for step in &pipeline.steps {
+        let names = match step.semantic().as_ref() {
+            Step::Filter(filter) => passing_names(filter, field, false),
+            Step::Call(call) if call_adds_no_fields(call) => in_names(call, field, false),
+            _ => break,
+        };
+        passing = passing.into_iter().chain(names).reduce(Names::and);
+    }
+    passing
+}
+
+/// The values of `field` with which an event can pass the filter, or nothing when all can.
+fn passing_names(filter: &Filter, field: &str, negated: bool) -> Option<Names> {
+    match filter {
+        Filter::Compare {
+            field: tested,
+            op,
+            value: Pattern::Text(text),
+        } if tested == field && matches!(op.as_str(), "=" | "!=") && !text.contains('*') => {
+            Some(Names {
+                listed: [text.clone()].into(),
+                except: negated != (op == "!="),
+            })
+        }
+        Filter::Call(call) => in_names(call, field, negated),
+        Filter::Not(filter) => passing_names(filter, field, !negated),
+        Filter::And(filters) | Filter::Or(filters) => {
+            let parts = filters.iter().map(|x| passing_names(x, field, negated));
+            if matches!(filter, Filter::Or(_)) == negated {
+                parts.flatten().reduce(Names::and)
+            } else {
+                // An event passes when one part lets it through: when not all parts drop it.
+                let dropped = parts.map(|names| names.map(Names::opposite));
+                let dropped = dropped.collect::<Option<Vec<_>>>()?;
+                dropped.into_iter().reduce(Names::and).map(Names::opposite)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn in_names(call: &Call, field: &str, except: bool) -> Option<Names> {
+    let listed = exact_in_values(call, field)?.into_iter().collect();
+    Some(Names { listed, except })
 }
 
 fn call_assigns_fields(call: &Call) -> bool {
@@ -3583,7 +3663,7 @@ fn transparent_kind_filter(filter: &Filter) -> bool {
     }
 }
 
-fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<BTreeSet<String>> {
+fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<String> {
     let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
     for step in semantic_steps.iter() {
         let step = step.as_ref();
@@ -3592,16 +3672,16 @@ fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> Option<BTreeSet<Stri
                 if !transparent_kind_filter(filter) {
                     return None;
                 }
-                if let Some(values) = kind_filter_values(filter, field) {
-                    return Some(values);
+                if let Some(value) = kind_filter_value(filter, field) {
+                    return Some(value);
                 }
             }
             Step::Call(call) => {
                 if !call_adds_no_fields(call) {
                     return None;
                 }
-                if let Some(values) = positive_kind_values(call, field) {
-                    return Some(values);
+                if let Some(value) = positive_kind_call(call, field) {
+                    return Some(value);
                 }
             }
             _ => break,
@@ -3658,7 +3738,7 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
                 if !branches.is_empty()
                     && branches
                         .iter()
-                        .all(|branch| leading_kind_filter(branch, field).and_then(single).is_some()) =>
+                        .all(|branch| leading_kind_filter(branch, field).is_some()) =>
             {
                 return true;
             }
@@ -4196,7 +4276,7 @@ fn ground(
                             && r.types
                                 .as_ref()
                                 .zip(type_)
-                                .is_none_or(|(types, type_)| types.contains(type_))
+                                .is_none_or(|(types, type_)| types.contain(type_))
                     })
                     .map(|source| (source.id.as_str(), *source)),
             );
@@ -4827,8 +4907,8 @@ fn ground(
                         .filter(|(_, other)| other == field)
                         .count()
                         == 1;
-                    let values = leading_kind_filter(pipeline, field).filter(|_| once);
-                    (field.as_str(), values.and_then(single))
+                    let value = leading_kind_filter(pipeline, field).filter(|_| once);
+                    (field.as_str(), value)
                 })
                 .collect();
             let advice =
