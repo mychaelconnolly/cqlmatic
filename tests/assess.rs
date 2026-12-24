@@ -215,12 +215,8 @@ fn defaults_and_maxima_for_row_limited_stages_are_recorded() {
     }
     let table_max = assess("table([user], limit=max)", rows(1));
     assert!(table_max.caps.is_empty());
-    assert_eq!(table_max.outcome, AssessOutcome::Inconclusive);
-    finding(
-        &table_max,
-        "RESULT_UPSTREAM_CAP_UNVERIFIED",
-        Severity::Warning,
-    );
+    assert_eq!(table_max.outcome, AssessOutcome::NoFindings);
+    finding(&table_max, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
     let group_max = assess("groupBy([user], limit=max)", rows(1));
     assert!(group_max.caps.is_empty());
     assert_eq!(group_max.outcome, AssessOutcome::NoFindings);
@@ -454,7 +450,6 @@ fn state_row_limit_max_reports_unknown_target_cap_in_final_upstream_and_nested_q
         ("table", "table([user], limit=max)"),
     ] {
         for (query, returned) in [
-            (call.to_string(), 1),
             (call.to_string(), 200),
             (format!("{call} | count()"), 1),
             (format!("groupBy([user], function={call}, limit=max)"), 1),
@@ -488,6 +483,84 @@ fn state_row_limit_max_reports_unknown_target_cap_in_final_upstream_and_nested_q
             );
         }
     }
+}
+
+#[test]
+fn max_limits_use_each_functions_default_when_returned_rows_are_visible() {
+    for (stage, query, bound, label, unit) in [
+        (
+            "groupBy",
+            "groupBy([user], limit=max)",
+            20_000,
+            "20,000",
+            "rows",
+        ),
+        ("sort", "sort(user, limit=max)", 200, "200", "rows"),
+        ("head", "head(limit=max)", 200, "200", "rows"),
+        ("tail", "tail(limit=max)", 200, "200", "rows"),
+        (
+            "table",
+            "table([user, _count], limit=max)",
+            200,
+            "200",
+            "rows",
+        ),
+    ] {
+        for query in [
+            query.to_string(),
+            format!("{query} | select([user, _count])"),
+        ] {
+            let below = assess_accepted(&query, rows(bound - 1));
+            assert_eq!(
+                below.outcome,
+                if stage == "groupBy" {
+                    AssessOutcome::Inconclusive
+                } else {
+                    AssessOutcome::NoFindings
+                },
+                "{query}: {:?}",
+                below.findings,
+            );
+            assert!(below.caps.iter().all(|cap| cap.stage != stage), "{query}");
+            assert!(
+                below.findings.iter().any(|finding| {
+                    finding.code == "RESULT_UPSTREAM_CAP_UNVERIFIED"
+                        && finding.severity == Severity::Info
+                        && finding.message.contains(&format!("{stage}(limit=max)"))
+                        && finding.message.contains(&format!("{} {unit}", bound - 1))
+                        && finding.message.contains(label)
+                }),
+                "{query}: {:?}",
+                below.findings
+            );
+            finding(&below, "RESULT_COMPLETENESS_UNATTESTED", Severity::Info);
+
+            let reached = assess_accepted(&query, rows(bound));
+            assert_eq!(reached.outcome, AssessOutcome::Inconclusive, "{query}");
+            assert!(
+                unverified_cap(&reached, &[&format!("{stage}(limit=max)")]),
+                "{query}: {:?}",
+                reached.findings
+            );
+        }
+    }
+}
+
+#[test]
+fn both_max_limits_are_unverified_when_the_later_sort_may_have_capped_rows() {
+    let query = "groupBy([x], limit=max) | sort(_count, limit=max)";
+    let result = assess_accepted(query, grouped_x_rows(200));
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["GroupMaxLimit"]),
+        "{:?}",
+        result.findings
+    );
+    assert!(
+        unverified_cap(&result, &["StateRowLimit"]),
+        "{:?}",
+        result.findings
+    );
 }
 
 #[test]
@@ -2559,10 +2632,6 @@ fn filtering_or_overwriting_group_keys_blocks_the_group_limit_check() {
 #[test]
 fn limit_max_never_asserts_a_numeric_cap_for_any_stage() {
     for (stage, query) in [
-        ("sort", "sort(user, limit=max)"),
-        ("head", "head(limit=max)"),
-        ("tail", "tail(limit=max)"),
-        ("table", "table([user], limit=max)"),
         ("bucket", "bucket(limit=max)"),
         ("timeChart", "timeChart(limit=max)"),
         ("collect", "collect([user], limit=max)"),

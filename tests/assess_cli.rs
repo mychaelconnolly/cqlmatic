@@ -808,11 +808,11 @@ fn env_inspect_summary_is_opt_in_and_default_json_stays_detailed() {
 }
 
 #[test]
-fn assess_cli_reports_small_group_max_results_as_informational() {
+fn assess_cli_reports_small_group_and_sort_max_results_as_informational() {
     let dir = TestDir::new();
     let query = dir.file(
         "query.cql",
-        "#repo=example #type=example-parser | groupBy([user.name], function=count(), limit=max)",
+        "#repo=example #type=example-parser | groupBy([user.name], limit=max) | sort(_count, limit=max)",
     );
     let rows = ["a", "b", "c", "d", "e"].map(|name| json!({"user.name": name, "_count": "1"}));
     let saved = dir.file("result.json", json!({"result": rows}).to_string());
@@ -828,16 +828,20 @@ fn assess_cli_reports_small_group_max_results_as_informational() {
     assert_eq!(row["rows"], 5);
     assert_eq!(row["caps"], json!([]));
     finding(&row, "RESULT_COMPLETENESS_UNATTESTED", "info");
-    assert!(
-        row["findings"].as_array().unwrap().iter().any(|finding| {
-            finding["code"] == "RESULT_UPSTREAM_CAP_UNVERIFIED"
-                && finding["severity"] == "info"
-                && finding["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("5 rows") && message.contains("20,000"))
-        }),
-        "{row}"
-    );
+    for (stage, bound) in [("groupBy(limit=max)", "20,000"), ("sort(limit=max)", "200")] {
+        assert!(
+            row["findings"].as_array().unwrap().iter().any(|finding| {
+                finding["code"] == "RESULT_UPSTREAM_CAP_UNVERIFIED"
+                    && finding["severity"] == "info"
+                    && finding["message"].as_str().is_some_and(|message| {
+                        message.contains(stage)
+                            && message.contains("5 rows")
+                            && message.contains(bound)
+                    })
+            }),
+            "{row}"
+        );
+    }
 }
 
 #[test]
@@ -849,7 +853,6 @@ fn assess_cli_preserves_unknown_state_row_limit_max_in_final_upstream_and_nested
         ("table", "table([user], limit=max)"),
     ] {
         for query in [
-            call.to_string(),
             format!("{call} | count()"),
             format!("defineTable(name=t, query={{ {call} }}, include=[user]) | readFile(t)"),
         ] {
