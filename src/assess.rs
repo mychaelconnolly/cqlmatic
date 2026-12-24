@@ -500,6 +500,16 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                 continue;
             }
             if count < cap.info.cap {
+                if matches!(evidence, Some(LimitEvidence::MayOmitGroups)) {
+                    result.info(
+                        "RESULT_UPSTREAM_CAP_UNVERIFIED",
+                        format!(
+                            "{count} returned {unit} are below the {} groupBy cap of {}, but groups without a row also count toward it.{limit_help}",
+                            if cap.info.defaulted { "default" } else { "explicit" },
+                            cap.info.cap
+                        ),
+                    );
+                }
                 continue;
             }
             if cap.kind == CapKind::Intended {
@@ -2094,11 +2104,11 @@ fn visible_limits<'a>(
             cap.setting.is_some()
                 || cap.info.stage == "collect"
                 || (cap.kind == CapKind::Silent
-                    && !cap.final_stage
-                    && matches!(
-                        cap.info.stage.as_str(),
-                        "groupBy" | "sort" | "head" | "tail" | "table"
-                    ))
+                    && match cap.info.stage.as_str() {
+                        "groupBy" => true,
+                        "sort" | "head" | "tail" | "table" => !cap.final_stage,
+                        _ => false,
+                    })
         })
         .map(|(index, cap)| (cap.start, (index, cap)))
         .collect::<BTreeMap<_, _>>();
