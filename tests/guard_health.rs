@@ -169,12 +169,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
 
         // --check --json reports direct invocation, timeout_seconds, and elapsed_ms without writing.
         let before = snapshot_tree(&dir.0);
-        let checked = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked["healthy"], true, "{checked}");
         assert_eq!(checked["guard"], "ok", "{checked}");
         assert_eq!(checked["invocation"], "direct", "{checked}");
@@ -212,12 +209,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
         fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
         // --check still validates the pre-upgrade wrapped hook cleanly.
-        let checked_wrapped = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked_wrapped: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked_wrapped["healthy"], true, "{checked_wrapped}");
         assert_eq!(
             checked_wrapped["invocation"], "wrapped",
@@ -1049,7 +1043,7 @@ fn check_guard_raw(
     if json {
         cmd.arg("--json");
     }
-    let out = cmd.output().unwrap();
+    let out = cli_support::guard_check(&mut cmd);
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),

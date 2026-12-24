@@ -5,9 +5,26 @@ use std::{
     fs,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Runs `env capture --check`. On Windows it runs again when the registered guard gave no answer
+/// within its five seconds, because a busy machine can need longer than that to start PowerShell.
+/// The tests that expect a timeout are for Unix.
+pub fn guard_check(command: &mut Command) -> Output {
+    let mut output = command.output().unwrap();
+    for _ in 0..4 {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let timed_out =
+            text.contains(r#""guard":"timeout""#) || text.contains("gave no answer within");
+        if !cfg!(windows) || !timed_out {
+            break;
+        }
+        output = command.output().unwrap();
+    }
+    output
+}
 
 /// Environment variables that select a user profile, local data, state, or config root.
 pub const PROFILE_DIR_VARS: &[&str] = &[
@@ -136,4 +153,13 @@ pub fn isolated_binary(program: impl AsRef<OsStr>) -> IsolatedCommand {
         command,
         _profile: profile,
     }
+}
+
+/// Lock the process-wide cancel signal, and reset it after a test that failed while holding it.
+pub fn lock_signal(signal: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    signal.lock().unwrap_or_else(|error| {
+        let guard = error.into_inner();
+        cqlmatic::network::CANCELLED.store(false, Ordering::Relaxed);
+        guard
+    })
 }

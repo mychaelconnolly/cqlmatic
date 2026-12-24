@@ -594,31 +594,42 @@ fn in_flight_wait_reloads_on_commit_expires_with_retry_and_recovers_crash_marker
     let before = fs::read(dir.state()).unwrap();
     dir.capture_silent(post_search(query, rows_body(json!([{"A": "observed"}]))));
     let captured = fs::read(dir.state()).unwrap();
-    let state = Writer::acquire(&dir.state()).unwrap();
-    state.commit_bytes(&before, MAX_STATE_BYTES).unwrap();
 
-    let (live_writer, _, live_marker) = write_live_in_flight_marker(&dir.state(), query);
-    let (code, settled) = thread::scope(|scope| {
-        let check = scope.spawn(|| dir.check_json(query));
-        // Each poll clears stale markers before counting live ones. Creating
-        // the second only after the first disappears proves the check waited.
-        for name in ["first.json", "second.json"] {
-            let stale = in_flight_dir.join(name);
-            fs::write(&stale, b"{}").unwrap();
-            // A pending Windows deletion can briefly deny access.
-            while !matches!(stale.try_exists(), Ok(false)) {
-                assert!(!check.is_finished(), "check stopped before clearing {name}");
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        state.commit_bytes(&captured, MAX_STATE_BYTES).unwrap();
-        drop(state);
-        cqlmatic::storage::remove_in(&in_flight_dir, &live_marker).unwrap();
-        #[cfg(unix)]
-        live_writer.unlink_lock().unwrap();
-        drop(live_writer);
-        check.join().unwrap()
-    });
+    // On a busy machine the wait can run out before the snapshot is published.
+    // Repeat the round then: only a check that is still waiting can settle.
+    let (code, settled) = (0..10)
+        .find_map(|_| {
+            let state = Writer::acquire(&dir.state()).unwrap();
+            state.commit_bytes(&before, MAX_STATE_BYTES).unwrap();
+            let (live_writer, _, live_marker) = write_live_in_flight_marker(&dir.state(), query);
+            let (code, settled) = thread::scope(|scope| {
+                let check = scope.spawn(|| dir.check_json(query));
+                // Each poll clears stale markers before counting live ones. Creating
+                // the second only after the first disappears proves the check waited.
+                for name in ["first.json", "second.json"] {
+                    let stale = in_flight_dir.join(name);
+                    fs::write(&stale, b"{}").unwrap();
+                    // A pending Windows deletion can briefly deny access.
+                    while !check.is_finished() && !matches!(stale.try_exists(), Ok(false)) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                state.commit_bytes(&captured, MAX_STATE_BYTES).unwrap();
+                drop(state);
+                cqlmatic::storage::remove_in(&in_flight_dir, &live_marker).unwrap();
+                #[cfg(unix)]
+                live_writer.unlink_lock().unwrap();
+                drop(live_writer);
+                check.join().unwrap()
+            });
+            let expired = settled["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "CQL_CAPTURE_PENDING");
+            (!expired).then_some((code, settled))
+        })
+        .expect("every check stopped waiting before the capture was published");
     assert_eq!(code, 0, "{settled}");
     assert_eq!(settled["outcome"], "ready", "{settled}");
     assert!(

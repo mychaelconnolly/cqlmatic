@@ -394,9 +394,12 @@ enum EnvCommand {
         cleanup_status: bool,
         #[arg(
             long,
-            help = "Prefix new saved native job queries with a per-attempt comment for audit lookup"
+            conflicts_with = "no_audit_correlation",
+            help = "Tag new saved native job queries for audit lookup (the default)"
         )]
         audit_correlation: bool,
+        #[arg(long, help = "Send saved native job queries without the audit tag")]
+        no_audit_correlation: bool,
         #[arg(
             long,
             value_name = "PATH",
@@ -2287,6 +2290,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             settle_cancelled,
             cleanup_status,
             audit_correlation,
+            no_audit_correlation,
             write_lookup,
             settle_native,
             pack,
@@ -2315,11 +2319,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 + usize::from(cleanup_status)
                 + usize::from(write_lookup.is_some())
                 + usize::from(settle_native.is_some());
-            if audit_correlation
+            if (audit_correlation || no_audit_correlation)
                 && (!execute || state.is_none() || mcp_mode || controls > usize::from(resume))
             {
                 return Err(input_error(
-                    "Use --audit-correlation only for native --execute --state jobs on a supporting host.",
+                    "Use --audit-correlation or --no-audit-correlation only when executing or resuming a native --execute --state run.",
                 ));
             }
             if controls > 1
@@ -2481,38 +2485,69 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                             "--pack and --receipt are only accepted at initialization.",
                         ));
                     }
-                    mcp::resumable_request(&state)?
+                    match mcp::resumable_request(&state) {
+                        Ok(request) => request,
+                        Err(diagnostic) => {
+                            return emit_native_discovery(mcp::native_checkpoint_error(
+                                &state, diagnostic,
+                            )?);
+                        }
+                    }
                 };
-                let info = mcp::resumable_info(&state)?;
+                let info = match mcp::resumable_info(&state) {
+                    Ok(info) => info,
+                    Err(diagnostic) => {
+                        return emit_native_discovery(mcp::native_checkpoint_error(
+                            &state, diagnostic,
+                        )?);
+                    }
+                };
                 if info["transport"] != "native" {
                     return Err(input_error(
                         "This discovery belongs to the MCP host; use --mcp.",
                     ));
                 }
-                if !initializing && let Some(code) = run_offline_native_state(&state, resume)? {
-                    return Ok(code);
+                if !initializing {
+                    match run_offline_native_state(&state, resume) {
+                        Ok(Some(code)) => return Ok(code),
+                        Ok(None) => {}
+                        Err(diagnostic) => {
+                            return emit_native_discovery(mcp::native_checkpoint_error(
+                                &state, diagnostic,
+                            )?);
+                        }
+                    }
                 }
                 if !initializing && info["in_flight"] != true {
                     admit(&request)?;
                 }
                 install_cancel()?;
-                let credentials =
-                    network::Credentials::load(credentials_file.as_deref(), &request.environment)?;
+                let credentials = match network::Credentials::load(
+                    credentials_file.as_deref(),
+                    &request.environment,
+                ) {
+                    Ok(credentials) => credentials,
+                    Err(diagnostic) if resume || info["in_flight"] == true => {
+                        let step = mcp::native_resume_sign_in_error(&state, diagnostic)
+                            .or_else(|d| mcp::native_checkpoint_error(&state, d))?;
+                        return emit_native_discovery(step);
+                    }
+                    Err(diagnostic) => return Err(diagnostic),
+                };
                 let mut client = network::FalconClient::new(&request.environment, credentials)?;
-                if audit_correlation {
+                if no_audit_correlation {
+                    client.disable_audit_correlation();
+                } else if audit_correlation {
                     client.enable_audit_correlation();
                 }
-                if resume {
-                    if info["in_flight"] == true {
-                        mcp::recover_native_cleanup(&state, &mut client)?;
-                        admit(&request)?;
-                    }
-                    mcp::resume(&state)?;
-                }
-                let result = mcp::run_native(&state, &mut client)?;
-                let code = result.exit_code();
-                output(&result, false)?;
-                return Ok(code);
+                let result = if resume || info["in_flight"] == true {
+                    resume_native_discovery(&state, info["in_flight"] == true, &mut client, || {
+                        admit(&request)
+                    })?
+                } else {
+                    mcp::run_native(&state, &mut client)?
+                };
+                return emit_native_discovery(result);
             }
             if resume {
                 return Err(input_error("--resume requires --state PATH."));
@@ -2693,7 +2728,8 @@ fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, D
         ));
     }
 
-    let offline_step_only = (!resume && (pending_total > 0 || status == "paused"))
+    let offline_step_only = (!resume
+        && ((pending_total > 0 && automatic == 0) || status == "paused"))
         || matches!(status, "activated" | "activating" | "activation-blocked")
         || (status == "failed" && pending_total == 0);
     if !offline_step_only {
@@ -2705,6 +2741,40 @@ fn run_offline_native_state(state: &Path, resume: bool) -> Result<Option<i32>, D
     let code = result.exit_code();
     output(&result, false)?;
     Ok(Some(code))
+}
+
+fn resume_native_discovery(
+    state: &Path,
+    in_flight: bool,
+    backend: &mut impl network::SearchBackend,
+    admit: impl FnOnce() -> Result<(), Diagnostic>,
+) -> Result<mcp::StepOutput, Diagnostic> {
+    if in_flight {
+        let result = match mcp::recover_native_cleanup(state, backend) {
+            Ok(result) => result,
+            Err(diagnostic) => return mcp::native_checkpoint_error(state, diagnostic),
+        };
+        if matches!(result.status, "cleanup-pending" | "failed")
+            || network::CANCELLED.load(Ordering::Relaxed)
+        {
+            return Ok(result);
+        }
+        admit()?;
+        if network::CANCELLED.load(Ordering::Relaxed) {
+            return Ok(result);
+        }
+    }
+    match mcp::resume(state) {
+        Ok(result) if result.status == "activation-blocked" => return Ok(result),
+        Ok(_) => {}
+        Err(diagnostic) => return mcp::native_checkpoint_error(state, diagnostic),
+    }
+    mcp::run_native(state, backend)
+}
+
+fn emit_native_discovery(step: mcp::StepOutput) -> Result<i32, Diagnostic> {
+    output(&step, false)?;
+    Ok(step.exit_code())
 }
 
 fn install_cancel() -> Result<(), Diagnostic> {
@@ -2838,6 +2908,137 @@ mod tests {
     }
 
     #[test]
+    fn native_resume_reports_failed_delete_before_admission_or_search() {
+        struct Backend {
+            starts: usize,
+            deletes: usize,
+            deny_delete: bool,
+        }
+
+        impl network::SearchBackend for Backend {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Instant,
+            ) -> Result<String, Diagnostic> {
+                self.starts += 1;
+                Ok("example-job".into())
+            }
+            fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+                Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":"5"}]}))
+            }
+            fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+                assert_eq!(job, "example-job");
+                self.deletes += 1;
+                if self.deny_delete {
+                    return Err(Diagnostic::error("STOP_DENIED", "Synthetic reason"));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_directory();
+        let state = dir.join("state.json");
+        let mut request: discovery::DiscoverRequest =
+            serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+        request.depth = discovery::DiscoveryDepth::SourcesOnly;
+        request.value_fields.clear();
+        request.max_queries = 2;
+        request
+            .sources
+            .push(serde_json::from_value(json!({"repo":"synthetic_second"})).unwrap());
+        mcp::init_resumable(
+            request,
+            &state,
+            &dir.join("pack.json"),
+            &dir.join("receipt.json"),
+            mcp::Transport::Native,
+        )
+        .unwrap();
+        let mut backend = Backend {
+            starts: 0,
+            deletes: 0,
+            deny_delete: true,
+        };
+        assert_eq!(
+            mcp::run_native(&state, &mut backend).unwrap().status,
+            "cleanup-pending"
+        );
+        let pending = resume_native_discovery(&state, true, &mut backend, || {
+            panic!("Admission must follow confirmed cleanup")
+        })
+        .unwrap();
+        assert_eq!(pending.exit_code(), 3);
+        let report = serde_json::to_value(&pending).unwrap();
+        assert_eq!(report["status"], "cleanup-pending");
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("STOP_DENIED")
+        );
+        assert_eq!((backend.starts, backend.deletes), (1, 2));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let blocked = std::fs::write(dir.join("probe.tmp"), []).is_err();
+            let result = blocked.then(|| {
+                resume_native_discovery(&state, true, &mut backend, || {
+                    panic!("Admission must follow confirmed cleanup")
+                })
+            });
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if let Some(result) = result {
+                let reply = result.unwrap();
+                assert_eq!((reply.exit_code(), reply.status), (3, "cleanup-pending"));
+                let message = &reply.diagnostics[0].message;
+                assert!(
+                    message.contains("state.json") && message.contains("--resume"),
+                    "{message}"
+                );
+            }
+
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::File::open(&state).is_err();
+            let blocked = unreadable.then(|| {
+                parsed_discovery(vec![
+                    "cqlmatic".into(),
+                    "env".into(),
+                    "discover".into(),
+                    "--execute".into(),
+                    "--state".into(),
+                    state.as_os_str().to_owned(),
+                    "--resume".into(),
+                ])
+            });
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if let Some(blocked) = blocked {
+                assert_eq!(blocked.unwrap(), 3);
+            }
+        }
+
+        let deletes = backend.deletes;
+        backend.deny_delete = false;
+        let interrupted = resume_native_discovery(&state, true, &mut backend, || {
+            network::CANCELLED.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        network::CANCELLED.store(false, Ordering::Relaxed);
+        let interrupted = interrupted.unwrap();
+        assert_eq!((interrupted.status, interrupted.answered), ("paused", 1));
+        assert_eq!((backend.starts, backend.deletes), (1, deletes + 1));
+        let complete = resume_native_discovery(&state, false, &mut backend, || Ok(())).unwrap();
+        assert_eq!((complete.status, complete.exit_code()), ("complete", 0));
+        assert_eq!((backend.starts, backend.deletes), (2, deletes + 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn receipt_failure_keeps_activation_state_and_marks_operation_failed() {
         let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
         let mut report = discovery::DiscoverReport {
@@ -2918,6 +3119,7 @@ mod tests {
             settle_cancelled: None,
             cleanup_status: false,
             audit_correlation: false,
+            no_audit_correlation: false,
             write_lookup: None,
             settle_native: None,
             pack: Some(pack.clone()),
@@ -2942,6 +3144,7 @@ mod tests {
             settle_cancelled: None,
             cleanup_status: false,
             audit_correlation: false,
+            no_audit_correlation: false,
             write_lookup: None,
             settle_native: None,
             pack: None,
