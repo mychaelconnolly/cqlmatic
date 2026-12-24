@@ -1146,32 +1146,55 @@ fn default_and_final_series_caps_are_unverified_even_below_row_count() {
 }
 
 #[test]
-fn default_collect_value_cap_cannot_pass_as_no_findings() {
+fn countable_default_collect_value_cap_below_limit_is_not_a_finding() {
+    let standalone = assess_accepted("collect([ip])", json!({"result":[{"ip":["one"]}]}));
+    assert_eq!(
+        standalone.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        standalone.findings
+    );
+
     let result = assess_accepted(
-        "groupBy([user], limit=max, function=collect([ip]))",
-        json!({"result":[{"user":"example_user","ip":"sample value"}]}),
+        "groupBy([user], limit=max, function=[count(), collect([ip])])",
+        json!({"result":[{"user":"example_user","ip":"sample value","_count":1}]}),
     );
     assert_eq!(
         result.outcome,
-        AssessOutcome::Inconclusive,
+        AssessOutcome::NoFindings,
         "{:?}",
         result.findings
     );
-    finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Warning);
+    finding(&result, "RESULT_COMPLETENESS_UNATTESTED", Severity::Info);
     assert!(
         result
             .caps
             .iter()
             .any(|cap| cap.stage == "collect" && cap.cap == 2_000 && cap.defaulted)
     );
-    assert!(
-        result
-            .findings
-            .iter()
-            .any(|f| f.code == "RESULT_UPSTREAM_CAP_UNVERIFIED"
-                && f.message.contains("collect() per-group cap of 2000")
-                && f.message.contains("observed values below"))
-    );
+}
+
+#[test]
+fn a_missing_collected_field_counts_as_empty_when_its_list_is_visible_elsewhere() {
+    let query = "groupBy([user], function=[count(), collect([ip], limit=100)])";
+    for (payload, outcome) in [
+        (
+            json!({"result":[{"user":"a","ip":["one"],"_count":1},{"user":"b","_count":1}]}),
+            AssessOutcome::Advisory,
+        ),
+        (
+            json!({"result":[{"user":"a","_count":1},{"user":"b","_count":1}]}),
+            AssessOutcome::Inconclusive,
+        ),
+        (
+            json!({"result":[{"user":"a","ip":["one"],"_count":1},{"user":"b","ip[0]":"two","_count":1}]}),
+            AssessOutcome::Inconclusive,
+        ),
+    ] {
+        let result = assess_accepted(query, payload);
+        assert_eq!(result.outcome, outcome, "{:?}", result.findings);
+        finding(&result, "RESULT_NULL_FIELDS", Severity::Warning);
+    }
 }
 
 #[test]
@@ -2351,7 +2374,7 @@ fn below_group_limits_when_later_stages_keep_all_rows() {
     ] {
         for suffix in [
             "sort(_count)",
-            "sort(_count, limit=6) | head(6) | tail(6)",
+            "sort(_count, limit=6) | head(6)",
             "select([x, _count]) | table([x, _count], limit=6)",
         ] {
             let query = format!("{group} | {suffix}");
@@ -2419,6 +2442,118 @@ fn smallest_later_row_limit_must_be_above_returned_rows() {
         "{:?}",
         result.findings
     );
+}
+
+#[test]
+fn tail_can_drop_groups_even_below_its_limit() {
+    let result = assess_accepted("groupBy([x], limit=max) | tail(10)", grouped_x_rows(5));
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["GroupMaxLimit"]),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn group_function_lists_and_inline_counts_keep_a_row_per_group() {
+    for (query, payload) in [
+        (
+            "groupBy([x], function=[], limit=max)",
+            json!({"result":[{"x":"a"}]}),
+        ),
+        (
+            "groupBy([x], function=[count(), max(y)], limit=max) | sort(_count)",
+            json!({"result":[{"x":"a","_count":1,"_max":3}]}),
+        ),
+        (
+            "groupBy([x], function=[{status=failed | count(as=failed)}, count()], limit=max)",
+            json!({"result":[{"x":"a","_count":4,"failed":1}]}),
+        ),
+        (
+            "groupBy([x], function={status=failed | count()}, limit=max)",
+            grouped_x_rows(5),
+        ),
+        (
+            "groupBy([x], function={count() | rate := _count / 300}, limit=max)",
+            json!({"result":[{"x":"a","_count":300,"rate":1}]}),
+        ),
+    ] {
+        let result = assess_accepted(query, payload);
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
+    }
+}
+
+#[test]
+fn single_group_reducer_that_may_emit_no_row_suggests_a_list() {
+    let query = "groupBy([x], function=max(y), limit=max)";
+    let payload = json!({"result":[{"x":"a","_max":1}]});
+    let result = assess_accepted(query, payload.clone());
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+    assert!(
+        unverified_cap(&result, &["without a row", "function=[max(x)]"]),
+        "{:?}",
+        result.findings
+    );
+
+    let result = assess_accepted(&query.replace("limit=max", "limit=10"), payload);
+    assert_eq!(result.outcome, AssessOutcome::NoFindings);
+}
+
+#[test]
+fn field_computations_keep_rows_when_group_keys_stay_visible() {
+    for (group, stage, payload) in [
+        (
+            "groupBy([x, last], limit=max)",
+            r#"last := formatTime("%F %T", field=last)"#,
+            json!({"result":[{"x":"a","_count":1,"last":"2026-01-01 00:00:00"}]}),
+        ),
+        (
+            "groupBy([x], function=[count(), max(@timestamp, as=last)], limit=max)",
+            r#"last := formatTime("%F %T", field=last)"#,
+            json!({"result":[{"x":"a","_count":1,"last":"2026-01-01 00:00:00"}]}),
+        ),
+        (
+            "groupBy([x], limit=max)",
+            "lower(x, as=y)",
+            json!({"result":[{"x":"a","y":"a","_count":1}]}),
+        ),
+        (
+            "groupBy([x], limit=max)",
+            "y := math:abs(-length(x)) + 1",
+            json!({"result":[{"x":"a","y":2,"_count":1}]}),
+        ),
+    ] {
+        let query = format!("{group} | {stage} | sort(_count)");
+        let result = assess_accepted(&query, payload);
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn filtering_or_overwriting_group_keys_blocks_the_group_limit_check() {
+    let payload = json!({"result":[{"x":"a"},{"x":"a"}]});
+    for stage in [r#"in(x, values=["a"])"#, "lower(x, as=x)", "x := lower(x)"] {
+        let query = format!("groupBy([x], function=[tail(3)], limit=max) | {stage}");
+        let result = assess_accepted(&query, payload.clone());
+        assert_eq!(result.outcome, AssessOutcome::Inconclusive, "{query}");
+        assert!(
+            unverified_cap(&result, &["GroupMaxLimit"]),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
 }
 
 #[test]
