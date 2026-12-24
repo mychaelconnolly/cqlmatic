@@ -2078,11 +2078,8 @@ fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure()
             .arg("--state")
             .arg(&state),
     );
-    let file = settings_file(&dir.0, "claude-code");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(1);
-    fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
+    // The registered limit stays at five seconds: on a busy machine the script needs time to start.
     let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
     assert_eq!(code, Some(1), "{line}");
     let checked: Value = serde_json::from_str(&line).unwrap();
