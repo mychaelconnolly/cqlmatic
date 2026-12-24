@@ -10375,6 +10375,84 @@ mod tests {
         assert_eq!(RETAINED_PACK_READS.get(), 1);
     }
 
+    #[test]
+    #[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 native outputs"]
+    fn import_reuses_retained_pack_and_proof_after_upgrade() {
+        let fixture = PathBuf::from(std::env::var_os("CQLMATIC_V0119_NATIVE_HISTORY_DIR").unwrap());
+        let root =
+            std::env::temp_dir().join(format!("cqlmatic-import-upgrade-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inventory = RevisionRun {
+            path: root.join("inventory.json"),
+            retained: vec![],
+            pending: Value::Null,
+        };
+        let retained_pack = storage::read_pack(&fixture.join("oneshot-pack.json")).unwrap();
+        let proof =
+            storage::read_bytes(&fixture.join("oneshot-receipt.json"), MAX_STATE_BYTES).unwrap();
+        let (request, report, fresh, run_id) = mcp::verify_native_snapshot(&proof).unwrap();
+        let proof_path = root.join("retained-proof.json");
+        std::fs::write(&proof_path, &proof).unwrap();
+        inventory.action(json!({"kind":"confirm-target","environment":request.environment,
+            "scope":"selected-sources","context":"Synthetic upgrade input","expected_sources":request.sources}));
+
+        let mut state = load(&inventory.path).unwrap();
+        let mut archived = retained_pack.clone();
+        archived.knowledge_revision = environment::compatible_knowledge_revisions()
+            .find(|revision| *revision != environment::KNOWLEDGE_REVISION)
+            .unwrap()
+            .into();
+        archived.content_digest = archived.digest().unwrap();
+        let active = retain_snapshot(&root.join("active.json"), &retained_pack);
+        state.packs = vec![
+            retain_snapshot(&root.join("archived.json"), &archived),
+            active.clone(),
+        ];
+        state.active_pack = Some(active);
+        state.register_pack_sources(&retained_pack).unwrap();
+        let run = NativeRun::adopt(
+            run_id,
+            absolute_path(&proof_path).unwrap(),
+            cqlmatic::sha256_hex(&proof),
+            0,
+            &request,
+            &report,
+            &fresh,
+            &retained_pack,
+        )
+        .unwrap();
+        assert!(!run.sources.is_empty());
+        state.native_runs.push(run);
+        state.schema_version = STATE_VERSION - 1;
+        fixture_write(&inventory.path, &state);
+
+        let action = json!({"kind":"import-pack","mode":"update",
+            "pack_file":fixture.join("pack.json"),"native_proof_file":fixture.join("state.json")});
+        RETAINED_PACK_READS.set(0);
+        native::RETAINED_NATIVE_REPLAYS.set(0);
+        let reply = inventory.action(action.clone());
+        assert!(reply.get("native_adoption").is_some(), "{reply}");
+        let counts = (
+            RETAINED_PACK_READS.get(),
+            native::RETAINED_NATIVE_REPLAYS.get(),
+        );
+        let before = storage::read_bytes(&inventory.path, MAX_STATE_BYTES).unwrap();
+        let mut changed_proof = proof;
+        changed_proof.push(b'\n');
+        std::fs::write(&proof_path, changed_proof).unwrap();
+        let error =
+            apply_and_store(&inventory.path, serde_json::from_value(action).unwrap()).unwrap_err();
+        assert_eq!(
+            error.message,
+            "The retained native measurement snapshot has changed."
+        );
+        assert_eq!(
+            storage::read_bytes(&inventory.path, MAX_STATE_BYTES).unwrap(),
+            before
+        );
+        assert_eq!(counts, (1, 0));
+    }
+
     fn prepare_two_sources() -> Value {
         json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z",
             "end":"2026-01-02T00:00:00Z","max_queries":2,"max_seconds":3600})

@@ -23,6 +23,11 @@ fn retained_credit(run: &mut NativeRun, state: &InventoryState) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RETAINED_NATIVE_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn verify(state: &InventoryState) -> Result<(), Diagnostic> {
     for run in &state.native_runs {
         let bytes = storage::read_bytes(Path::new(&run.path), MAX_STATE_BYTES)?;
@@ -36,6 +41,8 @@ pub(super) fn verify(state: &InventoryState) -> Result<(), Diagnostic> {
         {
             (environment, Cow::Borrowed(id))
         } else {
+            #[cfg(test)]
+            RETAINED_NATIVE_REPLAYS.set(RETAINED_NATIVE_REPLAYS.get() + 1);
             let (request, _, _, id) = mcp::verify_native_snapshot(&bytes)?;
             (request.environment, Cow::Owned(id))
         };
