@@ -130,6 +130,7 @@ Each rule below is paired with what enforces it. On macOS and Linux, `python3 to
 | Shipped code deletes or replaces files only at reviewed, marked sites. | Gates `clippy-shipped` and `clippy-windows-shipped`. |
 | An unreleased changelog entry is its own file, `changelog.d/NAME.md`. `CHANGELOG.md` changes only through `python3 tools/changelog.py release`. | Gate `changelog`. |
 | The bundled JSON schemas match the Rust request and result types. | Schema drift test in gate `test`. |
+| A map that holds a different measurement never makes a finished discovery run fail. The dates decide which measurement stays, nothing else in the run is lost, and a result held back is named. | `tests/generated_merge.rs` in gate `test`. |
 | Tracked images and binary files carry no embedded metadata. | Gate `assets`. |
 
 A listed read that `take` already limits is marked at the call with `#[expect(clippy::disallowed_methods, reason = "...")]`.
