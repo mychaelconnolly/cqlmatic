@@ -778,6 +778,9 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
             Some(CompletionBranch::AllSkippedNoChange) => format!(
                 "{readonly_prefix} Native skip-conflicts census completed with no active pack change: all census sources conflicted with narrower retained selector restrictions, the predecessor pack was left unchanged, and the census receipt was retained (legacy status remains \"activated\" for completed checkpoints). Preserve the checkpoint and use its producing release for lifecycle actions."
             ),
+            None if ended_all_quiet(&state) => {
+                format!("{readonly_prefix} {}", native_proof::ALL_QUIET_IMPORT)
+            }
             None => format!(
                 "{readonly_prefix} Preserve the checkpoint and use its producing release for lifecycle actions."
             ),
@@ -860,6 +863,8 @@ pub fn native_cleanup_status(path: &Path) -> Result<Value, Diagnostic> {
         } else {
             "Native discovery activation was interrupted before the target pack was committed. Retry `cqlmatic env discover --execute --state STATE` without `--resume` to finish activation from the frozen intent.".into()
         }
+    } else if ended_all_quiet(&state) {
+        native_proof::ALL_QUIET_IMPORT.into()
     } else if state.status == "failed" {
         "Native discovery reached a terminal failure with no unresolved remote jobs. A new run needs new state and receipt paths.".into()
     } else if let Some(reason) = resume_unavailable {
