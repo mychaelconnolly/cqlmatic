@@ -10,7 +10,10 @@ pub(crate) mod health;
 mod install;
 pub(crate) use install::same_state_file;
 
-use crate::{inventory_cli, setup_cli};
+use crate::{
+    inventory_cli::{self, default_inventory::Selected},
+    setup_cli,
+};
 use clap::{Args, ValueEnum};
 use cqlmatic::{
     app,
@@ -150,6 +153,8 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
     if args.install {
         return install::run(&args);
     }
+    // One lookup for the whole hook, so a failure is counted where the search would be recorded.
+    let state = inventory_cli::state_path(args.state.clone()).ok();
     let mut payload = Vec::new();
     if std::io::stdin()
         .take(MAX_PAYLOAD_BYTES + 1)
@@ -160,29 +165,28 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
         && hook.is_object()
     {
         if hook["hook_event_name"] == GUARD_EVENT && guards(args.client) {
-            if let Some(answer) = guard(&args, &hook) {
+            if let Some(answer) = guard(&args, state.as_deref(), &hook) {
                 let _ = crate::line(&answer);
             }
-        } else if capture(&args, &hook, &payload).is_err() {
-            count_failure(args.state, "hook-not-saved");
+        } else if let Some(state) = &state
+            && capture(&args, state, &hook, &payload).is_err()
+        {
+            count_failure(state, "hook-not-saved");
         }
-    } else {
-        count_failure(args.state, "hook-input-unreadable");
+    } else if let Some(state) = &state {
+        count_failure(state, "hook-input-unreadable");
     }
     Ok(0)
 }
 
 /// Counts a failure of the hook itself in the state's tally, still printing nothing: a hook's
 /// output can reach the model. Nothing is counted for a state file that does not exist.
-fn count_failure(state: Option<PathBuf>, reason: &str) {
-    let Ok(path) = inventory_cli::state_path(state) else {
-        return;
-    };
+fn count_failure(path: &Path, reason: &str) {
     if path.is_file()
-        && let Some(directory) = captures_directory(&path)
+        && let Some(directory) = captures_directory(path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(&path, &directory, reason);
+        let _ = tally(path, &directory, reason);
     }
 }
 
@@ -279,8 +283,11 @@ fn guards(client: Client) -> bool {
 /// failure. Once a recognized pre-search call reaches this function, check errors and unwinds
 /// surface as one fixed, redacted `additionalContext` notice with no permission decision, and a
 /// configured map that cannot load still runs static checks while noting lost map coverage.
-fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
-    guard_with(args, hook, default_guard_check)
+fn guard(args: &CaptureArgs, state: Option<&Path>, hook: &Value) -> Option<String> {
+    let state = state.filter(|path| path.file_name().is_some() && !path.is_dir());
+    guard_with(args, hook, |_, query, repository| {
+        crate::guard_check(query, state, repository)
+    })
 }
 
 fn guard_with<F>(args: &CaptureArgs, hook: &Value, check: F) -> Option<String>
@@ -300,17 +307,6 @@ where
         Ok(result) => result,
         Err(_) => Some(guard_failure_answer()),
     }
-}
-
-fn default_guard_check(
-    args: &CaptureArgs,
-    query: String,
-    repository: &str,
-) -> (Analysis, Option<InventoryState>, bool) {
-    let state = inventory_cli::state_path(args.state.clone())
-        .ok()
-        .filter(|path| path.file_name().is_some() && !path.is_dir());
-    crate::guard_check(query, state.as_deref(), repository)
 }
 
 fn evaluate_guard<F>(
@@ -599,12 +595,17 @@ mod guard_tests {
     }
 }
 
-fn capture(args: &CaptureArgs, hook: &Value, payload: &[u8]) -> Result<(), Diagnostic> {
+fn capture(
+    args: &CaptureArgs,
+    state: &Path,
+    hook: &Value,
+    payload: &[u8],
+) -> Result<(), Diagnostic> {
     match call(hook, Some(payload), &args.server, args.client) {
-        Some(call) if search_arguments(&call).is_some() => record(args.state.clone(), call),
+        Some(call) if search_arguments(&call).is_some() => record(state, call),
         _ => {
             if search_on_other_server(hook, args.client) {
-                count_failure(args.state.clone(), "hook-server-not-matched");
+                count_failure(state, "hook-server-not-matched");
             }
             Ok(())
         }
@@ -612,37 +613,36 @@ fn capture(args: &CaptureArgs, hook: &Value, payload: &[u8]) -> Result<(), Diagn
 }
 
 /// Records a finished tool call when it is a search of the confirmed inventory's target.
-pub(crate) fn record(state: Option<PathBuf>, call: Call) -> Result<(), Diagnostic> {
+pub(crate) fn record(path: &Path, call: Call) -> Result<(), Diagnostic> {
     let Some(search) = search(call) else {
         return Ok(());
     };
-    let path = inventory_cli::state_path(state)?;
-    let Some(state) = inventory_cli::load_existing(&path)? else {
+    let Some(state) = inventory_cli::load_existing(path)? else {
         return Ok(());
     };
     let Some(environment) = state.target.as_ref().map(|target| &target.environment) else {
         return Ok(());
     };
-    let Some(directory) = captures_directory(&path) else {
+    let Some(directory) = captures_directory(path) else {
         return Ok(());
     };
     setup_cli::protect_directory(&directory)?;
-    let _in_flight = feedback::begin_capture(&path, &state, &search);
-    let accepted = feedback::evaluate_accepted_fields(&path, &state, environment, &search);
-    let outcome = match answer_probe(&path, &directory, &state, &search) {
+    let _in_flight = feedback::begin_capture(path, &state, &search);
+    let accepted = feedback::evaluate_accepted_fields(path, &state, environment, &search);
+    let outcome = match answer_probe(path, &directory, &state, &search) {
         Some(outcome) => outcome,
-        None => observe(&path, &directory, &state, environment, search),
+        None => observe(path, &directory, &state, environment, search),
     };
     if let Some(mut accepted) = accepted {
         accepted.capture_outcome = outcome.to_owned();
-        feedback::store_accepted_outcome(&path, accepted);
+        feedback::store_accepted_outcome(path, accepted);
     }
-    let counted = tally(&path, &directory, outcome);
+    let counted = tally(path, &directory, outcome);
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
     ) {
-        tidy(&path, &directory);
+        tidy(path, &directory);
     }
     counted
 }
@@ -1051,17 +1051,14 @@ fn captures_directory(state: &Path) -> Option<PathBuf> {
     Some(state.with_file_name(name))
 }
 
-/// The note of the installed hooks that serve `state`. Hooks for the default inventory leave
-/// it at the default location, whichever inventory is the default now.
-fn hook_note(state: &Path) -> Option<PathBuf> {
-    [
-        Some(state.to_owned()),
-        inventory_cli::default_inventory::replaces(state),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|state| Some(captures_directory(&state)?.join("hooks.json")))
-    .find(|note| note.is_file())
+/// The note of the installed hooks that serve this inventory. Hooks leave it beside the state
+/// file they were installed for, whichever inventory is chosen in its place now.
+fn hook_note(selected: &Selected) -> Option<PathBuf> {
+    [Some(&selected.path), selected.replaces.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| Some(captures_directory(state)?.join("hooks.json")))
+        .find(|note| note.is_file())
 }
 
 fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {

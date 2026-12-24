@@ -500,11 +500,11 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     let legacy = legacy_launch(args, client, client_name);
     let server = super::codex_server(client, &args.server);
     let location = inventory_cli::state_location(args.state.clone())?;
-    let in_effect = inventory_cli::default_inventory::in_effect(location.clone());
-    let state = inventory_cli::default_inventory::chosen(&location)
-        .ok()
-        .flatten()
-        .unwrap_or(location);
+    let inventory = inventory_cli::default_inventory::follow(location.clone());
+    let state = match &inventory {
+        Ok(selected) => selected.path.clone(),
+        Err(_) => location,
+    };
     let registered = registered_guard(
         &path,
         client,
@@ -543,14 +543,16 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         }
         Err((health, reason)) => (*health, reason.clone(), None, GUARD_TIMEOUT_SECONDS, None),
     };
-    let map = match in_effect.and_then(|state| setup_cli::private_input_exists(&state)) {
-        Ok(false) => MapHealth::None,
-        Ok(true) => match crate::select_inventory(Some(&state), &mut Context::default(), None) {
-            Ok((Some(saved), _)) if saved.active_pack.is_some() => MapHealth::Ready,
-            Ok(_) => MapHealth::None,
-            Err(_) => MapHealth::Unreadable,
-        },
-        Err(_) => MapHealth::Unreadable,
+    let read = inventory.and_then(|selected| {
+        if !setup_cli::private_input_exists(&selected.path)? {
+            return Ok(None);
+        }
+        Ok(crate::read_inventory(&selected, true, &mut Context::default(), None)?.0)
+    });
+    let (map, map_error) = match read {
+        Ok(Some(saved)) if saved.active_pack.is_some() => (MapHealth::Ready, None),
+        Ok(_) => (MapHealth::None, None),
+        Err(error) => (MapHealth::Unreadable, Some(error)),
     };
     let healthy = guard == Health::Ok;
     let needs_upgrade = guard.needs_upgrade(installed_version.as_deref());
@@ -564,6 +566,7 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 "installed_version": installed_version,
                 "expected_version": CURRENT_VERSION,
                 "map": map,
+                "map_reason": map_error.as_ref().map(|error| &error.message),
                 "client": client_name,
                 "command": registered.as_ref().ok().map(|reg| reg.command.as_str()),
                 "invocation": registered.as_ref().ok().map(|reg| reg.invocation),
@@ -658,6 +661,16 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         let map = match map {
             MapHealth::Ready => "map=ready".to_owned(),
             MapHealth::None => "map=none".into(),
+            MapHealth::Unreadable
+                if let Some(error) = map_error
+                    .as_ref()
+                    .filter(|error| inventory_cli::default_inventory::is_explained(error)) =>
+            {
+                format!(
+                    "map=unreadable (the guard checks without the map: {})",
+                    error.message
+                )
+            }
             MapHealth::Unreadable => format!(
                 "map=unreadable ({} cannot be read, so the guard checks without the map)",
                 state.display()

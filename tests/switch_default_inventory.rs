@@ -557,12 +557,15 @@ fn a_new_inventory_can_be_chosen_without_an_old_one_and_after_another_choice() {
     assert_eq!(reply["action"]["previous"], json!(new), "{reply}");
     // The way back to the inventory chosen before differs from the one to the default location.
     let message = reply["action"]["message"].as_str().unwrap();
-    let (again, back) = message.split_once("restore-default").unwrap();
-    assert!(
-        again.contains("make-default") && again.matches(new.to_str().unwrap()).count() == 2,
-        "{message}"
-    );
-    assert!(back.contains(default.to_str().unwrap()), "{message}");
+    for expected in [
+        format!("make-default with --state {}.", new.display()),
+        format!(
+            "To use the inventory at {} again, send the inventory action restore-default",
+            default.display()
+        ),
+    ] {
+        assert!(message.contains(&expected), "{message}");
+    }
     let status = home.json(&["status", "--json"]);
     assert_eq!(
         status["default_inventory"],
@@ -770,6 +773,25 @@ fn a_missing_or_damaged_choice_is_named_with_the_way_back_and_nothing_falls_back
             );
         }
 
+        // A valid explicit pack can take the place of a damaged inventory, chosen or not.
+        for (command, request) in [("generate", "generate.json"), ("assess", "assess.json")] {
+            let request = home.0.join(request);
+            let output = home.run(&[
+                command,
+                "--json",
+                "--request",
+                request.to_str().unwrap(),
+                "--pack",
+                pack.to_str().unwrap(),
+            ]);
+            let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+            let code = match damage {
+                "damaged" => "CQL_QUICK_INVENTORY_IGNORED",
+                _ => "INVENTORY_DEFAULT",
+            };
+            assert!(text.contains(code), "{damage}, {command}: {text}");
+        }
+
         // Status of the connections and the hook check name the problem and the way back too.
         let connections = home.run(&["status", "--connections"]);
         let connections = String::from_utf8(connections.stdout).unwrap();
@@ -855,6 +877,11 @@ fn actions_at_the_default_location_change_the_chosen_inventory() {
         json!({"kind":"set-refresh-settings","automatic":false,"lookback":"7d"}),
     );
     assert_eq!(reply["state"], json!(new), "{reply}");
+    assert_eq!(
+        reply["status"]["default_inventory"],
+        json!({"state":new,"replaces":default}),
+        "{reply}"
+    );
     // A check of an unmapped source records its pending work where the map came from.
     home.run(&["check", OLD, "--json"]);
     let saved: Value = serde_json::from_slice(&fs::read(&new).unwrap()).unwrap();
@@ -910,6 +937,7 @@ fn an_interrupted_switch_leaves_the_earlier_choice_in_effect() {
     home.build(None, "search-all", &["old-parser"]);
     home.build(Some(&new), "search-all", &["new-parser"]);
     home.build(Some(&newer), "search-all", &["newer-parser"]);
+    home.install_hooks();
     let choice = home.choice();
     let reads = |expected: Option<&Path>| {
         let status = home.json(&["status", "--json"]);
@@ -958,6 +986,7 @@ fn an_interrupted_switch_leaves_the_earlier_choice_in_effect() {
                 json!(named),
                 "{status}"
             );
+            assert_eq!(status["capture"]["hooks_configured"], true, "{status}");
             reads += 1;
         }
     });

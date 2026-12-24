@@ -3,10 +3,9 @@
 use super::*;
 use crate::capture_cli::same_state_file;
 
-const CHOICE_FILE: &str = "default-inventory.json";
 const CHOICE_FORMAT: &str = "cqlmatic-default-inventory";
 const MAX_CHOICE_BYTES: u64 = 256 * 1024;
-const WAY_BACK: &str = "send the inventory action restore-default without --state";
+const UNUSABLE: &str = "INVENTORY_DEFAULT";
 /// Starts the part of a read failure that names the chosen inventory. Brief output drops it.
 pub(super) const CHOSEN_NOTE: &str = " This inventory is chosen as the default: ";
 
@@ -15,96 +14,173 @@ pub(super) const CHOSEN_NOTE: &str = " This inventory is chosen as the default: 
 struct Choice {
     format: String,
     schema_version: u32,
-    state: String,
+    /// The state file that the choice stands beside.
+    replaces: PathBuf,
+    /// The state file to use instead.
+    state: PathBuf,
 }
 
-/// The inventory chosen for a path that names the default location, if one is chosen.
-pub(crate) fn chosen(path: &Path) -> Result<Option<PathBuf>, Diagnostic> {
-    // With no default location, or none that can be looked at, there is no choice to follow.
-    let Ok(location) = state_location(None) else {
+/// The inventory a command works on. A command looks it up once, when it starts, and passes it
+/// on, so a switch in the meantime cannot mix two inventories.
+#[derive(Clone)]
+pub(crate) struct Selected {
+    /// The state file as the command names it, or the default location.
+    pub(super) named: PathBuf,
+    /// The state file to read and write.
+    pub(crate) path: PathBuf,
+    /// The state file it stands in for, when it is the chosen default inventory.
+    pub(crate) replaces: Option<PathBuf>,
+}
+
+impl Selected {
+    /// A state file to use as given, whatever is chosen in its place.
+    pub(crate) fn given(path: PathBuf) -> Self {
+        Self {
+            named: path.clone(),
+            path,
+            replaces: None,
+        }
+    }
+
+    pub(super) fn report(&self) -> Option<DefaultInventory> {
+        self.replaces.as_ref().map(|replaces| DefaultInventory {
+            state: self.path.display().to_string(),
+            replaces: replaces.display().to_string(),
+        })
+    }
+}
+
+/// The file that says which inventory stands in for `state`.
+fn choice_file(state: &Path) -> Option<PathBuf> {
+    let mut name = state.file_name()?.to_os_string();
+    name.push(".replaced-by");
+    Some(state.with_file_name(name))
+}
+
+/// The choice beside `state`. One that was copied with its folder names another place and does
+/// not count.
+fn choice_beside(state: &Path) -> Result<Option<Choice>, Diagnostic> {
+    let Some(file) = choice_file(state) else {
         return Ok(None);
     };
-    let file = location.with_file_name(CHOICE_FILE);
-    if std::fs::symlink_metadata(&file).is_err() || !same_state_file(path, &location) {
+    if std::fs::symlink_metadata(&file).is_err() {
         return Ok(None);
     }
-    read_choice(&file)
-}
-
-fn read_choice(file: &Path) -> Result<Option<PathBuf>, Diagnostic> {
-    let choice = match storage::read_bytes(file, MAX_CHOICE_BYTES) {
+    let choice = match storage::read_bytes(&file, MAX_CHOICE_BYTES) {
         Ok(bytes) => serde_json::from_slice::<Choice>(&bytes).ok(),
         // The choice can be taken back between looking for the file and reading it.
         Err(_)
-            if std::fs::symlink_metadata(file)
+            if std::fs::symlink_metadata(&file)
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
         {
             return Ok(None);
         }
         Err(_) => None,
     };
-    choice
+    let choice = choice
         .filter(|choice| choice.format == CHOICE_FORMAT && choice.schema_version == 1)
-        .map(|choice| PathBuf::from(choice.state))
-        .filter(|state| state.is_absolute())
-        .map(Some)
+        .filter(|choice| choice.replaces.is_absolute() && choice.state.is_absolute())
         .ok_or_else(|| {
             unusable(format!(
-                "The file that names the default inventory, {}, cannot be read. To use the inventory at the default location again, {WAY_BACK}.",
-                file.display()
+                "The file that names the default inventory, {}, cannot be read. To use the inventory at {} again, {}.",
+                file.display(),
+                state.display(),
+                way_back(state)
             ))
-        })
+        })?;
+    let own_place = choice_file(&choice.replaces).is_some_and(|own| same_state_file(&file, &own));
+    Ok(own_place.then_some(choice))
 }
 
 fn unusable(message: String) -> Diagnostic {
-    Diagnostic::error("INVENTORY_DEFAULT", message)
+    Diagnostic::error(UNUSABLE, message)
 }
 
-/// The state file to use for `path`. Every reader and writer of the default inventory goes
-/// through here, so none of them falls back to the inventory that was replaced.
-pub(crate) fn in_effect(path: PathBuf) -> Result<PathBuf, Diagnostic> {
-    let Some(state) = chosen(&path)? else {
-        return Ok(path);
+/// How to use the inventory at `location` again.
+fn way_back(location: &Path) -> String {
+    if state_location(None).is_ok_and(|default| same_state_file(&default, location)) {
+        "send the inventory action restore-default without --state".into()
+    } else {
+        format!(
+            "send the inventory action restore-default with --state {}",
+            location.display()
+        )
+    }
+}
+
+/// The inventory to use for the state file that a command names: the one chosen in its place, or
+/// the file itself. The choice of the chosen inventory's own location is not followed.
+pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
+    let Some(choice) = choice_beside(&named)? else {
+        return Ok(Selected {
+            replaces: replaced_by(&named),
+            path: named.clone(),
+            named,
+        });
     };
-    if std::fs::symlink_metadata(&state).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    if std::fs::symlink_metadata(&choice.state)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
         return Err(unusable(format!(
-            "The inventory chosen as the default, {}, does not exist. Put that file back, or {WAY_BACK} to use the inventory at the default location again.",
-            state.display()
+            "The inventory chosen as the default, {}, does not exist. Put that file back, or {} to use the inventory at {} again.",
+            choice.state.display(),
+            way_back(&named),
+            choice.replaces.display()
         )));
     }
-    Ok(state)
-}
-
-/// The default location that `state` stands in for, when it is the chosen inventory.
-pub(crate) fn replaces(state: &Path) -> Option<PathBuf> {
-    let location = state_location(None).ok()?;
-    let chosen = chosen(&location).ok()??;
-    same_state_file(state, &chosen).then_some(location)
-}
-
-pub(super) fn describe(state: &Path) -> Option<DefaultInventory> {
-    replaces(state).map(|location| DefaultInventory {
-        state: state.display().to_string(),
-        replaces: location.display().to_string(),
+    Ok(Selected {
+        named,
+        path: choice.state,
+        replaces: Some(choice.replaces),
     })
+}
+
+/// The default location, when `state` is the inventory chosen in its place.
+pub(super) fn replaced_by(state: &Path) -> Option<PathBuf> {
+    let location = state_location(None).ok()?;
+    let choice = choice_beside(&location).ok()??;
+    same_state_file(state, &choice.state).then_some(location)
 }
 
 /// Adds the chosen file and the way back to a failure to read it.
 pub(super) fn explain(state: &Path, mut error: Diagnostic) -> Diagnostic {
-    if !error.message.contains(CHOSEN_NOTE) && replaces(state).is_some() {
+    if !error.message.contains(CHOSEN_NOTE)
+        && let Some(location) = replaced_by(state)
+    {
         error.message.push_str(&format!(
-            "{CHOSEN_NOTE}{}. Repair it, or {WAY_BACK} to use the inventory at the default location again.",
-            state.display()
+            "{CHOSEN_NOTE}{}. Repair it, or {} to use the inventory at {} again.",
+            state.display(),
+            way_back(&location),
+            location.display()
         ));
     }
     error
 }
 
+/// Whether a failure names the chosen inventory or the choice itself, with the way back.
+pub(crate) fn is_explained(error: &Diagnostic) -> bool {
+    error.code == UNUSABLE || error.message.contains(CHOSEN_NOTE)
+}
+
+/// What brief output says instead of a failure that names the chosen inventory by its path.
+pub(crate) fn brief_message(error: &Diagnostic) -> Option<String> {
+    const BACK: &str = "send the inventory action restore-default to use the inventory at the default location again.";
+    if error.code == UNUSABLE {
+        return Some(format!(
+            "The chosen default inventory cannot be used. Put its file back, or {BACK} Full output names the file."
+        ));
+    }
+    let (reason, _) = error.message.split_once(CHOSEN_NOTE)?;
+    Some(format!(
+        "{reason} This inventory is chosen as the default. Repair it, or {BACK} Full output names the file."
+    ))
+}
+
 pub(super) fn make_default(
-    path: &Path,
+    selected: &Selected,
     include_quiet_census: bool,
 ) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
+    let path = selected.path.as_path();
     let named = path.display();
     if !crate::setup_cli::private_input_exists(path)? {
         return Err(fail(&format!(
@@ -112,19 +188,27 @@ pub(super) fn make_default(
         )));
     }
     let (state, mut report) = read_status(path, include_quiet_census)?;
+    report.default_inventory = selected.report();
     let location = state_location(None)?;
-    let current = in_effect(location.clone())?;
-    if same_state_file(path, &current) {
-        let message = if replaces(path).is_some() {
-            format!(
-                "{named} is already the default inventory. To use {} again, {WAY_BACK}.",
-                location.display()
-            )
-        } else {
-            format!("{named} is already the default inventory. Name another one with --state.")
+    let unchanged = |message: String| {
+        json!({"kind":"make-default","status":"already-current","changed":false,
+            "message":message,"executes_searches":false})
+    };
+    let already_chosen = || {
+        unchanged(format!(
+            "{named} is already the default inventory. To use {} again, {}.",
+            location.display(),
+            way_back(&location)
+        ))
+    };
+    // A choice that names its own place would lead nowhere, whatever another switch does meanwhile.
+    if same_state_file(&selected.named, &location) || same_state_file(path, &location) {
+        let extra = match selected.replaces {
+            Some(_) => already_chosen(),
+            None => unchanged(format!(
+                "{named} is the default location, so nothing was changed. Name another inventory with --state."
+            )),
         };
-        let extra = json!({"kind":"make-default","status":"already-current","changed":false,
-            "message":message,"executes_searches":false});
         return Ok((report, extra, state));
     }
     let Some(target) = &state.target else {
@@ -138,48 +222,57 @@ pub(super) fn make_default(
         )));
     }
 
-    let file = location.with_file_name(CHOICE_FILE);
+    let file =
+        choice_file(&location).ok_or_else(|| fail("Cannot resolve inventory state path."))?;
     let writer = inventory_writer(&file)?;
-    // Read again under the lock: another switch may have finished in the meantime.
-    let current = in_effect(location.clone())?;
-    let previous = load_existing(&current).map_err(|error| {
+    // The present default is read under the lock, so another switch cannot change it meanwhile.
+    let current = follow(location.clone())?;
+    let choice = Selected {
+        named: path.to_owned(),
+        path: path.to_owned(),
+        replaces: Some(location.clone()),
+    };
+    report.default_inventory = choice.report();
+    if same_state_file(path, &current.path) {
+        return Ok((report, already_chosen(), state));
+    }
+    let previous = load_existing(&current.path).map_err(|error| {
         fail(&format!(
             "The present default inventory {} cannot be read, so its environment cannot be compared. Repair it, or move it away if it is no longer needed. {}",
-            current.display(),
+            current.path.display(),
             error.message
         ))
     })?;
-    if let Some(replaced) = previous.as_ref().and_then(|state| state.target.as_ref())
-        && replaced.environment != target.environment
+    if let Some(present) = previous
+        .as_ref()
+        .and_then(|previous| previous.other_environment(&target.environment))
     {
         return Err(fail(&format!(
             "The inventory {named} is for {}, but the present default inventory {} is for {}. Only an inventory of the same environment can replace it.",
             json!(target.environment),
-            current.display(),
-            json!(replaced.environment)
+            current.path.display(),
+            json!(present)
         )));
     }
-    let state_text = path
-        .to_str()
-        .ok_or_else(|| fail("Cannot resolve inventory state path."))?;
-    let choice = serde_json::to_vec_pretty(&Choice {
+    let bytes = serde_json::to_vec_pretty(&Choice {
         format: CHOICE_FORMAT.into(),
         schema_version: 1,
-        state: state_text.into(),
+        replaces: location.clone(),
+        state: path.to_owned(),
     })
     .map_err(|_| fail("Cannot serialize the default inventory choice."))?;
-    writer.commit_bytes(&choice, MAX_CHOICE_BYTES)?;
+    writer.commit_bytes(&bytes, MAX_CHOICE_BYTES)?;
 
     let mut message = format!(
         "Everything that uses the default inventory now uses {named}, including hooks that are already installed. "
     );
     message.push_str(&if previous.is_some() {
-        format!("{} stays as it was. ", current.display())
+        format!("{} stays as it was. ", current.path.display())
     } else {
-        format!("There was no inventory at {}. ", current.display())
+        format!("There was no inventory at {}. ", current.path.display())
     });
     let mut extra = json!({"kind":"make-default","changed":true,
-        "previous":previous.is_some().then_some(&current),"executes_searches":false});
+        "previous":previous.is_some().then_some(&current.path),"executes_searches":false});
     if let Some(detail) = &report.completion_detail
         && let Some(next) = &detail.next_action
     {
@@ -187,37 +280,55 @@ pub(super) fn make_default(
         extra["still_open"] =
             json!({"expected_sources":detail.expected_sources_open,"next_action":next});
     }
-    message.push_str(&format!("To switch back, {WAY_BACK}."));
+    if current.replaces.is_some() {
+        message.push_str(&format!(
+            "To return to the inventory that was chosen before, send make-default with --state {}. ",
+            current.path.display()
+        ));
+    }
+    message.push_str(&format!(
+        "To use the inventory at {} again, {}.",
+        location.display(),
+        way_back(&location)
+    ));
     extra["message"] = json!(message);
-    report.default_inventory = describe(path);
     Ok((report, extra, state))
 }
 
-/// The default location, when `path` names it or the inventory chosen in its place.
-pub(super) fn restorable(path: &Path) -> Result<PathBuf, Diagnostic> {
-    let location = state_location(None)?;
-    if same_state_file(path, &location) || replaces(path).is_some() {
-        Ok(location)
-    } else {
-        Err(fail(&format!(
-            "restore-default changes which inventory is the default, and {} is not. Send it without --state.",
-            path.display()
-        )))
+/// The state file whose choice `restore-default` takes away: the named one, or the default
+/// location when the named file is that location or the inventory chosen in its place.
+pub(super) fn restorable(named: &Path) -> Result<PathBuf, Diagnostic> {
+    if choice_file(named).is_some_and(|file| std::fs::symlink_metadata(file).is_ok()) {
+        return Ok(named.to_owned());
+    }
+    if let Some(location) = replaced_by(named) {
+        return Ok(location);
+    }
+    match state_location(None) {
+        Ok(location) if same_state_file(named, &location) => Ok(location),
+        _ => Err(fail(&format!(
+            "restore-default changes which inventory is the default, and no other inventory is chosen in place of {}. Send it without --state.",
+            named.display()
+        ))),
     }
 }
 
 pub(super) fn restore_default(
-    path: &Path,
+    named: &Path,
     include_quiet_census: bool,
 ) -> Result<(InventoryStatus, Value, InventoryState), Diagnostic> {
-    let location = restorable(path)?;
+    let location = restorable(named)?;
     let named = location.display();
-    let file = location.with_file_name(CHOICE_FILE);
+    let file =
+        choice_file(&location).ok_or_else(|| fail("Cannot resolve inventory state path."))?;
     let changed = std::fs::symlink_metadata(&file).is_ok();
     let mut previous = None;
     if changed {
         let _writer = inventory_writer(&file)?;
-        previous = read_choice(&file).ok().flatten();
+        previous = choice_beside(&location)
+            .ok()
+            .flatten()
+            .map(|choice| choice.state);
         let directory = file.parent().expect("The choice file is in a directory");
         storage::remove_in(directory, &file)
             .and_then(|()| storage::sync_directory(directory))
@@ -335,7 +446,7 @@ mod tests {
                 build(&new, "new-parser");
                 let mut context = cqlmatic::contracts::Context::default();
                 let (read, _) = crate::select_inventory(None, &mut context, None).unwrap();
-                make_default(&new, true).unwrap();
+                make_default(&follow(new.clone()).unwrap(), true).unwrap();
                 let untouched = std::fs::read(&new).unwrap();
                 crate::save_inventory_hints(
                     &read.unwrap(),
@@ -367,8 +478,8 @@ mod tests {
                 build(&old, "old-parser");
                 build(&new, "new-parser");
                 // The first switch names no inventory. The second one finishes before it goes on.
-                let first = state_path(None).unwrap();
-                make_default(&new, true).unwrap();
+                let first = selected_state(None).unwrap();
+                make_default(&follow(new.clone()).unwrap(), true).unwrap();
                 let (_, reply, _) = make_default(&first, true).unwrap();
                 assert_eq!(reply["changed"], false, "{reply}");
                 assert_eq!(state_path(None).unwrap(), new);

@@ -5839,16 +5839,14 @@ impl InventoryState {
         *self = candidate;
         Ok(())
     }
+    /// The environment that this inventory was confirmed or scouted for, when it is another one.
+    pub fn other_environment(&self, environment: &EnvironmentId) -> Option<&EnvironmentId> {
+        let confirmed = self.target.iter().map(|target| &target.environment);
+        let scouted = self.scouting.iter().map(|scout| &scout.plan.environment);
+        confirmed.chain(scouted).find(|known| *known != environment)
+    }
     fn validate_scout_environment(&self, environment: &EnvironmentId) -> Result<(), Diagnostic> {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| &target.environment != environment)
-            || self
-                .scouting
-                .iter()
-                .any(|scout| &scout.plan.environment != environment)
-        {
+        if self.other_environment(environment).is_some() {
             return Err(fail("Start a new state for a different environment."));
         }
         Ok(())
