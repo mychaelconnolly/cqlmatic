@@ -4091,7 +4091,7 @@ fn ground(
     let mut unmapped_selections = BTreeSet::new();
     let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut tag_form_messages = BTreeSet::new();
+    let mut tag_form_groups = BTreeMap::<TagFormSources<'_>, BTreeSet<String>>::new();
     let mut parser_fields = BTreeMap::<bool, BTreeSet<String>>::new();
     let mut incomplete_fields = BTreeMap::<(String, IncompleteKind), AdviceGroup<'_>>::new();
     let mut measured_absent = BTreeMap::<AbsentKey, AdviceGroup<'_>>::new();
@@ -4345,7 +4345,7 @@ fn ground(
             // exact bound source. Explicit absence and strict checks take priority.
             if lenient
                 && let [(source, Some(MapField::Unlisted) | None, other_form)] = coverage.as_slice()
-                && *other_form != Some(TagFormEvidence::Observed)
+                && other_form.is_none()
                 && r.is_direct_deployment_input()
                 && !r.in_selector.get()
                 && !r.uncertain_source
@@ -4411,13 +4411,16 @@ fn ground(
             } else {
                 let mut unlisted_complete = Vec::new();
                 let mut unlisted_incomplete = Vec::new();
-                let mut fieldless = Vec::new();
-                let mut other_form_sources = BTreeMap::<TagFormEvidence, Vec<_>>::new();
+                let mut tag_forms = TagFormSources::default();
                 let mut absent =
                     BTreeMap::<(Option<String>, NegativeRefresh, Option<String>), Vec<_>>::new();
                 for (source, status, other_form) in coverage {
                     if let Some(basis) = other_form {
-                        other_form_sources.entry(basis).or_default().push(source);
+                        tag_forms
+                            .listed
+                            .entry(basis)
+                            .or_default()
+                            .insert(source.id.as_str());
                         continue;
                     }
                     match status {
@@ -4452,7 +4455,9 @@ fn ground(
                                 .or_default()
                                 .push(source);
                         }
-                        None => fieldless.push(source),
+                        None => {
+                            tag_forms.open.insert(source.id.as_str(), false);
+                        }
                         _ => {}
                     }
                 }
@@ -4470,12 +4475,13 @@ fn ground(
                     entry.fields.insert(r.field.clone());
                 }
                 if has_other_form {
-                    tag_form_messages.insert(tag_form_advice(
-                        &r.field,
-                        other_form_sources,
-                        fieldless,
-                        &unlisted_incomplete,
+                    tag_forms.open.extend(unlisted_incomplete.into_iter().map(
+                        |(source, listing)| (source.id.as_str(), listing == SourceListing::Partial),
                     ));
+                    tag_form_groups
+                        .entry(tag_forms)
+                        .or_default()
+                        .insert(r.field.clone());
                     None
                 } else if !unlisted_incomplete.is_empty() {
                     let has_partial = unlisted_incomplete
@@ -4826,8 +4832,14 @@ fn ground(
             ),
         ));
     }
-    for (code, message) in tag_form_messages {
-        unmapped.push(Diagnostic::warning(code, message));
+    if !tag_form_groups.is_empty() {
+        let sources_by_id: BTreeMap<_, _> = pack_sources
+            .iter()
+            .map(|source| (source.id.as_str(), source))
+            .collect();
+        for (group, fields) in tag_form_groups {
+            unmapped.push(tag_form_advice(&fields, &group, &sources_by_id));
+        }
     }
     for ((sources, kind), group) in incomplete_fields {
         let verb = if group.fields.len() == 1 { "is" } else { "are" };
@@ -5219,6 +5231,12 @@ enum TagFormEvidence {
     Observed,
 }
 
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct TagFormSources<'a> {
+    listed: BTreeMap<TagFormEvidence, BTreeSet<&'a str>>,
+    open: BTreeMap<&'a str, bool>,
+}
+
 fn other_form_evidence(
     pack: &Pack,
     source: &environment::LegacySource,
@@ -5247,58 +5265,84 @@ fn other_form_evidence(
         .max()
 }
 
-fn tag_form_advice<'a>(
-    field: &str,
-    sources_by_evidence: BTreeMap<TagFormEvidence, Vec<&'a environment::LegacySource>>,
-    fieldless: Vec<&'a environment::LegacySource>,
-    incomplete: &[(&'a environment::LegacySource, SourceListing)],
-) -> (&'static str, String) {
-    let (form, other_name) = if let Some(plain) = field.strip_prefix('#') {
-        ("plain field form", plain.to_owned())
-    } else {
-        ("tag form", format!("#{field}"))
-    };
-    let action = if sources_by_evidence.contains_key(&TagFormEvidence::Observed) {
-        format!(" Use `{other_name}` there.")
-    } else {
-        format!(" Check whether the query should use `{other_name}` there.")
-    };
-    let mut message = sources_by_evidence
-        .into_iter()
-        .rev()
-        .map(|(evidence, sources)| {
-            let basis = match evidence {
-                TagFormEvidence::Observed => "The map observed",
-                TagFormEvidence::Documented => "The map documents",
-                TagFormEvidence::Declared => "The map declares",
-                TagFormEvidence::Historical => "The map has a historical record of",
+fn tag_form_advice(
+    fields: &BTreeSet<String>,
+    sources: &TagFormSources<'_>,
+    sources_by_id: &BTreeMap<&str, &environment::LegacySource>,
+) -> Diagnostic {
+    let field_names = fields.iter().cloned().collect::<Vec<_>>().join(", ");
+    let forms = fields
+        .iter()
+        .map(|field| {
+            let (form, other_name) = if let Some(plain) = field.strip_prefix('#') {
+                ("plain field form", plain.to_owned())
+            } else {
+                ("tag form", format!("#{field}"))
             };
-            format!(
-                "{basis} `{other_name}`, the {form} of `{field}`, for {}.",
-                labels(sources)
-            )
+            (field, form, other_name)
+        })
+        .collect::<Vec<_>>();
+    let (verb, forms_description) = if let [(_, form, other)] = forms.as_slice() {
+        ("is", format!("its {form} `{other}`"))
+    } else {
+        let pairs = forms
+            .iter()
+            .map(|(field, form, other)| format!("`{field}` as its {form} `{other}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ("are", format!("these forms ({pairs})"))
+    };
+    let other_names = forms
+        .iter()
+        .map(|(_, _, other)| format!("`{other}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source_labels = |ids: &BTreeSet<&str>| labels(ids.iter().map(|id| sources_by_id[*id]));
+    let evidence = sources
+        .listed
+        .iter()
+        .rev()
+        .map(|(evidence, ids)| {
+            let basis = match evidence {
+                TagFormEvidence::Observed => "observed",
+                TagFormEvidence::Documented => "documented",
+                TagFormEvidence::Declared => "declared",
+                TagFormEvidence::Historical => "historically recorded",
+            };
+            format!("{basis} for {}", source_labels(ids))
         })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("; ");
+    let mut message =
+        format!("{field_names} {verb} mapped only as {forms_description}: {evidence}.");
+    let action = if let Some(observed) = sources.listed.get(&TagFormEvidence::Observed) {
+        format!(" Use {other_names} for {}.", source_labels(observed))
+    } else {
+        format!(" Check whether the query should use {other_names} there.")
+    };
     message.push_str(&action);
-    if fieldless.is_empty() && incomplete.is_empty() {
-        return ("CQL_UNMAPPED_FIELD", message);
+    if sources.open.is_empty() {
+        return Diagnostic::warning("CQL_UNMAPPED_FIELD", message);
     }
-    let unknown = labels(
-        fieldless
-            .into_iter()
-            .chain(incomplete.iter().map(|(source, _)| *source)),
-    );
+    let unknown = labels(sources.open.keys().map(|id| sources_by_id[*id]));
+    let (subject, pronoun) = if fields.len() == 1 {
+        (format!("`{field_names}` exists"), "it")
+    } else {
+        ("these fields exist".into(), "them")
+    };
     message.push_str(&format!(
-        " The map cannot tell whether `{field}` exists for {unknown}."
+        " The map cannot tell whether {subject} for {unknown}."
     ));
-    let partial = incomplete
+    let partial = sources
+        .open
         .iter()
-        .filter_map(|(source, listing)| (*listing == SourceListing::Partial).then_some(*source));
-    if let Some(hint) = population_fields_hint(partial, &BTreeSet::from([field.to_owned()])) {
-        message.push_str(&format!(" Measure it with population_fields: {hint}."));
+        .filter_map(|(id, partial)| partial.then_some(sources_by_id[*id]));
+    if let Some(hint) = population_fields_hint(partial, fields) {
+        message.push_str(&format!(
+            " Measure {pronoun} with population_fields: {hint}."
+        ));
     }
-    ("CQL_INCOMPLETE_MAP", message)
+    Diagnostic::warning("CQL_INCOMPLETE_MAP", message)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
