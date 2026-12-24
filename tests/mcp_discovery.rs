@@ -392,6 +392,41 @@ fn held_field_measurements_complete_relay_and_one_shot_activation() {
 }
 
 #[test]
+fn values_from_a_late_event_are_left_out_and_reported_by_the_relay() {
+    let dir = Temp::new();
+    let (state, pack, receipt) = paths(dir.path());
+    let mut step = mcp::init(request(), &state, &pack, &receipt).unwrap();
+    while step.status == "needs-probes" {
+        // The count finds no `user`. The value search, which runs later, does.
+        step = answer_batch_with(dir.path(), &state, &step, |kind, answer| {
+            if kind == "population" {
+                answer["result"][0]["c0"] = json!("0");
+            }
+        });
+    }
+    assert_eq!(step.status, "complete", "{step:?}");
+    assert!(step.active_pack_updated);
+    for output in [step, mcp::step(&state, &[]).unwrap()] {
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DISCOVERY_VALUES_NOT_APPLIED" && d.message.contains("user")),
+            "{output:?}"
+        );
+    }
+    let pack = storage::read_pack(&pack).unwrap();
+    let user = pack
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(user["coverage"]["observed"], false);
+    assert!(pack.data.values.iter().all(|v| v["field_id"] != user["id"]));
+}
+
+#[test]
 fn synthetic_frontier_matches_api_probes_and_observed_pack() {
     let dir = Temp::new();
     let (state, pack_path, receipt_path) = paths(dir.path());

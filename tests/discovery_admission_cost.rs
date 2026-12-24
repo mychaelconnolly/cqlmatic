@@ -1553,6 +1553,29 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     assert_eq!(searches(&both, &World::of(&[("pinned", direct)])), 5);
 }
 
+/// A search that runs later can see an event the earlier ones did not.
+#[test]
+fn values_that_arrive_after_the_count_are_left_out_without_failing_the_run() {
+    let r = short(request(&["synthetic"], json!({"value_fields":["user"]})));
+    // `user` is either missing from the field listing, or listed and then counted as absent.
+    for listing in [&["host"][..], &["host", "user"]] {
+        let source = Source::live(listing).w(&[("host", 100)]);
+        let late = source.clone().values("user", &[("late", 1)]);
+        let (before, expected, quiet) = witness(&r, &World::of(&[("synthetic", source)]));
+        let (after, pack, report) = witness(&r, &World::of(&[("synthetic", late)]));
+        assert_eq!(kinds(&after), kinds(&before));
+        assert_eq!(pack.data.fields, expected.data.fields);
+        assert!(pack.data.values.is_empty());
+        let notices = |report: &discovery::DiscoverReport| {
+            report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "DISCOVERY_VALUES_NOT_APPLIED" && d.message.contains("user"))
+                .count()
+        };
+        assert_eq!((notices(&quiet), notices(&report)), (0, 1), "{listing:?}");
+    }
+}
 /// Runs the relay as an agent does, one answer at a time, and returns its last reply. The runs in
 /// one folder share a map.
 fn relay(dir: &Temp, name: &str, r: &DiscoverRequest, world: &World) -> mcp::StepOutput {
@@ -1572,6 +1595,7 @@ fn relay(dir: &Temp, name: &str, r: &DiscoverRequest, world: &World) -> mcp::Ste
 #[test]
 fn a_warning_does_not_end_a_run_that_needs_more_searches() {
     let ready = Source::live(&["host"]).w(&[("host", 100)]);
+    let late = ready.clone().values("user", &[("late", 1)]);
     let mut wide = ready.clone();
     wide.sample = (0..4001).map(|n| format!("f{n:04}")).collect();
     let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
@@ -1585,6 +1609,16 @@ fn a_warning_does_not_end_a_run_that_needs_more_searches() {
             "DISCOVERY_PARTIAL_LISTING",
             json!({"partial_listing":true,"max_population_fields_per_source":20}),
             &wide,
+        ),
+        (
+            "DISCOVERY_VALUES_NOT_APPLIED",
+            json!({"value_fields":["user","host"]}),
+            &late,
+        ),
+        (
+            "DISCOVERY_VALUES_NOT_APPLIED",
+            json!({"value_fields":["host","user"]}),
+            &late,
         ),
     ] {
         let r = short(request(&["one", "two"], extra));

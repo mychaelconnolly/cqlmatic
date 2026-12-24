@@ -779,20 +779,17 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
     assert!(partial_diag.message.contains("z_out_val"));
     assert!(partial_diag.message.contains("z_unobserved"));
 
-    // 2. Contradictory positive value-facet rows for an unobserved undeclared field are rejected.
-    let mut bad_source = source.clone();
-    bad_source.values.insert(
+    // 2. Value-facet rows for an unobserved undeclared field are left out of the map.
+    let mut late_source = source.clone();
+    late_source.values.insert(
         "z_unobserved".into(),
-        vec![json!({"z_unobserved": "bogus", "events": 5})],
+        vec![json!({"z_unobserved": "late", "events": 5})],
     );
-    let bad_world = World::single(bad_source);
-    let (_, answers) = bad_world.graph(&r);
-    let mut backend = Backend::new(answers, "2026-02-01T00:00:00Z");
-    let (bad_pack, bad_report) = discovery::execute(&r, &mut backend);
-    assert!(bad_pack.is_none());
-    assert!(bad_report.diagnostics.iter().any(|d| {
-        d.message
-            .contains("Requested value field was not observed or declared")
+    let (_, late_pack, late_report) = run_api(&r, &World::single(late_source));
+    assert_eq!(late_pack.data.fields, pack.data.fields);
+    assert_eq!(late_pack.data.values, pack.data.values);
+    assert!(late_report.diagnostics.iter().any(|d| {
+        d.code == "DISCOVERY_VALUES_NOT_APPLIED" && d.message.contains("z_unobserved")
     }));
 
     // 3. Uncapped partial listing reserves slot within MAX_MEASURED_FIELDS=4000 for out-of-sample value.
