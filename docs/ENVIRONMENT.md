@@ -205,6 +205,20 @@ On Windows, CQLmatic retries for a few seconds when another program holds a chec
 
 If the file blocks saving a job ID or a confirmed non-start, CQLmatic retries the write within the two-minute recovery window and, if it still cannot save, reports the known outcome and directs you to `--write-lookup` and `--settle-native`.
 
+A saved native command (`--execute --state`) that exits `2` also prints a JSON report to stdout, so a script can read there what failed and what to do next. This is part of the report of a new run that found no credentials:
+
+```json
+{
+  "status": "error",
+  "answered": 0,
+  "checkpoint": {
+    "status": "needs-probes",
+    "in_flight": false,
+    "next_action": "Run `cqlmatic env discover --execute --state STATE` with valid credentials to continue native discovery."
+  }
+}
+```
+
 For a running native process, press Ctrl-C in its owning terminal. This interrupts the wait between cleanup attempts. An in-progress HTTP request can take until its request deadline. The checkpoint reports `cleanup-pending` with exit `3` if deletion is still unconfirmed, or `paused` if the exact job was stopped. An independent `--execute --state FILE --cancel` returns `PACK_BUSY` while the process holds the checkpoint. Native start errors distinguish exact dispatch phases:
 
 - `pre-post-failed` (`cleanup: "not-started"`): failure before a search POST was sent — including OAuth transport errors (`AUTH_TRANSPORT`), unreadable or missing-token OAuth responses (`AUTH_RESPONSE`), OAuth rejection (`AUTH_REJECTED`), re-authentication OAuth failure after a `401`-rejected start POST, or local timestamp/deadline validation. No query job started, so automatic resume is not blocked.
