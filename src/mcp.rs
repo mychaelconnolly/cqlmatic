@@ -2669,6 +2669,7 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
                 diagnostic.code.as_str(),
                 "FIELD_MEASUREMENT_NOT_APPLIED"
                     | "SOURCE_MEASUREMENT_NOT_APPLIED"
+                    | "DISCOVERY_VALUES_NOT_APPLIED"
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)
@@ -2858,10 +2859,11 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     if state.request.scout_only && report.status == "complete" {
         return activate_no_change(writer, state, report);
     }
+    // What stopped this step comes last, after warnings about sources that are finished.
     let diagnostic = report
         .diagnostics
         .into_iter()
-        .next()
+        .next_back()
         .expect("discovery failure has a diagnostic");
     if diagnostic.code == "MCP_PROBE_REQUIRED" {
         match pending(state) {

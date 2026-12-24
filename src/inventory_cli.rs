@@ -2461,7 +2461,13 @@ fn answer_reason(code: &str) -> Option<&'static str> {
         "MCP_DEADLINE" => "The search response reports a timeout.",
         "DISCOVERY_EVIDENCE" => "The result did not provide the evidence required by this probe.",
         "FIELD_MEASUREMENT_NOT_APPLIED" => {
-            "Discovery completed. A field kept its earlier evidence. Read the full step output or receipt for the field and its time boundary."
+            "Discovery completed. The map kept some field evidence. Read the full step output or receipt for the details."
+        }
+        "SOURCE_MEASUREMENT_NOT_APPLIED" => {
+            "Discovery completed. The map kept source evidence. Read the full step output or receipt for the details."
+        }
+        "DISCOVERY_VALUES_NOT_APPLIED" => {
+            "Discovery completed. Values for a requested field were left out. Read the full step output or receipt for the details."
         }
         "SEARCH_ROW_LIMIT" => ROW_LIMIT_REASON,
         "MCP_TOO_LARGE" => "The search response exceeds the size limit.",
