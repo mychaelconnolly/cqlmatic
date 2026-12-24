@@ -1047,6 +1047,11 @@ fn status_shows_whether_the_last_import_was_saved() {
             let before = fs::read(workflow.state()).unwrap();
             let repeat = workflow.import(pack, Some(mode));
             assert_eq!(repeat["action"]["pack_updated"], false, "{mode}");
+            let action = workflow.import_action(pack, Some(mode));
+            let brief = success(workflow.run(action, &["--brief"]));
+            for key in ["pack_updated", "already_imported"] {
+                assert_eq!(brief["action"].get(key), repeat["action"].get(key), "{key}");
+            }
             assert_eq!(fs::read(workflow.state()).unwrap(), before, "{mode}");
         }
         // Only the last import can be recognized.
@@ -1161,7 +1166,7 @@ fn projections_cap_summary_and_keep_brief_to_counts() {
     let brief = success(brief);
     assert_eq!(
         brief["action"],
-        json!({"counts":full["action"]["counts"],"not_applied_count":25})
+        json!({"counts":full["action"]["counts"],"not_applied_count":25,"pack_updated":false})
     );
 }
 
@@ -2843,6 +2848,46 @@ fn brief_import_refusals_keep_the_full_code_and_the_digest_to_confirm() {
     confirmed["confirm_selector_digest"] = json!(digest);
     let reply = success(wf.run(confirmed, &["--brief"]));
     assert_eq!(reply["action"]["not_applied_count"], 0, "{reply}");
+}
+
+#[test]
+fn every_import_reply_says_when_the_selector_review_was_not_saved() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut action = wf.import_action(&flagged, None);
+    action["confirm_selector_digest"] = json!(flagged.content_digest);
+    let saved = wf.call(action.clone());
+    assert!(saved["action"].get("selector_review").is_none());
+    let file = Path::new(saved["status"]["active_pack"]["path"].as_str().unwrap());
+    let receipt = file.with_extension("selectors.json");
+    fs::remove_file(&receipt).unwrap();
+    // A folder in its place keeps the review from being saved.
+    fs::create_dir(&receipt).unwrap();
+
+    let full = wf.call(action.clone());
+    let failure = &full["action"]["selector_review"]["diagnostic"];
+    assert!(failure["code"].is_string(), "{full}");
+    let output = wf.run(action.clone(), &["--brief"]);
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    for private in [SOURCE, "alpha", &target().tenant, wf.0.to_str().unwrap()] {
+        assert!(!text.contains(private), "{text}");
+    }
+    let brief = success(output);
+    let diagnostics = brief["action"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{brief}");
+    assert_eq!(diagnostics[0]["code"], failure["code"]);
+    assert_eq!(diagnostics[0]["severity"], failure["severity"]);
+    let message = diagnostics[0]["message"].as_str().unwrap();
+    assert!(message.contains("Import saved"), "{message}");
+    assert!(message.contains("repeat the confirmation"), "{message}");
+
+    fs::remove_dir(&receipt).unwrap();
+    let brief = success(wf.run(action, &["--brief"]));
+    assert!(brief["action"].get("diagnostics").is_none(), "{brief}");
+    assert!(receipt.is_file());
 }
 
 #[test]

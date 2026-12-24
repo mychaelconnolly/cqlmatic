@@ -200,6 +200,17 @@ fn a_native_scout_of_another_environment_is_refused_before_and_after_confirmatio
     }
     dir.action(native_scout_action(&environment));
     dir.action(import.clone());
+
+    // A saved scout cannot be prepared again for another environment, so only a new state helps.
+    let mut request = scout_request();
+    request.environment.view = "another-view".into();
+    let elsewhere_run = Temp::new();
+    let checkpoint = native_checkpoint(&elsewhere_run, request, census_rows(1));
+    let other = json!({"kind":"import-native-scout","proof_file":checkpoint});
+    let before = fs::read(&state).unwrap();
+    let message = refused(dir.send(other));
+    assert!(message.contains("Start a new state"), "{message}");
+    assert_eq!(fs::read(&state).unwrap(), before);
     dir.action(confirm_action(&environment));
 
     let confirmed = Temp::new();
