@@ -2386,14 +2386,25 @@ fn group_count_after_a_later_sort_uses_distinct_group_keys() {
         result.findings
     );
 
-    let query = "groupBy([x], function=tail(3), limit=max) | table([other], limit=4)";
-    let result = assess_accepted(query, json!({"result":[{"other":"a"},{"other":"b"}]}));
-    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
-    assert!(
-        unverified_cap(&result, &["GroupMaxLimit"]),
-        "{:?}",
-        result.findings
-    );
+    for (suffix, payload) in [
+        (
+            "table([other], limit=4)",
+            json!({"result":[{"other":"a"},{"other":"b"}]}),
+        ),
+        (
+            r#"drop([x]) | x := "same""#,
+            json!({"result":[{"x":"same"},{"x":"same"}]}),
+        ),
+    ] {
+        let query = format!("groupBy([x], function=tail(3), limit=max) | {suffix}");
+        let result = assess_accepted(&query, payload);
+        assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+        assert!(
+            unverified_cap(&result, &["GroupMaxLimit"]),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
 }
 
 #[test]

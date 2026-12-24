@@ -814,11 +814,8 @@ fn assess_cli_reports_small_group_max_results_as_informational() {
         "query.cql",
         "#repo=example #type=example-parser | groupBy([user.name], function=count(), limit=max)",
     );
-    let saved = dir.file(
-        "result.json",
-        json!({"result": (["a", "b", "c", "d", "e"].map(|name| json!({"user.name": name, "_count": "1"})))})
-            .to_string(),
-    );
+    let rows = ["a", "b", "c", "d", "e"].map(|name| json!({"user.name": name, "_count": "1"}));
+    let saved = dir.file("result.json", json!({"result": rows}).to_string());
     let mut command = binary();
     command
         .args(["assess", "--query-file"])

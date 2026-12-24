@@ -57,7 +57,7 @@ enum CapKind {
     Unverified,
 }
 
-/// What a final-stage cap counts in the returned rows.
+/// What an observable cap counts in the returned rows.
 #[derive(Clone)]
 enum CapUnit {
     /// Each returned row counts toward the cap.
@@ -110,6 +110,8 @@ struct CapSpec {
     series: bool,
 }
 
+const GROUP_DEFAULT_LIMIT: usize = 20_000;
+
 // Defaults: cql:function:groupBy, :top, :sort, :head, :tail, :table,
 // :timeChart, :bucket, cql:function:collect (2,000 per group) and
 // cql:function:join (100,000 subquery rows) in the bundled knowledge catalog.
@@ -118,7 +120,7 @@ struct CapSpec {
 const CAP_SPECS: &[CapSpec] = &[
     CapSpec {
         name: "groupBy",
-        default: 20_000,
+        default: GROUP_DEFAULT_LIMIT,
         max_setting: Some("GroupMaxLimit"),
         numeric: CapKind::Silent,
         series: false,
@@ -372,7 +374,21 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
             format!("{function}() writes dynamically named fields; output-column checks cover only statically known and observed columns."),
         );
     }
+    let below_group_limit = below_visible_group_limit(&pipeline, caps, &normalized.rows);
     for cap in caps {
+        if let Some((group_cap, count, unit)) = below_group_limit
+            && std::ptr::eq(cap, group_cap)
+        {
+            if cap.kind == CapKind::Unverified {
+                result.info(
+                    "RESULT_UPSTREAM_CAP_UNVERIFIED",
+                    format!(
+                        "groupBy(limit=max) returned {count} {unit}, below the 20,000-group default. The target's maximum is unknown. Memory limits can truncate earlier."
+                    ),
+                );
+            }
+            continue;
+        }
         let rest_row = match &cap.rest {
             None => false,
             Some(TopRemainder::Unlabeled) => true,
@@ -423,14 +439,7 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                 ),
             );
         } else if cap.final_stage {
-            let counted = match &cap.unit {
-                CapUnit::Rows => Some((result.rows, "rows")),
-                CapUnit::Groups(keys) => {
-                    distinct_groups(keys, &normalized.rows).map(|groups| (groups, "groups"))
-                }
-                CapUnit::Unknown => None,
-            };
-            let Some((count, unit)) = counted else {
+            let Some((count, unit)) = count_cap(&cap.unit, &normalized.rows) else {
                 result.add(
                     AssessOutcome::Inconclusive,
                     Diagnostic::warning(
@@ -1973,6 +1982,136 @@ fn collect_call_caps(call: &Call, final_stage: bool, nested: bool, caps: &mut Ve
     }
 }
 
+fn below_visible_group_limit<'a>(
+    pipeline: &Pipeline,
+    caps: &'a [LimitingStage],
+    rows: &[serde_json::Map<String, JsonValue>],
+) -> Option<(&'a LimitingStage, usize, &'static str)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let (index, group) = pipeline
+        .steps
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, step)| match step {
+            Step::Call(call) if call.name.eq_ignore_ascii_case("groupBy") => Some((index, call)),
+            _ => None,
+        })?;
+    let cap = caps
+        .iter()
+        .find(|cap| cap.info.stage == "groupBy" && cap.start == group.start)?;
+    let limit = match cap.kind {
+        CapKind::Unverified if cap.setting.is_some() => GROUP_DEFAULT_LIMIT,
+        CapKind::Silent if !cap.final_stage => cap.info.cap,
+        _ => return None,
+    };
+    let keys = match &cap.unit {
+        CapUnit::Rows => None,
+        CapUnit::Groups(keys) => Some(keys),
+        CapUnit::Unknown => return None,
+    };
+    let group = catalog::resolve(group)?;
+    if !group.diagnostics.is_empty()
+        || group.arguments.values().any(|value| has_parameter(value))
+        || !group
+            .arguments
+            .get("function")
+            .is_none_or(|value| emits_group(value))
+        || !pipeline.steps[index + 1..]
+            .iter()
+            .all(|step| keeps_group_rows(step.semantic().as_ref(), keys, rows.len()))
+    {
+        return None;
+    }
+    let (count, unit) = count_cap(&cap.unit, rows)?;
+    (count < limit).then_some((cap, count, unit))
+}
+
+fn keeps_group_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
+    let disjoint =
+        |field: &str| keys.is_none_or(|keys| keys.iter().all(|key| !fields_overlap(key, field)));
+    let call = match step {
+        Step::Call(call) => call,
+        Step::Assign { field, value } => {
+            return !nests(value) && !has_parameter(value) && disjoint(field);
+        }
+        _ => return false,
+    };
+    let Some(resolved) = plain_resolved_call(call) else {
+        return false;
+    };
+    let args = &resolved.arguments;
+    let projects_keys = || {
+        keys.is_none_or(|keys| {
+            args.get("fields")
+                .is_some_and(|value| keys.is_subset(&catalog::fields(value)))
+        })
+    };
+    match resolved.function.name {
+        "head" | "tail" | "sort" => selector_limit(&resolved).is_some_and(|limit| rows < limit),
+        "table" => projects_keys() && selector_limit(&resolved).is_some_and(|limit| rows < limit),
+        "select" => projects_keys(),
+        "drop" => args
+            .get("fields")
+            .is_some_and(|value| catalog::fields(value).iter().all(|field| disjoint(field))),
+        "rename" => catalog::rename_bindings(args)
+            .iter()
+            .all(|(old, new)| old == new || (disjoint(old) && disjoint(new))),
+        "eval" => args.keys().all(|field| disjoint(field)),
+        _ => false,
+    }
+}
+
+// A selector can shorten a group and still emit it. A filter can erase it.
+fn emits_group(value: &Value) -> bool {
+    fn emits(call: &Call) -> bool {
+        plain_resolved_call(call).is_some_and(|resolved| match resolved.function.name {
+            "count" => true,
+            "head" | "tail" | "sort" | "table" => {
+                selector_limit(&resolved).is_some_and(|limit| limit > 0)
+            }
+            _ => false,
+        })
+    }
+    match value {
+        Value::Call(call) => emits(call),
+        Value::Word(name) => emits(&Call::new(name, vec![])),
+        Value::Array(values) => !values.is_empty() && values.iter().all(emits_group),
+        Value::Query {
+            pipeline,
+            attributes,
+            ..
+        } => {
+            attributes.is_empty()
+                && pipeline
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step, Step::Call(call) if emits(call)))
+        }
+        _ => false,
+    }
+}
+
+fn plain_resolved_call(call: &Call) -> Option<catalog::ResolvedCall<'_>> {
+    catalog::resolve(call).filter(|resolved| {
+        resolved.diagnostics.is_empty()
+            && !call
+                .args
+                .iter()
+                .any(|arg| nests(&arg.value) || has_parameter(&arg.value))
+    })
+}
+
+fn selector_limit(resolved: &catalog::ResolvedCall<'_>) -> Option<usize> {
+    let spec = cap_spec(resolved.function.name)?;
+    match resolved.arguments.get("limit") {
+        None => Some(spec.default),
+        Some(value) => usize::try_from(value.unsigned_integer()?).ok(),
+    }
+}
+
 fn unverified_message(cap: &LimitingStage) -> String {
     let stage = &cap.info.stage;
     if stage == "remoteTable" {
@@ -2227,6 +2366,17 @@ fn selects_value(value: &Value, field: &str) -> bool {
 /// Distinct grouping-key tuples in the returned rows. A key absent from a row is its own value,
 /// unless the row holds another spelling of the same data (`a.x` or `a[0]` for key `a`): then the
 /// row lookup cannot identify the group and the count is unknown.
+fn count_cap(
+    unit: &CapUnit,
+    rows: &[serde_json::Map<String, JsonValue>],
+) -> Option<(usize, &'static str)> {
+    match unit {
+        CapUnit::Rows => Some((rows.len(), "rows")),
+        CapUnit::Groups(keys) => distinct_groups(keys, rows).map(|groups| (groups, "groups")),
+        CapUnit::Unknown => None,
+    }
+}
+
 fn distinct_groups(
     keys: &BTreeSet<String>,
     rows: &[serde_json::Map<String, JsonValue>],
