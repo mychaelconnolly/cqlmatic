@@ -8,6 +8,7 @@
 pub(crate) mod feedback;
 pub(crate) mod health;
 mod install;
+pub(crate) use install::same_state_file;
 
 use crate::{inventory_cli, setup_cli};
 use clap::{Args, ValueEnum};
@@ -1048,6 +1049,19 @@ fn captures_directory(state: &Path) -> Option<PathBuf> {
     let mut name = state.file_name()?.to_os_string();
     name.push(".captures");
     Some(state.with_file_name(name))
+}
+
+/// The note of the installed hooks that serve `state`. Hooks for the default inventory leave
+/// it at the default location, whichever inventory is the default now.
+fn hook_note(state: &Path) -> Option<PathBuf> {
+    [
+        Some(state.to_owned()),
+        inventory_cli::default_inventory::replaces(state),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|state| Some(captures_directory(&state)?.join("hooks.json")))
+    .find(|note| note.is_file())
 }
 
 fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {

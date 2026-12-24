@@ -276,11 +276,16 @@ pub(super) fn run_cli(args: &CaptureArgs, events_path: &Path) -> Result<i32, Dia
             "Only claude-code and codex have the guard hook.",
         ));
     };
+    let state = args
+        .state
+        .clone()
+        .map(crate::inventory_cli::default_inventory::in_effect)
+        .transpose()?;
     let report = reconcile(&GuardHealthOptions {
         events_path,
         client_filter: Some(client),
         server_filter: Some(&args.server),
-        state_path: args.state.as_deref(),
+        state_path: state.as_deref(),
     })?;
     if args.json {
         let encoded = serde_json::to_string(&report).map_err(|_| {
@@ -1754,9 +1759,8 @@ fn read_state_capture_info(
         },
         _ => None,
     };
-    let marker_path = dir.join("hooks.json");
-    let state_hooks = match fs::metadata(&marker_path) {
-        Ok(meta) if meta.is_file() => storage::read_bytes(&marker_path, MAX_HOOK_MARKER_BYTES)
+    let state_hooks = super::hook_note(state).and_then(|note| {
+        storage::read_bytes(&note, MAX_HOOK_MARKER_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|note| {
@@ -1772,9 +1776,8 @@ fn read_state_capture_info(
                     server,
                     hooks,
                 })
-            }),
-        _ => None,
-    };
+            })
+    });
     (state_tally, state_hooks, warning)
 }
 

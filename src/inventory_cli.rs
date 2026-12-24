@@ -1,5 +1,6 @@
 //! Inventory CLI I/O. The pure inventory module never reads files or credentials.
 pub(crate) mod connections;
+pub(crate) mod default_inventory;
 mod native;
 mod residual;
 use clap::Args;
@@ -186,6 +187,9 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
         .as_deref()
         .and_then(|prefix| diagnostic.message.strip_prefix(prefix))
         .unwrap_or(&diagnostic.message);
+    let message = message
+        .split_once(default_inventory::CHOSEN_NOTE)
+        .map_or(message, |(reason, _)| reason);
     let mut failure = if message == OUTPUT_FAILED
         && matches!(
             diagnostic.code.as_str(),
@@ -246,6 +250,7 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
 
 const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
+const INVENTORY_EXISTS: &str = "Inventory already exists; ";
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
@@ -287,10 +292,10 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         {
             "The discovery run index is out of range."
         }
-        (
-            "INVENTORY_INPUT",
-            "Inventory already exists; resume it or select a new --state path.",
-        ) => "Inventory already exists.",
+        ("INVENTORY_INPUT", msg) if msg.starts_with(INVENTORY_EXISTS) => {
+            "Inventory already exists."
+        }
+        ("INVENTORY_DEFAULT", _) => "The chosen default inventory cannot be used.",
         ("INVENTORY_INPUT", "Evidence input must differ from inventory state.") => {
             "The evidence and state must be separate files."
         }
@@ -648,7 +653,12 @@ fn local_data_dir() -> Result<PathBuf, Diagnostic> {
     }
 }
 
+/// The inventory to read or write: the named one, or the default one that is in effect.
 pub(crate) fn state_path(explicit: Option<PathBuf>) -> Result<PathBuf, Diagnostic> {
+    default_inventory::in_effect(state_location(explicit)?)
+}
+/// The path as given, before a chosen default inventory is followed.
+pub(crate) fn state_location(explicit: Option<PathBuf>) -> Result<PathBuf, Diagnostic> {
     let path = explicit.map_or_else(default_state_path, Ok)?;
     let path =
         std::path::absolute(path).map_err(|_| fail("Cannot resolve inventory state path."))?;
@@ -657,12 +667,15 @@ pub(crate) fn state_path(explicit: Option<PathBuf>) -> Result<PathBuf, Diagnosti
     Ok(path)
 }
 pub(crate) fn load_existing(path: &Path) -> Result<Option<InventoryState>, Diagnostic> {
-    if !crate::setup_cli::private_input_exists(path)? {
-        return Ok(None);
-    }
-    let state: InventoryState = read_json(path)?;
-    state.validate()?;
-    Ok(Some(state))
+    let read = || {
+        if !crate::setup_cli::private_input_exists(path)? {
+            return Ok(None);
+        }
+        let state: InventoryState = read_json(path)?;
+        state.validate()?;
+        Ok(Some(state))
+    };
+    read().map_err(|error| default_inventory::explain(path, error))
 }
 fn load(path: &Path) -> Result<InventoryState, Diagnostic> {
     match load_existing(path)? {
@@ -684,6 +697,13 @@ pub(crate) fn read_with_pack_reload<S, P>(
 }
 
 pub(crate) fn read_consistent<T>(
+    path: &Path,
+    read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    read_settled(path, read).map_err(|error| default_inventory::explain(path, error))
+}
+
+fn read_settled<T>(
     path: &Path,
     mut read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
@@ -1222,6 +1242,13 @@ fn promote_discovery(
 
 fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
     let mut out = io::stdout().lock();
+    if let Some(chosen) = &status.default_inventory {
+        let line = format!(
+            "Default inventory: {}, chosen in place of {}",
+            chosen.state, chosen.replaces
+        );
+        writeln!(out, "{}", crate::human(&line)).map_err(|_| fail(OUTPUT_FAILED))?;
+    }
     writeln!(
         out,
         "Inventory refresh: manual only{}; lookback: {}; pending work: {}{}",
@@ -1451,6 +1478,9 @@ fn status_brief(
     session_id: Option<&str>,
 ) -> Value {
     let mut brief = inventory::brief(report, session_id);
+    if report.default_inventory.is_some() {
+        brief["default_inventory"] = json!("chosen");
+    }
     if let Some((index, next_action)) = status_row_limit(state, path) {
         brief["discovery_row_limit"] = json!({
             "run_index":index,"code":"SEARCH_ROW_LIMIT","message":ROW_LIMIT_REASON,
@@ -1616,14 +1646,27 @@ fn interactive_result(result: Result<i32, Diagnostic>) -> Result<i32, Diagnostic
 }
 
 pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
-    let path = state_path(args.state)?;
+    let named = state_location(args.state)?;
+    let request = args
+        .request
+        .as_deref()
+        .map(read_inventory_request)
+        .transpose()?;
+    // The way back must work when the chosen inventory or the choice itself cannot be read.
+    let path = match &request {
+        Some(InventoryRequest {
+            action: InventoryAction::RestoreDefault {},
+            ..
+        }) => default_inventory::restorable(&named)?,
+        _ => default_inventory::in_effect(named)?,
+    };
     if args.setup_key {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(fail("Run env inventory --setup-key in your own terminal."));
         }
         return interactive_result(setup_parser_key(&path, &load(&path)?).map(|()| 0));
     }
-    if args.request.is_none() && !args.next_probe {
+    if request.is_none() && !args.next_probe {
         let (state, mut report) = read_status(&path, !args.brief)?;
         if !args.brief {
             note_status_row_limit(&state, &path, &mut report);
@@ -1678,7 +1721,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             },
         }
     } else {
-        read_inventory_request(args.request.as_deref().expect("request checked"))?
+        request.expect("request checked")
     };
     if request.schema_version != 1 {
         return Err(fail("Unsupported inventory request version."));
@@ -2926,6 +2969,15 @@ fn apply_request_options(
     } = action
     {
         return prune_inventory(path, dry_run, keep_last, include_failed);
+    }
+    match action {
+        InventoryAction::MakeDefault {} => {
+            return default_inventory::make_default(path, include_quiet_census);
+        }
+        InventoryAction::RestoreDefault {} => {
+            return default_inventory::restore_default(path, include_quiet_census);
+        }
+        _ => {}
     }
     let writer = inventory_writer(path)?;
     let (report, extra, state) = apply_locked_options(
@@ -4792,6 +4844,7 @@ fn live_status_options(
 ) -> Result<InventoryStatus, Diagnostic> {
     let mut report = assess_loaded_packs(state, packs, now, include_quiet_census)?;
     inventory::advise(state, &mut report, retained_blocker(state, path, now));
+    report.default_inventory = default_inventory::describe(path);
     Ok(report)
 }
 
@@ -6969,6 +7022,9 @@ fn apply(
 ) -> Result<Value, Diagnostic> {
     match action {
         InventoryAction::Prune { .. } => unreachable!("prune has its own writer path"),
+        InventoryAction::MakeDefault {} | InventoryAction::RestoreDefault {} => {
+            unreachable!("the choice of the default inventory has its own file and writer")
+        }
         InventoryAction::NextProbe { .. } => {
             Err(fail("Pass next-probe as a CLI inventory request."))
         }
@@ -7211,9 +7267,14 @@ fn apply(
         }
         InventoryAction::Init {} => {
             if path.exists() {
-                return Err(fail(
-                    "Inventory already exists; resume it or select a new --state path.",
-                ));
+                return Err(fail(&match default_inventory::replaces(path) {
+                    None => format!("{INVENTORY_EXISTS}resume it or select a new --state path."),
+                    Some(location) => format!(
+                        "{INVENTORY_EXISTS}{} is chosen as the default in place of {}. Resume it, select a new --state path, or send the inventory action restore-default without --state to use the inventory at the default location again.",
+                        path.display(),
+                        location.display()
+                    ),
+                }));
             }
             Ok(json!({"initialized":true,"executes_searches":false}))
         }

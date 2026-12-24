@@ -556,6 +556,7 @@ pub(crate) fn resolve_check_state_path(selected: Option<&Path>) -> Option<PathBu
     } else {
         inventory_cli::default_state_path().ok()?
     };
+    let path = inventory_cli::default_inventory::in_effect(path).ok()?;
     path.is_file().then_some(path)
 }
 
@@ -1696,9 +1697,7 @@ pub(crate) fn append_check_feedback(
         ));
     } else {
         let captures_dir = super::captures_directory(state_path);
-        let hooks_configured = captures_dir
-            .as_ref()
-            .is_some_and(|dir| dir.join("hooks.json").is_file());
+        let hooks_configured = super::hook_note(state_path).is_some();
         let tally_exists = captures_dir
             .as_ref()
             .is_some_and(|dir| dir.join("tally.json").is_file());
@@ -1933,9 +1932,7 @@ pub(crate) struct CommittedSnapshotView {
 pub(crate) fn read_status(state_path: &Path, state: &InventoryState) -> CaptureStatus {
     let captures_dir = super::captures_directory(state_path);
     let tally_file = captures_dir.as_ref().map(|dir| dir.join("tally.json"));
-    let hooks_configured = captures_dir
-        .as_ref()
-        .is_some_and(|dir| dir.join("hooks.json").is_file());
+    let hooks_configured = super::hook_note(state_path).is_some();
 
     let feedback_dir = feedback_directory(state_path);
     let meta = feedback_dir

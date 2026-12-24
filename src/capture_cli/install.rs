@@ -499,7 +499,12 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     let launches = [Launch::new(args, client_name, shell, &direct)?];
     let legacy = legacy_launch(args, client, client_name);
     let server = super::codex_server(client, &args.server);
-    let state = inventory_cli::state_path(args.state.clone())?;
+    let location = inventory_cli::state_location(args.state.clone())?;
+    let in_effect = inventory_cli::default_inventory::in_effect(location.clone());
+    let state = inventory_cli::default_inventory::chosen(&location)
+        .ok()
+        .flatten()
+        .unwrap_or(location);
     let registered = registered_guard(
         &path,
         client,
@@ -538,7 +543,7 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         }
         Err((health, reason)) => (*health, reason.clone(), None, GUARD_TIMEOUT_SECONDS, None),
     };
-    let map = match setup_cli::private_input_exists(&state) {
+    let map = match in_effect.and_then(|state| setup_cli::private_input_exists(&state)) {
         Ok(false) => MapHealth::None,
         Ok(true) => match crate::select_inventory(Some(&state), &mut Context::default(), None) {
             Ok((Some(saved), _)) if saved.active_pack.is_some() => MapHealth::Ready,
@@ -1158,7 +1163,7 @@ fn mark(
         .to_possible_value()
         .expect("A capture client has a name");
     let server = super::codex_server(client, &args.server);
-    let state = inventory_cli::state_path(args.state.clone())?;
+    let state = inventory_cli::state_location(args.state.clone())?;
     let directory = super::captures_directory(&state)
         .ok_or_else(|| crate::input_error("--state must name the inventory state file."))?;
     let marker = directory.join("hooks.json");
@@ -1650,7 +1655,7 @@ impl Launch {
         direct: Option<String>,
     ) -> Result<Self, Diagnostic> {
         let arguments = arguments(args, client, shell)?;
-        let state = inventory_cli::state_path(args.state.clone())?;
+        let state = inventory_cli::state_location(args.state.clone())?;
         let quoted_state = shell.quote(state.to_str().expect("A resolved state path is Unicode"));
         let argument_prefix = arguments
             .strip_suffix(&quoted_state)
@@ -1809,6 +1814,14 @@ fn resolved_parent_path(path: &Path) -> Option<PathBuf> {
         }
         Err(_) => None,
     }
+}
+
+/// Whether two paths name one inventory state file, also through a link or other letter case.
+pub(crate) fn same_state_file(left: &Path, right: &Path) -> bool {
+    let resolved = |path| resolved_parent_path(&std::path::absolute(path).ok()?);
+    left == right
+        || resolved(left)
+            .is_some_and(|left| resolved(right).is_some_and(|right| same_state(&left, &right)))
 }
 
 fn same_state(left: &Path, right: &Path) -> bool {
@@ -2246,8 +2259,9 @@ fn arguments(args: &CaptureArgs, client: &str, shell: Shell) -> Result<String, D
     cmd_text(shell, "server name", &server)?;
     let server = shell.argument("--server", &server);
     // The client may start the hook in another directory and with another environment, so
-    // register the state this installation resolves, default or not.
-    let state = inventory_cli::state_path(args.state.clone())?;
+    // register the state this installation resolves, default or not. The default location stays
+    // registered as itself, so the hook follows a later choice of another default inventory.
+    let state = inventory_cli::state_location(args.state.clone())?;
     if state.file_name().is_none() || state.is_dir() {
         return Err(crate::input_error(
             "--state must name the inventory state file, not a directory.",

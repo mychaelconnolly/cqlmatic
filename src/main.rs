@@ -665,6 +665,7 @@ fn select_inventory(
             Err(_) => return Ok((None, false)),
         }
     };
+    let path = inventory_cli::default_inventory::in_effect(path)?;
     if !setup_cli::private_input_exists(&path)? {
         return if selected_path.is_some() {
             Err(input_error("Selected inventory state does not exist."))
@@ -766,8 +767,8 @@ fn prepare_inventory_selection(
 }
 
 fn read_inventory_state(path: &Path) -> Result<InventoryState, Diagnostic> {
-    let data = storage::read_bytes(path, inventory::MAX_STATE_BYTES)?;
-    parse_inventory_state(&data)
+    let path = inventory_cli::default_inventory::in_effect(path.to_path_buf())?;
+    inventory_cli::read_consistent(&path, parse_inventory_state)
 }
 
 fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {

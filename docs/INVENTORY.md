@@ -188,6 +188,8 @@ All requests use `schema_version: 1` and `action.kind`; unknown fields fail. Sup
 | Action | Required inputs and effect |
 | --- | --- |
 | `init` | No action fields. Creates a new inventory; refuses an existing state. Resume with other actions instead. |
+| `make-default` | No action fields; send it to the inventory to choose, with its `--state`. Everything that uses the default inventory uses that one from then on, without installing hooks again. Refuses an inventory without a confirmed target or active pack, or of another environment than the one it replaces. See [rebuild beside the default inventory](#rebuild-a-map-beside-the-default-inventory). |
+| `restore-default` | No action fields; send it without `--state`. Uses the inventory at the default location again. Works when the chosen inventory is missing or damaged. |
 | `set-discovery-mode` | `mode` (`full` or `quick`), optional `quick_depth` (`sources-only` or default `sources-and-fields`). Saves the preference without starting searches. |
 | `set-refresh-settings` | `automatic` and `lookback` (`24h`, `7d`, `14d`, `30d`). Saves settings independently of discovery mode. Automatic refresh is unavailable; attempts to enable it fail. Manual refresh and encountered-source notices remain available. |
 | `prepare-refresh` | Exact host `session_id`, protected `host_evidence_file`, and optional `automatic` (default false). Retains a shallow manual census attempt for the confirmed view. Automatic requests fail regardless of saved preferences. Preparation neither dispatches nor executes a search. |
@@ -466,7 +468,7 @@ In append mode, reimporting identical records is idempotent. Disjoint compatible
 
 Inventory activates a cumulative pack across successful source/field batches and retains earlier snapshots. Status reports its `active_pack.path` and digest. `generate`, `check` and `assess` automatically reuse a matching confirmed Full or Quick inventory's active pack. `--pack FILE` keeps an explicit snapshot primary; matching active-pack and ledger safeguards still apply to generation/checking. Assessment uses only pack evidence for rates. For lower-level explicit refresh, discovery accepts an existing pack destination; see [environment details](ENVIRONMENT.md). The assistant should inspect status and choose evidence appropriate to each query. `covered_queries_usable` is an allowance to use applicable covered evidence during incomplete inventory, not a per-query proof: it can be true on a blank canvas without an active pack. Automatic loading validates protection, digest and identity but cannot establish that the pack covers the requested source, fields or intended execution window.
 
-A missing default inventory is benign and creates no directory. An explicitly selected missing state, retained snapshots without an active pointer, or a missing, corrupt or unsafe matching active snapshot blocks use even in ordinary mode or with an older explicit pack. Malformed default inventory can be ignored with a clear notice when a valid explicit pack is supplied; an explicitly selected malformed state fails closed. Unsafe protected paths are not treated as an absent default. Identity mismatches are reported without opening the foreign active snapshot. Repair by explicitly importing valid evidence rather than editing protected references. Follow [query writing](QUERY-REFERENCE.md) and [saved-result assessment](RESULT-ASSESSMENT.md).
+A missing default inventory is benign and creates no directory. An explicitly selected missing state, retained snapshots without an active pointer, or a missing, corrupt or unsafe matching active snapshot blocks use even in ordinary mode or with an older explicit pack. Malformed default inventory can be ignored with a clear notice when a valid explicit pack is supplied; an explicitly selected malformed state fails closed. Unsafe protected paths are not treated as an absent default. An inventory [chosen as the default](#rebuild-a-map-beside-the-default-inventory) that is missing stops these commands, also with an explicit pack. Identity mismatches are reported without opening the foreign active snapshot. Repair by explicitly importing valid evidence rather than editing protected references. Follow [query writing](QUERY-REFERENCE.md) and [saved-result assessment](RESULT-ASSESSMENT.md).
 
 ### Read the proof comparison
 
@@ -483,6 +485,43 @@ Send `{"schema_version":1,"action":{"kind":"prune","dry_run":true}}` with the in
 Set `dry_run: false` to apply. The action marks up to 64 units at a time and reports `remaining_eligible`. Repeat to drain a larger history. An interrupted cleanup can be retried. Once cleanup finishes, restoring a backup at the old path does not authorize a later prune to remove it. Full output gives the disposition of each selected unit and includes any cleanup warnings. Summary and brief replies report counts and bytes. A busy writer temporarily blocks removal.
 
 Pruning frees disk space and reduces the amount of retained snapshot data later commands must check. It preserves run indices, saved native proofs and the active pack while removing the selected historical packs, relay checkpoints and relay receipts. Keep a backup if you need to open those older snapshots directly, replay their saved discovery evidence or inspect their raw diagnostics. References from live sibling inventories protect shared snapshots when the sibling state file is in the same parent directory. Copies stored elsewhere are outside that scan. Files outside managed snapshot directories, and unrelated files inside them, stay in place.
+
+### Rebuild a map beside the default inventory
+
+Build a new map in its own inventory when the one in use should keep answering until the new one is ready.
+
+1. Give the new inventory a state file in a folder of its own. Pass that file as `--state` on every inventory command that builds it. Commands without `--state`, and hooks installed for the default inventory, go on using the present one.
+
+   ```sh
+   cqlmatic env inventory --state PATH_TO_NEW_INVENTORY/state.json --request examples/inventory/init.request.json --json
+   ```
+
+2. Compare the two. `status` and `check` answer from the new one when you name it.
+
+   ```sh
+   cqlmatic status --state PATH_TO_NEW_INVENTORY/state.json --json --summary
+   cqlmatic check "QUERY" --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
+   ```
+
+3. Switch. Save `{"schema_version":1,"action":{"kind":"make-default"}}` as `make-default.json` and send it to the new inventory.
+
+   ```sh
+   cqlmatic env inventory --state PATH_TO_NEW_INVENTORY/state.json --request make-default.json --json
+   ```
+
+4. To switch back, send `{"schema_version":1,"action":{"kind":"restore-default"}}` without `--state`.
+
+From the switch on, `status`, `env inventory`, `env inspect`, `check`, `generate`, `assess`, captures, check feedback and installed hooks use the new inventory wherever they used the default one. That includes commands that name the default state file with `--state` or `--inventory-state`, as installed hooks do. Any other named state file is used as given. No inventory is moved, copied or changed. The choice is the file `default-inventory.json` beside the default state file. It names the chosen state file by its absolute path. It is replaced in one step, so an interrupted switch leaves the earlier choice in effect.
+
+The new inventory needs a confirmed target and an active pack. Its cloud, tenant and view must equal those of the inventory it replaces, if that one has a confirmed target. Its map may be unfinished. The reply then lists the open work in `action.still_open`. `status` names the file it reads and the default location it stands in for, in `default_inventory` or in the first line of the text report.
+
+While another inventory is chosen, actions at the default location change the chosen one. `init` there is refused because the inventory exists. To start again at the default location, send `restore-default` first.
+
+If the chosen state file is later missing or damaged, commands stop and name that file and the way back. They do not use the earlier map instead. Put the file back or send `restore-default`. The search guard goes on with static checks and says that it has no map.
+
+A saved parser key belongs to the inventory it was saved for. Save it for the new one with `env inventory --setup-key --state PATH_TO_NEW_INVENTORY/state.json`. Until the switch, the search guard checks against the present map; see [the guard during a rebuild](SETUP.md#the-guard-while-you-rebuild-a-map).
+
+Keep the earlier inventory for as long as you may want to go back. To delete it after the switch, delete its `state.json` and the `inventory-*` folders beside it. Keep `default-inventory.json`, which holds the choice, and `state.json.captures/hooks.json`, the note about installed hooks. Move or rename the new inventory only after `restore-default`, then send `make-default` with the new path.
 
 ## Saved-query observations and unverified leads
 
@@ -559,9 +598,9 @@ The installer does not coordinate with the client. If the client saves its setti
 
 The report's last next action names the search tool the hook records, such as `mcp__SERVER__falcon_search_ngsiem` for `claude-code`. If the client's tool names spell the server another way, as a server provided by a plugin or connector can, install again with that spelling as `--server`.
 
-When an installation leaves the capture hook in place for a client whose settings it writes, it notes that beside the inventory state in `state.json.captures/hooks.json`, as `{"client": CLIENT, "server": SERVER, "hooks": ["capture", "guard"]}` with the hooks it left. An installation that leaves no capture hook, with `--hooks none` or `--hooks guard`, removes the note when it names the same registration. The report also calls out cases where the installer cannot confirm the installed hooks. `--dry-run` writes no note. The note is advisory: a hook removed by hand leaves it behind.
+When an installation leaves the capture hook in place for a client whose settings it writes, it notes that beside the inventory state in `state.json.captures/hooks.json`, as `{"client": CLIENT, "server": SERVER, "hooks": ["capture", "guard"]}` with the hooks it left. An installation that leaves no capture hook, with `--hooks none` or `--hooks guard`, removes the note when it names the same registration. The report also calls out cases where the installer cannot confirm the installed hooks. `--dry-run` writes no note. The note is advisory: a hook removed by hand leaves it behind. Hooks installed for the default inventory keep their note at the default location, also while another inventory is chosen as the default.
 
-The registered command names the absolute path of the inventory state, given or default, so the hook records into the same inventory whatever directory and environment the client starts it with. For `claude-code` and `codex`, a shell wrapper suppresses output from failed invocations and lets the client continue. Check the [guard status](SETUP.md#check-for-missing-guard-decisions) separately for each client. On Windows the `claude-code` entries also set `"shell": "powershell"`, so the hooks run the same way with or without Git Bash. The three Copilot clients read the same file and share one entry.
+The registered command names the absolute path of the inventory state, given or default, so the hook records into the same inventory whatever directory and environment the client starts it with. A hook that names the default location follows a [later choice of the default inventory](#rebuild-a-map-beside-the-default-inventory). For `claude-code` and `codex`, a shell wrapper suppresses output from failed invocations and lets the client continue. Check the [guard status](SETUP.md#check-for-missing-guard-decisions) separately for each client. On Windows the `claude-code` entries also set `"shell": "powershell"`, so the hooks run the same way with or without Git Bash. The three Copilot clients read the same file and share one entry.
 
 | `--client` | Hook event and where it is registered | `SERVER` | `--install` |
 | --- | --- | --- | --- |
