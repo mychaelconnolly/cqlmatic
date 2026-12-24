@@ -1,6 +1,9 @@
 #[path = "support/cli.rs"]
 mod cli_support;
 
+#[path = "support/earlier_release.rs"]
+mod earlier_release;
+
 use cqlmatic::{
     census_conflicts::{
         self, CENSUS_NO_CHANGE, MergePlan, NO_CHANGE_STATUS, SOURCE_CONFLICT_SKIPPED,
@@ -1470,7 +1473,7 @@ fn native_all_skipped_and_mixed_activation_cleanup_status_and_cli_reopen() {
         // Earlier-producer (0.1.19) all-skipped checkpoint stays read-only, reports
         // all-skipped-no-change / active_pack_updated=false, and never recommends --resume.
         let mut old_skipped: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
-        old_skipped["producer_version"] = json!("0.1.19");
+        earlier_release::relabel(&mut old_skipped, "0.1.19", "bounded-discovery-v6");
         let old_state = dir.path("old-all-skipped.json");
         fs::write(&old_state, serde_json::to_vec(&old_skipped).unwrap()).unwrap();
         let old_status = mcp::native_cleanup_status(&old_state).unwrap();
