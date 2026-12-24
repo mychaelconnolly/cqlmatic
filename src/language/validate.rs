@@ -5152,7 +5152,7 @@ fn filters_events(call: &Call) -> bool {
         .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
 }
 
-fn retains_every_row(p: &Pipeline) -> bool {
+pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
     p.steps.iter().all(|step| match step {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
