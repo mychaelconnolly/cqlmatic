@@ -708,8 +708,29 @@ fn only_types_the_query_can_select_are_listed() {
             "#repo=example (#type=type-e OR #type=type-f) (#type=type-f OR #type=type-a)",
             &types[5..],
         ),
+        // Every filter at the start of the query counts.
+        (
+            "#repo=example | in(#type, values=[\"type-d\", \"type-e\", \"type-f\"]) | in(#type, values=[\"type-f\"])",
+            &types[5..],
+        ),
+        (
+            "#repo=example | in(#type, values=[\"type-e\", \"type-f\"]) | user.name=/(?<who>a)/ | #type=type-f",
+            &types[5..],
+        ),
+        (
+            "#repo=example | in(#type, values=[\"type-e\", \"type-f\"]) | #type!=type-e",
+            &types[5..],
+        ),
+        (
+            "#repo=example | !in(#type, values=[\"type-a\", \"type-b\"])",
+            &types[2..],
+        ),
         // A condition that does not name the types it selects.
         ("#repo=example | in(#type, values=[\"type-*\"])", &types[..]),
+        (
+            "#repo=example | in(#type, values=[\"type-e\", \"type-f\"]) | #type=type-*",
+            &types[4..],
+        ),
         (
             "#repo=example | groupBy([#type]) | in(#type, values=[\"type-f\"])",
             &types[..],
@@ -730,6 +751,10 @@ fn only_types_the_query_can_select_are_listed() {
         ),
         (
             "#repo=example | in(#type, values=[\"type-f\"]) | groupBy(host.name, function={user.name=a | count()})",
+            &types[5..],
+        ),
+        (
+            "#repo=example | in(#type, values=[\"type-f\"]) | groupBy(host.name, function={in(#type, values=[\"type-a\", \"type-f\"]) | count()})",
             &types[5..],
         ),
         (

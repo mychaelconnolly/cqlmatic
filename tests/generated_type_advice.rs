@@ -9,8 +9,9 @@ use cqlmatic::{
 };
 use proptest::{
     collection::vec,
+    option::weighted,
     prelude::*,
-    sample::Index,
+    sample::{Index, select},
     test_runner::{Config, RngSeed, TestCaseError, TestRunner, contextualize_config},
 };
 use serde_json::{from_value, json};
@@ -227,6 +228,148 @@ fn an_unmapped_type_gets_a_dated_selector() {
 #[test]
 fn an_unmapped_type_gets_a_dated_selector_in_strict_checks() {
     generated_advice(true);
+}
+
+/// A condition as a query spells it, the types that can pass it and the types that it can drop,
+/// one bit for each of six types.
+type Condition = (String, u8, u8);
+
+fn or(any: Vec<Condition>) -> Condition {
+    let any = any.into_iter();
+    let any = any.reduce(|x, y| (x.0 + " or " + &y.0, x.1 | y.1, x.2 & y.2));
+    let (text, passes, drops) = any.unwrap();
+    (format!("({text})"), passes, drops)
+}
+
+fn and(all: Vec<Condition>) -> Condition {
+    let all = all.into_iter();
+    let all = all.reduce(|x, y| (x.0 + " and " + &y.0, x.1 & y.1, x.2 | y.2));
+    let (text, passes, drops) = all.unwrap();
+    (format!("({text})"), passes, drops)
+}
+
+fn not((text, passes, drops): Condition) -> Condition {
+    let text = match text.strip_prefix("#type=") {
+        Some(name) => format!("#type!={name}"),
+        None => format!("not {text}"),
+    };
+    (text, drops, passes)
+}
+
+/// Conditions that name types, alone or as alternatives, and one on another field.
+fn names() -> impl Strategy<Value = Condition> {
+    let name = (0u8..6).prop_map(|t| (format!("#type=kind_{t}"), 1 << t, !(1 << t)));
+    let other = Just(("user.name=alice".to_owned(), !0, !0));
+    prop_oneof![2 => name.clone(), 3 => vec(name, 2..=4).prop_map(or), 1 => other]
+}
+
+/// An `in()` with one to four types, or its negation, and one with the same words for another field.
+fn lists() -> impl Strategy<Value = Condition> {
+    let list = vec(0u8..6, 1..=4).prop_map(|types| {
+        let values: Vec<_> = types.iter().map(|t| format!("\"kind_{t}\"")).collect();
+        let passes = types.iter().fold(0, |all, t| all | 1 << t);
+        let text = format!("in(#type, values=[{}])", values.join(", "));
+        (text, passes, !passes)
+    });
+    let other = Just(("in(user.name, values=[\"kind_0\"])".to_owned(), !0, !0));
+    prop_oneof![2 => list.clone(), 2 => list.prop_map(not), 1 => other]
+}
+
+/// These, joined and negated at any depth. They can leave the source open.
+fn trees() -> impl Strategy<Value = Condition> {
+    names().prop_recursive(2, 6, 3, |inner| {
+        let some = vec(inner.clone(), 2..=3);
+        prop_oneof![
+            some.clone().prop_map(or),
+            some.prop_map(and),
+            inner.prop_map(not)
+        ]
+    })
+}
+
+/// The rule: a check lists exactly the mapped sources of the query's repository whose `#type`
+/// passes the filters at the start of the query that selects them. The query of a join has its own
+/// filters. A query over the same events, in a function or a branch, adds no source, and neither
+/// does a condition after another step take one away. The list may be missing when no source is
+/// left, or when a comparison of the type is negated or stands beside a condition on another field.
+#[test]
+fn a_check_lists_the_types_that_pass_the_first_filters() {
+    const CASES: u32 = 768;
+    let stage = || prop_oneof![2 => names(), 3 => lists(), 1 => trees()];
+    let closed = || prop_oneof![1 => names(), 1 => lists()];
+    let later = select(vec![
+        " | groupBy(host.name, function={LATER | count()})",
+        " | case { LATER | x := 1; * | x := 2 }",
+        " | x := 1 | LATER",
+    ]);
+    let later = weighted(0.4, (later, stage()));
+    let joined = weighted(0.3, vec(closed(), 1..=2));
+    let inputs = (
+        1usize..=6,
+        vec(stage(), 1..=3),
+        later,
+        joined,
+        any::<bool>(),
+    );
+    let config = contextualize_config(Config {
+        cases: CASES,
+        rng_seed: RngSeed::Fixed(6),
+        failure_persistence: None,
+        ..Config::default()
+    });
+    // The lowest count over ten seeds was 300 of 768.
+    let floor = u64::from(config.cases) * 150 / u64::from(CASES);
+    let exercised = Cell::new(0u32);
+    TestRunner::new(config)
+        .run(&inputs, |(mapped, stages, later, joined, strict)| {
+            let select = |stages: Vec<Condition>| {
+                let texts: Vec<_> = stages.iter().map(|x| x.0.clone()).collect();
+                let passes = stages.iter().fold(!0u8, |all, x| all & x.1);
+                (format!("#repo={} | {}", repo(0), texts.join(" | ")), passes)
+            };
+            let (mut query, mut passes) = select(stages);
+            let open = query.contains("!=") || query.contains("not (") || query.contains("alice");
+            if let Some((text, condition)) = later {
+                query.push_str(&text.replace("LATER", &condition.0));
+            }
+            if let Some(joined) = joined.filter(|_| !open) {
+                let (joined, also) = select(joined);
+                query.push_str(&format!(" | join({{{joined}}}, field=user.name)"));
+                passes |= also;
+            }
+            let everything = u8::MAX >> (8 - mapped);
+            let expected = passes & everything;
+            let pack = pack(&[vec![(2, 0); mapped], vec![(4, 0)]]);
+            let result = check(&query, &pack, strict);
+            let listed = &result.grounding.mapped_sources;
+            let context = format!(
+                "\nquery: {query}\n{mapped} mapped types, expected bits {expected:#08b}\nactual: {listed:?}, {:?}",
+                result.diagnostics
+            );
+            prop_assert!(result.validation.status == Acceptance::Accepted, "{context}");
+            if listed.is_empty() {
+                prop_assert!(expected == 0 || open, "nothing listed{context}");
+                return Ok(());
+            }
+            let mut bits = 0;
+            for source in listed {
+                let prefix = format!("#repo={} #type=kind_", repo(0));
+                let Some(kind) = source.selector.strip_prefix(&prefix) else {
+                    return Err(TestCaseError::fail(format!("{source:?}{context}")));
+                };
+                bits |= 1 << kind.parse::<u8>().unwrap();
+            }
+            prop_assert!(bits == expected, "listed bits {bits:#08b}{context}");
+            exercised.set(exercised.get() + u32::from(bits != everything));
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let count = exercised.get();
+    println!("{count} inputs exercised the rule");
+    assert!(
+        u64::from(count) >= floor,
+        "only {count} inputs exercised the rule"
+    );
 }
 
 #[test]
