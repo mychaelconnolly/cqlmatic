@@ -2590,7 +2590,10 @@ fn visible_target(state: &State) -> bool {
             .is_some_and(|bytes| sha256_hex(&bytes) == intent.pack_sha256)
     })
 }
-fn activation_blocked(state: &State, diagnostic: Diagnostic) -> StepOutput {
+fn activation_blocked(state: &State, mut diagnostic: Diagnostic) -> StepOutput {
+    if diagnostic.code == storage::SNAPSHOT_WRITE {
+        diagnostic.message.push_str(" Restore write access and retry activation with the same checkpoint and no new answers.");
+    }
     progress(
         state,
         "activation-blocked",
@@ -3117,7 +3120,12 @@ mod recovery_tests {
             _: &str,
             _: Instant,
         ) -> Result<String, Diagnostic> {
-            assert_eq!(self.starts.len(), self.stopped.len());
+            if !self.starts.is_empty() {
+                assert_eq!(
+                    self.stopped.last().unwrap(),
+                    &format!("synthetic-job-{}", self.starts.len())
+                );
+            }
             self.starts.push(query.into());
             if self.starts.len() == 2 && self.fault_at == "start" {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
@@ -3151,6 +3159,7 @@ mod recovery_tests {
             ("capture", 1, 2, false),
             ("capture", 2, 1, true),
             ("stop", 1, 2, false),
+            ("stop", 2, 1, true),
             ("start", 1, 1, true),
         ] {
             let run = empty_run();
@@ -3176,14 +3185,36 @@ mod recovery_tests {
                 json!(output)
             );
             assert_eq!(output.exit_code(), 3);
-            assert_eq!(output.status, "paused");
+            let cleanup_pending = fault_at == "stop" && failed_saves == 2;
+            assert_eq!(
+                output.status,
+                if cleanup_pending {
+                    "cleanup-pending"
+                } else {
+                    "paused"
+                }
+            );
             assert_eq!(output.answered, answered);
             assert!(output.diagnostics[0].message.contains("snapshot"));
             assert!(output.diagnostics[0].message.contains("--resume"));
             let saved = inspect_state(&run.state).unwrap();
             assert_ne!(saved.status, "failed");
-            assert!(!has_in_flight(&saved));
+            assert_eq!(has_in_flight(&saved), cleanup_pending);
             assert_eq!(backend.stopped, ["synthetic-job-1", "synthetic-job-2"]);
+            if cleanup_pending {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                backend.fault_at = "";
+                assert_eq!(
+                    recover_native_cleanup(&run.state, &mut backend)
+                        .unwrap()
+                        .status,
+                    "paused"
+                );
+                assert_eq!(backend.stopped.last().unwrap(), "synthetic-job-2");
+            }
             resume(&run.state).unwrap();
             let output = run_native(&run.state, &mut backend).unwrap();
             assert_eq!(output.status, "complete");

@@ -2236,16 +2236,24 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             return capture.receipt.job_id.clone().ok_or_else(tampered);
         }
         self.replay = None;
-        reserve(self.writer, self.state, &id, Some(self.backend))?;
-        self.reserved_attempt = Some(
+        let attempts = self
+            .state
+            .session
+            .as_ref()
+            .expect("session checked")
+            .attempts
+            .len();
+        if let Err(diagnostic) = reserve(self.writer, self.state, &id, Some(self.backend)) {
+            // The provider start was never called. Discard the unsent reservation on the next save.
             self.state
                 .session
-                .as_ref()
+                .as_mut()
                 .expect("session checked")
                 .attempts
-                .len()
-                - 1,
-        );
+                .truncate(attempts);
+            return Err(diagnostic);
+        }
+        self.reserved_attempt = Some(attempts);
         match self.backend.start(view, query, start, end, deadline) {
             Ok(job) => {
                 let attempt = self
@@ -2282,7 +2290,6 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                     if cleanup.is_ok() {
                         record_native_cleanup(attempt);
                     }
-                    let _ = store(self.writer, self.state);
                     return Err(d);
                 }
                 Ok(job)
@@ -2404,18 +2411,23 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             return Err(tampered());
         }
         if receipt.job_id.is_none() && attempt.job_id.is_some() {
-            return store(self.writer, self.state);
+            return Ok(());
         }
+        // stop records confirmed cleanup in memory before saving it. A save error can make
+        // the search receipt report unconfirmed cleanup even after the job was stopped.
+        let cleanup_save_failed =
+            receipt.cleanup == "unconfirmed" && attempt.outcome == "cancelled";
+        let mut receipt = receipt.clone();
+        if cleanup_save_failed {
+            receipt.cleanup = "confirmed".into();
+        }
+        let complete = receipt.completion == "complete" && receipt.cleanup == "confirmed";
         attempt.receipt = Some(receipt.clone());
-        if receipt.completion == "complete"
-            && receipt.cleanup == "confirmed"
-            && let Err(d) = budget
-        {
+        if complete && let Err(d) = budget {
             attempt.outcome = "failed".into();
-            store(self.writer, self.state)?;
             return Err(d);
         }
-        if receipt.completion == "complete" && receipt.cleanup == "confirmed" {
+        if complete {
             discovery::check_measurement(&attempt.probe, &receipt.events)?;
             if environment::parse_time(retrieved_at)? < environment::parse_time(&attempt.probe.end)?
             {
@@ -2428,7 +2440,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             let capture = discovery::Capture {
                 probe: attempt.probe.clone(),
                 retrieved_at: retrieved_at.into(),
-                receipt: receipt.clone(),
+                receipt,
             };
             session.capture_sha256.insert(
                 id.clone(),
@@ -2441,6 +2453,16 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             attempt.outcome = "cancelled".into();
         } else {
             attempt.outcome = "failed".into();
+        }
+        if cleanup_save_failed {
+            return if complete {
+                Err(error(
+                    storage::SNAPSHOT_WRITE,
+                    "Cannot save job cleanup to the discovery snapshot.",
+                ))
+            } else {
+                Ok(())
+            };
         }
         store(self.writer, self.state)
     }
@@ -2619,6 +2641,49 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             sparse_fieldset_fallback,
         )
     };
+    if let Some(diagnostic) = report.diagnostics.last()
+        && matches!(
+            diagnostic.code.as_str(),
+            storage::SNAPSHOT_WRITE | "PACK_DURABILITY"
+        )
+    {
+        let mut diagnostic = diagnostic.clone();
+        diagnostic.message.push_str(" Restore write access, then run cqlmatic env discover --execute --state FILE --resume with the same state file.");
+        let in_flight = has_in_flight(&state);
+        state.status = if in_flight {
+            "cleanup-pending"
+        } else {
+            "paused"
+        }
+        .into();
+        if !in_flight {
+            state
+                .session
+                .as_mut()
+                .expect("session checked")
+                .pause_clock(&discovery::timestamp())?;
+        }
+        if let Err(save) = store(&writer, &state) {
+            if !matches!(
+                save.code.as_str(),
+                storage::SNAPSHOT_WRITE | "PACK_DURABILITY"
+            ) {
+                return Err(save);
+            }
+            state = read_state(path).map_err(|_| diagnostic.clone())?;
+        }
+        let status = if has_in_flight(&state) {
+            "cleanup-pending"
+        } else {
+            "paused"
+        };
+        let mut diagnostics = vec![diagnostic];
+        if status == "cleanup-pending" {
+            state.status = status.into();
+            diagnostics.extend(current_output(&state)?.diagnostics);
+        }
+        return Ok(progress(&state, status, vec![], false, diagnostics));
+    }
     if has_in_flight(&state) {
         state.status = "cleanup-pending".into();
         store(&writer, &state)?;

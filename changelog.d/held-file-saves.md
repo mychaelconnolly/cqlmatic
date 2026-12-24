@@ -1,0 +1,2 @@
+- Retry atomic snapshot replacement for a few seconds on Windows when another program briefly holds a checkpoint, pack, receipt or inventory file open.
+- Stop resumable discovery with exit 3 when a checkpoint cannot be saved. Resume from the last saved answers after restoring write access, or resubmit the original result for an outstanding MCP attempt.

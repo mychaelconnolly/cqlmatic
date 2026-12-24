@@ -226,6 +226,11 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
         )
     } else if diagnostic.code == "INVENTORY_BRIEF_DISPATCH" {
         diagnostic.clone()
+    } else if diagnostic.code == storage::SNAPSHOT_WRITE {
+        Diagnostic::error(
+            storage::SNAPSHOT_WRITE,
+            "Could not save the snapshot. Restore write access, read the saved inventory status and retry the unfinished action. Reuse any saved search result.",
+        )
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -2001,6 +2006,7 @@ fn next_probe(
                 outstanding = Some(probe_id);
                 dispatched = true;
             }
+            Err(error) if error.code == storage::SNAPSHOT_WRITE => return Err(error),
             Err(error) => failure = Some(error),
         }
     }
@@ -7640,6 +7646,9 @@ fn apply(
                             reply
                         }
                     })
+                }
+                Err(diagnostic) if diagnostic.code == storage::SNAPSHOT_WRITE => {
+                    Err(discovery_run_diagnostic(run_index, diagnostic))
                 }
                 Err(diagnostic) => {
                     let bound_refusal = mcp::outstanding_probe_id(&relay).is_some_and(|outstanding| {

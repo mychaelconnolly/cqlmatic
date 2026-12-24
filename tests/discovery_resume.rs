@@ -329,6 +329,65 @@ fn native_resume_preserves_origin_and_accepted_captures_without_remote_replay() 
     assert_eq!(backend.starts.len(), 2);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn relay_cli_retries_the_saved_answer_after_a_write_failure() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let run = Run::new(Transport::Mcp, 4);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    let answer = run.directory.join("answer.json");
+    fs::write(&answer, br#"{"result":[{"events":10}]}"#).unwrap();
+    let profile = run.directory.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let submit = || {
+        cli_support::command_in(&profile)
+            .args(["env", "discover", "--mcp", "--state"])
+            .arg(&run.state)
+            .arg("--answer")
+            .arg(format!("{id}={}", answer.display()))
+            .output()
+            .unwrap()
+    };
+    let before = fs::read(&run.state).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(run.directory.join("probe.tmp"), []).is_ok() {
+            fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: this account can write a directory without write permission");
+            return;
+        }
+    }
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&run.state)
+            .unwrap()
+    };
+    let blocked = submit();
+    #[cfg(unix)]
+    fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    drop(held);
+    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(blocked.status.code(), Some(3), "{error}");
+    assert_eq!(error["code"], "SNAPSHOT_WRITE");
+    assert!(error["message"].as_str().unwrap().contains("--answer"));
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+    let retried = submit();
+    assert_eq!(retried.status.code(), Some(3));
+    let output: Value = serde_json::from_slice(&retried.stdout).unwrap();
+    assert_eq!(output["answered"], 1);
+    assert_eq!(output["cost"]["searches"]["used"], 1);
+}
+
 #[test]
 fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
     let _lock = SIGNAL.lock().unwrap();
@@ -1304,7 +1363,7 @@ fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
     let result = mcp::recover_native_cleanup(&run.state, &mut backend);
     fs::remove_dir(&run.state).unwrap();
     fs::rename(run.state.with_extension("saved"), &run.state).unwrap();
-    assert_eq!(result.unwrap_err().code, "LOCAL_IO");
+    assert_eq!(result.unwrap_err().code, "SNAPSHOT_WRITE");
     assert_eq!(fs::read(&run.state).unwrap(), bytes);
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
     assert!(mcp::has_in_flight(&mcp::inspect_state(&run.state).unwrap()));
@@ -1340,7 +1399,7 @@ fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
         fs::remove_dir(&run.state).unwrap();
         fs::rename(run.state.with_extension("saved"), &run.state).unwrap();
     }
-    assert_eq!(result.unwrap_err().code, "LOCAL_IO");
+    assert_eq!(result.unwrap_err().code, "SNAPSHOT_WRITE");
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
     let settled = run.saved();
     assert_eq!(settled["status"], "paused");

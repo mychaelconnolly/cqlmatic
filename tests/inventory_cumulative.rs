@@ -50,6 +50,75 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn inventory_cli_keeps_the_previous_snapshot_when_a_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("snapshot-write");
+    workspace.call(json!({"kind":"set-discovery-mode", "mode":"full"}));
+    let file = workspace.state();
+    let directory = file.parent().unwrap();
+    let before = fs::read(&file).unwrap();
+    let change = json!({"kind":"set-discovery-mode", "mode":"quick"});
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(directory.join("probe.tmp"), []).is_ok() {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this account can write a directory without write permission");
+        return;
+    }
+    let blocked = workspace.send(change.clone());
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(blocked.status.code(), Some(3), "{error}");
+    assert_eq!(error["code"], "SNAPSHOT_WRITE");
+    assert!(error["message"].as_str().unwrap().contains("retry"));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(workspace.send(change).status.success());
+    assert_ne!(fs::read(&file).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn inventory_discovery_resubmits_the_answer_after_a_checkpoint_write_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("relay-save");
+    workspace.confirm_full_selected();
+    let prepared = workspace.call(json!({
+        "kind":"prepare-discovery", "start":day(1), "end":day(2),
+        "max_queries":40, "max_seconds":600,
+    }));
+    let id = &prepared["action"]["relay"]["probes"][0]["probe_id"];
+    let index = &prepared["action"]["run_index"];
+    workspace.call(json!({"kind":"dispatch-discovery", "run_index":index, "probe_id":id}));
+    let state = workspace.state();
+    let saved = read_json(&state);
+    let checkpoint = Path::new(saved["discovery_runs"][0]["state_path"].as_str().unwrap());
+    let directory = checkpoint.parent().unwrap();
+    let answer = workspace.root.join("saved-answer.json");
+    write_json(&answer, &json!({"result":[{"total":10}]}));
+    let submit = json!({"kind":"discovery-step", "run_index":index,
+        "answers":[{"probe_id":id, "result_file":answer}]});
+    let before = fs::read(checkpoint).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(directory.join("probe.tmp"), []).is_ok() {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this account can write a directory without write permission");
+        return;
+    }
+    let blocked = workspace.send(submit.clone());
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(blocked.status.code(), Some(3), "{error}");
+    assert_eq!(error["code"], "SNAPSHOT_WRITE");
+    assert_eq!(fs::read(checkpoint).unwrap(), before);
+    assert_eq!(read_json(&state), saved);
+    let retried = workspace.call(submit);
+    assert_eq!(retried["action"]["relay"]["answered"], 1);
+    assert_eq!(retried["action"]["relay"]["cost"]["searches"]["used"], 1);
+}
+
 struct Workspace {
     root: PathBuf,
     next_run: AtomicU64,

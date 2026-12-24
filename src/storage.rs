@@ -12,6 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 pub fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -49,6 +50,28 @@ pub fn remove_in(directory: &Path, file: &Path) -> std::io::Result<()> {
 
 fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
+}
+
+pub const SNAPSHOT_WRITE: &str = "SNAPSHOT_WRITE";
+
+fn snapshot_write_error(path: &Path, action: &str, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error(SNAPSHOT_WRITE, format!("{action} {path:?}: {error}."))
+}
+
+fn replace_snapshot(
+    windows: bool,
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    for delay in [50, 100, 200, 400, 800, 1000, 1000, 1000] {
+        match rename() {
+            Err(error) if windows && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    rename()
 }
 
 /// An access failure that names the location, so that a sandbox or device policy
@@ -433,19 +456,29 @@ impl Writer {
         opts.mode(0o600);
         let mut file = opts
             .open(&temp)
-            .map_err(|e| io("Cannot create candidate snapshot", e))?;
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot stage snapshot", e))?;
         let result = (|| {
-            file.write_all(bytes)
-                .map_err(|e| io("Cannot write candidate snapshot", e))?;
-            file.sync_all()
-                .map_err(|e| io("Cannot sync candidate snapshot", e))?;
+            file.write_all(bytes).map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot write candidate for snapshot", e)
+            })?;
+            file.sync_all().map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot sync candidate for snapshot", e)
+            })?;
+            drop(file);
             stage("before-rename")?;
             snapshot_fault(&self.path, "before-rename")?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
-            )]
-            fs::rename(&temp, &self.path).map_err(|e| io("Cannot activate snapshot", e))?;
+            replace_snapshot(
+                cfg!(windows),
+                || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
+                    )]
+                    fs::rename(&temp, &self.path)
+                },
+                std::thread::sleep,
+            )
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
             sync_parent(&self.parent).map_err(|e| {
@@ -501,7 +534,8 @@ fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
                 true
             })
         {
-            return Err(io(
+            return Err(snapshot_write_error(
+                _path,
                 "Cannot activate snapshot",
                 std::io::Error::from_raw_os_error(5),
             ));
@@ -719,6 +753,36 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn snapshot_rename_retries_only_windows_sharing_errors_for_a_bounded_time() {
+        for (windows, code, retries) in [(true, 5, 8), (true, 32, 8), (true, 3, 0), (false, 5, 0)] {
+            let mut calls = 0;
+            let mut waits = vec![];
+            let error = replace_snapshot(
+                windows,
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |delay| waits.push(delay),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(calls, retries + 1);
+            assert_eq!(waits.len(), retries);
+            if retries > 0 {
+                assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+                assert!(
+                    (Duration::from_secs(4)..=Duration::from_secs(6))
+                        .contains(&waits.iter().sum::<Duration>())
+                );
+            }
+        }
+        let mut attempts = [Err(std::io::Error::from_raw_os_error(5)), Ok(())].into_iter();
+        replace_snapshot(true, || attempts.next().unwrap(), |_| {}).unwrap();
+        assert_eq!(attempts.len(), 0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn snapshot_replaces_file_after_reader_releases_it() {
@@ -878,6 +942,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(original, fs::read(&path).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         drop(w);
         assert!(Writer::acquire(&path).is_ok());
         fs::remove_dir_all(dir).unwrap();

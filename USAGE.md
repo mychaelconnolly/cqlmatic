@@ -29,7 +29,7 @@ The native framing and exit rules below describe the executable itself. npm can 
 - `generate`, `check`, and `assess` support `--jsonl` on stdin. It implies structured output; no `--json` is needed. Setup, inventory, and status take one request, not JSONL.
 - `--json` is available only where listed below. Catalog, environment inspection/import/discovery/identity/parser commands already emit JSON without it.
 - Generation/checking JSON is an `Analysis`; assessment JSON is an `AssessResult`. Setup, inventory/status, and discovery have different contracts. Human output is for people, not a stable parser interface.
-- Application-level global failures emit a standalone JSON diagnostic on stderr and exit `2`, including with `--json`. Argument-parser failures can be plain text. Read stdout, stderr, and the exit code. A late output failure can occur after useful rows or file writes.
+- Application-level global failures emit a standalone JSON diagnostic on stderr, including with `--json`. They exit `2`. A `SNAPSHOT_WRITE` diagnostic from a saved discovery or inventory command exits `3` so the caller can restore write access and continue. Argument-parser failures can be plain text. Read stdout, stderr, and the exit code. A late output failure can occur after useful rows or file writes.
 
 [Contracts and streaming](docs/CONTRACTS.md#streams-and-errors) explains framing, IDs, blank records, record errors, and partial output.
 
@@ -283,9 +283,9 @@ Without `--id`, offset defaults to `0` (maximum `9999`) and limit to `50` (range
 | `generate`, `check` | Ready, no warning failure | Nonready assessment, including `needs-fix`, or `--fail-on-warning` | Error | — |
 | `assess` | No findings | Advisory/inconclusive | Error | — |
 | `setup` | Tool discovery verified | Setup remains pending | Input/native/storage/global error | — |
-| `status`, `env inventory` | Command succeeded, possibly incomplete | — | Global error | — |
+| `status`, `env inventory` | Command succeeded, possibly incomplete | — | Global error | Inventory snapshot write blocked |
 | `env discover` API | Complete and pack activated | — | Failure, including late activation/report failures | — |
-| `env discover --mcp`, native saved run | Complete activation | — | Failed/error | Needs probes, paused, cancel/cleanup pending or activation blocked |
+| `env discover --mcp`, native saved run | Complete activation | — | Failed/error | Needs probes, paused, cancel/cleanup pending, activation or snapshot write blocked |
 | `env capture --check` | The guard blocked the synthetic search | The guard is missing, printed nothing or an unexpected answer, timed out, or did not block | Input error | — |
 | Other commands | Successful operation | — | Application error | — |
 

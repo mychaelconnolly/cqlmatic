@@ -248,6 +248,8 @@ Save entire unedited MCP results, including envelopes and metadata. Scout import
 
 A `batch` request carries 1 to 32 of the local review and parser actions `review-source`, `bind-parser`, `exclude-parser`, `parser-not-applicable`, `import-parsers` and `reconcile`, with the same fields each takes on its own. It is one command and one writer lock instead of one per action. The items are applied in order and each is checked as it would be on its own, so an item can rely on an earlier one, such as a binding to a parser imported earlier in the same batch. Either every item is saved, in one replacement of the state file, or nothing is. No batch item searches, reads the network or imports a pack. See [the synthetic batch](../examples/inventory/batch.request.json).
 
+On Windows, a reader that blocks file replacement can delay a save for a few seconds. If an inventory command reports `SNAPSHOT_WRITE`, restore write access and read the saved status before retrying the unfinished action. A discovery checkpoint may already have saved its answer before the inventory write was blocked. Reuse the original result file for an outstanding attempt.
+
 The reply is the usual `{schema_version, state, status, action}`. `action` is `{kind: "batch", commit, results}`, and `results` has one `{index, outcome}` per item in request order:
 
 | `commit` | Exit | Meaning | Item outcomes |
