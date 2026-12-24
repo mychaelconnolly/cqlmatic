@@ -472,6 +472,11 @@ impl Writer {
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_FAULT: std::cell::RefCell<Option<(PathBuf, &'static str)>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn inject_snapshot_write_failure(path: &Path, attempts: usize) {
+    SNAPSHOT_WRITE_FAILURE.with(|fault| *fault.borrow_mut() = Some((path.to_path_buf(), attempts)));
 }
 #[cfg(test)]
 pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
@@ -480,6 +485,27 @@ pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
 fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
     #[cfg(test)]
     {
+        if _stage == "before-rename"
+            && SNAPSHOT_WRITE_FAILURE.with(|fault| {
+                let mut fault = fault.borrow_mut();
+                let Some((path, attempts)) = fault.as_mut() else {
+                    return false;
+                };
+                if path != _path {
+                    return false;
+                }
+                *attempts -= 1;
+                if *attempts == 0 {
+                    fault.take();
+                }
+                true
+            })
+        {
+            return Err(io(
+                "Cannot activate snapshot",
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
         let triggered = SNAPSHOT_FAULT.with(|fault| {
             let mut fault = fault.borrow_mut();
             if fault
@@ -689,6 +715,32 @@ mod tests {
             "LOCAL_SIZE"
         );
         assert_eq!(read_bytes(&path, 3).unwrap(), b"{}\n");
+        drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_replaces_file_after_reader_releases_it() {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        let directory = temp();
+        let path = directory.join("snapshot");
+        let writer = Writer::acquire(&path).unwrap();
+        writer.commit_bytes(b"old", 4096).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            drop(held);
+        });
+        let result = writer.commit_bytes(b"new", 4096);
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(read_bytes(&path, 4096).unwrap(), b"new\n");
         drop(writer);
         fs::remove_dir_all(directory).unwrap();
     }

@@ -3099,6 +3099,145 @@ mod recovery_tests {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
+
+    struct SaveFaultBackend<'a> {
+        state: &'a Path,
+        starts: Vec<String>,
+        stopped: Vec<String>,
+        fault_at: &'static str,
+        failed_saves: usize,
+    }
+
+    impl SearchBackend for SaveFaultBackend<'_> {
+        fn start(
+            &mut self,
+            _: &str,
+            query: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            assert_eq!(self.starts.len(), self.stopped.len());
+            self.starts.push(query.into());
+            if self.starts.len() == 2 && self.fault_at == "start" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(format!("synthetic-job-{}", self.starts.len()))
+        }
+
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
+        }
+
+        fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+            self.stopped.push(job.into());
+            if job == "synthetic-job-2" && self.fault_at == "stop" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(())
+        }
+
+        fn observed_at(&self, job: &str) -> Option<String> {
+            if job == "synthetic-job-2" && self.fault_at == "capture" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn native_snapshot_write_failure_keeps_saved_answers_resumable() {
+        for (fault_at, failed_saves, answered, repeat_second) in [
+            ("capture", 1, 2, false),
+            ("capture", 2, 1, true),
+            ("stop", 1, 2, false),
+            ("start", 1, 1, true),
+        ] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at,
+                failed_saves,
+            };
+            let output = run_native(&run.state, &mut backend).unwrap();
+            eprintln!(
+                "{fault_at}/{failed_saves}: exit {} {}",
+                output.exit_code(),
+                json!(output)
+            );
+            assert_eq!(output.exit_code(), 3);
+            assert_eq!(output.status, "paused");
+            assert_eq!(output.answered, answered);
+            assert!(output.diagnostics[0].message.contains("snapshot"));
+            assert!(output.diagnostics[0].message.contains("--resume"));
+            let saved = inspect_state(&run.state).unwrap();
+            assert_ne!(saved.status, "failed");
+            assert!(!has_in_flight(&saved));
+            assert_eq!(backend.stopped, ["synthetic-job-1", "synthetic-job-2"]);
+            resume(&run.state).unwrap();
+            let output = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(output.status, "complete");
+            assert_eq!(output.answered, 3);
+            assert_eq!(backend.starts.len(), if repeat_second { 4 } else { 3 });
+            assert!(
+                backend.starts[1..]
+                    .iter()
+                    .all(|query| query != &backend.starts[0])
+            );
+            if repeat_second {
+                assert_eq!(backend.starts[1], backend.starts[2]);
+            }
+        }
+    }
+
+    fn snapshot_test_request() -> DiscoverRequest {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "sources": [{"repo": "example_a"}, {"repo": "example_b"}, {"repo": "example_c"}],
+            "depth": "sources-only",
+            "max_queries": 6,
+            "max_seconds": 120
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn relay_snapshot_write_failure_allows_resubmitting_the_same_answer() {
+        let run = empty_run();
+        let initial = init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Mcp,
+        )
+        .unwrap();
+        let id = initial.probes[0]["probe_id"].as_str().unwrap();
+        let result_file = run.directory.join("answer.json");
+        fs::write(&result_file, br#"{"result":[{"events":10}]}"#).unwrap();
+        let answer = [(id.into(), result_file)];
+        dispatch(&run.state, id).unwrap();
+        let before = fs::read(&run.state).unwrap();
+        storage::inject_snapshot_write_failure(&run.state, 1);
+        let diagnostic = step(&run.state, &answer).unwrap_err();
+        assert_eq!(diagnostic.code, "SNAPSHOT_WRITE");
+        assert_eq!(fs::read(&run.state).unwrap(), before);
+        assert!(dispatch(&run.state, initial.probes[1]["probe_id"].as_str().unwrap()).is_err());
+        assert_eq!(step(&run.state, &answer).unwrap().answered, 1);
+    }
     fn fixture(probe: &Value) -> &'static str {
         match (probe["kind"].as_str().unwrap(), probe["field"].as_str()) {
             ("volume", _) => include_str!("../examples/mcp/count.json"),
