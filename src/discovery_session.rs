@@ -2322,7 +2322,6 @@ struct NativeBackend<'a, B> {
     replay: Option<String>,
     reserved_attempt: Option<usize>,
     answer_received_at: Option<String>,
-    observed_at: Option<String>,
     transient_failure: bool,
     write_failure: Option<Diagnostic>,
     unsaved_start: Option<(usize, Instant)>,
@@ -2687,7 +2686,6 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         let id = discovery::probe_id_for(view, query, start, end);
         self.reserved_attempt = None;
         self.answer_received_at = None;
-        self.observed_at = None;
         self.transient_failure = false;
         if let Some(capture) = self
             .state
@@ -2863,7 +2861,6 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         if attempt.job_id.as_deref() != Some(job) || self.state.request.repository() != view {
             return Err(tampered());
         }
-        self.observed_at = self.backend.observed_at(job);
         let now = discovery::timestamp();
         let received =
             if environment::parse_time(&now)? < environment::parse_time(&attempt.dispatched_at)? {
@@ -2897,13 +2894,25 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             ))
         }
     }
-    fn observed_at(&self, _: &str) -> Option<String> {
+    fn observed_at(&self, job: &str) -> Option<String> {
         let session = self.state.session.as_ref()?;
         self.replay
             .as_ref()
             .and_then(|id| session.captures.get(id))
             .map(|c| c.retrieved_at.clone())
-            .or_else(|| self.observed_at.clone())
+            .or_else(|| {
+                self.backend.observed_at(job).filter(|observed| {
+                    self.answer_received_at.as_deref().is_none_or(|received| {
+                        match (
+                            environment::parse_time(observed),
+                            environment::parse_time(received),
+                        ) {
+                            (Ok(observed), Ok(received)) => observed <= received,
+                            _ => true,
+                        }
+                    })
+                })
+            })
             .or_else(|| self.answer_received_at.clone())
     }
     fn checkpoint(
@@ -3233,7 +3242,6 @@ fn run_native_step(
             replay: None,
             reserved_attempt: None,
             answer_received_at: None,
-            observed_at: None,
             transient_failure: false,
             write_failure: None,
             unsaved_start: None,
