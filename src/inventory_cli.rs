@@ -4340,9 +4340,12 @@ fn prune_projection(action: &Value) -> Value {
 }
 
 fn inventory_writer(path: &Path) -> Result<storage::Writer, Diagnostic> {
+    default_inventory::refuse_new_start(path)?;
     protect_state(path)?;
     let writer = storage::Writer::acquire(path)?;
     protect_state(path)?;
+    // Its lock file now tells whether another spelling of the path means the same file.
+    default_inventory::refuse_new_start(path)?;
     Ok(writer)
 }
 

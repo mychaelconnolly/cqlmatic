@@ -159,12 +159,24 @@ pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
     // Also when a command names the chosen file itself: installed hooks would use a new inventory
     // there at once, with an empty map or for another tenant.
     if let Some(location) = &selected.replaces
-        && std::fs::symlink_metadata(&selected.path)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && is_gone(&selected.path)
     {
         return Err(selected.missing(location));
     }
     Ok(selected)
+}
+
+fn is_gone(state: &Path) -> bool {
+    std::fs::symlink_metadata(state).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Refuses a write that would start the chosen inventory again, also when its file went away after
+/// the command looked it up.
+pub(super) fn refuse_new_start(state: &Path) -> Result<(), Diagnostic> {
+    if is_gone(state) {
+        follow(state.to_owned())?;
+    }
+    Ok(())
 }
 
 /// The default location, when `state` is the inventory chosen in its place.
