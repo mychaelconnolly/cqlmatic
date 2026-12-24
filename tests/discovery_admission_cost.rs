@@ -1567,6 +1567,36 @@ fn relay(dir: &Temp, name: &str, r: &DiscoverRequest, world: &World) -> mcp::Ste
     }
     step
 }
+/// One source can be finished while another still needs searches. A warning about the finished
+/// one must not end the run.
+#[test]
+fn a_warning_does_not_end_a_run_that_needs_more_searches() {
+    let ready = Source::live(&["host"]).w(&[("host", 100)]);
+    let mut wide = ready.clone();
+    wide.sample = (0..4001).map(|n| format!("f{n:04}")).collect();
+    let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
+    for (code, extra, first) in [
+        (
+            "DISCOVERY_LISTING_UNKNOWN",
+            json!({"partial_listing":true,"population_fields":[targeted("one"),targeted("two")]}),
+            &ready,
+        ),
+        (
+            "DISCOVERY_PARTIAL_LISTING",
+            json!({"partial_listing":true,"max_population_fields_per_source":20}),
+            &wide,
+        ),
+    ] {
+        let r = short(request(&["one", "two"], extra));
+        let world = World::of(&[("one", first.clone()), ("two", ready.clone())]);
+        let dir = Temp::new();
+        let step = relay(&dir, "run", &r, &world);
+        assert_eq!(step.status, "complete", "{code}: {:?}", step.diagnostics);
+        assert!(step.diagnostics.iter().any(|d| d.code == code), "{code}");
+        let pack = storage::read_pack(&dir.path("pack.json")).unwrap();
+        assert_eq!(pack.data.sources.len(), 2, "{code}");
+    }
+}
 /// The later count decides whether the field was seen. A value the other run found stays.
 #[test]
 fn two_runs_leave_the_same_field_and_values_in_either_order() {

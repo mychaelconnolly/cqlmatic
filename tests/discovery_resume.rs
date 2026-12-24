@@ -2747,6 +2747,48 @@ fn full_native_fixture(select_fields: bool) -> (Run, Fake) {
 }
 
 #[test]
+fn a_failed_native_run_reports_its_error_and_not_an_earlier_warning() {
+    let _lock = SIGNAL.lock().unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
+    let request: DiscoverRequest = serde_json::from_value(json!({
+        "schema_version":1,
+        "environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic_view"},
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:10:00Z",
+        "sources":[{"repo":"one"},{"repo":"two"}],"max_queries":40,"max_seconds":120,
+        "partial_listing":true,"population_fields":[targeted("one"),targeted("two")]
+    }))
+    .unwrap();
+    // The first source completes with a warning. The second one's count has another shape.
+    let mut answers = std::collections::BTreeMap::new();
+    while let Some(probe) = discovery::frontier(&request, &answers)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.kind == "volume-dataset" || p.source.repo.as_deref() == Some("one"))
+    {
+        let mut row = json!({"total":"10"});
+        for (index, field) in probe.fields.iter().enumerate() {
+            row[format!("c{index}")] = json!(if field == "host" { "10" } else { "0" });
+        }
+        answers.insert(
+            discovery::probe_id(&request.environment.view, &probe),
+            if probe.kind == "value-sample" {
+                vec![]
+            } else {
+                vec![row]
+            },
+        );
+    }
+    let run = Run::with_request(Transport::Native, request);
+    let mut backend = Fake::for_run(&run);
+    backend.answers = answers;
+    backend.current_retrieval_time = true;
+    let output = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(output.status, "failed");
+    assert_eq!(output.diagnostics[0].code, "DISCOVERY_EVIDENCE");
+}
+
+#[test]
 fn native_inventory_adoption_is_offline_idempotent_and_survives_moved_outputs() {
     let _lock = SIGNAL.lock().unwrap();
     network::CANCELLED.store(false, Ordering::Relaxed);
