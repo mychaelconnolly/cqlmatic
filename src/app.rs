@@ -4092,7 +4092,7 @@ fn ground(
     let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
     let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
     let mut tag_form_groups = BTreeMap::<TagFormSources<'_>, BTreeSet<String>>::new();
-    let mut parser_fields = BTreeMap::<bool, BTreeSet<String>>::new();
+    let mut parser_fields = BTreeMap::<(bool, Option<TagFormEvidence>), BTreeSet<String>>::new();
     let mut incomplete_fields = BTreeMap::<(String, IncompleteKind), AdviceGroup<'_>>::new();
     let mut measured_absent = BTreeMap::<AbsentKey, AdviceGroup<'_>>::new();
     let mut case_mismatches = BTreeSet::new();
@@ -4342,10 +4342,11 @@ fn ground(
                 .collect::<Vec<_>>();
 
             // A declaration can explain an otherwise unlisted input only at the
-            // exact bound source. Explicit absence and strict checks take priority.
+            // exact bound source. Explicit absence, an observed other form and
+            // strict checks take priority.
             if lenient
                 && let [(source, Some(MapField::Unlisted) | None, other_form)] = coverage.as_slice()
-                && other_form.is_none()
+                && *other_form != Some(TagFormEvidence::Observed)
                 && r.is_direct_deployment_input()
                 && !r.in_selector.get()
                 && !r.uncertain_source
@@ -4366,7 +4367,7 @@ fn ground(
                 )
             {
                 parser_fields
-                    .entry(reviewed)
+                    .entry((reviewed, *other_form))
                     .or_default()
                     .insert(r.field.clone());
                 let basis = if reviewed {
@@ -4808,7 +4809,7 @@ fn ground(
         unmapped.push(diagnostic);
     }
     let names = |fields: &BTreeSet<String>| fields.iter().cloned().collect::<Vec<_>>().join(", ");
-    for (reviewed, fields) in parser_fields {
+    for ((reviewed, other_form), fields) in parser_fields {
         let (code, description) = if reviewed {
             ("CQL_PARSER_DECLARATION", "The reviewed parser declares")
         } else {
@@ -4817,12 +4818,23 @@ fn ground(
                 "The bound parser still needs review and declares",
             )
         };
+        let confirm = match other_form {
+            None => ". Confirm population with a targeted measurement.".into(),
+            Some(basis) => {
+                let others = fields
+                    .iter()
+                    .map(|field| format!("`{}`", other_form_name(field).1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    ", but the map lists {others} as {}. Confirm with a targeted measurement of both forms.",
+                    basis.label()
+                )
+            }
+        };
         unmapped.push(Diagnostic::warning(
             code,
-            format!(
-                "{description} {}. Confirm population with a targeted measurement.",
-                names(&fields)
-            ),
+            format!("{description} {}{confirm}", names(&fields)),
         ));
     }
     for (sources, fields) in unmapped_fields {
@@ -5234,6 +5246,17 @@ enum TagFormEvidence {
     Observed,
 }
 
+impl TagFormEvidence {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Documented => "documented",
+            Self::Declared => "declared",
+            Self::Historical => "historically recorded",
+        }
+    }
+}
+
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct TagFormSources<'a> {
     listed: BTreeMap<TagFormEvidence, BTreeSet<&'a str>>,
@@ -5268,6 +5291,15 @@ fn other_form_evidence(
         .max()
 }
 
+/// What the other form of a field is called, and its name.
+fn other_form_name(field: &str) -> (&'static str, String) {
+    if let Some(plain) = field.strip_prefix('#') {
+        ("plain field form", plain.to_owned())
+    } else {
+        ("tag form", format!("#{field}"))
+    }
+}
+
 fn tag_form_advice(
     fields: &BTreeSet<String>,
     sources: &TagFormSources<'_>,
@@ -5277,11 +5309,7 @@ fn tag_form_advice(
     let forms = fields
         .iter()
         .map(|field| {
-            let (form, other_name) = if let Some(plain) = field.strip_prefix('#') {
-                ("plain field form", plain.to_owned())
-            } else {
-                ("tag form", format!("#{field}"))
-            };
+            let (form, other_name) = other_form_name(field);
             (field, form, other_name)
         })
         .collect::<Vec<_>>();
@@ -5305,15 +5333,7 @@ fn tag_form_advice(
         .listed
         .iter()
         .rev()
-        .map(|(evidence, ids)| {
-            let basis = match evidence {
-                TagFormEvidence::Observed => "observed",
-                TagFormEvidence::Documented => "documented",
-                TagFormEvidence::Declared => "declared",
-                TagFormEvidence::Historical => "historically recorded",
-            };
-            format!("{basis} for {}", source_labels(ids))
-        })
+        .map(|(evidence, ids)| format!("{} for {}", evidence.label(), source_labels(ids)))
         .collect::<Vec<_>>()
         .join("; ");
     let mut message =
