@@ -432,6 +432,7 @@ fn attach_synthetic_native_run(
         run_id,
         after_relay: 0,
         sources,
+        volumes: Default::default(),
         binding_sha256,
     });
 }

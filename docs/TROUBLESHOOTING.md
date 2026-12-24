@@ -125,7 +125,9 @@ See [setup](SETUP.md) and its [synthetic requests](../examples/setup/README.md).
 
 **A copied inventory reports `DISCOVERY_INVENTORY_OWNER`.** Return to the inventory that created the checkpoint to settle or resume the run. For independent experiments, start a new inventory and import a copy of the pack. Keep the original checkpoint and any unfinished searches intact.
 
-**A native run finished without a new pack.** Read `active_pack_updated` and `completion_outcome` from `env discover --execute --state FILE --cleanup-status`. The legacy `activated` checkpoint status also describes a completed scout or an all-skipped census. Submit a scout checkpoint with `import-native-scout`. Review skipped source restrictions before repeating a census.
+**A native run finished without a new pack.** Read `active_pack_updated` and `completion_outcome` from `env discover --execute --state FILE --cleanup-status`. The legacy `activated` checkpoint status also describes a completed scout or an all-skipped census. Submit a scout checkpoint with `import-native-scout`. Review skipped source restrictions before repeating a census. If the run reports that every selected source had zero events, pass its checkpoint to `import-quiet-run`.
+
+**One quiet source keeps the map from being complete.** Record a zero for it, then use `confirm-quiet-source` with the user's reason. Status then reports the map as complete except that source. See [known quiet sources](INVENTORY.md#record-a-known-quiet-source).
 
 Inventory actions can persist partial evidence and still exit `0`. Read the action's `failure`/status and the returned checklist. A `reconcile` command does not waive unmet prerequisites.
 
@@ -139,7 +141,7 @@ Inventory actions can persist partial evidence and still exit `0`. Read the acti
 | `PACK_SELECTOR_INVALID` | A selector is blank or has a control character. Correct it or leave the dimension out. No census or approval accepts it. |
 | No source IDs to confirm | Choose **Prepare first search**, run it once through your authorized host, then **Import search results** with the complete saved answer. Use **Choose sources** next. For a missing source, use **Add a source** under **More options → Sources**. |
 | Discovery budget too small | Inspect the full diagnostic for the minimum. Request approval for the revised allowance or choose fewer sources or fields. A minimum does not guarantee a complete map. |
-| `full_map_complete:false` | Inspect target scope, scouting, catalog completeness/classification, source review/parser review/measurement and current reconciliation. Selected-source coverage does not produce full-map completion. |
+| `full_map_complete:false` | Inspect target scope, scouting, catalog completeness/classification, source review/parser review/measurement and current reconciliation. Selected-source coverage does not produce full-map completion. When only `complete_except_known_quiet` is true, everything is done except the sources recorded as known quiet. |
 | `covered_queries_usable:true` | Not a query-specific attestation; currently returned even on a blank canvas. Select the active pack and assess the actual query. |
 | Scout target differs from the saved view | Full-mode scouting is fixed to `search-all`; Quick uses the explicitly selected view. Relay only when explicitly authorized for that target/window; otherwise leave scouting pending and use lower-level selected-source discovery on the authorized view. Do not rewrite emitted arguments. |
 | Empty or cap-sized scout imported as `done` | Scout import rejects reported errors/incomplete flags but has no empty-result or 10,000-row guard. Run a positive control for an empty census (drop the selective filter or field and confirm a non-zero count), and inspect caps independently; `done` means saved capture, not completeness. |

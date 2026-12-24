@@ -844,6 +844,19 @@ fn deployment_provenance(value: &Value) -> bool {
     )
 }
 
+/// A proof that can show what a deployment held, however it was acquired.
+pub(crate) fn qualified_deployment(value: &Value) -> bool {
+    deployment_provenance(value)
+        && matches!(
+            value["coverage_status"].as_str(),
+            Some("complete" | "observed-only" | "reconciled")
+        )
+}
+
+pub(crate) fn deployment_with(value: &Value, coverage_status: &str) -> bool {
+    deployment_provenance(value) && value["coverage_status"] == coverage_status
+}
+
 fn linked_stale_in<'a>(provenance: impl IntoIterator<Item = &'a Value>, ids: &[String]) -> bool {
     provenance.into_iter().any(|value| {
         deployment_provenance(value)
@@ -1277,14 +1290,14 @@ fn field_measurement_in<'a>(
 
 /// A pack with its sources and proofs by ID. A loop over the fields of a large map would otherwise
 /// search all of them again for each field.
-struct PackIndex<'a> {
+pub(crate) struct PackIndex<'a> {
     pack: &'a Pack,
     sources: BTreeMap<&'a str, usize>,
     proofs: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> PackIndex<'a> {
-    fn new(pack: &'a Pack) -> Self {
+    pub(crate) fn new(pack: &'a Pack) -> Self {
         Self {
             pack,
             sources: record_indices(&pack.data.sources),
@@ -1298,7 +1311,7 @@ impl<'a> PackIndex<'a> {
     }
 
     /// The proofs that a record names.
-    fn linked(&self, ids: &[String]) -> impl Iterator<Item = &'a Value> + Clone {
+    pub(crate) fn linked(&self, ids: &[String]) -> impl Iterator<Item = &'a Value> + Clone {
         ids.iter().filter_map(|id| self.proof(id))
     }
 

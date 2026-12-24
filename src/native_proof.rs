@@ -1,6 +1,9 @@
 //! Offline verification of completed API-owned discovery evidence.
 use super::*;
 
+/// What to do with a native run that ended because every selected source had zero events.
+pub(super) const ALL_QUIET_IMPORT: &str = "Every selected source had zero events in the window, so there is no pack to import. The zeros are evidence. Use import-quiet-run with this checkpoint as proof_file to record them in the inventory.";
+
 /// A self-contained receipt for a single native execution. Its captures are observations,
 /// while the output pack may also contain evidence inherited from the starting pack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +345,69 @@ struct Verified {
     run_id: String,
 }
 
+/// Verify a native checkpoint that ended because every selected source had zero events. It has no
+/// pack, so its answers are the whole result.
+pub fn verify_native_quiet_run(
+    bytes: &[u8],
+) -> Result<(DiscoverRequest, DiscoverReport, String), Diagnostic> {
+    let refuse = |message: &str| Err(Diagnostic::error("DISCOVERY_EVIDENCE", message));
+    let header =
+        parse_unique_json(bytes, "Invalid native discovery proof.").map_err(|_| tampered())?;
+    if header.get("format").and_then(Value::as_str) != Some("cqlmatic-mcp-state") {
+        return refuse(
+            "This file is not a discovery checkpoint. Use the file that env discover --execute --state FILE saved. A run without --state cannot be imported this way.",
+        );
+    }
+    drop(header);
+    let mut state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), false)?;
+    if state.activation.is_some() {
+        return refuse(
+            "This run measured events and has a pack. Use import-pack with mode update, pack_file and native_proof_file. That also records its quiet sources.",
+        );
+    }
+    let quiet_failure = |d: &Diagnostic| {
+        d.code == "DISCOVERY_EVIDENCE" && d.message == discovery::ALL_QUIET_SOURCES
+    };
+    if state.status != "failed"
+        || !state.failure.as_ref().is_some_and(quiet_failure)
+        || state
+            .session
+            .as_ref()
+            .is_none_or(|session| session.transport != Transport::Native)
+    {
+        return refuse(
+            "This is not a finished native run in which every selected source had zero events, so it proves no quiet source. Use the checkpoint of such a run.",
+        );
+    }
+    if !native_checkpoint_algorithm(&state.discovery_algorithm) {
+        return refuse(
+            "This run was made by release 0.1.15 or older, and the inventory cannot import it. Run the same sources again with this release, then use import-quiet-run with the new checkpoint.",
+        );
+    }
+    let (_, replay) = session::replay_native_offline(&state);
+    if !replay.diagnostics.last().is_some_and(quiet_failure) {
+        return Err(tampered());
+    }
+    // A run that ends in a failure leaves its last active period open.
+    let finished = replay
+        .captures
+        .last()
+        .ok_or_else(tampered)?
+        .retrieved_at
+        .clone();
+    state
+        .session
+        .as_mut()
+        .ok_or_else(tampered)?
+        .pause_clock(&finished)?;
+    session::validate_native_completion(&state, &replay).map_err(|_| tampered())?;
+    for capture in &replay.captures {
+        complete_capture(capture)?;
+    }
+    let run_id = run_id(&state);
+    Ok((state.request, replay, run_id))
+}
+
 /// Return the identity only after validating the complete immutable proof.
 pub fn native_proof_run_id(bytes: &[u8]) -> Result<String, Diagnostic> {
     Ok(verify(bytes)?.run_id)
@@ -549,7 +615,8 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     })
 }
 
-fn native_checkpoint_algorithm(algorithm: &str) -> bool {
+/// Whether the inventory can import native evidence of this discovery plan.
+pub(super) fn native_checkpoint_algorithm(algorithm: &str) -> bool {
     matches!(
         algorithm,
         DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
@@ -557,7 +624,14 @@ fn native_checkpoint_algorithm(algorithm: &str) -> bool {
 }
 
 fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
-    let state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), true)?;
+    let state =
+        inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), true).map_err(|error| {
+            if verify_native_quiet_run(bytes).is_ok() {
+                Diagnostic::error("DISCOVERY_EVIDENCE", ALL_QUIET_IMPORT)
+            } else {
+                error
+            }
+        })?;
     if state.status != "activated"
         || !native_checkpoint_algorithm(&state.discovery_algorithm)
         || state
