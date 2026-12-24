@@ -27,7 +27,7 @@ The native framing and exit rules below describe the executable itself. npm can 
 - JSON and CQL inputs are UTF-8. Supply exactly one input mode for `generate`, `check`, or `assess`.
 - `-` means stdin for JSON request files, generation plan/params files, raw check input (`check -` or `--file -`), and assessment query/result files. Environment JSON options `--environment` and discovery `--request` also use this convention. State, pack, credentials, import source/output, and MCP answer paths are filesystem paths. Do not select stdin for two file arguments in one invocation.
 - `generate`, `check`, and `assess` support `--jsonl` on stdin. It implies structured output; no `--json` is needed. Setup, inventory, and status take one request, not JSONL.
-- `--json` is available only where listed below. Catalog, environment inspection/import/discovery/identity/parser commands already emit JSON without it.
+- Every command that can print JSON accepts `--json`. The catalog and the environment inspection/import/discovery/identity/parser commands always print JSON, and the flag changes nothing there. `skill install` and `env pass-through` have no JSON output and refuse it.
 - Generation/checking JSON is an `Analysis`; assessment JSON is an `AssessResult`. Setup, inventory/status, and discovery have different contracts. Human output is for people, not a stable parser interface.
 - Application-level global failures emit a standalone JSON diagnostic on stderr and exit `2`, including with `--json`. Argument-parser failures can be plain text. Read stdout, stderr, and the exit code. A late output failure can occur after useful rows or file writes.
 

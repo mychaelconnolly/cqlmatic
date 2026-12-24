@@ -216,6 +216,12 @@ struct AssessArgs {
     )]
     result: Option<PathBuf>,
 }
+/// `--json` for a command whose output is always JSON, so nothing reads it.
+#[derive(Args, Default)]
+struct AlwaysJson {
+    #[arg(long = "json", help = "Changes nothing: the output is always JSON")]
+    _json: bool,
+}
 #[derive(Args)]
 struct CatalogArgs {
     #[arg(default_value = "", help = "Record ID or search text")]
@@ -239,6 +245,8 @@ struct CatalogArgs {
     full: bool,
     #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u32).range(1..=250))]
     limit: u32,
+    #[command(flatten)]
+    _json: AlwaysJson,
 }
 #[derive(Subcommand)]
 enum EnvCommand {
@@ -256,6 +264,8 @@ enum EnvCommand {
         view: String,
         #[arg(long)]
         credentials_file: Option<PathBuf>,
+        #[command(flatten)]
+        _json: AlwaysJson,
     },
     /// Read a snapshot, never credentials or the network.
     #[command(
@@ -311,6 +321,8 @@ enum EnvCommand {
             help = "Continuation token from the previous filtered page, binding the same snapshot digest and filters"
         )]
         continuation: Option<String>,
+        #[command(flatten)]
+        _json: AlwaysJson,
     },
     /// Validate and import native JSON or pinned legacy JSONL; source files are untouched.
     Import {
@@ -339,6 +351,8 @@ enum EnvCommand {
             help = "Explicitly replace an existing output snapshot"
         )]
         replace: bool,
+        #[command(flatten)]
+        _json: AlwaysJson,
     },
     /// Print a plan, run API searches with --execute, or relay MCP probes with --mcp (exit 3 while pending).
     Discover {
@@ -421,6 +435,8 @@ enum EnvCommand {
             help = "New protected local receipt path, required with --execute"
         )]
         receipt: Option<PathBuf>,
+        #[command(flatten)]
+        _json: AlwaysJson,
     },
     /// Read parser metadata using the explicit environment; additional parser-read scope may be needed.
     Parsers {
@@ -436,6 +452,8 @@ enum EnvCommand {
         offset: u32,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        #[command(flatten)]
+        _json: AlwaysJson,
     },
 }
 
@@ -1939,6 +1957,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             cloud,
             view,
             credentials_file,
+            _json: _,
         } => {
             let identity =
                 network::Credentials::identity(credentials_file.as_deref(), cloud, view)?;
@@ -1955,6 +1974,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             limit,
             offset,
             continuation,
+            _json: _,
         } => {
             inspect_paging::validate_flags(&inspect_paging::InspectPagingFlags {
                 summary,
@@ -2144,6 +2164,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             unknown_property,
             environment,
             replace,
+            _json: _,
         } => {
             let (explicit, identity_error): (Option<EnvironmentId>, _) =
                 match environment.as_deref().map(json_file).transpose() {
@@ -2296,6 +2317,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             pack,
             credentials_file,
             receipt,
+            _json: _,
         } => {
             let admit = |request: &discovery::DiscoverRequest| {
                 let active = inventory_state
@@ -2649,6 +2671,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             template,
             offset,
             limit,
+            _json: _,
         } => {
             let e: EnvironmentId = json_file(&environment)?;
             let credentials = network::Credentials::load(credentials_file.as_deref(), &e)?;
@@ -3125,6 +3148,7 @@ mod tests {
             pack: Some(pack.clone()),
             credentials_file: None,
             receipt: Some(receipt.clone()),
+            _json: AlwaysJson::default(),
         })
         .unwrap();
         assert_eq!(first, 3);
@@ -3150,6 +3174,7 @@ mod tests {
             pack: None,
             credentials_file: None,
             receipt: None,
+            _json: AlwaysJson::default(),
         })
         .unwrap();
         assert_eq!(pending, 3);

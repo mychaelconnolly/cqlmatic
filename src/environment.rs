@@ -1878,6 +1878,12 @@ fn record_indices(records: &[Value]) -> BTreeMap<&str, usize> {
         .collect()
 }
 
+fn import_id(collection: &str, prefix: &str, record: &Value, counter: u64) -> String {
+    let bytes = serde_json::to_vec(&(collection, id(record), record, counter))
+        .expect("validated JSON records are serializable");
+    format!("{prefix}:import:{}", &sha256_hex(&bytes)[..16])
+}
+
 fn imported_id(
     collection: &str,
     prefix: &str,
@@ -1887,10 +1893,7 @@ fn imported_id(
     identical: impl Fn(&str) -> bool,
 ) -> String {
     for counter in 0u64.. {
-        let bytes = serde_json::to_vec(&(collection, id(record), record, counter))
-            .expect("validated JSON records are serializable");
-        let hash = sha256_hex(&bytes);
-        let id = format!("{prefix}:import:{}", &hash[..16]);
+        let id = import_id(collection, prefix, record, counter);
         if used.insert(id.clone()) || identical(&id) {
             *count += 1;
             return id;
@@ -1992,11 +1995,22 @@ fn import_ids<'a>(old: &'a PackData, fresh: &'a PackData) -> Result<ImportIds<'a
                 .filter(|v| v["selectors"] == record["selectors"] && v["kind"] == record["kind"])
                 .map(id),
         };
+        let prefix = original
+            .splitn(3, ':')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(":");
         if let Some(prior) = same_id {
             let conflict = if key.is_none() && scoped(prior) {
                 Some(id(prior))
             } else {
-                matched.filter(|target| scoped(record) && !scoped(prior) && *target != original)
+                // The copy that an earlier import made of this same record is not ambiguous.
+                matched.filter(|target| {
+                    scoped(record)
+                        && !scoped(prior)
+                        && *target != original
+                        && *target != import_id("sources", &prefix, record, 0)
+                })
             };
             if let Some(target) = conflict {
                 return Err(invalid(&format!(
@@ -2007,11 +2021,6 @@ fn import_ids<'a>(old: &'a PackData, fresh: &'a PackData) -> Result<ImportIds<'a
         let target = if let Some(target) = matched {
             target.to_owned()
         } else if retained_ids.contains(original) {
-            let prefix = original
-                .splitn(3, ':')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(":");
             imported_id(
                 "sources",
                 &prefix,

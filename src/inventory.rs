@@ -1548,8 +1548,20 @@ pub struct ScoutSummary {
     pub native_provenance: Option<NativeScoutProvenance>,
 }
 
+/// The commands add these sections to a full status after serializing it.
+#[cfg(test)]
+fn command_sections(schema: &mut schemars::Schema) {
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    properties.unwrap().extend([
+        ("capture".into(), json!({"type":"object",
+            "description":"What the capture hook recorded for this inventory. Action replies leave it out."})),
+        ("guard_health".into(), json!({"type":"object",
+            "description":"Added by `status --guard-events FILE`."})),
+    ]);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(transform = command_sections))]
 #[serde(deny_unknown_fields)]
 pub struct InventoryStatus {
     pub schema_version: u32,
@@ -7578,9 +7590,9 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 if optional_map { "Full-environment map: " } else { "" }
             )
         } else if optional_map {
-            "Full-environment map: Import any saved response with import-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization and a finite host budget.".into()
+            "Full-environment map: Import any saved response with import-scout, or a completed native scout with import-native-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization and a finite host budget.".into()
         } else {
-            "Import any saved response with import-scout first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
+            "Import any saved response with import-scout, or a completed native scout with import-native-scout, first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
         });
     }
     if steps.is_empty() && state.target.is_none() {
@@ -7589,7 +7601,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         } else if quick {
             "Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu) for that view, then import-scout before confirm-target. Relay only with explicit authorization."
         } else {
-            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget before prepare-scout (scout in the menu)."
+            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu), then import-scout before confirm-target. With API credentials, use prepare-native-scout and import-native-scout instead."
         }.into());
     }
     let blocked = !steps.is_empty();
