@@ -1310,14 +1310,25 @@ fn digest(request: &DiscoverRequest) -> String {
 fn state_bytes(state: &State) -> Result<Vec<u8>, Diagnostic> {
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|_| Diagnostic::error("LOCAL_SERIALIZATION", "Cannot serialize MCP state."))?;
-    let limit = state_byte_limit();
-    if bytes.len() as u64 + 1 > limit {
-        return Err(Diagnostic::error(
-            "LOCAL_SIZE",
-            "MCP state exceeds its byte budget.",
-        ));
+    if bytes.len() as u64 + 1 > state_byte_limit() {
+        return Err(too_large(None));
     }
     Ok(bytes)
+}
+const RUN_SIZE: &str = "DISCOVERY_RUN_SIZE";
+
+/// The run will not fit in its checkpoint, which holds every answer, the whole map and a receipt.
+fn too_large(sources: Option<usize>) -> Diagnostic {
+    if sources == Some(1) {
+        return Diagnostic::error(
+            "DISCOVERY_MAP_FULL",
+            "The map has no room for this source: the run would take more than 64 MiB to save with the map it adds to. Map the source in a separate inventory or pack.",
+        );
+    }
+    Diagnostic::error(
+        RUN_SIZE,
+        "This run would take more than 64 MiB to save. Map each of its sources in a separate run.",
+    )
 }
 fn state_byte_limit() -> u64 {
     #[cfg(test)]
@@ -2154,7 +2165,7 @@ fn activate(
     writer: &storage::Writer,
     state: &mut State,
     candidate: Pack,
-    mut report: DiscoverReport,
+    report: DiscoverReport,
 ) -> Result<StepOutput, Diagnostic> {
     if let Some(session) = state.session.as_mut() {
         session.pause_clock(&discovery::timestamp())?;
@@ -2225,6 +2236,29 @@ fn activate(
         );
     }
     let predecessor = optional_bytes(&state.pack)?.map(|bytes| sha256_hex(&bytes));
+    let intent_bytes = match freeze(state, plan, report, predecessor) {
+        Err(d) if d.code == RUN_SIZE => {
+            (state.activation, state.no_change) = (None, None);
+            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+        }
+        frozen => frozen?,
+    };
+    activation_checkpoint("before-intent")?;
+    if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
+        // A visible intent with unconfirmed directory durability must never authorize a pack write.
+        return Ok(activation_blocked(state, d));
+    }
+    activation_checkpoint("after-intent")?;
+    finish_activation(writer, &pack_writer, &receipt_writer, state)
+}
+
+/// Put the finished map and receipt into the state, and return its bytes. Nothing is saved yet.
+fn freeze(
+    state: &mut State,
+    plan: census_conflicts::MergePlan,
+    mut report: DiscoverReport,
+    predecessor: Option<String>,
+) -> Result<Vec<u8>, Diagnostic> {
     match plan {
         census_conflicts::MergePlan::Updated {
             pack: merged,
@@ -2271,13 +2305,56 @@ fn activate(
     // Preflight both serialized states before the first activation side effect.
     let intent_bytes = state_bytes(state)?;
     completed_state_bytes(state)?;
-    activation_checkpoint("before-intent")?;
-    if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
-        // A visible intent with unconfirmed directory durability must never authorize a pack write.
-        return Ok(activation_blocked(state, d));
+    Ok(intent_bytes)
+}
+
+/// Refuse a run that would be too large to save as soon as a field listing shows it, not after its
+/// last search. Any other problem is left to the finished run.
+fn check_finished_size(state: &State) -> Result<(), Diagnostic> {
+    let last = state.session.as_ref().and_then(|s| s.attempts.last());
+    let kind = last.map_or("", |attempt| &attempt.probe.kind);
+    if !matches!(kind, "fieldset" | "kind-fieldset") {
+        return Ok(());
     }
-    activation_checkpoint("after-intent")?;
-    finish_activation(writer, &pack_writer, &receipt_writer, state)
+    let Ok((candidate, report)) = session::rehearse(state) else {
+        return Ok(());
+    };
+    match finished_size(state, &candidate, &report) {
+        Ok(size) if size as u64 > state_byte_limit() => {}
+        Err(d) if d.code == RUN_SIZE => {}
+        _ => return Ok(()),
+    }
+    Err(too_large(Some(candidate.data.sources.len())))
+}
+
+/// The size of the checkpoint once it holds the rehearsed answers, map and receipt.
+fn finished_size(
+    state: &State,
+    candidate: &Pack,
+    report: &DiscoverReport,
+) -> Result<usize, Diagnostic> {
+    let old = optional_bytes(&state.pack)?;
+    let old = old.map(|bytes| storage::decode_pack(&bytes)).transpose()?;
+    let plan = census_conflicts::plan_merge(old.as_ref(), candidate, state.request.skip_conflicts)?;
+    let pack = match plan {
+        census_conflicts::MergePlan::Updated { pack, .. } => frozen_json(&pack)?,
+        census_conflicts::MergePlan::NoChange { .. } => String::new(),
+    };
+    let receipt = frozen_json(&bind_receipt(state, report)?)?;
+    let later = report
+        .captures
+        .iter()
+        .filter(|c| c.receipt.job_id.as_deref() == Some(discovery::REHEARSAL));
+    let mut later = frozen_json(&later.collect::<Vec<_>>())?.len();
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+    {
+        // A run over the API keeps each answer twice: with its attempt and with its capture.
+        later *= 2;
+    }
+    Ok(state_bytes(state)?.len() + frozen_json(&(pack, receipt))?.len() + later)
 }
 
 pub(crate) fn activate_no_change(
@@ -2471,10 +2548,7 @@ fn frozen_json(value: &impl Serialize) -> Result<String, Diagnostic> {
     })?;
     bytes.push('\n');
     if bytes.len() as u64 > MAX_PACK_BYTES {
-        return Err(Diagnostic::error(
-            "LOCAL_SIZE",
-            "Activation payload exceeds its byte budget.",
-        ));
+        return Err(too_large(None));
     }
     Ok(bytes)
 }
@@ -2869,7 +2943,9 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
         match pending(state) {
             Ok(probes) if !probes.is_empty() => {
                 // A timely earlier answer does not extend the budget for later measurements.
-                if let Err(d) = elapsed(state, &discovery::timestamp()) {
+                if let Err(d) =
+                    elapsed(state, &discovery::timestamp()).and_then(|_| check_finished_size(state))
+                {
                     return fail_state(writer, state, d);
                 }
                 state.status = "needs-probes".into();

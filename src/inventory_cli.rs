@@ -2386,6 +2386,16 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
             ROW_LIMIT_REASON,
             row_limit_action(legacy, false),
         ),
+        ("DISCOVERY_RUN_SIZE", _) => (
+            "DISCOVERY_RUN_SIZE",
+            "The run would be too large to save.",
+            "Prepare a separate run for each of its sources: put one source at a time in source_ids.",
+        ),
+        ("DISCOVERY_MAP_FULL", _) => (
+            "DISCOVERY_MAP_FULL",
+            "The map has no room for this source.",
+            "Map this source in a separate inventory.",
+        ),
         ("DISCOVERY_EVIDENCE", _) => (
             "DISCOVERY_EVIDENCE",
             "Discovery could not qualify the returned evidence.",
@@ -2522,6 +2532,8 @@ fn reservation_diagnostic(error: Diagnostic, outstanding: bool) -> Value {
         | "DISCOVERY_BUSY"
         | "DISCOVERY_EVIDENCE"
         | "DISCOVERY_INVENTORY_OWNER"
+        | "DISCOVERY_MAP_FULL"
+        | "DISCOVERY_RUN_SIZE"
         | "DISCOVERY_TRANSPORT"
         | "ENV_TENANT"
         | "ENV_VIEW"
