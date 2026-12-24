@@ -68,6 +68,12 @@ enum CapUnit {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+enum GroupLimitEvidence {
+    Below(usize, &'static str),
+    MayOmitGroups,
+}
+
 /// Whether a top-level row limit still bounds the returned rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowBound {
@@ -111,6 +117,7 @@ struct CapSpec {
 }
 
 const GROUP_DEFAULT_LIMIT: usize = 20_000;
+const GROUP_OUTPUT_HELP: &str = " The sub-aggregation can leave a group without a row. Use a function list such as function=[max(x)] to keep a row for every group.";
 
 // Defaults: cql:function:groupBy, :top, :sort, :head, :tail, :table,
 // :timeChart, :bucket, cql:function:collect (2,000 per group) and
@@ -374,11 +381,16 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
             format!("{function}() writes dynamically named fields; output-column checks cover only statically known and observed columns."),
         );
     }
-    let below_group_limit = below_visible_group_limit(&pipeline, caps, &normalized.rows);
+    let group_limit = if inspection.issues.is_empty() {
+        visible_group_limit(&pipeline, caps, &normalized.rows)
+    } else {
+        None
+    };
     for cap in caps {
-        if let Some((group_cap, count, unit)) = below_group_limit
-            && std::ptr::eq(cap, group_cap)
-        {
+        let evidence = group_limit
+            .filter(|(group_cap, _)| std::ptr::eq(cap, *group_cap))
+            .map(|(_, evidence)| evidence);
+        if let Some(GroupLimitEvidence::Below(count, unit)) = evidence {
             if cap.kind == CapKind::Unverified {
                 result.info(
                     "RESULT_UPSTREAM_CAP_UNVERIFIED",
@@ -389,6 +401,10 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
             }
             continue;
         }
+        let group_output_help = match evidence {
+            Some(GroupLimitEvidence::MayOmitGroups) => GROUP_OUTPUT_HELP,
+            _ => "",
+        };
         let rest_row = match &cap.rest {
             None => false,
             Some(TopRemainder::Unlabeled) => true,
@@ -411,7 +427,10 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         if cap.kind == CapKind::Unverified {
             result.add(
                 AssessOutcome::Inconclusive,
-                Diagnostic::warning("RESULT_UPSTREAM_CAP_UNVERIFIED", unverified_message(cap)),
+                Diagnostic::warning(
+                    "RESULT_UPSTREAM_CAP_UNVERIFIED",
+                    unverified_message(cap) + group_output_help,
+                ),
             );
         } else if cap.info.stage == "collect" {
             assess_collect_cap(cap, &normalized.rows, &mut result);
@@ -520,7 +539,7 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                     Diagnostic::warning(
                         "RESULT_UPSTREAM_CAP_UNVERIFIED",
                         format!(
-                            "An intermediate {} cap of {} could discard rows; intermediate row counts are unobservable.",
+                            "An intermediate {} cap of {} could discard rows; intermediate row counts are unobservable.{group_output_help}",
                             cap.info.stage, cap.info.cap
                         ),
                     ),
@@ -683,11 +702,16 @@ fn assess_collect_cap(
 
     let mut reached = false;
     let mut uncountable = false;
-    for row in rows {
-        for field in &cap.value_fields {
+    for field in &cap.value_fields {
+        let mut visible = false;
+        for row in rows {
             match row.get(field) {
-                Some(JsonValue::Array(values)) => reached |= values.len() >= cap.info.cap,
+                Some(JsonValue::Array(values)) => {
+                    visible = true;
+                    reached |= values.len() >= cap.info.cap;
+                }
                 Some(JsonValue::String(value)) => {
+                    visible = true;
                     let count = if value.is_empty() {
                         0
                     } else {
@@ -695,9 +719,12 @@ fn assess_collect_cap(
                     };
                     reached |= count >= cap.info.cap;
                 }
+                None if row.keys().all(|key| !fields_overlap(key, field)) => {}
                 _ => uncountable = true,
             }
         }
+        // An absent field counts as empty only when this result shows the list in another row.
+        uncountable |= !visible && (cap.info.defaulted || !rows.is_empty());
     }
     if reached {
         let message = format!(
@@ -718,19 +745,14 @@ fn assess_collect_cap(
             );
         }
     }
-    if uncountable || (cap.info.defaulted && !reached) {
+    if uncountable {
         result.add(
             AssessOutcome::Inconclusive,
             Diagnostic::warning(
                 "RESULT_UPSTREAM_CAP_UNVERIFIED",
                 format!(
-                    "The collect() per-group cap of {} cannot be verified from {}.",
-                    cap.info.cap,
-                    if uncountable {
-                        "missing or non-array/non-string collected values in the outer result"
-                    } else {
-                        "the observed values below the default cap; upstream completeness is unattested"
-                    }
+                    "The collect() per-group cap of {} cannot be verified from missing or non-array/non-string collected values in the outer result.",
+                    cap.info.cap
                 ),
             ),
         );
@@ -1982,11 +2004,11 @@ fn collect_call_caps(call: &Call, final_stage: bool, nested: bool, caps: &mut Ve
     }
 }
 
-fn below_visible_group_limit<'a>(
+fn visible_group_limit<'a>(
     pipeline: &Pipeline,
     caps: &'a [LimitingStage],
     rows: &[serde_json::Map<String, JsonValue>],
-) -> Option<(&'a LimitingStage, usize, &'static str)> {
+) -> Option<(&'a LimitingStage, GroupLimitEvidence)> {
     if rows.is_empty() {
         return None;
     }
@@ -2015,31 +2037,41 @@ fn below_visible_group_limit<'a>(
     let group = catalog::resolve(group)?;
     if !group.diagnostics.is_empty()
         || group.arguments.values().any(|value| has_parameter(value))
-        || !group
-            .arguments
-            .get("function")
-            .is_none_or(|value| emits_group(value))
         || !pipeline.steps[index + 1..]
             .iter()
             .all(|step| keeps_group_rows(step.semantic().as_ref(), keys, rows.len()))
     {
         return None;
     }
+    if !group
+        .arguments
+        .get("function")
+        .is_none_or(|value| emits_group(value))
+    {
+        return Some((cap, GroupLimitEvidence::MayOmitGroups));
+    }
     let (count, unit) = count_cap(&cap.unit, rows)?;
-    (count < limit).then_some((cap, count, unit))
+    (count < limit).then_some((cap, GroupLimitEvidence::Below(count, unit)))
 }
 
 fn keeps_group_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
     let disjoint =
         |field: &str| keys.is_none_or(|keys| keys.iter().all(|key| !fields_overlap(key, field)));
+    let aliased;
     let call = match step {
         Step::Call(call) => call,
         Step::Assign { field, value } => {
-            return !nests(value) && !has_parameter(value) && disjoint(field);
+            aliased = catalog::aliased_call(field, value);
+            match &aliased {
+                Some(call) => call,
+                None => return scalar_expression(value) && disjoint(field),
+            }
         }
         _ => return false,
     };
-    let Some(resolved) = plain_resolved_call(call) else {
+    let Some(resolved) = catalog::resolve(call).filter(|resolved| {
+        resolved.diagnostics.is_empty() && call.args.iter().all(|arg| scalar_expression(&arg.value))
+    }) else {
         return false;
     };
     let args = &resolved.arguments;
@@ -2050,7 +2082,7 @@ fn keeps_group_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -
         })
     };
     match resolved.function.name {
-        "head" | "tail" | "sort" => selector_limit(&resolved).is_some_and(|limit| rows < limit),
+        "head" | "sort" => selector_limit(&resolved).is_some_and(|limit| rows < limit),
         "table" => projects_keys() && selector_limit(&resolved).is_some_and(|limit| rows < limit),
         "select" => projects_keys(),
         "drop" => args
@@ -2060,7 +2092,30 @@ fn keeps_group_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -
             .iter()
             .all(|(old, new)| old == new || (disjoint(old) && disjoint(new))),
         "eval" => args.keys().all(|field| disjoint(field)),
+        "in" | "wildcard" | "regex" | "cidr" | "array:contains" | "objectArray:exists" => false,
+        _ if resolved.function.scalar_computation() => {
+            keys.is_none()
+                || catalog::output_writes(call).is_some_and(|writes| {
+                    writes.dynamic_prefix.is_none()
+                        && writes.fields.iter().all(|field| disjoint(field))
+                })
+        }
         _ => false,
+    }
+}
+
+fn scalar_expression(value: &Value) -> bool {
+    match value {
+        Value::Call(call) => catalog::resolve(call).is_some_and(|resolved| {
+            resolved.diagnostics.is_empty()
+                && resolved.function.scalar_computation()
+                && call.args.iter().all(|arg| scalar_expression(&arg.value))
+        }),
+        Value::Array(items) => items.iter().all(scalar_expression),
+        Value::Binary { left, right, .. } => scalar_expression(left) && scalar_expression(right),
+        Value::Unary { value, .. } => scalar_expression(value),
+        Value::Parameter(_) | Value::Query { .. } => false,
+        _ => true,
     }
 }
 
@@ -2078,17 +2133,23 @@ fn emits_group(value: &Value) -> bool {
     match value {
         Value::Call(call) => emits(call),
         Value::Word(name) => emits(&Call::new(name, vec![])),
-        Value::Array(values) => !values.is_empty() && values.iter().all(emits_group),
+        // A list runs like stats(), which supplies an empty row for a sub-aggregation
+        // with no output. An empty list returns the distinct groups.
+        Value::Array(_) => true,
         Value::Query {
             pipeline,
             attributes,
             ..
         } => {
+            let last = pipeline.steps.iter().rev().find(|step| {
+                !matches!(step, Step::Assign { value, .. } if !nests(value) && !has_parameter(value))
+            });
             attributes.is_empty()
-                && pipeline
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step, Step::Call(call) if emits(call)))
+                && (matches!(last, Some(Step::Call(call)) if plain_call(call, &["count"]))
+                    || pipeline
+                        .steps
+                        .iter()
+                        .all(|step| matches!(step, Step::Call(call) if emits(call))))
         }
         _ => false,
     }
@@ -2363,9 +2424,6 @@ fn selects_value(value: &Value, field: &str) -> bool {
     }
 }
 
-/// Distinct grouping-key tuples in the returned rows. A key absent from a row is its own value,
-/// unless the row holds another spelling of the same data (`a.x` or `a[0]` for key `a`): then the
-/// row lookup cannot identify the group and the count is unknown.
 fn count_cap(
     unit: &CapUnit,
     rows: &[serde_json::Map<String, JsonValue>],
@@ -2377,6 +2435,9 @@ fn count_cap(
     }
 }
 
+/// Distinct grouping-key tuples in the returned rows. A key absent from a row is its own value,
+/// unless the row holds another spelling of the same data (`a.x` or `a[0]` for key `a`): then the
+/// row lookup cannot identify the group and the count is unknown.
 fn distinct_groups(
     keys: &BTreeSet<String>,
     rows: &[serde_json::Map<String, JsonValue>],

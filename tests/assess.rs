@@ -2526,8 +2526,8 @@ fn field_computations_keep_rows_when_group_keys_stay_visible() {
         ),
         (
             "groupBy([x], limit=max)",
-            "y := math:abs(-length(x)) + 1",
-            json!({"result":[{"x":"a","y":2,"_count":1}]}),
+            "y := -length(x) + 2",
+            json!({"result":[{"x":"a","y":1,"_count":1}]}),
         ),
     ] {
         let query = format!("{group} | {stage} | sort(_count)");

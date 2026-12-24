@@ -1,1 +1,2 @@
-- `assess` uses the returned rows to check `groupBy` limits when later stages preserve the groups. Below 20,000 countable groups, `limit=max` now gives an informational note. A numeric or default grouping cap can also pass after a sort if the returned rows are below both limits.
+- `assess` uses the returned rows to check `groupBy` limits when later stages preserve the groups. Below 20,000 countable groups, `limit=max` now gives an informational note. Use a list such as `function=[max(x)]` if the sub-aggregation can omit a group. A numeric or default grouping cap can pass after a sort if the returned rows are below both limits.
+- Countable `collect` lists below the default 2,000-value limit no longer make assessment inconclusive.
