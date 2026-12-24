@@ -2931,10 +2931,33 @@ mod tests {
         );
         assert_eq!((backend.starts, backend.deletes), (1, 2));
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let blocked = std::fs::write(dir.join("probe.tmp"), []).is_err();
+            let result = blocked.then(|| {
+                resume_native_discovery(&state, true, &mut backend, || {
+                    panic!("Admission must follow confirmed cleanup")
+                })
+            });
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if let Some(result) = result {
+                let reply = result.unwrap();
+                assert_eq!((reply.exit_code(), reply.status), (3, "cleanup-pending"));
+                let message = &reply.diagnostics[0].message;
+                assert!(
+                    message.contains("state.json") && message.contains("--resume"),
+                    "{message}"
+                );
+            }
+        }
+
+        let deletes = backend.deletes;
         backend.deny_delete = false;
         let complete = resume_native_discovery(&state, true, &mut backend, || Ok(())).unwrap();
         assert_eq!((complete.status, complete.exit_code()), ("complete", 0));
-        assert_eq!((backend.starts, backend.deletes), (2, 4));
+        assert_eq!((backend.starts, backend.deletes), (2, deletes + 2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -507,7 +507,9 @@ thread_local! {
 }
 #[cfg(test)]
 pub(crate) fn inject_snapshot_write_failure(path: &Path, attempts: usize) {
-    SNAPSHOT_WRITE_FAILURE.with(|fault| *fault.borrow_mut() = Some((path.to_path_buf(), attempts)));
+    SNAPSHOT_WRITE_FAILURE.with(|fault| {
+        *fault.borrow_mut() = (attempts > 0).then(|| (path.to_path_buf(), attempts));
+    });
 }
 #[cfg(test)]
 pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {

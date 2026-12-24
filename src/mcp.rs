@@ -3107,6 +3107,7 @@ mod recovery_tests {
         fault_at: &'static str,
         failed_saves: usize,
         failed_stops: usize,
+        clock: Option<Instant>,
     }
 
     impl SearchBackend for SaveFaultBackend<'_> {
@@ -3140,8 +3141,11 @@ mod recovery_tests {
 
         fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
             self.stopped.push(job.into());
-            if job == "synthetic-job-2" && self.fault_at == "stop" {
+            if job == "synthetic-job-2" && matches!(self.fault_at, "stop" | "stop-failed") {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "stop-failed" {
+                return Err(Diagnostic::error("STOP_DENIED", "Synthetic failure."));
             }
             if job == "synthetic-job-2" && self.failed_stops > 0 {
                 self.failed_stops -= 1;
@@ -3150,13 +3154,34 @@ mod recovery_tests {
             Ok(())
         }
 
-        fn wait_for_cleanup_retry(&mut self, _: Duration, _: Instant) -> Result<(), Diagnostic> {
+        fn cleanup_now(&self) -> Instant {
+            self.clock.unwrap_or_else(Instant::now)
+        }
+
+        fn wait_for_cleanup_retry(
+            &mut self,
+            delay: Duration,
+            _: Instant,
+        ) -> Result<(), Diagnostic> {
+            self.clock = Some(self.cleanup_now() + delay);
             Ok(())
         }
 
         fn observed_at(&self, job: &str) -> Option<String> {
+            #[cfg(unix)]
+            if job == "synthetic-job-1" && self.fault_at == "predecessor" {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    self.state.with_file_name("pack.json"),
+                    fs::Permissions::from_mode(0),
+                )
+                .unwrap();
+            }
             if job == "synthetic-job-2" && self.fault_at == "capture" {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "directory-sync" {
+                storage::inject_snapshot_fault(self.state, "directory-sync");
             }
             None
         }
@@ -3171,6 +3196,10 @@ mod recovery_tests {
             ("stop", 2, 0, 1, true),
             ("start", 1, 0, 1, true),
             ("start", 1, 2, 1, true),
+            ("directory-sync", 0, 0, 2, false),
+            ("stop-failed", 2, 0, 1, true),
+            ("start", 4, 0, 1, true),
+            ("start", 1000, 0, 1, true),
         ] {
             let run = empty_run();
             init_resumable(
@@ -3188,15 +3217,19 @@ mod recovery_tests {
                 fault_at,
                 failed_saves,
                 failed_stops,
+                clock: Some(Instant::now()),
             };
             let output = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
             eprintln!(
                 "{fault_at}/{failed_saves}: exit {} {}",
                 output.exit_code(),
                 json!(output)
             );
             assert_eq!(output.exit_code(), 3);
-            let cleanup_pending = fault_at == "stop" && failed_saves == 2;
+            let unsaved_start = fault_at == "start" && failed_saves == 1000;
+            let cleanup_pending =
+                matches!(fault_at, "stop" | "stop-failed") && failed_saves == 2 || unsaved_start;
             assert_eq!(
                 output.status,
                 if cleanup_pending {
@@ -3206,9 +3239,35 @@ mod recovery_tests {
                 }
             );
             assert_eq!(output.answered, answered);
-            assert_eq!(output.diagnostics[0].code, "LOCAL_IO");
-            assert!(output.diagnostics[0].message.contains("snapshot"));
-            assert!(output.diagnostics[0].message.contains("--resume"));
+            let diagnostic = &output.diagnostics[0];
+            let reason = if fault_at == "directory-sync" {
+                "durability"
+            } else {
+                "os error 5"
+            };
+            assert_eq!(
+                diagnostic.code,
+                if fault_at == "directory-sync" {
+                    "PACK_DURABILITY"
+                } else {
+                    "LOCAL_IO"
+                }
+            );
+            assert!(
+                diagnostic.message.contains("state.json") && diagnostic.message.contains(reason),
+                "{diagnostic:?}"
+            );
+            if unsaved_start {
+                assert_eq!(output.diagnostics.len(), 1);
+                assert!(
+                    diagnostic.message.contains("synthetic-job-2")
+                        && diagnostic.message.contains("confirmed")
+                        && diagnostic.message.contains("--settle-native")
+                );
+                assert!(!diagnostic.message.contains("--resume"));
+            } else {
+                assert!(diagnostic.message.contains("--resume"));
+            }
             let saved = inspect_state(&run.state).unwrap();
             assert_ne!(saved.status, "failed");
             assert_eq!(has_in_flight(&saved), cleanup_pending);
@@ -3217,6 +3276,13 @@ mod recovery_tests {
                 backend.stopped[1..],
                 vec!["synthetic-job-2"; 1 + failed_stops]
             );
+            if unsaved_start {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                continue;
+            }
             if cleanup_pending {
                 assert_eq!(
                     resume(&run.state).unwrap_err().code,
@@ -3261,6 +3327,66 @@ mod recovery_tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn native_checkpoint_pauses_when_the_starting_pack_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = empty_run();
+        let request = snapshot_test_request();
+        let pack = Pack::new(
+            request.environment.clone(),
+            "2026-01-01T00:00:00Z".into(),
+            Default::default(),
+        )
+        .unwrap();
+        storage::Writer::acquire(&run.pack)
+            .unwrap()
+            .commit(&pack)
+            .unwrap();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0)).unwrap();
+        let denied = fs::File::open(&run.pack).is_err();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            return;
+        }
+        init_resumable(
+            request,
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "predecessor",
+            failed_saves: 0,
+            failed_stops: 0,
+            clock: None,
+        };
+        let paused = run_native(&run.state, &mut backend);
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        let paused = paused.unwrap();
+        assert_eq!(
+            (paused.exit_code(), paused.status, paused.answered),
+            (3, "paused", 1)
+        );
+        let message = &paused.diagnostics[0].message;
+        assert!(
+            message.contains("pack.json") && message.contains("--resume"),
+            "{message}"
+        );
+        backend.fault_at = "";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        assert_eq!(backend.starts.len(), 3);
+    }
+
     #[test]
     fn native_snapshot_write_failure_discards_only_an_unsent_reservation() {
         let run = empty_run();
@@ -3279,6 +3405,7 @@ mod recovery_tests {
             fault_at: "",
             failed_saves: 0,
             failed_stops: 0,
+            clock: None,
         };
         storage::inject_snapshot_write_failure(&run.state, 1);
         let paused = run_native(&run.state, &mut backend).unwrap();
