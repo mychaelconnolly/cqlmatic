@@ -10377,19 +10377,102 @@ mod tests {
 
     #[test]
     #[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 native outputs"]
-    fn import_reuses_retained_pack_and_proof_after_upgrade() {
+    fn genuine_version_0119_import_reuses_retained_pack_and_proof_after_upgrade() {
         let fixture = PathBuf::from(std::env::var_os("CQLMATIC_V0119_NATIVE_HISTORY_DIR").unwrap());
-        let root =
-            std::env::temp_dir().join(format!("cqlmatic-import-upgrade-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let inventory = RevisionRun {
-            path: root.join("inventory.json"),
-            retained: vec![],
-            pending: Value::Null,
-        };
         let retained_pack = storage::read_pack(&fixture.join("oneshot-pack.json")).unwrap();
         let proof =
             storage::read_bytes(&fixture.join("oneshot-receipt.json"), MAX_STATE_BYTES).unwrap();
+        assert_import_reuses_history(
+            upgrade_inventory("genuine"),
+            retained_pack,
+            proof,
+            fixture.join("pack.json"),
+            fixture.join("state.json"),
+        );
+    }
+
+    #[test]
+    fn import_reuses_retained_pack_and_proof_after_upgrade() {
+        struct Volume;
+        impl network::SearchBackend for Volume {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Instant,
+            ) -> Result<String, Diagnostic> {
+                Ok("synthetic-job".into())
+            }
+
+            fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+                Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":"10"}]}))
+            }
+
+            fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+                Ok(())
+            }
+        }
+
+        let inventory = upgrade_inventory("synthetic");
+        let root = inventory.path.parent().unwrap();
+        let request = serde_json::from_value(json!({
+            "schema_version":1,"environment":{"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"},
+            "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
+            "sources":[{"repo":"synthetic","type":"events"}],"depth":"sources-only",
+            "max_queries":2,"max_seconds":120
+        })).unwrap();
+        let (pack, mut report) = mcp::execute_native_one_shot(&request, &mut Volume);
+        let pack = pack.unwrap();
+        report.active_pack_updated = true;
+        mcp::bind_native_one_shot(&mut report, None, Some(&pack)).unwrap();
+        let pack_file = root.join("input-pack.json");
+        let proof_file = root.join("input-proof.json");
+        fixture_write(&pack_file, &pack);
+        fixture_write(&proof_file, &report);
+        let mut retained = serde_json::to_value(&report).unwrap();
+        let mut receipt = retained
+            .as_object_mut()
+            .unwrap()
+            .remove("native_proof")
+            .unwrap();
+        receipt["producer_version"] = json!("0.1.19");
+        receipt["discovery_algorithm"] = json!("bounded-discovery-v6");
+        receipt.as_object_mut().unwrap().remove("run_id");
+        let binding = serde_json::to_vec(&(&retained, &receipt)).unwrap();
+        receipt["run_id"] = json!(cqlmatic::sha256_hex(&binding));
+        retained["native_proof"] = receipt;
+        assert_import_reuses_history(
+            inventory,
+            pack,
+            serde_json::to_vec(&retained).unwrap(),
+            pack_file,
+            proof_file,
+        );
+    }
+
+    fn upgrade_inventory(label: &str) -> RevisionRun {
+        let root = std::env::temp_dir().join(format!(
+            "cqlmatic-import-upgrade-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        RevisionRun {
+            path: root.join("inventory.json"),
+            retained: vec![],
+            pending: Value::Null,
+        }
+    }
+
+    fn assert_import_reuses_history(
+        inventory: RevisionRun,
+        retained_pack: Pack,
+        proof: Vec<u8>,
+        pack_file: PathBuf,
+        proof_file: PathBuf,
+    ) {
+        let root = inventory.path.parent().unwrap();
         let (request, report, fresh, run_id) = mcp::verify_native_snapshot(&proof).unwrap();
         let proof_path = root.join("retained-proof.json");
         std::fs::write(&proof_path, &proof).unwrap();
@@ -10398,6 +10481,7 @@ mod tests {
 
         let mut state = load(&inventory.path).unwrap();
         let mut archived = retained_pack.clone();
+        archived.producer_version = "0.1.19".into();
         archived.knowledge_revision = environment::compatible_knowledge_revisions()
             .find(|revision| *revision != environment::KNOWLEDGE_REVISION)
             .unwrap()
@@ -10427,7 +10511,7 @@ mod tests {
         fixture_write(&inventory.path, &state);
 
         let action = json!({"kind":"import-pack","mode":"update",
-            "pack_file":fixture.join("pack.json"),"native_proof_file":fixture.join("state.json")});
+            "pack_file":pack_file,"native_proof_file":proof_file});
         RETAINED_PACK_READS.set(0);
         native::RETAINED_NATIVE_REPLAYS.set(0);
         let reply = inventory.action(action.clone());
