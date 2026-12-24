@@ -4535,10 +4535,10 @@ fn ground(
             record_basis(&mut g, key.clone(), basis);
         };
         if let Some(basis) = observation_error {
-            if context.require_observed {
-                g.missing.push(key.clone());
-            }
             record(basis);
+            if context.require_observed {
+                g.missing.push(key);
+            }
             continue;
         }
         let decoded_p = decoded_of(p);
