@@ -2194,9 +2194,14 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
             reported_phase: Some(DispatchPhase::StartAmbiguous),
             ..Default::default()
         };
-        assert_eq!(
-            mcp::run_native(&run.state, &mut backend).unwrap().status,
-            "cleanup-pending"
+        let pending = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(pending.status, "cleanup-pending");
+        assert!(
+            !pending.diagnostics[0]
+                .message
+                .contains("Resuming after settlement"),
+            "{:?}",
+            pending.diagnostics
         );
         let pending_exhausted = mcp::native_cleanup_status(&run.state).unwrap();
         let pending_action = pending_exhausted["next_action"].as_str().unwrap();
@@ -2205,6 +2210,14 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
             "{pending_action}"
         );
         assert!(pending_action.contains("unavailable"), "{pending_action}");
+        assert!(
+            !pending_action.contains("Resuming after settlement"),
+            "{pending_action}"
+        );
+        assert!(
+            pending_action.contains("new state and receipt paths"),
+            "{pending_action}"
+        );
 
         let lookup_path = run.directory.join("exhausted-lookup.json");
         mcp::write_native_lookup(&run.state, &lookup_path).unwrap();
@@ -2282,6 +2295,13 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
                 .unwrap()
                 .status,
             "cleanup-pending"
+        );
+        let resumable = mcp::native_cleanup_status(&run_pred.state).unwrap();
+        let resumable_action = resumable["next_action"].as_str().unwrap();
+        assert!(
+            resumable_action
+                .contains("Resuming after settlement runs the unanswered search again."),
+            "{resumable_action}"
         );
         let lookup_pred = run_pred.directory.join("pred-lookup.json");
         mcp::write_native_lookup(&run_pred.state, &lookup_pred).unwrap();
@@ -2437,6 +2457,10 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         assert!(!msg.contains("00000000000000000000000000000000"), "{msg}");
         assert!(!msg.contains("native-job-1"), "{msg}");
         assert!(!msg.contains(&keys[1]), "{msg}");
+        assert!(
+            msg.contains("Resuming after settlement runs the unanswered search again."),
+            "{msg}"
+        );
     }
     assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
 
@@ -2449,6 +2473,11 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         "DISCOVERY_CLEANUP_PENDING"
     );
     assert_eq!(pending_step["answered"], 1);
+    let pending_text = pending_step["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        pending_text.contains("Resuming after settlement runs the unanswered search again."),
+        "{pending_text}"
+    );
     assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
 
     // 2. Crash after reserve (status="needs-probes", dispatch_phase="reserved", job_id=None):
@@ -2692,6 +2721,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     assert!(fp_next.contains("--settle-native"), "{fp_next}");
     assert!(fp_next.contains("terminal failure"), "{fp_next}");
     assert!(!fp_next.contains("run `--resume` separately"), "{fp_next}");
+    assert!(!fp_next.contains("Resuming after settlement"), "{fp_next}");
 
     let fp_resume_err = cli_discover(
         &failed_pending.directory,
@@ -2700,6 +2730,15 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         2,
     );
     assert_eq!(fp_resume_err["code"], "DISCOVERY_CLEANUP_PENDING");
+    let fp_resume_text = fp_resume_err["message"].as_str().unwrap();
+    assert!(
+        !fp_resume_text.contains("Resuming after settlement"),
+        "{fp_resume_text}"
+    );
+    assert!(
+        fp_resume_text.contains("new state and receipt paths"),
+        "{fp_resume_text}"
+    );
 
     let fp_lookup_path = failed_pending.directory.join("fp-lookup.json");
     cli_discover(
@@ -2739,5 +2778,10 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     assert_eq!(
         fp_after["cleanup_summary"]["operator_settled_non_starts"],
         1
+    );
+    let fp_after_next = fp_after["next_action"].as_str().unwrap();
+    assert!(
+        fp_after_next.contains("A new run needs new state and receipt paths."),
+        "{fp_after_next}"
     );
 }
