@@ -502,6 +502,13 @@
             "type": "string"
           }
         },
+        "mapped_sources": {
+          "description": "Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MappedSource"
+          }
+        },
         "missing": {
           "type": "array",
           "items": {
@@ -606,6 +613,24 @@
         "field",
         "to",
         "key"
+      ]
+    },
+    "MappedSource": {
+      "type": "object",
+      "properties": {
+        "last_observed": {
+          "description": "When the map last observed the source, or null without a dated observation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selector": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector"
       ]
     },
     "MatchArm": {
