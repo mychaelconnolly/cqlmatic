@@ -598,6 +598,10 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             })
             .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
+        if let Some(dates) = app::map_last_observed(&a.grounding) {
+            writeln!(io::stderr().lock(), "map last observed: {}", human(&dates))
+                .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
+        }
         for (label, fields) in [
             ("missing context", &a.grounding.missing),
             ("historical evidence", &a.grounding.stale),
