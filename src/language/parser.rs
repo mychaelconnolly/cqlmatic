@@ -227,87 +227,16 @@ fn unreadable_query_text(input: &str) -> Option<Failure> {
     let (offset, c, name) = input[start..]
         .char_indices()
         .find_map(|(offset, c)| unreadable_character(c).map(|name| (start + offset, c, name)))?;
-    let mut message = format!(
-        "A query cannot contain U+{:04X} ({name}) anywhere, including in quotes or comments. Replace it with a space or remove it.",
-        c as u32,
+    let code = c as u32;
+    let message = format!(
+        r"A query cannot contain U+{code:04X} ({name}) anywhere, including in quotes or comments. Replace it with a space or remove it. If a quoted value or a regex needs it, write \u{code:04X}."
     );
-    if inside_text_literal(&input[..offset]) {
-        use std::fmt::Write;
-        message.push_str(" Write `");
-        for unit in c.encode_utf16(&mut [0; 2]) {
-            let _ = write!(message, r"\u{unit:04X}");
-        }
-        message.push_str("` if this is part of the value.");
-    }
     let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
     diagnostic.span = Some(Box::new(span(input, offset, offset + c.len_utf8())));
     Some(Failure {
         diagnostic,
         unsupported: false,
     })
-}
-
-// Only used to choose advice after finding an unreadable character.
-fn inside_text_literal(mut prefix: &str) -> bool {
-    let mut boundary = true;
-    let mut assignment = false;
-    while let Some(c) = prefix.chars().next() {
-        if boundary && let Some(comment) = prefix.strip_prefix("//") {
-            let Some(end) = comment.find(['\n', '\r']) else {
-                return false;
-            };
-            prefix = &comment[end..];
-        } else if boundary && let Some(comment) = prefix.strip_prefix("/*") {
-            let Some(end) = comment.find("*/") else {
-                return false;
-            };
-            prefix = &comment[end + 2..];
-        } else if c == '"' || (c == '/' && boundary && !assignment) {
-            let Some(tail) = after_text_literal(&prefix[1..], c) else {
-                return true;
-            };
-            prefix = tail;
-            boundary = true;
-        } else {
-            assignment = prefix.starts_with(":=") || (assignment && !matches!(c, '|' | ';' | '}'));
-            boundary = bare_pattern_delimiter(c);
-            prefix = &prefix[c.len_utf8()..];
-        }
-    }
-    false
-}
-
-fn after_text_literal(text: &str, delimiter: char) -> Option<&str> {
-    let mut escaped = false;
-    let mut class = None;
-    for (index, c) in text.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if let Some(start) = class {
-            if c == ']' && index > start {
-                class = None;
-            }
-        } else if delimiter == '/' && c == '[' {
-            class = Some(
-                index
-                    + if text[index + 1..].starts_with('^') {
-                        2
-                    } else {
-                        1
-                    },
-            );
-        } else if c == delimiter {
-            let tail = &text[index + 1..];
-            return Some(if delimiter == '/' {
-                tail.trim_start_matches(|c: char| c.is_ascii_alphabetic())
-            } else {
-                tail
-            });
-        }
-    }
-    None
 }
 
 fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {

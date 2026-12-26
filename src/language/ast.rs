@@ -91,6 +91,7 @@ pub struct Advisory {
 }
 
 /// Name a character that must be escaped or removed before it appears in query text.
+/// All of them are at or below U+FFFF; the language accepts everything above.
 pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
     Some(match c {
         '\0' => "null character",
@@ -144,18 +145,7 @@ pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
         '\u{3000}' => "ideographic space",
         '\u{feff}' => "zero-width no-break space",
         '\u{fff9}'..='\u{fffb}' => "interlinear annotation character",
-        '\u{110bd}' => "Kaithi number sign",
-        '\u{110cd}' => "Kaithi number sign above",
-        '\u{13430}'..='\u{1343f}' => "Egyptian hieroglyph format control",
-        '\u{1bca0}'..='\u{1bca3}' => "shorthand format control",
-        '\u{1d173}'..='\u{1d17a}' => "musical symbol format control",
-        '\u{e0001}' => "language tag",
-        '\u{e0020}' => "tag space",
-        '\u{e0021}'..='\u{e007e}' => "tag character",
-        '\u{e007f}' => "cancel tag",
-        '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}' => {
-            "private-use character"
-        }
+        '\u{e000}'..='\u{f8ff}' => "private-use character",
         _ => return None,
     })
 }

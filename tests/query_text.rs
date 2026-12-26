@@ -49,6 +49,9 @@ fn preserves_query_trivia_and_printable_text() {
     for query in [
         "p=\"José\" // 中文\n| count()",
         "p=\"✈\u{fe0f}📍\u{fffd}\"",
+        // Characters above U+FFFF are part of the language, also the invisible ones in the flag of England.
+        "p=\"🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}\"",
+        "p=\"\u{f0000}\u{10fffd}\"",
         r#"p="John\u00A0Smith""#,
         r#"p="John\xA0Smith""#,
         r#"#repo="example\u00A0repo""#,
@@ -64,17 +67,17 @@ fn preserves_query_trivia_and_printable_text() {
 
 #[test]
 fn refuses_invisible_characters_even_inside_literals_and_comments() {
-    for (query, escaped) in [
-        ("p=\"John\u{a0}Smith\"", true),
-        ("#repo=\"example\u{a0}repo\"", true),
-        ("\"User\u{a0}Name\"=person", true),
-        ("p=/a[/\u{a0}]b/", true),
-        ("| /hello\u{a0}world/", true),
-        ("n := size / 2 | p=\"a\u{a0}b\"", true),
-        ("p=José // \"note\u{a0}\"", false),
-        ("p=José /* /note\u{a0}/ */ | count()", false),
-        ("p=José // note\u{a0}\n| count()", false),
-        ("p=José | p=a\u{a0}", false),
+    for query in [
+        "p=\"John\u{a0}Smith\"",
+        "#repo=\"example\u{a0}repo\"",
+        "\"User\u{a0}Name\"=person",
+        "p=/a[/\u{a0}]b/",
+        "| /hello\u{a0}world/",
+        "n := size / 2 | p=\"a\u{a0}b\"",
+        "p=José // \"note\u{a0}\"",
+        "p=José /* /note\u{a0}/ */ | count()",
+        "p=José // note\u{a0}\n| count()",
+        "p=José | p=a\u{a0}",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Invalid, "{query:?}: {result:?}");
@@ -84,22 +87,16 @@ fn refuses_invisible_characters_even_inside_literals_and_comments() {
         let span = diagnostic.span.as_ref().unwrap();
         assert_eq!(span.start, query.find('\u{a0}').unwrap());
         assert_eq!(&query[span.start..span.end], "\u{a0}");
-        assert_eq!(diagnostic.message.contains(r"\u00A0"), escaped, "{query:?}");
+        assert!(diagnostic.message.contains(r"\u00A0"), "{query:?}");
     }
 }
 
 #[test]
-fn refuses_joiners_private_use_and_unicode_tags() {
+fn refuses_joiners_and_private_use_characters() {
     for (value, needle, name) in [
         ("👩\u{200d}💻", '\u{200d}', "zero-width joiner"),
         ("\u{e000}", '\u{e000}', "private-use character"),
         ("\u{f8ff}", '\u{f8ff}', "private-use character"),
-        ("\u{f0000}", '\u{f0000}', "private-use character"),
-        ("\u{ffffd}", '\u{ffffd}', "private-use character"),
-        ("\u{100000}", '\u{100000}', "private-use character"),
-        ("\u{10fffd}", '\u{10fffd}', "private-use character"),
-        ("\u{e0020}", '\u{e0020}', "tag space"),
-        ("\u{e007f}", '\u{e007f}', "cancel tag"),
     ] {
         let query = format!("p=\"{value}\"");
         let result = check(&query);
@@ -109,9 +106,6 @@ fn refuses_joiners_private_use_and_unicode_tags() {
         let span = diagnostic.span.as_ref().unwrap();
         assert_eq!(&query[span.start..span.end], needle.to_string());
         assert!(diagnostic.message.contains(name));
-        if needle == '\u{f0000}' {
-            assert!(diagnostic.message.contains(r"\uDB80\uDC00"));
-        }
     }
 }
 
@@ -123,7 +117,6 @@ fn reports_the_first_unreadable_character_before_other_syntax_errors() {
     let diagnostic = &result.diagnostics[0];
     let span = diagnostic.span.as_ref().unwrap();
     assert_eq!(&query[span.start..span.end], "\u{a0}");
-    assert!(!diagnostic.message.contains(r"\u00A0"));
 }
 
 #[test]
