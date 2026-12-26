@@ -2507,14 +2507,9 @@ fn pure_filter(filter: &Filter) -> bool {
         _ => true,
     }
 }
-fn apply_captures(
-    state: &mut Flow,
-    info: language::validate::RegexAnalysis,
-    strict: bool,
-    repeat: bool,
-) {
+fn apply_captures(state: &mut Flow, info: language::validate::RegexAnalysis, strict: bool) {
     for capture in info.captures {
-        let definite = strict && !repeat && info.guaranteed.contains(&capture);
+        let definite = strict && info.guaranteed.contains(&capture);
         write(state, capture, definite);
     }
 }
@@ -3072,7 +3067,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 scan_filter(f, &state, out, false);
                 for pattern in language::validate::positive_regexes(f) {
                     if let Ok(info) = language::validate::regex_analysis(pattern) {
-                        apply_captures(&mut state, info, true, false);
+                        apply_captures(&mut state, info, true);
                     }
                 }
                 if filter_has_unresolved_call(f) {
@@ -3294,8 +3289,6 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             info,
                             resolved.arguments.get("strict").and_then(|v| v.boolean())
                                 != Some(false),
-                            resolved.arguments.get("repeat").and_then(|v| v.boolean())
-                                == Some(true),
                         );
                     }
                     match spec.name {

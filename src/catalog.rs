@@ -1138,15 +1138,9 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
             if let Some(pattern) = args.get("regex").and_then(|v| v.text())
                 && let Ok(info) = crate::language::validate::regex_analysis(pattern)
             {
-                if args.get("repeat").and_then(|v| v.boolean()) == Some(true) {
-                    writes
-                        .fields
-                        .extend(info.captures.into_iter().map(|field| format!("{field}[]")));
-                } else {
-                    writes.fields.extend(info.captures);
-                    if spec.resolved_effect(args) == Effect::Filter {
-                        writes.required.extend(info.guaranteed);
-                    }
+                writes.fields.extend(info.captures);
+                if spec.resolved_effect(args) == Effect::Filter {
+                    writes.required.extend(info.guaranteed);
                 }
             }
         }

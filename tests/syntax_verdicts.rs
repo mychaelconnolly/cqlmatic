@@ -625,9 +625,9 @@ fn regex_literal_flags() {
             "a=/a1/i",
             "a=/a1/m",
             "a=/x/dF",
-            "/x/gg",
+            "a=/x/gg",
         ],
-        &["a=/a1/iz", "a=/x/s", "a=/x/u", "a=/x/x"],
+        &["a=/a1/iz", "a=/x/s", "a=/x/u", "a=/x/x", "/x/gg"],
     );
     assert_ne!(
         check(r#"regex("x", flags=g)"#).validation.status,
