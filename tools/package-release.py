@@ -137,6 +137,12 @@ def install_guides(files):
             if match[1] != VERSION and match[2] != VERSION.replace(".", ""):
                 line = text.count("\n", 0, match.end()) + 1
                 findings.append(f"{name}:{line}: found {match[0].splitlines()[-1].strip()}, expected {VERSION}")
+    # The website deploy refuses a version that is not in this list, after GitHub and npm are published.
+    verifier = files.get("tools/verify-site.py", b"").decode("utf-8")
+    sites = re.search(r"(?m)^SITE_VERSIONS = \([^)]*\)", verifier)
+    if sites and f'"{VERSION}"' not in sites[0]:
+        line = verifier.count("\n", 0, sites.start()) + 1
+        findings.append(f"tools/verify-site.py:{line}: SITE_VERSIONS lacks this release, expected {VERSION}")
     require(not findings, "\n".join(findings))
 
 
