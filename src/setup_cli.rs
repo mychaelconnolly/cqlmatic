@@ -311,7 +311,7 @@ fn with_state(
 }
 fn read_request(path: &Path) -> Result<Vec<u8>, Diagnostic> {
     if path != Path::new("-") {
-        return storage::read_bytes(path, MAX_STATE_BYTES);
+        return storage::read_text(path, MAX_STATE_BYTES);
     }
     let mut raw = Vec::new();
     io::stdin()
@@ -324,7 +324,7 @@ fn read_request(path: &Path) -> Result<Vec<u8>, Diagnostic> {
             "Setup request exceeds its byte budget.",
         ));
     }
-    Ok(raw)
+    storage::text_input(&raw).map(<[u8]>::to_vec)
 }
 
 #[derive(Debug)]
@@ -2617,7 +2617,7 @@ fn perform(
                     "Complete configuration and inspect any pending native command before importing discovery evidence. Acknowledge its exact reviewed hash, then preview recovery for an eligible Codex CIMD add; importing a report does not recover registration provenance.",
                 ));
             }
-            let raw = storage::read_bytes(Path::new(&file), MAX_DISCOVERY_BYTES)?;
+            let raw = storage::read_text(Path::new(&file), MAX_DISCOVERY_BYTES)?;
             let report: HostToolDiscovery = serde_json::from_slice(&raw).map_err(|_| err("SETUP_DISCOVERY_JSON", "Expected a strict v1 saved HostToolDiscovery report. No query or network call was run."))?;
             if state.selection.as_ref().is_some_and(|s| !s.host_managed()) {
                 let baseline = inspect_baseline(state, state_path, runner).map_err(|mut diagnostic| {
@@ -2773,8 +2773,9 @@ fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
         }
         text
     };
-    writeln!(io::stdout().lock(), "{text}")
-        .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup result."))?;
+    let mut out = crate::json_stdout();
+    out.escape &= json;
+    writeln!(out, "{text}").map_err(|_| err("SETUP_OUTPUT", "Cannot write setup result."))?;
     if !json {
         emit_diagnostics(&result.diagnostics)?;
     }

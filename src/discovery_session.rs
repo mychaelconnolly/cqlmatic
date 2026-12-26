@@ -2223,7 +2223,7 @@ fn step_legacy_locked(
             .iter()
             .find(|p| discovery::probe_id(state.request.repository(), p) == *id)
             .expect("allowed probe exists");
-        let raw = storage::read_bytes(path, MAX_CAPTURE_BYTES as u64)?;
+        let raw = read_answer(path)?;
         let ingested_at = discovery::timestamp();
         let remaining = elapsed(state, &ingested_at);
         let extended = uses_extended_framing(&raw);
@@ -2327,7 +2327,7 @@ fn step_resumable_locked(
                 "The result does not match the dispatched probe.",
             ));
         }
-        let raw = storage::read_bytes(file, MAX_CAPTURE_BYTES as u64)?;
+        let raw = read_answer(file)?;
         let now = clock(state);
         let extended = uses_extended_framing(&raw);
         let earlier = state
@@ -2698,7 +2698,7 @@ fn settle_cancelled_locked(
                 "No dispatched hosted attempt needs cancellation evidence.",
             )
         })?;
-    let raw = storage::read_bytes(evidence_file, MAX_RESULT_BYTES as u64)?;
+    let raw = storage::read_text(evidence_file, MAX_RESULT_BYTES as u64)?;
     let now = clock(state);
     validate_cancellation(state, attempt, probe_id, &raw, Some(&now))?;
     let session = state.session.as_mut().expect("session checked");

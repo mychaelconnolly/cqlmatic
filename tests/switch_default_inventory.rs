@@ -571,6 +571,16 @@ fn an_unfinished_map_can_be_chosen_and_the_reply_says_what_is_open() {
     assert!(open["next_action"].is_string(), "{reply}");
     assert_eq!(reply["action"]["executes_searches"], false, "{reply}");
 
+    // A brief reply keeps the counts of the open work.
+    home.act(None, restore_default());
+    let brief = home.act_with(Some(&new), make_default(), &["--json", "--brief"]);
+    let brief: Value = serde_json::from_slice(&brief.stdout).unwrap();
+    assert_eq!(
+        brief["action"]["still_open"],
+        json!({"expected_sources":open["expected_sources"]}),
+        "{brief}"
+    );
+
     // Sending it again changes nothing and says so.
     let again = home.act(Some(&new), make_default());
     assert_eq!(again["action"]["changed"], false, "{again}");
@@ -1645,8 +1655,18 @@ fn a_damaged_chosen_file_is_named_in_every_environment() {
     )
     .unwrap();
     let request = request.to_str().unwrap();
-    // JSON doubles the backslashes of a path.
-    let names = |text: &str, part: &str| text.replace("\\\\", "\\").contains(part);
+    // JSON doubles the backslashes of a path, and on Windows it escapes letters outside ASCII.
+    let names = |text: &str, part: &str| {
+        let mut json = String::new();
+        for unit in part.encode_utf16() {
+            match char::from_u32(unit.into()) {
+                Some('\\') => json.push_str("\\\\"),
+                Some(c) if c.is_ascii() => json.push(c),
+                _ => json.push_str(&format!("\\u{unit:04x}")),
+            }
+        }
+        text.contains(part) || text.contains(&json)
+    };
     for data in ["data", "elsewhere"] {
         let back = match data {
             "data" => "restore-default without --state".to_owned(),

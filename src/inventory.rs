@@ -59,6 +59,9 @@ pub const MAX_STATE_BYTES: u64 = environment::MAX_PACK_BYTES;
 pub const STATE_VERSION: u32 = 4;
 pub const REFRESH_OFF_WARNING: &str = "Turning off automatic inventory refresh can leave new repositories, sources, and types undiscovered. Manual refresh remains available.";
 pub const REFRESH_SECONDS: u64 = 300;
+pub const NO_FIELD_VALUE: &str =
+    "No field of this query has a nonempty value in the result, so the result establishes none";
+pub const SAVE_FIELD_VALUES: &str = "Save a complete result returning these fields unchanged with nonempty values. Include fields omitted by select in its projection.";
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
 pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
 
@@ -2487,6 +2490,7 @@ impl QueryObservation {
             });
         let mut fields = BTreeMap::<String, (u64, Vec<String>)>::new();
         let mut earlier_shapes = BTreeMap::<String, Vec<String>>::new();
+        let mut empty = BTreeSet::new();
         for row in normalized.rows {
             if let (Some(family), Some(value)) = (&event_family, row.get("#event_simpleName"))
                 && value.as_str() != Some(family)
@@ -2542,8 +2546,29 @@ impl QueryObservation {
                     {
                         crate::value_shapes::insert(earlier, tag);
                     }
+                } else {
+                    empty.insert(field);
                 }
             }
+        }
+        if fields.is_empty() {
+            let mut names = crate::app::uncredited_observation_fields(query_text, &[])?;
+            if names.is_empty() {
+                names.extend(empty);
+            }
+            if names.is_empty() {
+                return Err(fail(&format!(
+                    "{NO_FIELD_VALUE}. Save a complete result whose rows have fields with nonempty values."
+                )));
+            }
+            let shown = names.len().min(20);
+            let mut list = names[..shown].join(", ");
+            if names.len() > shown {
+                list.push_str(&format!(" and {} more", names.len() - shown));
+            }
+            return Err(fail(&format!(
+                "{NO_FIELD_VALUE}: {list}. {SAVE_FIELD_VALUES}"
+            )));
         }
         let mut observation = Self {
             id: String::new(),

@@ -8,7 +8,7 @@
 pub(crate) mod feedback;
 pub(crate) mod health;
 mod install;
-pub(crate) use install::same_state_file;
+pub(crate) use install::{same_state_file, shell_flag, shell_word};
 
 use crate::{
     inventory_cli::{self, default_inventory::Selected},
@@ -450,8 +450,12 @@ fn answer(context: String) -> String {
 
 /// JSON text with every character outside ASCII written as a `\u` escape.
 fn ascii_json(value: Value) -> String {
+    ascii_text(&value.to_string())
+}
+
+pub(crate) fn ascii_text(json: &str) -> String {
     let mut text = String::new();
-    for c in value.to_string().chars() {
+    for c in json.chars() {
         if c.is_ascii() {
             text.push(c);
         } else {
