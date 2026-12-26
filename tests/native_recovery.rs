@@ -474,6 +474,13 @@ struct MockBackend {
     audit_keys: Option<Vec<String>>,
     stops: Vec<String>,
     fail_on_start_call: Option<usize>,
+    /// What the sign-ins before the next searches meet, one after the other. `Some` is an outage
+    /// with the least time until another try, and `None` a refusal.
+    sign_ins: std::vec::IntoIter<Option<Duration>>,
+    sign_in_checkpoint: Option<PathBuf>,
+    sign_in_fails_first: bool,
+    signal_in_sign_in: bool,
+    start_delay: Option<Duration>,
     crash_on_start_call: Option<usize>,
     crash_on_poll_call: Option<usize>,
     fail_on_poll_call: Option<usize>,
@@ -505,6 +512,25 @@ impl SearchBackend for MockBackend {
         false
     }
 
+    fn sign_in(&mut self) -> Result<(), network::SignInFailure> {
+        if let Some(path) = &self.sign_in_checkpoint {
+            assert_eq!(mcp::resumable_info(path).unwrap()["in_flight"], false);
+        }
+        if self.starts.is_empty() && !self.sign_in_fails_first {
+            return Ok(());
+        }
+        if std::mem::take(&mut self.signal_in_sign_in) {
+            network::CANCELLED.store(true, Ordering::Relaxed);
+        }
+        self.sign_ins.next().map_or(Ok(()), |retry_after| {
+            let code = retry_after.map_or("AUTH_REJECTED", |_| "AUTH_TRANSPORT");
+            Err(network::SignInFailure {
+                diagnostic: Box::new(Diagnostic::error(code, "Synthetic sign-in failure.")),
+                retry_after,
+            })
+        })
+    }
+
     fn start(
         &mut self,
         view: &str,
@@ -520,6 +546,9 @@ impl SearchBackend for MockBackend {
         if self.crash_on_start_call == Some(call) {
             self.crash_on_start_call = None;
             panic!("synthetic crash after reserve before POST response");
+        }
+        if let Some(delay) = self.start_delay {
+            std::thread::sleep(delay);
         }
         if self.fail_on_start_call == Some(call) {
             self.fail_on_start_call = None;
@@ -814,6 +843,250 @@ fn a_search_without_an_answer_ends_or_pauses_the_run_however_late_its_job_is_del
     }
 }
 
+/// After the census, the run knows how many searches its sources take at least. If they cannot fit,
+/// it stops before it pays for any of them.
+#[test]
+fn a_census_that_finds_too_many_sources_stops_the_run_after_one_search() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let found = |count: usize| {
+        let source =
+            |n| json!({"#repo": "synthetic_repo", "#type": format!("type-{n}"), "events": "9"});
+        finished((0..count).map(source).collect())
+    };
+    let census = |change: Value| {
+        let request = mcp::resumable_request(&Run::new(Transport::Native, 1).state).unwrap();
+        let mut request = json!(request);
+        request["census"] = json!(true);
+        request["sources"] = json!([]);
+        for (key, value) in change.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        Run::with_request(Transport::Native, serde_json::from_value(request).unwrap())
+    };
+    let values: Vec<_> = (0..20).map(|n| format!("field.{n}")).collect();
+    for (change, sources, says) in [
+        (
+            json!({"depth": "full", "max_queries": 200}),
+            80,
+            &[
+                "80 sources",
+                "at least 241 searches",
+                "is 200",
+                "max_queries",
+            ][..],
+        ),
+        (
+            json!({"max_queries": 80}),
+            80,
+            &["80 sources", "81 searches", "is 80", "max_queries"],
+        ),
+        // A source that the request names and the census does not find still takes a search.
+        (
+            json!({"max_queries": 11, "sources": [{"repo": "quiet"}]}),
+            10,
+            &["11 sources", "12 searches"],
+        ),
+        // No run can send that many.
+        (
+            json!({"depth": "full", "max_queries": 1000, "value_fields": values}),
+            50,
+            &["50 sources", "at least 1151 searches", "1000"],
+        ),
+    ] {
+        let run = census(change.clone());
+        let mut backend = MockBackend {
+            replies: Some(("native-job-1", vec![Ok(found(sources))].into_iter())),
+            ..Default::default()
+        };
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((step.status, step.exit_code()), ("failed", 2), "{change}");
+        assert_eq!(backend.starts.len(), 1, "{change}");
+        let said = &step.diagnostics[0];
+        assert_eq!(said.code, "DISCOVERY_EVIDENCE");
+        for part in says {
+            assert!(said.message.contains(part), "{part}: {}", said.message);
+        }
+        assert!(said.message.contains("`sources`"), "{}", said.message);
+        let larger = said.message.contains("larger max_queries");
+        assert_eq!(larger, sources != 50, "{}", said.message);
+        // The census is kept, and the command that shows the run again says the same.
+        let saved = run.saved();
+        let captures = saved["session"]["captures"].as_object().unwrap();
+        let rows = captures.values().next().unwrap()["receipt"]["events"].clone();
+        assert_eq!(rows.as_array().unwrap().len(), sources);
+        let output = saved_native_command(&run.directory)
+            .arg("--resume")
+            .output()
+            .unwrap();
+        let report = native_failure_report(&output);
+        assert_eq!(report["diagnostics"][0]["message"], said.message.as_str());
+    }
+
+    // With one more search, the same census is enough.
+    let run = census(json!({"max_queries": 81}));
+    let mut backend = MockBackend {
+        replies: Some(("native-job-1", vec![Ok(found(80))].into_iter())),
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((step.status, step.answered), ("complete", 81));
+}
+
+/// A search without an answer is paid for as well. What is left has to be enough for the rest.
+#[test]
+fn a_run_stops_when_lost_searches_leave_too_few_for_the_sources_of_its_census() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let census = finished(json!([
+        {"#repo": "one", "events": "9"},
+        {"#repo": "two", "events": "9"},
+    ]));
+    // The census takes one search and each source one more. Either the census or a source is lost.
+    for (lost, max_queries, goes_on) in [(1, 3, false), (2, 3, false), (1, 4, true), (2, 4, true)] {
+        let request = mcp::resumable_request(&Run::new(Transport::Native, 1).state).unwrap();
+        let mut request = json!(request);
+        request["census"] = json!(true);
+        request["sources"] = json!([]);
+        request["max_queries"] = json!(max_queries);
+        let run = Run::with_request(Transport::Native, serde_json::from_value(request).unwrap());
+        let job = if lost == 1 {
+            "native-job-2"
+        } else {
+            "native-job-1"
+        };
+        let mut backend = MockBackend {
+            fail_on_poll_call: Some(lost),
+            replies: Some((job, vec![Ok(census.clone())].into_iter())),
+            ..Default::default()
+        };
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((step.status, step.answered), ("paused", lost - 1));
+        mcp::resume(&run.state).unwrap();
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        let report = json!(step);
+        if goes_on {
+            assert_eq!((step.status, step.answered), ("complete", 3), "{report}");
+            continue;
+        }
+        assert_eq!((step.status, step.answered), ("failed", 1), "{report}");
+        assert_eq!(backend.starts.len(), 2, "{report}");
+        let said = &step.diagnostics[0].message;
+        for part in [
+            "2 sources",
+            "3 searches",
+            "max_queries is 3",
+            "1 search gave no answer",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
+    // A source without events takes only the search that said so.
+    let request = mcp::resumable_request(&Run::new(Transport::Native, 1).state).unwrap();
+    let mut request = json!(request);
+    request["census"] = json!(true);
+    request["sources"] = json!([]);
+    request["depth"] = json!("full");
+    request["max_queries"] = json!(7);
+    let run = Run::with_request(Transport::Native, serde_json::from_value(request).unwrap());
+    let mut backend = MockBackend {
+        replies: Some(("native-job-1", vec![Ok(census)].into_iter())),
+        ..Default::default()
+    };
+    backend.signal_after_stop = true;
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let quiet = finished(json!([{"total": "0"}]));
+    backend.replies = Some(("native-job-2", vec![Ok(quiet)].into_iter()));
+    backend.fail_on_poll_call = Some(3);
+    mcp::resume(&run.state).unwrap();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(
+        (step.status, step.answered),
+        ("paused", 2),
+        "{}",
+        json!(step)
+    );
+    mcp::resume(&run.state).unwrap();
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    assert!(backend.starts.len() > 3);
+}
+
+/// The provider's own words say what to change. They stay readable, whenever the job is deleted.
+#[test]
+fn a_report_shows_what_the_provider_said_about_an_unusable_result() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let long = "far too long ".repeat(200);
+    for (key, value, code, says) in [
+        (
+            "warnings",
+            json!(["Some data was skipped.\nUse a shorter window."]),
+            "SEARCH_INCOMPLETE",
+            &["warnings: Some data was skipped.Use a shorter window."][..],
+        ),
+        (
+            "metaData",
+            json!({"warnings": [{"message": "Group limit reached"}], "eventsSkipped": 3}),
+            "SEARCH_INCOMPLETE",
+            &[
+                "metaData.warnings: Group limit reached",
+                "metaData.eventsSkipped: 3",
+            ],
+        ),
+        // Three facts fit. What the provider wrote comes before what it only marked.
+        (
+            "metaData",
+            json!({
+                "warnings": ["Group limit reached", "Some data was skipped"],
+                "eventsSkipped": 3, "limitReached": true, "partial": true,
+            }),
+            "SEARCH_INCOMPLETE",
+            &["(metaData.warnings: Group limit reached; Some data was skipped; metaData."],
+        ),
+        (
+            "errors",
+            json!(["Unknown field"]),
+            "SEARCH_ERRORS",
+            &["errors: Unknown field"],
+        ),
+        (
+            "warnings",
+            json!([long]),
+            "SEARCH_INCOMPLETE",
+            &["far too long"],
+        ),
+    ] {
+        for late in [false, true] {
+            let run = Run::new(Transport::Native, 3);
+            let mut reply = finished(json!([{"events": "10"}]));
+            reply[key] = value.clone();
+            let mut backend = MockBackend {
+                replies: Some(("native-job-2", vec![Ok(reply)].into_iter())),
+                blocked_stop: late.then_some(("native-job-2", 403)),
+                ..Default::default()
+            };
+            mcp::run_native(&run.state, &mut backend).unwrap();
+            if late {
+                backend.blocked_stop = None;
+                mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
+            }
+            let output = saved_native_command(&run.directory).output().unwrap();
+            let report = native_failure_report(&output);
+            let said = &report["diagnostics"][0];
+            assert_eq!(said["code"], code);
+            let said = said["message"].as_str().unwrap();
+            for part in says {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            // Which search it was. The second source is a type.
+            assert!(said.contains(r##"#type = "two""##), "{said}");
+            assert!(said.len() < 1000, "{said}");
+        }
+    }
+}
+
 /// A search needs two seconds. A run with less time left is over, and nothing says that it is not.
 #[test]
 fn a_run_without_time_for_a_search_ends_instead_of_asking_for_resume() {
@@ -1003,6 +1276,216 @@ fn mistaken_native_sign_in_can_be_corrected_on_resume() {
     assert_eq!(backend.starts.len(), 3);
     assert_eq!(backend.starts[1], backend.starts[2]);
     assert_ne!(backend.starts[0], backend.starts[2]);
+}
+
+/// Nobody can reach the provider for a while. The searches that were never sent are free, and the
+/// run is still good when the provider is back.
+#[test]
+fn an_outage_uses_up_none_of_the_searches() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for code in ["AUTH_TRANSPORT", "HTTP_CONNECT"] {
+        // Two sources need both searches of this run.
+        let run = Run::new(Transport::Native, 2);
+        let mut backend = MockBackend {
+            start_error_code: Some(code),
+            reported_phase: Some(DispatchPhase::PrePostFailed),
+            cleanup_clock: Some(Instant::now()),
+            ..Default::default()
+        };
+        for tries in 0..5 {
+            backend.fail_on_start_call = Some(2 + tries);
+            if tries > 0 {
+                mcp::resume(&run.state).unwrap();
+            }
+            let step = mcp::run_native(&run.state, &mut backend).unwrap();
+            let report = json!(step);
+            assert_eq!((step.status, step.exit_code()), ("paused", 3), "{report}");
+            assert_eq!(step.answered, 1, "{report}");
+            assert_eq!(report["cost"]["searches"]["used"], 1, "{report}");
+            let said = &step.diagnostics[0];
+            assert_eq!(said.code, code);
+            assert!(said.message.contains("No search was sent"), "{report}");
+            assert!(said.message.contains("--resume"), "{report}");
+            let status = cleanup_status_cli(&run);
+            assert_eq!(status["attempts"], 1, "{status}");
+            assert_eq!(status["in_flight"], false, "{status}");
+            let next = status["next_action"].as_str().unwrap();
+            assert!(next.contains("--resume"), "{next}");
+        }
+        mcp::resume(&run.state).unwrap();
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", 2), "{code}");
+    }
+}
+
+/// A short outage between two searches does not even stop the run. The wait is not search time, and
+/// no search is on record that a killed program would have to settle.
+#[test]
+fn a_run_waits_for_the_end_of_a_short_outage() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let delay = Duration::from_millis(400);
+    let run = Run::new(Transport::Native, 2);
+    let least = [0, 9, 0].map(|least| Some(Duration::from_secs(least)));
+    let mut backend = MockBackend {
+        sign_ins: Vec::from(least).into_iter(),
+        sign_in_checkpoint: Some(run.state.clone()),
+        cleanup_clock: Some(Instant::now()),
+        cleanup_delay: Some(delay),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!((step.status, step.answered), ("complete", 2));
+    assert_eq!(backend.cleanup_waits, [1, 9, 4].map(Duration::from_secs));
+    let [(_, first), (_, second)] = backend.deadlines[..] else {
+        panic!("{:?}", backend.deadlines)
+    };
+    assert!(second.saturating_duration_since(first) >= 3 * delay);
+    // The search time and the waits do not overlap, however slow the machine is.
+    let active = mcp::resumable_info(&run.state).unwrap()["active_milliseconds"].clone();
+    let active = Duration::from_millis(active.as_u64().unwrap());
+    assert!(active + 3 * delay <= elapsed, "{active:?} {elapsed:?}");
+}
+
+/// How long a command waits before it pauses the run, and that every later command waits as well.
+#[test]
+fn a_longer_outage_or_a_refused_sign_in_pauses_the_run_after_a_bounded_wait() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let outage = Some(Duration::ZERO);
+    for (failure, first, code, seconds) in [
+        (outage, false, "AUTH_TRANSPORT", 121),
+        // Without a saved answer there is nothing to wait for.
+        (outage, true, "AUTH_TRANSPORT", 1),
+        (None, false, "AUTH_REJECTED", 1),
+        (None, true, "AUTH_REJECTED", 1),
+    ] {
+        let run = Run::new(Transport::Native, 2);
+        let begin = Instant::now();
+        let mut backend = MockBackend {
+            sign_in_fails_first: first,
+            cleanup_clock: Some(begin),
+            ..Default::default()
+        };
+        for command in 1..=3 {
+            backend.sign_ins = vec![failure; 100].into_iter();
+            if command > 1 {
+                mcp::resume(&run.state).unwrap();
+            }
+            let step = mcp::run_native(&run.state, &mut backend).unwrap();
+            let report = json!(step);
+            assert_eq!((step.status, step.exit_code()), ("paused", 3), "{report}");
+            assert_eq!(step.answered, usize::from(!first), "{report}");
+            assert_eq!(step.diagnostics[0].code, code, "{report}");
+            let said = &step.diagnostics[0].message;
+            assert!(said.contains("No search was sent"), "{report}");
+            assert_eq!(report["cost"]["searches"]["used"], step.answered);
+            // A program that is killed here leaves no search that somebody has to settle.
+            let attempts = run.saved()["session"]["attempts"].clone();
+            assert_eq!(attempts.as_array().unwrap().len(), step.answered);
+            let waited = backend.cleanup_clock.unwrap() - begin;
+            assert_eq!(waited, Duration::from_secs(command * seconds), "{report}");
+        }
+        assert_eq!(backend.starts.len(), usize::from(!first));
+        backend.sign_ins = vec![].into_iter();
+        mcp::resume(&run.state).unwrap();
+        let step = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", 2));
+    }
+}
+
+/// Ctrl-C ends the wait for the provider.
+#[test]
+fn a_cancelled_wait_for_the_provider_pauses_the_run() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = MockBackend {
+        sign_ins: vec![Some(Duration::ZERO); 100].into_iter(),
+        cleanup_clock: Some(Instant::now()),
+        cancel_cleanup_wait: true,
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    assert_eq!((step.status, step.answered), ("paused", 1));
+    assert_eq!(backend.cleanup_waits.len(), 1);
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(cleanup_status_cli(&run)["attempts"], 1);
+}
+
+/// Ctrl-C during a sign-in that works comes before the search.
+#[test]
+fn a_run_that_is_cancelled_while_it_signs_in_starts_no_search() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = MockBackend {
+        signal_in_sign_in: true,
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    assert_eq!((step.status, step.answered), ("paused", 1));
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(cleanup_status_cli(&run)["attempts"], 1);
+    mcp::resume(&run.state).unwrap();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((step.status, step.answered), ("complete", 2));
+}
+
+/// A search that was not sent takes none of the time for searches.
+#[test]
+fn a_connection_that_does_not_open_uses_up_no_search_time() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = MockBackend {
+        signal_after_stop: true,
+        ..Default::default()
+    };
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let active = || mcp::resumable_info(&run.state).unwrap()["active_milliseconds"].clone();
+    let before = active();
+    mcp::resume(&run.state).unwrap();
+    backend.fail_on_start_call = Some(2);
+    backend.start_error_code = Some("HTTP_CONNECT");
+    backend.reported_phase = Some(DispatchPhase::PrePostFailed);
+    backend.start_delay = Some(Duration::from_millis(100));
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((step.status, step.answered), ("paused", 1));
+    assert_eq!(active(), before);
+    mcp::resume(&run.state).unwrap();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((step.status, step.answered), ("complete", 2));
+}
+
+/// An earlier release kept every search that it could not send, and each used up one of the run.
+#[test]
+fn a_run_that_an_earlier_outage_used_up_goes_on() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 5);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(2),
+        start_error_code: Some("AUTH_TRANSPORT"),
+        reported_phase: Some(DispatchPhase::PrePostFailed),
+        cleanup_clock: Some(Instant::now()),
+        ..Default::default()
+    };
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    let mut saved = run.saved();
+    let attempts = saved["session"]["attempts"].as_array_mut().unwrap();
+    let unsent = attempts[1].clone();
+    attempts.resize(5, unsent);
+    run.save(&saved);
+    mcp::resume(&run.state).unwrap();
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((step.status, step.answered), ("complete", 2));
 }
 
 #[test]
@@ -1244,29 +1727,24 @@ fn opt_out_is_accepted_only_for_saved_native_execution() {
     );
 }
 
-/// The searches of a saved run carry a tag unless the user asks for none.
+/// The program signs in before it writes anything about a search.
 #[test]
-fn saved_native_searches_are_tagged_unless_the_user_opts_out() {
-    // Every connection goes to this proxy, which refuses it. So the sign-in fails after the search
-    // was saved, and nothing leaves the machine.
+fn a_failed_sign_in_of_the_program_leaves_no_search_on_record() {
+    // Every connection goes to this proxy, which refuses it. So nothing leaves the machine.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || listener.incoming().for_each(drop));
-    for (flag, tagged) in [
-        (None, true),
-        (Some("--audit-correlation"), true),
-        (Some("--no-audit-correlation"), false),
-    ] {
-        let run = Run::new(Transport::Native, 2);
-        let credentials = run.write_evidence(
-            "credentials.json",
-            &json!({"client_id": "synthetic", "client_secret": "synthetic"}),
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+    let run = Run::new(Transport::Native, 2);
+    let credentials = run.write_evidence(
+        "credentials.json",
+        &json!({"client_id": "synthetic", "client_secret": "synthetic"}),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for resume in [None, Some("--resume")] {
         let mut command = cli_support::command_in(&run.directory);
         for name in [
             "NO_PROXY",
@@ -1283,17 +1761,21 @@ fn saved_native_searches_are_tagged_unless_the_user_opts_out() {
             .arg(&run.state)
             .arg("--credentials-file")
             .arg(&credentials)
-            .args(flag)
+            .args(resume)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            report["diagnostics"][0]["code"], "AUTH_TRANSPORT",
-            "{report}"
-        );
-        let attempt = &run.saved()["session"]["attempts"][0];
-        assert_eq!(attempt["audit_key"].is_string(), tagged, "{flag:?}");
+        let said = &report["diagnostics"][0];
+        assert_eq!(said["code"], "AUTH_TRANSPORT", "{report}");
+        let said = said["message"].as_str().unwrap();
+        assert!(said.contains("No search was sent"), "{said}");
+        assert_eq!(run.saved()["session"]["attempts"], json!([]));
+        let status = cleanup_status_cli(&run);
+        assert_eq!(status["attempts"], 0, "{status}");
+        assert_eq!(status["in_flight"], false, "{status}");
+        let next = status["next_action"].as_str().unwrap();
+        assert!(next.contains("--resume"), "{next}");
     }
 }
 
@@ -3158,60 +3640,33 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     let keys = backend.audit_keys.clone().unwrap();
     let before_bytes = fs::read(&run.state).unwrap();
 
-    for resume_args in [
-        &["--resume"][..],
+    // With and without `--resume`, and without usable credentials, the command says the same.
+    for args in [
+        &[][..],
         &["--resume"],
         &["--resume", "--credentials-file", "missing-creds.json"],
     ] {
-        let failure = cli_discover(&run.directory, &run.state, resume_args, 2);
-        assert_eq!(failure["answered"], 1);
-        assert_eq!(failure["max_queries"], 4);
-        assert_eq!(failure["checkpoint"]["status"], "cleanup-pending");
-        assert_eq!(failure["checkpoint"]["in_flight"], true);
-        assert_eq!(
-            failure["checkpoint"]["cleanup_summary"]["manual_settlement_required"],
-            1
-        );
-        assert!(
-            failure["checkpoint"]["next_action"]
-                .as_str()
-                .unwrap()
-                .contains("--settle-native")
-        );
-        let report_text = failure.to_string();
+        let step = cli_discover(&run.directory, &run.state, args, 3);
+        assert_eq!(step["status"], "cleanup-pending", "{args:?}");
+        assert_eq!(step["answered"], 1);
+        assert_eq!(step["max_queries"], 4);
+        let report_text = step.to_string();
         assert!(!report_text.contains(&keys[1]));
         assert!(!report_text.contains("native-job-1"));
         assert!(!report_text.contains("#repo"));
-        let err = &failure["diagnostics"][0];
-        assert_eq!(err["code"], "DISCOVERY_CLEANUP_PENDING", "{resume_args:?}");
-        let msg = err["message"].as_str().unwrap();
-        assert!(msg.contains("--write-lookup"), "{msg}");
-        assert!(msg.contains("--settle-native"), "{msg}");
-        assert!(msg.contains("correlate"), "{msg}");
-        assert!(!msg.contains("00000000000000000000000000000000"), "{msg}");
-        assert!(!msg.contains("native-job-1"), "{msg}");
-        assert!(!msg.contains(&keys[1]), "{msg}");
-        assert!(
-            msg.contains("Resuming after settlement runs the unanswered search again."),
-            "{msg}"
-        );
+        let said = &step["diagnostics"][0];
+        assert_eq!(said["code"], "DISCOVERY_CLEANUP_PENDING", "{args:?}");
+        let said = said["message"].as_str().unwrap();
+        for part in [
+            "--write-lookup",
+            "--settle-native",
+            "correlate",
+            "Resuming after settlement runs the unanswered search again.",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("00000000000000000000000000000000"), "{said}");
     }
-    assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
-
-    // Non-resume execution without credentials also surfaces cleanup-pending (exit 3) rather
-    // than AUTH_MISSING and leaves checkpoint bytes intact.
-    let pending_step = cli_discover(&run.directory, &run.state, &[], 3);
-    assert_eq!(pending_step["status"], "cleanup-pending");
-    assert_eq!(
-        pending_step["diagnostics"][0]["code"],
-        "DISCOVERY_CLEANUP_PENDING"
-    );
-    assert_eq!(pending_step["answered"], 1);
-    let pending_text = pending_step["diagnostics"][0]["message"].as_str().unwrap();
-    assert!(
-        pending_text.contains("Resuming after settlement runs the unanswered search again."),
-        "{pending_text}"
-    );
     assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
 
     // 2. Crash after reserve (status="needs-probes", dispatch_phase="reserved", job_id=None):
@@ -3227,21 +3682,13 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         }))
         .is_err()
     );
-    let crashed_bytes = fs::read(&crashed.state).unwrap();
-    let crash_resume = cli_discover(&crashed.directory, &crashed.state, &["--resume"], 2);
-    assert_eq!(
-        crash_resume["diagnostics"][0]["code"],
-        "DISCOVERY_CLEANUP_PENDING"
-    );
-    assert_eq!(crash_resume["checkpoint"]["status"], "needs-probes");
-    assert_eq!(crash_resume["checkpoint"]["in_flight"], true);
-    assert_eq!(fs::read(&crashed.state).unwrap(), crashed_bytes);
-    let crash_step = cli_discover(&crashed.directory, &crashed.state, &[], 3);
-    assert_eq!(crash_step["status"], "cleanup-pending");
-    assert_eq!(
-        crash_step["diagnostics"][0]["code"],
-        "DISCOVERY_CLEANUP_PENDING"
-    );
+    let attempts = crashed.saved()["session"]["attempts"].clone();
+    for args in [&["--resume"][..], &[]] {
+        let step = cli_discover(&crashed.directory, &crashed.state, args, 3);
+        assert_eq!(step["status"], "cleanup-pending");
+        assert_eq!(step["diagnostics"][0]["code"], "DISCOVERY_CLEANUP_PENDING");
+        assert_eq!(crashed.saved()["session"]["attempts"], attempts);
+    }
 
     // 3. Failed settlement leaves checkpoint untouched and unresolved attempt preserved across
     // restart.
@@ -3286,7 +3733,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     );
     assert_eq!(after_failed["cleanup_summary"]["api_confirmed_cleanups"], 1);
     assert_eq!(
-        cli_discover(&run.directory, &run.state, &["--resume"], 2)["diagnostics"][0]["code"],
+        cli_discover(&run.directory, &run.state, &["--resume"], 3)["diagnostics"][0]["code"],
         "DISCOVERY_CLEANUP_PENDING"
     );
 

@@ -3253,7 +3253,9 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     if diagnostic.code == "MCP_PROBE_REQUIRED" {
         match pending(state) {
             Ok(probes) if !probes.is_empty() => {
-                if let Err(d) = check_finished_size(state) {
+                if let Err(d) =
+                    check_finished_size(state).and_then(|()| session::check_census(state))
+                {
                     return fail_state(writer, state, d);
                 }
                 // A timely earlier answer does not extend the budget for later measurements.

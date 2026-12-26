@@ -5,6 +5,7 @@
 //! 3. A start with an unknown outcome is neither repeated nor forgotten until evidence settles it.
 //! 4. An answer that arrived is never lost, and its search is never sent again.
 //! 5. The finished map is the map of a run without trouble.
+//! 6. A search that was never sent costs nothing and needs no evidence.
 //!
 //! What happened comes from the provider's own books and not from the checkpoint. Every test run
 //! uses the same inputs; `PROPTEST_RNG_SEED` gives other ones. A run takes as long as hundreds of
@@ -59,6 +60,8 @@ struct Trouble {
 enum Start {
     Works,
     Refused,
+    /// No connection opens, so nothing is sent.
+    Unsent,
     /// The connection drops before the job ID arrives.
     Lost {
         runs: bool,
@@ -118,6 +121,12 @@ impl Provider {
         last.is_some_and(|x| x.trouble.start == Start::Refused)
     }
 
+    /// The searches that may have reached the provider.
+    fn sent(&self) -> usize {
+        let sent = |x: &&Job| x.trouble.start != Start::Unsent;
+        self.jobs.iter().filter(sent).count()
+    }
+
     /// The search whose start had an unknown outcome that nothing has settled yet.
     fn lost(&mut self) -> Option<(usize, &mut Job)> {
         let mut jobs = self.jobs.iter_mut().enumerate();
@@ -152,6 +161,7 @@ impl network::SearchBackend for Provider {
         let (running, over, answer) = match trouble.start {
             Start::Works => (true, false, Ok(self.jobs.len().to_string())),
             Start::Refused => (false, true, Err("HTTP_START_REJECTED")),
+            Start::Unsent => (false, true, Err("HTTP_CONNECT")),
             Start::Lost { runs } => (runs, false, Err("HTTP_TRANSPORT")),
         };
         self.jobs.push(Job {
@@ -198,6 +208,14 @@ impl network::SearchBackend for Provider {
         }
         job.accepted |= job.answered.is_some();
         (job.running, job.over) = (false, true);
+        Ok(())
+    }
+
+    fn wait_for_cleanup_retry(
+        &mut self,
+        _: std::time::Duration,
+        _: std::time::Instant,
+    ) -> Result<(), Diagnostic> {
         Ok(())
     }
 }
@@ -441,6 +459,10 @@ fn finish(run: &mut Run, troubles: &[Trouble], hours: i64) -> Result<(), &'stati
             if now.answered < run.provider.accepted() {
                 return Err("4: an answer is lost");
             }
+            let state = run.folder.join("state");
+            if mcp::resumable_info(&state).unwrap()["attempts"] != run.provider.sent() {
+                return Err("6: a search that was never sent counts");
+            }
             match now.status {
                 "complete" => return Ok(()),
                 "failed" if lost => return Err("3: an unknown start is forgotten"),
@@ -567,4 +589,12 @@ fn a_run_waits_for_evidence_about_an_unknown_start() {
         ..FINE
     });
     holds(12, [5, 0, 5, 5, 5], 0, after_answers(trouble));
+}
+
+/// However often no connection opens, the run goes on when one does.
+#[test]
+fn a_run_finishes_after_searches_that_were_never_sent() {
+    let start = prop_oneof![3 => Just(Start::Unsent), 1 => Just(Start::Lost { runs: true })];
+    let trouble = start.prop_map(|start| Trouble { start, ..FINE });
+    holds(8, [0, 0, 0, 3, 3], 0, after_answers(trouble));
 }

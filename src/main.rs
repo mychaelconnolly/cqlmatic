@@ -2658,12 +2658,12 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     }
                     Err(diagnostic) => return Err(diagnostic),
                 };
-                let mut client = network::FalconClient::new(&request.environment, credentials)?;
-                if no_audit_correlation {
-                    client.disable_audit_correlation();
-                } else if audit_correlation {
-                    client.enable_audit_correlation();
-                }
+                let mut client = saved_run_client(
+                    &request.environment,
+                    credentials,
+                    audit_correlation,
+                    no_audit_correlation,
+                )?;
                 let result = if resume || info["in_flight"] == true {
                     resume_native_discovery(&state, info["in_flight"] == true, &mut client, || {
                         admit(&request)
@@ -2842,7 +2842,7 @@ fn run_offline_native_state(
         .as_u64()
         .unwrap_or(0);
 
-    if resume && manual > 0 && automatic == 0 {
+    if resume && status == "failed" && manual > 0 && automatic == 0 {
         let guidance = cleanup["next_action"]
             .as_str()
             .filter(|text| !text.is_empty())
@@ -2857,8 +2857,8 @@ fn run_offline_native_state(
         ));
     }
 
-    let offline_step_only = (!resume
-        && ((pending_total > 0 && automatic == 0) || status == "paused"))
+    let offline_step_only = (pending_total > 0 && automatic == 0)
+        || (!resume && status == "paused")
         || matches!(status, "activated" | "activating" | "activation-blocked")
         || (status == "failed" && pending_total == 0);
     if !offline_step_only {
@@ -2867,6 +2867,22 @@ fn run_offline_native_state(
 
     let mut guard = OfflineNativeGuard;
     mcp::run_native(state, &mut guard).map(Some)
+}
+
+/// The searches of a saved run carry a tag unless the user asks for none.
+fn saved_run_client(
+    environment: &EnvironmentId,
+    credentials: network::Credentials,
+    audit_correlation: bool,
+    no_audit_correlation: bool,
+) -> Result<network::FalconClient, Diagnostic> {
+    let mut client = network::FalconClient::new(environment, credentials)?;
+    if no_audit_correlation {
+        client.disable_audit_correlation();
+    } else if audit_correlation {
+        client.enable_audit_correlation();
+    }
+    Ok(client)
 }
 
 fn resume_native_discovery(
@@ -3246,6 +3262,49 @@ mod tests {
             assert_eq!(result.unwrap_err().code, "AUTH_FILE", "attempt {attempt}");
             assert!(!receipt.exists());
             assert!(!pack.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_native_searches_are_tagged_unless_the_user_opts_out() {
+        use cqlmatic::network::SearchBackend;
+        let dir = test_directory();
+        let file = dir.join("credentials.json");
+        let secret = json!({"client_id": "synthetic", "client_secret": "synthetic"});
+        std::fs::write(&file, secret.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let request: discovery::DiscoverRequest =
+            serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+        for (flag, tagged) in [
+            (None, true),
+            (Some("--audit-correlation"), true),
+            (Some("--no-audit-correlation"), false),
+        ] {
+            let words = "cqlmatic env discover --execute --state state.json".split(' ');
+            let Some(Command::Env {
+                command:
+                    EnvCommand::Discover {
+                        audit_correlation,
+                        no_audit_correlation,
+                        ..
+                    },
+            }) = Cli::try_parse_from(words.chain(flag)).unwrap().command
+            else {
+                panic!("expected parsed env discover command")
+            };
+            let mut client = saved_run_client(
+                &request.environment,
+                network::Credentials::load(Some(&file), &request.environment).unwrap(),
+                audit_correlation,
+                no_audit_correlation,
+            )
+            .unwrap();
+            assert_eq!(client.stage_audit_key(&"0".repeat(64)), tagged, "{flag:?}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
