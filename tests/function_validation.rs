@@ -2061,6 +2061,11 @@ fn lookup_modes_count_keys_and_check_case_options() {
         r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=true, strict=true)"#,
         "CQL_ARGUMENT_VALUE",
     );
+    invalid(
+        r#"match(file="lookup.csv", field=[ip,host], column=[a,b], glob=true, strict=true)"#,
+        "CQL_GLOB_MATCH_KEYS",
+    );
+    ready(r#"match(file="lookup.csv", field=[ip], column=[a], glob=true, strict=true)"#);
     ready(r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=false, strict=true)"#);
     ready(r#"match(file="lookup.csv", field=ip, mode=glob, ignoreCase=true, strict=true)"#);
     ready(
@@ -2108,6 +2113,14 @@ fn lookup_names_and_table_usage_are_checked() {
 #[test]
 fn correlation_needs_two_queries_and_connected_mandatory_queries() {
     invalid("correlate(A:{kind=a})", "CQL_CORRELATION_BINDINGS");
+    unsupported(
+        "correlate(A:{kind=a}, B:{kind=b}, globalConstraints=?g)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+    unsupported(
+        "correlate(A:{kind=a | case {* | user <=> B.user}}, B:{kind=b})",
+        "CQL_UNSUPPORTED_LINK_CONTEXT",
+    );
     ready(r#"correlate(A:{kind=a}, aggregation=[N:{count()} after:"A"])"#);
     for query in [
         "correlate(A:{kind=a}, B:{kind=b})",
@@ -2162,6 +2175,8 @@ fn format_counts_referenced_fields_and_checks_specifiers() {
         r#"format("%,.2f and %hX", field=[a,b])"#,
         r#"format("%,i", field=a)"#,
         r#"format("%1$tY-%<tm", field=@timestamp)"#,
+        r#"format("%tY-%<tm-%<td", field=@timestamp)"#,
+        r#"format("%s %<s", field=a)"#,
         r#"format("static%n", field=[])"#,
     ] {
         ready(query);
@@ -2179,6 +2194,7 @@ fn time_arguments_check_literal_syntax() {
         r#"formatTime("%2d", as=day)"#,
         r#"formatTime("%Y", as=day, timezone="Europe/Nowhere City")"#,
         r#"formatTime("%Y", as=day, timezone="GMT+18:01")"#,
+        r#"formatTime("%Y", as=day, timezone="+19:00")"#,
         r#"parseTimestamp("YYYY-MM-DDTHH:mm:ssZ", field=ts)"#,
         r#"parseTimestamp("iso8601", field=ts)"#,
         r#"parseTimestamp("yyyy'T", field=ts)"#,
@@ -2275,6 +2291,7 @@ fn replace_reports_references_to_missing_regex_groups() {
     for query in [
         r#"replace("(a)", with="$2", field=x)"#,
         r#"replace("(a)", with="$10", field=x)"#,
+        r#"replace("(a)", replacement="$2", field=x)"#,
         r#"replace("(a)", with="$", field=x)"#,
         r#"replace("(?<tag>a)", with="${tag}", field=x)"#,
         r#"replace("(?:a)(b)", with="$2", field=x)"#,
@@ -2329,5 +2346,72 @@ fn generation_checks_argument_values_after_lowering() {
             result.diagnostics.iter().any(|d| d.code == code),
             "{result:?}"
         );
+    }
+}
+
+#[test]
+fn timestamp_epoch_aliases_are_case_insensitive() {
+    for format in [
+        "nanoseconds",
+        "NanoSeconds",
+        "unixtimemilliseconds",
+        "UnixTimeMilliseconds",
+    ] {
+        ready(&format!(r#"parseTimestamp("{format}", field=ts)"#));
+    }
+}
+
+#[test]
+fn conversion_accepts_subsecond_rate_units() {
+    for rate in ["ms", "us", "ns"] {
+        ready(&format!(r#"unit:convert(rate, to="MB/{rate}")"#));
+    }
+}
+
+#[test]
+fn unknown_functions_leave_table_usage_unresolved() {
+    unsupported(
+        r#"defineTable(name="t", query={a=1}, include=[b]) | lookup(t, on=b)"#,
+        "CQL_UNSUPPORTED_FUNCTION",
+    );
+    ready(r#"remoteTable(connection=c, name=t, query="select user from events") | count()"#);
+}
+
+#[test]
+fn table_names_cannot_contain_periods() {
+    for table in ["x.csv", "x.y", ".x"] {
+        invalid(
+            &format!(
+                r#"defineTable(name="{table}", query={{a=1}}, include=[b]) | readFile("{table}")"#
+            ),
+            "CQL_ARGUMENT_VALUE",
+        );
+    }
+    ready(r#"defineTable(name="x-y", query={a=1}, include=[b]) | readFile("x-y")"#);
+}
+
+#[test]
+fn collect_and_rename_reject_empty_lists() {
+    for query in [
+        "collect([])",
+        "collect(fields=[], limit=2)",
+        "rename([])",
+        "rename(field=[])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    ready("collect([a], limit=2)");
+    ready("rename([[a,b]])");
+}
+
+#[test]
+fn format_rejects_widths_above_the_field_width_limit() {
+    ready(r#"format("%1048576s", field=a)"#);
+    for query in [
+        r#"format("%1048577s", field=a)"#,
+        r#"format("%1$01048577s", field=a)"#,
+        r#"format("%2147483648s", field=a)"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
     }
 }
