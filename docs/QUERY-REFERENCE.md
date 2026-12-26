@@ -351,6 +351,8 @@ Element pipelines cannot aggregate, replace or define an event stream. These res
 
 `array:append`, `dedup`, `drop`, `rename` and `sort` operate on indexed scalar arrays; traversal gaps and destination reuse can change what survives. `array:reduceAll` reduces elements across events, `array:reduceRow` reduces each event's array, and `array:reduceColumn` groups corresponding indices across events. Union/intersection have aggregate set semantics and no promised output ordering. Their feature prerequisites do not apply to every function in the array namespace.
 
+For `sort` and `table`, give one `order` or `type` value for all sort keys, or one value per key. For `table`, the keys come from `sortby`. Use either `order` or the legacy `reverse` argument.
+
 ### Mixed sources, joins and tables
 
 Join/match keys must be nonempty and have equal arity; repeated slots still count. Join mode is inner/left. Join limit is 1..200,000; `max` must be positive. Joining with omitted include imports no extra fields in the profile. Check cardinality and subquery caps; post-join row order is not established. External windows/views remain independent from source selectors and require deployment review.
