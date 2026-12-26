@@ -2136,3 +2136,69 @@ fn correlation_needs_two_queries_and_connected_mandatory_queries() {
         ready(query);
     }
 }
+
+#[test]
+fn format_counts_referenced_fields_and_checks_specifiers() {
+    for query in [
+        r#"format("%s on %s", field=[user])"#,
+        r#"format("%s", field=[user,host])"#,
+        r#"format("{} {}", field=[user,host])"#,
+        r#"format("%q", field=user)"#,
+        r#"format("%tJ", field=user)"#,
+        r#"format("%1$s %<s", field=[user,host])"#,
+        r#"format("%0$s", field=user)"#,
+        r#"format("broken %", field=[])"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"format("%1$s %1$s", field=user)"#,
+        r#"format("100%% %s", field=user)"#,
+        r#"format("%2$s %s %s", field=[user,host])"#,
+        r#"format("%2$s %<s", field=[user,host])"#,
+        r#"format("%s %% %<s", field=[user,host])"#,
+        r#"format("%2$s", field=[user,user])"#,
+        r#"format("%,.2f and %hX", field=[a,b])"#,
+        r#"format("%1$tY-%<tm", field=@timestamp)"#,
+        r#"format("static%n", field=[])"#,
+    ] {
+        ready(query);
+    }
+    unsupported(r#"format("%s", field=?fields)"#, "CQL_UNSUPPORTED_PARAMETER");
+}
+
+#[test]
+fn time_arguments_check_literal_syntax() {
+    for query in [
+        r#"formatTime("%J", as=day)"#,
+        r#"formatTime("%2d", as=day)"#,
+        r#"formatTime("%Y", as=day, timezone="Europe/Nowhere City")"#,
+        r#"formatTime("%Y", as=day, timezone="GMT+18:01")"#,
+        r#"parseTimestamp("YYYY-MM-DDTHH:mm:ssZ", field=ts)"#,
+        r#"parseTimestamp("iso8601", field=ts)"#,
+        r#"parseTimestamp("yyyy'T", field=ts)"#,
+        r#"parseTimestamp("MMMMMM", field=ts)"#,
+        r#"parseTimestamp("yyyy]", field=ts)"#,
+        r#"x := duration("5 parsecs")"#,
+        r#"duration("1h30m")"#,
+        r#"duration("9223372036854775808ms")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"formatTime("%FT%T%z %%", as=day, timezone="Etc/GMT+5")"#,
+        r#"formatTime("%Y", as=day, timezone="UTC+05:30")"#,
+        r#"formatTime("%Y", as=day, timezone="Europe/New_Region")"#,
+        r#"formatTime("%Y", as=day, timezone=Mars)"#,
+        r#"parseTimestamp("yyyy-MM-dd'T'HH:mm:ss[.SSSSSSSSS]XXXXX", field=ts)"#,
+        r#"parseTimestamp("YYYY-MM-DD", field=ts)"#,
+        r#"parseTimestamp("SECONDS", field=ts)"#,
+        r#"parseTimestamp("yyyy-MM-dd['T'HH:mm", field=ts)"#,
+        r#"duration("0ms")"#,
+        r#"duration("1 month")"#,
+        r#"duration("5 hrs")"#,
+    ] {
+        ready(query);
+    }
+    unsupported(r#"formatTime("%Y", as=day, timezone=?tz)"#, "CQL_UNSUPPORTED_PARAMETER");
+}
