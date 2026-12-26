@@ -114,7 +114,7 @@ def release_metadata(files):
 NAMED_RELEASE = re.compile(r"""(?mx)(?:
     cqlmatic@ | cqlmatic-v? | CQLmatic[/\\]v | cqlmatic/(?:blob|releases/tag)/v | refs/tags/v
     | \b(?:[Ii]nstall|Release|Try|annotated)\ `?v | \[v(?=[0-9.]+\ release) | ^\#\ CQLmatic\ v | ^name:\ v | <span>v
-    | \bVersion\ ` | describes\ (?:CQLmatic\ |package\ |\*\*)+ | running\ release\ \(`
+    | \bVersion\ ` | \bnotes\ at\ ` | describes\ (?:CQLmatic\ |package\ |\*\*)+ | running\ release\ \(`
     | \A\{\s*"version":\ " | "?name"?\ ?[:=]\ "cqlmatic(?:-site)?",?\s+"?version"?\ ?[:=]\ "
     | for\ CQLmatic\ (?=[0-9.]+`) | 'cqlmatic\  | must\ both\ be\  | commit,\ version:\ ' | pkg\.version\ !==\ '
     )([0-9]+\.[0-9]+\.[0-9]+) | (?:\#|\[\[')try-v([0-9]+)""")

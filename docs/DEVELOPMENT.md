@@ -86,7 +86,7 @@ For release tooling, run the standard-library checks:
 python3 -m unittest discover -s tools -p 'test_*.py'
 ```
 
-They also fail, with the file and the line, when a guide, a package file or the website names another release than `Cargo.toml` where it names the current one. See [releasing](RELEASING.md#freeze-source-and-artifacts).
+They also fail, with the file and the line, when a guide, a package file or the website names another release than `Cargo.toml` where it names the current one. See [releasing](RELEASING.md#change-the-version).
 
 Tracked images and other binary files must carry no embedded metadata, such as provenance manifests, Exif or XMP blocks, text chunks and colour-profile descriptions. CI runs this check first, and the tooling tests include it:
 

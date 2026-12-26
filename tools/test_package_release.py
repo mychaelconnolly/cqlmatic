@@ -370,6 +370,7 @@ class ReleaseNameTests(unittest.TestCase):
                      "This reference describes CQLmatic **{}** and its profile.",
                      "This reference describes package **{}**.",
                      "This manual describes **CQLmatic {}**.",
+                     "Align the metadata, docs and notes at `{}`.",
                      "Adoption requires the running release (`{}`)."):
             with self.subTest(line=line):
                 self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION))), [])
