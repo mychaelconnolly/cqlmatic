@@ -7538,7 +7538,7 @@ fn assess_inner_indexed(
             &parser_lookup,
             include_quiet_census.then_some(&census),
             zeros.get(source.id.as_str()),
-            quiet_steps.get(&source.id).copied(),
+            quiet_steps.get(&source.id).map(String::as_str),
         ));
     }
     let reconciliation = if let Some(expected) = state.reconciled_evidence_sha256.as_deref() {

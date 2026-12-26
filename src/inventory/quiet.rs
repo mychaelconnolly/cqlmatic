@@ -95,6 +95,37 @@ impl EventsSeen {
             None => format!("{evidence} retrieved {}", self.end),
         }
     }
+
+    /// The next step for a source with this evidence beside its zero.
+    fn next_step(&self, zero: &Zero<'_>) -> String {
+        let seen = self.describe();
+        let window = self.start.as_deref().and_then(|start| {
+            let from = moment(start)?;
+            Some((start, from, moment(&self.end)? - from))
+        });
+        // A window that began before the zero can hold events from before it.
+        let earlier =
+            window.is_some_and(|(_, from, _)| moment(zero.start).is_some_and(|zero| from < zero));
+        let finding = if earlier {
+            format!(
+                "The latest run counted zero events for this source over {}/{}, but {seen} shows events for it.",
+                zero.start, zero.end
+            )
+        } else {
+            format!("This source has events again: {seen} shows them.")
+        };
+        let measure = match window {
+            // One run covers at most seven days.
+            Some((start, _, length)) if length <= time::Duration::days(7) => {
+                format!("this source_id, start {start} and end {}", self.end)
+            }
+            Some(_) => {
+                "this source_id over at most seven days of that window, with events in them".into()
+            }
+            None => "this source_id over a window with events".into(),
+        };
+        format!("{finding} Measure it with prepare-discovery, {measure}, or with a native run.")
+    }
 }
 
 /// A quiet source of a native run that the import did not record, and why.
@@ -105,7 +136,6 @@ pub struct QuietLeftOut {
 }
 
 const KNOWN_QUIET_NOTE: &str = "This source counts as known quiet until later evidence shows events for it. Its fields are not measured in that window.";
-pub(super) const EVENTS_AGAIN: &str = "This source has events again. Measure it with prepare-discovery and this source_id, or with a native run.";
 pub(super) const QUIET_NEXT: &str = "The latest run counted zero events for this source. Measure a window with events, which can be an earlier one. If the source is known to be quiet, use confirm-quiet-source with source_id, reason and reviewed_at.";
 const NOT_LISTED: &str = "The inventory does not list this source. Check its spelling, because a misspelled source also counts zero events. Then add it with confirm-target expected_sources and import the run again.";
 
@@ -336,20 +366,21 @@ impl InventoryState {
         &self,
         zeros: &BTreeMap<&str, Zero<'_>>,
         active: Option<&Pack>,
-    ) -> BTreeMap<String, &'static str> {
+    ) -> BTreeMap<String, String> {
         let marked = |id: &str| {
             let mut marks = self.known_quiet_sources.iter();
             marks.any(|mark| mark.source_id == id && mark.is_active())
         };
         let open = zeros.iter().filter(|(id, _)| !marked(id));
         let events = self.events_since(active, open.clone().map(|(id, zero)| (*id, zero.end)));
-        let step = |id: &str| match events.contains_key(id) {
-            true => EVENTS_AGAIN,
-            false => QUIET_NEXT,
+        let step = |id: &str, zero: &Zero<'_>| match events.get(id) {
+            Some(seen) => seen.next_step(zero),
+            None => QUIET_NEXT.to_owned(),
         };
-        open.map(|(id, _)| ((*id).to_owned(), step(id))).collect()
+        open.map(|(id, zero)| ((*id).to_owned(), step(id, zero)))
+            .collect()
     }
-    pub fn quiet_next_actions(&self, active: Option<&Pack>) -> BTreeMap<String, &'static str> {
+    pub fn quiet_next_actions(&self, active: Option<&Pack>) -> BTreeMap<String, String> {
         self.quiet_steps(&self.latest_zeros(), active)
     }
 
