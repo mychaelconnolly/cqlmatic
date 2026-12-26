@@ -1955,3 +1955,32 @@ fn array_arguments_require_empty_index_suffixes() {
         ready(query);
     }
 }
+
+#[test]
+fn cidr_checks_literal_subnets_and_lookup_pairs() {
+    for query in [
+        "cidr(ip)",
+        r#"cidr(ip, file="network.csv")"#,
+        "cidr(ip, column=network)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_REQUIRED");
+    }
+    for query in [
+        r#"cidr(ip, subnet="192.0.2.1/33")"#,
+        r#"!cidr(ip, subnet=["192.0.2.1/25", "2001:db8::/129"])"#,
+        r#"cidr(ip, subnet="192.0.300.1/24")"#,
+        r#"cidr(ip, subnet="192.0.2.1/")"#,
+        r#"cidr(ip, subnet="10.*")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"cidr(ip, subnet=["192.0.2.1", "192.0.2.1/32", "2001:db8::/128"])"#,
+        r#"cidr(ip, subnet=" 192.000.2.1/+24 ")"#,
+        r#"cidr(ip, subnet=[])"#,
+        r#"cidr(ip, file="network.csv", column=network)"#,
+        "cidr(ip, subnet=?network)",
+    ] {
+        ready(query);
+    }
+}
