@@ -1,0 +1,312 @@
+//! The guides say what the program does: their commands run here on made-up data.
+#[path = "support/cli.rs"]
+mod cli_support;
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+const EXAMPLES: &str = "examples/query-reference/README.md";
+
+fn read(guide: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(guide)).unwrap()
+}
+
+/// The text of one section, up to the next heading.
+fn section<'a>(guide: &'a str, heading: &str) -> &'a str {
+    let start = guide
+        .find(&format!("{heading}\n"))
+        .unwrap_or_else(|| panic!("no section {heading:?}"));
+    let body = &guide[start + heading.len()..];
+    &body[..body.find("\n#").unwrap_or(body.len())]
+}
+
+/// The arguments of a command line that quotes with `'` only.
+fn arguments(line: &str) -> Vec<String> {
+    line.split('\'')
+        .enumerate()
+        .flat_map(|(index, part)| {
+            if index % 2 == 1 {
+                vec![part.to_string()]
+            } else {
+                part.split_whitespace().map(str::to_string).collect()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn the_negative_examples_have_the_outcomes_that_the_guide_names() {
+    let guide = read(EXAMPLES);
+    let text = section(&guide, "## Negative boundaries");
+    let commands: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("cqlmatic "))
+        .collect();
+    let expected: Vec<_> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Expected outcomes respectively: "))
+        .unwrap()
+        .split_once("). ")
+        .unwrap()
+        .0
+        .split("), ")
+        .map(|entry| {
+            let (outcome, rest) = entry.split_once(" (`").unwrap();
+            (outcome, rest.split_once('`').unwrap().0)
+        })
+        .collect();
+    assert_eq!(commands.len(), expected.len());
+    assert!(!commands.is_empty());
+    for (command, (outcome, code)) in commands.iter().zip(expected) {
+        let output = cli_support::isolated_command()
+            .args(arguments(command))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], outcome, "{command}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|found| found["code"] == code && found["severity"] == "error"),
+            "{command}: {result}"
+        );
+    }
+}
+
+/// Windows PowerShell 5.1 removes these quotes, so a guide that shows them has to say so.
+#[test]
+fn a_guide_with_quotes_in_an_inline_query_names_the_shell_that_removes_them() {
+    for name in [
+        "README.md",
+        "USAGE.md",
+        "docs/ENVIRONMENT.md",
+        "docs/INVENTORY.md",
+        "docs/MCP-COMPANION.md",
+        "docs/QUERY-REFERENCE.md",
+        "docs/SETUP.md",
+        EXAMPLES,
+    ] {
+        let guide = read(name);
+        let quoted = guide.lines().map(str::trim).find(|line| {
+            (line.starts_with("cqlmatic check ") || line.starts_with("cqlmatic generate --intent "))
+                && line.contains('"')
+        });
+        if let Some(line) = quoted {
+            assert!(
+                guide.contains("Windows PowerShell 5.1") && guide.contains("--file"),
+                "{name}: {line}"
+            );
+        }
+    }
+}
+
+struct Map(PathBuf);
+impl Map {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("cqlmatic-guides-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn run(&self, args: &[&str], request: Option<&Value>) -> Value {
+        let mut child = cli_support::command_in(&self.0)
+            .args(args)
+            .arg("--state")
+            .arg(self.0.join("map").join("state.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(request) = request {
+            input.write_all(request.to_string().as_bytes()).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {request:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+    fn send(&self, request: &Value) -> Value {
+        let brief = request["action"]["kind"] != "prepare-scout";
+        let mut args = vec!["env", "inventory", "--request", "-", "--json"];
+        args.extend(brief.then_some("--brief"));
+        self.run(&args, Some(request))
+    }
+    fn act(&self, action: Value) -> Value {
+        self.send(&json!({"schema_version":1,"action":action}))
+    }
+    fn status(&self) -> Value {
+        self.run(&["status", "--json", "--summary"], None)
+    }
+    fn save(&self, name: &str, rows: Value) -> String {
+        let path = self.0.join(name);
+        fs::write(&path, json!({"result":rows}).to_string()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+    /// Answers each search of the latest run and returns the sources it measured.
+    fn relay(&self) -> Vec<&'static str> {
+        let mut measured = vec![];
+        let mut answer: Option<(String, String)> = None;
+        loop {
+            let mut args = vec!["env", "inventory", "--json", "--next-probe"];
+            if let Some((probe, file)) = &answer {
+                args.extend(["--probe-id", probe, "--result-file", file]);
+            }
+            let action = self.run(&args, None)["action"].clone();
+            let Some(probe) = action["probe"].as_object() else {
+                assert_eq!(action["state"], "complete", "{action}");
+                return measured;
+            };
+            let query = probe["arguments"]["query_string"].as_str().unwrap();
+            measured.push(if query.contains("\"vpn\"") {
+                "vpn"
+            } else {
+                assert!(query.contains("\"web\""), "{query}");
+                "web"
+            });
+            assert!(measured.len() < 10, "the run does not end");
+            let file = self.save(
+                &format!("answer-{}.json", measured.len()),
+                json!([{"events":"5"}]),
+            );
+            answer = Some((probe["probe_id"].as_str().unwrap().into(), file));
+        }
+    }
+}
+impl Drop for Map {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide() {
+    let guide = read("docs/INVENTORY.md");
+    let requests: Vec<Value> = section(&guide, "### Renew a map or add a source")
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("{\"schema_version\""))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<_> = requests
+        .iter()
+        .map(|request| request["action"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "prepare-scout",
+            "import-scout",
+            "prepare-discovery",
+            "reconcile",
+            "confirm-target",
+            "prepare-discovery",
+        ]
+    );
+    let environment = &requests[0]["action"]["environment"];
+    let added = json!({"repo":"edge","type":"vpn"});
+    let present = json!({"repo":"edge","type":"web"});
+
+    let map = Map::new();
+    map.act(json!({"kind":"init"}));
+    map.act(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
+    map.act(
+        json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+        "context":"Synthetic map","expected_sources":[present]}),
+    );
+    map.act(
+        json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
+        "max_queries":10,"max_seconds":600}),
+    );
+    assert_eq!(map.relay(), ["web"]);
+    map.act(json!({"kind":"reconcile","reviewed_at":"2026-01-02T01:00:00Z"}));
+    assert_eq!(map.status()["quick_scope_complete"], true);
+
+    let source = |status: &Value, selectors: &Value| {
+        status["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["selectors"] == *selectors)
+            .cloned()
+    };
+    let census = map.send(&requests[0]);
+    assert!(census["action"]["arguments"]["query_string"].is_string());
+    let mut import = requests[1].clone();
+    import["action"]["result_file"] = json!(map.save(
+        "census.json",
+        json!([{"#repo":"edge","#type":"web","events":"5"},{"#repo":"edge","#type":"vpn","events":"5"}]),
+    ));
+    map.send(&import);
+    let status = map.status();
+    assert_eq!(
+        status["refresh_reminder"]["last_successful_window_end"],
+        requests[0]["action"]["end"]
+    );
+    assert_eq!(source(&status, &present).unwrap()["expected"], true);
+    assert_eq!(source(&status, &added).unwrap()["expected"], false);
+    map.send(&requests[2]);
+    assert_eq!(map.relay(), ["web"]);
+    map.send(&requests[3]);
+    assert_eq!(map.status()["quick_scope_complete"], true);
+
+    map.send(&requests[4]);
+    let status = map.status();
+    assert_eq!(source(&status, &present).unwrap()["expected"], true);
+    assert_eq!(status["quick_scope_complete"], false);
+    let mut measure = requests[5].clone();
+    assert_eq!(measure["action"]["source_ids"], json!(["SOURCE_ID"]));
+    measure["action"]["source_ids"] = json!([source(&status, &added).unwrap()["source_id"]]);
+    map.send(&measure);
+    assert_eq!(map.relay(), ["vpn"]);
+    map.send(&requests[3]);
+    assert_eq!(map.status()["quick_scope_complete"], true);
+}
+
+#[test]
+fn both_modes_save_field_names_from_checks_as_the_guide_says() {
+    assert!(read("docs/ENVIRONMENT.md").contains("in Quick and in Full mode"));
+    for mode in [
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
+        json!({"kind":"set-discovery-mode","mode":"full"}),
+    ] {
+        let map = Map(std::env::temp_dir().join(format!(
+            "cqlmatic-guides-{}-{}",
+            mode["mode"].as_str().unwrap(),
+            std::process::id()
+        )));
+        fs::create_dir(&map.0).unwrap();
+        map.act(json!({"kind":"init"}));
+        map.act(mode.clone());
+        map.act(json!({"kind":"confirm-target","environment":{"cloud":"us1","tenant":"0".repeat(32),"view":"synthetic-view"},
+            "scope":"selected-sources","context":"Synthetic map","expected_sources":[{"repo":"edge","type":"web"}]}));
+        let state: &Path = &map.0.join("map").join("state.json");
+        let output = cli_support::command_in(&map.0)
+            .args([
+                "check",
+                "#repo=edge #type=web | select([example_input])",
+                "--inventory-state",
+            ])
+            .arg(state)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let saved: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        assert_eq!(
+            saved["unverified_leads"][0]["field"], "example_input",
+            "{mode}"
+        );
+    }
+}
