@@ -1927,3 +1927,31 @@ fn match_warns_when_strict_filtering_is_only_the_default() {
         );
     }
 }
+
+#[test]
+fn array_arguments_require_empty_index_suffixes() {
+    for query in [
+        r#"array:contains(tags, value="x")"#,
+        r#"!array:regex("tags", regex="x")"#,
+        r#"array:length("tags[0]")"#,
+        "n := array:length(tags)",
+        "test(array:length(tags) > 1)",
+        r#"array:sort("tags[]", asArray="out")"#,
+        r#"array:dedup("tags[]", asArray="out[0]")"#,
+        r#"array:rename("tags[]", asArray="out")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_TYPE");
+    }
+    for query in [
+        r#"array:contains("tags[]", value="x")"#,
+        r#"array:regex("tags[0][]", regex="x")"#,
+        r#"n := array:length("tags[]")"#,
+        r#"array:sort("tags[]", asArray="out[]")"#,
+        r#"array:dedup("tags[]", asArray="out[]")"#,
+        r#"array:rename("tags[]", asArray="out[]")"#,
+        r#"concatArray("tags")"#,
+        r#"split("tags")"#,
+    ] {
+        ready(query);
+    }
+}
