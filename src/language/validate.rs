@@ -3343,15 +3343,24 @@ impl Checker<'_> {
         function: &str,
         args: &BTreeMap<String, &Value>,
     ) {
-        if let Some(zone) = args.get("timezone").and_then(|value| value.text())
-            && !timezone_shape(zone)
-        {
-            self.emit(
-                "CQL_ARGUMENT_VALUE",
-                "Use a time zone name such as Europe/London or UTC, or an offset such as +05:30.",
-                Some(call),
-                false,
-            );
+        if let Some(zone) = args.get("timezone").and_then(|value| value.text()) {
+            if !timezone_name(zone) {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "Use a time zone name with its capital letters, such as Europe/London or UTC, or an offset such as +05:30. Abbreviations of daylight saving time, such as EDT and CEST, are not supported.",
+                    Some(call),
+                    false,
+                );
+            } else if let Some((_, meaning, usual, name)) =
+                MISREAD_ZONES.iter().find(|(short, ..)| *short == zone)
+            {
+                self.emit(
+                    "CQL_TIMEZONE_ABBREVIATION",
+                    format!("The time zone {zone} means {meaning} here. For {usual}, use {name}."),
+                    Some(call),
+                    true,
+                );
+            }
         }
         let format = args.get("format").and_then(|value| value.text());
         let message = match (function, format) {
@@ -5957,7 +5966,123 @@ fn valid_timestamp_pattern(format: &str) -> bool {
     !literal
 }
 
-fn timezone_shape(zone: &str) -> bool {
+const ZONE_AREAS: [&str; 17] = [
+    "Africa",
+    "America",
+    "Antarctica",
+    "Arctic",
+    "Asia",
+    "Atlantic",
+    "Australia",
+    "Brazil",
+    "Canada",
+    "Chile",
+    "Etc",
+    "Europe",
+    "Indian",
+    "Mexico",
+    "Pacific",
+    "SystemV",
+    "US",
+];
+
+/// The time zone names without an area. They are old, and none are added anymore.
+const ZONES_WITHOUT_AREA: [&str; 68] = [
+    "ACT",
+    "AET",
+    "AGT",
+    "ART",
+    "AST",
+    "BET",
+    "BST",
+    "CAT",
+    "CET",
+    "CNT",
+    "CST",
+    "CST6CDT",
+    "CTT",
+    "Cuba",
+    "EAT",
+    "ECT",
+    "EET",
+    "EST",
+    "EST5EDT",
+    "Egypt",
+    "Eire",
+    "GB",
+    "GB-Eire",
+    "GMT",
+    "GMT0",
+    "Greenwich",
+    "HST",
+    "Hongkong",
+    "IET",
+    "IST",
+    "Iceland",
+    "Iran",
+    "Israel",
+    "JST",
+    "Jamaica",
+    "Japan",
+    "Kwajalein",
+    "Libya",
+    "MET",
+    "MIT",
+    "MST",
+    "MST7MDT",
+    "NET",
+    "NST",
+    "NZ",
+    "NZ-CHAT",
+    "Navajo",
+    "PLT",
+    "PNT",
+    "PRC",
+    "PRT",
+    "PST",
+    "PST8PDT",
+    "Poland",
+    "Portugal",
+    "ROK",
+    "SST",
+    "Singapore",
+    "Turkey",
+    "UCT",
+    "UT",
+    "UTC",
+    "Universal",
+    "VST",
+    "W-SU",
+    "WET",
+    "Z",
+    "Zulu",
+];
+
+/// Abbreviations that many people read as another time zone: what each one means here, what they
+/// have in mind, and the name for that.
+const MISREAD_ZONES: [(&str, &str, &str, &str); 4] = [
+    (
+        "EST",
+        "-05:00 all year",
+        "local time in New York",
+        "America/New_York",
+    ),
+    (
+        "MST",
+        "-07:00 all year",
+        "local time in Denver",
+        "America/Denver",
+    ),
+    ("BST", "Asia/Dhaka", "British Summer Time", "Europe/London"),
+    (
+        "AST",
+        "America/Anchorage",
+        "Atlantic Standard Time",
+        "America/Halifax",
+    ),
+];
+
+fn timezone_name(zone: &str) -> bool {
     let offset = zone
         .strip_prefix("UTC")
         .or_else(|| zone.strip_prefix("GMT"))
@@ -5988,12 +6113,16 @@ fn timezone_shape(zone: &str) -> bool {
             })
         });
     }
-    zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && zone.split('/').all(|part| {
-            !part.is_empty()
-                && part
+    let Some((area, places)) = zone.split_once('/') else {
+        return ZONES_WITHOUT_AREA.contains(&zone);
+    };
+    // New places are added from time to time, so only the way they are written is checked.
+    ZONE_AREAS.contains(&area)
+        && places.split('/').all(|place| {
+            place.starts_with(|c: char| c.is_ascii_uppercase())
+                && place
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"~._+-".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
         })
 }
 
