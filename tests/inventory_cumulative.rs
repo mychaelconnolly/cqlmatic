@@ -1625,23 +1625,30 @@ fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
         after_plain["action"]["not_applied"][0]["reason"],
         "older-observation"
     );
-    let source = &after_plain["status"]["sources"][0];
-    let fields = source["fields"].as_array().unwrap();
-    let user = fields.iter().find(|f| f["field"] == "user").unwrap();
-    assert!(user.get("needs_measurement_proof").is_none(), "{user}");
-    let unproven_field = fields
-        .iter()
-        .find(|f| f["field"] == "z_unproven")
-        .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
-    assert_eq!(unproven_field["measured"], true, "{unproven_field}");
-    assert_eq!(
-        unproven_field["needs_measurement_proof"], true,
-        "plain pack field after relay Full must require measurement proof: {unproven_field}"
-    );
-    assert_eq!(
-        source["measurements"], "pending",
-        "plain pack adding unproven measured field after relay Full must stay pending: {source}"
-    );
+    // A presence check after the import proves no field either.
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    ws.finish_relay_full(2, 3, &[]);
+    let after_presence = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+
+    for reply in [after_plain, after_presence] {
+        let source = &reply["status"]["sources"][0];
+        let fields = source["fields"].as_array().unwrap();
+        let user = fields.iter().find(|f| f["field"] == "user").unwrap();
+        assert!(user.get("needs_measurement_proof").is_none(), "{user}");
+        let unproven_field = fields
+            .iter()
+            .find(|f| f["field"] == "z_unproven")
+            .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
+        assert_eq!(unproven_field["measured"], true, "{unproven_field}");
+        assert_eq!(
+            unproven_field["needs_measurement_proof"], true,
+            "plain pack field after relay Full must require measurement proof: {unproven_field}"
+        );
+        assert_eq!(
+            source["measurements"], "pending",
+            "plain pack adding unproven measured field after relay Full must stay pending: {source}"
+        );
+    }
 }
 
 #[test]

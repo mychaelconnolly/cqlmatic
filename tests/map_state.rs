@@ -608,3 +608,84 @@ fn a_source_with_earlier_events_is_told_which_window_had_them() {
         "{step}"
     );
 }
+
+#[test]
+fn a_presence_check_leaves_the_field_work_as_it_was() {
+    for mode in [quick("sources-and-fields"), full()] {
+        let map = Map::finished(mode.clone());
+        let before = map.source("alpha");
+        assert_eq!(before["field_coverage"]["listing"], "complete");
+        map.act(quick("sources-only"));
+        assert_eq!(map.run(4, &["alpha"], ALPHA), "complete");
+        map.act(mode.clone());
+        map.reconcile();
+        let brief = map.brief();
+        assert!(complete(&brief), "{mode}: {brief}");
+        let after = map.source("alpha");
+        for key in ["measurements", "status", "field_coverage", "next_actions"] {
+            assert_eq!(after[key], before[key], "{mode} {key}");
+        }
+
+        // A zero still makes the source quiet.
+        map.act(quick("sources-only"));
+        assert_eq!(map.run(6, &["alpha"], NO_ALPHA), "failed");
+        map.act(mode.clone());
+        map.reconcile();
+        assert!(!complete(&map.brief()), "{mode}");
+        assert!(map.source("alpha")["quiet"].is_object(), "{mode}");
+    }
+}
+
+#[test]
+fn a_presence_check_alone_does_not_count_as_field_work() {
+    let map = Map::new(quick("sources-only"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    map.reconcile();
+    assert!(complete(&map.brief()));
+    for mode in [quick("sources-and-fields"), full()] {
+        map.act(mode);
+        map.reconcile();
+        let source = map.source("alpha");
+        assert_eq!(source["measurements"], "pending", "{source}");
+        assert_eq!(source["field_coverage"]["listing"], "unknown", "{source}");
+        assert!(!complete(&map.brief()));
+    }
+}
+
+#[test]
+fn a_presence_check_does_not_complete_a_listing_that_stopped_early() {
+    let names: Vec<_> = (0..20_001).map(|n| format!("field_{n:05}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let wide: World = &[("alpha", 100, &names)];
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], wide), "complete");
+    let before = map.source("alpha")["field_coverage"].clone();
+    assert_eq!(before["listing"], "partial");
+    map.act(quick("sources-only"));
+    assert_eq!(map.run(2, &["alpha"], wide), "complete");
+    map.act(quick("sources-and-fields"));
+    let after = map.source("alpha");
+    assert_eq!(after["measurements"], "done");
+    assert_eq!(after["field_coverage"], before);
+}
+
+#[test]
+fn a_full_run_also_satisfies_quick_discovery() {
+    let map = Map::new(full(), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    for depth in ["sources-only", "sources-and-fields"] {
+        map.act(quick(depth));
+        map.reconcile();
+        let brief = map.brief();
+        assert_eq!(brief["quick_scope_complete"], true, "{depth}: {brief}");
+    }
+    // Full discovery still asks for its reviews.
+    map.act(full());
+    map.reconcile();
+    let brief = map.brief();
+    assert_eq!(brief["selected_scope_complete"], false, "{brief}");
+    assert_eq!(
+        brief["completion_detail"]["expected_sources_open"],
+        json!({"interpretation_review":1,"measurements":0,"parser_review_or_binding":1})
+    );
+}
