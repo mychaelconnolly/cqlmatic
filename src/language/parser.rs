@@ -2363,6 +2363,7 @@ impl Parser<'_> {
                     left: Box::new(left),
                     op: op.into(),
                     right: Box::new(right),
+                    range: Some(start..p.input[..p.pos].trim_end().len()),
                 };
             }
             Ok(left)

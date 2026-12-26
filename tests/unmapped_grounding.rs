@@ -491,7 +491,7 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         "#repo=alpha_repo | rename(field=src.ip, as=source_ip) | source_ip=*",
         &mapped,
     );
-    // Filters and other removals between the removal and the read create no field.
+    // Filters, other removals and steps that write other named fields do not bring the field back.
     for query in [
         "#repo=alpha_repo | drop(src.ip) | user.name=* | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | drop(user.name) | src.ip=*",
@@ -501,6 +501,15 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         r#"#repo=alpha_repo | drop(src.ip) | text:contains(string=user.name, substring="a") | src.ip=*"#,
         r#"#repo=alpha_repo | drop(src.ip) | test(user.name != "a") | src.ip=*"#,
         r#"#repo=alpha_repo | drop(src.ip) | !test(user.name == "a") | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | rename(field=user.name, as=person) | src.ip=*",
+        "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | x := old_ip | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | sort(user.name, limit=5) | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=y) | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name, prefix="dst.") | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | user.name=/(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | /(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip); * | select([user.name]) } | x := 1 | src.ip=*",
         // A removal after a parser counts even when an earlier step removed the same name.
         "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | parseJson(field=user.name) | drop(src.ip) | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | rename(field=src.ip, as=new_ip) | src.ip=*",
@@ -508,14 +517,18 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         let message = one_warning(&check(query, Some(&mapped), false), "CQL_DROPPED_FIELD");
         assert!(message.starts_with("'src.ip' "), "{query}: {message}");
     }
-    // A parser, an assignment or a function that writes fields in between may recreate it.
+    // A parser in between may write the field again, also in one branch, and so does a step that names it.
     for query in [
         r#"#repo=alpha_repo | payload := "{\"ip\":\"192.0.2.1\"}" | drop(src.ip) | parseJson(field=payload,prefix="src.") | src.ip=*"#,
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | src.ip=*",
-        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
-        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=y) | src.ip=*"#,
-        "#repo=alpha_repo | drop(src.ip) | user.name=/(?<k>x)/ | src.ip=*",
-        "#repo=alpha_repo | drop(src.ip) | /(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | kvParse(user.name) | y := 1 | src.ip=*",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip) | kvParse(user.name); * | drop(src.ip) } | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | src.ip := user.name | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=src.ip) | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | rename(field=user.name, as=src.ip) | src.ip=*",
+        // So may a function whose result has columns that nobody can know from the query.
+        "#repo=alpha_repo | drop(src.ip) | transpose() | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | worldMap(ip=user.name) | src.ip=*",
     ] {
         let result = check(query, Some(&mapped), false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
@@ -534,6 +547,67 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
     );
     let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(codes, ["CQL_CONTEXT_REQUIRED"]);
+}
+
+#[test]
+fn a_field_that_one_branch_still_has_is_not_called_removed() {
+    let array = r#"#repo=alpha_repo | splitString(user.name, by="-", as=x)"#;
+    for steps in [
+        r#"select([a, user.name]) | splitString(user.name, by="-", as=x) | case { a=v0; * | drop([x[1]]) } | x[1]=x"#,
+        r#"table([user.name, x[0]], limit=max) | splitString(user.name, by="-", as=x) | case { user.name=v0 | select([x[0], "a*"]); * } | x[2]=x"#,
+        "drop(src.ip) | case { user.name=a | src.ip := user.name; * } | src.ip=*",
+        "case { user.name=a | drop(src.ip); * } | src.ip=*",
+        "rename(field=src.ip, as=a) | case { user.name=v0 | rename(field=a, as=ab); * } | a=x",
+        r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | x[0]=x"#,
+        r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | array:contains("x[]", value=x)"#,
+        r#"table([user.name], limit=max) | kvParse(user.name) | select(["a*"]) | ab=x"#,
+    ] {
+        let result = check(&format!("#repo=alpha_repo | {steps}"), None, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{steps}: {result:?}");
+        no_warning(&result, "CQL_DROPPED_FIELD");
+    }
+    for (steps, field) in [
+        (
+            "case { a=v0 | drop([x[1]]); * | drop([x[1]]) } | x[1]=x",
+            "x[1]",
+        ),
+        (
+            r#"case { a=v0 | array:drop("x[]"); * | array:drop("x[]") } | x[2]=x"#,
+            "x[2]",
+        ),
+        (
+            r#"case { a=v0 | array:drop("x[]"); * | select([a]) } | y := 1 | x[2]=x"#,
+            "x[2]",
+        ),
+        (
+            "rename(field=src.ip, as=a) | case { a=v0 | rename(field=a, as=ab) } | a=x",
+            "a",
+        ),
+    ] {
+        let result = check(&format!("{array} | {steps}"), None, false);
+        let message = one_warning(&result, "CQL_DROPPED_FIELD");
+        assert!(
+            message.starts_with(&format!("'{field}' ")),
+            "{steps}: {message}"
+        );
+    }
+    // What a projection with a pattern leaves out is gone, also after a parser that may have written it.
+    for (query, field) in [
+        (
+            r#"table([user.name], limit=max) | kvParse(user.name) | case { a=v0 | select(["a*"]); * | drop([c]) } | c=x"#,
+            "c",
+        ),
+        (
+            "correlate(first: { kind=a | drop(user) } include: *, second: { kind=b | host <=> first.host }, within=5m) | first.user=x",
+            "first.user",
+        ),
+    ] {
+        let message = one_warning(&check(query, None, false), "CQL_DROPPED_FIELD");
+        assert!(
+            message.starts_with(&format!("'{field}' ")),
+            "{query}: {message}"
+        );
+    }
 }
 
 #[test]
@@ -772,7 +846,7 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
 #[test]
 fn arrays_the_query_creates_are_not_reported() {
     for query in [
-        r#"#repo=alpha_repo | splitString(by=".", field=src.ip, as=picked) | concatArray("picked[]")"#,
+        r#"#repo=alpha_repo | splitString(by="[.]", field=src.ip, as=picked) | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | "picked[0]" := "network" | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | eval("picked[0]"="network") | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | "picked[0]" := "network" | array:contains(array="picked[]", value="network")"#,
@@ -2268,4 +2342,63 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
         "{}",
         if_reqs[0].message
     );
+}
+
+#[test]
+fn omitted_sort_key_is_grounded_only_when_the_query_touches_it() {
+    let pack = pack();
+    for strict in [false, true] {
+        for stages in [
+            "sort(limit=100)",
+            "head(10) | sort(limit=10)",
+            "time:hour(as=hour)",
+            r#"regex("text")"#,
+        ] {
+            let query = format!("{ALPHA} | src.ip=* | {stages}");
+            let result = check(&query, Some(&pack), strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(
+                !result
+                    .grounding
+                    .basis
+                    .keys()
+                    .any(|key| key.ends_with(":_count")),
+                "{query}: {result:?}"
+            );
+        }
+        let result = check(
+            &format!("{ALPHA} | count() | sort(limit=10)"),
+            Some(&pack),
+            strict,
+        );
+        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+        assert!(result.grounding.basis.iter().any(|(key, basis)| key.ends_with(":_count") && basis.starts_with("query-produced")), "{result:?}");
+        let result = check(
+            &format!("{ALPHA} | drop(_count) | sort(limit=10)"),
+            Some(&pack),
+            strict,
+        );
+        assert_ne!(result.outcome, Outcome::Ready, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD"),
+            "{result:?}"
+        );
+    }
+    for (call, input) in [
+        ("asn()", "ip"),
+        ("ipLocation()", "ip"),
+        ("parseUrl()", "url"),
+    ] {
+        let query = format!("{ALPHA} | src.ip=* | {call}");
+        let result = check(&query, Some(&pack), true);
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{query}: {result:?}");
+        assert_eq!(
+            result.grounding.missing,
+            [format!("alpha_repo:alpha-json:{input}")],
+            "{query}: {result:?}"
+        );
+    }
 }

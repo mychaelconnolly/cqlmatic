@@ -1,0 +1,6 @@
+- Name the missing default input or literal `getField()` read when an earlier stage removed that field. An omitted `sort()` key on plain events and optional `@timezone` metadata now need no map evidence, including in strict checks.
+- Keep reporting a field that `drop()`, `rename()` or a projection removed after later steps wrote other named fields, as in `drop(user) | x := host | user=alice`. After a `case` or `match`, a field or array element counts as removed only if no branch still has it.
+- Preserve row fields after row-retaining `array:reduceAll()` calls. An array write restores the elements of that array, and removing one element leaves its siblings available.
+- Locate arithmetic that produces no value from text and suggest `getField()` for quoted field names with punctuation in `test()`. Flag unescaped split separators and likely epoch seconds compared with an untouched `@timestamp`.
+- Flag discarded `lower()` results when a later stage uses the input in a way that depends on letter case or the output still shows the input. Offer advice for quoted separators, replacement patterns, short time offsets, and numeric weekday comparisons.
+- Explain how letter case affects distinct counts and when to normalize values with `lower()`.
