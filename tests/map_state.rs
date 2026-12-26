@@ -433,7 +433,13 @@ fn a_source_that_the_inventory_lists_is_not_called_a_misspelling() {
 #[test]
 fn a_search_that_counted_nothing_adds_no_source() {
     let map = Map::finished(quick("sources-and-fields"));
-    let before = state_of(&map);
+    // Brief status also counts the searches that the hook has seen.
+    let state = || {
+        let mut brief = state_of(&map);
+        brief.as_object_mut().unwrap().remove("capture");
+        brief
+    };
+    let before = state();
     let count = "#repo=synthetic_repo #type=alpah | count()";
     let either = "#repo=synthetic_repo (#type=alpah or #type=beta) | count()";
     for query in [count, either] {
@@ -444,7 +450,7 @@ fn a_search_that_counted_nothing_adds_no_source() {
             json!({}),
         ] {
             map.capture(query, json!([row.clone()]));
-            assert_eq!(state_of(&map), before, "{query} {row}");
+            assert_eq!(state(), before, "{query} {row}");
         }
         assert_eq!(map.saved()["pending_inventory"], json!([]), "{query}");
     }
@@ -804,18 +810,17 @@ fn a_retry_without_an_answer_leaves_a_quiet_source_quiet() {
             assert!(!complete(&brief), "{mode}: {brief}");
         };
         quiet(false);
-        retry(6, 600);
-        quiet(true);
-        map.act(json!({"kind":"pause-discovery","run_index":2}));
-        quiet(true);
-
-        // A run that ends before it counted anything changes nothing either.
-        retry(8, 1);
+        // This run ends before it counted anything.
+        retry(6, 1);
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let ended = map.act(json!({"kind":"next-probe","run_index":3}));
+        let ended = map.act(json!({"kind":"next-probe","run_index":2}));
         assert_eq!(ended["action"]["state"], "failed", "{ended}");
-        map.act(mode.clone());
-        assert_eq!(map.source("alpha")["quiet"]["start"], day(4));
+        quiet(false);
+        // These can still count, so the measurement is open work.
+        retry(8, 600);
+        quiet(true);
+        map.act(json!({"kind":"pause-discovery","run_index":3}));
+        quiet(true);
 
         // Events end it.
         map.act(quick("sources-only"));

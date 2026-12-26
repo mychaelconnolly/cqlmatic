@@ -1304,7 +1304,9 @@ fn an_unfinished_run_for_a_known_quiet_source_is_open_work() {
     settled(true, "before");
     let progress = prepare(&dir, (4, 5), &["idle"]);
     settled(false, "prepared");
-    dir.refused(mark("idle"));
+    // The zero stands until this run counts the source, so it can be recorded again.
+    dir.call(mark("idle"));
+    settled(false, "recorded again");
     dir.call(json!({"kind":"dispatch-discovery",
         "probe_id":progress["action"]["relay"]["probes"][0]["probe_id"]}));
     settled(false, "dispatched");
