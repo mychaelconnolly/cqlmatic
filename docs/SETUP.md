@@ -25,7 +25,7 @@ If the user shares the GitHub, website or npm link and says “install this,” 
 
 Show ✅ on each completed connection for this client, cloud and inventory. Keep it visible as status and skip its setup prompt. Once MCP is ready, offer **Map my environment** with [Quick or Full](#saved-host-tool-discovery-report). Skip API prompts during Quick. Either connection can come first. Ask before changing accounts, installing hooks or making live requests.
 
-The checks use saved evidence. MCP needs a host report with the search tool available. The API needs a successful parser read. Saving a key or importing files alone earns no API check. If the latest read failed, the check clears. The command never opens a key file, signs in or tests a connection. For separate files, use `status --connections --setup-state SETUP_FILE --state INVENTORY_FILE`.
+The checks use saved evidence. MCP needs a host report with the search tool available. The API needs a successful parser read. Saving a key or importing files alone earns no API check. If the latest read failed or was incomplete, the check clears. The command never opens a key file, signs in or tests a connection. For separate files, use `status --connections --setup-state SETUP_FILE --state INVENTORY_FILE`.
 
 `setup --json` only reads saved MCP setup. Exit code `1` means setup is incomplete. You can still work offline.
 
@@ -426,7 +426,7 @@ After saving, tell your agent **Done**. Never send credential values. Saving alo
 {"schema_version":1,"action":{"kind":"fetch-parsers-with-saved-key","max_pages":10,"max_parsers":100,"max_seconds":30}}
 ```
 
-Use `cqlmatic env inventory --request REQUEST_FILE --json` (and the same `--state FILE` when selected). A successful parser read earns the API check. Check that the catalog is complete before binding parsers; an incomplete replacement can reopen previous reviews. Keep original imported files.
+Use `cqlmatic env inventory --request REQUEST_FILE --json` (and the same `--state FILE` when selected). A successful parser read earns the API check. Check that the catalog is complete before binding parsers. If the reply names a limit or parsers that could not be read, repeat the read: it gets the missing parsers first. An incomplete import can reopen previous reviews. Keep original imported files.
 
 Without a client, choose **Change mode → Quick** for selected sources through MCP, or use **Parser setup → Import saved files** with approved saved catalog pages and exact-ID definitions from the same environment. Partial Full work can continue, but full-map completion needs a complete catalog and review. A later parser binding can add fields to measure.
 
