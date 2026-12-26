@@ -57,6 +57,9 @@ fn preserves_query_trivia_and_printable_text() {
     ] {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query:?}");
     }
+    for query in [r"p=/a\u00A0b/", r"p=/a\xA0b/"] {
+        assert!(cqlmatic::language::parser::parse(query).is_ok(), "{query}");
+    }
 }
 
 #[test]
@@ -65,7 +68,7 @@ fn refuses_invisible_characters_even_inside_literals_and_comments() {
         ("p=\"John\u{a0}Smith\"", true),
         ("#repo=\"example\u{a0}repo\"", true),
         ("\"User\u{a0}Name\"=person", true),
-        ("p=/a[\u{a0}/]b/", true),
+        ("p=/a[/\u{a0}]b/", true),
         ("| /hello\u{a0}world/", true),
         ("n := size / 2 | p=\"a\u{a0}b\"", true),
         ("p=José // \"note\u{a0}\"", false),
@@ -95,7 +98,7 @@ fn refuses_joiners_private_use_and_unicode_tags() {
         ("\u{ffffd}", '\u{ffffd}', "private-use character"),
         ("\u{100000}", '\u{100000}', "private-use character"),
         ("\u{10fffd}", '\u{10fffd}', "private-use character"),
-        ("\u{e0020}", '\u{e0020}', "tag character"),
+        ("\u{e0020}", '\u{e0020}', "tag space"),
         ("\u{e007f}", '\u{e007f}', "cancel tag"),
     ] {
         let query = format!("p=\"{value}\"");

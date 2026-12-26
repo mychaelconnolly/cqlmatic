@@ -24,6 +24,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `OUTPUT_IO`, `SETUP_OUTPUT` | Output pipe/file failed. Preserve prior stream rows and inspect persisted workflow state before retrying side effects. Inventory output failures may use `INVENTORY_INPUT`. |
 | `CQL_INTENT_UNRESOLVED`, `CQL_UNSUPPORTED_INTENT` | Supply explicit names, quote text with JSON escaping, state missing policy, parenthesize mixed Boolean operators, or use a typed plan for grammar limits. |
 | `CQL_SYNTAX`, `CQL_EMPTY_STAGE`, `CQL_STRING_ESCAPE`, `CQL_SEPARATOR`, `CQL_REGEX_SYNTAX` | Inspect the exact span and full query; fix recognized syntax without changing intent. UTF-8 byte spans differ from character indices. |
+| `CQL_SYNTAX` naming a Unicode code point | Replace the character with an ordinary space or remove it, including in comments. If a quoted value needs that character, use the escape shown in the message. |
 | `CQL_INPUT_LIMIT`, `CQL_TEXT_LIMIT`, `CQL_DEPTH`, `CQL_UNSUPPORTED_BUDGET` | Narrow input/nesting within [budgets](COVERAGE.md); do not truncate query text and assess a different query. |
 | `CQL_ARGUMENT_*`, `CQL_DUPLICATE_ARGUMENT` | Look up the exact function contract; aliases can bind the same argument and still count as duplicates. No last-value-wins binding. |
 | `CQL_ASSIGN_ALIAS` | Direct function assignment supplies `as`: choose a function with that parameter and omit any explicit named or positional `as` argument. See [field assignment](https://library.humio.com/crowdstrike-query-language/syntax-fields.html). |

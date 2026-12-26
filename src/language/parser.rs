@@ -73,62 +73,6 @@ fn query_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
-fn invisible_character_name(c: char) -> Option<&'static str> {
-    Some(match c {
-        '\x0b' => "vertical tab",
-        '\x7f' => "delete",
-        '\u{85}' => "next line",
-        '\u{1}'..='\u{8}' | '\u{e}'..='\u{1f}' | '\u{80}'..='\u{9f}' => "control character",
-        '\u{a0}' => "no-break space",
-        '\u{ad}' => "soft hyphen",
-        '\u{600}'..='\u{605}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' => {
-            "formatting character"
-        }
-        '\u{61c}' => "Arabic letter mark",
-        '\u{1680}' => "Ogham space mark",
-        '\u{180e}' => "Mongolian vowel separator",
-        '\u{2000}' => "en quad",
-        '\u{2001}' => "em quad",
-        '\u{2002}' => "en space",
-        '\u{2003}' => "em space",
-        '\u{2004}' => "three-per-em space",
-        '\u{2005}' => "four-per-em space",
-        '\u{2006}' => "six-per-em space",
-        '\u{2007}' => "figure space",
-        '\u{2008}' => "punctuation space",
-        '\u{2009}' => "thin space",
-        '\u{200a}' => "hair space",
-        '\u{200b}' => "zero-width space",
-        '\u{200c}' => "zero-width non-joiner",
-        '\u{200d}' => "zero-width joiner",
-        '\u{200e}' => "left-to-right mark",
-        '\u{200f}' => "right-to-left mark",
-        '\u{2028}' => "line separator",
-        '\u{2029}' => "paragraph separator",
-        '\u{202a}' => "left-to-right embedding",
-        '\u{202b}' => "right-to-left embedding",
-        '\u{202c}' => "pop directional formatting",
-        '\u{202d}' => "left-to-right override",
-        '\u{202e}' => "right-to-left override",
-        '\u{202f}' => "narrow no-break space",
-        '\u{205f}' => "medium mathematical space",
-        '\u{2060}' => "word joiner",
-        '\u{2061}' => "function application",
-        '\u{2062}' => "invisible times",
-        '\u{2063}' => "invisible separator",
-        '\u{2064}' => "invisible plus",
-        '\u{2066}' => "left-to-right isolate",
-        '\u{2067}' => "right-to-left isolate",
-        '\u{2068}' => "first strong isolate",
-        '\u{2069}' => "pop directional isolate",
-        '\u{206a}'..='\u{206f}' => "directional formatting character",
-        '\u{3000}' => "ideographic space",
-        '\u{feff}' => "zero-width no-break space",
-        '\u{fff9}'..='\u{fffb}' => "interlinear annotation character",
-        _ => return None,
-    })
-}
-
 pub(super) fn valid_literal_regex_flags(flags: &str) -> bool {
     flags.bytes().all(|flag| b"gmidF".contains(&flag))
 }
@@ -243,14 +187,19 @@ type Parsed = (
 );
 
 fn parse_all(input: &str) -> Result<Parsed> {
-    if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
+    if input.len() > MAX_QUERY_UTF16
+        && input.encode_utf16().take(MAX_QUERY_UTF16 + 1).count() > MAX_QUERY_UTF16
+    {
         return Err(Failure {
             diagnostic: Diagnostic::error(
                 "CQL_INPUT_LIMIT",
-                "CQL must contain no NUL and at most 66,000 UTF-16 units.",
+                "CQL must contain at most 66,000 UTF-16 units.",
             ),
             unsupported: false,
         });
+    }
+    if let Some(failure) = unreadable_query_text(input) {
+        return Err(failure);
     }
     // Recognize function composition only when the complete query can be parsed.
     parse_pipeline(input, false).or_else(|failure| {
@@ -269,6 +218,96 @@ fn parse_all(input: &str) -> Result<Parsed> {
             Err(failure)
         }
     })
+}
+
+fn unreadable_query_text(input: &str) -> Option<Failure> {
+    let start = input
+        .bytes()
+        .position(|b| !b.is_ascii_graphic() && !query_space(char::from(b)))?;
+    let (offset, c, name) = input[start..]
+        .char_indices()
+        .find_map(|(offset, c)| unreadable_character(c).map(|name| (start + offset, c, name)))?;
+    let mut message = format!(
+        "A query cannot contain U+{:04X} ({name}) anywhere, including in quotes or comments. Replace it with a space or remove it.",
+        c as u32,
+    );
+    if inside_text_literal(&input[..offset]) {
+        use std::fmt::Write;
+        message.push_str(" Write `");
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            let _ = write!(message, r"\u{unit:04X}");
+        }
+        message.push_str("` if this is part of the value.");
+    }
+    let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+    diagnostic.span = Some(Box::new(span(input, offset, offset + c.len_utf8())));
+    Some(Failure {
+        diagnostic,
+        unsupported: false,
+    })
+}
+
+// Only used to choose advice after finding an unreadable character.
+fn inside_text_literal(mut prefix: &str) -> bool {
+    let mut boundary = true;
+    let mut assignment = false;
+    while let Some(c) = prefix.chars().next() {
+        if boundary && let Some(comment) = prefix.strip_prefix("//") {
+            let Some(end) = comment.find(['\n', '\r']) else {
+                return false;
+            };
+            prefix = &comment[end..];
+        } else if boundary && let Some(comment) = prefix.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else {
+                return false;
+            };
+            prefix = &comment[end + 2..];
+        } else if c == '"' || (c == '/' && boundary && !assignment) {
+            let Some(tail) = after_text_literal(&prefix[1..], c) else {
+                return true;
+            };
+            prefix = tail;
+            boundary = true;
+        } else {
+            assignment = prefix.starts_with(":=") || (assignment && !matches!(c, '|' | ';' | '}'));
+            boundary = bare_pattern_delimiter(c);
+            prefix = &prefix[c.len_utf8()..];
+        }
+    }
+    false
+}
+
+fn after_text_literal(text: &str, delimiter: char) -> Option<&str> {
+    let mut escaped = false;
+    let mut class = None;
+    for (index, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if let Some(start) = class {
+            if c == ']' && index > start {
+                class = None;
+            }
+        } else if delimiter == '/' && c == '[' {
+            class = Some(
+                index
+                    + if text[index + 1..].starts_with('^') {
+                        2
+                    } else {
+                        1
+                    },
+            );
+        } else if c == delimiter {
+            let tail = &text[index + 1..];
+            return Some(if delimiter == '/' {
+                tail.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            } else {
+                tail
+            });
+        }
+    }
+    None
 }
 
 fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
@@ -332,11 +371,6 @@ enum ExpressionContext {
 
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
-        if let Some(c) = self.rest().chars().next()
-            && let Some(name) = invisible_character_name(c)
-        {
-            return Err(self.invisible_character(c, name));
-        }
         let end = self.input[self.pos..]
             .chars()
             .next()
@@ -374,24 +408,6 @@ impl Parser<'_> {
             diagnostic: d,
             unsupported,
         })
-    }
-    fn invisible_character(&self, c: char, name: &str) -> Failure {
-        let mut diagnostic = Diagnostic::error(
-            "CQL_SYNTAX",
-            format!(
-                "U+{:04X} ({name}) is not valid here. Replace it with a space or remove it.",
-                c as u32
-            ),
-        );
-        diagnostic.span = Some(Box::new(span(
-            self.input,
-            self.pos,
-            self.pos + c.len_utf8(),
-        )));
-        Failure {
-            diagnostic,
-            unsupported: false,
-        }
     }
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.depth += 1;
@@ -503,12 +519,6 @@ impl Parser<'_> {
             if c == '\\' {
                 let escaped = self.string_escape(&mut text)?;
                 text.push(escaped);
-            } else if c < ' ' && !matches!(c, '\t' | '\x0c') {
-                self.pos -= 1;
-                return self.fail(
-                    "Use an escape for a control character in a quoted string.",
-                    false,
-                );
             } else {
                 text.push(c);
             }
@@ -1240,11 +1250,6 @@ impl Parser<'_> {
         }
         let mut text = String::new();
         while let Some(c) = self.rest().chars().next() {
-            if (!c.is_ascii() || c.is_ascii_control())
-                && let Some(name) = invisible_character_name(c)
-            {
-                return Err(self.invisible_character(c, name));
-            }
             if c == '$' {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
