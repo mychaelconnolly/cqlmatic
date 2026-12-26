@@ -1,4 +1,5 @@
 use cqlmatic::{app, catalog, contracts::*};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn check(query: &str) -> Analysis {
@@ -2282,5 +2283,47 @@ fn replace_reports_references_to_missing_regex_groups() {
         r#"replace("(a)", with="\\$2", field=x)"#,
     ] {
         ready(query);
+    }
+}
+
+#[test]
+fn generation_checks_argument_values_after_lowering() {
+    for (stage, code) in [
+        (
+            json!({
+                "op": "call", "function": "array:contains",
+                "args": [
+                    {"value": {"kind": "literal", "value": "tags"}},
+                    {"name": "value", "value": {"kind": "literal", "value": "x"}}
+                ]
+            }),
+            "CQL_ARGUMENT_TYPE",
+        ),
+        (
+            json!({
+                "op": "correlate",
+                "queries": [
+                    {"name": "A", "plan": {"source": {}}},
+                    {"name": "B", "plan": {"source": {}}},
+                    {"name": "C", "plan": {"source": {}}}
+                ],
+                "links": [{"from": "B", "field": "host", "to": "A", "key": "host"}],
+                "within": "1m"
+            }),
+            "CQL_CORRELATION_UNLINKED",
+        ),
+    ] {
+        let request = serde_json::from_value(json!({
+            "schema_version": 1,
+            "input": {"mode": "plan", "plan": {"source": {}, "steps": [stage]}}
+        }))
+        .unwrap();
+        let result = app::generate(request, None);
+        assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+        assert!(result.query.is_none(), "{result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{result:?}"
+        );
     }
 }
