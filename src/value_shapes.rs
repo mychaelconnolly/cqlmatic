@@ -492,6 +492,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_name_with_a_domain_ending_reads_as_a_host() {
+        for value in [
+            "example.com",
+            "mail.example.org",
+            "db-01.corp.local",
+            "printer.lan",
+            "1.2.0.192.in-addr.arpa",
+            "ip-192-0-2-7.ec2.internal",
+            "dc01.ad.corp",
+            "www.example.co.uk",
+            "www.example.de",
+            "API.EXAMPLE.IO",
+        ] {
+            assert_eq!(tag(json!(value)), Some("hostname"), "{value}");
+        }
+        for value in [
+            // People
+            "rosa.ruiz",
+            "carol.clark",
+            "anna.de",
+            "jan.van.dijk",
+            // Event names
+            "user.signin",
+            "vpn.connect",
+            "user.session.start",
+            "device.check.in",
+            "auth.info",
+            "server.internal",
+            // Programs, packages and field names
+            "com.example.agent",
+            "java.lang.String",
+            "source.user.id",
+        ] {
+            assert_eq!(tag(json!(value)), Some("text"), "{value}");
+        }
+    }
+
+    #[test]
     fn union_keeps_the_lexically_first_eight_in_any_order() {
         let all = VALUE_SHAPES.map(String::from);
         let expected = all[..MAX_VALUE_SHAPES].to_vec();
