@@ -1734,6 +1734,13 @@ fn repo_only_and_typed_observations_respect_scope_strictness_and_negatives() {
         std::slice::from_ref(&family_typed),
     );
     assert_eq!(wrong_family.outcome, Outcome::NeedsFix, "{wrong_family:?}");
+    let other_excluded = run_check(
+        "#repo=synthetic | #event_simpleName!=File | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&family_typed),
+    );
+    assert_eq!(other_excluded.outcome, Outcome::Ready, "{other_excluded:?}");
     let same_family = run_check(
         "#repo=synthetic | #event_simpleName=Process | extra=* | count()",
         false,

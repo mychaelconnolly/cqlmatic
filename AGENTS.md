@@ -55,7 +55,7 @@ Review regenerated schemas with request/result types and callers. Ordinary tests
 
 1. State requested behavior, assumptions, owned files and a success check before non-trivial changes. Trace callers, fixtures, schemas, examples and documentation before choosing the diff.
 2. Reuse existing helpers, the semantic plan and the renderer. Keep one Cargo package and current module boundaries. Prefer standard-library features and installed dependencies; avoid speculative abstractions and unrelated cleanup.
-3. Add a focused regression for non-trivial behavior. Preserve validation, error handling and compatibility. Run focused checks while editing, then the full commands above before handoff.
+3. Add a focused regression for non-trivial behavior. If the change decides what a check, a generated query, an import or a merge reports, also consider a [test with generated inputs](docs/DEVELOPMENT.md#tests-with-generated-inputs). Preserve validation, error handling and compatibility. Run focused checks while editing, then the full commands above before handoff.
 4. Give concurrent agents explicit file ownership. Never revert another contributor's work. Inspect the combined diff and stage explicit paths.
 5. Report what changed, checks actually run, remaining limits and the next action. Distinguish verified facts from assumptions.
 
@@ -125,6 +125,7 @@ Each rule below is paired with what enforces it. On macOS and Linux, `python3 to
 | Rule | Enforced by |
 | --- | --- |
 | Run the check command on the commit you push. | `python3 tools/local_checks.py`; the Ubuntu job runs it and fails on any gate. Site checks run in the Site job. |
+| An event filter never hides a field the map lacks, and neither does an `or` that repeats the same `#repo` in every branch. With `--require-observed`, a saved result counts only when the query's event filters, including those that start the arms of a `case` or `match`, are sure to let its event through, or when it was saved from that same query. | `tests/generated_grounding.rs` in gate `test`. |
 | Code behind `cfg(windows)`, and any change to a `cfg` attribute, compiles and passes Clippy for Windows before it is pushed. | Gates `clippy-windows` and `clippy-windows-shipped` on macOS and Linux; the hosted Windows job. From macOS and Linux this compiles and lints only; Windows tests run on Windows, in the hosted job. |
 | Shipped code does not call the reads listed in `clippy.toml`, which have no size limit of their own. Use `storage::read_bytes(path, limit)` for a file, `terminal::read_line` for a prompt, and `Read::take(limit + 1)` before `read_to_end` for another stream. | Gates `clippy-shipped` and `clippy-windows-shipped`; the error names the replacement. A `read_to_end` without `take` is not detected. |
 | Shipped code deletes or replaces files only at reviewed, marked sites. | Gates `clippy-shipped` and `clippy-windows-shipped`. |

@@ -608,7 +608,8 @@ fn check_and_capture_partial_scopes_multi_type_type_only_and_prefixed_tag() {
             state_path.to_str().unwrap(),
             "--json",
         ]);
-        assert_eq!(code, 0, "{mode:?}: {type_only}");
+        assert_eq!(code, 1, "{mode:?}: {type_only}");
+        assert!(diagnostic(&type_only, "CQL_UNMAPPED_FIELD"), "{type_only}");
         assert!(
             !diagnostic(&type_only, "CQL_INVENTORY_PENDING"),
             "{type_only}"
