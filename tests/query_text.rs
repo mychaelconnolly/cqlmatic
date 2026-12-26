@@ -16,7 +16,7 @@ fn check(query: &str) -> Analysis {
 fn refuses_invisible_characters_in_bare_query_text() {
     let non_ascii_spaces = "\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
     let zero_width_and_direction_marks = "\u{ad}\u{61c}\u{180e}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
-    let controls = "\u{1}\u{8}\u{b}\u{1f}\u{7f}\u{85}\u{9b}";
+    let controls = "\0\u{1}\u{8}\u{b}\u{1f}\u{7f}\u{85}\u{9b}";
     for c in non_ascii_spaces
         .chars()
         .chain(zero_width_and_direction_marks.chars())
@@ -41,18 +41,86 @@ fn refuses_invisible_characters_in_bare_query_text() {
 }
 
 #[test]
-fn preserves_query_trivia_and_quoted_text() {
+fn preserves_query_trivia_and_printable_text() {
     for c in [' ', '\t', '\n', '\r', '\x0c'] {
         let query = format!("a=1 |{c}count()");
         assert_eq!(check(&query).outcome, Outcome::Ready, "{query:?}");
     }
     for query in [
-        "p=\"John\u{a0}Smith\" /* \u{200b} */ | count()",
-        "p=\"José\" // a\u{a0}b\n| count()",
-        "p=\"\u{fe0f}\"",
+        "p=\"José\" // 中文\n| count()",
+        "p=\"✈\u{fe0f}📍\u{fffd}\"",
+        r#"p="John\u00A0Smith""#,
+        r#"p="John\xA0Smith""#,
+        r#"#repo="example\u00A0repo""#,
+        r#""User\u00A0Name"=person"#,
+        r#"p="\uD83D\uDE00""#,
     ] {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query:?}");
     }
+}
+
+#[test]
+fn refuses_invisible_characters_even_inside_literals_and_comments() {
+    for (query, escaped) in [
+        ("p=\"John\u{a0}Smith\"", true),
+        ("#repo=\"example\u{a0}repo\"", true),
+        ("\"User\u{a0}Name\"=person", true),
+        ("p=/a[\u{a0}/]b/", true),
+        ("| /hello\u{a0}world/", true),
+        ("n := size / 2 | p=\"a\u{a0}b\"", true),
+        ("p=José // \"note\u{a0}\"", false),
+        ("p=José /* /note\u{a0}/ */ | count()", false),
+        ("p=José // note\u{a0}\n| count()", false),
+        ("p=José | p=a\u{a0}", false),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query:?}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "CQL_SYNTAX");
+        assert!(diagnostic.message.contains("U+00A0 (no-break space)"));
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(span.start, query.find('\u{a0}').unwrap());
+        assert_eq!(&query[span.start..span.end], "\u{a0}");
+        assert_eq!(diagnostic.message.contains(r"\u00A0"), escaped, "{query:?}");
+    }
+}
+
+#[test]
+fn refuses_joiners_private_use_and_unicode_tags() {
+    for (value, needle, name) in [
+        ("👩\u{200d}💻", '\u{200d}', "zero-width joiner"),
+        ("\u{e000}", '\u{e000}', "private-use character"),
+        ("\u{f8ff}", '\u{f8ff}', "private-use character"),
+        ("\u{f0000}", '\u{f0000}', "private-use character"),
+        ("\u{ffffd}", '\u{ffffd}', "private-use character"),
+        ("\u{100000}", '\u{100000}', "private-use character"),
+        ("\u{10fffd}", '\u{10fffd}', "private-use character"),
+        ("\u{e0020}", '\u{e0020}', "tag character"),
+        ("\u{e007f}", '\u{e007f}', "cancel tag"),
+    ] {
+        let query = format!("p=\"{value}\"");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query:?}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "CQL_SYNTAX");
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], needle.to_string());
+        assert!(diagnostic.message.contains(name));
+        if needle == '\u{f0000}' {
+            assert!(diagnostic.message.contains(r"\uDB80\uDC00"));
+        }
+    }
+}
+
+#[test]
+fn reports_the_first_unreadable_character_before_other_syntax_errors() {
+    let query = "( | count() /* \u{a0} */ p=\"a\u{200b}b\"";
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    let diagnostic = &result.diagnostics[0];
+    let span = diagnostic.span.as_ref().unwrap();
+    assert_eq!(&query[span.start..span.end], "\u{a0}");
+    assert!(!diagnostic.message.contains(r"\u00A0"));
 }
 
 #[test]
