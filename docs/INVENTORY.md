@@ -343,7 +343,7 @@ Refresh reminders and pending inventory-work notices are separate. Preference ch
 
 To renew a finished map, or to add a source to it, you do not start again. The actions that built the map do both. They need only your authorized search tool, not the host evidence for `prepare-refresh`. A refresh counts events per source and measures no fields, so it does not replace them. Queries can use the present map meanwhile.
 
-Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples.
+Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples. For a map in Full mode, read [the differences](#in-full-mode) first.
 
 **Renew the map of the same sources**
 
@@ -392,7 +392,14 @@ Send each request on standard input to `cqlmatic env inventory --request - --jso
 
 4. Relay the run and send `reconcile`, as in steps 2 and 3 above.
 
-In Full mode the census searches `search-all`, which needs its own authorization. A new source there also needs its [review and parser steps](#full-inventory-steps) before you measure it. Read `selected_scope_complete` or `full_map_complete` instead of `quick_scope_complete`.
+#### In Full mode
+
+The census searches `search-all`, which needs its own authorization. A new source also needs its [review and parser steps](#full-inventory-steps). Read `selected_scope_complete` or `full_map_complete` instead of `quick_scope_complete`.
+
+If `target_scope` in status is `full-environment`, two things differ:
+
+- The census adds every new source with `expected: true`, and a run without `source_ids` measures it too. To renew only the earlier sources, give their IDs in `source_ids`. `full_map_complete` stays `false` until the new sources are done as well.
+- To add a source that the census found, leave out `confirm-target`. To add one by hand, send `confirm-target` with `"scope":"full-environment"`. The scope `selected-sources` turns the map into a map of selected sources.
 
 ### 30-day reminder
 
