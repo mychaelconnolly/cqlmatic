@@ -370,7 +370,7 @@ fn regex_character_classes_follow_bracket_and_hyphen_rules() {
         (
             r"/[a--\d]/",
             "CQL_UNSUPPORTED_REGEX",
-            "Class range endpoints must be literal characters.",
+            r"Escape \d is outside the supported class range endpoints.",
         ),
     ] {
         let result = check(query);

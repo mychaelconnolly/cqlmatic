@@ -1525,6 +1525,7 @@ fn scalar_and_mandatory_capture_outputs_are_checked_when_missing() {
     for (query, field) in [
         ("lower(@rawstring, as=normalized)", "normalized"),
         (r#"regex("(?<actor>[a-z]+)")"#, "actor"),
+        (r#"regex("(?<actor>[a-z]+)", repeat=true)"#, "actor"),
         (r#"@rawstring=/(?<actor>[a-z]+)/"#, "actor"),
     ] {
         let result = assess_accepted(query, json!({"result":[{"@rawstring":"synthetic"}]}));
@@ -1544,7 +1545,8 @@ fn optional_captures_and_conditional_enrichments_do_not_require_columns() {
     for query in [
         r#"regex("(?<actor>[a-z]+)?")"#,
         r#"regex("(?<actor>[a-z]+)", strict=false)"#,
-        r#"regex("(?<actor>[a-z]+)", repeat=true)"#,
+        r#"regex("(?<actor>[a-z]+)", strict=false, repeat=true)"#,
+        r#"regex("(?<actor>[a-z]+)|1", strict=true, repeat=true)"#,
         "asn(ip)",
         "ipLocation(ip)",
         "head(1) | neighbor([user])",
@@ -1563,6 +1565,21 @@ fn optional_captures_and_conditional_enrichments_do_not_require_columns() {
     );
     assert_eq!(partial.outcome, AssessOutcome::NoFindings);
     assert_eq!(partial.columns["actor"].present, 1);
+}
+
+#[test]
+fn strict_repeated_regex_checks_an_all_null_capture() {
+    for query in [
+        r#"regex("(?<b>\\d)", field=a, repeat=true, strict=true)"#,
+        r"a=/(?<b>\d)/g",
+    ] {
+        let result = assess_accepted(
+            query,
+            json!({"result": [{"a": "1", "b": null}, {"a": "2", "b": null}]}),
+        );
+        finding(&result, "RESULT_NULL_FIELDS", Severity::Warning);
+        assert_eq!(result.columns["b"].null, 2, "{query}: {result:?}");
+    }
 }
 
 #[test]

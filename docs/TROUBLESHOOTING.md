@@ -221,7 +221,7 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 | --- | --- |
 | `CQL_EMPTY_STAGE` | Remove the leading or trailing pipe highlighted in the main query, or the leading pipe highlighted in a subquery. Empty stages that the platform rejects report a syntax error. |
 | `CQL_RESERVED_WORD` | Use a supported lower-case or upper-case operator spelling, or quote the reserved word to search for text. |
-| `CQL_REGEX_FLAGS` | Literal flags may contain only `g`, `m`, `i`, `d`, `F`; repeats are allowed. Function flags have separate rules. |
+| `CQL_REGEX_FLAGS` | Use literal flags `g`, `m`, `i`, `d`, or `F`. Use `g` only in a positive field comparison outside OR and NOT. In `regex()`, use `repeat=true` for repeated matches. |
 | `CQL_QUOTE` | Use straight double quotes as string delimiters. Quotes inside strings, regex literals and comments are ordinary content. |
 | `CQL_STRING_ESCAPE_CONTROL` | Compared text contains a control escape or a literal line break before a letter or digit, or an escape appears where a Windows path would use a separator. Write `\\` for a literal backslash, or `\\\\` inside a quoted regex. In a quoted regex, `\b` is a backspace; write `\\b` for a word boundary. |
 | `CQL_UNARY_PLUS` | An expression such as `+score` reads a field named `+score`. Write `score` to read that field or `(score + 0)` to use its numeric value. |
