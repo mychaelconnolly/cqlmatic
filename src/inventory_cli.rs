@@ -6327,7 +6327,6 @@ fn action_brief(action: &Value) -> Value {
                 | LARGER_BUDGET_ACTION
                 | FEWER_MEASUREMENTS_ACTION
                 | CURRENT_INVENTORY_ACTION
-                | UNRESOLVED_CAPABILITY
         ) || fixed_advice(next)
             || next
                 .strip_prefix("Inspect discovery run_index=")
