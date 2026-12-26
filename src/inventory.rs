@@ -2617,7 +2617,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         let message = if blocker == "recorded-discovery-unfinished" {
             "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
         } else {
-            "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, or record a quiet source with confirm-quiet-source; then this notice ends."
+            "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, record a quiet source with confirm-quiet-source, or send confirm-target without a source that does not exist; then this notice ends."
         };
         notices.push(
             json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info","message":message}),
@@ -7787,7 +7787,7 @@ fn assess_inner_indexed(
 }
 
 /// Whether a failed run leaves nothing to do: a later complete run or a native capture measured
-/// each of its sources, or the source is recorded as known quiet.
+/// each of its sources, or the source is recorded as known quiet or no longer selected.
 pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
     let run = &status.discovery_runs[index];
     let retained = matches!(
@@ -7803,10 +7803,11 @@ pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
         && !retained
         && run.source_ids.iter().all(|id| {
             let source = status.sources.iter().find(|source| source.source_id == *id);
-            source.is_some_and(|s| s.is_known_quiet() || s.native_measurement.is_some())
-                || status.discovery_runs[index + 1..]
-                    .iter()
-                    .any(|later| later.status == "complete" && later.source_ids.contains(id))
+            source.is_some_and(|s| {
+                !s.expected || s.is_known_quiet() || s.native_measurement.is_some()
+            }) || status.discovery_runs[index + 1..]
+                .iter()
+                .any(|later| later.status == "complete" && later.source_ids.contains(id))
         })
 }
 
