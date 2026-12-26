@@ -2285,7 +2285,7 @@ fn time_zone_names_are_checked() {
         "Europe/New_Region",
     ] {
         let result = check(&format!(
-            r#"formatTime("%F %T", as=day, timezone="{zone}")"#
+            r#"formatTime("%F %T", as=day, timezone="{zone}") | count()"#
         ));
         assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
         assert!(result.diagnostics.is_empty(), "{zone}: {result:?}");
@@ -2300,7 +2300,9 @@ fn abbreviations_that_mean_another_time_zone_get_a_note() {
         ("BST", "Asia/Dhaka", "Europe/London"),
         ("AST", "America/Anchorage", "America/Halifax"),
     ] {
-        let result = check(&format!(r#"formatTime("%F %T", as=day, timezone={zone})"#));
+        let result = check(&format!(
+            r#"formatTime("%F %T", as=day, timezone={zone}) | count()"#
+        ));
         assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
         let [note] = result.diagnostics.as_slice() else {
             panic!("{zone}: {result:?}");
