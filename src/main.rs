@@ -299,7 +299,7 @@ enum EnvCommand {
         full: bool,
         #[arg(
             long,
-            help = "Filter fields by case-sensitive path substring; returns compact paged fields[]/values[] unless --full is set"
+            help = "Filter fields by path substring, ignoring ASCII letter case; returns compact paged fields[]/values[] unless --full is set"
         )]
         field: Option<String>,
         #[arg(
@@ -2057,9 +2057,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 })
             };
             let field_matches = |row: &Value| {
-                field
-                    .as_deref()
-                    .is_none_or(|q| row["path"].as_str().is_some_and(|path| path.contains(q)))
+                field.as_deref().is_none_or(|q| {
+                    row["path"]
+                        .as_str()
+                        .is_some_and(|path| inspect_paging::field_matches(path, q))
+                })
             };
             if summary {
                 if full || field.is_some() || source.is_some() {

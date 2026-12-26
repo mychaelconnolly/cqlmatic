@@ -7,6 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CONTINUATION_PREFIX: &str = "v1:";
 
+pub fn field_matches(path: &str, filter: &str) -> bool {
+    path.to_ascii_lowercase()
+        .contains(&filter.to_ascii_lowercase())
+}
+
 /// Clap value parser for `env inspect --limit` that teaches working commands when out of range.
 pub fn parse_limit(raw: &str) -> Result<u32, String> {
     let value: u32 = raw.parse().map_err(|_| {
@@ -186,7 +191,11 @@ pub fn build_filtered_page(
         })
     };
     let field_matches = |row: &Value| {
-        field.is_none_or(|q| row["path"].as_str().is_some_and(|path| path.contains(q)))
+        field.is_none_or(|q| {
+            row["path"]
+                .as_str()
+                .is_some_and(|path| field_matches(path, q))
+        })
     };
 
     let ids: BTreeSet<&str> = pack
