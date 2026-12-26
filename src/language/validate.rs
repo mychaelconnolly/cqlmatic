@@ -1915,6 +1915,7 @@ impl Checker<'_> {
             .map(|(name, value)| (name.clone(), *value))
             .collect();
         self.array_name_values(c, spec.name, &known_args);
+        self.format_and_time_values(c, spec.name, &known_args);
         if spec.name == "cidr" {
             self.cidr_values(c, &args);
         }
@@ -3322,6 +3323,67 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    fn format_and_time_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if let Some(zone) = args.get("timezone").and_then(|value| value.text())
+            && !timezone_shape(zone)
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Use a time zone name such as Europe/London or UTC, or an offset such as +05:30.",
+                Some(call),
+                false,
+            );
+        }
+        let format = args.get("format").and_then(|value| value.text());
+        let message = match (function, format) {
+            ("format", Some(format)) => match format_field_count(format) {
+                Some(count) => {
+                    let fields = args
+                        .get("field")
+                        .and_then(|v| catalog::static_field_list(v));
+                    if let Some(fields) = fields
+                        && count != fields.len()
+                    {
+                        self.emit(
+                            "CQL_ARGUMENT_VALUE",
+                            format!(
+                                "Format references {count} fields, but field supplies {}.",
+                                fields.len()
+                            ),
+                            Some(call),
+                            false,
+                        );
+                    }
+                    return;
+                }
+                None => {
+                    "Invalid format specifier. Use supported specifiers such as %s or %d, and %% for a percent sign."
+                }
+            },
+            ("formatTime", Some(format)) if !valid_time_format(format) => {
+                "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
+            }
+            ("parseTimestamp", Some(format)) if !valid_timestamp_pattern(format) => {
+                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
+            }
+            ("duration", _)
+                if args
+                    .get("duration")
+                    .and_then(|value| value.text())
+                    .is_some_and(|duration| !valid_duration_literal(duration)) =>
+            {
+                "Invalid duration. Use a whole number and a duration unit, such as 5m or 2 days."
+            }
+            _ => return,
+        };
+        self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
     }
 
     fn correlation(
@@ -5524,6 +5586,199 @@ fn connected_correlation<'a>(
         }
     }
     reached.len() == names.len()
+}
+
+const TIME_FORMAT_MODIFIERS: &[u8] = b"ABCDFHILMNQRSTYZabcdehjklmprsyz";
+
+fn valid_time_format(mut format: &str) -> bool {
+    while let Some((_, suffix)) = format.split_once('%') {
+        let Some((&modifier, _)) = suffix.as_bytes().split_first() else {
+            return false;
+        };
+        if modifier != b'%' && !TIME_FORMAT_MODIFIERS.contains(&modifier) {
+            return false;
+        }
+        format = &suffix[1..];
+    }
+    true
+}
+
+fn format_field_count(mut format: &str) -> Option<usize> {
+    let mut implicit = 0;
+    let mut previous = None;
+    let mut highest = 0;
+    while let Some((_, suffix)) = format.split_once('%') {
+        let after_digits = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let (index, suffix) = if let Some(rest) = after_digits.strip_prefix('$') {
+            let index = suffix[..suffix.len() - after_digits.len()]
+                .parse::<usize>()
+                .ok()
+                .filter(|index| *index != 0)?;
+            (Some(index), rest)
+        } else {
+            (None, suffix)
+        };
+        let (reuse, suffix) = suffix
+            .strip_prefix('<')
+            .map_or((false, suffix), |s| (true, s));
+        if reuse && index.is_some() {
+            return None;
+        }
+        let suffix = suffix.trim_start_matches(['-', '+', ' ', '#', '0', ',']);
+        let suffix = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let suffix = suffix.strip_prefix('.').map_or(suffix, |s| {
+            s.trim_start_matches(|c: char| c.is_ascii_digit())
+        });
+        let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
+        let (kind, rest) = suffix.split_at_checked(1)?;
+        format = rest;
+        match kind {
+            "t" | "T" => {
+                let (modifier, rest) = format.split_at_checked(1)?;
+                if !TIME_FORMAT_MODIFIERS.contains(modifier.as_bytes().first()?) {
+                    return None;
+                }
+                format = rest;
+            }
+            "%" | "n" => {
+                previous = index;
+                continue;
+            }
+            "b" | "c" | "d" | "e" | "f" | "g" | "o" | "s" | "x" | "B" | "C" | "E" | "G" | "X" => {}
+            _ => return None,
+        }
+        let index = index.or(previous.filter(|_| reuse)).unwrap_or_else(|| {
+            implicit += 1;
+            implicit
+        });
+        previous = Some(index);
+        highest = highest.max(index);
+    }
+    Some(highest)
+}
+
+fn valid_timestamp_pattern(format: &str) -> bool {
+    if [
+        "millis",
+        "milliseconds",
+        "nanos",
+        "seconds",
+        "unixTimeMillis",
+        "unixTimeSeconds",
+        "unixtime",
+    ]
+    .iter()
+    .any(|name| format.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let mut chars = format.chars().peekable();
+    let mut literal = false;
+    let mut optional = 0usize;
+    while let Some(ch) = chars.next() {
+        let valid = match ch {
+            '\'' => {
+                literal = !literal;
+                true
+            }
+            _ if literal => true,
+            '[' => {
+                optional += 1;
+                true
+            }
+            ']' if optional > 0 => {
+                optional -= 1;
+                true
+            }
+            ']' | '{' | '}' | '#' => false,
+            ch if ch.is_ascii_alphabetic() => {
+                let mut width = 1;
+                while chars.next_if_eq(&ch).is_some() {
+                    width += 1;
+                }
+                match ch {
+                    'a' | 'F' | 'W' => width == 1,
+                    'd' | 'h' | 'H' | 'k' | 'K' | 'm' | 's' | 'w' => width <= 2,
+                    'D' => width <= 3,
+                    'B' => matches!(width, 1 | 4 | 5),
+                    'O' | 'v' => matches!(width, 1 | 4),
+                    'V' => width == 2,
+                    'c' => width <= 5 && width != 2,
+                    'z' => width <= 4,
+                    'E' | 'G' | 'L' | 'M' | 'Q' | 'X' | 'Z' | 'e' | 'q' | 'x' => width <= 5,
+                    'S' => width <= 9,
+                    'A' | 'N' | 'g' | 'n' | 'u' | 'y' => width <= 19,
+                    'Y' => true,
+                    'p' => chars.peek().is_some_and(char::is_ascii_alphabetic),
+                    _ => false,
+                }
+            }
+            _ => true,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    !literal
+}
+
+fn timezone_shape(zone: &str) -> bool {
+    let offset = zone
+        .strip_prefix("UTC")
+        .or_else(|| zone.strip_prefix("GMT"))
+        .or_else(|| zone.strip_prefix("UT"))
+        .unwrap_or(zone);
+    if let Some(offset) = offset.strip_prefix(['+', '-']) {
+        if !offset.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+            return false;
+        }
+        let (hour, minute, second) = match offset.len() {
+            1 | 2 => (offset, "0", "0"),
+            4 => (&offset[..2], &offset[2..], "0"),
+            5 if offset.as_bytes()[2] == b':' => (&offset[..2], &offset[3..], "0"),
+            6 => (&offset[..2], &offset[2..4], &offset[4..]),
+            8 if offset.as_bytes()[2] == b':' && offset.as_bytes()[5] == b':' => {
+                (&offset[..2], &offset[3..5], &offset[6..])
+            }
+            _ => return false,
+        };
+        return hour.parse::<u16>().is_ok_and(|hour| {
+            minute.parse::<u16>().is_ok_and(|minute| {
+                second.parse::<u16>().is_ok_and(|second| {
+                    hour <= 18
+                        && minute < 60
+                        && second < 60
+                        && (hour < 18 || minute == 0 && second == 0)
+                })
+            })
+        });
+    }
+    zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && zone.split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"~._+-".contains(&b))
+        })
+}
+
+fn valid_duration_literal(duration: &str) -> bool {
+    let unit = duration.trim_start_matches(|c: char| c.is_ascii_digit());
+    let multiplier = match unit.trim_start_matches(|c: char| c.is_ascii_whitespace()) {
+        "ms" | "millis" | "millisecond" | "milliseconds" => 1,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
+        "m" | "min" | "minute" | "minutes" => 60_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+        "d" | "day" | "days" => 86_400_000,
+        "w" | "week" | "weeks" => 7 * 86_400_000,
+        "mon" | "month" | "months" => 30 * 86_400_000,
+        "q" | "qtr" | "qtrs" | "quarter" | "quarters" => 90 * 86_400_000,
+        "y" | "yr" | "yrs" | "year" | "years" => 365 * 86_400_000,
+        _ => return false,
+    };
+    duration[..duration.len() - unit.len()]
+        .parse::<i64>()
+        .is_ok_and(|value| value.checked_mul(multiplier).is_some())
 }
 
 fn valid_cidr_subnet(subnet: &str) -> bool {

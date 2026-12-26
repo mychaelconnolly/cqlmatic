@@ -3,3 +3,4 @@
 - Catch sort directions and types that do not fit the sort keys, and simultaneous order and reverse options.
 - Report unsupported lookup file suffixes and unused ad-hoc tables. Allow one-element lookup key lists in glob and CIDR modes.
 - Reject correlations with too few queries, disconnected mandatory queries, or a window shorter than one second.
+- Check format placeholders, timestamp patterns, time zone syntax and duration literals before a search.
