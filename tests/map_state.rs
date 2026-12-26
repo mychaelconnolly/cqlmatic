@@ -559,6 +559,20 @@ fn a_failed_run_of_quiet_sources_is_finished_once_they_are_recorded_as_quiet() {
 }
 
 #[test]
+fn a_failed_run_of_a_source_that_is_no_longer_selected_leaves_nothing_open() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "alpah"]);
+    let world: World = &[("alpha", 100, &["user"]), ("alpah", 0, &[])];
+    assert_eq!(map.run(1, &["alpha"], world), "complete");
+    assert_eq!(map.run(1, &["alpah"], world), "failed");
+    failed_run_is_open(&map, true);
+    // The name was wrong, so no later run can measure it.
+    map.confirm(&["alpha"]);
+    map.reconcile();
+    assert_eq!(map.brief()["quick_scope_complete"], true);
+    failed_run_is_open(&map, false);
+}
+
+#[test]
 fn a_run_that_can_still_go_on_blocks_a_refresh() {
     let map = Map::new(quick("sources-and-fields"), &["alpha"]);
     map.act(
