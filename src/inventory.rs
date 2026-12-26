@@ -2524,10 +2524,13 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     let mut discovery_work: Vec<_> = status
         .discovery_runs
         .iter()
-        .filter(|run| {
+        .enumerate()
+        .filter(|(index, run)| {
             run.pruned_at.is_none()
                 && !matches!(run.status.as_str(), "complete" | "superseded" | "paused")
+                && !failed_run_is_settled(status, *index)
         })
+        .map(|(_, run)| run)
         .collect();
     discovery_work.sort_by_key(|run| {
         (
@@ -2565,7 +2568,10 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
             {
                 "recorded-discovery-recovery-required"
             }
-            None if !discovery_work.is_empty() || status.retained_run_blocker.is_some() => {
+            // A failed run stops a refresh only if its checkpoint still holds a search.
+            None if discovery_work.iter().any(|run| run.status != "failed")
+                || status.retained_run_blocker.is_some() =>
+            {
                 "recorded-discovery-unfinished"
             }
             None if status
@@ -2608,8 +2614,14 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         notices.push(json!({"code":"DISCOVERY_RECOVERY_RECORDED","severity":"warning",
             "message":"Discovery has recorded unresolved termination or cleanup. Reconcile the saved attempt before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
     } else if !discovery_work.is_empty() {
-        notices.push(json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info",
-            "message":"Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."}));
+        let message = if blocker == "recorded-discovery-unfinished" {
+            "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
+        } else {
+            "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, or record a quiet source with confirm-quiet-source; then this notice ends."
+        };
+        notices.push(
+            json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info","message":message}),
+        );
     }
     if reminder.is_some_and(|reminder| reminder.show_startup_notice) {
         let message = if blocker == "manual-refresh-available" {
@@ -7772,6 +7784,30 @@ fn assess_inner_indexed(
     }
     advise(state, &mut status, None);
     Ok(status)
+}
+
+/// Whether a failed run leaves nothing to do: a later complete run or a native capture measured
+/// each of its sources, or the source is recorded as known quiet.
+pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
+    let run = &status.discovery_runs[index];
+    let retained = matches!(
+        status.retained_run_blocker,
+        Some(
+            RetainedRun::Settle(blocking)
+                | RetainedRun::Unreadable(blocking)
+                | RetainedRun::ProducerMismatch(blocking)
+                | RetainedRun::OwnerMismatch(blocking)
+        ) if blocking == index
+    );
+    run.status == "failed"
+        && !retained
+        && run.source_ids.iter().all(|id| {
+            let source = status.sources.iter().find(|source| source.source_id == *id);
+            source.is_some_and(|s| s.is_known_quiet() || s.native_measurement.is_some())
+                || status.discovery_runs[index + 1..]
+                    .iter()
+                    .any(|later| later.status == "complete" && later.source_ids.contains(id))
+        })
 }
 
 /// The saved search-all censuses, oldest first, and whether any of them qualifies.
