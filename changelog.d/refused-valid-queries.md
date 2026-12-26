@@ -1,0 +1,4 @@
+- Accept steps that assign or transform fields in the `where` clauses of `selfJoin()` and `selfJoinFilter()` and in the `startmatch` and `endmatch` conditions of `series()`. The checker previously allowed only filters there.
+- Warn when a step reads a field that only a `where` clause of `selfJoinFilter()` sets. The function passes the events on without that field, unless `prefilter=true`.
+- Accept shortened sort orders such as `sort(_count, order=des)`, an empty `var` in array functions, and parentheses around a named argument.
+- Accept an empty output name, as in `rename(host, as="")`, with a warning. It gives a table column without a header.

@@ -219,11 +219,15 @@ fn typed_string_arrays_cannot_emit_nested_executable_values() {
 }
 
 #[test]
-fn checked_self_join_accepts_single_or_multiple_unlabeled_filter_queries() {
+fn checked_self_join_accepts_single_or_multiple_unlabeled_clauses() {
     for clauses in [
         "{ kind=login }",
         r#"[{ kind=login }, { in(user, values=["alice"]) | test(true) }]"#,
         r#"[{ user=alice OR user=bob }, { not wildcard("admin*", field=user) }]"#,
+        "{ parseJson() | outcome=denied }",
+        "[{ kind=login | who := lower(user) | who=alice }, { rename(aid, as=device) | device=* }]",
+        "{ case { user=alice | rank := 1; * | rank := 2 } | rank=1 }",
+        "[{ user match { alice => true; * => rank := 1 } }, { select([kind]) | kind=login }]",
     ] {
         let query = format!("selfJoinFilter(field=[user], where={clauses})");
         assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
@@ -242,12 +246,12 @@ fn checked_self_join_accepts_single_or_multiple_unlabeled_filter_queries() {
     }
     for branch in [
         "count()",
-        "parseJson()",
+        "total := count()",
+        "kind=login | groupBy(user)",
+        "case { user=alice | count(); * }",
         r#"createEvents(["a=1"])"#,
         r#"defineTable(name="t", query={ user=alice })"#,
-        r#"user := "alice""#,
-        "case { user=alice; user=bob }",
-        "user match { alice => true; * => true }",
+        "setTimeInterval(start=1d)",
         "aid <=> A.aid",
         "count() AND true",
         "selfJoinFilter(user, where=[{ count() }])",
@@ -261,6 +265,134 @@ fn checked_self_join_accepts_single_or_multiple_unlabeled_filter_queries() {
         check("selfJoinFilter(user, where=[{ unknownFilter() }])").outcome,
         Outcome::Unsupported
     );
+}
+
+#[test]
+fn a_later_read_of_a_field_that_only_a_self_join_clause_sets_warns() {
+    let warned = |q: &str| {
+        let r = check(q);
+        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        r.diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_WHERE_CLAUSE_FIELD")
+            .map(|d| {
+                assert_eq!(d.severity, Severity::Warning);
+                d.message
+            })
+            .collect::<Vec<_>>()
+    };
+    for q in [
+        "selfJoinFilter(user, where=[{b := lower(a) | b=x}]) | b=y",
+        "selfJoinFilter(user, where=[{b := 1}]) | groupBy(b) | b=2",
+        "selfJoinFilter(user, where=[{rename(a, as=b)}, {c=1}]) | c := lower(b)",
+        "selfJoinFilter(user, where=[{/(?<b>x)/i | c=1}, {b := 1}], prefilter=false) | b=y",
+        "selfJoinFilter(user, where=[{/(?<b>x)/i | c=1}, {c=2}]) | b=y",
+        "selfJoinFilter(user, where=[{a=/(?<b>x)/i}]) | b=y",
+        r#"selfJoinFilter(user, where=[{regex("(?<b>x)", field=a)}]) | b=y"#,
+        "selfJoinFilter(user, where=[{case {a=/(?<b>x)/i; *}}]) | b=y",
+        "selfJoinFilter(user, where=[{case {a=1 | b := 1; * | b := 2} | b=1}]) | table([a, b])",
+        "x := 1 | selfJoinFilter(user, where=[{b := x}]) | case {a=1; b=2}",
+        "join({selfJoinFilter(user, where=[{b := 1}]) | b=1}, field=user, include=[a])",
+        // A step that replaces the field reads it first.
+        "selfJoinFilter(user, where=[{b := 1}]) | b := b + 1",
+        "selfJoinFilter(user, where=[{b := 1}]) | b := b + 1 | b=2",
+        "selfJoinFilter(user, where=[{b := 1}]) | case {a=1 | b := lower(b); *} | b=2",
+        // Queries that go on with the same events.
+        "selfJoinFilter(user, where=[{b := 1}]) | series(user, startmatch={b=1})",
+        "selfJoinFilter(user, where=[{b := 1}]) | selfJoinFilter(user, where=[{b=1}])",
+        "selfJoinFilter(user, where=[{b := 1}]) | selfJoin(user, where=[{b=1}, {a=1}])",
+        // A subquery with events of its own says nothing about these.
+        "join({b=1}, field=user, include=[a]) | selfJoinFilter(user, where=[{b := 1}]) | b=1",
+        "selfJoinFilter(user, where=[{b := 1}, {a=1}]) | select([user, b]) | b=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | case {a=1 | c := 1; *} | b=1",
+    ] {
+        let found = warned(q);
+        assert_eq!(found.len(), 1, "{q}: {found:?}");
+        assert!(found[0].contains("'b'"), "{q}: {found:?}");
+    }
+    for q in [
+        // The events may have the field themselves: the query read it before a clause set it.
+        "b=* | selfJoinFilter(user, where=[{b := 1}]) | b=1",
+        "selfJoinFilter(user, where=[{b=a | b := 1}]) | b=1",
+        "selfJoinFilter(user, where=[{b := lower(b)}]) | b=1",
+        // An earlier or a later step sets it too.
+        "b := 2 | selfJoinFilter(user, where=[{b := 1}]) | b=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | b := 3 | b=3",
+        "selfJoinFilter(user, where=[{b := 1}]) | parseCsv(a, columns=[b]) | b=3",
+        // Only events that match a clause pass, with what the clause added.
+        "selfJoinFilter(user, where=[{b := 1}], prefilter=true) | b=1",
+        // The clause alone reads it, and the next clause sets it again.
+        "selfJoinFilter(user, where=[{b := 1 | b=1}, {c=1}]) | c=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | selfJoinFilter(user, where=[{b := 2 | b=2}])",
+        // Every event that passes has the join key.
+        "selfJoinFilter([a, b], where=[{b := lower(c)}]) | b=1",
+        // A subquery has events of its own.
+        "join({selfJoinFilter(user, where=[{b := 1}])}, field=user, include=[a]) | b=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | join({b=1}, field=user, include=[a])",
+        "series(user, startmatch={b := 1 | b=1}) | user=a",
+        // Every clause gets the same events, so their order does not matter.
+        "selfJoinFilter(user, where=[{b := 1}, {b=2}]) | b=1",
+        "selfJoinFilter(user, where=[{b=2}, {b := 1}]) | b=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | b := 3",
+        "selfJoinFilter(user, where=[{b := 1}]) | case {a=1 | b := 2; *} | b := lower(b)",
+        "selfJoinFilter(user, where=[{b := 1}]) | case {a=1 | b := 2; b := 3} | b=3",
+        "selfJoinFilter(user, where=[{drop(b)}, {b := 1 | drop(b)}], prefilter=true) | b=1",
+        // The caller confirmed that the events have this field.
+        "selfJoinFilter(user, where=[{aid := 1}]) | aid=1",
+        // The table may have a column of that name.
+        "selfJoinFilter(user, where=[{b := 1}]) | transpose() | b=1",
+        "selfJoinFilter(user, where=[{b := 1}]) | transpose() | select([b, c]) | b=1",
+        // An earlier lookup with unknown columns may have added it.
+        r#"match(file="map.csv", field=a) | selfJoinFilter(user, where=[{b := 1}]) | b=1"#,
+        // The note is about selfJoinFilter() alone.
+        "selfJoin(user, where=[{b := 1}, {c=1}], collect=[b]) | b=1",
+        "series(collect=[b], startmatch={b := 1}, endmatch={c=1}) | b=1",
+    ] {
+        assert_eq!(warned(q), Vec::<String>::new(), "{q}");
+    }
+    // Where a step removed the field, one report is enough.
+    for step in ["drop(b)", "select([user])"] {
+        let q = format!("selfJoinFilter(user, where=[{{b := 1}}]) | {step} | b=1");
+        let result = check(&q);
+        let warnings = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning);
+        let codes: Vec<_> = warnings.map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["CQL_DROPPED_FIELD"],
+            "{q}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_prefiltering_self_join_brings_back_a_dropped_field_that_a_clause_sets() {
+    let dropped = |q: &str| {
+        let result = check(q);
+        assert_eq!(result.validation.status, Acceptance::Accepted, "{q}");
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD")
+    };
+    for q in [
+        "select([user]) | selfJoinFilter(user, where=[{b := 1}], prefilter=true) | b=1",
+        "select([user]) | selfJoinFilter(user, where={b := 1}, prefilter=true) | b=1",
+        "drop(b) | selfJoinFilter(user, where=[{user=x}, {user=/(?<b>x)/i}], prefilter=true) | b=x",
+    ] {
+        assert!(!dropped(q), "{q}");
+    }
+    // Without prefilter=true the original events pass, and a plain filter sets nothing.
+    for q in [
+        "select([user]) | selfJoinFilter(user, where=[{b := 1}]) | b=1",
+        "select([user]) | selfJoinFilter(user, where=[{b := 1}], prefilter=false) | b=1",
+        "select([user]) | selfJoinFilter(user, where=[{user=x}], prefilter=true) | b=1",
+    ] {
+        assert!(dropped(q), "{q}");
+    }
 }
 
 #[test]
@@ -287,13 +419,25 @@ fn typed_self_join_queries_preserve_the_filter_context() {
         assert_eq!(valid.outcome, Outcome::Ready, "{:?}", valid.diagnostics);
         assert!(valid.query.is_some());
     }
+    for step in [
+        call("parseJson", vec![]),
+        Stage::Assign {
+            field: "user".into(),
+            expression: text("alice"),
+        },
+    ] {
+        let clause = Expression::Array {
+            items: vec![query(vec![step.clone()])],
+        };
+        let valid = generate(vec![array_call("selfJoinFilter", "where", clause)]);
+        assert_eq!(valid.outcome, Outcome::Ready, "{step:?}: {valid:?}");
+    }
     let declaration = call(
         "defineTable",
         vec![named("name", text("t")), named("query", query(vec![]))],
     );
     for step in [
         call("count", vec![]),
-        call("parseJson", vec![]),
         array_call(
             "createEvents",
             "rawstring",
@@ -302,10 +446,6 @@ fn typed_self_join_queries_preserve_the_filter_context() {
             },
         ),
         declaration,
-        Stage::Assign {
-            field: "user".into(),
-            expression: text("alice"),
-        },
     ] {
         let result = generate(vec![array_call(
             "selfJoinFilter",

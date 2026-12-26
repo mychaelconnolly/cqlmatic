@@ -3007,3 +3007,47 @@ fn strict_grounding_treats_legacy_unprefixed_fields_as_plain() {
         assert_eq!(tagged.outcome, Outcome::NeedsContext, "{tagged:?}");
     }
 }
+
+#[test]
+fn events_after_a_self_join_still_belong_to_the_source_of_the_query() {
+    let mut login = sources();
+    login[0]["selectors"]["event_family"] = json!("Login");
+    let login = pack_from(login, fields(), "synthetic-view");
+    let login_source = format!("{ALPHA} #event_simpleName=Login");
+    for (pack, source) in [
+        (pack(), ALPHA),
+        (pack(), "#repo=alpha_repo"),
+        (login, login_source.as_str()),
+    ] {
+        let grounding = |clause: &str| {
+            let query = format!(
+                "{source} | selfJoinFilter(src.ip, where=[{{{clause}}}, {{src.ip=a}}], prefilter=true) | src.ip=* | host.name=* | count()"
+            );
+            let result = check(&query, Some(&pack), true).grounding;
+            let mut missing = result.missing;
+            missing.retain(|field| !field.contains(":#"));
+            (
+                result
+                    .basis
+                    .into_keys()
+                    .filter(|key| !key.contains(":#"))
+                    .collect::<Vec<_>>(),
+                missing,
+            )
+        };
+        let expected = grounding("src.ip=b");
+        assert!(
+            !expected.1.iter().any(|field| field.ends_with("src.ip")),
+            "{source}: {expected:?}"
+        );
+        for clause in [
+            "#repo=other",
+            "#type=other",
+            "#type=/x/",
+            "#event_simpleName=/x/",
+            "#event_simpleName=*",
+        ] {
+            assert_eq!(grounding(clause), expected, "{source}: {clause}");
+        }
+    }
+}

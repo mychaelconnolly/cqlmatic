@@ -516,6 +516,86 @@ fn continuing_query_arguments_inherit_source_and_derived_fields() {
 }
 
 #[test]
+fn fields_that_a_clause_sets_need_no_evidence_inside_it() {
+    for q in [
+        "#repo=example | selfJoinFilter(user, where=[{made := 1 | made=1}, {user=b}])",
+        "#repo=example | series(user, startmatch={made := 1 | made=1}, endmatch={user=b})",
+        "#repo=example | selfJoin(user, where=[{made := 1 | made=1}, {user=b}], select=[user])",
+    ] {
+        let r = check(q, true);
+        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.grounding);
+    }
+    for (q, missing) in [
+        (
+            "#repo=example | selfJoinFilter(user, where=[{made := unmeasured}])",
+            "unmeasured",
+        ),
+        // The function passes the events on without what a clause added.
+        (
+            "#repo=example | selfJoinFilter(user, where=[{made := 1}]) | made=1",
+            "made",
+        ),
+        // The events after a clause that asks for another source still belong to this one.
+        (
+            "#repo=example | selfJoinFilter(user, where=[{#repo=other}, {user=b}], prefilter=true) | unmeasured=1",
+            "example:*:unmeasured",
+        ),
+    ] {
+        let r = check(q, true);
+        assert_eq!(r.outcome, Outcome::NeedsContext, "{q}");
+        assert!(
+            r.grounding.missing.iter().any(|m| m.contains(missing)),
+            "{q}: {:?}",
+            r.grounding
+        );
+    }
+}
+
+#[test]
+fn fields_that_a_clause_passes_on_are_not_unmapped() {
+    let codes = |q: &str| {
+        let codes = check(q, false).diagnostics.into_iter().map(|d| d.code);
+        codes
+            .filter(|code| ["CQL_WHERE_CLAUSE_FIELD", "CQL_UNMAPPED_FIELD"].contains(&&**code))
+            .collect::<Vec<_>>()
+    };
+    for q in [
+        // Only events that match a clause pass, with what it added.
+        "#repo=example | selfJoinFilter(user, where=[{made := 1}, {user=b}], prefilter=true) | made=1",
+        r#"#repo=example | selfJoinFilter(user, where=[{match(file="map.csv", field=user)}], prefilter=true) | made=1"#,
+        r#"#repo=example | selfJoinFilter(user, where=[{parseJson(user, prefix="p.")}], prefilter=true) | p.made=1"#,
+        r#"#repo=example | selfJoinFilter(user, where=[{splitString(user, by=",", as=made)}], prefilter=true) | made[0]=1"#,
+        "#repo=example | selfJoin(user, where=[{made := 1}, {user=b}], collect=[made]) | made=1",
+        "#repo=example | selfJoin(user, where=[{user=/(?<made>x)/}, {user=b}], select=[made]) | made=1",
+        // The map shows that the events have this field.
+        "#repo=example | selfJoinFilter(#repo, where=[{user := \"x\"}]) | user=1",
+    ] {
+        assert_eq!(codes(q), Vec::<String>::new(), "{q}");
+    }
+    for (q, expected) in [
+        (
+            "#repo=example | selfJoinFilter(user, where=[{made := 1}, {user=b}]) | made=1",
+            vec!["CQL_WHERE_CLAUSE_FIELD", "CQL_UNMAPPED_FIELD"],
+        ),
+        (
+            "#repo=example | selfJoinFilter(user, where=[{made=1}, {user=b}], prefilter=true) | user=1",
+            vec!["CQL_UNMAPPED_FIELD"],
+        ),
+        // Every clause gets the same events.
+        (
+            "#repo=example | selfJoinFilter(user, where=[{made := 1}, {made=1}], prefilter=true) | user=1",
+            vec!["CQL_UNMAPPED_FIELD"],
+        ),
+        (
+            "#repo=example | selfJoin(user, where=[{made := 1}, {user=b}], collect=[mad])",
+            vec!["CQL_UNMAPPED_FIELD"],
+        ),
+    ] {
+        assert_eq!(codes(q), expected, "{q}");
+    }
+}
+
+#[test]
 fn local_tables_and_join_outputs_keep_query_lineage() {
     for q in [
         "#repo=example | parseJson(include=[user])",

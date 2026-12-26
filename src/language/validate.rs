@@ -1503,6 +1503,25 @@ impl Checker<'_> {
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
                         }
+                        // The events that match a clause pass with the fields that it set.
+                        "selfjoinfilter"
+                            if args
+                                .get("prefilter")
+                                .is_some_and(|value| value.boolean() != Some(false))
+                                && args.get("where").is_some_and(|value| {
+                                    let clauses = match value {
+                                        Value::Array(clauses) => clauses.as_slice(),
+                                        clause => std::slice::from_ref(*clause),
+                                    };
+                                    clauses.iter().any(|clause| {
+                                        matches!(clause, Value::Query { pipeline, .. } if sets_fields(pipeline))
+                                    })
+                                }) =>
+                        {
+                            projected = None;
+                            projected_origin = ProjectionOrigin::Projected;
+                            removed.clear();
+                        }
                         "definetable" | "remotetable" => {
                             if let Some(name) = args.get("name") {
                                 if has_parameter(name) {
@@ -2258,8 +2277,39 @@ impl Checker<'_> {
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
         self.written.insert(field.into());
         self.mutation(field, call);
-        if super::plan::checked_field(field).is_err() {
-            self.emit("CQL_OUTPUT_FIELD", "Output field names must be nonempty and cannot contain forbidden control characters.", call, false);
+        if super::plan::checked_text(field).is_err() {
+            self.emit(
+                "CQL_OUTPUT_FIELD",
+                "Output field names cannot contain forbidden control characters.",
+                call,
+                false,
+            );
+        } else if field.trim().is_empty() {
+            let refused = field.is_empty()
+                && call.is_some_and(|call| call.name.eq_ignore_ascii_case("parseCsv"));
+            let message = if refused {
+                "parseCsv() needs a name for every column."
+            } else {
+                "This output has a blank name, which gives a column without a header. Give it a name if a later step or a reader needs one."
+            };
+            self.emit("CQL_OUTPUT_FIELD", message, call, !refused);
+        }
+    }
+    /// Whether `value` fits a field argument of this kind once empty names count: one to read only
+    /// if the query wrote it, and any that a pair gives to its output.
+    fn fits_with_empty_names(&self, value: &Value, kind: &str) -> bool {
+        let read = |item: &Value| {
+            argument_type(item, "f") || item.text().is_some_and(|name| self.written.contains(name))
+        };
+        match (kind, value) {
+            ("F", Value::Array(items)) => items.iter().all(read),
+            ("P", Value::Array(pairs)) => pairs.iter().all(|pair| {
+                matches!(pair, Value::Parameter(_))
+                    || matches!(pair, Value::Array(pair) if matches!(pair.as_slice(),
+                        [from, to] if read(from) && (argument_type(to, "f") || to.text().is_some())))
+            }),
+            ("f" | "F" | "P", item) => read(item),
+            _ => false,
         }
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
@@ -2872,9 +2922,6 @@ impl Checker<'_> {
         }
         if matches!(spec.name, "parseCsv" | "parseFixedWidth") {
             if let Some(columns) = args.get("columns") {
-                for field in catalog::fields(columns) {
-                    self.output_field(&field, Some(c));
-                }
                 let mut names = BTreeSet::new();
                 if let Some(repeated) = columns
                     .items()
@@ -2932,20 +2979,6 @@ impl Checker<'_> {
                     Some(c),
                     false,
                 );
-            }
-        }
-        if spec.name == "bitfield:extractFlags"
-            && let Some(Value::Array(pairs)) = args.get("output")
-        {
-            for pair in pairs {
-                if let Value::Array(pair) = pair
-                    && let Some(field) = pair
-                        .get(1)
-                        .filter(|value| !has_parameter(value))
-                        .and_then(|v| v.text())
-                {
-                    self.output_field(field, Some(c));
-                }
             }
         }
         if spec.name == "lowercase"
@@ -3346,7 +3379,7 @@ impl Checker<'_> {
         let rename_singleton = spec.name == "rename"
             && args.contains_key("as")
             && matches!(args.get("field"), Some(Value::Array(values))
-                if matches!(values.as_slice(), [field] if argument_type(field, "f")));
+                if matches!(values.as_slice(), [field] if self.fits_with_empty_names(field, "f")));
         for (name, value) in &args {
             if spec.name == "eval" {
                 continue;
@@ -3398,10 +3431,14 @@ impl Checker<'_> {
                 spec.name == "top" && name == "rest" && matches!(value, Value::Bool(_));
             let sample_number =
                 spec.name == "sample" && name == "percentage" && numeric_literal(value).is_some();
+            // A lookup needs a name for a single key.
+            let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
+                && matches!(value.items(), [key] if key.text() == Some(""));
             if !(argument_type(value, kind)
                 || boolean_string
                 || sample_number
                 || kind == "P" && rename_singleton
+                || !unnamed_key && self.fits_with_empty_names(value, kind)
                 || spec.name == "window"
                     && name == "span"
                     && value.text().is_some_and(fixed_time_span))
@@ -3680,7 +3717,9 @@ impl Checker<'_> {
                 }
                 self.emit("CQL_ARRAY_OUTPUT_REUSE", "Use a fresh output-array namespace or verify explicit cleanup. Old indexed fields beyond a gap can survive reuse; no cleanup is inserted.", Some(c), true);
             }
+            // An empty name binds nothing, for a function that does not read the element.
             if let Some(binding) = known_args.get("var").and_then(|v| v.text())
+                && !binding.is_empty()
                 && (!super::ast::bare_field(binding) || binding.contains(['.', '[', ']', '@', '#']))
             {
                 self.emit(
@@ -3750,8 +3789,12 @@ impl Checker<'_> {
                             .or_else(|| numeric_literal(value).map(|_| value.render()))
                             .or_else(|| matches!(value, Value::Bool(_)).then(|| value.render()))
                         && !(if rule.name == "order" {
-                            ["asc", "desc", "ascending", "descending"]
-                                .contains(&choice.to_ascii_lowercase().as_str())
+                            let choice = choice.to_ascii_lowercase();
+                            // Any beginning of the two words names the order.
+                            !choice.is_empty()
+                                && ["ascending", "descending"]
+                                    .iter()
+                                    .any(|word| word.starts_with(&choice))
                         } else {
                             rule.choices.iter().any(|allowed| {
                                 if rule.choices == ["false", "true"]
@@ -4683,15 +4726,22 @@ impl Checker<'_> {
             .steps
             .iter()
             .any(|step| match step.semantic().as_ref() {
-                Step::Filter(_) => false,
-                Step::Call(c) => catalog::resolve(c)
-                    .is_some_and(|r| r.function.resolved_effect(&r.arguments) != Effect::Filter),
-                _ => true,
+                Step::Call(c)
+                | Step::Assign {
+                    value: Value::Call(c),
+                    ..
+                } => catalog::resolve(c).is_some_and(|r| {
+                    !matches!(
+                        r.function.resolved_effect(&r.arguments),
+                        Effect::Filter | Effect::Transform
+                    )
+                }),
+                _ => false,
             })
         {
             self.emit(
                 "CQL_FILTER_QUERY_REQUIRED",
-                "This argument requires a subquery containing filters only.",
+                "This argument requires a subquery that only filters or transforms events. Leave out aggregates, sources and definitions.",
                 Some(call),
                 false,
             );

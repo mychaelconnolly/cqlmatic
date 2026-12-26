@@ -158,6 +158,20 @@ fn exact_direct_field_qualifies_without_a_pack_and_supersedes_an_ordered_older_m
 }
 
 #[test]
+fn a_field_of_a_saved_result_needs_no_where_clause_to_set_it() {
+    let query = "#repo=synthetic | selfJoinFilter(#repo, where=[{user := 1}]) | user=* | count()";
+    for (observations, expected) in [(vec![observation()], false), (vec![], true)] {
+        let result = checked(query, None, None, &observations);
+        let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes.contains(&"CQL_WHERE_CLAUSE_FIELD"),
+            expected,
+            "{codes:?}"
+        );
+    }
+}
+
+#[test]
 fn observation_does_not_qualify_other_fields_sources_targets_or_shapes() {
     let observation = observation();
     for query in [
