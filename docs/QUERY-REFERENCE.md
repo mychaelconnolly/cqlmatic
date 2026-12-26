@@ -341,6 +341,8 @@ Assigned calls and expressions share dropped-field warnings with bare calls. Com
 
 `setField` supports a literal mutable data-field target; computed target names are unsupported because immutable tag/read-only fields cannot be ruled out statically. Deprecated `lowercase` can transform a finite field-name set with `include=fields` or `both`; the reference examples leave old-name retention unqualified, so neither presence nor removal of an old name is guaranteed. Wildcard mutation is unsupported. `eventFieldCount`, `eventInternals` and `eventSize` require stored input before aggregation or source replacement. Internal event size is distinct from billed ingestion size. `reverseDns` requires a top-level aggregate result phase and cannot run in a subquery.
 
+Literal replacement references in [`replace()`](https://library.humio.com/crowdstrike-query-language/functions-replace.html) use numbered captures such as `$1`. A reference to a missing capture is invalid. `$0` refers to the entire match.
+
 ### Arrays
 
 Use physical paths (`items[0].name`) for projection; a logical `items[]` marker is not whole-array projection or evidence that all indices/members exist. `array:eval` binds a scalar; objectArray functions bind members (`x.name`). Explicit `var` is a simple data identifier. Bindings and temporary inline fields do not escape into the outer event. Object member grounding remains tied to the source array, including under binding-name shadowing.

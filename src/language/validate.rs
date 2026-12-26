@@ -1916,6 +1916,7 @@ impl Checker<'_> {
             .collect();
         self.array_name_values(c, spec.name, &known_args);
         self.format_and_time_values(c, spec.name, &known_args);
+        self.other_literal_values(c, spec.name, &known_args);
         if spec.name == "cidr" {
             self.cidr_values(c, &args);
         }
@@ -3386,6 +3387,122 @@ impl Checker<'_> {
         self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
     }
 
+    fn other_literal_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        let text = |name| args.get(name).and_then(|value| value.text());
+        let present = |name| args.contains_key(name);
+        let supplied = |name| {
+            call.args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some(name))
+        };
+        let message = match function {
+            "array:sort"
+                if text("order").is_some_and(|order| {
+                    !matches!(order, "asc" | "desc" | "ascending" | "descending")
+                }) =>
+            {
+                "Array sort order must be asc or desc."
+            }
+            "array:sort"
+                if text("type").is_some_and(|kind| !matches!(kind, "string" | "number")) =>
+            {
+                "Array sort type must be string or number."
+            }
+            "parseInt"
+                if text("endian").is_some_and(|endian| !matches!(endian, "big" | "little")) =>
+            {
+                "parseInt endian must be big or little."
+            }
+            "parseUri" if text("defaultBase").is_some_and(|base| !uri_base_shape(base)) => {
+                "Use // or a scheme prefix such as https:// for defaultBase."
+            }
+            "reverseDns"
+                if text("server")
+                    .is_some_and(|server| server.parse::<std::net::IpAddr>().is_err()) =>
+            {
+                "Use an IP address for the DNS server."
+            }
+            "unit:convert" if text("to").is_some_and(|unit| !valid_conversion_target(unit)) => {
+                "Use a unit such as MB or a rate such as MB/s."
+            }
+            "hashRewrite"
+                if text("salt").is_some_and(|salt| {
+                    salt.is_empty()
+                        || !salt
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                }) =>
+            {
+                "Use letters, digits, underscores, hyphens or periods in the salt."
+            }
+            "communityId"
+                if ["sourceport", "destinationport", "icmpcode", "icmptype"]
+                    .iter()
+                    .all(|name| !supplied(name) || present(name))
+                    && (present("sourceport") != present("destinationport")
+                        || present("icmpcode") != present("icmptype")) =>
+            {
+                "Supply both sourceport and destinationport together, and both icmpcode and icmptype together."
+            }
+            "transpose" if present("pivot") && (present("header") || present("column")) => {
+                "Use pivot by itself, or use header and column."
+            }
+            "worldMap"
+                if ["ip", "lat", "lon"]
+                    .iter()
+                    .all(|name| !supplied(name) || present(name))
+                    && !matches!(
+                        (present("ip"), present("lat"), present("lon")),
+                        (true, false, false) | (false, true, true)
+                    ) =>
+            {
+                "Use ip by itself, or provide both lat and lon."
+            }
+            "readFile"
+                if matches!(args.get("file"), Some(Value::Array(files)) if files.is_empty())
+                    && call
+                        .args
+                        .iter()
+                        .filter(|arg| {
+                            arg.name
+                                .as_deref()
+                                .is_none_or(|name| matches!(name, "file" | "table"))
+                        })
+                        .count()
+                        == 1 =>
+            {
+                "Give readFile at least one file or table name."
+            }
+            _ => "",
+        };
+        if !message.is_empty() {
+            self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
+        }
+        let bounds = match function {
+            "geohash" | "worldMap" => Some(("precision", 1, 12)),
+            "subnet" => Some(("bits", 0, 32)),
+            _ => None,
+        };
+        if let Some((name, low, high)) = bounds
+            && args
+                .get(name)
+                .and_then(|value| value.unsigned_integer())
+                .is_some_and(|value| !(low..=high).contains(&value))
+        {
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                format!("{name} must be from {low} through {high}."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
     fn correlation(
         &mut self,
         call: &Call,
@@ -3958,7 +4075,26 @@ impl Checker<'_> {
                     false,
                 );
             }
-            Ok(_) => {
+            Ok(info) => {
+                if let Some(call) = c.filter(|call| call.name.eq_ignore_ascii_case("replace"))
+                    && let Some(replacement) = call
+                        .args
+                        .iter()
+                        .find(|arg| matches!(arg.name.as_deref(), Some("with" | "replacement")))
+                        .and_then(|arg| catalog::static_field_name(&arg.value))
+                    && let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        if index.is_empty() {
+                            "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
+                        } else {
+                            format!("Replacement reference ${index} has no matching regex capture.")
+                        },
+                        c,
+                        false,
+                    );
+                }
                 if let Some(escape) = regex_path_escape(pattern) {
                     self.emit(
                         "CQL_REGEX_PATH_ESCAPE",
@@ -5590,6 +5726,57 @@ fn connected_correlation<'a>(
 
 const TIME_FORMAT_MODIFIERS: &[u8] = b"ABCDFHILMNQRSTYZabcdehjklmprsyz";
 
+fn uri_base_shape(base: &str) -> bool {
+    base == "//"
+        || base.strip_suffix("://").is_some_and(|scheme| {
+            scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        })
+}
+
+fn valid_conversion_target(unit: &str) -> bool {
+    let (unit, rate) = unit
+        .split_once('/')
+        .map_or((unit, None), |(unit, rate)| (unit, Some(rate)));
+    unit.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && rate.is_none_or(|rate| {
+            matches!(
+                rate,
+                "s" | "sec" | "m" | "min" | "h" | "hour" | "d" | "day" | "w" | "week"
+            )
+        })
+}
+
+fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<&str> {
+    let mut chars = replacement.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == '$' {
+            let Some(&(start, _)) = chars.peek().filter(|(_, next)| next.is_ascii_digit()) else {
+                return Some("");
+            };
+            let mut end = start;
+            while let Some((index, _)) = chars.next_if(|&(_, ch)| ch.is_ascii_digit()) {
+                end = index + 1;
+            }
+            let number = &replacement[start..end];
+            if !number
+                .parse::<usize>()
+                .is_ok_and(|index| index <= capture_count)
+            {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
 fn valid_time_format(mut format: &str) -> bool {
     while let Some((_, suffix)) = format.split_once('%') {
         let Some((&modifier, _)) = suffix.as_bytes().split_first() else {
@@ -6696,6 +6883,7 @@ const REGEX_REPETITION_LIMIT_MESSAGE: &str = "Repetition exceeds the conservativ
 #[derive(Debug)]
 pub struct RegexAnalysis {
     pub captures: BTreeSet<String>,
+    capture_count: usize,
     /// Nonempty captures on every successful path within the supported regex profile;
     /// backend materialization remains scoped evidence.
     pub guaranteed: BTreeSet<String>,
@@ -6767,6 +6955,7 @@ fn regex_analysis_with_case(
         depth: usize,
         names: BTreeSet<String>,
         repeated_names: BTreeSet<String>,
+        capture_count: usize,
         cased_literal: Option<char>,
         repetition_limit_exceeded: bool,
     }
@@ -6947,6 +7136,7 @@ fn regex_analysis_with_case(
                     '(' => {
                         let mut capture = None;
                         let mut child_ignore_case = ignore_case;
+                        let numbered = self.xs.get(self.at) != Some(&'?');
                         if self.xs.get(self.at) == Some(&'?') {
                             self.at += 1;
                             match self.xs.get(self.at) {
@@ -7008,6 +7198,9 @@ fn regex_analysis_with_case(
                                 }
                                 _ => return self.err(true, "Lookarounds and engine-specific groups are outside the supported regex subset."),
                             }
+                        }
+                        if numbered || capture.is_some() {
+                            self.capture_count += 1;
                         }
                         atom = self.group(true, child_ignore_case)?;
                         if !atom.nullable
@@ -7120,6 +7313,7 @@ fn regex_analysis_with_case(
         depth: 0,
         names: BTreeSet::new(),
         repeated_names: BTreeSet::new(),
+        capture_count: 0,
         cased_literal: None,
         repetition_limit_exceeded: false,
     };
@@ -7132,6 +7326,7 @@ fn regex_analysis_with_case(
     }
     Ok(RegexAnalysis {
         captures: rx.names,
+        capture_count: rx.capture_count,
         guaranteed,
         cased_literal: rx.cased_literal,
         repetition_limit_exceeded: rx.repetition_limit_exceeded,
