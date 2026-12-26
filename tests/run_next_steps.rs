@@ -88,7 +88,13 @@ impl Temp {
     }
     /// Hands `result` back for the outstanding probe.
     fn answer(&self, reply: &Value, result: &Value) -> Value {
-        let file = self.file("answer.json", result);
+        static TRACE: AtomicU64 = AtomicU64::new(0);
+        let mut result = result.clone();
+        result["trace_id"] = json!(format!(
+            "00000000-0000-0000-0000-{:012}",
+            TRACE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = self.file("answer.json", &result);
         self.call(json!({"kind":"next-probe","run_index":reply["run_index"],
             "answer":{"probe_id":reply["outstanding_probe_id"],"result_file":file}}))["action"]
             .clone()
@@ -102,7 +108,9 @@ impl Temp {
             let query = reply["probe"]["arguments"]["query_string"]
                 .as_str()
                 .unwrap();
-            reply = self.answer(&reply, &json!({"result":rows(query)}));
+            let answered = self.answer(&reply, &json!({"result":rows(query)}));
+            assert_ne!(answered["state"], "paused", "{query}: {answered}");
+            reply = answered;
         }
         panic!("the run did not end: {reply}");
     }
@@ -116,7 +124,7 @@ impl Drop for Temp {
 fn environment() -> Value {
     json!({"cloud":"us1","tenant":"0".repeat(32),"view":"synthetic-view"})
 }
-/// Ten events with one field, `user`, whatever is asked.
+/// Ten events with one field, `user`, and no tags.
 fn rows(query: &str) -> Value {
     if query.contains("groupBy([#event.dataset]") {
         json!([{"total":10}])
@@ -124,8 +132,9 @@ fn rows(query: &str) -> Value {
         json!([{"field":"user"}])
     } else if query.contains("stats([count(as=total)") {
         let mut row = json!({"total":10});
+        let count = if query.contains("count(field=\"#") { 0 } else { 10 };
         for index in 0..query.matches(", as=c").count() {
-            row[format!("c{index}")] = json!(10);
+            row[format!("c{index}")] = json!(count);
         }
         json!([row])
     } else if query.ends_with("count(as=events)") {

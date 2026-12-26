@@ -2078,14 +2078,38 @@ fn retained_row_limit_action(relay: &mcp::State) -> &'static str {
     if mcp::ended_on_unlimited_listing(relay) {
         return EARLIER_LISTING_ACTION;
     }
-    row_limit_action(
-        !mcp::is_resumable(relay),
-        relay
-            .failure
-            .as_ref()
-            .is_some_and(|d| d.code == "MCP_DEADLINE")
-            || mcp::time_limit_passed(relay, &discovery::timestamp()),
-    )
+    row_limit_action(!mcp::is_resumable(relay), out_of_time(relay))
+}
+
+fn out_of_time(relay: &mcp::State) -> bool {
+    relay
+        .failure
+        .as_ref()
+        .is_some_and(|d| d.code == "MCP_DEADLINE")
+        || mcp::time_limit_passed(relay, &discovery::timestamp())
+}
+
+/// The way on when the last search returned no answer. A larger budget would repeat that search.
+fn ended_search_action(index: usize, relay: &mcp::State) -> Option<String> {
+    use DiscoveryStepAdvice as Advice;
+    let last = mcp::last_ended_search(relay)?;
+    if out_of_time(relay) {
+        return (last.ending == mcp::SearchEnding::TimedOut)
+            .then(|| ROW_LIMIT_DEADLINE_ACTION.to_owned());
+    }
+    let searches_left = relay.status == "paused" && mcp::has_discovery_work_after_resume(relay);
+    let retry = searches_left && !last.repeated;
+    let advice = match last.ending {
+        mcp::SearchEnding::TimedOut if last.sample && retry => Advice::RecentTimedOut,
+        mcp::SearchEnding::TimedOut if last.sample => Advice::RecentTimedOutAgain,
+        mcp::SearchEnding::TimedOut if retry => Advice::TimedOut,
+        mcp::SearchEnding::TimedOut => Advice::TimedOutAgain,
+        mcp::SearchEnding::NotStarted if searches_left => Advice::NotStarted,
+        mcp::SearchEnding::NotStarted => Advice::NotStartedLast,
+        mcp::SearchEnding::FailedAfterStart if retry => Advice::FailedAfterStart,
+        mcp::SearchEnding::FailedAfterStart => Advice::FailedAfterStartAgain,
+    };
+    Some(advice.message(index))
 }
 
 fn next_probe(
@@ -2180,6 +2204,7 @@ fn next_probe(
     let mut source_id = terminal_failure
         .as_ref()
         .and_then(|d| conflicted_source_id(&run.relay, d));
+    let mut ended_action = ended_search_action(index, &run.relay);
     let row_limited = diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT")
         || retained_row_limit(&run.relay);
     let legacy = !mcp::is_resumable(&run.relay);
@@ -2254,6 +2279,7 @@ fn next_probe(
         source_id = terminal_failure
             .as_ref()
             .and_then(|d| conflicted_source_id(&saved.relay, d));
+        ended_action = ended_search_action(index, &saved.relay);
         outstanding = mcp::outstanding_probe_id(&saved.relay);
         cost = json!(mcp::cost(&saved.relay, 0));
         probe = None;
@@ -2292,7 +2318,7 @@ fn next_probe(
             }
             row_limit_action(legacy, true).to_owned()
         } else {
-            guidance.to_owned()
+            ended_action.unwrap_or_else(|| guidance.to_owned())
         }
     } else if row_limited {
         if !diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT") {
@@ -2303,7 +2329,7 @@ fn next_probe(
         diagnostics.push(
             json!({"code":"MCP_DEADLINE","severity":"error","message":LOCAL_DEADLINE_REASON}),
         );
-        LOCAL_DEADLINE_ACTION.to_owned()
+        ended_action.unwrap_or_else(|| LOCAL_DEADLINE_ACTION.to_owned())
     } else if let Some(error) = predecessor_error {
         let stale = error.code == "INVENTORY_INPUT"
             && error.message
@@ -2318,7 +2344,7 @@ fn next_probe(
     } else if stale_predecessor {
         "Pause this run, then prepare discovery again from the current inventory.".to_owned()
     } else if phase == "paused"
-        && let Some(action) = search_blocker.or(paused_action)
+        && let Some(action) = search_blocker.or(ended_action).or(paused_action)
     {
         action
     } else if recover_cleanup {
@@ -4558,7 +4584,8 @@ fn apply_locked_with_capture(
                         !mcp::is_resumable(&relay),
                         relay.request.max_queries,
                     );
-                    next_action = Some(if retained_row_limit(&relay) {
+                    next_action = ended_search_action(index, &relay);
+                    let guidance = if retained_row_limit(&relay) {
                         if failure.code != "SEARCH_ROW_LIMIT" {
                             diagnostics
                                 .push(Diagnostic::error("SEARCH_ROW_LIMIT", ROW_LIMIT_REASON));
@@ -4566,7 +4593,8 @@ fn apply_locked_with_capture(
                         retained_row_limit_action(&relay)
                     } else {
                         guidance
-                    });
+                    };
+                    next_action.get_or_insert_with(|| guidance.to_owned());
                     diagnostics.push(failure);
                 }
                 let relay_quiet = mcp::quiet_source_ids(&relay)
@@ -5523,15 +5551,35 @@ enum DiscoveryStepAdvice {
     LegacyFrontier,
     Reserve,
     Resume,
+    TimedOut,
+    TimedOutAgain,
+    RecentTimedOut,
+    RecentTimedOutAgain,
+    NotStarted,
+    NotStartedLast,
+    FailedAfterStart,
+    FailedAfterStartAgain,
 }
 
+/// What `prepare-discovery` needs to measure the same sources again.
+const NEW_RUN_FIELDS: &str =
+    "start, end, max_queries and max_seconds, plus the source_ids and field options of this run";
+
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 13] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
         Self::Reserve,
         Self::Resume,
+        Self::TimedOut,
+        Self::TimedOutAgain,
+        Self::RecentTimedOut,
+        Self::RecentTimedOutAgain,
+        Self::NotStarted,
+        Self::NotStartedLast,
+        Self::FailedAfterStart,
+        Self::FailedAfterStartAgain,
     ];
 
     fn message(self, index: usize) -> String {
@@ -5553,6 +5601,30 @@ impl DiscoveryStepAdvice {
             Self::Resume => {
                 format!("Submit resume-discovery with run_index={index} to continue this run.")
             }
+            Self::TimedOut => format!(
+                "The last search of run_index={index} timed out. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+            ),
+            Self::TimedOutAgain => format!(
+                "The last search of run_index={index} timed out, and more searches do not change that. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}."
+            ),
+            Self::RecentTimedOut => format!(
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+            ),
+            Self::RecentTimedOutAgain => format!(
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window, and more searches do not change that. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}."
+            ),
+            Self::NotStarted => format!(
+                "The search tool refused to start the last search of run_index={index}, so nothing ran. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit resume-discovery with run_index={index}."
+            ),
+            Self::NotStartedLast => format!(
+                "The search tool refused to start the last search of run_index={index}, so nothing ran, and this run has no searches left. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit prepare-discovery: {NEW_RUN_FIELDS}."
+            ),
+            Self::FailedAfterStart => format!(
+                "The last search of run_index={index} started and then failed. Submit resume-discovery with run_index={index} to try it once more. If it fails again, submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+            ),
+            Self::FailedAfterStartAgain => format!(
+                "The last search of run_index={index} started and then failed. Submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+            ),
         }
     }
 }
@@ -5746,6 +5818,17 @@ fn action_brief(action: &Value) -> Value {
     if !diagnostics.is_empty() {
         compact["diagnostics"] = json!(diagnostics);
     }
+    // Fixed instructions, parameterized only by the selected run's numeric index.
+    let fixed_advice = |next: &str| {
+        action["run_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .is_some_and(|index| {
+                DiscoveryStepAdvice::ALL
+                    .into_iter()
+                    .any(|advice| advice.message(index) == next)
+            })
+    };
     if let Some((_, _, guidance)) = terminal {
         compact["next_action"] = json!(match action["next_action"].as_str() {
             Some(next)
@@ -5762,11 +5845,12 @@ fn action_brief(action: &Value) -> Value {
                 | ROW_LIMIT_DEADLINE_ACTION
                 | EARLIER_LISTING_ACTION
                 | LEGACY_SEARCH_ACTION
-        ) || next
-            .strip_prefix("Inspect discovery run_index=")
-            .and_then(|rest| rest.split_once(' '))
-            .and_then(|(index, _)| index.parse::<usize>().ok())
-            .is_some_and(|index| sibling_blocker_action(index) == next))
+        ) || fixed_advice(next)
+            || next
+                .strip_prefix("Inspect discovery run_index=")
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(index, _)| index.parse::<usize>().ok())
+                .is_some_and(|index| sibling_blocker_action(index) == next))
     {
         compact["next_action"] = json!(next);
     }
@@ -5861,31 +5945,20 @@ fn action_brief(action: &Value) -> Value {
         compact["pending_probe_count"] = json!(probes.len());
     }
     let paused = action["relay"]["status"] == "paused";
-    if paused
+    if (paused
         || matches!(
             action["relay"]["status"].as_str(),
             Some("needs-probes" | "cleanup-pending" | "cancel-requested")
         )
-        || (action.get("relay").is_none() && action["run_index"].is_u64())
+        || (action.get("relay").is_none() && action["run_index"].is_u64()))
+        && let Some(next) = action["next_action"].as_str()
+        && action["run_status"] != "failed"
     {
-        // Only project fixed instructions parameterized by the selected run's numeric index.
-        if let Some(next) = action["next_action"].as_str()
-            && action["run_status"] != "failed"
-        {
-            let approved = action["run_index"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .is_some_and(|index| {
-                    DiscoveryStepAdvice::ALL
-                        .into_iter()
-                        .any(|advice| advice.message(index) == next)
-                });
-            // A paused run keeps any fixed step projected above.
-            if approved {
-                compact["next_action"] = json!(next);
-            } else if !paused {
-                compact["next_action"] = json!(FULL_STEP);
-            }
+        // A paused run keeps any fixed step projected above.
+        if fixed_advice(next) {
+            compact["next_action"] = json!(next);
+        } else if !paused {
+            compact["next_action"] = json!(FULL_STEP);
         }
     }
     // The cost figures are counts, so they fit the brief budget whatever else the action holds.
@@ -7980,12 +8053,14 @@ fn apply(
                                         .to_owned(),
                                 )
                             } else {
-                                discovery_step_advice(
-                                    run_index,
-                                    !mcp::is_resumable(&relay),
-                                    mcp::has_in_flight(&relay),
-                                    &output,
-                                )
+                                ended_search_action(run_index, &relay).or_else(|| {
+                                    discovery_step_advice(
+                                        run_index,
+                                        !mcp::is_resumable(&relay),
+                                        mcp::has_in_flight(&relay),
+                                        &output,
+                                    )
+                                })
                             };
                             let mut reply = json!({"relay":output});
                             if let Some(advice) = advice {
@@ -8141,7 +8216,13 @@ fn apply(
                 }
                 None => {
                     let mut reply = json!({"relay":output,"executes_searches":false});
-                    if let Some(advice) = discovery_step_advice(run_index, false, false, &output) {
+                    let advice = if output.status == "failed" {
+                        let relay_path = &state.discovery_runs[run_index].state_path;
+                        ended_search_action(run_index, &mcp::inspect_state(Path::new(relay_path))?)
+                    } else {
+                        discovery_step_advice(run_index, false, false, &output)
+                    };
+                    if let Some(advice) = advice {
                         reply["next_action"] = json!(advice);
                     }
                     reply
