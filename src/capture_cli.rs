@@ -732,6 +732,19 @@ fn answer_probe(
     }
 }
 
+/// Whether a value of a result is neither empty nor zero.
+fn has_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text.parse::<f64>() != Ok(0.0)
+        }
+        _ => true,
+    }
+}
+
 fn observe(
     path: &Path,
     directory: &Path,
@@ -745,11 +758,13 @@ fn observe(
     let Some(body) = search.body else {
         return "search-failed";
     };
-    match mcp::normalize(&body) {
+    let rows = match mcp::normalize(&body) {
         Ok(result) if result.rows.is_empty() => return "no-rows",
-        Ok(_) => {}
+        Ok(result) => result.rows,
         Err(_) => return "search-failed",
-    }
+    };
+    // A count that found nothing is a row too, but it shows no event of a new source.
+    let shows_events = rows.iter().flat_map(|row| row.values()).any(has_value);
     let Ok(hints) = app::inventory_hints(&search.query) else {
         return "query-not-read";
     };
@@ -764,7 +779,10 @@ fn observe(
     }) {
         return "not-creditable";
     }
-    let disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    let mut disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    if !shows_events {
+        disjunctive.clear();
+    }
     if hints.is_empty() {
         if !disjunctive.is_empty() {
             return match record_capture_hints(path, environment, disjunctive, Vec::new()) {
@@ -794,6 +812,9 @@ fn observe(
     let repo_covered = !exact_source && state.allows_observation_scope(&source);
     let type_covered = !exact_source && !repo_covered && state.is_type_represented(&source);
     if !exact_source && !repo_covered && !type_covered {
+        if !shows_events {
+            return "no-rows";
+        }
         let source_hints = vec![InventoryHint {
             source,
             fields: Vec::new(),
