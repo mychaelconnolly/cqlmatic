@@ -2512,6 +2512,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         .ok_or_else(|| input_error("Use --settle-cancelled PROBE_ID=FILE."))?;
                     mcp::settle_cancelled(path, id, Path::new(file))?
                 };
+                let result = if mcp_mode { result.for_relay() } else { result };
                 let code = result.exit_code();
                 output(&result, false)?;
                 return Ok(code);
@@ -2555,7 +2556,8 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         })
                         .collect::<Result<Vec<_>, Diagnostic>>()?;
                     mcp::step(&state, &answers)?
-                };
+                }
+                .for_relay();
                 let code = result.exit_code();
                 output(&result, false)?;
                 return Ok(code);

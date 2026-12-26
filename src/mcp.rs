@@ -936,7 +936,7 @@ pub use native_recovery::{
 };
 pub use session::has_search_allowance;
 pub use session::{
-    DelegatedCancellation, SearchEnding, Transport, bind_inventory_owner,
+    DelegatedCancellation, EndedSearch, SearchEnding, Transport, bind_inventory_owner,
     cancellation_report_fields, dispatch, dispatch_inventory, earlier_release_ended,
     ended_on_unlimited_listing, has_in_flight, init_inventory_resumable, init_resumable,
     inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe, is_resumable,
@@ -1089,6 +1089,15 @@ pub struct Searches {
     pub below_expected_high: Option<bool>,
 }
 
+/// Who can reserve and resume the searches of a run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RelayOwner {
+    Standalone,
+    Inventory,
+    /// Checkpoints of format 2 reserve nothing and cannot be paused.
+    Legacy,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StepOutput {
     pub mode: &'static str,
@@ -1099,9 +1108,16 @@ pub struct StepOutput {
     pub probes: Vec<Value>,
     pub active_pack_updated: bool,
     pub diagnostics: Vec<Diagnostic>,
-    /// Set when a native run ended with zero events for every selected source.
+    /// The reserved search that still needs its answer, exactly as it was reserved.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_action: Option<&'static str>,
+    pub outstanding_probe: Option<Value>,
+    /// Set when a native run ended with zero events for every selected source, and by `for_relay`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(skip)]
+    pub(crate) last_ended: Option<EndedSearch>,
+    #[serde(skip)]
+    pub(crate) owner: RelayOwner,
     #[serde(skip)]
     pub completion: Option<VerifiedCompletion>,
     #[serde(skip)]
@@ -1122,7 +1138,69 @@ impl StepOutput {
             _ => 2,
         }
     }
+
+    /// The reply of `env discover --mcp`: the first ready searches, and what to do next.
+    pub fn for_relay(mut self) -> Self {
+        let more = self.probes.len().saturating_sub(PRINTED_PROBES);
+        self.probes.truncate(PRINTED_PROBES);
+        self.next_action = self.relay_step(more);
+        self
+    }
+
+    fn relay_step(&self, more: usize) -> Option<String> {
+        const NEW_RUN: &str = "with new --state and --receipt paths";
+        if self.owner == RelayOwner::Inventory && self.status != "complete" {
+            return Some("This run belongs to an inventory. Continue it with next-probe in env inventory and the same --state FILE as before.".into());
+        }
+        if let Some(last) = &self.last_ended {
+            let searches_left = self.status == "paused"
+                && self.cost.searches.used < self.cost.searches.limit as usize;
+            let retry = searches_left && !last.repeated;
+            let again = if retry {
+                " To try the same search once more first, use --resume."
+            } else {
+                ""
+            };
+            return Some(match last.ending {
+                SearchEnding::TimedOut => format!(
+                    "The last search timed out. Start a new run over a shorter window {NEW_RUN}.{again}"
+                ),
+                SearchEnding::NotStarted => format!(
+                    "The search tool refused to start the last search, so nothing ran. Read its message in the saved result and correct the cause. Then {}.",
+                    if searches_left {
+                        "use --resume".to_owned()
+                    } else {
+                        format!("start a new run {NEW_RUN}")
+                    }
+                ),
+                SearchEnding::FailedAfterStart => format!(
+                    "The last search started and then failed. Start a new run over another window {NEW_RUN}.{again}"
+                ),
+            });
+        }
+        Some(match self.status {
+            "needs-probes" if self.outstanding_probe.is_some() => "outstanding_probe is reserved. Run it with these exact arguments only if it never ran, save the whole result and submit it with --answer PROBE_ID=FILE.".into(),
+            "needs-probes" => {
+                let mut step = String::from(if self.owner == RelayOwner::Legacy {
+                    "Run one of these searches with its exact arguments and submit the whole result with --answer PROBE_ID=FILE."
+                } else {
+                    "Reserve one of these searches with --dispatch PROBE_ID, run it with its exact arguments and submit the whole result with --answer PROBE_ID=FILE."
+                });
+                if more > 0 {
+                    step.push_str(&format!(" {more} more are ready and follow when these are answered."));
+                }
+                step
+            }
+            "cleanup-pending" => "The answer did not settle outstanding_probe. Submit its original result with --answer PROBE_ID=FILE. If that result is an error and there is no other, correct its cause, run the exact search once more and submit that result. If the host confirms how the search ended, use --settle-cancelled PROBE_ID=FILE.".into(),
+            "cancel-requested" => "The run stops when outstanding_probe is settled. Submit its result with --answer PROBE_ID=FILE, or use --settle-cancelled PROBE_ID=FILE. Then continue with --resume.".into(),
+            "paused" => "Continue this run with --resume.".into(),
+            _ => return self.next_action.clone(),
+        })
+    }
 }
+
+/// How many ready searches one reply of the standalone relay prints.
+const PRINTED_PROBES: usize = 5;
 
 pub struct ReplayBackend<'a> {
     answers: &'a BTreeMap<String, Answer>,
@@ -2070,7 +2148,14 @@ fn progress(
         } else {
             "mcp"
         },
-        next_action: ended_all_quiet(state).then_some(native_proof::ALL_QUIET_IMPORT),
+        outstanding_probe: outstanding_probe(state),
+        next_action: ended_all_quiet(state).then(|| native_proof::ALL_QUIET_IMPORT.to_owned()),
+        last_ended: last_ended_search(state),
+        owner: match &state.session {
+            None => RelayOwner::Legacy,
+            Some(session) if session.inventory_owner.is_some() => RelayOwner::Inventory,
+            Some(_) => RelayOwner::Standalone,
+        },
         status,
         answered: state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len()),
         max_queries: state.request.max_queries,

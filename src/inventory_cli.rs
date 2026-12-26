@@ -5687,6 +5687,7 @@ fn action_summary(action: &Value) -> Value {
         compact["not_applied_count"] = json!(count);
     }
     if let Some(relay) = compact.get_mut("relay").and_then(Value::as_object_mut) {
+        relay.remove("outstanding_probe");
         if let Some(probes) = relay.remove("probes") {
             relay.insert(
                 "pending_probe_count".into(),
