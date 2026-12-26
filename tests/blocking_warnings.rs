@@ -713,7 +713,7 @@ fn caveat_warnings_keep_a_query_ready() {
             "CQL_ARRAY_OUTPUT_REUSE",
         ),
         (
-            r#"correlate(A:{true},B:{true},sequence=true,within=1m,aggregation=[N:{count()} after:"B" before:"A"])"#,
+            r#"correlate(A:{true},B:{@timestamp <=> A.@timestamp},sequence=true,within=1m,aggregation=[N:{count()} after:"B" before:"A"])"#,
             "CQL_TIME_WINDOW_RUNTIME",
         ),
         (

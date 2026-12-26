@@ -338,7 +338,7 @@ fn typed_self_join_queries_preserve_the_filter_context() {
 #[test]
 fn correlation_aggregation_requires_named_query_elements() {
     assert_eq!(
-        check("correlate(A:{true},aggregation=[])").outcome,
+        check("correlate(A:{true},B:{@timestamp <=> A.@timestamp},aggregation=[])").outcome,
         Outcome::Ready
     );
     for aggregation in ["[count()]", "[{ count() }]"] {

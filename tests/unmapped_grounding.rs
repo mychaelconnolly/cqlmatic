@@ -567,7 +567,7 @@ fn membership_selectors_only_skip_fields_in_their_own_query() {
             "inner.missing",
         ),
         (
-            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=*"##,
+            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=* | match(file=local_table, field=src.ip, strict=true)"##,
             "outer.missing",
             "inner.missing",
         ),

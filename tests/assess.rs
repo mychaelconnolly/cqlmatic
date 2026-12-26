@@ -1648,7 +1648,7 @@ fn source_replacement_discards_obsolete_outputs_counts_and_caps() {
     for query in [
         r#"count(as=n) | createEvents(["a"])"#,
         r#"head() | createEvents(["a"])"#,
-        r#"defineTable(name=t, query={ groupBy([user], limit=1) }, include=[user]) | createEvents(["a"])"#,
+        r#"defineTable(name=t, query={ groupBy([user], limit=1) }, include=[user]) | readFile(t) | createEvents(["a"])"#,
     ] {
         let result = assess_accepted(query, json!({"result":[{"@rawstring":"a","n":0}]}));
         assert_eq!(
@@ -1674,9 +1674,9 @@ fn source_replacement_discards_obsolete_outputs_counts_and_caps() {
 }
 
 #[test]
-fn only_referenced_tables_contribute_caps() {
+fn replaced_table_reads_do_not_contribute_caps() {
     let result = assess_accepted(
-        "defineTable(name=a, query={ groupBy([user], limit=1) }, include=[user]) | defineTable(name=b, query={ groupBy([user], limit=2) }, include=[user]) | readFile(a)",
+        "defineTable(name=a, query={ groupBy([user], limit=1) }, include=[user]) | defineTable(name=b, query={ groupBy([user], limit=2) }, include=[user]) | readFile(b) | readFile(a)",
         json!({"result":[{"user":"a"}]}),
     );
     assert_eq!(result.caps.len(), 1);
@@ -1688,7 +1688,7 @@ fn source_replacement_preserves_only_used_source_coverage() {
     for (query, covered) in [
         (r#"#repo=example a.b.user=* | createEvents(["a"])"#, false),
         (
-            r#"defineTable(name=t, query={ #repo=example a.b.user=* }, include=[a.b.user]) | createEvents(["a"])"#,
+            r#"defineTable(name=t, query={ #repo=example a.b.user=* }, include=[a.b.user]) | readFile(t) | createEvents(["a"])"#,
             false,
         ),
         (
@@ -1777,7 +1777,7 @@ fn unsupported_functions_and_unresolved_parameters_are_scoped_inconclusive() {
         "head(\"invalid\")",
         "futureResult() | createEvents([\"a\"])",
         "defineTable(name=?table, query={ count() }, include=[_count]) | readFile(t)",
-        "defineTable(name=t, query={ lower(@rawstring, as=?output) }, include=[user]) | createEvents([\"a\"])",
+        "defineTable(name=t, query={ lower(@rawstring, as=?output) }, include=[user]) | readFile(t) | createEvents([\"a\"])",
     ] {
         let result = assess(query, json!({"result":[{"value":"synthetic"}]}));
         assert_eq!(
@@ -2459,7 +2459,7 @@ fn array_drop_and_rename_keep_elements_they_may_not_remove() {
             json!({"marker":1}),
             vec!["ab[0]"],
         ),
-        // Structured members, nested arrays and an argument without `[]` are not followed.
+        // Structured members and nested arrays are not followed.
         (
             r#""a[0].x":=1 | array:drop("a[]") | marker:=1"#,
             json!({"marker":1}),
@@ -2469,11 +2469,6 @@ fn array_drop_and_rename_keep_elements_they_may_not_remove() {
             r#""a[0][0]":=1 | array:drop("a[0][]") | marker:=1"#,
             json!({"marker":1}),
             vec!["a[0][0]"],
-        ),
-        (
-            r#""a[0]":=1 | array:rename("a[]", asArray="b") | marker:=1"#,
-            json!({"b[0]":1,"marker":1}),
-            vec!["a[0]"],
         ),
         // The destination's elements beyond the moved ones may or may not survive.
         (

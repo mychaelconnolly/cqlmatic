@@ -852,7 +852,7 @@ fn check_and_generate_change_only_a_matching_prerequisite_to_a_dated_notice() {
     for query in [
         "array:union(items,as=out)|array:union(out)",
         "array:union(out)|array:union(items,as=out)",
-        "defineTable(name=local,query={array:union(items,as=out)},include=[out])|remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)",
+        "defineTable(name=local,query={array:union(items,as=out)},include=[out])|remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile([local,t])",
         "remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)|array:union(items,as=out)",
         "array:union(items,as=out)|join(query={array:union(items,as=out)},field=host,view=other)",
     ] {
