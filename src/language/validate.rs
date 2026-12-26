@@ -38,6 +38,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         correlation_seen: false,
         table_columns: BTreeMap::new(),
         table_queries: BTreeMap::new(),
+        unused_tables: BTreeSet::new(),
+        dynamic_table_name: false,
         correlation_columns: BTreeMap::new(),
         narrowed: false,
         aggregate_input: false,
@@ -51,6 +53,14 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    for table in std::mem::take(&mut checker.unused_tables) {
+        checker.emit(
+            "CQL_TABLE_UNUSED",
+            format!("Table '{table}' is unused. Read it with match(file=...), or remove its defineTable()."),
+            None,
+            false,
+        );
+    }
     if checker.projection_names.exceeded_budget() {
         checker.unsupported(
             "CQL_UNSUPPORTED_BUDGET",
@@ -368,6 +378,8 @@ struct Checker<'a> {
     correlation_seen: bool,
     table_columns: BTreeMap<String, Option<BTreeSet<String>>>,
     table_queries: BTreeMap<String, Pipeline>,
+    unused_tables: BTreeSet<String>,
+    dynamic_table_name: bool,
     correlation_columns: BTreeMap<usize, Option<BTreeSet<String>>>,
     narrowed: bool,
     aggregate_input: bool,
@@ -1267,18 +1279,21 @@ impl Checker<'_> {
                             removed.clear();
                         }
                         "definetable" | "remotetable" => {
-                            if let Some(n) = args
-                                .get("name")
-                                .filter(|value| !has_parameter(value))
-                                .and_then(|v| v.text())
-                                && !tables.insert(n.into())
-                            {
-                                self.emit(
-                                    "CQL_DUPLICATE_TABLE",
-                                    "Table names must be unique.",
-                                    Some(c),
-                                    false,
-                                );
+                            if let Some(name) = args.get("name") {
+                                if has_parameter(name) {
+                                    self.dynamic_table_name = true;
+                                } else if let Some(name) = name.text() {
+                                    if !tables.insert(name.into()) {
+                                        self.emit(
+                                            "CQL_DUPLICATE_TABLE",
+                                            "Table names must be unique.",
+                                            Some(c),
+                                            false,
+                                        );
+                                    } else if spec.name == "defineTable" {
+                                        self.unused_tables.insert(name.into());
+                                    }
+                                }
                             }
                         }
                         "match" => {
@@ -2311,23 +2326,8 @@ impl Checker<'_> {
         }
         self.joins |= matches!(spec.name, "join" | "selfJoin" | "selfJoinFilter");
         self.correlation_seen |= spec.name == "correlate";
-        if matches!(spec.name, "match" | "matchAsArray" | "readFile")
-            && c.args.iter().any(|a| a.name.as_deref() == Some("table"))
-        {
-            for table in args
-                .get("file")
-                .into_iter()
-                .flat_map(|v| catalog::fields(v))
-            {
-                if !tables.contains(&table) {
-                    self.emit(
-                        "CQL_TABLE_NOT_DEFINED",
-                        format!("Table '{table}' has not been defined."),
-                        Some(c),
-                        false,
-                    );
-                }
-            }
+        if matches!(spec.name, "match" | "matchAsArray" | "readFile" | "cidr") {
+            self.lookup_name_values(c, spec.name, &ordered, tables);
         }
         if matches!(spec.name, "join" | "match" | "matchAsArray") {
             let other = if spec.name == "join" { "key" } else { "column" };
@@ -3270,6 +3270,57 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
+        }
+    }
+
+    fn lookup_name_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        arguments: &[(String, &Value)],
+        tables: &BTreeSet<String>,
+    ) {
+        let explicit_table = call
+            .args
+            .iter()
+            .any(|arg| arg.name.as_deref() == Some("table"));
+        for (_, value) in arguments.iter().filter(|(name, _)| name == "file") {
+            if has_parameter(value) {
+                self.unused_tables.retain(|name| !tables.contains(name));
+            }
+            let names = match value {
+                Value::Array(values) => values.as_slice(),
+                value => std::slice::from_ref(*value),
+            };
+            for name in names.iter().filter_map(catalog::static_field_name) {
+                if tables.contains(name) {
+                    self.unused_tables.remove(name);
+                } else if self.dynamic_table_name {
+                    continue;
+                } else if explicit_table {
+                    self.emit(
+                        "CQL_TABLE_NOT_DEFINED",
+                        format!("Table '{name}' has not been defined."),
+                        Some(call),
+                        false,
+                    );
+                } else if !name.rsplit_once('.').is_some_and(|(_, extension)| {
+                    extension.eq_ignore_ascii_case("csv")
+                        || function != "readFile" && extension.eq_ignore_ascii_case("json")
+                }) {
+                    let suffix = if function == "readFile" {
+                        ".csv"
+                    } else {
+                        ".csv or .json"
+                    };
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!("Lookup {name:?} needs a {suffix} filename or a defined table."),
+                        Some(call),
+                        false,
+                    );
+                }
+            }
         }
     }
 
