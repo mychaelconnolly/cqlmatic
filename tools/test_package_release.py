@@ -419,14 +419,13 @@ class ReleaseNameTests(unittest.TestCase):
         self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*try-v001.*expected " + RELEASE.VERSION)
 
     def test_version_step_is_told_every_file_that_names_the_release(self):
-        files, version = self.checkout(), RELEASE.VERSION
+        files = self.checkout()
         with patch.object(RELEASE, "VERSION", "99.0.0"):
             found = self.findings(files)
         for finding in found:
-            name, line = finding.split(":")[:2]
-            if line.isdigit() and name != "tools/verify-site.py":
-                self.assertRegex(files[name].splitlines()[int(line) - 1].decode(),
-                                 re.escape(version) + "|try-v" + version.replace(".", ""), finding)
+            place = re.fullmatch(r"(.+?):(\d+): found (.+), expected 99\.0\.0", finding)
+            if place:
+                self.assertIn(place[3], files[place[1]].decode("utf-8").splitlines()[int(place[2]) - 1], finding)
         self.assertTrue(all("expected 99.0.0" in finding for finding in found), found)
         self.assertLessEqual({"Cargo.toml", "Cargo.lock", "package.json", "npm/native-manifest.json", "npm/cqlmatic.cjs",
                               "site/package.json", "site/package-lock.json", "site/build.mjs", "site/public/index.html",
