@@ -98,7 +98,7 @@ impl TerminalEvidence {
 pub struct Session {
     pub(crate) transport: Transport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    inventory_owner: Option<PathBuf>,
+    pub(super) inventory_owner: Option<PathBuf>,
     #[serde(default)]
     pub(crate) sparse_fieldset_fallback: bool,
     binding_sha256: String,
@@ -1858,7 +1858,7 @@ pub fn ended_on_unlimited_listing(state: &State) -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchEnding {
     TimedOut,
     NotStarted,
@@ -1866,6 +1866,7 @@ pub enum SearchEnding {
 }
 
 /// How the last search of a paused or failed run ended when it returned no answer.
+#[derive(Debug)]
 pub struct EndedSearch {
     pub ending: SearchEnding,
     /// The search before it was the same one and ended the same way.
@@ -2688,7 +2689,10 @@ fn native_storage_reply(
         probes: vec![],
         active_pack_updated: false,
         diagnostics: vec![diagnostic],
+        outstanding_probe: None,
         next_action: None,
+        last_ended: None,
+        owner: RelayOwner::Standalone,
         completion: None,
         terminal_failure: false,
         quiet_source_ids: None,
