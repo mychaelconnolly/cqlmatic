@@ -2164,7 +2164,10 @@ fn format_counts_referenced_fields_and_checks_specifiers() {
     ] {
         ready(query);
     }
-    unsupported(r#"format("%s", field=?fields)"#, "CQL_UNSUPPORTED_PARAMETER");
+    unsupported(
+        r#"format("%s", field=?fields)"#,
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
 }
 
 #[test]
@@ -2200,5 +2203,8 @@ fn time_arguments_check_literal_syntax() {
     ] {
         ready(query);
     }
-    unsupported(r#"formatTime("%Y", as=day, timezone=?tz)"#, "CQL_UNSUPPORTED_PARAMETER");
+    unsupported(
+        r#"formatTime("%Y", as=day, timezone=?tz)"#,
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
 }
