@@ -1256,7 +1256,7 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
     for query in [
         "bucket(span=garbage)",
         "timeChart(span=garbage)",
-        "correlate(A:{user=*},B:{user=*},within=garbage)",
+        "correlate(A:{user=*},B:{user <=> A.user},within=garbage)",
     ] {
         assert_eq!(check(query).outcome, Outcome::Unsupported, "{query}");
     }
@@ -2213,6 +2213,9 @@ fn time_arguments_check_literal_syntax() {
 fn function_specific_literal_values_are_checked() {
     for query in [
         r#"array:sort("tags[]", order=ASC)"#,
+        r#"array:sort("tags[]", type=hex)"#,
+        r#"unit:convert(x,to="MB/minute")"#,
+        r#"unit:convert(x,to="MB per minute")"#,
         r#"hashRewrite(field=user, salt="sample salt")"#,
         r#"parseInt(bytes, endian=LE)"#,
         r#"parseUri(field=url, defaultBase="https://example.org")"#,
@@ -2231,12 +2234,16 @@ fn function_specific_literal_values_are_checked() {
     for query in [
         "geohash(lat=lat, lon=lon, precision=0)",
         "geohash(lat=lat, lon=lon, precision=13)",
+        "worldMap(ip=ip, precision=13)",
         "subnet(ip, bits=33)",
     ] {
         invalid(query, "CQL_ARGUMENT_RANGE");
     }
     for query in [
         r#"array:sort("tags[]", order=asc)"#,
+        r#"array:sort("tags[]", order=descending)"#,
+        r#"unit:convert(x,to="MB/min")"#,
+        r#"unit:convert(x,to="custom_unit")"#,
         r#"hashRewrite(field=user, salt="sample-salt_2.0")"#,
         "parseInt(bytes, endian=little)",
         r#"parseUri(field=url, defaultBase="https://")"#,
@@ -2251,7 +2258,10 @@ fn function_specific_literal_values_are_checked() {
     ] {
         ready(query);
     }
-    unsupported("parseUri(field=url, defaultBase=?base)", "CQL_UNSUPPORTED_PARAMETER");
+    unsupported(
+        "parseUri(field=url, defaultBase=?base)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
 }
 
 #[test]
@@ -2259,6 +2269,8 @@ fn replace_reports_references_to_missing_regex_groups() {
     for query in [
         r#"replace("(a)", with="$2", field=x)"#,
         r#"replace("(a)", with="$10", field=x)"#,
+        r#"replace("(a)", with="$", field=x)"#,
+        r#"replace("(?<tag>a)", with="${tag}", field=x)"#,
         r#"replace("(?:a)(b)", with="$2", field=x)"#,
     ] {
         invalid(query, "CQL_ARGUMENT_VALUE");
