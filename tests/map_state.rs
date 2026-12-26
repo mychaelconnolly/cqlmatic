@@ -689,3 +689,29 @@ fn a_full_run_also_satisfies_quick_discovery() {
         json!({"interpretation_review":1,"measurements":0,"parser_review_or_binding":1})
     );
 }
+
+#[test]
+fn a_complete_map_that_becomes_the_default_has_nothing_open() {
+    for mode in [quick("sources-and-fields"), full()] {
+        let map = Map::finished(mode);
+        let action = map.act(json!({"kind":"make-default"}))["action"].clone();
+        assert_eq!(action["changed"], true, "{action}");
+        assert!(action.get("still_open").is_none(), "{action}");
+        let message = action["message"].as_str().unwrap();
+        assert!(!message.contains("not finished"), "{message}");
+    }
+
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
+    let world: World = &[("alpha", 100, &["user"]), ("beta", 0, &[])];
+    assert_eq!(map.run(1, &["alpha", "beta"], world), "complete");
+    map.act(json!({"kind":"confirm-quiet-source","source_id":id("beta"),
+        "reason":"Switched off","reviewed_at":day(20)}));
+    map.reconcile();
+    let action = map.act(json!({"kind":"make-default"}))["action"].clone();
+    assert!(action.get("still_open").is_none(), "{action}");
+    let message = action["message"].as_str().unwrap();
+    assert!(
+        message.contains("complete except 1 known quiet source"),
+        "{message}"
+    );
+}
