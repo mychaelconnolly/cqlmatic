@@ -5544,7 +5544,8 @@ fn text_status_escapes_source_selectors_without_changing_json() {
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains(&format!("[#repo={repo:?} #type={type_:?}]")));
+    let shown = r#"[#repo="normal\u000DFORGED: DONE\u000AFORGED-ROW: DONE\"quote" #type="type\u0009\"quote"]"#;
+    assert!(text.contains(shown), "{text}");
     assert!(!text.lines().any(|line| line.starts_with("FORGED")));
 }
 

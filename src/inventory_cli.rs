@@ -10,6 +10,7 @@ use cqlmatic::{
     discovery,
     environment::{self, Pack},
     inventory::{self, *},
+    language::ast::quote,
     mcp, network, storage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1503,12 +1504,12 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
                 .selectors
                 .repo
                 .as_ref()
-                .map(|repo| format!("#repo={repo:?}")),
+                .map(|repo| format!("#repo={}", quote(repo))),
             source
                 .selectors
                 .type_
                 .as_ref()
-                .map(|type_| format!("#type={type_:?}")),
+                .map(|type_| format!("#type={}", quote(type_))),
         ]
         .into_iter()
         .flatten()
@@ -1518,10 +1519,10 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
         if let Some(retained) = &source.retained_restrictions {
             restrictions.push_str("; retained");
             if let Some(sourcetype) = &retained.sourcetype {
-                restrictions.push_str(&format!(" sourcetype={sourcetype:?}"));
+                restrictions.push_str(&format!(" sourcetype={}", quote(sourcetype)));
             }
             if let Some(event_family) = &retained.event_family {
-                restrictions.push_str(&format!(" event_family={event_family:?}"));
+                restrictions.push_str(&format!(" event_family={}", quote(event_family)));
             }
             restrictions.push_str(if retained.discovery_compatible {
                 " (discovery-compatible)"
@@ -1590,8 +1591,13 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
             for seen in &quiet.other_types {
                 writeln!(
                     out,
-                    "    #type={:?}: {} events in {}/{} on view {:?}, retrieved {}",
-                    seen.type_, seen.events, seen.start, seen.end, seen.view, seen.retrieved_at
+                    "    #type={}: {} events in {}/{} on view {:?}, retrieved {}",
+                    quote(&seen.type_),
+                    seen.events,
+                    seen.start,
+                    seen.end,
+                    seen.view,
+                    seen.retrieved_at
                 )
                 .map_err(|_| fail(OUTPUT_FAILED))?;
             }
