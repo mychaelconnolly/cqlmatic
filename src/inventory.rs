@@ -69,6 +69,7 @@ pub const MANUAL_REFRESH_SECONDS: u64 = 600;
 pub const AUTOMATIC_REFRESH_AVAILABLE: bool = false;
 const REFRESH_REMINDER_DAYS: i64 = 30;
 const MAX_PENDING_WORK: usize = 1000;
+const MAX_LEADS: usize = 1000;
 // shortcut: retain 200 refresh attempts per state, add protected archival for longer histories.
 const MAX_REFRESH_ATTEMPTS: usize = 200;
 
@@ -5523,7 +5524,7 @@ impl InventoryState {
                 }
             }
         }
-        if self.unverified_leads.len() > 1000
+        if self.unverified_leads.len() > MAX_LEADS
             || self.query_observations.len() > 1000
             || self.captured_observations.len() > 1000
         {
@@ -6150,16 +6151,19 @@ impl InventoryState {
     pub fn add_unverified_leads(
         &mut self,
         leads: Vec<UnverifiedFieldLead>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<usize, Diagnostic> {
         self.add_unverified_leads_with_pack(leads, None)
     }
 
+    /// Adds the leads that the map does not cover and returns how many were new. A full list
+    /// gives up its oldest entries, so that it never stops the record of a source.
     pub fn add_unverified_leads_with_pack(
         &mut self,
         leads: Vec<UnverifiedFieldLead>,
         active_pack: Option<&Pack>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<usize, Diagnostic> {
         let mut candidate = self.clone();
+        let before = candidate.unverified_leads.len();
         for lead in leads {
             if candidate.field_hint_is_covered(active_pack, &lead.source, &lead.field) {
                 continue;
@@ -6168,9 +6172,12 @@ impl InventoryState {
                 candidate.unverified_leads.push(lead);
             }
         }
+        let added = candidate.unverified_leads.len() - before;
+        let oldest = candidate.unverified_leads.len().saturating_sub(MAX_LEADS);
+        candidate.unverified_leads.drain(..oldest);
         candidate.validate()?;
         *self = candidate;
-        Ok(())
+        Ok(added)
     }
     /// Whether later-ranked captures from the same source and family already show every field
     /// with every value shape the candidate saw.

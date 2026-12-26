@@ -2954,11 +2954,11 @@ pub(crate) fn record_capture_hints(
     } else {
         (None, None)
     };
-    let before_leads = state.unverified_leads.len();
-    if !field_leads.is_empty() {
-        state.add_unverified_leads_with_pack(field_leads, active_pack.as_ref())?;
-    }
-    let leads_added = state.unverified_leads.len() - before_leads;
+    let leads_added = if field_leads.is_empty() {
+        0
+    } else {
+        state.add_unverified_leads_with_pack(field_leads, active_pack.as_ref())?
+    };
     let new_work_revisions = if !source_hints.is_empty() {
         state.record_inventory_hints_with_boundary_and_pack(
             environment,
