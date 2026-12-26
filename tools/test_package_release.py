@@ -17,6 +17,7 @@ import zipfile
 SPEC = importlib.util.spec_from_file_location("package_release", Path(__file__).with_name("package-release.py"))
 RELEASE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RELEASE)
+REPO = Path(__file__).resolve().parents[1]
 
 
 def pe_image(dependency="kernel32.dll", delayed=None, codeview=False):
@@ -323,6 +324,86 @@ class ReleaseTests(unittest.TestCase):
         archive.write_bytes(archive.read_bytes() + b"unexpected gzip tail")
         with self.assertRaisesRegex(ValueError, "Invalid gzip stream"):
             RELEASE.verify_tar(archive, {}, {})
+
+
+class ReleaseNameTests(unittest.TestCase):
+    """Every place that tells a user which release to install or read about names this one."""
+
+    @staticmethod
+    def checkout():
+        names = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO).decode("utf-8").split("\0")[:-1]
+        return {name: (REPO / name).read_bytes() for name in names if (REPO / name).is_file()}
+
+    @staticmethod
+    def findings(files):
+        try:
+            RELEASE.install_guides(files)
+        except ValueError as error:
+            return str(error).splitlines()
+        return []
+
+    def guide(self, line, name="docs/EXAMPLE.md"):
+        version = RELEASE.VERSION
+        current = f"npx cqlmatic@{version} setup\ncqlmatic-v{version}-windows-x86_64.zip\n".encode()
+        return {"README.md": current, "docs/SETUP.md": current, name: ("# Example\n\n" + line + "\n").encode()}
+
+    def test_checkout_names_one_release(self):
+        RELEASE.install_guides(self.checkout())
+
+    def test_stale_release_is_reported_with_file_line_and_expected_version(self):
+        for line in ("npx cqlmatic@{} setup",
+                     'npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@{}',
+                     "- `cqlmatic-v{}-source.zip`",
+                     "shasum -a 256 cqlmatic-{}.tgz",
+                     "$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v{}/cqlmatic.exe'",
+                     '$Cqlmatic = "$env:LOCALAPPDATA\\Programs\\CQLmatic\\v{}\\cqlmatic.exe"',
+                     "https://github.com/example/cqlmatic/releases/tag/v{}",
+                     "https://github.com/example/cqlmatic/blob/v{}/examples/example.plan.json",
+                     "git rev-parse 'refs/tags/v{}^{{commit}}'",
+                     "Create the annotated `v{}` tag.",
+                     "[install v{} from GitHub](docs/SETUP.md#install-from-github)",
+                     "Download it from the [v{} release](https://example.com/).",
+                     "from [Release v{}](https://example.com/)",
+                     "### Try v{}",
+                     "Version `{}` guides you through setup.",
+                     "This reference describes CQLmatic **{}** and its profile.",
+                     "This reference describes package **{}**.",
+                     "This manual describes **CQLmatic {}**.",
+                     "Adoption requires the running release (`{}`)."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION))), [])
+                found = self.findings(self.guide(line.format("0.0.1")))
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*0\.0\.1.*expected " + RELEASE.VERSION)
+
+    def test_link_to_the_try_heading_of_an_earlier_release_is_reported(self):
+        line = "Use a [supported Node.js release](../README.md#try-v{})."
+        self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION.replace(".", "")))), [])
+        found = self.findings(self.guide(line.format("001")))
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*try-v001.*expected " + RELEASE.VERSION)
+
+    def test_version_step_is_told_every_file_that_names_the_release(self):
+        with patch.object(RELEASE, "VERSION", "99.0.0"):
+            found = self.findings(self.checkout())
+        self.assertTrue(all("expected 99.0.0" in finding for finding in found), found)
+        self.assertLessEqual({"Cargo.toml", "Cargo.lock", "package.json", "npm/native-manifest.json", "npm/cqlmatic.cjs",
+                              "site/package.json", "site/package-lock.json", "site/build.mjs", "site/public/index.html",
+                              "tools/windows-release.ps1", ".github/ISSUE_TEMPLATE/tester_feedback.yml",
+                              "README.md", "RELEASE-NOTES.md", "USAGE.md", "docs/CONTRACTS.md", "docs/DEVELOPMENT.md",
+                              "docs/ENVIRONMENT.md", "docs/README.md", "docs/RELEASING.md", "docs/SETUP.md",
+                              "integrations/agent/AGENTS-snippet.md", "integrations/agent/SKILL.md"},
+                             {finding.split(":")[0] for finding in found})
+
+    def test_sentences_about_earlier_releases_keep_their_version(self):
+        for line in ("CQLmatic 0.0.1 rejects states and checkpoints that record a pause.",
+                     "You can inspect checkpoints from `0.0.1` through `0.0.9` as history.",
+                     "A partial listing from CQLmatic 0.0.1 or earlier stopped at 4,000 names.",
+                     "CQLmatic v0.0.1 benchmark: 88% fewer rejected queries",
+                     "Never move the existing `v0.0.1` tag."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line)), [])
+        self.assertEqual(self.findings(self.guide("## 0.0.1\n\n- Run `npx cqlmatic@0.0.1 setup`.", "CHANGELOG.md")), [])
 
 
 if __name__ == "__main__":
