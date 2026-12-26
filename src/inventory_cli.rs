@@ -2254,6 +2254,7 @@ const FEWER_MEASUREMENTS_ACTION: &str = "Prepare a new run with fewer measuremen
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
 const ALL_QUIET_ACTION: &str = "Measure a window with events, which can be an earlier one. If a source is known to be quiet, submit confirm-quiet-source with its source_id, reason and reviewed_at.";
+const EMPTY_LISTING_ACTION: &str = "A source with events listed no fields, so this run cannot go on. next-probe without --brief returns its source_id. To map the other sources, prepare a new discovery run without it in source_ids. Measure this source in a run of its own over another window with events.";
 const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
 const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
 const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
@@ -2410,7 +2411,7 @@ fn next_probe(
     let mut terminal_failure = relay_failure_cause(&run.relay);
     let mut source_id = terminal_failure
         .as_ref()
-        .and_then(|d| conflicted_source_id(&run.relay, d));
+        .and_then(|d| failed_source_id(&run.relay, d));
     let mut ended_action = ended_search_action(index, &run.relay);
     let row_limited = diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT")
         || retained_row_limit(&run.relay);
@@ -2490,7 +2491,7 @@ fn next_probe(
         terminal_failure = relay_failure_cause(&saved.relay);
         source_id = terminal_failure
             .as_ref()
-            .and_then(|d| conflicted_source_id(&saved.relay, d));
+            .and_then(|d| failed_source_id(&saved.relay, d));
         ended_action = ended_search_action(index, &saved.relay);
         outstanding = mcp::outstanding_probe_id(&saved.relay);
         cost = json!(mcp::cost(&saved.relay, 0));
@@ -2774,7 +2775,14 @@ fn selector_conflict(error: &Diagnostic) -> Option<&str> {
         .strip_suffix("; a broad measurement cannot replace narrower source evidence.")
 }
 
-fn conflicted_source_id(relay: &mcp::State, error: &Diagnostic) -> Option<String> {
+/// The source that a failure is about, where only one can be meant.
+fn failed_source_id(relay: &mcp::State, error: &Diagnostic) -> Option<String> {
+    if error.message == discovery::EMPTY_FIELD_LISTING {
+        // An empty listing ends the run at once, so its answer is the last one.
+        let answers = relay.answers.values();
+        let last = answers.max_by_key(|a| environment::parse_time(&a.ingested_at).ok())?;
+        return discovery::listed_source_id(&relay.request, &last.query);
+    }
     let id = selector_conflict(error)?;
     if let Some(session) = &relay.session {
         session.verified_predecessor(&relay.pack).ok()?;
@@ -2824,7 +2832,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
         ("DISCOVERY_EVIDENCE", discovery::EMPTY_FIELD_LISTING) => (
             "DISCOVERY_EVIDENCE",
             "A source with events listed no fields in the window.",
-            FULL_STEP,
+            EMPTY_LISTING_ACTION,
         ),
         (
             "DISCOVERY_EVIDENCE",
@@ -6339,6 +6347,7 @@ fn action_brief(action: &Value) -> Value {
                 | EARLIER_LISTING_ACTION
                 | LEGACY_SEARCH_ACTION
                 | ALL_QUIET_ACTION
+                | EMPTY_LISTING_ACTION
                 | LOCAL_DEADLINE_ACTION
                 | LARGER_BUDGET_ACTION
                 | FEWER_MEASUREMENTS_ACTION
@@ -8544,7 +8553,7 @@ fn apply(
                             let source_id = output
                                 .diagnostics
                                 .iter()
-                                .find_map(|d| conflicted_source_id(&relay, d));
+                                .find_map(|d| failed_source_id(&relay, d));
                             let limited = retained_row_limit(&relay);
                             if limited
                                 && !output
@@ -8577,9 +8586,17 @@ fn apply(
                                         .to_owned(),
                                 )
                             } else {
-                                (relay_failure_cause(&relay)
-                                    .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES))
-                                .then(|| ALL_QUIET_ACTION.to_owned())
+                                match relay_failure_cause(&relay)
+                                    .as_ref()
+                                    .map(|d| d.message.as_str())
+                                {
+                                    Some(discovery::ALL_QUIET_SOURCES) => Some(ALL_QUIET_ACTION),
+                                    Some(discovery::EMPTY_FIELD_LISTING) => {
+                                        Some(EMPTY_LISTING_ACTION)
+                                    }
+                                    _ => None,
+                                }
+                                .map(str::to_owned)
                                 .or_else(|| {
                                     let action = ended_search_action(run_index, &relay)?;
                                     let resumable = relay.status != "paused"
