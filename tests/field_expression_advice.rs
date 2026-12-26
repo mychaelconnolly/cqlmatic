@@ -1,0 +1,362 @@
+use cqlmatic::{app, contracts::*};
+
+fn check(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
+fn expect(query: &str, outcome: Outcome, code: &str) -> String {
+    let result = check(query);
+    assert_eq!(result.outcome, outcome, "{query}: {:?}", result.diagnostics);
+    let messages: Vec<_> = result
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.code == code && d.severity == Severity::Warning)
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(messages.len(), 1, "{query}: {messages:?}");
+    messages.into_iter().next().unwrap()
+}
+
+fn quiet(query: &str, code: &str) {
+    let result = check(query);
+    assert_eq!(
+        result.outcome,
+        Outcome::Ready,
+        "{query}: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        !result.diagnostics.iter().any(|d| d.code == code),
+        "{query}: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn nonnumeric_arithmetic_is_blocking_and_text_join_uses_its_own_fields() {
+    let message = expect(
+        r#"full := user + "@" + domain | groupBy(full, limit=max)"#,
+        Outcome::NeedsFix,
+        "CQL_TEXT_ARITHMETIC",
+    );
+    assert!(
+        message.contains(r#"format("%s@%s", field=[user, domain])"#),
+        "{message}"
+    );
+    let message = expect(
+        r#"full := "20%" + label"#,
+        Outcome::NeedsFix,
+        "CQL_TEXT_ARITHMETIC",
+    );
+    assert!(
+        message.contains(r#"format("20%%%s", field=[label])"#),
+        "{message}"
+    );
+    for query in [r#"x := count_value * "na""#, r#"x := "na" / count_value"#] {
+        expect(query, Outcome::NeedsFix, "CQL_TEXT_ARITHMETIC");
+    }
+    for query in [
+        r#"x := count_value + "1.5""#,
+        "x := count_value + 1",
+        r#"x := format("%s@%s", field=[user, domain])"#,
+    ] {
+        quiet(query, "CQL_TEXT_ARITHMETIC");
+    }
+}
+
+#[test]
+fn a_quoted_field_in_a_constant_test_is_blocking() {
+    for query in [
+        r#"test("event.action" == "deny")"#,
+        r#"test("event.action" != "deny")"#,
+        r#"test("bytes" > 1000)"#,
+    ] {
+        expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+    }
+    for query in [
+        r#"test(event.action == "deny")"#,
+        r#"test("event.action" == observed_label)"#,
+        r#"test(event.action == "event.action")"#,
+        r#"test("bytes" == "bytes")"#,
+    ] {
+        quiet(query, "CQL_CONSTANT_TEST");
+    }
+}
+
+#[test]
+fn concat_separator_advice_preserves_quoted_field_names() {
+    expect(
+        r#"concat([user, "@", domain])"#,
+        Outcome::Ready,
+        "CQL_CONCAT_SEPARATOR",
+    );
+    for query in [r#"concat(["user", "domain"])"#, r#"concat([user, domain])"#] {
+        quiet(query, "CQL_CONCAT_SEPARATOR");
+    }
+}
+
+#[test]
+fn split_separator_metacharacters_need_escaping() {
+    for token in ['.', '|', '^', '$'] {
+        let query = format!(r#"splitString(field=ip, by="{token}", as=octet)"#);
+        let message = expect(&query, Outcome::NeedsFix, "CQL_SPLIT_SEPARATOR");
+        let escaped = format!(r#""\\{token}""#);
+        assert!(message.contains(&escaped), "{message}");
+        quiet(
+            &query.replace(&format!(r#""{token}""#), &escaped),
+            "CQL_SPLIT_SEPARATOR",
+        );
+    }
+    for query in [
+        r#"octet := splitString(field=ip, by=".", index=0)"#,
+        r#"splitString(ip, by="|", index=1)"#,
+    ] {
+        expect(query, Outcome::NeedsFix, "CQL_SPLIT_SEPARATOR");
+    }
+    for query in [r#"splitString(ip, by="[.]")"#, r#"splitString(ip, by=",")"#] {
+        quiet(query, "CQL_SPLIT_SEPARATOR");
+    }
+    expect(
+        r#"replace(".", with="*", field=host)"#,
+        Outcome::Ready,
+        "CQL_REPLACE_PATTERN",
+    );
+    quiet(
+        r#"replace("\\.", with="*", field=host)"#,
+        "CQL_REPLACE_PATTERN",
+    );
+}
+
+#[test]
+fn timestamp_comparisons_identify_seconds_without_blocking_short_offsets() {
+    for query in [
+        "@timestamp > 1735084800",
+        "@timestamp <= 1735084800",
+        "test(@timestamp > 1735084800)",
+        "test(1735084800 <= @timestamp)",
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
+        assert!(message.contains("1735084800000"), "{message}");
+    }
+    for query in [
+        "@timestamp >= 1735084800000",
+        "@timestamp > 999999999",
+        "test(@timestamp > 1735084800000)",
+        "test(bytes > 1735084800)",
+    ] {
+        quiet(query, "CQL_TIMESTAMP_SECONDS");
+    }
+    let message = expect(
+        "test(@timestamp > now() - 3600)",
+        Outcome::Ready,
+        "CQL_SHORT_TIME_OFFSET",
+    );
+    assert!(message.contains("3600000"), "{message}");
+    quiet(
+        "test(@timestamp > now() - 3600000)",
+        "CQL_SHORT_TIME_OFFSET",
+    );
+}
+
+#[test]
+fn discarded_lower_output_is_reported_only_when_the_input_is_read_later() {
+    for query in [
+        "lower(UserName) | groupBy(UserName, limit=max)",
+        r#"lower(UserName) | UserName="bob" | count()"#,
+        "lower(UserName) | table([UserName], limit=max)",
+        "lower(UserName) | select(UserName)",
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_UNUSED_LOWER");
+        assert!(message.contains("UserName := lower(UserName)"), "{message}");
+    }
+    for query in [
+        "lower(UserName) | groupBy(_lower, limit=max)",
+        "lower(UserName, as=user) | groupBy(user, limit=max)",
+        "lower(UserName) | groupBy(UserName, function=count(_lower), limit=max)",
+        "lower(UserName) | groupBy(UserName, function={_lower=* | count()}, limit=max)",
+        "lower(UserName) | UserName=* | select([UserName, _lower])",
+        r#"lower(UserName) | UserName=* | select(["*"])"#,
+        "lower(UserName) | UserName=*",
+        "lower(UserName) | groupBy(host, limit=max)",
+        "lower(UserName) | UserName=* | test(getField(name) == \"bob\") | count()",
+    ] {
+        quiet(query, "CQL_UNUSED_LOWER");
+    }
+}
+
+#[test]
+fn numeric_weekday_output_can_be_mistaken_for_a_name() {
+    for (query, day) in [
+        (r#"time:dayOfWeek(as=day) | day = "Monday""#, 1),
+        (r#"day := time:dayOfWeek(@timestamp) | day != "Sunday""#, 7),
+    ] {
+        let message = expect(query, Outcome::Ready, "CQL_WEEKDAY_NAME");
+        assert!(message.contains(&format!("Use {day} here")), "{message}");
+    }
+    for query in [
+        "time:dayOfWeek(as=day) | day = 1",
+        r#"time:dayOfWeekName(as=day) | day = "Monday""#,
+        r#"time:dayOfWeek(as=day) | previous_day = "Monday""#,
+    ] {
+        quiet(query, "CQL_WEEKDAY_NAME");
+    }
+}
+
+#[test]
+fn a_quoted_test_field_with_punctuation_uses_get_field() {
+    for (query, field) in [
+        (r#"test("user-name" == "bob")"#, "user-name"),
+        (r#"test("user name" != "bob")"#, "user name"),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(message.contains("fixed texts"), "{message}");
+        assert!(
+            message.contains(&format!(r#"getField("{field}")"#)),
+            "{message}"
+        );
+        assert!(!message.contains("write bob"), "{message}");
+    }
+    quiet(
+        r#"test(getField("user-name") == "bob")"#,
+        "CQL_CONSTANT_TEST",
+    );
+}
+
+#[test]
+fn arithmetic_diagnostics_locate_the_expression() {
+    for (query, expression, column) in [
+        (
+            "example=* |\n  full := name + \"@\" + domain",
+            "name + \"@\" + domain",
+            11,
+        ),
+        (
+            "example=* |\n  eval(full=bytes * \"na\")",
+            "bytes * \"na\"",
+            13,
+        ),
+    ] {
+        let result = check(query);
+        let span = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_TEXT_ARITHMETIC")
+            .and_then(|d| d.span.as_ref())
+            .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics));
+        assert_eq!((span.line, span.column), (2, column), "{query}: {span:?}");
+        assert_eq!(
+            query[span.start..span.end].trim_end(),
+            expression,
+            "{query}: {span:?}"
+        );
+    }
+}
+
+#[test]
+fn lowercase_advice_allows_reads_that_the_checker_cannot_resolve() {
+    for query in [
+        r#"lower(h) | h="bob" | rdns(_lower, as=r) | select([r])"#,
+        r#"lower(h) | h="bob" | r := mystery(_lower) | select([r])"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Unsupported,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNUSED_LOWER"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn free_text_may_read_the_lowercase_output() {
+    for query in [
+        r#"lower(h) | h="bob" | /text/ | select([aid])"#,
+        r#"lower(h) | h="bob" | "text" | select([aid])"#,
+    ] {
+        quiet(query, "CQL_UNUSED_LOWER");
+    }
+}
+
+#[test]
+fn a_parameter_may_name_the_lowercase_output() {
+    let result =
+        check(r#"lower(h) | h="bob" | wildcard(field=?target, pattern="a*") | select([aid])"#);
+    assert_eq!(
+        result.outcome,
+        Outcome::Unsupported,
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNUSED_LOWER"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn lowercase_advice_requires_a_use_that_depends_on_case() {
+    for query in [
+        "lower(h) | h=* | select([aid])",
+        r#"lower(h) | h=* | regex("foo") | select([aid])"#,
+        "lower(h) | select([h,aid]) | drop(h)",
+        "lower(h) | table([h,aid], limit=max) | drop(h)",
+        "lower(h) | h > 5 | select([aid])",
+        "lower(h) | count(h)",
+        "lower(h) | sort(h, limit=max) | select([aid])",
+        r#"lower(h) | h := "new" | h="new" | select([aid])"#,
+    ] {
+        quiet(query, "CQL_UNUSED_LOWER");
+    }
+    for query in [
+        "lower(h) | h=/abc/ | select([aid])",
+        r#"lower(h) | regex("abc", field=h) | select([aid])"#,
+        r#"lower(h) | test(h == "abc") | select([aid])"#,
+        r#"lower(h) | h="abc" | select([aid])"#,
+        "lower(h) | sort(h, type=string, limit=max) | select([aid])",
+        "lower(h) | table([h,aid], sortby=h, type=string, limit=max) | drop(h)",
+        r#"lower(h) | match(file="hosts.csv", field=h, include=[label]) | select([label])"#,
+        "lower(h) | join({host=*}, field=h, key=host, include=[label]) | select([label])",
+    ] {
+        expect(query, Outcome::NeedsFix, "CQL_UNUSED_LOWER");
+    }
+}
+
+#[test]
+fn timestamp_seconds_advice_stops_after_the_timestamp_is_written() {
+    for query in [
+        "@timestamp := @timestamp / 1000 | @timestamp > 1700000000",
+        "eval(\"@timestamp\"=ContextTimeStamp) | test(@timestamp > 1700000000)",
+        "rename(field=ContextTimeStamp, as=@timestamp) | @timestamp > 1700000000",
+        "stats(max(ContextTimeStamp, as=@timestamp)) | @timestamp > 1700000000",
+        "case { level=high | @timestamp := 1700000001; * } | @timestamp > 1700000000",
+    ] {
+        quiet(query, "CQL_TIMESTAMP_SECONDS");
+    }
+    for query in [
+        "seconds := @timestamp / 1000 | @timestamp > 1700000000",
+        "select([@timestamp, host]) | test(@timestamp > 1700000000)",
+    ] {
+        expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
+    }
+}

@@ -160,19 +160,25 @@ fn saved_connections_are_independent_read_only_and_scoped() {
         serde_json::to_vec(&state).unwrap()
     );
 
-    state.parser_runs.push(ParserRun {
-        failure: Some(Diagnostic::error("TEST", "deliberately omitted")),
-        ..run
-    });
-    save(&state);
-    let mcp = read();
-    assert!(
-        mcp.contains("✅ CrowdStrike MCP")
-            && !mcp.contains("✅ CrowdStrike API")
-            && mcp.contains("failed"),
-        "{mcp}"
-    );
-    state.parser_runs.pop();
+    for (code, outcome) in [
+        ("TEST", "read failed"),
+        ("PARSER_LIMIT", "read was incomplete"),
+        ("PARSER_UNREADABLE", "read was incomplete"),
+    ] {
+        state.parser_runs.push(ParserRun {
+            failure: Some(Diagnostic::error(code, "deliberately omitted")),
+            ..run.clone()
+        });
+        save(&state);
+        let mcp = read();
+        assert!(
+            mcp.contains("✅ CrowdStrike MCP")
+                && !mcp.contains("✅ CrowdStrike API")
+                && mcp.contains(outcome),
+            "{mcp}"
+        );
+        state.parser_runs.pop();
+    }
     save(&state);
     assert_eq!(select("eu1").status.code(), Some(1));
     assert!(!read().contains("✅ CrowdStrike MCP"));

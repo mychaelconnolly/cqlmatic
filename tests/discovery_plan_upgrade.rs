@@ -29,12 +29,21 @@ const SEPARATE_VOLUME_PRODUCER: &str = "0.1.15";
 const PREVIOUS_PLAN: &str = "bounded-discovery-v5";
 /// The only release that wrote the previous plan.
 const PREVIOUS_PRODUCER: &str = "0.1.16";
-const PLAN: &str = "bounded-discovery-v6";
-const EARLIER_PLANS: [&str; 4] = [
+/// The plan of 0.1.17 through 0.1.20, before listings of up to 20,000 names.
+const SHORT_LISTING_PLAN: &str = "bounded-discovery-v6";
+/// The last release that wrote the short-listing plan.
+const SHORT_LISTING_PRODUCER: &str = "0.1.20";
+/// The plan before the current one, in no release: every source was listed over the last 15 minutes
+/// first.
+const WIDE_LISTING_PLAN: &str = "bounded-discovery-v7";
+const PLAN: &str = "bounded-discovery-v8";
+const EARLIER_PLANS: [&str; 6] = [
     EARLIER_PLAN,
     SAMPLELESS_PLAN,
     SEPARATE_VOLUME_PLAN,
     PREVIOUS_PLAN,
+    SHORT_LISTING_PLAN,
+    WIDE_LISTING_PLAN,
 ];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
 
@@ -152,12 +161,14 @@ fn runs(dir: &Path) -> usize {
         .len()
 }
 
-/// The only release that wrote `plan`, where one did.
+/// The last release that wrote `plan`, where only earlier releases did.
 fn producer(plan: &str) -> Option<&'static str> {
     match plan {
         SAMPLELESS_PLAN => Some(SAMPLELESS_PRODUCER),
         SEPARATE_VOLUME_PLAN => Some(SEPARATE_VOLUME_PRODUCER),
         PREVIOUS_PLAN => Some(PREVIOUS_PRODUCER),
+        SHORT_LISTING_PLAN => Some(SHORT_LISTING_PRODUCER),
+        WIDE_LISTING_PLAN => Some(env!("CARGO_PKG_VERSION")),
         _ => None,
     }
 }
@@ -194,6 +205,12 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     if checkpoint["discovery_algorithm"] == PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v8");
+    }
+    if checkpoint["discovery_algorithm"] == WIDE_LISTING_PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v7");
+    }
+    if checkpoint["discovery_algorithm"] == SHORT_LISTING_PLAN {
         bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
     if checkpoint["discovery_algorithm"] == PREVIOUS_PLAN {
@@ -446,6 +463,8 @@ fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
         SAMPLELESS_PLAN,
         SEPARATE_VOLUME_PLAN,
         PREVIOUS_PLAN,
+        SHORT_LISTING_PLAN,
+        WIDE_LISTING_PLAN,
         PLAN,
     ];
     for (from, to) in plans
@@ -476,7 +495,7 @@ fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
     let mut saved = read(&path);
-    saved["discovery_algorithm"] = json!("bounded-discovery-v7");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v9");
     write(&path, &saved);
     assert_eq!(
         mcp::inspect_state(&path).unwrap_err().code,
@@ -495,8 +514,8 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
         mcp::inspect_state(&path).unwrap_err().code,
         "MCP_STATE_TAMPERED"
     );
-    // Releases that wrote the earlier plan never wrote a later one, each later plan has one
-    // release, and no other release than this build writes the current plan.
+    // Releases that wrote the earlier plan never wrote a later one, each later plan has its own
+    // releases, and no other release than this build writes the current plan.
     for (producer, plan) in [
         ("0.1.12", SAMPLELESS_PLAN),
         ("0.1.13", SAMPLELESS_PLAN),
@@ -510,7 +529,15 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
         (SEPARATE_VOLUME_PRODUCER, PLAN),
         (PREVIOUS_PRODUCER, SAMPLELESS_PLAN),
         (PREVIOUS_PRODUCER, SEPARATE_VOLUME_PLAN),
+        (PREVIOUS_PRODUCER, SHORT_LISTING_PLAN),
         (PREVIOUS_PRODUCER, PLAN),
+        ("0.1.17", PREVIOUS_PLAN),
+        ("0.1.17", WIDE_LISTING_PLAN),
+        ("0.1.17", PLAN),
+        ("0.1.19", EARLIER_PLAN),
+        ("0.1.19", PREVIOUS_PLAN),
+        ("0.1.19", WIDE_LISTING_PLAN),
+        ("0.1.19", PLAN),
         (env!("CARGO_PKG_VERSION"), SAMPLELESS_PLAN),
         (env!("CARGO_PKG_VERSION"), SEPARATE_VOLUME_PLAN),
         (env!("CARGO_PKG_VERSION"), PREVIOUS_PLAN),
@@ -701,7 +728,8 @@ fn earlier_status_guidance(plan: &str) {
     );
     assert_eq!(fs::read(&path).unwrap(), retained);
 
-    // 2. Paused row-limit run retains discovery_row_limit and narrower-window advice.
+    // 2. A run paused at the row limit of its field listing keeps discovery_row_limit. Earlier
+    // plans listed fields without a limit of their own, so a new run over the same window can work.
     let dir = Temp::new();
     call(
         &dir.0,
@@ -724,10 +752,10 @@ fn earlier_status_guidance(plan: &str) {
         .as_str()
         .unwrap()
         .to_string();
-    let rows: Vec<Value> = (0..10_000)
+    let rows: Vec<Value> = (0..20_001)
         .map(|i| json!({"field":format!("f{i}")}))
         .collect();
-    let f2 = fixture(&dir.0, "fieldset-10k.json", json!({"result":rows}));
+    let f2 = fixture(&dir.0, "fieldset.json", json!({"result":rows}));
     let paused = call(
         &dir.0,
         json!({"kind":"next-probe","answer":{"probe_id":p2,"result_file":f2}}),
@@ -740,26 +768,48 @@ fn earlier_status_guidance(plan: &str) {
         current_brief["discovery_row_limit"]["code"], "SEARCH_ROW_LIMIT",
         "{current_brief}"
     );
-    let has_window_advice = |full: &Value| {
+    let advice = |full: &Value| {
         full["next_actions"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
-            .any(|line| line.contains("narrower") || line.contains("row limit"))
+            .find(|line| line.contains("10,000-row ceiling"))
+            .unwrap()
+            .to_owned()
     };
-    assert!(has_window_advice(&current_full), "{current_full}");
+    assert!(advice(&current_full).contains("over a narrower window"));
 
     let path = checkpoint(&dir.0, 0);
+    let mut saved = read(&path);
+    let listing = &mut saved["session"]["attempts"][1]["probe"]["query"];
+    *listing = json!(
+        listing
+            .as_str()
+            .unwrap()
+            .strip_suffix(" | head(20000)")
+            .unwrap()
+    );
+    write(&path, &saved);
     as_plan(&path, true, plan);
     let retained = fs::read(&path).unwrap();
     let earlier_brief = status_brief(&dir.0);
     let earlier_full = status(&dir.0);
     assert_eq!(
-        earlier_brief["discovery_row_limit"], current_brief["discovery_row_limit"],
-        "{earlier_brief}"
+        earlier_brief["discovery_row_limit"]["code"],
+        "SEARCH_ROW_LIMIT"
     );
-    assert!(has_window_advice(&earlier_full), "{earlier_full}");
+    for advice in [
+        advice(&earlier_full),
+        earlier_brief["discovery_row_limit"]["next_action"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ] {
+        assert!(advice.contains("Prepare a new discovery run"), "{advice}");
+        assert!(advice.contains("The same window can work now"), "{advice}");
+        assert!(!advice.contains("narrower"), "{advice}");
+    }
     assert_eq!(fs::read(&path).unwrap(), retained);
 }
 

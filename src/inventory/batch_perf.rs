@@ -204,6 +204,8 @@ impl VerifiedPack {
 pub(super) struct IndexedPackSource {
     pub(super) source: LegacySource,
     pub(super) pack: Pack,
+    /// The window of a field listing that covers less than the source's measurement.
+    pub(super) sampled_listing: Option<String>,
 }
 
 pub(super) struct IndexedPack {
@@ -305,9 +307,11 @@ impl IndexedPack {
             }
         }
 
+        let listings = crate::discovery::Listings::of(&pack.data.provenance);
         let sources = builders
             .into_iter()
             .map(|builder| IndexedPackSource {
+                sampled_listing: listings.sampled(&builder.source).map(str::to_owned),
                 source: builder.source,
                 pack: Pack {
                     reviewed_selectors: Default::default(),
@@ -376,7 +380,9 @@ impl IndexedPacks {
         Ok(Self::from_verified_map(state, &verified))
     }
 
-    pub(super) fn from_verified_map<'a>(
+    /// Index already validated snapshots after checking every retained reference.
+    #[doc(hidden)]
+    pub fn from_verified_map<'a>(
         state: &InventoryState,
         verified: &BTreeMap<&'a String, &'a Pack>,
     ) -> Self {
@@ -413,12 +419,8 @@ impl IndexedPacks {
         // Only a relay's own verified snapshot establishes the names it measured.
         // A later cumulative import can contain other fields from the same window.
         let mut relay_fields = BTreeMap::<String, BTreeSet<String>>::new();
-        if state
-            .active_pack
-            .as_ref()
-            .is_some_and(|p| p.discovery_run.is_none())
-            || !state.native_runs.is_empty()
-        {
+        // An import can be older than the active snapshot when a presence check came after it.
+        if state.packs.iter().any(|p| p.discovery_run.is_none()) || !state.native_runs.is_empty() {
             for reference in &state.packs {
                 let Some(path) = &reference.discovery_run else {
                     continue;
