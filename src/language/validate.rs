@@ -3394,8 +3394,8 @@ impl Checker<'_> {
         args: &BTreeMap<String, &Value>,
     ) {
         let text = |name| args.get(name).and_then(|value| value.text());
-        let present = |name| args.contains_key(name);
-        let supplied = |name| {
+        let present = |name: &str| args.contains_key(name);
+        let supplied = |name: &str| {
             call.args
                 .iter()
                 .any(|arg| arg.name.as_deref() == Some(name))
