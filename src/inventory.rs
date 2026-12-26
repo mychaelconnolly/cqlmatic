@@ -1687,6 +1687,9 @@ pub struct InventoryStatus {
     /// The retained discovery run that blocks another search, when the caller checked it.
     #[serde(skip)]
     pub(crate) retained_run_blocker: Option<RetainedRun>,
+    /// The failed runs whose work is done or no longer wanted, by index.
+    #[serde(skip)]
+    pub(crate) settled_failures: BTreeSet<usize>,
 }
 
 /// The state file chosen as the default inventory and the default location it stands in for.
@@ -7651,6 +7654,7 @@ fn assess_inner_indexed(
         )
         .residual_action;
     }
+    let settled_failures = settled_failures(state, &sources);
     let mut status = InventoryStatus {
         schema_version: 1,
         blank_canvas: target.is_none()
@@ -7772,6 +7776,7 @@ fn assess_inner_indexed(
         active_pack: state.active_pack.clone(),
         default_inventory: None,
         retained_run_blocker: None,
+        settled_failures,
     };
     if let Some(completion) = status.known_quiet_completion() {
         let mut text = completion;
@@ -7784,10 +7789,8 @@ fn assess_inner_indexed(
     Ok(status)
 }
 
-/// Whether a failed run leaves nothing to do: a later complete run or a native capture measured
-/// each of its sources, or the source is recorded as known quiet or no longer selected.
+/// Whether a failed run leaves nothing to do, also in its checkpoint.
 pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
-    let run = &status.discovery_runs[index];
     let retained = matches!(
         status.retained_run_blocker,
         Some(
@@ -7797,16 +7800,34 @@ pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
                 | RetainedRun::OwnerMismatch(blocking)
         ) if blocking == index
     );
-    run.status == "failed"
-        && !retained
-        && run.source_ids.iter().all(|id| {
-            let source = status.sources.iter().find(|source| source.source_id == *id);
-            source.is_some_and(|s| {
-                !s.expected || s.is_known_quiet() || s.native_measurement.is_some()
-            }) || status.discovery_runs[index + 1..]
-                .iter()
-                .any(|later| later.status == "complete" && later.source_ids.contains(id))
-        })
+    !retained && status.settled_failures.contains(&index)
+}
+
+/// The failed runs that leave nothing to do. For each source of such a run a later run or import
+/// counted events and asked for at least as much, or the source is recorded as known quiet or no
+/// longer selected.
+fn settled_failures(state: &InventoryState, sources: &[SourceStatus]) -> BTreeSet<usize> {
+    let settled = |index: usize, run: &DiscoveryRun, id: &String| {
+        let mut statuses = sources.iter().filter(|source| source.source_id == *id);
+        let mut later = state.discovery_runs[index + 1..].iter();
+        let mut imports = state.native_runs.iter().filter(|n| index < n.after_relay);
+        statuses.any(|source| !source.expected || source.is_known_quiet())
+            || later.any(|later| {
+                later.status == "complete"
+                    && later.depth() >= run.depth()
+                    && later.with_events().any(|counted| counted == id)
+            })
+            || imports.any(|import| {
+                import.sources.get(id).is_some_and(|counted| {
+                    counted.depth == discovery::DiscoveryDepth::Full || run.depth() == 0
+                })
+            })
+    };
+    let runs = state.discovery_runs.iter().enumerate();
+    runs.filter(|(_, run)| run.status == "failed")
+        .filter(|(index, run)| run.source_ids.iter().all(|id| settled(*index, run, id)))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// The saved search-all censuses, oldest first, and whether any of them qualifies.
@@ -8176,6 +8197,21 @@ impl DiscoveryRun {
         self.source_ids.iter().filter(move |id| {
             !self.quiet_source_ids.contains(id) && (complete || self.events_source_ids.contains(id))
         })
+    }
+
+    /// Whether an accepted answer of this run counted the events of the source, or their absence.
+    fn has_counted(&self, source_id: &str) -> bool {
+        let mut quiet = self.quiet_source_ids.iter();
+        quiet.any(|id| id == source_id) || self.with_events().any(|id| id == source_id)
+    }
+
+    /// How much this run asked for: only a count, the fields that Quick needs, or everything.
+    fn depth(&self) -> u8 {
+        match (self.mode, self.quick_depth) {
+            (DiscoveryMode::Full, _) => 2,
+            (DiscoveryMode::Quick, QuickDepth::SourcesAndFields) => 1,
+            (DiscoveryMode::Quick, QuickDepth::SourcesOnly) => 0,
+        }
     }
 
     pub fn record_field_measurements(

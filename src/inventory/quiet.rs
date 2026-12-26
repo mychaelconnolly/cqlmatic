@@ -103,9 +103,9 @@ impl EventsSeen {
             let from = moment(start)?;
             Some((start, from, moment(&self.end)? - from))
         });
-        // A window that began before the zero can hold events from before it.
+        // Only a window that began after the start of the zero can show that events came back.
         let earlier =
-            window.is_some_and(|(_, from, _)| moment(zero.start).is_some_and(|zero| from < zero));
+            window.is_some_and(|(_, from, _)| moment(zero.start).is_some_and(|zero| from <= zero));
         let finding = if earlier {
             format!(
                 "The latest run counted zero events for this source over {}/{}, but {seen} shows events for it.",
@@ -295,16 +295,16 @@ pub fn native_volumes(
 }
 
 impl InventoryState {
-    /// The latest run for a source, if it counted zero events. That is the inventory's own last
-    /// run, or a native run imported after it. Among those a zero counts only when it is newer than
-    /// all events: its window ends after theirs, and it was answered after them. Events of one type
-    /// also count for a source that selects the whole repository.
+    /// The latest run that counted the events of a source, if it counted zero. That is the
+    /// inventory's own last such run, or a native run imported after it. Among those a zero counts
+    /// only when it is newer than all events: its window ends after theirs, and it was answered
+    /// after them. Events of one type also count for a source that selects the whole repository.
     pub(super) fn latest_zero(&self, source_id: &str) -> Option<Zero<'_>> {
         let relay = self
             .discovery_runs
             .iter()
             .enumerate()
-            .rfind(|(_, run)| run.source_ids.iter().any(|id| id == source_id));
+            .rfind(|(_, run)| run.has_counted(source_id));
         let time = |value: &str| environment::parse_time(value).ok();
         let selectors = &self.source(source_id)?.selectors;
         let counted = self.sources.iter();
