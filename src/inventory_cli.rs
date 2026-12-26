@@ -1537,14 +1537,7 @@ fn status_brief(
     if let Some(index) = runs.iter().enumerate().rev().find_map(|(index, run)| {
         (run.pruned_at.is_none()
             && run.status == "failed"
-            && !runs[index + 1..].iter().any(|later| {
-                later.status == "complete"
-                    && later.source_ids.len() == run.source_ids.len()
-                    && later
-                        .source_ids
-                        .iter()
-                        .all(|id| run.source_ids.contains(id))
-            }))
+            && !inventory::failed_run_is_settled(report, index))
         .then_some(index)
     }) && let Ok(relay) = inspect_selected_run_readonly(state, index)
         && let Some(failure) = relay_failure_cause(&relay)
