@@ -53,13 +53,20 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
-    for table in std::mem::take(&mut checker.unused_tables) {
-        checker.emit(
-            "CQL_TABLE_UNUSED",
-            format!("Table '{table}' is unused. Read it with match(file=...), or remove its defineTable()."),
-            None,
-            false,
-        );
+    if !checker.unused_tables.is_empty()
+        && !checker
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "CQL_UNSUPPORTED_FUNCTION")
+    {
+        for table in std::mem::take(&mut checker.unused_tables) {
+            checker.emit(
+                "CQL_TABLE_UNUSED",
+                format!("Table '{table}' is unused. Read it with match(file=...), or remove its defineTable()."),
+                None,
+                false,
+            );
+        }
     }
     if checker.projection_names.exceeded_budget() {
         checker.unsupported(
