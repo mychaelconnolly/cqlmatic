@@ -2,6 +2,7 @@
 //! field discovery helpers, and status rendering formatters.
 use super::*;
 use crate::language::plan;
+use std::borrow::Cow;
 
 pub const FIELD_COVERAGE_OVERLAP_NOTE: &str = "observed and measured_zero are disjoint subsets of measured; declared can overlap measured, observed, and listed_only; field listing completeness is tracked separately from population measurement coverage.";
 
@@ -18,6 +19,9 @@ pub enum FieldListingStatus {
     /// The retained field listing is partial or capped; omitted field names
     /// are not proven absent.
     Partial,
+    /// The retained field listing covers a shorter window than the source was measured over.
+    /// Fields that occur only outside it are not in it.
+    Sampled,
     /// A complete field listing was retained for the source's discovery window.
     Complete,
 }
@@ -27,6 +31,7 @@ impl FieldListingStatus {
         match self {
             Self::Unknown => "unknown",
             Self::Partial => "partial (capped; omission does not prove absence)",
+            Self::Sampled => "sampled (a shorter window; omission does not prove absence)",
             Self::Complete => "complete",
         }
     }
@@ -113,6 +118,16 @@ impl FieldCoverageCounts {
         counts
     }
 
+    /// These counts without the listed names that need no measurement. One run measures at most
+    /// 4,000 fields of a source, and that many finish it.
+    pub fn open(&self) -> Self {
+        let mut open = self.clone();
+        let needed = discovery::MAX_FIELDS_PER_SOURCE.saturating_sub(self.measured);
+        open.listed_only = self.listed_only.min(needed);
+        open.unmeasured -= self.listed_only - open.listed_only;
+        open
+    }
+
     pub fn add_assign(&mut self, other: &Self) {
         self.total += other.total;
         self.listed_only += other.listed_only;
@@ -137,6 +152,12 @@ impl FieldCoverageCounts {
 pub struct SourceFieldCoverage {
     pub counts: FieldCoverageCounts,
     pub listing: FieldListingStatus,
+    /// The window of a `sampled` listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_window: Option<String>,
+    /// The partial listing has the limit of an earlier release, so a new one can hold more names.
+    #[serde(skip)]
+    short_listing: bool,
     /// Precise residual action for unmeasured fields or a partial listing on this source, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_action: Option<String>,
@@ -149,6 +170,9 @@ pub struct SourceFieldCoverage {
 pub struct InventoryFieldCoverage {
     pub counts: FieldCoverageCounts,
     pub complete_listing_sources: usize,
+    /// Sources whose field listing covers a shorter window than their measurement.
+    #[serde(default)]
+    pub sampled_listing_sources: usize,
     pub partial_listing_sources: usize,
     pub unknown_listing_sources: usize,
     pub sources_with_unmeasured_fields: usize,
@@ -163,6 +187,7 @@ impl Default for InventoryFieldCoverage {
         Self {
             counts: FieldCoverageCounts::default(),
             complete_listing_sources: 0,
+            sampled_listing_sources: 0,
             partial_listing_sources: 0,
             unknown_listing_sources: 0,
             sources_with_unmeasured_fields: 0,
@@ -179,6 +204,7 @@ impl InventoryFieldCoverage {
             coverage.counts.add_assign(&source.field_coverage.counts);
             match source.field_coverage.listing {
                 FieldListingStatus::Complete => coverage.complete_listing_sources += 1,
+                FieldListingStatus::Sampled => coverage.sampled_listing_sources += 1,
                 FieldListingStatus::Partial => coverage.partial_listing_sources += 1,
                 FieldListingStatus::Unknown => coverage.unknown_listing_sources += 1,
             }
@@ -186,7 +212,7 @@ impl InventoryFieldCoverage {
                 coverage.sources_with_unmeasured_fields += 1;
             }
         }
-        coverage.residual_action = global_residual_action(sources, mode);
+        coverage.residual_action = global_residual_action(sources, mode, None);
         coverage
     }
 }
@@ -536,11 +562,79 @@ struct FoldedPackField {
     declared: bool,
     observed: bool,
     measured: bool,
+    measurement: Option<environment::FieldMeasurement>,
     measured_zero: bool,
     listed_only: bool,
     not_reobserved: bool,
     values_saved: bool,
     evidence_dates: Vec<String>,
+}
+
+/// What one finished run measured for one source. The map can hold another measurement of the same
+/// field, which this run says nothing about.
+pub(super) struct RunProof<'a> {
+    /// None for a run whose names are gone: an earlier release pruned it without saving them.
+    fields: Option<&'a BTreeSet<String>>,
+    start: Option<time::OffsetDateTime>,
+    end: time::OffsetDateTime,
+    /// Empty for a run saved by an earlier release: then its window alone decides.
+    answered_at: Cow<'a, BTreeSet<time::OffsetDateTime>>,
+}
+
+impl RunProof<'_> {
+    pub(super) fn covers(&self, field: &FieldStatus) -> bool {
+        field.measurement.is_some_and(|active| {
+            self.start.is_none_or(|start| start <= active.start)
+                && active.end <= self.end
+                && (self.answered_at.is_empty() || self.answered_at.contains(&active.retrieved_at))
+        }) && self
+            .fields
+            .is_none_or(|fields| fields.contains(&field.field))
+    }
+}
+
+pub(super) fn answer_times(saved: &BTreeSet<String>) -> BTreeSet<time::OffsetDateTime> {
+    saved
+        .iter()
+        .filter_map(|text| environment::parse_time(text).ok())
+        .collect()
+}
+
+pub(super) fn run_proofs<'a>(
+    source_id: &str,
+    relays: &[&'a super::DiscoveryRun],
+    receipts: &[(&'a super::NativeRun, &'a super::NativeCoverage)],
+    packs: &'a IndexedPacks,
+) -> Vec<RunProof<'a>> {
+    let time = |text: &str| environment::parse_time(text).ok();
+    let relays = relays.iter().filter_map(|run| {
+        let saved = run.measured_fields.get(source_id);
+        let fields = saved.or_else(|| packs.relay_fields.get(&run.state_path)?.get(source_id));
+        let nameless = run.pruned_at.is_some()
+            && run.lacks_field_names()
+            && !run.quiet_source_ids.iter().any(|id| id == source_id);
+        if fields.is_none() && !nameless {
+            return None;
+        }
+        Some(RunProof {
+            fields,
+            start: time(&run.start),
+            end: time(&run.end)?,
+            answered_at: packs
+                .relay_answers
+                .get(&run.state_path)
+                .map_or_else(Cow::default, Cow::Borrowed),
+        })
+    });
+    let natives = receipts.iter().filter_map(|(_, coverage)| {
+        Some(RunProof {
+            fields: Some(&coverage.fields),
+            start: coverage.start.as_deref().and_then(time),
+            end: time(&coverage.end)?,
+            answered_at: Cow::Owned(answer_times(&coverage.measured_at)),
+        })
+    });
+    relays.chain(natives).collect()
 }
 
 fn is_deployment_source_type(source_type: Option<&str>) -> bool {
@@ -691,6 +785,7 @@ pub(super) fn apply_pack_source_fields(
                         declared,
                         observed,
                         measured,
+                        measurement,
                         measured_zero,
                         listed_only,
                         not_reobserved,
@@ -709,6 +804,7 @@ pub(super) fn apply_pack_source_fields(
                     existing.winner_id = field.id.clone();
                     existing.observed = observed;
                     existing.measured = measured;
+                    existing.measurement = measurement;
                     existing.measured_zero = measured_zero;
                     existing.listed_only = listed_only;
                     existing.not_reobserved = not_reobserved;
@@ -721,6 +817,7 @@ pub(super) fn apply_pack_source_fields(
         if combined.conflicting {
             combined.observed = false;
             combined.measured = false;
+            combined.measurement = None;
             combined.measured_zero = false;
             combined.listed_only = false;
         }
@@ -728,6 +825,7 @@ pub(super) fn apply_pack_source_fields(
         entry.not_reobserved = combined.not_reobserved;
         entry.observed = combined.observed;
         entry.measured = combined.measured;
+        entry.measurement = combined.measurement;
         entry.measured_zero = combined.measured_zero;
         entry.listed_only = combined.listed_only && !combined.measured;
         entry.declared |= combined.declared;
@@ -756,7 +854,7 @@ pub(super) fn apply_pack_source_fields(
     // report Unknown without conflating omitted listings with truncation.
     if sources_only || source_listing == discovery::ListingCoverage::Unknown {
         let superseded = prior_listing.is_some_and(|listing| {
-            listing.complete
+            listing.complete != Some(false)
                 && !any_untimed_partial_field
                 && latest_partial_field_key
                     .is_some_and(|key| (listing.end, listing.retrieved) > key)
@@ -829,19 +927,31 @@ pub(super) fn resolve_field_listing(
 pub(super) fn summarize_source_coverage(
     fields: &[FieldStatus],
     listing: FieldListingStatus,
+    listing_window: Option<String>,
+    short_listing: bool,
     mode: DiscoveryMode,
     has_run_or_receipt: bool,
 ) -> SourceFieldCoverage {
     let counts = FieldCoverageCounts::from_fields(fields);
     let unproven = fields.iter().filter(|f| f.needs_measurement_proof).count();
-    let residual_action =
-        source_residual_action(&counts, unproven, listing, mode, has_run_or_receipt);
+    let short_listing = short_listing && listing == FieldListingStatus::Partial;
+    let residual_action = if short_listing {
+        Some(format!(
+            "{SHORT_LISTING} Run discovery for this source again."
+        ))
+    } else {
+        source_residual_action(&counts.open(), unproven, listing, mode, has_run_or_receipt)
+    };
     SourceFieldCoverage {
         counts,
         listing,
+        listing_window,
+        short_listing,
         residual_action,
     }
 }
+
+const SHORT_LISTING: &str = "The field listing stopped at the 4,000-name limit of an earlier release; a listing now holds up to 20,000 names.";
 
 fn plural(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
     if count == 1 { singular } else { plural }
@@ -859,6 +969,36 @@ fn unmeasured_breakdown(counts: &FieldCoverageCounts) -> String {
         parts.push(format!("{} legacy-other", counts.unmeasured_other));
     }
     parts.join(", ")
+}
+
+/// The fields whose requested values are all that a source still waits for.
+pub fn pending_values(fields: &[FieldStatus]) -> Vec<&str> {
+    if fields
+        .iter()
+        .any(|f| !f.measured && !f.listed_only || f.needs_measurement_proof)
+    {
+        return vec![];
+    }
+    fields
+        .iter()
+        .filter(|f| f.values_requested && f.values != Progress::Done)
+        .map(|f| f.field.as_str())
+        .collect()
+}
+
+pub fn pending_values_step(names: &[&str]) -> String {
+    let mut listed = names
+        .iter()
+        .take(10)
+        .map(|name| crate::language::ast::quote(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 10 {
+        listed.push_str(&format!(" and {} more", names.len() - 10));
+    }
+    format!(
+        "An earlier run asked for values of {listed} and got none. Submit prepare-discovery with these names in value_fields and a window with events, then relay with next-probe."
+    )
 }
 
 fn proof_gap(
@@ -897,7 +1037,7 @@ fn proof_action(
 ) -> String {
     let gap = proof_gap(counts, unproven, partial, per_source);
     format!(
-        "{gap} Import matching native proof or use prepare-native-residual to measure the remaining fields with bounded population_fields."
+        "{gap} Full status marks them with needs_measurement_proof. Import matching native proof, or measure them again. {MEASURE_REMAINING}."
     )
 }
 
@@ -943,9 +1083,12 @@ fn source_residual_action(
 
 struct ExpectedResidualTotals {
     counts: FieldCoverageCounts,
+    /// Listed names that need no measurement.
+    optional_names: usize,
     unmeasured_sources: usize,
     unproven_fields: usize,
     partial_sources: usize,
+    short_listings: usize,
 }
 
 fn expected_residual_totals(
@@ -954,28 +1097,46 @@ fn expected_residual_totals(
 ) -> ExpectedResidualTotals {
     let mut totals = ExpectedResidualTotals {
         counts: FieldCoverageCounts::default(),
+        optional_names: 0,
         unmeasured_sources: 0,
         unproven_fields: 0,
         partial_sources: 0,
+        short_listings: 0,
     };
     for source in sources
         .iter()
         .filter(|s| s.expected && (!open_measurements_only || s.measurements != Progress::Done))
     {
-        totals.counts.add_assign(&source.field_coverage.counts);
+        let counts = &source.field_coverage.counts;
+        let open = counts.open();
+        totals.counts.add_assign(&open);
+        totals.optional_names += counts.unmeasured - open.unmeasured;
         totals.unproven_fields += source
             .fields
             .iter()
             .filter(|f| f.needs_measurement_proof)
             .count();
-        if source.field_coverage.counts.unmeasured > 0 {
+        if open.unmeasured > 0 {
             totals.unmeasured_sources += 1;
         }
         if source.field_coverage.listing == FieldListingStatus::Partial {
             totals.partial_sources += 1;
         }
+        totals.short_listings += usize::from(source.field_coverage.short_listing);
     }
     totals
+}
+
+const MEASURE_REMAINING: &str = "For native discovery, prepare-native-residual builds a request that measures the remaining names of one source, up to 20 names per search and without a new listing. For the relay, select them with population_fields in prepare-discovery";
+
+/// How a paused run goes on. The run at this index is at its time limit.
+fn paused_run_step(out_of_time: Option<usize>) -> String {
+    match out_of_time {
+        Some(index) => format!(
+            "Discovery run_index {index} is paused at its time limit. Submit resume-discovery with run_index={index} and max_seconds, 1 to 3600, to give this run more time, or use prepare-discovery for other sources. Then relay with next-probe."
+        ),
+        None => "Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into(),
+    }
 }
 
 /// Primary measurement step shared by `status`, `summary`, `brief`, and `reconcile`
@@ -984,10 +1145,19 @@ fn expected_residual_totals(
 pub(super) fn global_measurement_step(
     sources: &[SourceStatus],
     open_measurements: usize,
+    values: bool,
+    out_of_time: Option<usize>,
 ) -> String {
     let totals = expected_residual_totals(sources, true);
     let u = totals.counts.unmeasured;
     let p = totals.partial_sources;
+    let s = totals.short_listings;
+    if s > 0 {
+        return format!(
+            "{SHORT_LISTING} Run discovery again for {s} expected {}: native discovery, or prepare-discovery and next-probe over the relay.",
+            plural(s, "source", "sources")
+        );
+    }
     if totals.unproven_fields > 0 {
         return proof_action(&totals.counts, totals.unproven_fields, p, false);
     }
@@ -997,12 +1167,17 @@ pub(super) fn global_measurement_step(
         if p > 0 {
             let lword = plural(p, "listing", "listings");
             format!(
-                "{u} unmeasured {fword} ({breakdown}) and {p} partial field {lword} remain. Measure residual names with bounded population_fields via prepare-discovery and next-probe or native discovery without repeating capped listings."
+                "{u} unmeasured {fword} ({breakdown}) and {p} partial field {lword} remain. Do not repeat the capped {lword}. {MEASURE_REMAINING}."
             )
         } else {
             let sword = plural(totals.unmeasured_sources, "source", "sources");
+            let paused = if out_of_time.is_some() {
+                format!(". {}", paused_run_step(out_of_time))
+            } else {
+                ", or continue a paused run with resume-discovery.".into()
+            };
             format!(
-                "{u} unmeasured {fword} ({breakdown}) across {} expected {sword}. Measure residual names with bounded population_fields via prepare-discovery and next-probe or native discovery, or resume-discovery.",
+                "{u} unmeasured {fword} ({breakdown}) across {} expected {sword}. {MEASURE_REMAINING}{paused}",
                 totals.unmeasured_sources
             )
         }
@@ -1010,15 +1185,31 @@ pub(super) fn global_measurement_step(
         let sword = plural(p, "source", "sources");
         let verb = plural(p, "retains", "retain");
         format!(
-            "Bounded measurements on known fields are complete; {p} expected {sword} {verb} a partial field listing. Do not repeat capped listings; use explicit population_fields for out-of-sample names if needed."
+            "Bounded measurements on known fields are complete; {p} expected {sword} {verb} a partial field listing, so full_map_complete stays false. Do not repeat capped listings; use explicit population_fields for out-of-sample names if needed."
         )
     } else if p > 0 {
         let verb = plural(p, "retains", "retain");
         format!(
-            "Expected sources need measurements ({p} also {verb} a partial field listing). Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe."
+            "Expected sources need measurements ({p} also {verb} a partial field listing). {}",
+            paused_run_step(out_of_time)
         )
     } else {
-        "Expected sources need measurements. Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into()
+        let open: Vec<_> = sources
+            .iter()
+            .filter(|s| s.expected && s.measurements != Progress::Done)
+            .map(|s| pending_values(&s.fields).len())
+            .collect();
+        if values && !open.is_empty() && open.iter().all(|&names| names > 0) {
+            let count: usize = open.iter().sum();
+            return format!(
+                "An earlier run asked for values of {count} {} and got none. Submit prepare-discovery with their names in value_fields and a window with events, then relay with next-probe. The next_actions of each source name them.",
+                plural(count, "field", "fields")
+            );
+        }
+        format!(
+            "Expected sources need measurements. {}",
+            paused_run_step(out_of_time)
+        )
     }
 }
 
@@ -1033,33 +1224,47 @@ pub(super) fn residual_coverage_note(sources: &[SourceStatus]) -> Option<String>
     if totals.unproven_fields > 0 {
         return Some(proof_gap(&totals.counts, totals.unproven_fields, p, false));
     }
-    if u == 0 && p == 0 {
-        return None;
-    }
+    let mut notes = Vec::new();
     if u > 0 && p > 0 {
-        Some(format!(
+        notes.push(format!(
             "Residual coverage gap: {u} unmeasured {} ({}) and {p} partial field {} remain across expected sources; omitted names are not proven absent.",
             plural(u, "field", "fields"),
             unmeasured_breakdown(&totals.counts),
             plural(p, "listing", "listings")
-        ))
+        ));
     } else if u > 0 {
-        Some(format!(
+        notes.push(format!(
             "Residual coverage gap: {u} unmeasured {} ({}) {} across expected sources; measure residual names with bounded population_fields for full population coverage.",
             plural(u, "field", "fields"),
             unmeasured_breakdown(&totals.counts),
             plural(u, "remains", "remain")
-        ))
-    } else {
-        Some(format!(
+        ));
+    } else if p > 0 {
+        notes.push(format!(
             "Residual coverage gap: {p} expected {} {} a partial field listing; omitted field names are not proven absent.",
             plural(p, "source", "sources"),
             plural(p, "retains", "retain")
-        ))
+        ));
     }
+    if totals.short_listings > 0 {
+        notes.push(SHORT_LISTING.into());
+    }
+    let n = totals.optional_names;
+    if n > 0 {
+        notes.push(format!(
+            "{n} {}listed {} no measurement, because an ordinary check accepts a listed name. Measure one with bounded population_fields only when a query needs its population rate or --require-observed.",
+            if u > 0 { "more " } else { "" },
+            plural(n, "name needs", "names need")
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
-fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Option<String> {
+pub(super) fn global_residual_action(
+    sources: &[SourceStatus],
+    mode: DiscoveryMode,
+    out_of_time: Option<usize>,
+) -> Option<String> {
     let open_measurements = sources
         .iter()
         .filter(|s| s.expected && s.measurements != Progress::Done)
@@ -1070,7 +1275,12 @@ fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Opti
             || totals.unproven_fields > 0
             || totals.partial_sources > 0)
     {
-        Some(global_measurement_step(sources, open_measurements))
+        Some(global_measurement_step(
+            sources,
+            open_measurements,
+            true,
+            out_of_time,
+        ))
     } else if mode == DiscoveryMode::Quick || open_measurements == 0 {
         residual_coverage_note(sources)
     } else {
@@ -1138,6 +1348,7 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
         format_other_unmeasured(c),
     )];
     let source_total = coverage.complete_listing_sources
+        + coverage.sampled_listing_sources
         + coverage.partial_listing_sources
         + coverage.unknown_listing_sources;
     if source_total > 0 {
@@ -1146,8 +1357,12 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
         } else {
             ""
         };
+        let sampled = match coverage.sampled_listing_sources {
+            0 => String::new(),
+            n => format!(", sampled {n} (a shorter window than the measurement)"),
+        };
         lines.push(format!(
-            "Field listings: complete {}, partial {}, unknown {}{partial_note}",
+            "Field listings: complete {}{sampled}, partial {}, unknown {}{partial_note}",
             coverage.complete_listing_sources,
             coverage.partial_listing_sources,
             coverage.unknown_listing_sources,
@@ -1162,8 +1377,12 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
 /// Renders one source's field coverage and listing summary from `SourceFieldCoverage`.
 pub fn render_source_field_coverage(coverage: &SourceFieldCoverage) -> String {
     let c = &coverage.counts;
+    let window = match &coverage.listing_window {
+        Some(window) => format!(" {window}"),
+        None => String::new(),
+    };
     format!(
-        "fields total {}, listed-only {}, measured {} (observed {}, measured zero {}), declared {}{}, unmeasured {}{}; listing {}",
+        "fields total {}, listed-only {}, measured {} (observed {}, measured zero {}), declared {}{}, unmeasured {}{}; listing {}{window}",
         c.total,
         c.listed_only,
         c.measured,
@@ -1375,6 +1594,19 @@ impl InventoryState {
                     .collect();
                 names.sort();
                 names.dedup();
+                // The source finishes before all of its listed names are measured, so take the
+                // other fields first and then the most useful names.
+                if names.len() > discovery::MAX_FIELDS_PER_SOURCE {
+                    let listed: BTreeSet<&str> = source
+                        .fields
+                        .iter()
+                        .filter(|field| field.listed_only)
+                        .map(|field| field.field.as_str())
+                        .collect();
+                    names.sort_by_key(|name| {
+                        (listed.contains(name.as_str()), discovery::wide_order(name))
+                    });
+                }
                 (!names.is_empty())
                     .then(|| (source.source_id.clone(), source.selectors.clone(), names))
             })
