@@ -735,7 +735,7 @@ fn escape_unprintable(text: &str) -> String {
         if printable {
             out.push(c);
         } else {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            out.push_str(&format!("\\u{:04X}", c as u32));
         }
     }
     out
