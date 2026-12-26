@@ -23,10 +23,13 @@ impl Terminal {
         Self(root)
     }
     fn run(&self, input: &str) -> (i32, String) {
+        self.run_with(&[], input)
+    }
+    fn run_with(&self, flags: &[&str], input: &str) -> (i32, String) {
         let script = r#"
 import os, pty, select, subprocess, sys, time
 master, slave = pty.openpty()
-proc = subprocess.Popen([sys.argv[1], 'env', 'inventory', '--state', sys.argv[2]], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+proc = subprocess.Popen([sys.argv[1], 'env', 'inventory', '--state', sys.argv[2], *sys.argv[4:]], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 buf = b''
 os.write(master, sys.argv[3].encode())
@@ -50,6 +53,7 @@ sys.exit(rc)
             .arg(env!("CARGO_BIN_EXE_cqlmatic"))
             .arg(self.0.join("state.json"))
             .arg(input)
+            .args(flags)
             .output()
             .unwrap();
         (
@@ -208,6 +212,28 @@ else:
     // A different API-client fingerprint rejects the synthetic key before any network call.
     terminal.action(json!({"kind":"confirm-target","environment":{"cloud":"us1","tenant":format!("api-client:{}", "0".repeat(64)),"view":"search-all"},"scope":"selected-sources","context":"Synthetic target","expected_sources":[{"repo":"alpha","type":"logs"}]}));
     run();
+}
+
+#[test]
+fn key_setup_uses_the_inventory_chosen_in_place_of_the_named_one() {
+    let terminal = Terminal::new();
+    terminal.confirm();
+    let (state, chosen) = (
+        terminal.0.join("state.json"),
+        terminal.0.join("chosen.json"),
+    );
+    fs::rename(&state, &chosen).unwrap();
+    fs::write(
+        terminal.0.join("state.json.replaced-by"),
+        json!({"format":"cqlmatic-default-inventory","schema_version":1,
+            "replaces":state,"state":chosen})
+        .to_string(),
+    )
+    .unwrap();
+    // Only the chosen inventory has a target, so only that one can read parsers.
+    let (code, text) = terminal.run_with(&["--setup-key"], "2\nno\n");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Read now?"), "{text}");
 }
 
 #[test]

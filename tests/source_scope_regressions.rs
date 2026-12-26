@@ -2,6 +2,7 @@ use cqlmatic::{
     app,
     contracts::*,
     environment::{Pack, PackData},
+    inventory::{QueryObservation, QueryResultAssertion},
 };
 use serde_json::{Value, json};
 
@@ -278,6 +279,343 @@ fn source_or_negation_globs_and_conflicts_remain_unresolved() {
     }
 }
 
+/// Ways of filtering on the event name.
+const EVENT_FILTERS: [&str; 24] = [
+    "#event_simpleName=EventA",
+    "#event_simpleName=*",
+    "#event_simpleName!=EventA",
+    "NOT #event_simpleName=EventA",
+    "NOT (#event_simpleName=EventA OR #event_simpleName=EventB)",
+    "!(#event_simpleName=EventA)",
+    "#event_simpleName=Event*",
+    "#event_simpleName=/^EventA/",
+    "#event_simpleName!=/^EventA/",
+    "(#event_simpleName=EventA OR #event_simpleName=EventB)",
+    "(#event_simpleName=EventA OR #event_simpleName=/^EventB/)",
+    "(#event_simpleName=EventA OR aid=x)",
+    "((#event_simpleName=EventA aid=x) OR (#event_simpleName=EventB aid=y))",
+    "| in(#event_simpleName, values=[EventA,EventB])",
+    "| !in(#event_simpleName, values=[EventA])",
+    r#"| wildcard(field=#event_simpleName, pattern="Event*")"#,
+    r#"| regex("^Event", field=#event_simpleName)"#,
+    r#"| text:contains(string=#event_simpleName, substring="Event")"#,
+    r#"| test(#event_simpleName != "EventA")"#,
+    "#event_simpleName like Event",
+    "| case { #event_simpleName=EventA; #event_simpleName=EventB }",
+    "| case { #event_simpleName=EventA | marker:=1; * | marker:=2 }",
+    "| #event_simpleName match { EventA => marker:=1; EventB => marker:=2 }",
+    "#event_simpleName=EventA | #event_simpleName=EventB",
+];
+
+fn check_ordinary(query: &str, pack: &Pack, saved: &[QueryObservation]) -> Analysis {
+    let result = app::check_with_evidence(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        Some(pack),
+        Some(app::GroundingEvidence {
+            query_observations: saved,
+            ..pack_evidence(pack, None)
+        }),
+    );
+    assert_eq!(result.validation.status, Acceptance::Accepted, "{query}");
+    result
+}
+
+fn reports_unmapped(result: &Analysis, field: &str) -> bool {
+    result
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "CQL_UNMAPPED_FIELD" && d.message.contains(field))
+}
+
+#[test]
+fn an_event_filter_never_hides_a_field_the_map_lacks() {
+    let mut data = data();
+    data.sources[0]["selectors"]["type"] = json!("example_type");
+    let pack = pack(data);
+    for scope in [
+        "*",
+        "#repo=scope_example",
+        "#repo=scope_example #type=example_type",
+        "#type=example_type",
+    ] {
+        for filter in EVENT_FILTERS {
+            let query = format!("{scope} {filter} | misspelled=* | count()");
+            let result = check_ordinary(&query, &pack, &[]);
+            assert!(
+                reports_unmapped(&result, "misspelled"),
+                "{query}: {:?}",
+                result.grounding
+            );
+        }
+    }
+}
+
+#[test]
+fn an_event_filter_never_discards_a_field_saved_for_the_repository() {
+    let pack = pack(data());
+    let saved = saved_result("#event_simpleName=EventA extra=*", "extra");
+    for filter in EVENT_FILTERS {
+        let query = format!("#repo={REPO} {filter} | extra=* | count()");
+        let result = check_ordinary(&query, &pack, std::slice::from_ref(&saved));
+        assert!(
+            !reports_unmapped(&result, "extra"),
+            "{query}: {:?}",
+            result.grounding
+        );
+    }
+}
+
+#[test]
+fn only_groups_that_name_a_source_can_leave_it_unresolved() {
+    let pack = pack(data());
+    for (filter, resolved) in [
+        ("(#type=KindA OR #event_simpleName=EventB)", true),
+        (
+            "((#type=KindA #event_simpleName=EventA) OR (#type=KindB #event_simpleName=EventB))",
+            true,
+        ),
+        ("#type!=KindA", false),
+        ("#type!=KindA #event_simpleName!=EventA", false),
+        ("(#type=KindA OR #event_simpleName!=EventB)", true),
+        (
+            "((#type=KindA #event_simpleName!=EventA) OR (#type=KindB #event_simpleName!=EventA))",
+            true,
+        ),
+        ("(#type!=KindA OR #event_simpleName=EventB)", false),
+        ("(#repo=scope_example OR #event_simpleName=EventB)", false),
+    ] {
+        let query = format!("#repo={REPO} {filter} | misspelled=* | count()");
+        let result = check_ordinary(&query, &pack, &[]);
+        assert_eq!(
+            reports_unmapped(&result, "misspelled"),
+            resolved,
+            "{query}: {:?}",
+            result.grounding
+        );
+    }
+}
+
+/// An `or` that repeats its source in every branch, and the same query with the source in front.
+const REPEATED_SOURCES: [[&str; 2]; 12] = [
+    [
+        "((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB))",
+        "#repo=scope_example (E=EventA or E=EventB)",
+    ],
+    [
+        "((E=EventA #repo=scope_example) or (aid=x #repo=scope_example))",
+        "#repo=scope_example (E=EventA or aid=x)",
+    ],
+    [
+        "((#repo=scope_example #type=KindA E=EventA) or (#repo=scope_example #type=KindA E=EventB))",
+        "#repo=scope_example #type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example #type=KindA) or (#repo=scope_example #type=KindB E=EventB))",
+        "#repo=scope_example (#type=KindA or (#type=KindB E=EventB))",
+    ],
+    [
+        "((#type=KindA E=EventA) or (#type=KindA E=EventB))",
+        "#type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example (E=EventA or E=EventB)) or (#repo=scope_example aid=x))",
+        "#repo=scope_example ((E=EventA or E=EventB) or aid=x)",
+    ],
+    [
+        "(((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB)) or (#repo=scope_example aid=x))",
+        "#repo=scope_example (E=EventA or E=EventB or aid=x)",
+    ],
+    [
+        "(#repo=scope_example or (#repo=scope_example E=EventA))",
+        "#repo=scope_example (* or E=EventA)",
+    ],
+    [
+        "#type=KindA | ((#repo=scope_example E=EventA) or (#repo=scope_example E=EventB))",
+        "#type=KindA | #repo=scope_example (E=EventA or E=EventB)",
+    ],
+    [
+        "#repo=scope_example | ((#type=KindA E=EventA) or (#type=KindA E=EventB))",
+        "#repo=scope_example | #type=KindA (E=EventA or E=EventB)",
+    ],
+    [
+        "((#repo=scope_example E!=EventA) or (#repo=scope_example E=EventA))",
+        "#repo=scope_example (E!=EventA or E=EventA)",
+    ],
+    [
+        "((#repo=elsewhere E=EventA) or (#repo=elsewhere E=EventB))",
+        "#repo=elsewhere (E=EventA or E=EventB)",
+    ],
+];
+
+#[test]
+fn a_source_that_every_branch_repeats_counts_as_written_once() {
+    let mut data = data();
+    let mut other = data.sources[0].clone();
+    data.sources[0]["selectors"]["type"] = json!("KindA");
+    other["id"] = json!("env:source:KindB");
+    other["selectors"]["type"] = json!("KindB");
+    data.sources.push(other);
+    data.fields.push(observation("env:source:KindB", "onlyB"));
+    let pack = pack(data);
+    let saved = saved_result("#event_simpleName=EventA saved=*", "saved");
+    for forms in REPEATED_SOURCES {
+        for read in ["misspelled", "aid", "onlyB", "saved"] {
+            for require_observed in [false, true] {
+                let [repeated, once] = forms.map(|filter| {
+                    let filter = filter.replace("E=", "#event_simpleName=");
+                    let filter = filter.replace("E!=", "#event_simpleName!=");
+                    let result = app::check_with_evidence(
+                        CheckRequest {
+                            schema_version: 1,
+                            id: None,
+                            query: format!("{filter} | {read}=* | count()"),
+                            context: Context {
+                                require_observed,
+                                ..Context::default()
+                            },
+                        },
+                        Some(&pack),
+                        Some(app::GroundingEvidence {
+                            query_observations: std::slice::from_ref(&saved),
+                            ..pack_evidence(&pack, None)
+                        }),
+                    );
+                    let findings = result.diagnostics.into_iter();
+                    let findings: Vec<_> = findings.map(|d| [d.code, d.message]).collect();
+                    // Some of the first forms also read the event.
+                    let mut basis = result.grounding.basis;
+                    basis.retain(|key, _| key.ends_with(&format!(":{read}")));
+                    (result.outcome, findings, basis)
+                });
+                assert_eq!(repeated, once, "{} reads {read}", forms[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_or_is_compared_with_the_map_when_every_branch_names_the_same_repository() {
+    let pack = pack(data());
+    for (branches, compared) in [
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=scope_example aid=x)",
+            true,
+        ),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=elsewhere aid=x)",
+            false,
+        ),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo=scope_example aid=x) or aid=y",
+            false,
+        ),
+        ("(#repo=scope_example EVENT_A) or aid=x", false),
+        ("aid=x or (aid=x #repo=scope_example)", false),
+        (
+            "(#repo=scope_example EVENT_A) or (#repo!=scope_example aid=x)",
+            false,
+        ),
+    ] {
+        let branches = branches.replace("EVENT_", "#event_simpleName=Event");
+        let result = check_ordinary(&format!("({branches}) | misspelled=*"), &pack, &[]);
+        assert_eq!(
+            reports_unmapped(&result, "misspelled"),
+            compared,
+            "{branches}: {:?}",
+            result.grounding
+        );
+    }
+    let repeated = "((#repo=scope_example EVENT_A) or (#repo=scope_example EVENT_C))";
+    for filter in [
+        repeated,
+        &format!("case {{ {repeated}; #repo=scope_example (EVENT_A or EVENT_C) }}"),
+    ] {
+        let filter = filter.replace("EVENT_", "#event_simpleName=Event");
+        for (event, admitted) in [("EventA", true), ("EventB", false)] {
+            let saved = saved_result(&format!("#event_simpleName={event} host=*"), "host");
+            let query = format!("{filter} | host=* | count()");
+            assert_strict(&query, &pack, &saved, admitted);
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_event_still_limits_strict_checks_and_captures() {
+    let mut data = data();
+    data.sources[0]["relationship"] = json!({"record_kinds": [{
+        "field": "#type", "values": ["KindA", "KindB"], "truncated": false
+    }]});
+    let pack = pack(data);
+    let query = "#repo=scope_example #event_simpleName!=EventA | aid=* | count()";
+    assert!(
+        check_ordinary(query, &pack, &[])
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_RECORD_KIND_NOTICE")
+    );
+    assert_unresolved(query, &pack);
+    let pipeline = cqlmatic::language::parser::parse(query).unwrap();
+    assert!(
+        app::query_input_fields(&pipeline, query, None)
+            .iter()
+            .any(|field| field.field == "aid" && field.uncertain_source)
+    );
+    assert!(app::unverified_leads(query).unwrap().is_empty());
+    assert!(app::inventory_hints(query).unwrap().is_empty());
+    assert_eq!(
+        app::uncredited_observation_fields(query, &[]).unwrap(),
+        ["#event_simpleName", "aid"]
+    );
+}
+
+#[test]
+fn a_filter_on_the_event_leaves_only_the_other_kinds_to_report() {
+    let mut data = data();
+    data.sources[0]["relationship"] = json!({"record_kinds": [
+        {"field": "#type", "values": ["KindA", "KindB"], "truncated": false},
+        {"field": "#event_simpleName", "values": ["EventA", "EventB"], "truncated": false},
+    ]});
+    let pack = pack(data);
+    for (filter, names_the_event) in [
+        ("", true),
+        ("#event_simpleName!=EventA", false),
+        ("NOT #event_simpleName=EventA", false),
+        ("#event_simpleName=Event*", false),
+        ("#event_simpleName=/^EventB/", false),
+    ] {
+        // A filter on a kind settles it, also behind filters that change no field.
+        for before in ["", r#"test(aid != "x") |"#, r#""login" |"#] {
+            let query = format!("#repo={REPO} {filter} | {before} #type=KindA | count()");
+            assert!(
+                !check_ordinary(&query, &pack, &[])
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("(#type: ")),
+                "{query}"
+            );
+        }
+        let query = format!("#repo={REPO} {filter} | aid=* | count()");
+        let kinds: Vec<_> = check_ordinary(&query, &pack, &[])
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_RECORD_KIND_NOTICE")
+            .map(|d| d.message)
+            .collect();
+        let named = |field| kinds.iter().any(|message| message.contains(field));
+        assert!(named("(#type: "), "{query}: {kinds:?}");
+        assert_eq!(
+            named("(#event_simpleName: "),
+            names_the_event,
+            "{query}: {kinds:?}"
+        );
+    }
+}
+
 #[test]
 fn alternatives_cannot_promote_a_single_source_specific_observation() {
     for (selector, field) in [
@@ -300,10 +638,12 @@ fn alternatives_cannot_promote_a_single_source_specific_observation() {
                 Outcome::NeedsContext,
                 "{selector}: {result:?}"
             );
-            assert_eq!(
-                result.grounding.basis["scope_example:*:aid"],
-                "query-supplied; not measured in selected pack"
-            );
+            let basis = &result.grounding.basis["scope_example:*:aid"];
+            if selector == "type" && filter.contains("OR") {
+                assert!(basis.contains("source-specific observation"), "{basis}");
+            } else {
+                assert_eq!(basis, "query-supplied; not measured in selected pack");
+            }
         }
     }
 }
@@ -1255,19 +1595,35 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         assert_ready(&result);
         assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
     }
+    // A question mark in a comment is no parameter.
+    let commented_equality = defaulted_equality.replace("?{name=File}", "File /* or Process? */");
+    for result in check_both(&commented_equality, &pack) {
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+    }
     let membership = r#"in(#event_simpleName,values=["File"])"#;
-    for boundary in [
-        r##"select([item,"#event_simpleName"])"##,
-        "x:=1",
-        r#"aid=/(?<capture>.*)/"#,
-        "case { aid=*; * }",
+    for (boundary, admits) in [
+        (r##"select([item,"#event_simpleName"])"##, false),
+        ("x:=1", false),
+        (r#"aid=/(?<capture>.*)/"#, false),
+        ("case { aid=*; * }", true),
     ] {
         for result in check_both(
             &format!("#repo=scope_example | item=* | {boundary} | {membership}"),
             &pack,
         ) {
-            assert_ready(&result);
-            assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+            assert_eq!(
+                result.outcome,
+                if admits {
+                    Outcome::Ready
+                } else {
+                    Outcome::NeedsContext
+                },
+                "{result:?}"
+            );
+            assert_eq!(
+                result.grounding.basis["scope_example:*:item"] == OBSERVED,
+                admits
+            );
         }
     }
     for result in check_both(
@@ -1299,6 +1655,46 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         &pack,
     );
     assert_eq!(unbound.outcome, Outcome::Unsupported, "{unbound:?}");
+}
+
+#[test]
+fn strict_membership_can_follow_steps_that_preserve_the_source_tag() {
+    let mut data = data();
+    data.sources[0]["selectors"]["type"] = json!("example-parser");
+    let pack = pack(data);
+    for (selector, admitted) in [
+        (r#"in(#repo, values=["scope_example"])"#, true),
+        (r#"in(#repo, values=["other_repo"])"#, false),
+        (r#"!in(#repo, values=["scope_example"])"#, false),
+        (r#"in(#type, values=["other-parser"])"#, false),
+    ] {
+        for prefix in ["x := 1", "head(10) | x := 1", "select([#repo,#type,aid])"] {
+            let query = format!("{prefix} | {selector} | aid=*");
+            let result = check(&query, &pack);
+            assert_eq!(
+                result.outcome,
+                if admitted {
+                    Outcome::Ready
+                } else {
+                    Outcome::NeedsContext
+                },
+                "{query}: {:?}",
+                result.grounding
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_membership_cannot_filter_earlier_reads_after_removing_the_tag() {
+    let pack = pack(data());
+    let query = r#"aid=* | select(aid) | in(#repo, values=["other_repo"])"#;
+    let result = check(query, &pack);
+    assert_eq!(
+        result.grounding.basis.get("*:*:aid").map(String::as_str),
+        Some(OBSERVED),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -1391,7 +1787,6 @@ fn membership_checks_its_own_tag_and_ascii_case_folding() {
 
 #[test]
 fn membership_selects_only_saved_rows_from_an_admitted_event_family() {
-    use cqlmatic::inventory::{QueryObservation, QueryResultAssertion};
     let pack = pack(data());
     for (filter, bound) in [("#event_simpleName=Process", true), ("item=*", false)] {
         let saved = QueryObservation::from_result(
@@ -1463,4 +1858,369 @@ fn membership_selects_only_saved_rows_from_an_admitted_event_family() {
             }
         }
     }
+}
+
+/// A saved result with one populated field, from a query on `REPO` with these filters.
+fn saved_result(filters: &str, field: &str) -> QueryObservation {
+    QueryObservation::from_result(
+        format!("#repo={REPO} {filters}").as_bytes(),
+        json!({"result": [{field: "x"}]}).to_string().as_bytes(),
+        pack(data()).environment,
+        Scope {
+            repo: Some(REPO.into()),
+            ..Scope::default()
+        },
+        "2026-01-01T00:00:00Z".into(),
+        "2026-01-02T00:00:00Z".into(),
+        "2026-01-03T00:00:00Z".into(),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+        std::env::temp_dir()
+            .join("saved-result.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn strict_checks_admit_only_saved_rows_that_could_pass_the_event_filter() {
+    let pack = pack(data());
+    let [none, a, b] = ["", "#event_simpleName=EventA", "#event_simpleName=EventB"]
+        .map(|event| saved_result(&format!("{event} host=*"), "host"));
+    // The filters, then whether they let through rows saved without an event name, for EventA and for EventB.
+    for (filters, admits) in [
+        ("", [true, true, true]),
+        ("#event_simpleName=*", [true, true, true]),
+        ("(#event_simpleName=EventB OR host=x)", [true, true, true]),
+        ("#event_simpleName=EventB", [false, false, true]),
+        (
+            "(#event_simpleName=EventB OR #event_simpleName=EventC)",
+            [false, false, true],
+        ),
+        (
+            "((#event_simpleName=EventB host=x) OR (#event_simpleName=EventC host=y))",
+            [false, false, true],
+        ),
+        (
+            "| #event_simpleName=EventB OR #event_simpleName=EventC",
+            [false, false, true],
+        ),
+        (
+            "(#event_simpleName=EventA OR (#event_simpleName=EventB OR #event_simpleName=EventC))",
+            [false, true, true],
+        ),
+        (
+            "((#event_simpleName=EventA #event_simpleName=EventB) OR #event_simpleName=EventB)",
+            [false, false, true],
+        ),
+        (
+            "(#event_simpleName=EventA OR #event_simpleName=EventB) #event_simpleName=EventB",
+            [false, false, true],
+        ),
+        (
+            "| !in(#event_simpleName, values=[EventA])",
+            [false, false, true],
+        ),
+        (
+            "| !in(#event_simpleName, values=[eventa], ignoreCase=true)",
+            [false, false, true],
+        ),
+        (
+            "| NOT in(#event_simpleName, values=[EventA])",
+            [false, false, true],
+        ),
+        (
+            "| in(#event_simpleName, values=[EventB] /* only this one? */)",
+            [false, false, true],
+        ),
+        (
+            "| !in(#event_simpleName, values=[EventC])",
+            [false, true, true],
+        ),
+        // A negation inside an `or` proves no name.
+        (
+            "(#event_simpleName!=EventA OR #event_simpleName=EventC)",
+            [false, false, false],
+        ),
+        (
+            "((NOT #event_simpleName=EventA) OR #event_simpleName=EventC)",
+            [false, false, false],
+        ),
+        // A function on another field changes nothing. One on the event proves no name.
+        (r#"| wildcard(field=host, pattern="*")"#, [true, true, true]),
+        (
+            r#"| wildcard(field=host, pattern="*") | #event_simpleName=EventB"#,
+            [false, false, true],
+        ),
+        (
+            r#"| wildcard(field=#event_simpleName, pattern="EventB*")"#,
+            [false, false, false],
+        ),
+        (
+            r#"| !wildcard(field=#event_simpleName, pattern="EventB*")"#,
+            [false, false, false],
+        ),
+        (
+            r#"| regex("^EventB", field=#event_simpleName)"#,
+            [false, false, false],
+        ),
+        (
+            r#"| regex("^(?<kind>Event)B", field=#event_simpleName)"#,
+            [false, false, false],
+        ),
+        (
+            r#"| text:contains(string=#event_simpleName, substring="B")"#,
+            [false, false, false],
+        ),
+        (
+            r#"| test(#event_simpleName == "EventB")"#,
+            [false, false, false],
+        ),
+        (
+            r##"| test(getField("#event_simpleName") == "EventB")"##,
+            [false, false, false],
+        ),
+        // An event named inside another query, or as text, filters no rows here.
+        (
+            "| join(query={#repo=scope_example #event_simpleName=EventB}, field=aid)",
+            [true, true, true],
+        ),
+        (
+            "| selfJoinFilter(field=aid, where=[{#event_simpleName=EventA}, {#event_simpleName=EventB}])",
+            [true, true, true],
+        ),
+        (
+            r##"| test(host != "#event_simpleName")"##,
+            [true, true, true],
+        ),
+        // Filters that write no field do not end a block of filters.
+        (
+            r#"| cidr(host, subnet="10.0.0.0/8") | !in(#event_simpleName, values=[EventA])"#,
+            [false, false, true],
+        ),
+        (
+            r#"| test(host != "x") | !in(#event_simpleName, values=[EventA])"#,
+            [false, false, true],
+        ),
+        (
+            r#"| !test(host == "x") | !in(#event_simpleName, values=[EventA])"#,
+            [false, false, true],
+        ),
+        (
+            r#"| regex("colou?r", field=host) | #event_simpleName=EventB"#,
+            [false, false, true],
+        ),
+        (
+            r#"| cidr(host, subnet="10.0.0.0/8") | #event_simpleName=EventB | head(?{limit=5})"#,
+            [false, false, true],
+        ),
+        ("| false", [false, false, false]),
+    ] {
+        for (saved, admitted) in [&none, &a, &b].into_iter().zip(admits) {
+            for query in [
+                format!("#repo={REPO} {filters} | host=* | count()"),
+                format!("#repo={REPO} {filters} | groupBy(host, limit=max)"),
+                format!("#repo={REPO} host=* {filters} | count()"),
+            ] {
+                assert_strict(&query, &pack, saved, admitted);
+            }
+        }
+    }
+}
+
+fn assert_strict(query: &str, pack: &Pack, saved: &QueryObservation, admitted: bool) -> Analysis {
+    let result = app::check_with_evidence(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: context(),
+        },
+        Some(pack),
+        Some(app::GroundingEvidence {
+            query_observations: std::slice::from_ref(saved),
+            ..pack_evidence(pack, None)
+        }),
+    );
+    assert_eq!(
+        result.outcome,
+        if admitted {
+            Outcome::Ready
+        } else {
+            Outcome::NeedsContext
+        },
+        "{query}, saved for {:?}: {:?}",
+        saved.event_family,
+        result.grounding
+    );
+    result
+}
+
+#[test]
+fn a_filter_shared_by_every_arm_still_limits_saved_rows() {
+    let pack = pack(data());
+    let [a, b] = ["A", "B"]
+        .map(|name| saved_result(&format!("#event_simpleName=Event{name} host=*"), "host"));
+    let shared = "in(#event_simpleName, values=[EventB,EventC])";
+    for (arms, admits) in [
+        (format!("aid=x | {shared}; {shared}"), [false, true]),
+        (
+            format!(r#"aid=x | {shared}; {shared} | regex("^EventB", field=#event_simpleName)"#),
+            [false, true],
+        ),
+        (format!("aid=x | {shared}; *"), [true, true]),
+    ] {
+        let query = format!("#repo={REPO} | case {{ {arms} }} | host=*");
+        for (saved, admitted) in [&a, &b].into_iter().zip(admits) {
+            assert_strict(&query, &pack, saved, admitted);
+        }
+    }
+}
+
+#[test]
+fn a_case_or_match_lets_through_the_events_of_its_arms() {
+    let pack = pack(data());
+    let saved = ["A", "B", "C"]
+        .map(|name| saved_result(&format!("#event_simpleName=Event{name} host=*"), "host"));
+    // For each step, whether a row of EventA, EventB and EventC can pass it.
+    for (step, admits) in [
+        (
+            "case { in(EVENT, values=[EventA]); in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "case { (EVENT=EventA or EVENT=EventB); (EVENT=EventB or EVENT=EventA) }",
+            [true, true, false],
+        ),
+        (
+            "case { aid=x | (EVENT=EventA or EVENT=EventB); in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "case { !in(EVENT, values=[EventA]); !in(EVENT, values=[EventA,EventB]) }",
+            [false, true, true],
+        ),
+        (
+            "case { case { in(EVENT, values=[EventA]); aid=x }; in(EVENT, values=[EventB]) }",
+            [true, true, true],
+        ),
+        (
+            "case { case { in(EVENT, values=[EventA]) }; in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        (
+            "aid match { x => in(EVENT, values=[EventA]); * => in(EVENT, values=[EventB]) }",
+            [true, true, false],
+        ),
+        ("case { in(EVENT, values=[EventA]); * }", [true, true, true]),
+        (
+            "aid match { x => in(EVENT, values=[EventA]); * => * }",
+            [true, true, true],
+        ),
+        (
+            "case { in(EVENT, values=[EventA]); * | false }",
+            [true, false, false],
+        ),
+        // The assignment preserves the event tag, so the later filter still applies.
+        (
+            r#"case { in(EVENT, values=[EventA]); kind := "b" | in(EVENT, values=[EventB]) }"#,
+            [true, true, false],
+        ),
+    ] {
+        let step = step.replace("EVENT", "#event_simpleName");
+        for (saved, admitted) in saved.iter().zip(admits) {
+            for query in [
+                format!("#repo={REPO} | {step} | host=* | count()"),
+                format!("#repo={REPO} host=* | {step} | count()"),
+            ] {
+                assert_strict(&query, &pack, saved, admitted);
+            }
+        }
+    }
+    // Arms that compare the event in different ways leave a later read unresolved, not an earlier one.
+    for step in [
+        "case { #event_simpleName=EventA; #event_simpleName=EventB }",
+        "case { #event_simpleName=EventA; #event_simpleName=EventB } | head(?{limit=5})",
+        "#event_simpleName match { EventA => *; EventB => * }",
+        "#event_simpleName match { EventA => *; EventB => *; * => false }",
+    ] {
+        for (saved, admitted) in saved.iter().zip([true, true, false]) {
+            let query = format!("#repo={REPO} host=* | {step} | count()");
+            assert_strict(&query, &pack, saved, admitted);
+        }
+    }
+    // The same filter in every arm limits later reads wherever it stands in the arm.
+    for (saved, admitted) in saved.iter().zip([true, false, false]) {
+        let arm = "in(#event_simpleName, values=[EventA])";
+        let step = format!(r#"case {{ kind := "a" | {arm}; kind := "b" | {arm} }}"#);
+        let query = format!("#repo={REPO} | {step} | host=* | count()");
+        assert_strict(&query, &pack, saved, admitted);
+    }
+}
+
+#[test]
+fn a_strict_check_counts_the_result_saved_from_the_same_query() {
+    let pack = pack(data());
+    for (filters, own) in [
+        (
+            "(#event_simpleName=EventA OR #event_simpleName=EventB)",
+            true,
+        ),
+        ("| in(#event_simpleName, values=[EventA,EventB])", true),
+        ("| !in(#event_simpleName, values=[EventC])", true),
+        (
+            r#"| wildcard(field=#event_simpleName, pattern="Event*")"#,
+            true,
+        ),
+        (
+            r#"#event_simpleName=EventA | regex("^EventA?", field=#event_simpleName)"#,
+            true,
+        ),
+        // The search may have run with another value than the default.
+        ("| in(#event_simpleName, values=[?{name=EventB}])", false),
+    ] {
+        let saved = saved_result(&format!("{filters} | host=*"), "host");
+        let family = filters
+            .starts_with("#event_simpleName=EventA")
+            .then_some("EventA");
+        assert_eq!(saved.event_family.as_deref(), family, "{filters}");
+        // Another query on the same events cannot tell which of them had the field.
+        for (tail, admitted) in [("", own), (" | aid=*", false)] {
+            let query = format!("#repo={REPO} {filters} | host=*{tail}");
+            let result = assert_strict(&query, &pack, &saved, admitted);
+            let basis = &result.grounding.basis["scope_example:*:host"];
+            assert_eq!(
+                basis.contains("a saved result has this field"),
+                !admitted,
+                "{query}: {basis}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_reason_names_a_saved_result_only_when_the_event_sets_it_aside() {
+    let pack = pack(data());
+    let array = QueryObservation::from_result(
+        format!("#repo={REPO} | \"hosts[]\"=*").as_bytes(),
+        json!({"result": [{"hosts[]": "x"}]}).to_string().as_bytes(),
+        pack.environment.clone(),
+        Scope {
+            repo: Some(REPO.into()),
+            ..Scope::default()
+        },
+        "2026-01-01T00:00:00Z".into(),
+        "2026-01-02T00:00:00Z".into(),
+        "2026-01-03T00:00:00Z".into(),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+        std::env::temp_dir()
+            .join("saved-array.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .unwrap();
+    let query = format!(r#"#repo={REPO} | array:contains("hosts[]", value="x")"#);
+    let result = assert_strict(&query, &pack, &array, false);
+    let basis = &result.grounding.basis["scope_example:*:hosts[]"];
+    assert!(!basis.contains("a saved result"), "{basis}");
 }
