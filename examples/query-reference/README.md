@@ -106,7 +106,7 @@ cqlmatic check 'defineTable({true},name="t",include=*) | join({true},field=user)
 cqlmatic check 'correlate(A:{true},aggregation=[N:{collect([user],multival=false)}])' --json
 ```
 
-Expected outcomes respectively: needs-context (`CQL_INTENT_UNRESOLVED`), needs-context (`CQL_INTENT_UNRESOLVED`), unsupported (`CQL_UNSUPPORTED_PARAMETER`), unsupported (`CQL_UNSUPPORTED_SYNTAX`, Boolean function composition), invalid (`CQL_TABLE_JOIN_CONFLICT`), unsupported (`CQL_UNSUPPORTED_CORRELATION_ROWS`). Other advisory diagnostics can accompany these failures. An unsupported result is a coverage boundary, not a universal vendor-language rejection.
+Expected outcomes respectively: needs-context (`CQL_INTENT_UNRESOLVED`), needs-context (`CQL_INTENT_UNRESOLVED`), unsupported (`CQL_UNSUPPORTED_PARAMETER`), invalid (`CQL_FUNCTION_FILTER_COMPOSITION`, a function call inside `or`), invalid (`CQL_TABLE_JOIN_CONFLICT`), unsupported (`CQL_UNSUPPORTED_CORRELATION_ROWS`). Other advisory diagnostics can accompany these failures. An unsupported result is a coverage boundary, not a universal vendor-language rejection.
 
 `cqlmatic check 'sort(user,limit=max)' --json` returns ready under the default warning policy. The `max` alias uses the target's `StateRowLimit`; it does not mean unlimited results. Saved-result assessment reports the effective ceiling as unverified when the target value is unknown.
 
