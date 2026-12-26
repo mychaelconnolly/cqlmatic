@@ -95,7 +95,7 @@ Each ID is `recipe-` followed by the recipe name. Grouped recipes and exact dist
 
 ## Negative boundaries
 
-Negative boundary examples (each returns exit 1, without a generated ready query):
+Negative boundary examples (each returns exit 1, without a generated ready query). Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside these arguments. There, use `check --file FILE` or `generate --request FILE` instead.
 
 ```sh
 cqlmatic generate --intent 'count events where a equals 1 and b equals 2 or c equals 3' --json
