@@ -755,7 +755,7 @@
           "minimum": 0
         },
         "search_tool_available": {
-          "description": "Whether the saved host report listed the available search tool.",
+          "description": "Whether the saved host report listed the available search tool. Absent when it does not tell.",
           "type": [
             "boolean",
             "null"

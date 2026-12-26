@@ -1740,6 +1740,15 @@ fn read_output(result: Result<(), Diagnostic>) -> Result<(), Diagnostic> {
 
 pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     if args.connections {
+        if let Some(path) = args.setup_state.as_deref()
+            && std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(Diagnostic::error(
+                "SETUP_STATE_MISSING",
+                format!("Setup state file \"{}\" does not exist.", path.display()),
+            ));
+        }
         let checks = connections::ParserAccess::read(args.state).with_saved_setup(args.setup_state);
         read_output(notice(&checks))?;
         return Ok(0);
@@ -1870,6 +1879,7 @@ fn run_on(
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(fail("Run env inventory --setup-key in your own terminal."));
         }
+        crate::install_cancel()?;
         return interactive_result(setup_parser_key(path, &load(path)?).map(|()| 0));
     }
     if request.is_none() && !args.next_probe {
@@ -1911,6 +1921,7 @@ fn run_on(
             }
             return Ok(0);
         }
+        crate::install_cancel()?;
         return interactive_result(interactive(selected, state, report));
     }
     let request = if args.next_probe {
@@ -9458,23 +9469,71 @@ fn fetch_parsers(
 }
 
 fn prompt(label: &str) -> Result<String, Diagnostic> {
-    let mut out = io::stdout().lock();
-    write!(out, "{label}: ").map_err(|_| fail("Cannot write inventory prompt."))?;
-    out.flush()
-        .map_err(|_| fail("Cannot write inventory prompt."))?;
-    read_response(&mut io::stdin().lock())
+    thread_local! {
+        static INPUT: crate::terminal::TerminalInput = crate::terminal::TerminalInput::new();
+    }
+    {
+        let mut out = io::stdout().lock();
+        write!(out, "{label}: ")
+            .and_then(|()| out.flush())
+            .map_err(|_| fail("Cannot write inventory prompt."))?;
+    }
+    match INPUT.with(crate::terminal::TerminalInput::read) {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => Err(fail("Terminal input ended without a selection.")),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(fail("Cancelled.")),
+        Err(_) => Err(fail("Cannot read inventory response.")),
+    }
+}
+fn prompt_checked<T>(
+    label: &str,
+    mut validate: impl FnMut(String) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    loop {
+        match validate(prompt(label)?) {
+            Ok(answer) => return Ok(answer),
+            Err(error) => notice(&crate::human(&error.message))?,
+        }
+    }
 }
 
-fn read_response(input: &mut impl BufRead) -> Result<String, Diagnostic> {
-    let mut line = String::new();
-    if crate::terminal::read_line(input, &mut line)
-        .map_err(|_| fail("Cannot read inventory response."))?
-        == 0
-    {
-        return Err(fail("Terminal input ended without a selection."));
-    }
-    Ok(line.trim().into())
+fn file_path(answer: &str) -> Result<String, Diagnostic> {
+    crate::terminal::file_answer(answer)
+        .map_err(|error| fail(&error.to_string()))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| fail("Use a file path that can be represented as Unicode."))
 }
+
+fn file_prompt(label: &str, optional: bool) -> Result<String, Diagnostic> {
+    prompt_checked(label, |answer| {
+        if optional && answer.is_empty() {
+            Ok(answer)
+        } else {
+            file_path(&answer)
+        }
+    })
+}
+
+fn received_at() -> Result<String, Diagnostic> {
+    prompt_checked("Time received (UTC, e.g. 2026-01-02T12:00:00Z)", |answer| {
+        environment::parse_time(&answer)?;
+        Ok(answer)
+    })
+}
+
+fn search_window() -> Result<(String, String), Diagnostic> {
+    let start = prompt_checked("Start (UTC, e.g. 2026-01-01T00:00:00Z)", |answer| {
+        environment::normalize_request_time(&answer)
+    })?;
+    let end = prompt_checked("End (UTC, e.g. 2026-01-02T00:00:00Z)", |answer| {
+        let end = environment::normalize_request_time(&answer)?;
+        discovery::validate_window(&start, &end)?;
+        Ok(end)
+    })?;
+    Ok((start, end))
+}
+
 fn notice(message: &str) -> Result<(), Diagnostic> {
     writeln!(io::stdout().lock(), "{message}").map_err(|_| fail("Cannot write inventory guidance."))
 }
@@ -9524,6 +9583,18 @@ fn number(label: &str, default: u64) -> Result<u64, Diagnostic> {
     value
         .parse()
         .map_err(|_| fail("Expected a positive integer budget."))
+}
+fn parser_page_number(label: &str, default: u32, low: u32, high: u32) -> Result<u32, Diagnostic> {
+    prompt_checked(&format!("{label} [{default}]"), |answer| {
+        if answer.is_empty() {
+            return Ok(default);
+        }
+        answer
+            .parse::<u32>()
+            .ok()
+            .filter(|number| (low..=high).contains(number))
+            .ok_or_else(|| fail(&format!("Enter a number from {low} to {high}.")))
+    })
 }
 fn source_label(scope: &cqlmatic::contracts::Scope) -> String {
     [
@@ -10065,7 +10136,10 @@ fn evidence_path() -> Result<Option<String>, Diagnostic> {
         match prompt("Host proof file [guide / later]")?.as_str() {
             "guide" | "?" => host_evidence_guide()?,
             "" | "later" => return Ok(None),
-            path => return Ok(Some(path.into())),
+            path => match file_path(path) {
+                Ok(path) => return Ok(Some(path)),
+                Err(error) => notice(&crate::human(&error.message))?,
+            },
         }
     }
 }
@@ -10255,7 +10329,10 @@ fn parser_action(
                 match prompt("Key file path [guide / later]")?.as_str() {
                     "guide" | "?" => parser_setup_guide()?,
                     "" | "later" => return Ok(None),
-                    path => break path.to_owned(),
+                    path => match file_path(path) {
+                        Ok(path) => break path,
+                        Err(error) => notice(&crate::human(&error.message))?,
+                    },
                 }
             };
             if !confirm_parser_replacement(state)? {
@@ -10274,16 +10351,14 @@ fn parser_action(
             notice("Use all the original files. Enter catalog pages first, then parser files.")?;
             let mut pages = vec![];
             while pages.len() < 100 {
-                let result_file = prompt("Catalog page file [Enter when done]")?;
+                let result_file = file_prompt("Catalog page file [Enter when done]", true)?;
                 if result_file.is_empty() {
                     break;
                 }
                 pages.push(ParserPageInput {
                     result_file,
-                    offset: u32::try_from(number("Page offset", 0)?)
-                        .map_err(|_| fail("Offset is out of range."))?,
-                    limit: u32::try_from(number("Page limit", 100)?)
-                        .map_err(|_| fail("Limit is out of range."))?,
+                    offset: parser_page_number("Page offset", 0, 0, 9999)?,
+                    limit: parser_page_number("Page limit", 100, 1, 100)?,
                 });
             }
             if pages.is_empty() {
@@ -10298,7 +10373,7 @@ fn parser_action(
                 }
                 details.push(ParserDetailInput {
                     parser_id,
-                    result_file: prompt("File for this parser")?,
+                    result_file: file_prompt("File for this parser", false)?,
                 });
             }
             if !confirm_parser_replacement(state)? {
@@ -10307,7 +10382,7 @@ fn parser_action(
             Ok(Some(InventoryAction::ImportParsers {
                 pages,
                 details,
-                retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
+                retrieved_at: received_at()?,
             }))
         }
         _ => unreachable!(),
@@ -10487,8 +10562,7 @@ fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Di
                 "Quick checks up to 20 fields per source and samples up to 10 events.\nOther fields and parsers stay unchecked."
             }
         })?;
-        let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
-        let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
+        let (start, end) = search_window()?;
         let source_ids = source_selection(state, true)?;
         let max_seconds = number("Time limit in seconds", 120)?;
         let request = state.discovery_request(
@@ -10525,8 +10599,7 @@ fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Di
     }
     warning("Full can take a while and use many agent tokens. Check your limits.")?;
     let source_ids = source_selection(state, true)?;
-    let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
-    let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
+    let (start, end) = search_window()?;
     let max_seconds = number("Time limit in seconds", 300)?;
     notice("Separate field names with commas.")?;
     let value_fields = csv(&prompt("Values to check [field names, Enter to skip]")?);
@@ -10723,16 +10796,20 @@ fn capability_action(state: &InventoryState) -> Result<Option<InventoryAction>, 
         "submit" => {
             let attempt_id = prompt("Exact reserved capability attempt ID")?;
             let execution_context_id = prompt("Current caller-attested authorization-context ID")?;
-            let result = prompt(
+            let result = file_prompt(
                 "Protected exact raw result file (empty only when no response was captured)",
+                true,
             )?;
             InventoryAction::SubmitCapability {
                 run_id,
                 attempt_id,
                 execution_context_id,
                 result_file: (!result.is_empty()).then_some(result),
-                settlement_file: prompt("Protected exact-attempt termination settlement file")?,
-                retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
+                settlement_file: file_prompt(
+                    "Protected exact-attempt termination settlement file",
+                    false,
+                )?,
+                retrieved_at: received_at()?,
             }
         }
         "pause" => InventoryAction::PauseCapabilities { run_id },
@@ -10887,7 +10964,7 @@ fn interactive(
             let answer = if choice == "answer" {
                 Some(DiscoveryAnswer {
                     probe_id: prompt("Exact issued probe ID")?,
-                    result_file: prompt("Whole saved result file")?,
+                    result_file: file_prompt("Whole saved result file", false)?,
                 })
             } else {
                 None
@@ -10904,9 +10981,9 @@ fn interactive(
             return Ok(batch_exit_code(&reply));
         }
         "import-scout" => InventoryAction::ImportScout {
-            result_file: prompt("File with the full search result")?,
+            result_file: file_prompt("File with the full search result", false)?,
             arguments: None,
-            retrieved_at: prompt("Time received (UTC, e.g. 2026-01-02T12:00:00Z)")?,
+            retrieved_at: received_at()?,
         },
         "expected" => expected_action(&state)?,
         "exclude-parser" | "exclude" => exclude_parser_action(&state)?,
@@ -10936,70 +11013,102 @@ fn interactive(
         },
         "pending" | "lookback" => settings_action(&state, choice)?,
         "scout" => {
-            let cloud = match prompt("Falcon cloud [1 US-1 / 2 US-2 / 3 EU-1]")?.as_str() {
-                "1" | "us1" => cqlmatic::contracts::Cloud::Us1,
-                "2" | "us2" => cqlmatic::contracts::Cloud::Us2,
-                "3" | "eu1" => cqlmatic::contracts::Cloud::Eu1,
-                _ => return Err(fail("Choose 1, 2 or 3 for your Falcon cloud.")),
+            use cqlmatic::contracts::{Cloud, EnvironmentId};
+            let cloud =
+                prompt_checked(
+                    "Falcon cloud [1 US-1 / 2 US-2 / 3 EU-1]",
+                    |answer| match answer.to_ascii_lowercase().as_str() {
+                        "1" | "us1" | "us-1" => Ok(Cloud::Us1),
+                        "2" | "us2" | "us-2" => Ok(Cloud::Us2),
+                        "3" | "eu1" | "eu-1" => Ok(Cloud::Eu1),
+                        _ => Err(fail("Choose 1, 2 or 3 for your Falcon cloud.")),
+                    },
+                )?;
+            let tenant = prompt_checked("Falcon CID (32 hex digits, optional -XX)", |answer| {
+                environment::validate_tenant(&answer)?;
+                Ok(answer)
+            })?;
+            let target = |view| {
+                environment::normalize_identity(EnvironmentId {
+                    cloud,
+                    tenant: tenant.clone(),
+                    view,
+                })
             };
-            let tenant = prompt("Falcon CID (32 hex digits, optional -XX)")?;
-            environment::validate_tenant(&tenant)?;
-            let view = if state.discovery_mode == DiscoveryMode::Quick {
-                match prompt("Search [1 One view / 2 All sources (search-all)]")?.as_str() {
-                    "1" | "chosen-view" => {
-                        let view = prompt("View name")?;
+            let yes_no = |answer: String| match answer.to_ascii_lowercase().as_str() {
+                "no" => Ok(false),
+                "yes" => Ok(true),
+                _ => Err(fail("Expected yes or no.")),
+            };
+            let environment = if state.discovery_mode == DiscoveryMode::Quick {
+                let all = prompt_checked(
+                    "Search [1 One view / 2 All sources (search-all)]",
+                    |answer| match answer.as_str() {
+                        "1" | "chosen-view" => Ok(false),
+                        "2" | "search-all" => Ok(true),
+                        _ => Err(fail("Choose 1 for one view or 2 for all sources.")),
+                    },
+                )?;
+                if all {
+                    target("search-all".into())?
+                } else {
+                    prompt_checked("View name", |view| {
                         if view.is_empty() || view == "search-all" {
                             return Err(fail(
                                 "Enter one view name. To search all sources, choose 2.",
                             ));
                         }
-                        view
-                    }
-                    "2" | "search-all" => "search-all".into(),
-                    _ => return Err(fail("Choose 1 for one view or 2 for all sources.")),
+                        target(view)
+                    })?
                 }
             } else {
                 notice("Full searches all sources, even if you save a narrower view.")?;
-                let view = prompt("View for later searches [search-all]")?;
-                if view.is_empty() {
-                    "search-all".into()
-                } else {
-                    view
-                }
+                prompt_checked("View for later searches [search-all]", |view| {
+                    target(if view.is_empty() {
+                        "search-all".into()
+                    } else {
+                        view
+                    })
+                })?
             };
-            let start = prompt("Start (UTC, e.g. 2026-01-01T00:00:00Z)")?;
-            let end = prompt("End (UTC, e.g. 2026-01-02T00:00:00Z)")?;
-            let seconds: u64 = prompt("Host time limit in seconds [1 to 600]")?
-                .parse()
-                .ok()
-                .filter(|n| (1..=600).contains(n))
-                .ok_or_else(|| fail("Enter a time limit from 1 to 600 seconds."))?;
+            if state.other_environment(&environment).is_some() {
+                return Err(fail("Start a new state for a different environment."));
+            }
+            let (start, end) = search_window()?;
+            let seconds = prompt_checked("Host time limit in seconds [1 to 600]", |answer| {
+                answer
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=600).contains(n))
+                    .ok_or_else(|| fail("Enter a time limit from 1 to 600 seconds."))
+            })?;
             if state.discovery_mode == DiscoveryMode::Full {
                 notice(&format!(
                     "Search: search-all   Saved view: {}\nFrom {} to {}\nLimit: 1 search, {seconds} seconds",
-                    crate::human(&view),
-                    crate::human(&start),
-                    crate::human(&end)
+                    crate::human(&environment.view),
+                    start,
+                    end
                 ))?;
-                if prompt("Do you have permission for this search-all request? [yes/no]")? != "yes"
-                {
+                if !prompt_checked(
+                    "Do you have permission for this search-all request? [yes/no]",
+                    yes_no,
+                )? {
                     return Err(fail("No search prepared. Choose Quick to search one view."));
                 }
             }
             let rerun = !state.scouting.is_empty()
-                && match prompt("Repeat this search if results are already saved? [no/yes]")?
-                    .as_str()
-                {
-                    "" | "no" => false,
-                    "yes" => true,
-                    _ => return Err(fail("Expected no or yes.")),
-                };
+                && prompt_checked(
+                    "Repeat this search if results are already saved? [no/yes]",
+                    |answer| {
+                        if answer.is_empty() {
+                            Ok(false)
+                        } else {
+                            yes_no(answer)
+                        }
+                    },
+                )?;
             InventoryAction::PrepareScout {
-                environment: cqlmatic::contracts::EnvironmentId {
-                    cloud,
-                    tenant,
-                    view,
-                },
+                environment,
                 start,
                 end,
                 max_seconds: Some(seconds),
@@ -11057,11 +11166,18 @@ fn interactive(
             reviewed_at: discovery::timestamp(),
         },
         "request" => {
-            let request: InventoryRequest =
-                read_inventory_request(Path::new(&prompt("Inventory request file")?))?;
-            if request.schema_version != 1 {
-                return Err(fail("Unsupported inventory request version."));
-            }
+            let request = prompt_checked("Inventory request file", |answer| {
+                let file = if answer == "-" {
+                    answer
+                } else {
+                    file_path(&answer)?
+                };
+                let request = read_inventory_request(Path::new(&file))?;
+                if request.schema_version != 1 {
+                    return Err(fail("Unsupported inventory request version."));
+                }
+                Ok(request)
+            })?;
             request.action
         }
         _ => return Err(fail("Select an action from the displayed inventory menu.")),
@@ -12341,32 +12457,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn inventory_input_distinguishes_eof_from_an_explicit_default() {
-        let error = read_response(&mut io::Cursor::new(b"")).unwrap_err();
-        assert_eq!(error.code, "INVENTORY_INPUT");
-        for line in ["\n", "  \t\r\n"] {
-            assert_eq!(read_response(&mut io::Cursor::new(line)).unwrap(), "");
-        }
-        assert_eq!(
-            read_response(&mut io::Cursor::new("later\n")).unwrap(),
-            "later"
-        );
-    }
-
-    #[test]
-    fn inventory_input_propagates_read_failure_without_a_default() {
-        struct FailedRead;
-        impl Read for FailedRead {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("synthetic read failure"))
-            }
-        }
-        let error = read_response(&mut io::BufReader::new(FailedRead)).unwrap_err();
-        assert_eq!(error.code, "INVENTORY_INPUT");
-        assert!(!error.message.contains("synthetic"));
     }
 
     #[test]

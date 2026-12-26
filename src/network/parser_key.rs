@@ -4,13 +4,21 @@ use super::{
 };
 use keyring_core::{CredentialStore, Entry, Error};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const SERVICE: &str = "CQLmatic";
 // Windows caps a generic credential blob at 5 * 512 bytes.
 const MAX_BLOB: usize = 2560;
 
-pub struct ParserKeyStore(Entry);
+pub struct ParserKeyStore {
+    entry: Entry,
+    /// The entry that earlier releases named after the path as it was typed.
+    earlier: Option<Entry>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +40,33 @@ fn account(path: &Path) -> String {
     format!("parser-{}", sha256_hex(path.as_os_str().as_encoded_bytes()))
 }
 
+/// The path as the file system knows it. Another letter case or a link names the same inventory.
+/// The file and its folder may not exist yet.
+fn real_path(path: &Path) -> PathBuf {
+    let known = |folder: &Path| {
+        let mut real = fs::canonicalize(folder).ok()?;
+        real.extend(path.strip_prefix(folder).ok()?);
+        Some(real)
+    };
+    let real = path
+        .ancestors()
+        .find_map(known)
+        .unwrap_or_else(|| path.into());
+    // Windows ignores letter case, and saving the inventory can change how its name is spelled.
+    if cfg!(windows) {
+        real.as_os_str().to_ascii_lowercase().into()
+    } else {
+        real
+    }
+}
+
+/// The names of an inventory's entry: the one in use, and the earlier one when it differs.
+fn accounts(inventory: &Path) -> (String, Option<String>) {
+    let (real, typed) = (account(&real_path(inventory)), account(inventory));
+    let earlier = (typed != real).then_some(typed);
+    (real, earlier)
+}
+
 impl ParserKeyStore {
     pub fn open(inventory: &Path) -> Result<Self, Diagnostic> {
         #[cfg(target_os = "macos")]
@@ -41,25 +76,34 @@ impl ParserKeyStore {
         #[cfg(all(unix, not(target_os = "macos")))]
         use zbus_secret_service_keyring_store::Store;
         let store: Arc<CredentialStore> = Store::new().map_err(unavailable)?;
-        let user = account(inventory);
-        #[cfg(windows)]
-        let entry = Entry::new_in_store_with_modifiers(
-            &store,
-            SERVICE,
-            &user,
-            &std::collections::HashMap::from([("persistence", "Local")]),
-        );
-        #[cfg(not(windows))]
-        let entry = Entry::new_in_store(&store, SERVICE, &user);
-        entry.map(Self).map_err(unavailable)
+        let entry = |user: String| {
+            #[cfg(windows)]
+            let entry = Entry::new_in_store_with_modifiers(
+                &store,
+                SERVICE,
+                &user,
+                &std::collections::HashMap::from([("persistence", "Local")]),
+            );
+            #[cfg(not(windows))]
+            let entry = Entry::new_in_store(&store, SERVICE, &user);
+            entry.map_err(unavailable)
+        };
+        let (user, earlier) = accounts(inventory);
+        Ok(Self {
+            entry: entry(user)?,
+            earlier: earlier.map(entry).transpose()?,
+        })
     }
 
     fn read(&self) -> Result<Option<Vec<u8>>, Diagnostic> {
-        match self.0.get_secret() {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(Error::NoEntry) => Ok(None),
-            Err(error) => Err(unavailable(error)),
+        for entry in std::iter::once(&self.entry).chain(&self.earlier) {
+            match entry.get_secret() {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(Error::NoEntry) => {}
+                Err(error) => return Err(unavailable(error)),
+            }
         }
+        Ok(None)
     }
 
     /// Compare again under the inventory writer lock before replacing an existing key.
@@ -107,7 +151,12 @@ impl ParserKeyStore {
                 "Key too long to save. Check the values or choose Use once.",
             ));
         }
-        self.0.set_secret(&bytes).map_err(unavailable)
+        self.entry.set_secret(&bytes).map_err(unavailable)?;
+        if let Some(earlier) = &self.earlier {
+            // The key that counts is saved. An entry that stays is only a leftover.
+            let _ = earlier.delete_credential();
+        }
+        Ok(())
     }
 
     /// Use under the inventory writer lock, only for an explicitly requested parser read.
@@ -149,7 +198,10 @@ mod tests {
 
     fn mock() -> ParserKeyStore {
         let store: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
-        ParserKeyStore(Entry::new_in_store(&store, SERVICE, "sample").unwrap())
+        ParserKeyStore {
+            entry: Entry::new_in_store(&store, SERVICE, "sample").unwrap(),
+            earlier: None,
+        }
     }
 
     fn target() -> EnvironmentId {
@@ -186,7 +238,7 @@ mod tests {
             .save(new, id.cloud, Some(&other), store.revision().unwrap())
             .unwrap();
         assert!(store.load(&other).unwrap().client_secret == "replacement");
-        store.0.delete_credential().unwrap();
+        store.entry.delete_credential().unwrap();
         assert!(store.revision().unwrap().is_none());
     }
 
@@ -195,6 +247,73 @@ mod tests {
         round_trip(&mock());
         assert_ne!(account(Path::new("a/state")), account(Path::new("b/state")));
         assert!(!account(Path::new("private/state")).contains("private"));
+    }
+
+    #[test]
+    fn another_spelling_of_the_path_names_the_same_key() {
+        let folder =
+            std::env::temp_dir().join(format!("cqlmatic-parser-key-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        #[cfg(unix)]
+        let typed = folder.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &typed).unwrap();
+        #[cfg(not(unix))]
+        let typed = folder.clone();
+
+        // A key can be saved before the inventory and its folder exist.
+        let typed = typed.join("new").join("state.json");
+        let names = accounts(&typed);
+        assert_eq!(names.1, Some(account(&typed)));
+        let state = folder.join("new").join("state.json");
+        fs::create_dir(folder.join("new")).unwrap();
+        fs::write(&state, "{}").unwrap();
+        assert_eq!(accounts(&typed), names);
+        assert_eq!(accounts(&state).0, names.0);
+        assert_ne!(accounts(&folder.join("state.json")).0, names.0);
+
+        let capitals = folder.join("NEW").join("STATE.JSON");
+        if capitals.exists() {
+            let earlier = Some(account(&capitals));
+            assert_eq!(accounts(&capitals), (names.0.clone(), earlier));
+            // Every change of an inventory replaces its file.
+            fs::write(folder.join("new.tmp"), "{}").unwrap();
+            fs::rename(folder.join("new.tmp"), &capitals).unwrap();
+            assert_eq!(accounts(&state).0, names.0);
+            assert_eq!(accounts(&capitals).0, names.0);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_key_under_the_earlier_name_is_found_and_moves_when_it_is_saved() {
+        let saved = mock();
+        saved
+            .save(sample(), Cloud::Us1, Some(&target()), None)
+            .unwrap();
+        let store = ParserKeyStore {
+            earlier: Some(saved.entry),
+            ..mock()
+        };
+        assert!(store.load(&target()).unwrap().client_secret == "synthetic");
+        assert_eq!(
+            store
+                .save(sample(), Cloud::Us1, Some(&target()), None)
+                .unwrap_err()
+                .code,
+            "AUTH_CHANGED"
+        );
+        let new = Credentials::parser_key("other".into(), "new".into(), Cloud::Us1).unwrap();
+        let previous = store.revision().unwrap();
+        store
+            .save(new, Cloud::Us1, Some(&target()), previous)
+            .unwrap();
+        assert!(store.load(&target()).unwrap().client_secret == "new");
+        let earlier = store.earlier.as_ref().unwrap();
+        assert!(matches!(earlier.get_secret(), Err(Error::NoEntry)));
+        // A leftover under the earlier name no longer counts.
+        earlier.set_secret(b"synthetic").unwrap();
+        assert!(store.load(&target()).unwrap().client_secret == "new");
     }
 
     #[test]
@@ -218,7 +337,7 @@ mod tests {
     fn locked_corrupt_or_oversized_entries_never_fall_back_or_echo_values() {
         let store = mock();
         let cred = store
-            .0
+            .entry
             .as_any()
             .downcast_ref::<keyring_core::mock::Cred>()
             .unwrap();
@@ -233,7 +352,7 @@ mod tests {
             "AUTH_SIZE"
         );
         assert!(store.revision().unwrap().is_none());
-        store.0.set_secret(b"synthetic").unwrap();
+        store.entry.set_secret(b"synthetic").unwrap();
         let err = store.load(&target()).err().unwrap();
         assert_eq!(err.code, "AUTH_STORE_DATA");
         assert!(!err.message.contains("synthetic"));
@@ -252,7 +371,7 @@ mod tests {
         assert!(store.revision().unwrap().is_none());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| round_trip(&store)));
         if let Err(error) = result {
-            let _ = store.0.delete_credential();
+            let _ = store.entry.delete_credential();
             std::panic::resume_unwind(error);
         }
         assert!(

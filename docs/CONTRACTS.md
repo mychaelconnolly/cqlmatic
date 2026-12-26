@@ -127,7 +127,7 @@ Send `{schema_version:1, id?, action:{type:...}}`. The [setup action table](SETU
 | `recovery_origin` | Optional original acknowledged, uncertain Codex CIMD fresh-add plan retained for a same-entry recovery login. Omitted in legacy/no-recovery state; it is not proof of dispatch or success. |
 | `configured` | Native configuration completed, an equivalent registration was found, or a host-managed report confirmed the configured server. This flag alone does not prove authentication. |
 | `authentication_evidence` | Distinguishes no evidence, user confirmation, and a bound saved host-discovery report. |
-| `configured_sha256`, `discovery_sha256` | Optional selected configuration-entry/legacy whole-file and saved-report bindings. |
+| `configured_sha256`, `discovery_sha256` | Optional fingerprints of the client configuration when setup configured it and of the saved report. A later report is checked against the selected server's entry, not against `configured_sha256`. |
 | `last_notice` | Optional last pending/error notice. |
 
 Phases are `new`, `selected`, `installation-required`, `review-required`, `command-pending`, `authentication-required`, `authenticated`, `tool-discovery-verified`, `advanced-pending`, and `cancelled`. A phase is not an instruction to skip human consent or pending-command review.
