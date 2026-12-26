@@ -413,3 +413,31 @@ fn compared_text_warns_about_control_escapes_without_a_drive_letter() {
         );
     }
 }
+
+#[test]
+fn lowercase_regex_path_segments_need_literal_separators() {
+    for query in [
+        r#"ImageFileName=/\\Windows\\System32\svchost\.exe/"#,
+        r#"ImageFileName=/C:\\Windows\system32\\cmd\.exe/i"#,
+        r#"/\\Device\\HarddiskVolume\d+\\Windows\\System32\sc\.exe/i"#,
+        r#"regex("C:\\\\Windows\\system32\\\\cmd\\.exe", field=ImageFileName)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "CQL_REGEX_PATH_ESCAPE"),
+            "{query}: {result:?}",
+        );
+    }
+    for query in [
+        r#"ImageFileName=/C:\\Program\sFiles\\example\.exe/i"#,
+        r#"ImageFileName=/\\User\sData\\example\.exe/i"#,
+        r#"regex("C:\\\\Program\\sFiles", field=ImageFileName)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
