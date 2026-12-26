@@ -213,7 +213,9 @@ fn typed_value(value: &ast::Value, role: catalog::ArgumentRole) -> Result<Expres
                 before: None,
             }
         }
-        ast::Value::Binary { left, op, right } => {
+        ast::Value::Binary {
+            left, op, right, ..
+        } => {
             let left = Box::new(typed_value(left, catalog::ArgumentRole::Expression)?);
             let right = Box::new(typed_value(right, catalog::ArgumentRole::Expression)?);
             if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {

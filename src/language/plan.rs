@@ -307,6 +307,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
                     left: Box::new(word(left)),
                     op: comparison(*operator, true).into(),
                     right: Box::new(word(right)),
+                    range: None,
                 })],
             )))
         }
@@ -345,6 +346,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             left: Box::new(expression(left, depth + 1)?),
             op: comparison(*operator, true).into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
         Expression::Unary { operator, value } => {
             let operand = expression(value, depth + 1)?;
@@ -361,6 +363,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
                             left: Box::new(operand),
                             op: "+".into(),
                             right: Box::new(Value::Number("0".into())),
+                            range: None,
                         });
                     }
                     return Err(Diagnostic::unsupported(
@@ -415,6 +418,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             }
             .into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
         Expression::NamedQuery {
             name,
