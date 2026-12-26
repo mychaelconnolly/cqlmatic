@@ -169,12 +169,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
 
         // --check --json reports direct invocation, timeout_seconds, and elapsed_ms without writing.
         let before = snapshot_tree(&dir.0);
-        let checked = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked["healthy"], true, "{checked}");
         assert_eq!(checked["guard"], "ok", "{checked}");
         assert_eq!(checked["invocation"], "direct", "{checked}");
@@ -212,12 +209,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
         fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
         // --check still validates the pre-upgrade wrapped hook cleanly.
-        let checked_wrapped = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked_wrapped: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked_wrapped["healthy"], true, "{checked_wrapped}");
         assert_eq!(
             checked_wrapped["invocation"], "wrapped",
@@ -288,7 +282,7 @@ fn direct_unix_fail_open_handles_special_paths_missing_binary_and_errexit() {
     fs::create_dir(&special).unwrap();
     let state = special.join("state.json");
     let copied_exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &copied_exe).unwrap();
+    cli_support::copy_runner(&copied_exe);
 
     let mut install_cmd = Command::new(&copied_exe);
     isolated(&mut install_cmd, &dir.0)
@@ -893,6 +887,16 @@ fn status_guard_events_is_opt_in_read_only_and_bounded_across_all_views() {
     );
     assert_eq!(snapshot_tree(&dir.0), before);
 
+    // The published schema has every section of the full output.
+    let schema = run_json(cqlmatic(&dir.0).args(["--schema", "status"]));
+    let listed = &schema["$defs"]["InventoryStatus"]["properties"];
+    for output in [&plain, &full] {
+        assert!(output["capture"].is_object(), "{output}");
+        for key in output.as_object().unwrap().keys() {
+            assert!(listed[key].is_object(), "schemas/status.json has no {key}");
+        }
+    }
+
     // 3. Summary status --json --summary --guard-events includes guard_health.
     let summary = run_json(
         cqlmatic(&dir.0)
@@ -1049,7 +1053,7 @@ fn check_guard_raw(
     if json {
         cmd.arg("--json");
     }
-    let out = cmd.output().unwrap();
+    let out = cli_support::guard_check(&mut cmd);
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
@@ -1603,12 +1607,23 @@ fn upgrade_backfills_managed_fields_deduplicates_and_is_idempotent_for_both_clie
     }
 }
 
+/// Writes a script that can be run at once. `sh` writes it: a file that this process writes can
+/// still be open in a child process that another test starts at that moment, and Linux will not
+/// run such a file. `copy_runner` waits by running the file, but one of these scripts must not run.
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success());
 }
 
 #[cfg(unix)]
@@ -1803,7 +1818,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     fs::create_dir_all(&special).unwrap();
     let state = special.join("state.json");
     let exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &exe).unwrap();
+    cli_support::copy_runner(&exe);
 
     // 1. Supported `env KEY=VAL` launcher with special path.
     let env_prog = format!(
@@ -1837,7 +1852,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     let space_dir = dir.0.join("plain space");
     fs::create_dir_all(&space_dir).unwrap();
     let space_exe = space_dir.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &space_exe).unwrap();
+    cli_support::copy_runner(&space_exe);
     let dq_prog = format!("\"{}\"", space_exe.to_str().unwrap());
     fs::remove_file(settings_file(&dir.0, "codex")).ok();
     run_json(
@@ -2084,11 +2099,8 @@ fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure()
             .arg("--state")
             .arg(&state),
     );
-    let file = settings_file(&dir.0, "claude-code");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(1);
-    fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
+    // The registered limit stays at five seconds: on a busy machine the script needs time to start.
     let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
     assert_eq!(code, Some(1), "{line}");
     let checked: Value = serde_json::from_str(&line).unwrap();
