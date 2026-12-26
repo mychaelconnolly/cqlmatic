@@ -150,9 +150,18 @@ pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
     })
 }
 
+/// Append a character of text, as the escape that strings and regexes share if a query cannot hold it.
+pub(super) fn push_text(out: &mut String, c: char) {
+    if needs_escape(c) {
+        out.push_str(&format!(r"\u{:04X}", c as u32));
+    } else {
+        out.push(c);
+    }
+}
+pub(super) fn needs_escape(c: char) -> bool {
+    c.is_control() || unreadable_character(c).is_some()
+}
 pub fn quote(s: &str) -> String {
-    use std::fmt::Write as _;
-
     let mut quoted = String::with_capacity(s.len() + 2);
     quoted.push('"');
     for c in s.chars() {
@@ -163,10 +172,7 @@ pub fn quote(s: &str) -> String {
             '\n' => quoted.push_str(r"\n"),
             '\r' => quoted.push_str(r"\r"),
             '\x0c' => quoted.push_str(r"\f"),
-            _ if unreadable_character(c).is_some() => {
-                write!(quoted, r"\u{:04X}", u32::from(c)).expect("writing to a String");
-            }
-            _ => quoted.push(c),
+            _ => push_text(&mut quoted, c),
         }
     }
     quoted.push('"');
@@ -179,7 +185,11 @@ pub fn escape_regex_delimiter(pattern: &str) -> String {
         if ch == '/' && !escaped {
             out.push('\\');
         }
-        out.push(ch);
+        if escaped && needs_escape(ch) {
+            // The backslash before the character already starts the escape.
+            out.pop();
+        }
+        push_text(&mut out, ch);
         escaped = ch == '\\' && !escaped;
     }
     out

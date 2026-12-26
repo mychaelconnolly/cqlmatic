@@ -73,7 +73,7 @@ fn regex_literal(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            _ => out.push(c),
+            _ => ast::push_text(&mut out, c),
         }
     }
     out.push_str("\\z");

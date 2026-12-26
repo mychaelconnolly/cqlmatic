@@ -6182,6 +6182,16 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 }))
             } else if "Az".contains(c) {
                 Ok(Escape::Anchor)
+            } else if c == 'u'
+                && let Some(digits) = self.xs.get(self.at..self.at + 4)
+                && let Some(ch) = digits
+                    .iter()
+                    .try_fold(0, |code, digit| Some(code * 16 + digit.to_digit(16)?))
+                    .and_then(char::from_u32)
+                && needs_escape(ch)
+            {
+                self.at += 4;
+                Ok(Escape::Literal(ch))
             } else {
                 self.err(true, "Escape is outside the conservative regex profile.")
             }
