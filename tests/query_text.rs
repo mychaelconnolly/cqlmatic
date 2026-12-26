@@ -368,3 +368,49 @@ fn slash_in_a_regex_class_is_not_a_bare_bracket() {
     let result = check(query);
     assert_ne!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
 }
+
+#[test]
+fn compared_text_warns_about_control_escapes_without_a_drive_letter() {
+    for query in [
+        r#"ImageFileName="*\Windows\temp\nc.exe""#,
+        r#"ImageFileName="\Device\HarddiskVolume2\Windows\System32\net.exe""#,
+        r#"FilePath="\temp\new.exe""#,
+        r#"ImageFileName="*\bin\tool.exe""#,
+        r#"FileName="\\server\share\temp\file.txt""#,
+        r#"path="*\temp\*""#,
+        r#"in(ImageFileName, values=["*\Temp\run.exe", "*\tmp\n.exe"])"#,
+        r#"path match { "*\temp\new.exe" => flag:=1; * => flag:=0 }"#,
+        r#"array:contains(array=paths, value="*\temp\new.exe")"#,
+        r#"wildcard("*\temp\new.exe", field=path)"#,
+        r#"text:contains(string=path, substring="\temp\new.exe")"#,
+        r#"test(path == "\temp\new.exe")"#,
+        r#"test(("\temp\new.exe") == path)"#,
+        r#"note := "ok\nmessage" | p like "a\t2""#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "CQL_STRING_ESCAPE_CONTROL"),
+            "{query}: {result:?}",
+        );
+    }
+    for query in [
+        r#"path="\\temp\\new.exe""#,
+        r#"payload="first\n second""#,
+        r#"eval("note\name"="a\tb")"#,
+        r#"in(path, values=["*\\bin\\tool.exe"])"#,
+        r#"regex("foo\nbar", field=payload)"#,
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code != "CQL_STRING_ESCAPE_CONTROL"),
+            "{query}: {result:?}",
+        );
+    }
+}
