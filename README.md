@@ -30,7 +30,7 @@ CrowdStrike’s [November 2, 2026 hackathon winners announcement](https://www.cr
 
 Version `0.1.20` guides you through setup and discovery. You can see which CrowdStrike connections are ready, choose what to check and save an optional API key on your device. See the [release notes](https://docs.cqlmatic.dev/release-notes/) for upgrade details.
 
-**[Try v0.1.20](#try-v0120)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Benchmarks](docs/BENCHMARKS.md) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
+**[Try v0.1.20](#try-cqlmatic)** · [Read the setup guide](https://docs.cqlmatic.dev/setup/) · [Benchmarks](docs/BENCHMARKS.md) · [Share sanitized feedback](#help-test-cqlmatic) · [Technical details](#technical-details)
 
 **Quick start with an agent**
 
@@ -38,7 +38,7 @@ If npm still shows an older version, [install v0.1.20 from GitHub](docs/SETUP.md
 
 Ask your agent to [install CQLmatic](https://docs.cqlmatic.dev/setup/#install-with-an-agent). On macOS Apple silicon and Linux x86_64, run `npx cqlmatic@latest skill install --client CLIENT` outside a CQLmatic source checkout. Use [your client name](docs/SETUP.md#install-the-agent-skill). Start a new agent session or reload skills.
 
-On **Windows x86_64**, verify and extract the [Windows ZIP](#try-v0120) and use `cqlmatic.exe` directly. The `npx` launcher installs no global command.
+On **Windows x86_64**, verify and extract the [Windows ZIP](#try-cqlmatic) and use `cqlmatic.exe` directly. The `npx` launcher installs no global command.
 
 **Connect to CrowdStrike's MCP server** (optional)
 
@@ -93,6 +93,8 @@ Feedback is welcome on setup friction, missing or confusing discovery/status ste
 Use the [tester feedback form](https://github.com/mychaelconnolly/cqlmatic/issues/new?template=tester_feedback.yml). Submit sanitized or synthetic material only. Keep credentials, tenant identifiers, environment packs, parser definitions, raw search results, and receipts out of GitHub. Report sensitive findings through [the security policy](SECURITY.md).
 
 ## Technical details
+
+<a id="try-cqlmatic"></a>
 
 ### Try v0.1.20
 
