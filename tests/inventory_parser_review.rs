@@ -512,10 +512,9 @@ fn large_multi_parser_workload_fits_state_budget_and_survives_suspend_restore_an
         0
     );
 
-    // Check serialized state size against MAX_STATE_BYTES (64 MiB).
     let raw_state = fs::read(dir.state()).unwrap();
     assert!(
-        (raw_state.len() as u64) < MAX_STATE_BYTES / 4,
+        raw_state.len() < 16 * 1024 * 1024,
         "large multi-parser workload state unexpectedly large: {} bytes",
         raw_state.len()
     );
@@ -969,6 +968,10 @@ fn surviving_output_proof_rejects_drops_renames_unknown_stages_and_branch_only_w
         ["User".to_owned()].into_iter().collect()
     );
     assert!(surviving_script_outputs(r#"msg = /foo|fake := "x"|bar/"#, &[]).is_empty());
+    assert_eq!(
+        surviving_script_outputs(r#"$helper() | msg=/[^/]+/ | leaf := "value""#, &[]),
+        ["leaf".to_owned()].into_iter().collect(),
+    );
 
     // `fields_to_tag` promotes only surviving assignments; never invents unwritten tags
     assert_eq!(

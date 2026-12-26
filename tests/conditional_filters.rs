@@ -366,6 +366,72 @@ fn advisories(query: &str, code: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
+fn a_row_preserving_default_makes_later_branches_unreachable() {
+    for query in [
+        r#"case { * | result := "other"; action=deny | result := "blocked" }"#,
+        r#"case { true; action=deny | result := "blocked" }"#,
+        r#"action match { * => result := "other"; "deny" => result := "blocked" }"#,
+        r#"action match { * => result := "other"; true => result := "x"; "deny" => result := "blocked" }"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNREACHABLE_BRANCH"
+                    && d.message.contains("first branch")
+                    && d.message.contains("last")),
+            "{query}: {result:?}"
+        );
+    }
+    // An unquoted true in match keeps every event. Moving it last would keep that mistake.
+    for query in [
+        r#"is_admin match { true => role := "admin"; false => role := "user" }"#,
+        r#"is_admin match { false => role := "user"; true => role := "admin"; * => role := "none" }"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let messages: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_UNREACHABLE_BRANCH")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            matches!(messages[..], [message] if message.contains(r#"write "true""#)
+                && !message.contains("last")),
+            "{query}: {messages:?}"
+        );
+    }
+    for query in [
+        r#"case { action=deny | result := "blocked"; * | result := "other" }"#,
+        r#"case { * | action=other | result := "other"; action=deny | result := "blocked" }"#,
+        r#"case { * | dropEvent(); action=deny | result := "blocked" }"#,
+        r#"action match { * => action=other; "deny" => result := "blocked" }"#,
+        r#"action match { true => action=other; "deny" => result := "blocked" }"#,
+        r#"is_admin match { "true" => role := "admin"; false => role := "user" }"#,
+        r#"action match { "true" => result := "other"; "deny" => result := "blocked" }"#,
+        r#"action match { "*" => result := "other"; "deny" => result := "blocked" }"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNREACHABLE_BRANCH"),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
     assert_eq!(
         advisories(
@@ -494,5 +560,38 @@ fn match_arm_patterns_reject_named_capture_groups() {
     assert_eq!(
         unnamed.query.as_deref(),
         Some("user match { /(x)/ => k := 1; * => true }")
+    );
+}
+
+#[test]
+fn wildcard_match_guard_uses_the_subject_field() {
+    for guard in [
+        r#"wildcard(pattern="hello*world")"#,
+        r#"wildcard("hello*world", ignoreCase=true, includeEverythingOnAsterisk=true)"#,
+        r#"!wildcard(pattern="hello*world")"#,
+        r#"not wildcard(pattern="(?<name>*)")"#,
+    ] {
+        let query = format!(
+            r#"createEvents(["example"]) | user := "hello world" | user match {{ {guard} => kind := "wild"; * => * }}"#
+        );
+        let checked = check(&query);
+        assert_eq!(checked.outcome, Outcome::Ready, "{query}: {checked:?}");
+    }
+    let checked =
+        check(r#"createEvents(["example"]) | user match { wildcard("hello*world") => *; * => * }"#);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SYNTHETIC_FIELD_BEFORE_PARSE" && d.message.contains("user")),
+        "{checked:?}"
+    );
+    rejected(
+        r#"user match { wildcard(ignoreCase=true) => *; * => * }"#,
+        "CQL_ARGUMENT_REQUIRED",
+    );
+    rejected(
+        r#"user match { /(?<name>hello)/ => *; * => * }"#,
+        "CQL_MATCH_ARM_CAPTURE",
     );
 }

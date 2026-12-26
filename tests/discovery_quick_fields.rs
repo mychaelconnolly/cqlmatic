@@ -121,8 +121,8 @@ fn rows(probe: &Value, sampled: &[&str], rare: &[&str]) -> Vec<Value> {
     match probe["kind"].as_str().unwrap() {
         "volume-dataset" if rare.is_empty() => vec![json!({"total":100})],
         "volume-dataset" => vec![
-            json!({"#event.dataset":"common", "events":99, "total":100}),
-            json!({"#event.dataset":"rare", "events":1, "total":100}),
+            json!({"#event.dataset":"common", "events":99_999, "total":100_000}),
+            json!({"#event.dataset":"rare", "events":1, "total":100_000}),
         ],
         "fieldset" => listing(sampled),
         "kind-fieldset" => listing(rare),
@@ -370,12 +370,11 @@ fn rare_fields_keep_precedence_and_tag_priority_uses_the_population_window() {
     let population = &searches[searches.len() - 2];
     assert_eq!(population["kind"], "population");
     assert_eq!(population["fields"], selected);
-    // The sample follows, projecting the selected data fields over the recent window: fields
-    // found only over the full window take no wider sample.
+    // The sample follows over the window that has the fields.
     let sample = searches.last().unwrap();
     assert_eq!(sample["kind"], "value-sample");
     assert_eq!(sample["fields"], json!(["rare.normalized", "Vendor.rare"]));
-    assert_eq!(sample["mcp"]["arguments"]["start"], "2026-01-01T00:45:00Z");
+    assert_eq!(sample["mcp"]["arguments"]["start"], "2026-01-01T00:00:00Z");
     assert_eq!(
         population["mcp"]["arguments"]["start"],
         "2026-01-01T00:00:00Z"

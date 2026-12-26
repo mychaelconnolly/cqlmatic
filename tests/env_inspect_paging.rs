@@ -165,6 +165,24 @@ fn save_pack(path: &Path, pack: &Pack) {
 }
 
 #[test]
+fn env_inspect_field_filter_ignores_ascii_case_in_both_formats() {
+    let temp = Temp::new();
+    let path = temp.0.join("pack.json");
+    save_pack(&path, &build_pack(2, false, "case"));
+
+    for (format, pointer) in [(&[][..], "/fields"), (&["--full"][..], "/data/fields")] {
+        for filter in ["field_0001", "FIELD_0001", "Ld_0001"] {
+            let mut args = vec!["env", "inspect", path.to_str().unwrap(), "--field", filter];
+            args.extend_from_slice(format);
+            let result = temp.ok_json(&args);
+            let fields = result.pointer(pointer).unwrap().as_array().unwrap();
+            assert_eq!(fields.len(), 1, "{filter}: {result}");
+            assert_eq!(fields[0]["path"], "field_0001");
+        }
+    }
+}
+
+#[test]
 fn env_inspect_limit_200_teaches_working_full_and_offset_commands() {
     let temp = Temp::new();
     let pack = build_pack(121, false, "a");
@@ -590,4 +608,223 @@ fn env_inspect_end_of_list_filter_misses_and_offset_independent_value_counts() {
         assert!(miss["continuation"].is_null());
         assert!(miss.get("next_action").is_none(), "{miss}");
     }
+}
+
+/// Runs a command line that the program printed, the way a person pastes it into a shell.
+fn paste(temp: &Temp, line: &str) -> Value {
+    let program = env!("CARGO_BIN_EXE_cqlmatic");
+    let mut shell = if cfg!(windows) {
+        let mut shell = Command::new("powershell");
+        shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
+        shell.arg(format!(
+            "function cqlmatic {{ & '{program}' @args }}; {line}"
+        ));
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.arg("-c");
+        shell.arg(format!("cqlmatic() {{ '{program}' \"$@\"; }}; {line}"));
+        shell
+    };
+    for (key, value) in temp.binary().get_envs() {
+        shell.env(key, value.unwrap_or_default());
+    }
+    let output = shell.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{line}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The commands between backticks in a reply's next step.
+fn printed_commands(page: &Value) -> Vec<String> {
+    let hint = page["next_action"].as_str().unwrap();
+    hint.split('`')
+        .filter(|part| part.starts_with("cqlmatic "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn env_inspect_prints_next_commands_that_read_the_same_map() {
+    let temp = Temp::new();
+    let pack = build_pack(121, true, "it's $HOME");
+    let folder = temp.0.join("José's $HOME maps");
+    let path = folder.join("other map.json");
+    save_pack(&path, &pack);
+    let file = path.to_str().unwrap();
+    let mut inventory = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+    inventory
+        .confirm(
+            environment(),
+            TargetScope::SelectedSources,
+            "Synthetic".into(),
+            vec![Scope {
+                repo: Some("wide_source".into()),
+                ..Scope::default()
+            }],
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    let reference = PackReference {
+        pruned_at: None,
+        cleanup_pending: false,
+        path: file.into(),
+        content_digest: pack.content_digest.clone(),
+        input_content_digest: None,
+        imported_at: "2026-01-02T00:00:00Z".into(),
+        discovery_run: None,
+    };
+    inventory.packs.push(reference.clone());
+    inventory.active_pack = Some(reference);
+    let state = folder.join("state.json");
+    Writer::acquire(&state)
+        .unwrap()
+        .commit_bytes(&serde_json::to_vec(&inventory).unwrap(), MAX_STATE_BYTES)
+        .unwrap();
+    let state = state.to_str().unwrap();
+
+    for input in [vec![file], vec!["--state", state]] {
+        let mut args = vec!["env", "inspect"];
+        args.extend(&input);
+        args.extend(["--source", "wide_source_it's $HOME", "--limit", "50"]);
+        let page = temp.ok_json(&args);
+        let commands = printed_commands(&page);
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        let next = paste(&temp, &commands[0]);
+        assert_eq!(next["offset"], 50);
+        assert_eq!(next["fields"][0]["path"], "field_0050");
+        let full = paste(&temp, &commands[1]);
+        assert_eq!(full["matched_fields"], 121);
+        assert_eq!(full["source_pack_digest"], pack.content_digest);
+
+        // A page that holds every field but not every value names the same map too.
+        let mut args = vec!["env", "inspect"];
+        args.extend(&input);
+        args.extend([
+            "--source",
+            "wide_source_it's $HOME",
+            "--field",
+            "field_0000",
+        ]);
+        args.extend(["--limit", "1"]);
+        let page = temp.ok_json(&args);
+        assert_eq!(page["omitted_values"], 1);
+        let commands = printed_commands(&page);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        let full = paste(&temp, &commands[0]);
+        assert_eq!(full["data"]["values"].as_array().unwrap().len(), 2);
+    }
+
+    // Without a source filter, each printed command works alone too.
+    let page = temp.ok_json(&["env", "inspect", file, "--field", "field"]);
+    let commands = printed_commands(&page);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(paste(&temp, &commands[0])["offset"], 20);
+    let full = paste(&temp, &commands[1]);
+    assert_eq!(full["matched_fields"], 121);
+    assert_eq!(full["source_pack_digest"], pack.content_digest);
+}
+
+#[test]
+fn env_inspect_finds_a_tag_by_the_name_a_query_uses() {
+    let temp = Temp::new();
+    let scope = Scope {
+        repo: Some("wide_source".into()),
+        ..Scope::default()
+    };
+    let source_id = discovery::source_id(&scope);
+    let field = |id: &str, path: &str, is_tag: Value| {
+        json!({
+            "id": format!("env:field:{id}"), "source_id": source_id, "path": path, "data_type": "string",
+            "is_tag": is_tag, "evidence_kind": "observed", "coverage": {"observed": true},
+            "provenance_ids": ["prov:wide"]
+        })
+    };
+    let mut pack = build_pack(0, false, "tags");
+    pack.data.fields = vec![
+        field("plain-type", "type", json!(false)),
+        field("tag-type", "type", json!(true)),
+        field("tag-kind", "event.kind", json!(true)),
+        field("plain-kind", "other.event.kind", json!(false)),
+        field("tag-old-name", "#event.dataset", json!(true)),
+        field("unknown", "event.module", Value::Null),
+        field("plain-with-sign", "issue#type", json!(false)),
+        field("tag-with-sign", "issue#type", json!(true)),
+    ];
+    let pack = Pack::new(environment(), pack.created_at, pack.data).unwrap();
+    let path = temp.0.join("pack.json");
+    save_pack(&path, &pack);
+    let file = path.to_str().unwrap();
+
+    for (name, expected) in [
+        ("#type", vec!["tag-type"]),
+        ("#event.kind", vec!["tag-kind"]),
+        ("#event.dataset", vec!["tag-old-name"]),
+        // The map does not say whether this one is a tag, so it is shown with `is_tag` null.
+        ("#event.module", vec!["unknown"]),
+        ("#kind", vec![]),
+        (
+            "type",
+            vec!["plain-type", "plain-with-sign", "tag-type", "tag-with-sign"],
+        ),
+        ("issue#type", vec!["plain-with-sign", "tag-with-sign"]),
+        ("#issue#type", vec!["tag-with-sign"]),
+        ("event.kind", vec!["plain-kind", "tag-kind"]),
+    ] {
+        let found = |rows: &Value| {
+            let mut ids: Vec<String> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().replace("env:field:", ""))
+                .collect();
+            ids.sort();
+            ids
+        };
+        let page = temp.ok_json(&["env", "inspect", file, "--field", name]);
+        assert_eq!(found(&page["fields"]), expected, "{name}");
+        let full = temp.ok_json(&["env", "inspect", file, "--field", name, "--full"]);
+        assert_eq!(found(&full["data"]["fields"]), expected, "{name} --full");
+    }
+}
+
+#[test]
+fn env_inspect_summary_counts_the_fields_of_each_source() {
+    let temp = Temp::new();
+    let mut pack = build_pack(3, false, "counts");
+    let mut second = pack.data.sources[0].clone();
+    second["id"] = json!("env:repo:empty");
+    second["name"] = json!("empty");
+    second["selectors"] = json!({"repo": "empty"});
+    let mut third = second.clone();
+    third["id"] = json!("env:repo:small");
+    third["name"] = json!("small");
+    third["selectors"] = json!({"repo": "small"});
+    pack.data.sources.extend([second, third]);
+    let mut field = pack.data.fields[0].clone();
+    field["id"] = json!("env:field:small:one");
+    field["source_id"] = json!("env:repo:small");
+    pack.data.fields.push(field);
+    let pack = Pack::new(environment(), pack.created_at, pack.data).unwrap();
+    let path = temp.0.join("pack.json");
+    save_pack(&path, &pack);
+    let summary = temp.ok_json(&["env", "inspect", path.to_str().unwrap(), "--summary"]);
+    let counts: Vec<_> = summary["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap(), row["field_count"].as_u64()))
+        .collect();
+    assert_eq!(counts.len(), 3);
+    for expected in [
+        ("wide_source_counts", Some(3)),
+        ("empty", Some(0)),
+        ("small", Some(1)),
+    ] {
+        assert!(counts.contains(&expected), "{counts:?}");
+    }
+    assert_eq!(summary["counts"]["fields"], 4);
 }

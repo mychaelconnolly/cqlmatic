@@ -250,6 +250,9 @@ fn make_unowned(result: &Value) -> PathBuf {
     if state["session"]["sparse_fieldset_fallback"] == true {
         binding.extend_from_slice(b"\0sparse-fieldset-fallback-v1");
     }
+    if state["discovery_algorithm"] == "bounded-discovery-v8" {
+        binding.extend_from_slice(b"\0bounded-discovery-v8");
+    }
     if state["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");
     }
@@ -563,6 +566,8 @@ fn status_only_exposes_retained_restrictions_in_full_summary_and_text() {
         ("sourcetype", "example", true),
         ("sourcetype", RESTRICTED, false),
         ("event_family", RESTRICTED, false),
+        ("sourcetype", "odd\u{a0}type", false),
+        ("event_family", "odd\u{a0}family", false),
     ] {
         let inventory = Inventory::new();
         inventory.confirm(vec![scope("alpha")]);
@@ -588,7 +593,8 @@ fn status_only_exposes_retained_restrictions_in_full_summary_and_text() {
         assert!(text.status.success(), "{text:?}");
         if !key.is_empty() {
             let text = String::from_utf8(text.stdout).unwrap();
-            assert!(text.contains(&format!("{key}={value:?}")), "{text}");
+            let shown = value.replace('\u{a0}', r"\u00A0");
+            assert!(text.contains(&format!("{key}=\"{shown}\"")), "{text}");
             let expected = if compatible {
                 "discovery-compatible"
             } else {

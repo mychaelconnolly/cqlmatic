@@ -21,7 +21,7 @@ const START: &str = "2026-01-01T00:00:00Z";
 const CONTEXT: &str = "synthetic-auth";
 const SESSION: &str = "synthetic-session";
 
-const UNRESOLVED: &str = "An earlier attempt in this capability checkpoint is unresolved. Reconcile it with submit-capability and its terminal settlement before another dispatch.";
+const UNRESOLVED: &str = "An earlier attempt in this capability checkpoint is unresolved. Settle it with submit-capability and its terminal settlement before another dispatch.";
 const OTHER_CONTEXT: &str = "The execution_context_id differs from the one this capability checkpoint was prepared with. Dispatch with that context; its cases cannot be prepared again under another context while this checkpoint can still dispatch them.";
 const OTHER_SESSION: &str = "The session_id differs from the host session this capability checkpoint was prepared with. Dispatch with that session, or use prepare-capabilities with host evidence for the new session.";
 const NOT_IN_RUN: &str = "This case is not in the capability checkpoint. Pause the checkpoint with pause-capabilities, then use prepare-capabilities for the cases it does not hold.";
@@ -438,6 +438,43 @@ fn verified(directory: &Path, run_id: &Value, reserved: &Value) -> Value {
     );
     json!({"kind":"submit-capability","run_id":run_id,"attempt_id":reserved["action"]["attempt_id"],
         "execution_context_id":CONTEXT,"result_file":result,"settlement_file":settlement,"retrieved_at":now})
+}
+
+#[test]
+fn a_result_in_utf16_does_not_settle_the_attempt() {
+    let directory = active_inventory();
+    let directory = &directory.0;
+    let prepared = call(directory, prepare(directory, &["array-union"], 30, 2, 60));
+    let run_id = run_id(&prepared);
+    let reserved = call(directory, dispatch(&run_id, "array-union"));
+    let submit = verified(directory, &run_id, &reserved);
+    let result = PathBuf::from(submit["result_file"].as_str().unwrap());
+    let settlement = PathBuf::from(submit["settlement_file"].as_str().unwrap());
+    let (saved, settled) = (
+        std::fs::read_to_string(&result).unwrap(),
+        std::fs::read_to_string(&settlement).unwrap(),
+    );
+    // The settlement holds the digest of the file in UTF-16, as a caller would record it.
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(saved.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&result, &utf16).unwrap();
+    std::fs::write(
+        &settlement,
+        settled.replace(&sha256_hex(saved.as_bytes()), &sha256_hex(&utf16)),
+    )
+    .unwrap();
+    assert_eq!(refused(directory, submit.clone())["code"], "LOCAL_ENCODING");
+
+    // Saved again as UTF-8, with the digest of that file, the same attempt counts.
+    std::fs::write(&result, &saved).unwrap();
+    std::fs::write(&settlement, &settled).unwrap();
+    let accepted = call(directory, submit);
+    assert_eq!(
+        accepted["action"]["capability"]["cases"][0]["last_outcome"],
+        "verified"
+    );
 }
 
 /// Rewrites one retained case to an earlier revision, as a run prepared by an older release holds it.

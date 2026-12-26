@@ -24,8 +24,12 @@ fn check(query: &str) -> Analysis {
     check_with(query, None, false)
 }
 
-/// A map with one source, `#type=synthetic`, that lists `user`.
+/// A map with one source, `#type=synthetic`, that lists `user` and `src_ip`.
 fn pack() -> Pack {
+    pack_with_values(Vec::new())
+}
+
+fn pack_with_values(values: Vec<serde_json::Value>) -> Pack {
     let source_id = cqlmatic::discovery::source_id(&Scope {
         type_: Some("synthetic".into()),
         ..Scope::default()
@@ -48,7 +52,12 @@ fn pack() -> Pack {
                 "path": "user", "data_type": "string", "is_tag": false,
                 "evidence_kind": "observed", "coverage": {"observed": true},
                 "provenance_ids": ["prov:synthetic"]}),
+                json!({"id": "env:field:synthetic:src_ip", "source_id": source_id,
+                "path": "src_ip", "data_type": "string", "is_tag": false,
+                "evidence_kind": "observed", "coverage": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]}),
             ],
+            values,
             provenance: vec![json!({"id": "prov:synthetic", "source_type": "ngsiem-api",
                 "canonical_source": "Synthetic measurement",
                 "retrieved_at": "2026-01-01T00:00:00Z", "redaction_status": "none",
@@ -59,12 +68,247 @@ fn pack() -> Pack {
     .unwrap()
 }
 
+/// Correct searches whose values or words resemble another query language.
+#[test]
+fn ordinary_searches_stay_ready() {
+    for query in [
+        // The field stores networks, or the value is not a network of single addresses.
+        r#"eventName=AuthorizeSecurityGroupIngress cidrIp="0.0.0.0/0""#,
+        r#"requestParameters.cidrIp="0.0.0.0/0""#,
+        r#"in(requestParameters.cidrIp, values=["0.0.0.0/0", "::/0"])"#,
+        r#"cidrIpv6="2001:db8::/32""#,
+        r#"cidr_block="10.0.0.0/8""#,
+        r#"network.cidr="10.0.0.0/8""#,
+        r#"subnet="10.0.0.0/8""#,
+        "subnet=10.1.0.0/16",
+        r#"rule.source="0.0.0.0/0""#,
+        r#"source.network="10.0.0.0/8""#,
+        r#"route_prefix="10.0.0.0/8""#,
+        r#"ip_range="10.0.0.0/8""#,
+        r#"ipRanges.ip="10.0.0.0/8""#,
+        r#"address="192.168.1.10/24""#,
+        r#"src_ip="0.0.0.0/0""#,
+        r#"in(src_ip, values=["0.0.0.0/0", "10.0.0.0/8"])"#,
+        r#"net := format("%s/16", field=[prefix]) | net="10.1.0.0/16""#,
+        r#"src_ip := format("%s/16", field=[prefix]) | src_ip="10.1.0.0/16""#,
+        r#"message=/from (?<src_ip>\S+)/ | src_ip="10.1.0.0/16""#,
+        r#"regex("from (?<src_ip>\\S+)", field=message) | src_ip="10.1.0.0/16""#,
+        r#"rename(field=prefix, as=src_ip) | src_ip="10.1.0.0/16""#,
+        // Directories and routes.
+        r#"process.working_directory="/mnt/d""#,
+        r#"MountPoint="/mnt/d""#,
+        r#"cwd="/home/g""#,
+        r#"file.directory="/home/d""#,
+        r#"url.original="/login/i""#,
+        r#"url="/$metadata/""#,
+        r#"url.path="/$batch/""#,
+        r#"url.path="/(admin)/""#,
+        r#"http.route="/[locale]/""#,
+        r#"Parameters="/c+/""#,
+        // Percent signs that belong to the text.
+        r#"url like "%2e%2e%2f""#,
+        r#"url like "%2e%2e%""#,
+        r#"url like "%c0%af""#,
+        r#"uri like "%00""#,
+        r#"CommandLine like "%APPDATA%\\Microsoft""#,
+        r#"CommandLine like "echo %USERNAME%""#,
+        r#"CommandLine like "%PROCESSOR_ARCHITECTURE%""#,
+        r#"CommandLine like "%SystemRoot%""#,
+        r#"CommandLine like "%windir%\\system32""#,
+        r#"CommandLine like "%ProgramFiles(x86)%""#,
+        r#"CommandLine like "%COMSPEC:~0,1%""#,
+        // Words of a message.
+        "java.lang.NullPointerException reference is null",
+        "directory is not empty",
+        "queue is empty",
+        "queue is empty or severity=high",
+        "certificate is not null",
+        "file not exists",
+        r#""user.name is null""#,
+        // A lookup column replaces the field, and split() can return no event.
+        r#"a=x | match(file="f.csv", field=k, include=[a]) | a=y"#,
+        "case { split(field=a); b=1 }",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn network_and_regex_text_warn_unless_the_map_observed_that_form() {
+    for (query, hint) in [
+        (
+            "src_ip = 10.0.0.0/8",
+            r#"cidr(src_ip, subnet="10.0.0.0/8")"#,
+        ),
+        (
+            "src_ip != 2001:db8::/32",
+            r#"not cidr(src_ip, subnet="2001:db8::/32")"#,
+        ),
+        (
+            "SRC_IP=192.0.2.7/32",
+            r#"cidr(SRC_IP, subnet="192.0.2.7/32")"#,
+        ),
+        ("source.ip=10.0.0.0/8", "cidr(source.ip, "),
+        ("groupBy(src_ip) | src_ip=10.0.0.0/8", "cidr(src_ip, "),
+        ("RemoteAddressIP4=10.0.0.0/8", "cidr(RemoteAddressIP4, "),
+        ("aip=10.0.0.0/8", "cidr(aip, "),
+        ("clientIP=10.0.0.0/8", "cidr(clientIP, "),
+        ("ip_address=10.0.0.0/8", "cidr(ip_address, "),
+        ("sourceIPAddress=10.0.0.0/8", "cidr(sourceIPAddress, "),
+        ("src_addr=10.0.0.0/8", "cidr(src_addr, "),
+        ("clientIPv6=2001:db8::/32", "cidr(clientIPv6, "),
+        (
+            r#"in(src_ip, values=["10.0.0.0/8", "192.168.0.0/16"])"#,
+            r#"cidr(src_ip, subnet=["10.0.0.0/8", "192.168.0.0/16"])"#,
+        ),
+        (
+            r#"in(src_ip, values=["192.0.2.7", "10.0.0.0/8", "2001:db8::7"])"#,
+            r#"cidr(src_ip, subnet=["192.0.2.7/32", "10.0.0.0/8", "2001:db8::7/128"])"#,
+        ),
+        (
+            r#"!in(src_ip, values=["10.0.0.0/8"])"#,
+            r#"not cidr(src_ip, subnet="10.0.0.0/8")"#,
+        ),
+        (r#"FileName = "/^cmd/i""#, "FileName=/^cmd/i"),
+        (r#"url.path = "/^cmd/i""#, "url.path=/^cmd/i"),
+        (r#"FileName != "/^cmd$/""#, "FileName!=/^cmd$/"),
+        (r#"FileName = "/cmd$/""#, "FileName=/cmd$/"),
+        (r#"FileName = "/\\d+/""#, r"FileName=/\d+/"),
+        (r#"FileName = "/v[0-9]/""#, "FileName=/v[0-9]/"),
+        (
+            r#"CommandLine = "/.*powershell.+/""#,
+            "CommandLine=/.*powershell.+/",
+        ),
+        (
+            r#"CommandLine = "/(cmd|powershell)/i""#,
+            "CommandLine=/(cmd|powershell)/i",
+        ),
+        (
+            r#"cmd := lower(CommandLine) | cmd = "/^powershell/""#,
+            "cmd=/^powershell/",
+        ),
+        (r#"in(FileName, values=["/^cmd/i"])"#, "FileName=/^cmd/i"),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let message = &result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_PATTERN_AS_TEXT")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"))
+            .message;
+        assert!(message.contains(hint), "{query}: {message}");
+        assert_eq!(
+            message.contains("right when the field stores networks"),
+            hint.contains("cidr("),
+            "{query}: {message}"
+        );
+    }
+    for query in [
+        "src_ip=10.*",
+        "src_ip=10.0.0.0/48",
+        "srcip=10.0.0.0/8",
+        "FileName=/^cmd/i",
+        r#"FileName="/cmd|powershell/i""#,
+        r#"url="/index/""#,
+        r#"url="/index.json/""#,
+        r#"url="/api/v1/""#,
+        r#"url.path="/x/i""#,
+        r#"class="/ExampleClass/""#,
+        r#"cidr(src_ip, subnet="10.0.0.0/8")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+
+    const NETWORK: &str = "#type=synthetic | src_ip=10.0.0.0/8";
+    let sample = |value: &str| {
+        json!({
+            "id": "env:value:synthetic:one", "field_id": "env:field:synthetic:src_ip",
+            "value_kind": "sample", "value": value, "vocabulary": "sampled",
+            "evidence_kind": "observed", "provenance_ids": ["prov:synthetic"]
+        })
+    };
+    let warns = |query: &str, pack: &Pack| {
+        warning_codes(&check_with(query, Some(pack), false)).contains(&"CQL_PATTERN_AS_TEXT")
+    };
+    for value in ["192.168.0.0/16", "192.168.1.10/24", "0.0.0.0/0"] {
+        let pack = pack_with_values(vec![sample(value)]);
+        let result = check_with(NETWORK, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{value}: {result:?}");
+        assert!(warns(r#"#type=synthetic | src_ip="/^cmd/i""#, &pack));
+        assert!(warns("source.ip=10.0.0.0/8", &pack));
+    }
+    // Only a value that was measured as it stands shows how the field stores it.
+    assert!(warns(NETWORK, &pack_with_values(vec![sample("192.0.2.7")])));
+    for (key, value) in [
+        ("sanitized", json!(true)),
+        ("evidence_kind", json!("documented")),
+    ] {
+        let mut record = sample("192.168.0.0/16");
+        record[key] = value;
+        assert!(warns(NETWORK, &pack_with_values(vec![record])), "{key}");
+    }
+    // A map of another environment says nothing about this one.
+    let pack = pack_with_values(vec![sample("192.168.0.0/16")]);
+    let mut environment = pack.environment.clone();
+    environment.view = "another-view".into();
+    let result = app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: NETWORK.into(),
+            context: Context {
+                environment: Some(environment),
+                ..Context::default()
+            },
+        },
+        Some(&pack),
+    );
+    assert!(
+        warning_codes(&result).contains(&"CQL_PATTERN_AS_TEXT"),
+        "{result:?}"
+    );
+}
+
 /// One query with each blocking warning, and the same query fixed. The last two need the map.
 const CASES: &[(&str, &str, &str)] = &[
     (
         "CQL_DROPPED_FIELD",
         "kind=a | select([user]) | host=*",
         "kind=a | select([user, host]) | host=*",
+    ),
+    (
+        "CQL_TEXT_ARITHMETIC",
+        r#"full := user + "@" + domain"#,
+        r#"full := format("%s@%s", field=[user, domain])"#,
+    ),
+    ("CQL_MODULO_SPACING", "x := count%2", "x := count % 2"),
+    (
+        "CQL_CONSTANT_TEST",
+        r#"test("user" == "bob")"#,
+        r#"test(user == "bob")"#,
+    ),
+    (
+        "CQL_SPLIT_SEPARATOR",
+        r#"splitString(ip, by=".", index=0)"#,
+        r#"splitString(ip, by="[.]", index=0)"#,
+    ),
+    (
+        "CQL_TIMESTAMP_SECONDS",
+        "@timestamp > 1735084800",
+        "@timestamp > 1735084800000",
+    ),
+    (
+        "CQL_UNUSED_LOWER",
+        "lower(user) | groupBy(user, limit=max)",
+        "user := lower(user) | groupBy(user, limit=max)",
     ),
     (
         "CQL_UNEXPORTED_FIELD",
@@ -121,6 +365,7 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"path="C:\temp""#,
         r#"path="C:\\temp""#,
     ),
+    ("CQL_UNARY_PLUS", "x := +score", "x := score"),
     ("CQL_NEGATION_NO_EFFECT", "!lower(user)", "lower(user)"),
     (
         "CQL_SOURCE_DISCARDS_INPUT",
@@ -143,6 +388,28 @@ const CASES: &[(&str, &str, &str)] = &[
         "#repo=alpha_repo #event_simpleName=Logon UserName=*",
     ),
     (
+        "CQL_OPERATOR_TEXT",
+        r#"UserName contains "adm""#,
+        r#"UserName="*adm*""#,
+    ),
+    ("CQL_NULL_TEXT", "user.name is null", "not user.name=*"),
+    (
+        "CQL_FILTER_CONTRADICTION",
+        "a=x a=y",
+        r#"in(a, values=["x","y"])"#,
+    ),
+    ("CQL_FILTER_NO_EFFECT", "a!=x OR a!=y", "a!=x a!=y"),
+    (
+        "CQL_UNREACHABLE_BRANCH",
+        "case { *; a=x }",
+        "case { a=x; * }",
+    ),
+    (
+        "CQL_PATTERN_AS_TEXT",
+        "src_ip = 10.0.0.0/8",
+        r#"cidr(src_ip, subnet="10.0.0.0/8")"#,
+    ),
+    (
         "CQL_FIELD_COMPARE_LITERAL",
         r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | a = b"#,
         r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | test(a == b)"#,
@@ -151,11 +418,6 @@ const CASES: &[(&str, &str, &str)] = &[
         "CQL_FILTER_GLUED_TEXT",
         r#"UserName="admin"i"#,
         r#"UserName="admin" i"#,
-    ),
-    (
-        "CQL_REGEX_TAIL",
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#,
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded\/[a-z]+/i"#,
     ),
     (
         "CQL_BARE_FUNCTION_NAME",
@@ -232,6 +494,65 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
             "{accepted}: {result:?}"
         );
         assert_eq!(result.exit_code(true), 0, "{accepted}");
+    }
+}
+
+#[test]
+fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
+    for (query, field) in [
+        ("score := 3 | x := +score", "+score"),
+        ("x := a ++b", "+b"),
+        ("x := a * +b", "+b"),
+        ("x := a *\n +#type", "+#type"),
+        ("test(a == +b)", "+b"),
+        ("x := +5m", "+5m"),
+        ("x := lower(+b)", "+b"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_UNARY_PLUS")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{query}: {result:?}");
+        let span = warnings[0].span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], field);
+        assert!(warnings[0].message.contains(field), "{result:?}");
+    }
+    for query in [
+        "x := +(score)",
+        "x := + score",
+        r#"x := +"score""#,
+        "x := +now()",
+        "x := +a[0]",
+        "x := a + + 1",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SYNTAX"));
+    }
+    for query in [
+        "x := +1.25",
+        "x := +.5",
+        "x := +1.25e-4",
+        "x := a+b",
+        "x := a +b",
+        "x := a + b",
+        "x := a + 1",
+        "x := a ++1",
+        r#"score = "+score" | x := a+b // +score"#,
+        "in(a, values=[+b, +1])",
+        "default(field=a, value=+b)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNARY_PLUS")
+        );
     }
 }
 
@@ -592,6 +913,7 @@ fn only_a_line_comment_can_accept_a_warning() {
     let directive = "// cqlmatic accept CQL_SORT_HEAD: hidden inside a literal";
     for query in [
         format!(r#"kind=a | note := "{directive}" | sort(score) | head(3)"#),
+        format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)"),
         format!(r#"kind=a | regex("{directive}", field=message) | sort(score) | head(3)"#),
         format!("kind=a | sort(score) | head(3) /* {directive} */"),
         format!("kind=a | sort(score) | head(3) /*\n{directive}\n*/"),
@@ -605,9 +927,6 @@ fn only_a_line_comment_can_accept_a_warning() {
             "{query}: {result:?}"
         );
     }
-    // A string cannot span lines, so a line break inside quotes cannot start a comment.
-    let split = format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)");
-    assert_eq!(check(&split).outcome, Outcome::Invalid);
     // A line comment inside a subquery is still a comment of the query.
     let nested =
         format!("kind=a | join({{kind=b {directive}\n}}, field=k) | sort(score) | head(3)");
@@ -660,7 +979,7 @@ fn caveat_warnings_keep_a_query_ready() {
             "CQL_ARRAY_OUTPUT_REUSE",
         ),
         (
-            r#"correlate(A:{true},B:{true},sequence=true,within=1m,aggregation=[N:{count()} after:"B" before:"A"])"#,
+            r#"correlate(A:{true},B:{@timestamp <=> A.@timestamp},sequence=true,within=1m,aggregation=[N:{count()} after:"B" before:"A"])"#,
             "CQL_TIME_WINDOW_RUNTIME",
         ),
         (
