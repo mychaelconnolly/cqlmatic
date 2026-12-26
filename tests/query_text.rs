@@ -342,7 +342,6 @@ fn line_breaks_and_tabs_are_valid_output_text() {
         r#"c := "Line 1\nLine 2""#,
         r#"default(field=msg, value="\nmissing")"#,
         r#"eval(c="\nnext")"#,
-        r#"p="a\tb""#,
         r#"CommandLine=/C:\\Program\sFiles/i"#,
         r#"regex("C:\\\\Program\\sFiles")"#,
     ] {
@@ -400,7 +399,7 @@ fn compared_text_warns_about_control_escapes_without_a_drive_letter() {
     for query in [
         r#"path="\\temp\\new.exe""#,
         r#"payload="first\n second""#,
-        r#"eval("note\name"="a\tb")"#,
+        r#"eval(note="a\tb")"#,
         r#"in(path, values=["*\\bin\\tool.exe"])"#,
         r#"regex("foo\nbar", field=payload)"#,
     ] {

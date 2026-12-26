@@ -732,7 +732,6 @@ fn string_escapes() {
         assert!(token.contains('\\'), "{q}: {token}");
     }
     for q in [
-        r#"p="a\tb""#,
         r#"p="a\t b""#,
         r#"p="a\n""#,
         // The decoded character matches what the regex escape matches.
