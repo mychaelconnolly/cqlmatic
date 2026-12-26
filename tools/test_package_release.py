@@ -395,6 +395,18 @@ class ReleaseNameTests(unittest.TestCase):
                               "integrations/agent/AGENTS-snippet.md", "integrations/agent/SKILL.md"},
                              {finding.split(":")[0] for finding in found})
 
+    def test_release_missing_from_the_website_deploy_list_is_reported(self):
+        name = "tools/verify-site.py"
+        self.assertEqual(self.findings(self.guide(f'SITE_VERSIONS = ("0.0.1", "{RELEASE.VERSION}")', name)), [])
+        for versions in ('("0.0.1", "0.0.2")', '("0.0.1",\n                 "0.0.2")', f'("0.0.1", "{RELEASE.VERSION}0")'):
+            with self.subTest(versions=versions):
+                found = self.findings(self.guide("SITE_VERSIONS = " + versions, name))
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^tools/verify-site\.py:3: SITE_VERSIONS .*expected " + RELEASE.VERSION + "$")
+        files = self.checkout()
+        with patch.object(RELEASE, "VERSION", "99.0.0"):
+            self.assertIn(name, {finding.split(":")[0] for finding in self.findings(files)})
+
     def test_sentences_about_earlier_releases_keep_their_version(self):
         for line in ("CQLmatic 0.0.1 rejects states and checkpoints that record a pause.",
                      "You can inspect checkpoints from `0.0.1` through `0.0.9` as history.",
