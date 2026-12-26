@@ -315,7 +315,7 @@ fn discovery_report_keeps_other_streams_byte_identical() {
     );
 
     let hosted = Run::new(Transport::Mcp, 4);
-    let expected = mcp::step(&hosted.state, &[]).unwrap();
+    let expected = mcp::step(&hosted.state, &[]).unwrap().for_relay();
     let output = cli_support::command_in(&hosted.directory)
         .current_dir(&hosted.directory)
         .args(["env", "discover", "--mcp", "--state", "state.json"])
