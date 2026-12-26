@@ -796,6 +796,19 @@ fn a_saved_check_keeps_the_names_that_need_quotes() {
         ],
         "{outcome}"
     );
+
+    let (_, rechecked) = dir.check_json(query);
+    let rechecked = rechecked["diagnostics"].as_array().unwrap();
+    for name in [r#""one, two""#, r#""user\u00A0name""#, "plain"] {
+        let start = format!("Accepted field {name} (scope ");
+        assert!(
+            rechecked.iter().any(|diagnostic| {
+                diagnostic["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && diagnostic["message"].as_str().unwrap().starts_with(&start)
+            }),
+            "{name}: {rechecked:?}"
+        );
+    }
 }
 
 #[test]
