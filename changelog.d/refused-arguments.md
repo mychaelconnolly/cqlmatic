@@ -1,3 +1,4 @@
 - Catch missing `[]` in array argument names during local checks and generation.
 - Report malformed literal CIDR subnets and missing subnet or lookup arguments before a search.
 - Catch sort directions and types that do not fit the sort keys, and simultaneous order and reverse options.
+- Report unsupported lookup file suffixes and unused ad-hoc tables. Allow one-element lookup key lists in glob and CIDR modes.
