@@ -1537,3 +1537,59 @@ fn discovery_activation_reevaluates_stored_mixed_leads_and_keeps_notices_in_sync
             .is_err()
     );
 }
+
+#[test]
+fn a_map_with_more_sources_than_pending_work_holds_names_a_way_on() {
+    let dir = Temp::new();
+    let types: Vec<_> = (0..1_002).map(|n| format!("type_{n}")).collect();
+    let sources: Vec<(&str, &str, &[&str])> = types
+        .iter()
+        .map(|type_| ("synthetic_repo", type_.as_str(), &["user"][..]))
+        .collect();
+    let pack = dir.0.join("wide-pack.json");
+    fs::write(&pack, serde_json::to_vec(&pack_for(&sources)).unwrap()).unwrap();
+    let act = |action: Value| {
+        let request = dir.0.join("request.json");
+        fs::write(
+            &request,
+            json!({"schema_version":1,"action":action}).to_string(),
+        )
+        .unwrap();
+        cli_support::command_in(&dir.0)
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(dir.state_path())
+            .arg("--request")
+            .arg(request)
+            .output()
+            .unwrap()
+    };
+    let confirm = |types: &[String]| {
+        let expected: Vec<_> = types
+            .iter()
+            .map(|type_| scope(Some("synthetic_repo"), Some(type_)))
+            .collect();
+        let output = act(json!({"kind":"confirm-target","environment":environment(),
+            "scope":"selected-sources","context":"Synthetic wide map",
+            "expected_sources":expected}));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let import = json!({"kind":"import-pack","pack_file":pack});
+
+    confirm(&types[..1]);
+    let refused = act(import.clone());
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        message.contains("confirm-target with every source of this step in expected_sources"),
+        "{message}"
+    );
+
+    confirm(&types);
+    let imported = act(import);
+    assert!(imported.status.success(), "{imported:?}");
+    confirm(&types[..1]);
+    let state = read_state(&dir.state_path());
+    assert!(state.active_pack.is_some());
+    assert!(state.pending_inventory.is_empty());
+    assert_eq!(state.sources.iter().filter(|s| s.expected).count(), 1);
+}
