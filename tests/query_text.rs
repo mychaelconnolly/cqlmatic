@@ -471,3 +471,39 @@ fn generated_quoted_values_escape_unreadable_characters() {
     assert!(query.contains(r#""John\u00A0Smith""#), "{query}");
     assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
 }
+
+#[test]
+fn quoted_line_endings_are_read_as_text_and_keep_later_positions() {
+    use cqlmatic::language::{
+        ast::{Step, Value},
+        parser::parse,
+    };
+
+    for newline in ["\n", "\r\n"] {
+        let text = format!("first line{newline}second line %s");
+        let query = format!(r#"format("{text}", as=message)"#);
+        let parsed = parse(&query).unwrap();
+        let [Step::Call(call)] = parsed.steps.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(call.args[0].value, Value::String(text.clone()));
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+
+        let result = check(&format!(r#"message="{text}""#));
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+        assert_eq!(result.diagnostics[0].code, "CQL_STRING_ESCAPE_CONTROL");
+
+        let query = format!(r#"note := "{text}" | field="é\x""#);
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "CQL_STRING_ESCAPE");
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!((span.line, span.column), (2, 27));
+        assert_eq!(&query[span.start..span.end], r"\x");
+
+        let escaped = format!("note := \"first line\\{newline}second line\"");
+        assert_eq!(check(&escaped).outcome, Outcome::Invalid, "{escaped:?}");
+    }
+}
