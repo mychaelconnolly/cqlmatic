@@ -4388,7 +4388,7 @@ impl InventoryState {
         } else {
             if self.pending_inventory.len() >= MAX_PENDING_WORK {
                 return Err(fail(
-                    "Pending inventory work is limited to 1000 exact source identities.",
+                    "Pending inventory work is limited to 1000 sources. A confirmed source needs no entry there. Send confirm-target with every source of this step in expected_sources, then repeat the step. After an import, confirm-target takes the shorter list again.",
                 ));
             }
             self.pending_inventory.push(PendingInventoryWork {
