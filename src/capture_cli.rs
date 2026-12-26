@@ -8,8 +8,12 @@
 pub(crate) mod feedback;
 pub(crate) mod health;
 mod install;
+pub(crate) use install::same_state_file;
 
-use crate::{inventory_cli, setup_cli};
+use crate::{
+    inventory_cli::{self, default_inventory::Selected},
+    setup_cli,
+};
 use clap::{Args, ValueEnum};
 use cqlmatic::{
     app,
@@ -149,6 +153,8 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
     if args.install {
         return install::run(&args);
     }
+    // One lookup for the whole hook, so a failure is counted where the search would be recorded.
+    let state = inventory_cli::state_path(args.state.clone()).ok();
     let mut payload = Vec::new();
     if std::io::stdin()
         .take(MAX_PAYLOAD_BYTES + 1)
@@ -159,29 +165,28 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
         && hook.is_object()
     {
         if hook["hook_event_name"] == GUARD_EVENT && guards(args.client) {
-            if let Some(answer) = guard(&args, &hook) {
+            if let Some(answer) = guard(&args, state.as_deref(), &hook) {
                 let _ = crate::line(&answer);
             }
-        } else if capture(&args, &hook, &payload).is_err() {
-            count_failure(args.state, "hook-not-saved");
+        } else if let Some(state) = &state
+            && capture(&args, state, &hook, &payload).is_err()
+        {
+            count_failure(state, "hook-not-saved");
         }
-    } else {
-        count_failure(args.state, "hook-input-unreadable");
+    } else if let Some(state) = &state {
+        count_failure(state, "hook-input-unreadable");
     }
     Ok(0)
 }
 
 /// Counts a failure of the hook itself in the state's tally, still printing nothing: a hook's
 /// output can reach the model. Nothing is counted for a state file that does not exist.
-fn count_failure(state: Option<PathBuf>, reason: &str) {
-    let Ok(path) = inventory_cli::state_path(state) else {
-        return;
-    };
+fn count_failure(path: &Path, reason: &str) {
     if path.is_file()
-        && let Some(directory) = captures_directory(&path)
+        && let Some(directory) = captures_directory(path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(&path, &directory, reason);
+        let _ = tally(path, &directory, reason);
     }
 }
 
@@ -278,8 +283,11 @@ fn guards(client: Client) -> bool {
 /// failure. Once a recognized pre-search call reaches this function, check errors and unwinds
 /// surface as one fixed, redacted `additionalContext` notice with no permission decision, and a
 /// configured map that cannot load still runs static checks while noting lost map coverage.
-fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
-    guard_with(args, hook, default_guard_check)
+fn guard(args: &CaptureArgs, state: Option<&Path>, hook: &Value) -> Option<String> {
+    let state = state.filter(|path| path.file_name().is_some() && !path.is_dir());
+    guard_with(args, hook, |_, query, repository| {
+        crate::guard_check(query, state, repository)
+    })
 }
 
 fn guard_with<F>(args: &CaptureArgs, hook: &Value, check: F) -> Option<String>
@@ -299,17 +307,6 @@ where
         Ok(result) => result,
         Err(_) => Some(guard_failure_answer()),
     }
-}
-
-fn default_guard_check(
-    args: &CaptureArgs,
-    query: String,
-    repository: &str,
-) -> (Analysis, Option<InventoryState>, bool) {
-    let state = inventory_cli::state_path(args.state.clone())
-        .ok()
-        .filter(|path| path.file_name().is_some() && !path.is_dir());
-    crate::guard_check(query, state.as_deref(), repository)
 }
 
 fn evaluate_guard<F>(
@@ -452,26 +449,67 @@ fn ascii_json(value: Value) -> String {
     text
 }
 
+/// The heading and the lines within the limits. The longest lines are shortened first. Only when
+/// there are too many for that are lines left out, from the end.
 fn fit(heading: &str, lines: Vec<String>, (most_lines, most_characters): (usize, usize)) -> String {
-    let total = lines.len();
-    let mut kept = lines;
-    loop {
-        let mut text = vec![heading.to_owned()];
-        text.extend(kept.iter().cloned());
-        if kept.len() < total {
-            text.push(format!(
-                "- and {} more. Run cqlmatic check on the query to see all.",
-                total - kept.len()
-            ));
-        }
-        let joined = text.join("\n");
-        if kept.is_empty()
-            || text.len() <= most_lines && joined.encode_utf16().count() <= most_characters
-        {
-            return joined;
-        }
-        kept.pop();
+    const SHORTEST: usize = 120;
+    const LAST_LINE: usize = 100;
+    let size = |text: &str| text.encode_utf16().count();
+    let all: Vec<&str> = std::iter::once(heading)
+        .chain(lines.iter().map(String::as_str))
+        .collect();
+    let joined = all.join("\n");
+    if all.len() <= most_lines && size(&joined) <= most_characters {
+        return joined;
     }
+    let accepted = lines
+        .first()
+        .is_some_and(|line| line.starts_with("- Accepted blocking warnings in this query: "));
+    let (fixed, lines) = lines.split_at(usize::from(accepted));
+    let fixed_size: usize = fixed.iter().map(|line| size(line) + 1).sum();
+    let room = most_characters.saturating_sub(size(heading) + fixed_size + LAST_LINE);
+    let kept = lines
+        .len()
+        .min(most_lines.saturating_sub(2 + fixed.len()))
+        .min(room / (SHORTEST + 1));
+    // The most characters a line may have so that all kept lines fit.
+    let mut sizes: Vec<_> = lines[..kept].iter().map(|line| size(line)).collect();
+    sizes.sort_unstable();
+    let (mut left, mut most) = (room.saturating_sub(kept), usize::MAX);
+    for (done, size) in sizes.iter().enumerate() {
+        let share = left / (kept - done);
+        if *size > share {
+            most = share;
+            break;
+        }
+        left -= size;
+    }
+    let mut text = vec![heading.to_owned()];
+    text.extend_from_slice(fixed);
+    text.extend(lines[..kept].iter().map(|line| shortened(line, most)));
+    text.push(if kept < lines.len() {
+        format!(
+            "- and {} more. Run cqlmatic check on the query to see all.",
+            lines.len() - kept
+        )
+    } else {
+        "- A line that ends in ... is shortened. Run cqlmatic check on the query to see all.".into()
+    });
+    text.join("\n")
+}
+
+/// The line, cut so that it has at most `most` UTF-16 units with the three dots that show the cut.
+fn shortened(line: &str, most: usize) -> String {
+    if line.encode_utf16().count() <= most {
+        return line.to_owned();
+    }
+    let mut left = most.saturating_sub(3);
+    let fits = |c: &char| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
+    };
+    line.chars().take_while(fits).collect::<String>() + "..."
 }
 
 #[cfg(test)]
@@ -598,12 +636,17 @@ mod guard_tests {
     }
 }
 
-fn capture(args: &CaptureArgs, hook: &Value, payload: &[u8]) -> Result<(), Diagnostic> {
+fn capture(
+    args: &CaptureArgs,
+    state: &Path,
+    hook: &Value,
+    payload: &[u8],
+) -> Result<(), Diagnostic> {
     match call(hook, Some(payload), &args.server, args.client) {
-        Some(call) if search_arguments(&call).is_some() => record(args.state.clone(), call),
+        Some(call) if search_arguments(&call).is_some() => record(state, call),
         _ => {
             if search_on_other_server(hook, args.client) {
-                count_failure(args.state.clone(), "hook-server-not-matched");
+                count_failure(state, "hook-server-not-matched");
             }
             Ok(())
         }
@@ -611,37 +654,36 @@ fn capture(args: &CaptureArgs, hook: &Value, payload: &[u8]) -> Result<(), Diagn
 }
 
 /// Records a finished tool call when it is a search of the confirmed inventory's target.
-pub(crate) fn record(state: Option<PathBuf>, call: Call) -> Result<(), Diagnostic> {
+pub(crate) fn record(path: &Path, call: Call) -> Result<(), Diagnostic> {
     let Some(search) = search(call) else {
         return Ok(());
     };
-    let path = inventory_cli::state_path(state)?;
-    let Some(state) = inventory_cli::load_existing(&path)? else {
+    let Some(state) = inventory_cli::load_existing(path)? else {
         return Ok(());
     };
     let Some(environment) = state.target.as_ref().map(|target| &target.environment) else {
         return Ok(());
     };
-    let Some(directory) = captures_directory(&path) else {
+    let Some(directory) = captures_directory(path) else {
         return Ok(());
     };
     setup_cli::protect_directory(&directory)?;
-    let _in_flight = feedback::begin_capture(&path, &state, &search);
-    let accepted = feedback::evaluate_accepted_fields(&path, &state, environment, &search);
-    let outcome = match answer_probe(&path, &directory, &state, &search) {
+    let _in_flight = feedback::begin_capture(path, &state, &search);
+    let accepted = feedback::evaluate_accepted_fields(path, &state, environment, &search);
+    let outcome = match answer_probe(path, &directory, &state, &search) {
         Some(outcome) => outcome,
-        None => observe(&path, &directory, &state, environment, search),
+        None => observe(path, &directory, &state, environment, search),
     };
     if let Some(mut accepted) = accepted {
         accepted.capture_outcome = outcome.to_owned();
-        feedback::store_accepted_outcome(&path, accepted);
+        feedback::store_accepted_outcome(path, accepted);
     }
-    let counted = tally(&path, &directory, outcome);
+    let counted = tally(path, &directory, outcome);
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
     ) {
-        tidy(&path, &directory);
+        tidy(path, &directory);
     }
     counted
 }
@@ -690,6 +732,19 @@ fn answer_probe(
     }
 }
 
+/// Whether a value of a result is neither empty nor zero.
+fn has_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text.parse::<f64>() != Ok(0.0)
+        }
+        _ => true,
+    }
+}
+
 fn observe(
     path: &Path,
     directory: &Path,
@@ -703,11 +758,13 @@ fn observe(
     let Some(body) = search.body else {
         return "search-failed";
     };
-    match mcp::normalize(&body) {
+    let rows = match mcp::normalize(&body) {
         Ok(result) if result.rows.is_empty() => return "no-rows",
-        Ok(_) => {}
+        Ok(result) => result.rows,
         Err(_) => return "search-failed",
-    }
+    };
+    // A count that found nothing is a row too, but it shows no event of a new source.
+    let shows_events = rows.iter().flat_map(|row| row.values()).any(has_value);
     let Ok(hints) = app::inventory_hints(&search.query) else {
         return "query-not-read";
     };
@@ -722,7 +779,10 @@ fn observe(
     }) {
         return "not-creditable";
     }
-    let disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    let mut disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    if !shows_events {
+        disjunctive.clear();
+    }
     if hints.is_empty() {
         if !disjunctive.is_empty() {
             return match record_capture_hints(path, environment, disjunctive, Vec::new()) {
@@ -752,6 +812,9 @@ fn observe(
     let repo_covered = !exact_source && state.allows_observation_scope(&source);
     let type_covered = !exact_source && !repo_covered && state.is_type_represented(&source);
     if !exact_source && !repo_covered && !type_covered {
+        if !shows_events {
+            return "no-rows";
+        }
         let source_hints = vec![InventoryHint {
             source,
             fields: Vec::new(),
@@ -1048,6 +1111,16 @@ fn captures_directory(state: &Path) -> Option<PathBuf> {
     let mut name = state.file_name()?.to_os_string();
     name.push(".captures");
     Some(state.with_file_name(name))
+}
+
+/// The note of the installed hooks that serve this inventory. Hooks leave it beside the state
+/// file they were installed for, whichever inventory is chosen in its place now.
+fn hook_note(selected: &Selected) -> Option<PathBuf> {
+    [Some(&selected.path), selected.replaces.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| Some(captures_directory(state)?.join("hooks.json")))
+        .find(|note| note.is_file())
 }
 
 fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {

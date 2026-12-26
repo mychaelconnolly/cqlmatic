@@ -306,6 +306,16 @@ pub fn default_limit() -> u32 {
     200
 }
 
+fn default_join_limit() -> u32 {
+    200_000
+}
+
+fn deserialize_sort_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
@@ -348,8 +358,13 @@ pub enum Stage {
         order: Order,
         #[serde(default, rename = "type")]
         type_: SortType,
-        #[serde(default = "default_limit")]
-        limit: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_sort_limit"
+        )]
+        #[cfg_attr(test, schemars(with = "u32"))]
+        limit: Option<u32>,
     },
     Head {
         limit: u32,
@@ -373,7 +388,7 @@ pub enum Stage {
         include: Vec<String>,
         #[serde(default)]
         left: bool,
-        #[serde(default = "default_limit")]
+        #[serde(default = "default_join_limit")]
         limit: u32,
         max_matches: u32,
     },
@@ -485,7 +500,7 @@ pub enum Recipe {
         include: Vec<String>,
         #[serde(default)]
         left: bool,
-        #[serde(default = "default_limit")]
+        #[serde(default = "default_join_limit")]
         limit: u32,
         max_matches: u32,
     },
@@ -625,6 +640,20 @@ pub struct Grounding {
     pub missing: Vec<String>,
     pub conflicting: Vec<String>,
     pub stale: Vec<String>,
+    /// Mapped fields whose case-sensitive text comparisons had no sampled string values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values_not_compared: Vec<String>,
+    /// Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_sources: Vec<MappedSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct MappedSource {
+    pub selector: String,
+    /// When the map last observed the source, or null without a dated observation.
+    pub last_observed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
