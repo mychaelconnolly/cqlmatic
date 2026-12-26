@@ -2178,6 +2178,7 @@ fn format_counts_referenced_fields_and_checks_specifiers() {
         r#"format("%2$s", field=[user,user])"#,
         r#"format("%,.2f and %hX", field=[a,b])"#,
         r#"format("%,i", field=a)"#,
+        r#"format("%.2F", field=a)"#,
         r#"format("%1$tY-%<tm", field=@timestamp)"#,
         r#"format("%tY-%<tm-%<td", field=@timestamp)"#,
         r#"format("%s %<s", field=a)"#,
