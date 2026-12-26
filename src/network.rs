@@ -563,7 +563,7 @@ impl FalconClient {
             let status = response.status().as_u16();
             let advice = match status {
                 429 | 500..=599 => {
-                    "The sign-in service is busy or not available. It did not refuse the credentials. Run the command again later. A saved run can be resumed and keeps its answers."
+                    "The sign-in service is busy or not available. It did not refuse the credentials. Try again later. A saved run continues with --resume and keeps its answers. A run without --state needs a new --receipt path."
                 }
                 _ => "Verify region, credentials, and scopes locally.",
             };
@@ -3215,7 +3215,10 @@ mod tests {
                 assert_eq!(text.contains("region, credentials, and scopes"), refused);
                 assert_eq!(text.contains("did not refuse the credentials"), !refused);
             }
-            assert_eq!(sign_in.message.contains("later"), !refused, "{sign_in:?}");
+            // The same command would be refused: its state or its receipt exists by now.
+            for way_on in ["Try again later", "--resume", "new --receipt path"] {
+                assert_eq!(sign_in.message.contains(way_on), !refused, "{sign_in:?}");
+            }
         }
     }
 
