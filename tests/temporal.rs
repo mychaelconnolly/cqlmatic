@@ -56,13 +56,11 @@ fn temporal_functions_keep_native_arguments_and_caps() {
     ] {
         assert_eq!(check(q, false).outcome, Outcome::Invalid, "{q}");
     }
-    for q in [
-        "bucket(span=1month)",
-        "bucket(minSpan=1month)",
-        "bucket(span=1h@h)",
-    ] {
-        assert_ne!(check(q, false).outcome, Outcome::Ready, "{q}");
+    for q in ["bucket(span=1month)", "bucket(minSpan=1month)"] {
+        let r = check(q, false);
+        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
     }
+    assert_ne!(check("bucket(span=1h@h)", false).outcome, Outcome::Ready);
 }
 
 #[test]

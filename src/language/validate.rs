@@ -729,6 +729,11 @@ impl Checker<'_> {
                 );
                 transformed = Step::Call(call.clone());
                 &transformed
+            } else if let Step::Assign { field, value } = original_step
+                && let Some(call) = catalog::aliased_call(field, value)
+            {
+                transformed = Step::Call(call);
+                &transformed
             } else {
                 original_step
             };
@@ -855,38 +860,8 @@ impl Checker<'_> {
                             self.emit("CQL_ASSIGN_ALIAS", "Direct assignment and an explicit as argument cannot be combined; choose one output name.", Some(call), false);
                         }
                     }
-                    if let Some(call) = catalog::aliased_call(field, value) {
-                        let args = self.function(&call, tables, false, false, false, None);
-                        self.projected_reads(
-                            previous,
-                            projected.as_ref(),
-                            projected_origin,
-                            &removed,
-                            Some(&call),
-                        );
-                        if let Some(writes) = catalog::output_writes(&call) {
-                            for written in &writes.fields {
-                                removed.remove(written);
-                            }
-                            if let Some(fields) = &mut projected {
-                                fields.extend(writes.fields);
-                            }
-                        }
-                        if call.name.eq_ignore_ascii_case("rename") {
-                            for (old, new) in catalog::rename_bindings(&args) {
-                                if old != new {
-                                    removed.insert(old.into());
-                                    removed.remove(new);
-                                }
-                                if let Some(fields) = &mut projected {
-                                    fields.remove(old);
-                                    fields.insert(new.into());
-                                }
-                            }
-                            rename_present(&args, &mut present);
-                        }
-                    } else if let Some(call) = catalog::assigned_aggregate(value) {
-                        self.function(call, tables, false, false, false, None);
+                    if let Some(call) = catalog::assigned_aggregate(value) {
+                        self.function(call, tables, false, false, false);
                         self.projected_reads(
                             previous,
                             projected.as_ref(),
@@ -921,11 +896,9 @@ impl Checker<'_> {
                             present.insert(field.clone());
                         }
                     }
-                    if catalog::aliased_call(field, value).is_none() {
-                        removed.remove(field);
-                        if let Some(xs) = &mut projected {
-                            xs.insert(field.clone());
-                        }
+                    removed.remove(field);
+                    if let Some(xs) = &mut projected {
+                        xs.insert(field.clone());
                     }
                 }
                 Step::Case(branches) => {
@@ -991,7 +964,7 @@ impl Checker<'_> {
                     }
                     for (pattern, _) in arms {
                         if let Pattern::Predicate { call, negated } = pattern {
-                            self.function(call, tables, false, *negated, false, None);
+                            self.function(call, tables, false, *negated, false);
                         } else {
                             self.pattern(pattern, false, false);
                         }
@@ -1139,14 +1112,7 @@ impl Checker<'_> {
                     {
                         self.emit("CQL_TAIL_WITHOUT_TIMESTAMP", "tail requires @timestamp; the preceding steps removed it, so tail returns no events.", Some(c), true);
                     }
-                    let args = self.function(
-                        c,
-                        tables,
-                        false,
-                        false,
-                        preamble,
-                        index.checked_sub(1).map(|previous| &p.steps[previous]),
-                    );
+                    let args = self.function(c, tables, false, false, preamble);
                     self.strict_default(c, spec.name, &args);
                     if spec.name == "sort"
                         && args.get("limit").and_then(|v| v.text()) == Some("max")
@@ -1485,6 +1451,10 @@ impl Checker<'_> {
                         };
                     } else if matches!(effect, Effect::Aggregate | Effect::Correlation) {
                         present.clear();
+                        if matches!(spec.name, "transpose" | "worldMap") {
+                            projected = None;
+                            removed.clear();
+                        }
                     }
                     if matches!(effect, Effect::Aggregate | Effect::Correlation) {
                         aggregated = true;
@@ -1672,7 +1642,7 @@ impl Checker<'_> {
                 );
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
-                    && !matches!(value,Pattern::Text(s) if s.parse::<serde_json::Number>().is_ok())
+                    && !matches!(value,Pattern::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite))
                 {
                     self.emit(
                         "CQL_NUMERIC_FILTER",
@@ -1727,7 +1697,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-                self.function(c, tables, false, negated, false, None);
+                self.function(c, tables, false, negated, false);
             }
             Filter::Text(p) => {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
@@ -1769,7 +1739,7 @@ impl Checker<'_> {
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
             Value::Call(c) => {
-                self.function(c, tables, false, false, false, None);
+                self.function(c, tables, false, false, false);
             }
             Value::Array(xs) => {
                 for x in xs {
@@ -1824,8 +1794,8 @@ impl Checker<'_> {
     }
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
         self.mutation(field, call);
-        if super::plan::checked_field(field).is_err() || field.starts_with('#') {
-            self.emit("CQL_OUTPUT_FIELD", "Output fields must be nonempty data fields without forbidden control characters; tag fields are immutable.", call, false);
+        if super::plan::checked_field(field).is_err() {
+            self.emit("CQL_OUTPUT_FIELD", "Output field names must be nonempty and cannot contain forbidden control characters.", call, false);
         }
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
@@ -1852,7 +1822,7 @@ impl Checker<'_> {
                 if catalog::function(&c.name).is_some_and(|f| !f.scalar_computation()) {
                     self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", "This function is not qualified as a scalar computation in the current profile.", Some(c), false);
                 }
-                self.function(c, tables, true, false, false, None);
+                self.function(c, tables, true, false, false);
             }
             Value::Binary { left, right, .. } => {
                 self.scalar_value(left, tables);
@@ -1875,7 +1845,6 @@ impl Checker<'_> {
         scalar: bool,
         negated: bool,
         preamble: bool,
-        previous: Option<&Step>,
     ) -> BTreeMap<String, &'a Value> {
         let Some(resolved) = catalog::resolve(c) else {
             self.unsupported(
@@ -2036,7 +2005,7 @@ impl Checker<'_> {
         }
         if spec.name == "slidingTimeWindow"
             && let Some(value) = known_args.get("span")
-            && !value.text().is_some_and(super::plan::duration)
+            && !value.text().is_some_and(fixed_time_span)
             && !long_literal(value).is_some_and(|n| n > 0)
         {
             self.unsupported(
@@ -2175,8 +2144,34 @@ impl Checker<'_> {
         if spec.name == "setField" && !args.get("target").is_some_and(|v| has_parameter(v)) {
             match args.get("target") {
                 Some(Value::String(field)) => self.output_field(field, Some(c)),
-                Some(_) => self.unsupported("CQL_UNSUPPORTED_DYNAMIC_OUTPUT", "A computed output name cannot be proven to preserve immutable tag fields; use a literal data-field target.", Some(c), false),
+                Some(_) => self.unsupported("CQL_UNSUPPORTED_DYNAMIC_OUTPUT", "A computed output name is unknown until execution. Use a literal field target.", Some(c), false),
                 None => {}
+            }
+        }
+        if spec.name == "format"
+            && let Some(Value::Word(format)) = known_args.get("format")
+            && format.contains('%')
+        {
+            match bare_format_field_count(format) {
+                None => self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "The bare format contains an invalid format specifier.",
+                    Some(c),
+                    false,
+                ),
+                Some(count)
+                    if known_args
+                        .get("field")
+                        .is_some_and(|fields| fields.items().len() != count) =>
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_COUNT",
+                        "The format must reference one value for each field.",
+                        Some(c),
+                        false,
+                    )
+                }
+                Some(_) => {}
             }
         }
         if spec.name == "parseUri" && known_args.get("prefix").and_then(|v| v.text()) == Some("") {
@@ -2236,9 +2231,10 @@ impl Checker<'_> {
                 );
             }
             if spec.name == "parseFixedWidth"
-                && let (Some(Value::Array(columns)), Some(Value::Array(widths))) =
-                    (args.get("columns"), args.get("widths"))
-                && columns.len() != widths.len()
+                && let (Some(columns), Some(widths)) = (args.get("columns"), args.get("widths"))
+                && (matches!(columns, Value::Array(_)) || !has_parameter(columns))
+                && (matches!(widths, Value::Array(_)) || !has_parameter(widths))
+                && columns.items().len() != widths.items().len()
             {
                 self.emit(
                     "CQL_ARGUMENT_COUNT",
@@ -2439,9 +2435,9 @@ impl Checker<'_> {
         if matches!(spec.name, "bucket" | "timeChart") {
             for key in ["span", "minSpan"] {
                 if let Some(value) = known_args.get(key).and_then(|v| v.text())
-                    && !(super::plan::duration(value) || key == "span" && value == "auto")
+                    && !(fixed_time_span(value) || key == "span" && value == "auto")
                 {
-                    self.unsupported("CQL_UNSUPPORTED_BUCKET_SPAN", "Use auto for span or a positive fixed duration. Calendar, anchored and numeric minSpan forms are not qualified.", Some(c), false);
+                    self.unsupported("CQL_UNSUPPORTED_BUCKET_SPAN", "Use a positive duration, such as 1h or 1mon. For span, you can also use auto.", Some(c), false);
                 }
             }
             if let Some(Value::Array(units)) = args.get("unit")
@@ -2586,7 +2582,7 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses an approximate sketch; verify precision, caps and completeness. It is not an exact-ranking substitute.", Some(c)),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. The default map size guarantees exact ranking up to 24,576 distinct items. Verify precision, caps and completeness for your result.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
             "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
             "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
@@ -2612,32 +2608,8 @@ impl Checker<'_> {
         if spec.name == "default"
             && let Some(fields) = args.get("field")
         {
-            let fills_missing_only = args
-                .get("replaceEmpty")
-                .is_none_or(|value| !has_parameter(value) && value.boolean() == Some(false));
-            let fields = catalog::fields(fields);
-            // A tag can take a replacement only where the step before proves it is absent.
-            let replaces_tag = args.get("replaceEmpty").and_then(|v| v.boolean()) == Some(true)
-                && fields.iter().any(|field| field.starts_with('#'));
-            let selection = match previous {
-                Some(Step::Call(select)) if replaces_tag => literal_selection(select),
-                _ => None,
-            }
-            .filter(|selected| {
-                selected
-                    .iter()
-                    .all(|field| !field.contains('*') && !field.contains("[]"))
-            });
-            for field in fields {
-                let absent = selection
-                    .as_ref()
-                    .is_some_and(|selected| !selected.contains(&field))
-                    && super::plan::checked_field(&field).is_ok();
-                if field.starts_with('#') && (fills_missing_only || absent) {
-                    self.mutation(&field, Some(c));
-                } else {
-                    self.output_field(&field, Some(c));
-                }
+            for field in catalog::fields(fields) {
+                self.output_field(&field, Some(c));
             }
         }
         if spec.name == "eval" {
@@ -2655,6 +2627,10 @@ impl Checker<'_> {
                 written.insert(name.clone());
             }
         }
+        let rename_singleton = spec.name == "rename"
+            && args.contains_key("as")
+            && matches!(args.get("field"), Some(Value::Array(values))
+                if matches!(values.as_slice(), [field] if argument_type(field, "f")));
         for (name, value) in &args {
             if spec.name == "eval" {
                 continue;
@@ -2690,7 +2666,14 @@ impl Checker<'_> {
                 spec.name == "top" && name == "rest" && matches!(value, Value::Bool(_));
             let sample_number =
                 spec.name == "sample" && name == "percentage" && numeric_literal(value).is_some();
-            if !argument_type(value, kind) && !boolean_string && !sample_number {
+            if !(argument_type(value, kind)
+                || boolean_string
+                || sample_number
+                || kind == "P" && rename_singleton
+                || spec.name == "window"
+                    && name == "span"
+                    && value.text().is_some_and(fixed_time_span))
+            {
                 if kind == "d" && value.text().is_some() {
                     self.unsupported("CQL_UNSUPPORTED_DURATION", "Only positive whole-number fixed durations are supported; other relative-time spellings and explicit zero are unsupported.", Some(c), false);
                     continue;
@@ -2859,18 +2842,14 @@ impl Checker<'_> {
                     self.bindings.pop();
                 }
             } else if kind == "q[]" {
-                if let Value::Array(xs) = value {
-                    for x in xs {
-                        if let Value::Query { pipeline, .. } = x {
-                            self.filter_query(pipeline, c, tables);
-                        }
+                for item in value.items() {
+                    if let Value::Query { pipeline, .. } = item {
+                        self.filter_query(pipeline, c, tables);
                     }
                 }
             } else if kind == "e[]" {
-                if let Value::Array(xs) = value {
-                    for item in xs {
-                        self.scalar_value(item, tables);
-                    }
+                for item in value.items() {
+                    self.scalar_value(item, tables);
                 }
             } else if matches!(kind, "e" | "p") {
                 self.scalar_value(value, tables);
@@ -2993,10 +2972,7 @@ impl Checker<'_> {
                 continue;
             };
             let kind = spec.argument_kind(&rule.name).unwrap_or("");
-            let values = match *value {
-                Value::Array(values) => values.as_slice(),
-                value => std::slice::from_ref(value),
-            };
+            let values = value.items();
             if !rule.choices.is_empty()
                 && matches!(kind, "s" | "S" | "s[]")
                 && !(spec.name == "top" && rule.name == "rest")
@@ -3013,7 +2989,12 @@ impl Checker<'_> {
                                 .contains(&choice.to_ascii_lowercase().as_str())
                         } else {
                             rule.choices.iter().any(|allowed| {
-                                if kind == "b" || rule.choices == ["false", "true"] {
+                                if rule.choices == ["false", "true"]
+                                    || matches!(
+                                        (spec.name, rule.name.as_str()),
+                                        ("ioc:lookup", "type" | "confidenceThreshold")
+                                    )
+                                {
                                     allowed.eq_ignore_ascii_case(&choice)
                                 } else {
                                     allowed == &choice
@@ -3096,10 +3077,10 @@ impl Checker<'_> {
         }
         if spec.name == "rename" {
             if let Some(Value::Array(pairs)) = args.get("field").copied() {
-                if args.contains_key("as") {
+                if args.contains_key("as") && !rename_singleton {
                     self.emit(
                         "CQL_RENAME_FORM",
-                        "Use either scalar field with as, or explicit old/new pairs.",
+                        "Use one field with as, or list old/new pairs without as.",
                         Some(c),
                         false,
                     );
@@ -3118,14 +3099,7 @@ impl Checker<'_> {
                         if !has_parameter(&pair[1])
                             && let Some(new) = pair[1].text()
                         {
-                            if !outputs.insert(new) {
-                                self.emit(
-                                    "CQL_RENAME_FORM",
-                                    "Rename targets must be unique.",
-                                    Some(c),
-                                    false,
-                                );
-                            }
+                            outputs.insert(new);
                             self.output_field(new, Some(c));
                         }
                     }
@@ -3548,13 +3522,7 @@ impl Checker<'_> {
     ) {
         let aggregations = args
             .get("aggregation")
-            .and_then(|v| {
-                if let Value::Array(xs) = v {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                }
-            })
+            .map(|v| v.items())
             .unwrap_or_default();
         let names = mandatory
             .iter()
@@ -4002,10 +3970,10 @@ impl Checker<'_> {
             Value::Call(f)
                 if catalog::function(&f.name).is_some_and(|s| s.effect == Effect::Aggregate) =>
             {
-                self.function(f, tables, false, false, false, None);
+                self.function(f, tables, false, false, false);
             }
             Value::Call(f) if catalog::function(&f.name).is_none() => {
-                self.function(f, tables, false, false, false, None);
+                self.function(f, tables, false, false, false);
             }
             Value::Query {
                 label: None,
@@ -4490,20 +4458,28 @@ impl<'a> LiteralScan<'a> {
                 }
                 Step::Assign { field, value } => {
                     self.expression(value, query, live);
-                    if catalog::assigned_aggregate(value).is_some() {
-                        events.clear();
-                        live.replace(BTreeSet::from([field.clone()]));
-                    } else {
-                        if field == "@rawstring" {
+                    if let Some(call) = catalog::aliased_call(field, value) {
+                        if catalog::assigned_aggregate(value).is_some() {
                             events.clear();
-                        }
-                        if let Some(writes) = catalog::aliased_call(field, value)
-                            .as_ref()
-                            .and_then(catalog::output_writes)
-                        {
+                            match catalog::aggregate_outputs(&call) {
+                                Some((fields, true)) => live.extend_writes(fields),
+                                Some((fields, false)) => live.replace(fields),
+                                None => live.reset_unknown(),
+                            }
+                        } else if call.name.eq_ignore_ascii_case("rename") {
+                            events.clear();
+                            if let Some(resolved) = catalog::resolve(&call) {
+                                for (old, new) in catalog::rename_bindings(&resolved.arguments) {
+                                    if old != new {
+                                        live.remove(old);
+                                        live.write(new.to_owned());
+                                    }
+                                }
+                            }
+                        } else if let Some(writes) = catalog::output_writes(&call) {
                             if writes.dynamic_prefix.is_some()
                                 || !writes.preserves_existing
-                                || writes.fields.iter().any(|f| f == "@rawstring")
+                                || writes.fields.contains("@rawstring")
                             {
                                 events.clear();
                             }
@@ -4511,6 +4487,10 @@ impl<'a> LiteralScan<'a> {
                                 live.allow_dynamic(prefix);
                             }
                             live.extend_writes(writes.fields);
+                        }
+                    } else {
+                        if field == "@rawstring" {
+                            events.clear();
                         }
                         live.write(field.clone());
                     }
@@ -6208,7 +6188,7 @@ fn argument_type(v: &Value, kind: &str) -> bool {
         }
         "d" => v.text().is_some_and(super::plan::duration),
         "p" => argument_type(v, "e"),
-        "e[]" => matches!(v, Value::Array(xs) if xs.iter().all(|x| argument_type(x, "e"))),
+        "e[]" => v.items().iter().all(|x| argument_type(x, "e")),
         "v" => {
             matches!(
                 v,
@@ -6232,9 +6212,10 @@ fn argument_type(v: &Value, kind: &str) -> bool {
         "z" => {
             matches!(v, Value::String(s) | Value::Word(s) if super::ast::bare_field(s.strip_suffix("[]").unwrap_or(s)))
         }
-        "N" => {
-            matches!(v, Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || numeric_literal(x).is_some()))
-        }
+        "N" => v
+            .items()
+            .iter()
+            .all(|x| matches!(x, Value::Parameter(_)) || numeric_literal(x).is_some()),
         "B" => {
             matches!(v, Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || matches!(x, Value::Array(pair) if pair.len() == 2 && (matches!(pair[0], Value::Parameter(_)) || long_literal(&pair[0]).is_some_and(|n| (0..64).contains(&n))) && argument_type(&pair[1], "s"))))
         }
@@ -6246,10 +6227,8 @@ fn argument_type(v: &Value, kind: &str) -> bool {
         "u" => matches!(v, Value::Call(_)) || argument_type(v, "q"),
         "q" => matches!(v, Value::Query { label: None, attributes, .. } if attributes.is_empty()),
         "Q" => matches!(v, Value::Query { label: Some(_), .. }),
-        "Q[]" => {
-            matches!(v,Value::Array(xs) if xs.iter().all(|v|argument_type(v,"Q")))
-        }
-        "q[]" => matches!(v,Value::Array(xs)if xs.iter().all(|x|argument_type(x,"q"))),
+        "Q[]" => v.items().iter().all(|x| argument_type(x, "Q")),
+        "q[]" => v.items().iter().all(|x| argument_type(x, "q")),
         "g" => {
             matches!(v, Value::Call(_) | Value::Query { label: None, .. })
                 || matches!(v, Value::Array(xs) if xs.iter().all(|x| argument_type(x, "g")))
@@ -6328,6 +6307,72 @@ fn literal_selection(call: &Call) -> Option<BTreeSet<String>> {
     };
     (literal && argument_type(fields, "F")).then(|| catalog::fields(fields))
 }
+fn bare_format_field_count(mut format: &str) -> Option<usize> {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let exceeds = |digits: &str, max: u32| {
+        !digits.is_empty() && !digits.parse::<u32>().is_ok_and(|number| number <= max)
+    };
+    let mut fields = 0;
+    while let Some((_, directive)) = format.split_once('%') {
+        let (width, rest) = directive.split_at(digits(directive));
+        let (precision, rest) = rest
+            .strip_prefix('.')
+            .map_or(("", rest), |rest| rest.split_at(digits(rest)));
+        let rest = rest.strip_prefix('h').unwrap_or(rest);
+        let mut specifier = rest.chars();
+        let kind = specifier.next()?;
+        let precision_max = if "eEfFgG".contains(kind) {
+            19
+        } else {
+            1_048_576
+        };
+        if exceeds(width, 1_048_576) || exceeds(precision, precision_max) {
+            return None;
+        }
+        match kind {
+            '%' | 'n' => {}
+            't' | 'T'
+                if specifier.next().is_some_and(|modifier| {
+                    "HIklMSLNpzZsQYyjmdeaAbBCRTrDFc".contains(modifier)
+                }) =>
+            {
+                fields += 1
+            }
+            'b' | 'B' | 'c' | 'C' | 'd' | 'i' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'o' | 's'
+            | 'x' | 'X' => fields += 1,
+            _ => return None,
+        }
+        format = specifier.as_str();
+    }
+    Some(fields)
+}
+
+fn fixed_time_span(value: &str) -> bool {
+    if super::plan::duration(value) {
+        return true;
+    }
+    let value = value.trim();
+    let Some(offset) = value.find(|c: char| !c.is_ascii_digit()) else {
+        return false;
+    };
+    matches!(
+        value[offset..].trim_start(),
+        "mon"
+            | "month"
+            | "months"
+            | "q"
+            | "qtr"
+            | "quarter"
+            | "quarters"
+            | "y"
+            | "yr"
+            | "year"
+            | "years"
+    ) && value[..offset]
+        .parse::<u64>()
+        .is_ok_and(|number| number > 0)
+}
+
 /// Exact decimal comparison, without floating point, of `[0-9]+(\.[0-9]+)?` and an optional
 /// B, KB or KiB unit against 1 byte through 1 KiB.
 fn series_memlimit_in_range(value: &str) -> bool {
