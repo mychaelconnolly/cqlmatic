@@ -48,7 +48,8 @@ is only the synthetic example's target. No Falcon credentials are loaded by
 `--mcp`, and CQLmatic does not start, stop or attest completeness of those MCP jobs.
 The agent/tool host owns job cleanup. `--cancel` retains accepted evidence; an
 in-flight call must settle before `--resume` can continue with the remaining
-budgets. A cancellation request is not proof of remote cleanup. See
+budgets. `--resume --max-seconds SECONDS` continues a run that has used its time.
+A cancellation request is not proof of remote cleanup. See
 [cancel and resume](../../docs/ENVIRONMENT.md#cancel-and-resume-discovery) for
 strict settlement evidence, native owner limits and activation recovery.
 Discovery rejects responses over 8 MiB, field listings of more than 20,000 rows and

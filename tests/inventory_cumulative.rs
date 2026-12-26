@@ -1659,16 +1659,19 @@ fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
         json!({"kind": "prepare-discovery", "start": day(1), "end": day(2),
         "max_queries": 40, "max_seconds": 600}),
     );
-    let index = &prepared["action"]["run_index"];
-    let probe = &prepared["action"]["relay"]["probes"][0];
-    assert_eq!(probe["kind"], "volume-dataset", "{probe}");
-    let answer = ws.root.join("no-events.json");
-    write_json(&answer, &json!({"result": [{"total": 0}]}));
-    ws.call(json!({"kind": "dispatch-discovery", "run_index": index,
-        "probe_id": probe["probe_id"]}));
-    let ended = ws.call(json!({"kind": "discovery-step", "run_index": index,
-        "answers": [{"probe_id": probe["probe_id"], "result_file": answer}]}));
-    assert_eq!(ended["action"]["relay"]["status"], "failed", "{ended}");
+    let fail = |prepared: &Value, kind: &str, count: &str| {
+        let index = &prepared["action"]["run_index"];
+        let probe = &prepared["action"]["relay"]["probes"][0];
+        assert_eq!(probe["kind"], kind, "{probe}");
+        let answer = ws.root.join("no-events.json");
+        write_json(&answer, &json!({"result": [{count: 0}]}));
+        ws.call(json!({"kind": "dispatch-discovery", "run_index": index,
+            "probe_id": probe["probe_id"]}));
+        let ended = ws.call(json!({"kind": "discovery-step", "run_index": index,
+            "answers": [{"probe_id": probe["probe_id"], "result_file": answer}]}));
+        assert_eq!(ended["action"]["relay"]["status"], "failed", "{ended}");
+    };
+    fail(&prepared, "volume-dataset", "total");
     let unfinished = || {
         let output = ws
             .command()
@@ -1694,12 +1697,9 @@ fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
     ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
     let late = ws.call(
         json!({"kind": "prepare-discovery", "start": day(4), "end": day(5),
-        "max_queries": 40, "max_seconds": 1}),
+        "max_queries": 40, "max_seconds": 600}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    let index = &late["action"]["run_index"];
-    let ended = ws.call(json!({"kind": "next-probe", "run_index": index}));
-    assert_eq!(ended["action"]["state"], "failed", "{ended}");
+    fail(&late, "volume", "events");
     assert_eq!(unfinished(), 1);
     ws.import_native(&ws.run_native(native_sources_only_census_request(5, 6), &[], None));
     assert_eq!(unfinished(), 0);

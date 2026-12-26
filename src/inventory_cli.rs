@@ -235,6 +235,9 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
                 selectors::CONFIRM
             ),
         )
+    } else if message.starts_with(mcp::TIME_LIMIT_REACHED) {
+        // It holds only fixed words and numbers.
+        Diagnostic::error(&diagnostic.code, message)
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -1512,7 +1515,7 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
     for run in &status.discovery_runs {
         writeln!(
             out,
-            "Discovery {:?}: {}; queries {}/{}; elapsed {:.1}/{} seconds; sources {}",
+            "Discovery {:?}: {}; queries {}/{}; active {:.1} seconds, prepared for {}; sources {}",
             run.state_path,
             match run.status.as_str() {
                 "complete" => "run complete, pack activated",
@@ -2015,7 +2018,7 @@ fn retained_search_blocker(
 /// The way on for a paused run that nothing else blocks.
 fn paused_run_action(index: usize, relay: &mcp::State) -> String {
     if mcp::has_discovery_work_after_resume(relay) {
-        DiscoveryStepAdvice::Resume.message(index)
+        resume_advice(mcp::needs_more_time(relay)).message(index)
     } else {
         query_budget_action(false, relay.request.max_queries).to_owned()
     }
@@ -2029,9 +2032,6 @@ fn settled_run_action(
     relay: &mcp::State,
     now: &str,
 ) -> String {
-    if mcp::time_limit_passed(relay, now) {
-        return LOCAL_DEADLINE_ACTION.to_owned();
-    }
     if let Err(error) = check_discovery_predecessor_for(state, index, relay) {
         return stale_predecessor_action(index, &error).to_owned();
     }
@@ -2147,7 +2147,8 @@ fn out_of_time(relay: &mcp::State) -> bool {
 fn ended_search_action(index: usize, relay: &mcp::State) -> Option<String> {
     use DiscoveryStepAdvice as Advice;
     let last = mcp::last_ended_search(relay)?;
-    if out_of_time(relay) {
+    let more_time = mcp::needs_more_time(relay);
+    if !more_time && out_of_time(relay) {
         return (last.ending == mcp::SearchEnding::TimedOut)
             .then(|| ROW_LIMIT_DEADLINE_ACTION.to_owned());
     }
@@ -2163,7 +2164,11 @@ fn ended_search_action(index: usize, relay: &mcp::State) -> Option<String> {
         mcp::SearchEnding::FailedAfterStart if retry => Advice::FailedAfterStart,
         mcp::SearchEnding::FailedAfterStart => Advice::FailedAfterStartAgain,
     };
-    Some(advice.message(index))
+    Some(if more_time {
+        advice.message_with_time(index)
+    } else {
+        advice.message(index)
+    })
 }
 
 fn next_probe(
@@ -2221,6 +2226,8 @@ fn next_probe(
         .filter_map(Value::as_array)
         .flatten()
         .filter_map(|d| serde_json::from_value::<Diagnostic>(d.clone()).ok())
+        // The time limit of the run is reported below.
+        .filter(|d| !d.message.starts_with(mcp::TIME_LIMIT_REACHED))
         .map(|d| {
             if d.code == "MCP_UNKNOWN_PROBE" && !mcp::has_in_flight(&run.relay) {
                 json!({"code":d.code,"severity":d.severity,"message":
@@ -2265,9 +2272,9 @@ fn next_probe(
         || retained_row_limit(&run.relay);
     let legacy = !mcp::is_resumable(&run.relay);
     let query_limit = run.relay.request.max_queries;
-    let predecessor_error = run.predecessor_error.take();
-    let paused_action = run.paused_action.take();
-    let search_blocker = run.search_blocker.take();
+    let mut predecessor_error = run.predecessor_error.take();
+    let mut paused_action = run.paused_action.take();
+    let mut search_blocker = run.search_blocker.take();
     let recover_cleanup = phase == "cleanup-pending" && run.refusal.is_some();
     // Its arguments let the person look the search up on the host.
     let reserved = (phase == "cleanup-pending")
@@ -2298,6 +2305,7 @@ fn next_probe(
         diagnostics.push(safe_answer_diagnostic(&refusal.code, refusal.severity));
     }
     let mut expired = mcp::time_limit_passed(&run.relay, &discovery::timestamp());
+    let mut out_of_time = mcp::out_of_time(&run.relay);
     let mut relay_quiet = mcp::quiet_source_ids(&run.relay).ok().flatten();
     // Brief output omits it: it holds the view name and hashes.
     let cancellation_report = (!brief)
@@ -2328,8 +2336,8 @@ fn next_probe(
         }
     }
     if let Some(error) = failure {
-        // The answer has its own commit. Poll to finalize expiry, then verify the
-        // checkpoint even if polling could not write the inventory.
+        // The answer has its own commit. Poll to pause a run that is out of time, then verify
+        // the checkpoint even if polling could not write the inventory.
         let poll = step(vec![]);
         let saved = inspect_next_probe_run(path, Some(index), &writer)
             .map_err(|read_error| poll.err().unwrap_or(read_error))?;
@@ -2345,10 +2353,16 @@ fn next_probe(
         probe = None;
         reservation_failed = true;
         expired |= error.code == "MCP_DEADLINE";
+        out_of_time = mcp::out_of_time(&saved.relay);
+        predecessor_error = saved.predecessor_error;
+        paused_action = saved.paused_action;
+        search_blocker = saved.search_blocker;
         stale_predecessor = error.code == "INVENTORY_INPUT"
             && error.message
                 == format!("Discovery run_index {index}: {STALE_DISCOVERY_PREDECESSOR}");
-        diagnostics.push(reservation_diagnostic(error, outstanding.is_some()));
+        if out_of_time.is_none() || error.code != "MCP_DEADLINE" {
+            diagnostics.push(reservation_diagnostic(error, outstanding.is_some()));
+        }
     }
     let phase = if probe.is_some() { "probe" } else { &phase };
     // A new probe after an answer this call did not settle: something else is delivering.
@@ -2385,11 +2399,6 @@ fn next_probe(
             diagnostics.push(safe_answer_diagnostic("SEARCH_ROW_LIMIT", Severity::Error));
         }
         search_blocker.unwrap_or_else(|| row_limit_action(legacy, expired).to_owned())
-    } else if phase == "paused" && expired {
-        diagnostics.push(
-            json!({"code":"MCP_DEADLINE","severity":"error","message":LOCAL_DEADLINE_REASON}),
-        );
-        ended_action.unwrap_or_else(|| LOCAL_DEADLINE_ACTION.to_owned())
     } else if let Some(error) = predecessor_error {
         let action = stale_predecessor_action(index, &error);
         diagnostics.push(reservation_diagnostic(error, false));
@@ -2411,7 +2420,11 @@ fn next_probe(
                 _ => None,
             };
             if let Some(code) = code {
-                diagnostics.push(safe_answer_diagnostic(code, Severity::Error));
+                let mut diagnostic = safe_answer_diagnostic(code, Severity::Error);
+                if phase == "cancel-requested" {
+                    diagnostic["message"] = json!(mcp::CANCEL_REQUESTED);
+                }
+                diagnostics.push(diagnostic);
             }
         }
         next_action
@@ -2421,6 +2434,10 @@ fn next_probe(
     } else {
         next_action
     };
+    if let Some(limit) = out_of_time {
+        diagnostics
+            .push(json!({"code":limit.code,"severity":limit.severity,"message":limit.message}));
+    }
     let mut action = json!({"kind":"next-probe","run_index":index,"state":phase,
         "dispatched":dispatched,"settled":settled,"cost":cost,"next_action":next_action});
     let search = |mut probe: Value| {
@@ -2486,8 +2503,8 @@ fn next_probe(
 /// The outstanding probe's ID, when the search tool was to be called with exactly `arguments`.
 fn matching_probe_id(relay: &mcp::State, arguments: &Value) -> Option<String> {
     let probe_id = mcp::outstanding_probe_id(relay)?;
-    // No probe is offered once the run's time limit has passed or outside `needs-probes`.
-    let probe = mcp::inventory_probe(relay).ok()??;
+    // The result of a search that was handed out counts after the run's time limit too.
+    let probe = mcp::awaited_probe(relay)?;
     (probe["mcp"]["tool"] == cqlmatic::setup::SEARCH_TOOL
         && probe["mcp"]["arguments"] == *arguments)
         .then_some(probe_id)
@@ -2565,7 +2582,7 @@ fn next_probe_guidance(
         ),
         "complete" => format!("run_index={index} is complete."),
         "needs-probes" if expired && outstanding => format!(
-            "The time limit of run_index={index} has passed, so its reserved probe is not handed out again. If the search ran, submit its saved original result as answer with run_index={index}. If it never started, do not run it now. Save cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. Once settlement is confirmed, prepare a new run."
+            "The time limit of run_index={index} has passed, so its reserved probe is not handed out again. If the search ran, submit its saved original result as answer with run_index={index}. If it never started, do not run it now. Save cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. The answers are kept. If searches are left after that, submit resume-discovery with run_index={index} and max_seconds, 1 to 3600, to give this run more time."
         ),
         "needs-probes" if reservation_failed => FULL_STEP.to_owned(),
         "needs-probes" if refused => {
@@ -4540,7 +4557,7 @@ fn apply_locked_with_capture(
         InventoryAction::DiscoveryStep { run_index, .. }
         | InventoryAction::DispatchDiscovery { run_index, .. }
         | InventoryAction::PauseDiscovery { run_index }
-        | InventoryAction::ResumeDiscovery { run_index }
+        | InventoryAction::ResumeDiscovery { run_index, .. }
         | InventoryAction::SettleCancelledDiscovery { run_index, .. } => {
             Some(discovery_run_index(&state, *run_index)?)
         }
@@ -5061,8 +5078,11 @@ fn retained_blocker(
     if state.capability_blocked() {
         return None;
     }
-    let refused =
-        check_retained_searches_for_owner(state, Some(inventory_path), None, None, now).err()?;
+    let Err(refused) =
+        check_retained_searches_for_owner(state, Some(inventory_path), None, None, now)
+    else {
+        return run_out_of_time(state).map(inventory::RetainedRun::OutOfTime);
+    };
     let index: usize = refused
         .pointer
         .as_deref()?
@@ -5093,6 +5113,21 @@ fn retained_blocker(
         }
         Some(_) => inventory::RetainedRun::Settle(index),
     })
+}
+
+/// The latest paused run, if a resume continues it only with more time.
+fn run_out_of_time(state: &InventoryState) -> Option<usize> {
+    let index = state
+        .discovery_runs
+        .iter()
+        .rposition(|run| run.status == "paused")?;
+    let run = &state.discovery_runs[index];
+    let relay = mcp::inspect_state(Path::new(&run.state_path)).ok()?;
+    (verify_run_reference(state, run, &relay).is_ok()
+        && mcp::require_current_producer(&relay).is_ok()
+        && mcp::needs_more_time(&relay)
+        && check_discovery_predecessor_for(state, index, &relay).is_ok())
+    .then_some(index)
 }
 
 /// Refuses a batch whose shape is wrong before anything is locked or read.
@@ -5616,6 +5651,7 @@ enum DiscoveryStepAdvice {
     FailedAfterStart,
     FailedAfterStartAgain,
     Poll,
+    MoreTime,
 }
 
 /// What `prepare-discovery` needs to measure the same sources again.
@@ -5623,7 +5659,7 @@ const NEW_RUN_FIELDS: &str =
     "start, end, max_queries and max_seconds, plus the source_ids and field options of this run";
 
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
@@ -5638,6 +5674,7 @@ impl DiscoveryStepAdvice {
         Self::FailedAfterStart,
         Self::FailedAfterStartAgain,
         Self::Poll,
+        Self::MoreTime,
     ];
 
     fn message(self, index: usize) -> String {
@@ -5685,8 +5722,44 @@ impl DiscoveryStepAdvice {
             Self::Poll => format!(
                 "Submit next-probe with run_index={index} and no answer, and follow its next_action."
             ),
+            Self::MoreTime => format!(
+                "Submit resume-discovery with run_index={index} and max_seconds, 1 to 3600, to give this run more time. It keeps its answers."
+            ),
         }
     }
+
+    /// The same advice for a run that goes on only with more time.
+    fn message_with_time(self, index: usize) -> String {
+        let resume = format!("resume-discovery with run_index={index}");
+        self.message(index)
+            .replace(
+                &format!("{resume} to "),
+                &format!("{resume} and max_seconds, 1 to 3600, to "),
+            )
+            .replace(
+                &format!("{resume}."),
+                &format!("{resume} and max_seconds, 1 to 3600."),
+            )
+    }
+}
+
+fn resume_advice(needs_more_time: bool) -> DiscoveryStepAdvice {
+    if needs_more_time {
+        DiscoveryStepAdvice::MoreTime
+    } else {
+        DiscoveryStepAdvice::Resume
+    }
+}
+
+/// A refusal because the time limit is reached names the request that gives more time.
+fn relay_refusal(index: usize, mut diagnostic: Diagnostic) -> Diagnostic {
+    if diagnostic.message.starts_with(mcp::TIME_LIMIT_REACHED) {
+        diagnostic.message.push(' ');
+        diagnostic
+            .message
+            .push_str(&DiscoveryStepAdvice::MoreTime.message(index));
+    }
+    discovery_run_diagnostic(index, diagnostic)
 }
 
 fn cancellation_advice(index: usize) -> String {
@@ -5711,6 +5784,8 @@ fn discovery_step_advice(
         DiscoveryStepAdvice::Recover
     } else if outstanding {
         DiscoveryStepAdvice::Settle
+    } else if output.needs_more_time {
+        DiscoveryStepAdvice::MoreTime
     } else if output.status != "needs-probes" {
         return None;
     } else if output.probes.is_empty() {
@@ -5861,6 +5936,12 @@ fn action_brief(action: &Value) -> Value {
                 && *code == diagnostic.code
             {
                 terminal.clone()
+            } else if diagnostic.message.starts_with(mcp::TIME_LIMIT_REACHED)
+                || diagnostic.message == mcp::CANCEL_REQUESTED
+                || diagnostic.code == mcp::TIME_ESTIMATE
+            {
+                // These hold only fixed words and numbers.
+                json!(diagnostic)
             } else if answer_reason(&diagnostic.code).is_some() {
                 safe_answer_diagnostic(&diagnostic.code, diagnostic.severity)
             } else {
@@ -5868,10 +5949,11 @@ fn action_brief(action: &Value) -> Value {
                 projected.severity = diagnostic.severity;
                 json!(projected)
             };
-            if !diagnostics
-                .iter()
-                .any(|d: &Value| d["code"] == projected["code"])
-            {
+            // A search can time out in a run that also reached its own time limit.
+            if !diagnostics.iter().any(|d: &Value| {
+                d["code"] == projected["code"]
+                    && (d["code"] != "MCP_DEADLINE" || d["message"] == projected["message"])
+            }) {
                 diagnostics.push(projected);
             }
         }
@@ -5885,9 +5967,9 @@ fn action_brief(action: &Value) -> Value {
             .as_u64()
             .and_then(|index| usize::try_from(index).ok())
             .is_some_and(|index| {
-                DiscoveryStepAdvice::ALL
-                    .into_iter()
-                    .any(|advice| advice.message(index) == next)
+                DiscoveryStepAdvice::ALL.into_iter().any(|advice| {
+                    advice.message(index) == next || advice.message_with_time(index) == next
+                })
             })
     };
     if let Some((_, _, guidance)) = terminal {
@@ -6050,6 +6132,11 @@ fn action_brief(action: &Value) -> Value {
         compact["cost"] = json!({"searches":searches});
         if let Some(bytes) = cost["answer_bytes"].as_u64() {
             compact["cost"]["answer_bytes"] = json!(bytes);
+        }
+        if let Some(time) = cost.get("time") {
+            for key in ["used_seconds", "left_seconds", "limit_seconds"] {
+                compact["cost"]["time"][key] = json!(time[key].as_u64());
+            }
         }
     }
     // Parser review counts are numbers and their guidance is fixed text.
@@ -7182,11 +7269,12 @@ fn check_retained_searches_with_prior(
         }
         check_retained_run(&relay, mcp::earlier_release_ended(&relay, now))
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
-        // A paused run that has used its whole time limit, or that an earlier listing limit
-        // stopped, has no budget left to keep.
+        // A paused run that an earlier listing limit stopped has no budget left to keep. One that
+        // has used its whole time limit has only its answers to keep, if this build can go on.
         if relay.status == "paused"
             && mcp::is_resumable(&relay)
-            && !mcp::time_limit_passed(&relay, now)
+            && (!mcp::time_limit_passed(&relay, now)
+                || (!relay.answers.is_empty() && mcp::require_current_producer(&relay).is_ok()))
             && !mcp::ended_on_unlimited_listing(&relay)
             && mcp::has_discovery_work_after_resume(&relay)
             && selected_run.is_none()
@@ -7201,17 +7289,23 @@ fn check_retained_searches_with_prior(
                 .verified_predecessor(&relay.pack)
                 .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 .map(str::to_owned);
-            identical_paused.push((index, relay.producer_version, predecessor));
+            let needs_more_time = mcp::needs_more_time(&relay);
+            identical_paused.push((index, relay.producer_version, predecessor, needs_more_time));
         }
     }
-    for (index, producer, expected) in identical_paused {
+    for (index, producer, expected, needs_more_time) in identical_paused {
         if retained_predecessors(state, prior)?
             .matches_predecessor(&producer, expected.as_deref())?
         {
             return Err(discovery_run_failure(
                 index,
                 &format!(
-                    "An identical discovery request is safely paused. Submit resume-discovery with run_index {index} to retain its accepted captures and remaining budget."
+                    "An identical discovery request is safely paused. Submit resume-discovery with run_index {index}{} to retain its accepted captures and remaining budget.",
+                    if needs_more_time {
+                        " and max_seconds, 1 to 3600,"
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -8199,7 +8293,7 @@ fn apply(
                 .and_then(Option::as_ref)
                 .ok_or_else(|| fail("Selected discovery lock is missing."))?;
             let output = mcp::dispatch_inventory(relay, owner, &probe_id)
-                .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+                .map_err(|diagnostic| relay_refusal(run_index, diagnostic))?;
             run.status = output.status.into();
             run.answered = output.answered;
             sync_quiet_sources(run, &output);
@@ -8225,7 +8319,11 @@ fn apply(
             sync_quiet_sources(run, &output);
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
-            Ok(json!({"relay":output,"executes_searches":false}))
+            let mut reply = json!({"relay":output,"executes_searches":false});
+            if output.needs_more_time {
+                reply["next_action"] = json!(DiscoveryStepAdvice::MoreTime.message(run_index));
+            }
+            Ok(reply)
         }
         InventoryAction::SettleCancelledDiscovery {
             run_index,
@@ -8259,7 +8357,10 @@ fn apply(
             Ok(json!({"relay":output,
                 "next_action":settled_run_action(state, path, run_index, &settled, now),"executes_searches":false}))
         }
-        InventoryAction::ResumeDiscovery { run_index } => {
+        InventoryAction::ResumeDiscovery {
+            run_index,
+            max_seconds,
+        } => {
             let run_index = discovery_run_index(state, run_index)?;
             if state.capability_blocked() {
                 return Err(fail(
@@ -8276,8 +8377,8 @@ fn apply(
                 .get(run_index)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| fail("Selected discovery lock is missing."))?;
-            let output = mcp::resume_inventory(relay, owner)
-                .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            let output = mcp::resume_inventory(relay, owner, max_seconds)
+                .map_err(|diagnostic| relay_refusal(run_index, diagnostic))?;
             if !matches!(run.status.as_str(), "complete" | "superseded") {
                 run.elapsed_seconds = resumable_elapsed(&run.state_path)
                     .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
@@ -8381,7 +8482,7 @@ fn import_run_advice(
             "Promote or recover it first with discovery-step (run_index: {index}, answers: [])."
         ),
         "needs-probes" | "paused" if relay.session.is_none() => UNSUPPORTED_DISCOVERY.into(),
-        "needs-probes" | "paused" if !mcp::has_search_allowance(relay, now)? => {
+        "needs-probes" | "paused" if !mcp::has_search_allowance(relay) => {
             "The run has no remaining search allowance.".into()
         }
         _ => {
@@ -8410,7 +8511,9 @@ fn import_run_advice(
                     format!("Blocked from continuing ({}).", blocker.message)
                 }
             } else {
-                let action = if relay.status == "paused" {
+                let action = if mcp::needs_more_time(relay) {
+                    "resume-discovery and max_seconds, 1 to 3600"
+                } else if relay.status == "paused" {
                     "resume-discovery"
                 } else {
                     "next-probe"
@@ -10293,15 +10396,24 @@ fn interactive(
             let index = discovery_run_index(&state, run_index)?;
             let run = &state.discovery_runs[index];
             if let Some(target) = &state.target {
+                let time = mcp::inspect_state(Path::new(&run.state_path))
+                    .ok()
+                    .and_then(|relay| mcp::cost(&relay, 0).time);
+                let seconds = match time {
+                    Some(time) => format!(
+                        "{} seconds, {} seconds left",
+                        time.limit_seconds, time.left_seconds
+                    ),
+                    None => format!("{} seconds", run.max_seconds),
+                };
                 notice(&format!(
-                    "Run {index}   CID {}   {:?}\nView: {}\nFrom {} to {}\nLimit: {} searches and {} seconds\nSources: {}",
+                    "Run {index}   CID {}   {:?}\nView: {}\nFrom {} to {}\nLimit: {} searches and {seconds}\nSources: {}",
                     target.environment.tenant,
                     target.environment.cloud,
                     crate::human(&target.environment.view),
                     run.start,
                     run.end,
                     run.max_queries,
-                    run.max_seconds,
                     run.source_ids.join(", ")
                 ))?;
             }
@@ -10428,7 +10540,25 @@ fn interactive(
             }
         }
         "pause" => InventoryAction::PauseDiscovery { run_index: None },
-        "resume" => InventoryAction::ResumeDiscovery { run_index: None },
+        "resume" => {
+            let out_of_time = state.discovery_runs.last().is_some_and(|run| {
+                mcp::inspect_state(Path::new(&run.state_path))
+                    .is_ok_and(|relay| mcp::needs_more_time(&relay))
+            });
+            let max_seconds = out_of_time
+                .then(|| {
+                    prompt("The run reached its time limit. More time in seconds [1 to 3600]")?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=3600).contains(n))
+                        .ok_or_else(|| fail("Enter a time from 1 to 3600 seconds."))
+                })
+                .transpose()?;
+            InventoryAction::ResumeDiscovery {
+                run_index: None,
+                max_seconds,
+            }
+        }
         "poll" => InventoryAction::DiscoveryStep {
             answers: vec![],
             run_index: None,

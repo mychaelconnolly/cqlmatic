@@ -2033,6 +2033,16 @@
               "type": "string",
               "const": "resume-discovery"
             },
+            "max_seconds": {
+              "description": "New time for the run, in seconds from this resume on. It replaces what is left.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1
+            },
             "run_index": {
               "type": [
                 "integer",

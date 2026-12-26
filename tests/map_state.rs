@@ -791,10 +791,10 @@ fn a_retry_without_an_answer_leaves_a_quiet_source_quiet() {
             json!({"kind":"confirm-quiet-source","source_id":id("alpha"),
             "reason":"Switched off","reviewed_at":day(20)}),
         );
-        let retry = |start, max_seconds| {
+        let retry = |start, max_queries, max_seconds| {
             map.act(quick("sources-only"));
             map.act(json!({"kind":"prepare-discovery","start":day(start),
-                "end":day(start + 1),"max_queries":10,"max_seconds":max_seconds}));
+                "end":day(start + 1),"max_queries":max_queries,"max_seconds":max_seconds}));
         };
         // What status says once the map is back in its own mode.
         let quiet = |open: bool| {
@@ -812,16 +812,27 @@ fn a_retry_without_an_answer_leaves_a_quiet_source_quiet() {
             assert!(!complete(&brief), "{mode}: {brief}");
         };
         quiet(false);
-        // This run ends before it counted anything.
-        retry(6, 1);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // This run ends before it counted anything: its only search timed out.
+        retry(6, 1, 600);
+        let probe = map.act(json!({"kind":"next-probe","run_index":2}));
+        let timeout: Value =
+            serde_json::from_str(include_str!("fixtures/mcp/hosted-timeout.json")).unwrap();
+        map.act(json!({"kind":"next-probe","run_index":2,"answer":{
+            "probe_id":probe["action"]["probe"]["probe_id"],
+            "result_file":map.file("timeout.json", &timeout)}}));
+        map.act(json!({"kind":"resume-discovery","run_index":2}));
         let ended = map.act(json!({"kind":"next-probe","run_index":2}));
         assert_eq!(ended["action"]["state"], "failed", "{ended}");
         quiet(false);
         // These can still count, so the measurement is open work.
-        retry(8, 600);
+        retry(7, 10, 1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let late = map.act(json!({"kind":"next-probe","run_index":3}));
+        assert_eq!(late["action"]["state"], "paused", "{late}");
         quiet(true);
-        map.act(json!({"kind":"pause-discovery","run_index":3}));
+        retry(8, 10, 600);
+        quiet(true);
+        map.act(json!({"kind":"pause-discovery","run_index":4}));
         quiet(true);
 
         // Events end it.

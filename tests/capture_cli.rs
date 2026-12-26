@@ -3,6 +3,8 @@ mod cli_support;
 use cli_support::copy_runner;
 #[cfg(unix)]
 use cli_support::wait_until_runnable;
+#[path = "support/relay_clock.rs"]
+mod relay_clock;
 
 use cqlmatic::{
     contracts::{EnvironmentId, Scope},
@@ -2780,6 +2782,21 @@ fn capture_answers_the_outstanding_probe_of_a_run() {
     assert_eq!(done["cost"]["searches"]["used"], 2);
     assert_eq!(home.tally(), json!({"probe-answered": 2}));
     assert!(home.saved().get("captured_observations").is_none());
+}
+
+#[test]
+fn capture_keeps_a_probe_result_that_comes_after_the_time_limit() {
+    let home = Temp::new();
+    let first = home.probing();
+    let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
+    let checkpoint = state["discovery_runs"][0]["state_path"].as_str().unwrap();
+    relay_clock::let_time_pass(Path::new(checkpoint), 3600);
+    let counted = json!(body(json!([{"events": 10}])));
+    home.capture(probe_search(&first["probe"], counted));
+    assert_eq!(home.tally(), json!({"probe-answered": 1}));
+    let paused = home.next_probe();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["diagnostics"][0]["code"], "MCP_DEADLINE", "{paused}");
 }
 
 #[test]

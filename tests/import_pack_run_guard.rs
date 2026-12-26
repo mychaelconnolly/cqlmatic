@@ -668,6 +668,31 @@ fn assert_only_override(advice: &str) {
 }
 
 #[test]
+fn a_run_without_time_left_blocks_an_import_until_it_gets_more_time() {
+    let inv = Inventory::new(&["expected"]);
+    let run = inv.prepare(4);
+    inv.pause(&run);
+    run.edit(|state| {
+        // Periods are not part of the binding hash. Keep the start after creation, and use up
+        // the time limit without a clock-dependent wait.
+        state["created_at"] = json!(START);
+        state["session"]["periods"] = json!([{"start":START,"end":END}]);
+        rebind_checkpoint(state);
+    });
+    let request = inv.import("imported", "Extra", false);
+    let diagnostic = inv.blocked(&request, 0);
+    assert!(
+        message(&diagnostic).contains("resume-discovery and max_seconds, 1 to 3600 (run_index: 0)"),
+        "{diagnostic}"
+    );
+    inv.call(json!({"kind":"resume-discovery","run_index":0,"max_seconds":600}));
+    let probe = inv.next(&run);
+    let done = inv.settle(&run, &probe);
+    assert_eq!(done["action"]["relay"]["status"], "complete", "{done}");
+    assert_eq!(inv.call(request)["action"]["pack_updated"], true);
+}
+
+#[test]
 fn owner_format_plan_and_allowance_blockers_only_offer_override() {
     for (problem, expected) in [
         ("owner", "different inventory"),
@@ -675,7 +700,6 @@ fn owner_format_plan_and_allowance_blockers_only_offer_override() {
         ("format-unknown", "format or plan"),
         ("unknown-plan", "format or plan"),
         ("query-budget", "no remaining search allowance"),
-        ("time-budget", "no remaining search allowance"),
     ] {
         let inv = Inventory::new(&["expected"]);
         let run = inv.prepare(1);
@@ -703,16 +727,6 @@ fn owner_format_plan_and_allowance_blockers_only_offer_override() {
                         ["status"],
                     "paused"
                 );
-            }
-            "time-budget" => {
-                inv.pause(&run);
-                run.edit(|state| {
-                    // Periods are not part of the binding hash. Keep the start after creation,
-                    // and consume the active-time limit without a clock-dependent wait.
-                    state["created_at"] = json!(START);
-                    state["session"]["periods"] = json!([{"start":START,"end":END}]);
-                    rebind_checkpoint(state);
-                });
             }
             _ => unreachable!(),
         }
