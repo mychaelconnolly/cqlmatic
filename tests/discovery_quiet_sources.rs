@@ -514,6 +514,7 @@ fn mixed_and_empty() {
         assert!(saved.get("quiet_source_ids").is_none());
         assert!(dir.saved()["active_pack"].is_null());
         assert_eq!(run.last["diagnostics"][0]["message"], EMPTY_LISTING_REASON);
+        assert_eq!(run.last["source_id"], id("bravo"));
         let brief = call_brief(&dir, json!({"kind":"discovery-step","answers":[]}));
         assert_eq!(
             brief["action"]["diagnostics"][0]["message"],
