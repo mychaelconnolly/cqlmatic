@@ -884,7 +884,7 @@ fn correlation_aggregation_constraints_read_inputs_before_assigned_reducers() {
     for body in [
         "n:=count()",
         "count(as=n)",
-        "case {true | v:=1; * | v:=2}|n:=count()|head(1)",
+        "case {user=a | v:=1; * | v:=2}|n:=count()|head(1)",
         "user match {a => v:=1; * => v:=2}|n:=count()|head(1)",
     ] {
         let result = app::check(
@@ -910,9 +910,9 @@ fn correlation_constraints_preserve_preaggregate_branch_writes() {
     let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
     for body in [
         "constrained:=1|n:=count()",
-        "case {true | constrained:=1; * | constrained:=1}|n:=count()|head(1)",
+        "case {user=a | constrained:=1; * | constrained:=1}|n:=count()|head(1)",
         "user match {a => constrained:=1; * => constrained:=1}|n:=count()|head(1)",
-        "case {true | constrained:=1; * | drop(constrained)}|constrained:=1|n:=count()",
+        "case {user=a | constrained:=1; * | drop(constrained)}|constrained:=1|n:=count()",
     ] {
         let result = app::check(
             CheckRequest {
