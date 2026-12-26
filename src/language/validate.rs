@@ -3165,7 +3165,11 @@ impl Checker<'_> {
     fn array_name_values(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
         let name = match function {
             "array:contains" | "array:length" | "array:regex" => "array",
-            "array:sort" | "array:dedup" | "array:rename" => "asArray",
+            "array:sort"
+            | "array:dedup"
+            | "array:rename"
+            | "matchAsArray"
+            | "bitfield:extractFlagsAsArray" => "asArray",
             _ => return,
         };
         if let Some(value) = args.get(name).and_then(|v| catalog::static_field_name(v))
