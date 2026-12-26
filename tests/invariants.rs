@@ -960,8 +960,8 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     }
     for query in [
         "count(field=\"\\u0000\")",
-        "eval(\"#type\"=\"changed\")",
-        "count(as=\"#tag\")",
+        "eval(\"\"=\"changed\")",
+        "count(as=\"\")",
         "split(field=items,by=\",\")",
     ] {
         let result = app::check(

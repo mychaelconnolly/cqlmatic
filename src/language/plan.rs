@@ -61,7 +61,7 @@ fn scalar(v: &Scalar) -> Value {
     }
 }
 
-fn regex_literal(s: &str) -> String {
+pub(super) fn regex_literal(s: &str) -> String {
     let mut out = String::from("\\A");
     for c in s.chars() {
         match c {
@@ -80,7 +80,7 @@ fn regex_literal(s: &str) -> String {
     out
 }
 
-fn equality(f: &str, v: &Scalar) -> Result<Filter> {
+pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
     checked_field(f)?;
     match v {
         Scalar::Text(s) => {
@@ -285,6 +285,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
                     left: Box::new(word(left)),
                     op: comparison(*operator, true).into(),
                     right: Box::new(word(right)),
+                    range: None,
                 })],
             )))
         }
@@ -323,6 +324,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             left: Box::new(expression(left, depth + 1)?),
             op: comparison(*operator, true).into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
         Expression::Unary { operator, value } => Ok(Value::Unary {
             op: match operator {
@@ -373,6 +375,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             }
             .into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
         Expression::NamedQuery {
             name,

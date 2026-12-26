@@ -102,6 +102,33 @@ fn assert_no_ambiguity(result: &Analysis) {
 }
 
 #[test]
+fn bucket_keys_and_time_chart_series_resolve_their_record_kind() {
+    let pack = datasets(&["traffic", "event"]);
+    for steps in [
+        "groupBy(#event.dataset)",
+        "bucket(field=[#event.dataset], span=1d, function=count())",
+        "timeChart(series=#event.dataset, span=1d, function=count())",
+    ] {
+        let query = format!("#repo=fw_repo | {steps}");
+        for strict in [false, true] {
+            let result = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: query.clone(),
+                    context: Context {
+                        require_observed: strict,
+                        ..Context::default()
+                    },
+                },
+                Some(&pack),
+            );
+            assert_no_ambiguity(&result);
+        }
+    }
+}
+
+#[test]
 fn multi_dataset_top_proceeds_with_a_notice_without_strict_observation() {
     let pack = datasets(&["traffic", "event"]);
     let result = check("#repo=fw_repo | top(dst)", Some(&pack), false);
@@ -755,7 +782,6 @@ fn only_non_assigning_filter_calls_can_precede_kind_separation() {
     for query in [
         r#"#repo=fw_repo | regex("(?<kind>.*)", field=src) | kind=a | top(dst)"#,
         r#"#repo=fw_repo | regex("a", field=src, strict=false) | groupBy([kind])"#,
-        r#"#repo=fw_repo | test(src == "a") | groupBy([kind])"#,
         r#"#repo=fw_repo | match(file="labels.csv", field=user) | groupBy([kind])"#,
         r#"#repo=fw_repo | eval(kind="a") | kind=a | top(dst)"#,
     ] {
@@ -769,7 +795,7 @@ fn only_non_assigning_filter_calls_can_precede_kind_separation() {
         assert_eq!(ambiguity(&result).severity, Severity::Info, "{query}");
     }
     let filtered = check(
-        r#"#repo=fw_repo | in(src, values=["a"]) | regex("a", field=src) | wildcard("a", field=src) | kind=a | top(dst)"#,
+        r#"#repo=fw_repo | in(src, values=["a"]) | regex("a", field=src) | wildcard("a", field=src) | test(src == "a") | kind=a | top(dst)"#,
         Some(&pack),
         false,
     );

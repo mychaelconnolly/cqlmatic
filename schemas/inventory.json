@@ -85,6 +85,33 @@
           ]
         },
         {
+          "description": "Record that a source is known to be quiet, on a zero this inventory holds for it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "confirm-quiet-source"
+            },
+            "reason": {
+              "description": "Why no events are expected, in the user's words.",
+              "type": "string"
+            },
+            "reviewed_at": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "reason",
+            "reviewed_at"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "evidence": {
@@ -578,6 +605,13 @@
         "end": {
           "type": "string"
         },
+        "events_source_ids": {
+          "description": "Selected sources whose accepted volume answer showed events, while the run is incomplete.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "max_queries": {
           "type": "integer",
           "format": "uint32",
@@ -684,6 +718,50 @@
         "view"
       ]
     },
+    "EventsEvidence": {
+      "type": "string",
+      "enum": [
+        "census",
+        "refresh",
+        "discovery-run",
+        "native-run",
+        "query-result",
+        "pack"
+      ]
+    },
+    "EventsSeen": {
+      "description": "Saved evidence that a source had events.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "description": "The count, when the evidence is a census or a refresh.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "evidence": {
+          "$ref": "#/$defs/EventsEvidence"
+        },
+        "start": {
+          "description": "Absent when an imported pack gives a retrieval time but no window.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "end"
+      ]
+    },
     "FieldObservation": {
       "type": "object",
       "properties": {
@@ -768,6 +846,32 @@
             "kind": {
               "type": "string",
               "const": "init"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "make-default"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "restore-default"
             }
           },
           "additionalProperties": false,
@@ -1223,6 +1327,25 @@
           ]
         },
         {
+          "description": "Record the zeros of a native run in which every selected source had zero events.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "import-quiet-run"
+            },
+            "proof_file": {
+              "description": "The checkpoint that `env discover --execute --state FILE` saved.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "proof_file"
+          ]
+        },
+        {
           "description": "Build one native population request from unmeasured fields, without dispatch.",
           "type": "object",
           "properties": {
@@ -1367,6 +1490,33 @@
             "data_model",
             "reviewed_at",
             "evidence"
+          ]
+        },
+        {
+          "description": "Record that a source is known to be quiet, on a zero this inventory holds for it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "confirm-quiet-source"
+            },
+            "reason": {
+              "description": "Why no events are expected, in the user's words.",
+              "type": "string"
+            },
+            "reviewed_at": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "reason",
+            "reviewed_at"
           ]
         },
         {
@@ -3178,6 +3328,13 @@
         "format": {
           "type": "string"
         },
+        "known_quiet_sources": {
+          "description": "Sources the user recorded as known to be quiet, at most one record per source.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KnownQuietSource"
+          }
+        },
         "native_runs": {
           "type": "array",
           "items": {
@@ -3379,6 +3536,53 @@
         "fields"
       ]
     },
+    "KnownQuietSource": {
+      "description": "The user's record that a source is known to be quiet, bound to the run that counted zero.",
+      "type": "object",
+      "properties": {
+        "events_since": {
+          "description": "The evidence that ended this record. It stays when that evidence is replaced or pruned.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventsSeen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reviewed_at": {
+          "type": "string"
+        },
+        "run_index": {
+          "description": "The inventory's own run with the zero; otherwise `native_run_id` names the imported one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "source_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_id",
+        "reason",
+        "reviewed_at"
+      ]
+    },
     "NativeCoverage": {
       "type": "object",
       "properties": {
@@ -3454,6 +3658,13 @@
           "additionalProperties": {
             "$ref": "#/$defs/NativeCoverage"
           }
+        },
+        "volumes": {
+          "description": "What the run counted for selected sources without measurement credit, such as every zero.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/NativeVolume"
+          }
         }
       },
       "additionalProperties": false,
@@ -3496,6 +3707,33 @@
       "enum": [
         "falcon-sensor-native",
         "platform-internal"
+      ]
+    },
+    "NativeVolume": {
+      "description": "What one search counted for a source over a native run's whole window.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retrieved_at": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "events",
+        "start",
+        "end",
+        "retrieved_at"
       ]
     },
     "PackReference": {

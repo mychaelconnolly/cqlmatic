@@ -1,0 +1,1 @@
+- A filter that names its field with `getField("NAME")`, such as `test(getField("#event_simpleName") == "A")`, now counts as a filter on that field. With `--require-observed`, a result saved for another event no longer supports such a query, and `assess` looks at the field's coverage in the map.

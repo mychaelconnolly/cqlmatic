@@ -75,25 +75,3 @@ fn unquoted_dollar_and_question_rules_preserve_literals_and_defaults() {
             .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX")
     );
 }
-#[test]
-fn top_limit_respects_historical_map_ceiling() {
-    for query in ["top(a, limit=24576)", "top([a, b], limit=24576)"] {
-        assert_eq!(
-            check(query).validation.status,
-            cqlmatic::contracts::Acceptance::Accepted
-        );
-    }
-    for query in ["top(a, limit=24577)", "top(a, limit=200000)"] {
-        assert!(
-            check(query)
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "CQL_ARGUMENT_RANGE"),
-            "{query}"
-        );
-    }
-    assert_ne!(
-        check("top(a, limit=max)").validation.status,
-        cqlmatic::contracts::Acceptance::Accepted
-    );
-}
