@@ -654,7 +654,7 @@ fn resume_unavailable_reason(
     if expired {
         return Some("the original active-time budget has expired");
     }
-    if session.attempts.len() >= state.request.max_queries as usize {
+    if session.attempts_len() >= state.request.max_queries as usize {
         return Some("the discovery attempt budget is exhausted");
     }
     None
@@ -933,7 +933,7 @@ fn native_cleanup_status_for(
         "producer_version": state.producer_version,
         "resumable_by_this_build": resumable_by_this_build,
         "in_flight": session::has_in_flight(state),
-        "attempts": session.attempts.len(),
+        "attempts": session.attempts_len(),
         "max_queries": state.request.max_queries,
         "active_milliseconds": session.active_millis(clock_at)?,
         "max_seconds": state.request.max_seconds,

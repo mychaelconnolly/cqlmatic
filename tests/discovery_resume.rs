@@ -2508,6 +2508,41 @@ fn ending_answers() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// A search without an answer is paid for as well. What is left has to be enough for the rest.
+#[test]
+fn a_relayed_run_stops_when_lost_searches_leave_too_few_for_its_census() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for (max_queries, status) in [(3, "failed"), (4, "needs-probes")] {
+        let request = mcp::resumable_request(&Run::new(Transport::Mcp, 1).state).unwrap();
+        let mut request = json!(request);
+        request["census"] = json!(true);
+        request["sources"] = json!([]);
+        request["max_queries"] = json!(max_queries);
+        let run = Run::with_request(Transport::Mcp, serde_json::from_value(request).unwrap());
+        let id = run.probe();
+        let file = run.directory.join("census.json");
+        let answer = |raw: &[u8]| {
+            mcp::dispatch(&run.state, &id).unwrap();
+            fs::write(&file, raw).unwrap();
+            mcp::step_resumable(&run.state, &[(id.clone(), file.clone())]).unwrap()
+        };
+        let (_, timed_out) = &ending_answers()[0];
+        assert_eq!(answer(timed_out).status, "paused");
+        mcp::resume(&run.state).unwrap();
+        let step = answer(
+            br##"{"result":[{"#repo":"one","events":"9"},{"#repo":"two","events":"9"}],"trace_id":"census"}"##,
+        );
+        let report = json!(step).to_string();
+        assert_eq!((step.status, step.answered), (status, 1), "{report}");
+        let says = report.contains("1 search gave no answer");
+        assert_eq!(says, status == "failed", "{report}");
+        assert!(!mcp::has_in_flight(
+            &mcp::inspect_state(&run.state).unwrap()
+        ));
+    }
+}
+
 #[test]
 fn final_answers_pause_charged_attempts_and_resume_the_same_probe() {
     let _lock = cli_support::lock_signal(&SIGNAL);

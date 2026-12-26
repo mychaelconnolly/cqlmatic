@@ -174,8 +174,12 @@ impl Session {
         Ok(())
     }
 
+    /// The attempts that count against `max_queries`. The last ones do not if they sent nothing.
     pub fn attempts_len(&self) -> usize {
-        self.attempts.len()
+        let unsent = |attempt: &&Attempt| {
+            attempt.dispatch_phase == Some(network::DispatchPhase::PrePostFailed)
+        };
+        self.attempts.len() - self.attempts.iter().rev().take_while(unsent).count()
     }
     /// Bytes of every answer handed back for this run, accepted or not. A cancelled
     /// attempt's terminal evidence is its cleanup report, not an answer.
@@ -745,7 +749,7 @@ pub fn resumable_info(path: &Path) -> Result<Value, Diagnostic> {
         .ok_or_else(|| error("MCP_STATE_RESTART", "This run has no resumable checkpoint."))?;
     let now = clock(&state);
     Ok(
-        json!({"transport":session.transport,"status":state.status,"attempts":session.attempts.len(),
+        json!({"transport":session.transport,"status":state.status,"attempts":session.attempts_len(),
         "max_queries":state.request.max_queries,"active_milliseconds":session.active_millis(session.native_clock_at(&now)?)?,
         "max_seconds":state.request.max_seconds,"in_flight":has_in_flight(&state),
         "request_sha256":state.request_sha256,
@@ -1421,6 +1425,17 @@ pub(super) fn accepted_rows(state: &State) -> Result<BTreeMap<String, Vec<Value>
     Ok(rows)
 }
 
+/// Stop if the searches that are left cannot measure all sources of the census.
+pub(super) fn check_census(state: &State) -> Result<(), Diagnostic> {
+    let Some(session) = &state.session else {
+        return Ok(());
+    };
+    let answers = accepted_rows(state)?;
+    let open = usize::from(has_in_flight(state));
+    let lost = session.attempts_len().saturating_sub(answers.len() + open);
+    discovery::check_census(&state.request, &answers, lost)
+}
+
 fn audit_key(
     session: &Session,
     index: usize,
@@ -1484,7 +1499,7 @@ fn reserve(
             "The checkpoint belongs to a different transport.",
         ));
     }
-    if session.attempts.len() >= state.request.max_queries as usize {
+    if session.attempts_len() >= state.request.max_queries as usize {
         return Err(error(
             "DISCOVERY_EVIDENCE",
             "Discovery attempt budget exhausted; resume does not renew it.",
@@ -1493,6 +1508,7 @@ fn reserve(
     if transport == Transport::Native {
         // A relayed run is checked when it accepts the answer.
         check_finished_size(state)?;
+        check_census(state)?;
     }
     let probe = discovery::frontier_with_policy(
         &state.request,
@@ -2686,6 +2702,7 @@ struct NativeBackend<'a, B> {
     replay: Option<String>,
     reserved_attempt: Option<usize>,
     answer_received_at: Option<String>,
+    signed_out: bool,
     transient_failure: bool,
     write_failure: Option<Diagnostic>,
     unsaved_start: Option<(usize, Instant)>,
@@ -3050,6 +3067,38 @@ fn replay_captures_for_plan(
 }
 
 impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
+    fn prepare(
+        &mut self,
+        view: &str,
+        query: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<(), Diagnostic> {
+        let id = discovery::probe_id_for(view, query, start, end);
+        let captures = &self
+            .state
+            .session
+            .as_ref()
+            .expect("session checked")
+            .captures;
+        if captures.contains_key(&id) || !native_run_has_search_budget(self.state) {
+            return Ok(());
+        }
+        // Without an answer to lose, the user learns at once that nobody can be reached.
+        let window = if captures.is_empty() {
+            Duration::ZERO
+        } else {
+            network::CLEANUP_WINDOW
+        };
+        let started = Instant::now();
+        let signed_in = network::retry_sign_in(self.backend, window);
+        self.cleanup_time += started.elapsed();
+        if let Err(diagnostic) = &signed_in {
+            self.signed_out = true;
+            self.transient_failure = self.backend.search_failure_can_pass(diagnostic);
+        }
+        signed_in
+    }
     fn start(
         &mut self,
         view: &str,
@@ -3078,6 +3127,8 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
         let now = session.now();
         search_time(self.state, &now)?;
         let session = self.state.session.as_mut().expect("session checked");
+        // Attempts that sent nothing give their place to this one.
+        session.attempts.truncate(session.attempts_len());
         let opened = session
             .periods
             .last()
@@ -3169,6 +3220,14 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 self.transient_failure = self.backend.search_failure_can_pass(&d);
                 let session = self.state.session.as_mut().expect("session checked");
                 let ended_at = session.now();
+                if opened
+                    && phase == network::DispatchPhase::PrePostFailed
+                    && let Some(period) = session.periods.last_mut()
+                {
+                    // Nothing was sent, so this was no search time.
+                    period.start.clone_from(&ended_at);
+                    period.end = Some(ended_at.clone());
+                }
                 let attempt = session.attempts.last_mut().expect("reserved");
                 attempt.dispatch_phase = Some(phase);
                 attempt.dispatch_ended_at = Some(ended_at);
@@ -3436,7 +3495,7 @@ fn unknown_start_advice(state: &State) -> String {
 
 fn native_run_has_search_budget(state: &State) -> bool {
     let session = state.session.as_ref().expect("native session");
-    session.attempts.len() < state.request.max_queries as usize
+    session.attempts_len() < state.request.max_queries as usize
         && search_time(state, &session.now()).is_ok()
 }
 
@@ -3623,7 +3682,7 @@ fn run_native_step(
     let remaining = elapsed(&state, &clock(&state))?;
     let request = state.request.clone();
     let started = Instant::now();
-    let (candidate, mut report, write_failure, unsaved_start, transient_failure) = {
+    let (candidate, mut report, write_failure, unsaved_start, transient_failure, signed_out) = {
         let mut checkpoint = NativeBackend {
             writer: &writer,
             state: &mut state,
@@ -3631,6 +3690,7 @@ fn run_native_step(
             replay: None,
             reserved_attempt: None,
             answer_received_at: None,
+            signed_out: false,
             transient_failure: false,
             write_failure: None,
             unsaved_start: None,
@@ -3655,6 +3715,7 @@ fn run_native_step(
             checkpoint.write_failure,
             checkpoint.unsaved_start,
             checkpoint.transient_failure,
+            checkpoint.signed_out,
         )
     };
     if let Some(diagnostic) = write_failure {
@@ -3763,6 +3824,12 @@ fn run_native_step(
         diagnostic
             .message
             .truncate(diagnostic.message.trim_end_matches(['.', ' ']).len());
+        let unsent = signed_out || session.attempts_len() < session.attempts.len();
+        if unsent {
+            diagnostic
+                .message
+                .push_str(". No search was sent, and none was counted");
+        }
         diagnostic
             .message
             .push_str(". Run --resume to keep saved answers and run the outstanding search.");
@@ -3773,6 +3840,11 @@ fn run_native_step(
             .pause_now()?;
         state.status = "paused".into();
         store(&writer, &state)?;
+        if unsent {
+            // Nothing else slows down a script that repeats the command until it works.
+            let deadline = backend.cleanup_now() + network::CLEANUP_WINDOW;
+            let _ = backend.wait_for_cleanup_retry(network::FIRST_CLEANUP_WAIT, deadline);
+        }
         return Ok(progress(&state, "paused", vec![], false, vec![diagnostic]));
     }
     fail_state(&writer, &mut state, diagnostic)

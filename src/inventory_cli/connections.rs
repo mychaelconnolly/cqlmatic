@@ -48,9 +48,19 @@ impl ParserAccess {
 
     pub(super) fn from_run(cloud: Option<Cloud>, run: Option<&ParserRun>) -> Self {
         let line = match (cloud, run) {
-            (Some(cloud), Some(run)) if run.failure.is_some() => {
+            (
+                Some(cloud),
+                Some(ParserRun {
+                    failure: Some(failure),
+                    ..
+                }),
+            ) => {
+                let outcome = match failure.code.as_str() {
+                    "PARSER_UNREADABLE" | "PARSER_LIMIT" => "was incomplete",
+                    _ => "failed",
+                };
                 format!(
-                    "   CrowdStrike API          Last parser read failed ({})",
+                    "   CrowdStrike API          Last parser read {outcome} ({})",
                     region(cloud)
                 )
             }
