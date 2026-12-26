@@ -761,6 +761,13 @@ pub fn parse_saved_result(raw: &[u8]) -> Result<Value, Diagnostic> {
     parse_result_json(raw, ResultFraming::Extended)
 }
 
+/// The exact bytes of a saved answer. A file in UTF-16 is refused before the attempt is touched.
+fn read_answer(path: &Path) -> Result<Vec<u8>, Diagnostic> {
+    let raw = storage::read_bytes(path, MAX_CAPTURE_BYTES as u64)?;
+    storage::text_input(&raw)?;
+    Ok(raw)
+}
+
 fn parse_result_json(raw: &[u8], framing: ResultFraming) -> Result<Value, Diagnostic> {
     if raw.len() > MAX_RESULT_BYTES {
         return Err(Diagnostic::error(
@@ -770,7 +777,7 @@ fn parse_result_json(raw: &[u8], framing: ResultFraming) -> Result<Value, Diagno
     }
     parse_repeated_json(
         if framing != ResultFraming::Original {
-            raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)
+            storage::text_input(raw).map_err(|d| shape(&d.message))?
         } else {
             raw
         },
@@ -3356,7 +3363,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
             .iter()
             .find(|p| discovery::probe_id(state.request.repository(), p) == *id)
             .expect("allowed probe exists");
-        let raw = storage::read_bytes(path, MAX_CAPTURE_BYTES as u64)?;
+        let raw = read_answer(path)?;
         let ingested_at = discovery::timestamp();
         let remaining = elapsed(&state, &ingested_at);
         let extended = uses_extended_framing(&raw);

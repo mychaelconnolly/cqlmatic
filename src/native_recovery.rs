@@ -1117,7 +1117,7 @@ pub fn settle_native(state_path: &Path, evidence_file: &Path) -> Result<StepOutp
     session::close_native_idle_period(&mut state)?;
     let now = session::clock(&state);
     let session = require_native_session(&state)?;
-    let raw = storage::read_bytes(evidence_file, MAX_NATIVE_SETTLEMENT_BYTES)?;
+    let raw = storage::read_text(evidence_file, MAX_NATIVE_SETTLEMENT_BYTES)?;
     let parsed_preview: NativeSettlementEvidence = serde_json::from_slice(&raw).map_err(|_| {
         settlement_error(
             "Invalid native settlement evidence JSON. Bare assertions and unknown fields are rejected; supply bound attempt fields, unique provider_correlation, and terminal_record.",

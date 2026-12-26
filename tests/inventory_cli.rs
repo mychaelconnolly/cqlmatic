@@ -358,22 +358,178 @@ fn prepare_discovery_says_what_a_source_id_is_and_when_no_source_is_expected() {
     assert_rejected(&dir.0, window, "at least one expected source");
 }
 
+/// Sends a request that is refused and returns its message, in full and with `--brief`.
+fn refused_request(dir: &Path, request: &str) -> (String, String) {
+    let file = dir.join("refused.json");
+    fs::write(&file, request).unwrap();
+    let send = |brief: Option<&str>| {
+        let output = inventory_json_command(&dir.join("workflow/state.json"))
+            .arg("--request")
+            .arg(&file)
+            .args(brief)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{request}: {output:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], "INVENTORY_INPUT", "{request}: {error}");
+        error["message"].as_str().unwrap().to_owned()
+    };
+    (send(None), send(Some("--brief")))
+}
+
 #[test]
-fn inventory_unknown_field_excludes_allowed_field_names() {
+fn a_refused_request_names_the_field_the_action_and_the_fields_it_takes() {
     let dir = Temp::new();
+    let target = "Action confirm-target takes environment, scope, context, expected_sources.";
+    let confirm = |field: &str, value: Value| {
+        let mut action = json!({"kind":"confirm-target","environment":environment(),
+            "scope":"selected-sources","context":"Synthetic","expected_sources":[]});
+        action[field] = value;
+        action
+    };
+    for (action, expected) in [
+        // A list of texts where each source is an object.
+        (
+            confirm("expected_sources", json!([{"repo":"synthetic"}, "type"])),
+            format!(
+                "Inventory input has a wrong value in expected_sources[1] of action confirm-target: a string instead of an object with repo, type, event. {target}"
+            ),
+        ),
+        (
+            confirm("scope", json!("synthetic-hidden-value")),
+            format!(
+                "Inventory input has a wrong value in scope of action confirm-target: choose one of full-environment, selected-sources. {target}"
+            ),
+        ),
+        (
+            confirm("scope", json!(5)),
+            format!(
+                "Inventory input has a wrong value in scope of action confirm-target: choose one of full-environment, selected-sources. {target}"
+            ),
+        ),
+        (
+            confirm("context", json!(["synthetic-hidden-value"])),
+            format!(
+                "Inventory input has a wrong value in context of action confirm-target: a list instead of a string. {target}"
+            ),
+        ),
+        (
+            confirm("environment", json!({"cloud":"us1","view":"search-all"})),
+            "Inventory input is missing the required field tenant in environment of action confirm-target. The object environment takes cloud, tenant, view.".into(),
+        ),
+        (
+            confirm("expected_sources", json!([{"repo":5}])),
+            "Inventory input has a wrong value in expected_sources[0].repo of action confirm-target: a number instead of a string. The object expected_sources[0] takes repo, type, event.".into(),
+        ),
+        (
+            json!({"kind":"next-probe","run_index":"0"}),
+            "Inventory input has a wrong value in run_index of action next-probe: a string instead of a whole number. Action next-probe takes run_index, answer.".into(),
+        ),
+        (
+            json!({"kind":"next-probe","run_index":-1}),
+            "Inventory input has a wrong value in run_index of action next-probe: this number is negative, fractional or too large. Action next-probe takes run_index, answer.".into(),
+        ),
+        (
+            json!({"kind":"prune","dry_run":"yes"}),
+            "Inventory input has a wrong value in dry_run of action prune: a string instead of true or false. Action prune takes dry_run, keep_last, include_failed.".into(),
+        ),
+        (
+            json!({"kind":"prune","dry_run":true,"keep_last":1001}),
+            "Inventory input has a wrong value in keep_last of action prune: keep_last must be between 0 and 1000. Action prune takes dry_run, keep_last, include_failed.".into(),
+        ),
+        (
+            json!({"kind":"reconcile"}),
+            "Inventory input is missing the required field reviewed_at in action reconcile. Action reconcile takes reviewed_at.".into(),
+        ),
+        // The second item of a batch, with the right first one.
+        (
+            json!({"kind":"batch","actions":[
+                {"kind":"exclude-parser","parser_id":"a","parser_sha256":"b","reviewed_at":"c","reason":"d"},
+                {"kind":"exclude-parser","parser_id":7,"parser_sha256":"b","reviewed_at":"c","reason":"d"}]}),
+            "Inventory input has a wrong value in parser_id of action exclude-parser (actions[1]): a number instead of a string. Action exclude-parser (actions[1]) takes parser_id, parser_sha256, reviewed_at, reason.".into(),
+        ),
+    ] {
+        let request = json!({"schema_version":1,"action":action}).to_string();
+        let (full, brief) = refused_request(&dir.0, &request);
+        assert_eq!(full, expected, "{request}");
+        assert_eq!(brief, expected, "{request}");
+    }
+
+    // A name that only the request has is left out of a brief reply.
     for action in [
         json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
             "max_seconds":60,"max_queries":5,"window_end":true}),
-        json!({"kind":"reconcile","reviewed_at":"2026-01-01T00:00:00Z","window_end":true}),
+        json!({"kind":"reconcile","window_end":true}),
     ] {
-        let output = inventory_command(&dir.0, action).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let request = json!({"schema_version":1,"action":action}).to_string();
+        let (full, brief) = refused_request(&dir.0, &request);
+        let kind = action["kind"].as_str().unwrap();
+        let start = format!(
+            "Inventory input has an unknown field \"window_end\" in action {kind}. Action {kind} takes "
+        );
+        assert!(full.starts_with(&start), "{full}");
         assert_eq!(
-            error["message"],
-            "Inventory input has an unknown field \"window_end\". Remove it or use a field from the inventory schema."
+            brief,
+            format!(
+                "{} Read the full command output.",
+                full.replace(" \"window_end\"", "")
+            )
         );
     }
+
+    for (request, expected) in [
+        (
+            r#"{"schema_version":1,"actions":{"kind":"init"}}"#,
+            "Inventory input has an unknown field \"actions\". The request takes schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":"1","action":{"kind":"init"}}"#,
+            "Inventory input has a wrong value in schema_version: a string instead of a whole number. The request takes schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":1,"action":"init"}"#,
+            "Inventory input has a wrong value in action: a string instead of an object with kind. The request takes schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":1,"action":["x"]}"#,
+            "Inventory input has a wrong value in action: a list instead of an object with kind. The request takes schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":1,"action":"{\"kind\":\"init\"}"}"#,
+            "Inventory input has a wrong value in action: a string instead of an object with kind. Send the object itself, not a text that contains it. The request takes schema_version, action.",
+        ),
+        (
+            r#""{\"schema_version\":1,\"action\":{\"kind\":\"init\"}}""#,
+            "Inventory input has a wrong value in the request: a string instead of an object with schema_version, action. Send the object itself, not a text that contains it.",
+        ),
+        (
+            "[]",
+            "Inventory input has a wrong value in the request: a list instead of an object with schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":1,"action":{"kind":"batch","actions":[["x"]]}}"#,
+            "Inventory input has a wrong value in actions[0] of action batch: a list instead of an object with kind. Action batch takes actions.",
+        ),
+        (
+            r#"{"schema_version":1}"#,
+            "Inventory input is missing the required field action. The request takes schema_version, action.",
+        ),
+        (
+            r#"{"schema_version":1,"action":{"kind":"init","kind":"init"}}"#,
+            "Inventory input gives the field kind twice.",
+        ),
+        (
+            r#"{"schema_version":1,"action":{"kind":"init"}"#,
+            "The inventory request is not valid JSON: EOF while parsing an object at line 1 column 44.",
+        ),
+    ] {
+        assert_eq!(refused_request(&dir.0, request).0, expected, "{request}");
+    }
+    let (full, brief) = refused_request(&dir.0, r#"{"schema_version":1,"action":{}}"#);
+    let start =
+        "Inventory input is missing the required field kind in action. Choose one of init, ";
+    assert!(full.starts_with(start), "{full}");
+    assert_eq!(brief, full);
 }
 
 #[test]
@@ -646,7 +802,11 @@ fn brief_failures_keep_the_code_of_the_full_output() {
         assert_eq!(brief["code"], full["code"], "{action}: {brief}");
         assert_eq!(brief["severity"], full["severity"]);
         let message = brief["message"].as_str().unwrap();
-        assert!(message.contains("Read "), "{brief}");
+        // It says where to read more, or it is the whole reason.
+        assert!(
+            message.contains("Read ") || brief["message"] == full["message"],
+            "{brief}"
+        );
         for text in [private, "synthetic-private", dir.0.to_str().unwrap()] {
             assert!(!brief.to_string().contains(text), "{brief}");
         }
@@ -1291,8 +1451,12 @@ fn next_probe_refuses_wrong_ids_and_unusable_files_without_dispatching() {
     let first = call(&dir.0, json!({"kind":"next-probe"}));
     let result = fixture(&dir.0, "volume.json", json!({"result":[{"events":10}]}));
     let probe_id = first["action"]["probe"]["probe_id"].as_str().unwrap();
+    let utf16 = dir.0.join("utf16.json");
+    let units = "\u{feff}{\"result\":[{\"events\":10}]}".encode_utf16();
+    fs::write(&utf16, units.flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
     for (id, path, code) in [
         ("p-wrong", result.as_str(), "MCP_UNKNOWN_PROBE"),
+        (probe_id, utf16.to_str().unwrap(), "LOCAL_ENCODING"),
         (probe_id, dir.0.to_str().unwrap(), "LOCAL_FILE_TYPE"),
     ] {
         let response = call(
@@ -1312,10 +1476,11 @@ fn next_probe_refuses_wrong_ids_and_unusable_files_without_dispatching() {
         );
         assert_eq!(
             action["diagnostics"][0]["message"],
-            if code == "MCP_UNKNOWN_PROBE" {
-                "The submitted ID does not match the outstanding probe. A saved result belongs to the probe it was run for."
-            } else {
-                "The saved response is not a regular file."
+            match code {
+                "MCP_UNKNOWN_PROBE" =>
+                    "The submitted ID does not match the outstanding probe. A saved result belongs to the probe it was run for.",
+                "LOCAL_ENCODING" => cqlmatic::storage::UTF16_INPUT,
+                _ => "The saved response is not a regular file.",
             }
         );
         assert_eq!(action["cost"]["searches"]["used"], 1);
@@ -1354,6 +1519,31 @@ fn next_probe_refuses_wrong_ids_and_unusable_files_without_dispatching() {
         call(&dir.0, action);
         assert_eq!(fs::read(&state).unwrap(), before, "{kind}");
     }
+}
+
+#[test]
+fn a_saved_result_with_a_byte_order_mark_is_kept_byte_for_byte() {
+    let dir = Temp::new();
+    confirm_quick_source(&dir.0, "synthetic");
+    let prepared = prepare_source_run(&dir.0);
+    let first = call(&dir.0, json!({"kind":"next-probe"}));
+    let probe_id = first["action"]["probe"]["probe_id"].as_str().unwrap();
+    let saved = "\u{feff}{\"result\":[{\"events\":10}]}";
+    let file = dir.0.join("volume.json");
+    fs::write(&file, saved).unwrap();
+    let accepted = call(
+        &dir.0,
+        json!({"kind":"next-probe","answer":{"probe_id":probe_id,"result_file":file}}),
+    );
+    assert_eq!(accepted["action"]["settled"], true, "{accepted}");
+    let relay = prepared["status"]["discovery_runs"][0]["state_path"]
+        .as_str()
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(relay).unwrap()).unwrap();
+    assert_eq!(
+        stored["answers"][probe_id]["raw_sha256"],
+        cqlmatic::sha256_hex(saved.as_bytes())
+    );
 }
 
 #[test]
@@ -2355,8 +2545,12 @@ fn next_probe_brief_matches_full_even_for_long_arguments() {
         assert!(refused.stdout.is_empty());
         let diagnostic: Value = serde_json::from_slice(&refused.stderr).unwrap();
         assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
-        assert!(diagnostic["message"].as_str().unwrap().contains("schema"));
-        assert!(!String::from_utf8_lossy(&refused.stderr).contains("p-invalid"));
+        let message = diagnostic["message"].as_str().unwrap();
+        assert!(
+            message.contains(" in answer of action next-probe"),
+            "{message}"
+        );
+        assert!(!message.contains("p-invalid"), "{message}");
     }
 }
 
@@ -5354,6 +5548,50 @@ fn text_status_escapes_source_selectors_without_changing_json() {
 }
 
 #[test]
+fn a_saved_result_in_utf16_is_refused_for_its_encoding() {
+    let dir = Temp::new();
+    call(&dir.0, json!({"kind":"init"}));
+    call(
+        &dir.0,
+        json!({"kind":"prepare-scout","environment":environment(),"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"}),
+    );
+    let scout = fixture(
+        &dir.0,
+        "scout.json",
+        json!({"result":[{"#type":"synthetic","events":1}]}),
+    );
+    let scout =
+        json!({"kind":"import-scout","result_file":scout,"retrieved_at":"2026-01-02T00:00:00Z"});
+    let refused_in_utf16 = |action: &Value| {
+        let file = Path::new(action["result_file"].as_str().unwrap());
+        let text = fs::read_to_string(file).unwrap();
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        fs::write(file, units.flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        let state = dir.0.join("workflow/state.json");
+        let before = fs::read(&state).unwrap();
+        for option in [None, Some("--brief")] {
+            let output = inventory_command(&dir.0, action.clone())
+                .args(option)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["code"], "LOCAL_ENCODING", "{error}");
+            assert_eq!(error["message"], cqlmatic::storage::UTF16_INPUT);
+        }
+        assert_eq!(fs::read(&state).unwrap(), before);
+        fs::write(file, text).unwrap();
+        call(&dir.0, action.clone());
+    };
+    refused_in_utf16(&scout);
+    refused_in_utf16(&observation_action(
+        &dir.0,
+        r##"#type="synthetic" | user=* | select([user])"##,
+        json!({"result":[{"user":"example"}]}),
+    ));
+}
+
+#[test]
 fn import_scout_uses_the_prepared_arguments_when_they_are_omitted() {
     let dir = Temp::new();
     call(&dir.0, json!({"kind":"init"}));
@@ -6561,6 +6799,97 @@ fn saved_query_replay_preserves_audit_and_rejects_conflicting_capture_time() {
         distinct["action"]["query_observation_id"],
         original["action"]["query_observation_id"]
     );
+}
+
+#[test]
+fn a_brief_import_says_that_fields_were_not_credited() {
+    let query = r##"#type="synthetic" | select([value, missing, absent]) | head(10)"##;
+    let dir = Temp::new();
+    let action = observation_action(
+        &dir.0,
+        query,
+        json!({"result":[{"value":"positive","missing":""}]}),
+    );
+    let brief = brief_call(&dir.0, action.clone());
+    assert_eq!(brief["action"]["field_count"], 1);
+    assert_eq!(brief["action"]["uncredited_field_count"], 2);
+    let next = brief["action"]["next_action"].as_str().unwrap();
+    assert!(next.contains("without --brief"), "{next}");
+    // The step that the brief names: the same request again gives the names.
+    let full = call(&dir.0, action);
+    assert_eq!(
+        full["action"]["uncredited_fields"],
+        json!(["absent", "missing"])
+    );
+
+    let dir = Temp::new();
+    let action = observation_action(
+        &dir.0,
+        r##"#type="synthetic" | select([value]) | head(10)"##,
+        json!({"result":[{"value":"positive"}]}),
+    );
+    let brief = brief_call(&dir.0, action);
+    assert!(brief["action"].get("uncredited_field_count").is_none());
+    assert!(brief["action"].get("next_action").is_none(), "{brief}");
+}
+
+#[test]
+fn a_result_without_any_value_names_the_fields_that_had_none() {
+    let dir = Temp::new();
+    let action = observation_action(
+        &dir.0,
+        r##"#type="synthetic" | newfield=* | select([newfield, otherfield])"##,
+        json!({"result":[{"newfield":"","otherfield":null},{"newfield":" "}]}),
+    );
+    let state = dir.0.join("workflow/state.json");
+    let before = fs::read(&state).unwrap();
+    assert_rejected(
+        &dir.0,
+        action.clone(),
+        "No field of this query has a nonempty value in the result, so the result establishes none: newfield, otherfield. Save a complete result returning these fields unchanged with nonempty values.",
+    );
+    let output = inventory_command(&dir.0, action)
+        .arg("--brief")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "INVENTORY_EVIDENCE");
+    assert_eq!(
+        error["message"],
+        "No field of the query has a nonempty value in the result, so it establishes none. Read the full command output."
+    );
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert!(!dir.0.join("workflow/query-observations").exists());
+}
+
+#[test]
+fn a_result_without_any_value_names_its_own_fields_when_the_query_names_none() {
+    let start =
+        "No field of this query has a nonempty value in the result, so the result establishes none";
+    let many: serde_json::Map<_, _> = (10..31).map(|n| (format!("f{n}"), Value::Null)).collect();
+    let first: Vec<_> = many.keys().take(20).cloned().collect();
+    for (row, names) in [
+        (json!({"user":null,"host":""}), ": host, user".to_owned()),
+        (
+            Value::Object(many),
+            format!(": {} and 1 more", first.join(", ")),
+        ),
+        (json!({}), String::new()),
+    ] {
+        let dir = Temp::new();
+        let action = observation_action(
+            &dir.0,
+            r##"#type="synthetic" | head(10)"##,
+            json!({"result":[row]}),
+        );
+        let next = if names.is_empty() {
+            "Save a complete result whose rows have fields with nonempty values."
+        } else {
+            "Save a complete result returning these fields unchanged with nonempty values."
+        };
+        assert_rejected(&dir.0, action, &format!("{start}{names}. {next}"));
+    }
 }
 
 #[test]

@@ -780,3 +780,25 @@ fn check_brief_handles_unverified_versions_confirmed_capabilities_and_mismatches
             .any(|d| d["code"] == "CQL_FUNCTION_LIFECYCLE" && d["severity"] == "warning")
     );
 }
+
+#[test]
+fn contracts_name_every_member_of_a_brief_check_reply() {
+    let contracts = include_str!("../docs/CONTRACTS.md");
+    let members = contracts
+        .lines()
+        .find(|line| line.starts_with("A brief check reply is a separate projection"))
+        .expect("CONTRACTS describes the brief check reply");
+    let temp = Temp::new();
+    let _ = setup_inventory(&temp, true, false);
+    for query in [
+        "#repo=wide_cloudtrail | user=* | count()",
+        "#repo=brand_new_repo | user=* | sort(user) | head(5)",
+        "count(",
+    ] {
+        let (_, _, reply) = temp.one(&["check", query, "--json", "--brief"]);
+        for name in reply.as_object().unwrap().keys() {
+            assert!(members.contains(&format!("`{name}`")), "{name}");
+        }
+        assert!(reply.get("interpretation").is_none());
+    }
+}

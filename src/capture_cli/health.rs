@@ -289,13 +289,7 @@ pub(super) fn run_cli(args: &CaptureArgs, events_path: &Path) -> Result<i32, Dia
         inventory: inventory.as_ref(),
     })?;
     if args.json {
-        let encoded = serde_json::to_string(&report).map_err(|_| {
-            Diagnostic::error(
-                "GUARD_HEALTH_OUTPUT",
-                "Cannot serialize guard health report.",
-            )
-        })?;
-        crate::line(&encoded)?;
+        crate::output(&report, false)?;
     } else {
         let mut out = io::stdout().lock();
         render_status_section(&mut out, &report)
@@ -564,16 +558,8 @@ fn read_bounded_event_file(path: &Path) -> Result<(Vec<u8>, u64, bool), Diagnost
         };
         bytes.truncate(last_newline + 1);
     }
-    if bytes.starts_with(b"\xEF\xBB\xBF") {
-        return Err(Diagnostic::error(
-            "GUARD_HEALTH_INPUT",
-            format!(
-                "Guard event file starts with a UTF-8 byte order mark ({}). Save as plain UTF-8.",
-                path.display()
-            ),
-        ));
-    }
     let read_len = bytes.len() as u64;
+    let bytes = storage::text_input(&bytes)?.to_vec();
     Ok((bytes, read_len, hit_limit))
 }
 
