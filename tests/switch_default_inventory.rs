@@ -566,6 +566,84 @@ fn an_unfinished_map_can_be_chosen_and_the_reply_says_what_is_open() {
     );
 }
 
+/// Starts a run in the inventory at the default location. With `search`, its first search waits.
+fn open_run(home: &Home, max_seconds: u32, search: bool) -> Value {
+    home.act(
+        None,
+        json!({"kind":"prepare-discovery","start":"2026-12-10T00:00:00Z",
+            "end":"2026-12-11T00:00:00Z","max_queries":60,"max_seconds":max_seconds}),
+    );
+    if !search {
+        return Value::Null;
+    }
+    home.act(None, json!({"kind":"next-probe"}))["action"]["probe"].clone()
+}
+
+#[test]
+fn a_switch_waits_for_a_search_whose_answer_would_reach_the_wrong_inventory() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let probe = open_run(&home, 900, true);
+    let id = probe["probe_id"].as_str().unwrap();
+    let message = home.refused(Some(&new), make_default());
+    for part in [
+        "run_index 0",
+        id,
+        "next-probe",
+        "settle-cancelled-discovery",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!home.choice().exists());
+
+    // No events for the one source end the run.
+    let answer = home.0.join("answer.json");
+    fs::write(&answer, r#"{"result":[{"total":0}]}"#).unwrap();
+    let ended = home.act(
+        None,
+        json!({"kind":"next-probe","run_index":0,
+            "answer":{"probe_id":id,"result_file":answer}}),
+    );
+    assert_eq!(ended["action"]["state"], "failed", "{ended}");
+    let reply = home.act(Some(&new), make_default());
+    assert_eq!(reply["action"]["changed"], true, "{reply}");
+    let message = reply["action"]["message"].as_str().unwrap();
+    assert!(!message.contains("run_index"), "{message}");
+}
+
+#[test]
+fn a_switch_names_an_open_run_and_does_not_wait_for_a_search_past_its_time_limit() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    open_run(&home, 900, false);
+    let reply = home.act(Some(&new), make_default());
+    let message = reply["action"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("discovery run_index 0 is not finished"),
+        "{message}"
+    );
+
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    assert!(open_run(&home, 5, true)["probe_id"].is_string());
+    let mut waited = 0;
+    while !home
+        .act_with(Some(&new), make_default(), &["--json"])
+        .status
+        .success()
+    {
+        waited += 1;
+        assert!(waited < 60, "the time limit of the run never passes");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 #[test]
 fn a_new_inventory_can_be_chosen_without_an_old_one_and_after_another_choice() {
     let home = Home::new();
