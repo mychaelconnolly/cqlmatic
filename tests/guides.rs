@@ -194,7 +194,8 @@ impl Drop for Map {
 #[test]
 fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide() {
     let guide = read("docs/INVENTORY.md");
-    let requests: Vec<Value> = section(&guide, "### Renew a map or add a source")
+    let text = section(&guide, "### Renew a map or add a source");
+    let requests: Vec<Value> = text
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("{\"schema_version\""))
@@ -221,6 +222,13 @@ fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide
 
     let map = Map::new();
     map.act(json!({"kind":"init"}));
+    for command in text
+        .split('`')
+        .map(|part| part.strip_prefix("cqlmatic ").unwrap_or(part))
+        .filter(|part| part.starts_with("status -"))
+    {
+        map.run(&command.split(' ').collect::<Vec<_>>(), None);
+    }
     map.act(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
     map.act(
         json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
@@ -243,8 +251,8 @@ fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide
             .cloned()
     };
     let census = map.send(&requests[0]);
-    assert!(census["action"]["arguments"]["query_string"].is_string());
     let mut import = requests[1].clone();
+    assert_eq!(import["action"]["arguments"], census["action"]["arguments"]);
     import["action"]["result_file"] = json!(map.save(
         "census.json",
         json!([{"#repo":"edge","#type":"web","events":"5"},{"#repo":"edge","#type":"vpn","events":"5"}]),

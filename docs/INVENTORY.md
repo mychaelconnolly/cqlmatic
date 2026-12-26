@@ -347,14 +347,16 @@ Send each request on standard input to `cqlmatic env inventory --request - --jso
 
 **Renew the map of the same sources**
 
-1. Count the events of all sources in the new window. Run the search in `action.arguments` once, save its whole result, and import it with the time you got it.
+1. Count the events of all sources in the new window. Run the search in `action.arguments` once and save its whole result. Import it with those same `arguments` and the time you got it.
 
    ```json
    {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
-   {"schema_version":1,"action":{"kind":"import-scout","result_file":"/private/inventory/census.json","retrieved_at":"2026-02-11T00:05:00Z"}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":"/private/inventory/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
    ```
 
-   This census moves the [30-day reminder](#30-day-reminder) and shows new sources. It does not change which sources you selected. You can leave this step out, but then the reminder does not move.
+   A reply with `retained: true` means that this census is already saved: there is nothing to run and nothing to import. If the user authorized a repeat, send `prepare-scout` again with `"rerun":true`.
+
+   The census shows new sources and does not change which sources you selected. Only a complete, uncapped census of exactly the map's own view moves the [30-day reminder](#30-day-reminder). You can leave this step out, but then the reminder does not move.
 
 2. Measure the selected sources again.
 
@@ -362,7 +364,7 @@ Send each request on standard input to `cqlmatic env inventory --request - --jso
    {"schema_version":1,"action":{"kind":"prepare-discovery","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_queries":200,"max_seconds":3600}}
    ```
 
-   Read `action.cost.searches` in the reply before the first search. Then [relay one probe at a time](#relay-one-probe-at-a-time) until the run reports `complete`.
+   Read `action.cost.searches` in the reply before the first search. Then [relay one probe at a time](#relay-one-probe-at-a-time) until the run reports `complete`. If every source in the run was silent, it ends with `state: failed` and "Every selected source had zero events in the window." instead: go on with [known quiet sources](#record-a-known-quiet-source).
 
 3. Record the review.
 
