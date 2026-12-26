@@ -136,6 +136,7 @@ pub struct QuietLeftOut {
 }
 
 const KNOWN_QUIET_NOTE: &str = "This source counts as known quiet until later evidence shows events for it. Its fields are not measured in that window.";
+pub const NO_ZERO: &str = "The latest run in the inventory holds no zero for this source. Measure it first. If a native run ended because every selected source had zero events, use import-quiet-run with proof_file.";
 pub(super) const QUIET_NEXT: &str = "The latest run counted zero events for this source. Measure a window with events, which can be an earlier one. If the source is known to be quiet, use confirm-quiet-source with source_id, reason and reviewed_at.";
 const NOT_LISTED: &str = "The inventory does not list this source. Check its spelling, because a misspelled source also counts zero events. Then add it with confirm-target expected_sources and import the run again.";
 
@@ -511,9 +512,7 @@ impl InventoryState {
         text(&reason)?;
         environment::parse_time(&reviewed_at)?;
         self.source_mut(source_id)?;
-        let zero = self.latest_zero(source_id).ok_or_else(|| {
-            fail("The latest run in the inventory holds no zero for this source. Measure it first. If a native run ended because every selected source had zero events, use import-quiet-run with proof_file.")
-        })?;
+        let zero = self.latest_zero(source_id).ok_or_else(|| fail(NO_ZERO))?;
         if let Some(seen) = self
             .events_since(active, [(source_id, zero.end)])
             .remove(source_id)

@@ -257,6 +257,13 @@ const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restor
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
+    if code == "DISCOVERY_EVIDENCE"
+        && let Some(reason) = mcp::QUIET_RUN_REFUSALS
+            .iter()
+            .find(|text| **text == message)
+    {
+        return Some(reason);
+    }
     Some(match (code, message) {
         ("INVENTORY_INPUT", msg) if msg.starts_with(INCOMPATIBLE_SELECTOR_PREFIX) => {
             INCOMPATIBLE_SELECTOR_PREFIX
@@ -447,6 +454,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "The discovery time limit passed.",
         ("INVENTORY_REFRESH_UNAVAILABLE", _) => "Automatic inventory refresh is unavailable.",
         ("INVENTORY_REFRESH_REMINDER_STALE", _) => "The refresh reminder changed or is not due.",
+        ("DISCOVERY_EVIDENCE", discovery::BUDGET_RANGE) => discovery::BUDGET_RANGE,
+        ("INVENTORY_EVIDENCE", inventory::NO_ZERO) => inventory::NO_ZERO,
         ("DISCOVERY_EVIDENCE", "Use increasing absolute UTC windows of at most seven days.") => {
             "The discovery window is invalid."
         }
@@ -473,6 +482,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         {
             "The query limit is below the searches needed when every selected source has events."
         }
+        // A refused action has no answer, so the sentence about answers does not fit here.
+        ("DISCOVERY_EVIDENCE", _) => "Discovery did not accept this input.",
         ("PACK_TIME", _) => "A timestamp is invalid.",
         ("PACK_BUSY", _) => "Another writer holds the selected file.",
         ("LOCAL_IO", msg) if msg.starts_with("Cannot inspect input: ") => {
@@ -2065,6 +2076,7 @@ const EARLIER_LISTING_ACTION: &str = "Prepare a new discovery run with enough ti
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
+const ALL_QUIET_ACTION: &str = "Measure a window with events, which can be an earlier one. If a source is known to be quiet, submit confirm-quiet-source with its source_id, reason and reviewed_at.";
 const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
 const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
 const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
@@ -2137,7 +2149,7 @@ fn next_probe(
             answers,
         })
     };
-    let supplied_answer = answer.is_some();
+    let submitted = answer.is_some();
     let answered_before = run
         .relay
         .answers
@@ -2152,6 +2164,8 @@ fn next_probe(
     // An answer for a probe that is already answered changes nothing; the run carries on.
     let answer =
         answer.filter(|answer| run.phase == "failed" || !complete(&run.relay, &answer.probe_id));
+    let already_saved = submitted && answer.is_none();
+    let supplied_answer = answer.is_some();
     let (settled, mut diagnostics) = if let Some(answer) = answer {
         let probe_id = answer.probe_id.clone();
         let already_answered = run.relay.answers.contains_key(&probe_id);
@@ -2373,6 +2387,11 @@ fn next_probe(
                 diagnostics.push(safe_answer_diagnostic(code, Severity::Error));
             }
         }
+        next_action
+    };
+    let next_action = if already_saved && !delivered_elsewhere {
+        format!("This answer is already saved. {next_action}")
+    } else {
         next_action
     };
     let mut action = json!({"kind":"next-probe","run_index":index,"state":phase,
@@ -2598,7 +2617,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
         ("DISCOVERY_EVIDENCE", discovery::ALL_QUIET_SOURCES) => (
             "DISCOVERY_EVIDENCE",
             "Every selected source had zero events in the window.",
-            FULL_STEP,
+            ALL_QUIET_ACTION,
         ),
         ("DISCOVERY_EVIDENCE", discovery::EMPTY_FIELD_LISTING) => (
             "DISCOVERY_EVIDENCE",
@@ -5856,6 +5875,7 @@ fn action_brief(action: &Value) -> Value {
                 | ROW_LIMIT_DEADLINE_ACTION
                 | EARLIER_LISTING_ACTION
                 | LEGACY_SEARCH_ACTION
+                | ALL_QUIET_ACTION
         ) || fixed_advice(next)
             || next
                 .strip_prefix("Inspect discovery run_index=")
@@ -8056,7 +8076,11 @@ fn apply(
                                         .to_owned(),
                                 )
                             } else {
-                                ended_search_action(run_index, &relay).or_else(|| {
+                                (relay_failure_cause(&relay)
+                                    .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES))
+                                .then(|| ALL_QUIET_ACTION.to_owned())
+                                .or_else(|| ended_search_action(run_index, &relay))
+                                .or_else(|| {
                                     discovery_step_advice(
                                         run_index,
                                         !mcp::is_resumable(&relay),
