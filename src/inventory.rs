@@ -7783,6 +7783,8 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
     (census, qualifies)
 }
 
+const UNLISTED_SOURCE: &str = "Pending work names a source that this inventory does not list. If the source exists, add it to expected_sources with confirm-target. If it does not, for example because of a wrong spelling in a query, remove its entry with exclude-inventory-work. pending_inventory in the JSON status holds its id and revision.";
+
 /// Status and reconcile settle blockers and guide initial scouting before asking for
 /// the expected sources. Full review informs field selection. While a blocker is open
 /// only blockers are listed, so no step prepares or runs another search. Steps are fixed text;
@@ -7894,6 +7896,11 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         let unclassified = format!(
             "{map}Bind or explicitly exclude every unclassified parser snapshot; parser-name similarity is not evidence."
         );
+        // Sources that an imported map or a census listed can wait. This one is only a name.
+        let unlisted = status.pending_inventory.iter().any(|work| {
+            work.new_source && !state.sources.iter().any(|source| source.id == work.id)
+        });
+        let unlisted = unlisted.then(|| UNLISTED_SOURCE.to_owned());
         let reconcile =
             "Reconcile after completing the applicable source measurements and parser reviews.";
         let reconciled = status.reconciliation == Progress::Done;
@@ -7906,6 +7913,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 steps.push(parser.clone());
             }
             steps.extend(measure_after_review());
+            steps.extend(unlisted);
             if !reconciled {
                 steps.push(reconcile.into());
             }
@@ -7957,6 +7965,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 steps.push("Use confirm-target to confirm the known source selectors within the target scope before completing a full environment map.".into());
             }
             steps.extend(measure_after_review());
+            steps.extend(unlisted);
             if !reconciled {
                 steps.push(reconcile.into());
             }
