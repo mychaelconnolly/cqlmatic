@@ -29,6 +29,7 @@ Work through the list until the check passes. Do not search and replace the vers
 - In `site/build.mjs`, add the outgoing `try-v` anchor to the earlier ones.
 - Change the version in `npm/launcher.test.cjs` and `site/build.test.mjs`; their own tests fail until you do.
 - Where a guide lists the releases whose saved history can be read, add the outgoing release.
+- If `Cargo.lock` changed since the last release, run `python3 tools/library_licenses.py`. It writes `licenses/RUST-LIBRARIES.txt` anew: the Rust libraries with their license and page, and the license texts that have to come along. The archive build refuses a list that differs from `Cargo.lock`.
 
 ## Freeze source and artifacts
 

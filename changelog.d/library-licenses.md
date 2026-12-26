@@ -1,0 +1,1 @@
+- Every package now names the Rust libraries that CQLmatic is built from, each with its license and a link to its page on crates.io. The license texts that have to come along are in the same file, `licenses/RUST-LIBRARIES.txt`.

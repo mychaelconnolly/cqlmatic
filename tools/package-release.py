@@ -108,6 +108,10 @@ def release_metadata(files):
             and next(package["version"] for package in lock["package"] if package["name"] == "cqlmatic") == VERSION
             and json.loads(files["package.json"])["version"] == VERSION
             and native["version"] == VERSION, "Release metadata versions differ")
+    locked = {(package["name"], package["version"]) for package in lock["package"] if "source" in package}
+    listed = re.findall(r"(?m)^- (\S+) (\S+), .*, https://crates\.io/crates/\S+$",
+                        files["licenses/RUST-LIBRARIES.txt"].decode("utf-8"))
+    require(set(listed) == locked, "licenses/RUST-LIBRARIES.txt differs from Cargo.lock: run tools/library_licenses.py")
 
 
 # Commands, addresses, labels and phrases that name the release a user installs or reads about. Running text

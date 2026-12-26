@@ -16,6 +16,9 @@ directory.
 Reference text is adapted for CQLmatic. Additional factual documentation
 summaries identify their primary sources.
 
+The programs contain Rust libraries. licenses/RUST-LIBRARIES.txt names each one with
+its license and its page, and holds the license texts that have to come along.
+
 CrowdStrike and CQL identify the supported query language and platform. This
 independent project does not assert vendor affiliation or endorsement.
 
