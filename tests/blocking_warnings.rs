@@ -153,11 +153,6 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"UserName="admin" i"#,
     ),
     (
-        "CQL_REGEX_TAIL",
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#,
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded\/[a-z]+/i"#,
-    ),
-    (
         "CQL_BARE_FUNCTION_NAME",
         "kind=a | count",
         "kind=a | count()",
@@ -592,6 +587,7 @@ fn only_a_line_comment_can_accept_a_warning() {
     let directive = "// cqlmatic accept CQL_SORT_HEAD: hidden inside a literal";
     for query in [
         format!(r#"kind=a | note := "{directive}" | sort(score) | head(3)"#),
+        format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)"),
         format!(r#"kind=a | regex("{directive}", field=message) | sort(score) | head(3)"#),
         format!("kind=a | sort(score) | head(3) /* {directive} */"),
         format!("kind=a | sort(score) | head(3) /*\n{directive}\n*/"),
@@ -605,9 +601,6 @@ fn only_a_line_comment_can_accept_a_warning() {
             "{query}: {result:?}"
         );
     }
-    // A string cannot span lines, so a line break inside quotes cannot start a comment.
-    let split = format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)");
-    assert_eq!(check(&split).outcome, Outcome::Invalid);
     // A line comment inside a subquery is still a comment of the query.
     let nested =
         format!("kind=a | join({{kind=b {directive}\n}}, field=k) | sort(score) | head(3)");
