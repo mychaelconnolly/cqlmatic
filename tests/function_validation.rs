@@ -2028,3 +2028,21 @@ fn sort_options_follow_sort_keys() {
     ready("table([host,user], sortby=user, order=[asc], limit=20)");
     ready("sort(?keys, order=[asc,desc], limit=20)");
 }
+
+#[test]
+fn lookup_modes_count_keys_and_check_case_options() {
+    for mode in ["glob", "cidr"] {
+        for keys in ["field=ip, column=network", "field=[ip], column=[network]", "field=[ip], column=network"] {
+            ready(&format!(r#"match(file="lookup.csv", {keys}, mode={mode}, strict=true)"#));
+        }
+        let code = if mode == "glob" { "CQL_GLOB_MATCH_KEYS" } else { "CQL_ARGUMENT_VALUE" };
+        invalid(
+            &format!(r#"match(file="lookup.csv", field=[ip,ip], column=[a,b], mode={mode}, strict=true)"#),
+            code,
+        );
+    }
+    invalid(r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=true, strict=true)"#, "CQL_ARGUMENT_VALUE");
+    ready(r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=false, strict=true)"#);
+    ready(r#"match(file="lookup.csv", field=ip, mode=glob, ignoreCase=true, strict=true)"#);
+    ready(r#"match(file="lookup.csv", field=[ip,host], mode=string, ignoreCase=true, strict=true)"#);
+}
