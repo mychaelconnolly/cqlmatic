@@ -1,2 +1,3 @@
 - `check` names and locates invisible characters in unquoted query text, such as no-break spaces pasted between stages. Earlier versions could accept the query or report an unrelated syntax error.
 - `check` rejects loose brackets in text filters and regex literals after `like`. Quote bracket text and use `field=/pattern/` for a regex comparison.
+- A space or comment before a function's opening parenthesis no longer makes the checker read a free-text filter as a function call. For example, `error (status=500 or status=503)` now checks as a text term and a group.

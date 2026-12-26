@@ -652,6 +652,7 @@ impl Parser<'_> {
         }
         self.rewind(start);
         if let Ok(name) = self.identifier() {
+            let adjacent_call = self.rest().starts_with('(');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
                 return Ok(Step::Assign {
@@ -717,7 +718,7 @@ impl Parser<'_> {
             }
             if !name.eq_ignore_ascii_case("not")
                 && !self.input[start..].starts_with('"')
-                && self.eat("(")
+                && adjacent_call
             {
                 self.rewind(start);
                 let name = self.unquoted_identifier()?;
@@ -975,7 +976,6 @@ impl Parser<'_> {
             }
             let start = p.pos;
             if let Ok(name) = p.identifier() {
-                p.space();
                 if !p.input[start..].starts_with('"') && p.rest().starts_with('(') {
                     return Ok(Filter::Call(p.call(name, start)?));
                 }
@@ -1274,7 +1274,14 @@ impl Parser<'_> {
     }
     fn call(&mut self, name: String, start: usize) -> Result<Call> {
         self.nested(|p| {
-            p.expect("(")?;
+            if !p.rest().starts_with('(') {
+                p.space();
+                return p.fail(
+                    "A function name must be followed immediately by '('.",
+                    false,
+                );
+            }
+            p.pos += 1;
             let mut args = Vec::new();
             let mut positional = 0;
             if !p.eat(")") {
@@ -1502,9 +1509,7 @@ impl Parser<'_> {
         {
             self.check_assignment_target(start, &alias)?;
             self.saved_call()?;
-            let name = self.unquoted_identifier();
-            self.space();
-            if let Ok(name) = name
+            if let Ok(name) = self.unquoted_identifier()
                 && self.rest().starts_with('(')
             {
                 let mut call = self.call(name, start)?;
@@ -1514,6 +1519,7 @@ impl Parser<'_> {
                 });
                 return Ok(Value::Call(call));
             }
+            self.space();
             return self.fail(
                 "Expected a function call after ':=' in the aggregate list.",
                 false,
@@ -1596,6 +1602,7 @@ impl Parser<'_> {
                 p.space();
                 let before = p.pos;
                 let word = p.unquoted_identifier()?;
+                let adjacent_call = p.rest().starts_with('(');
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
@@ -1607,8 +1614,13 @@ impl Parser<'_> {
                         pipeline: q,
                         attributes: p.query_attributes()?,
                     }
-                } else if p.rest().trim_start().starts_with('(') {
+                } else if adjacent_call {
                     Value::Call(p.call(word, before)?)
+                } else if p.rest().starts_with('(') {
+                    return p.fail(
+                        "A function name must be followed immediately by '('.",
+                        false,
+                    );
                 } else if word == "true" || word == "false" {
                     Value::Bool(word == "true")
                 } else if word.parse::<serde_json::Number>().is_ok() {
