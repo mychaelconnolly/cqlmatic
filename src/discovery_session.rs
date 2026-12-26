@@ -984,8 +984,16 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             let raw = capture_bytes(&evidence.raw_hex, &evidence.raw_sha256)?;
             let framing = evidence.framing();
             if terminal && ended(&attempt.outcome) {
-                let valid_ending = if earlier_measurements
-                    && attempt.outcome == "completed-unusable"
+                // Releases through 0.1.20 refused a listing for one name that a map cannot hold.
+                let refused_for_a_name = || {
+                    historical_ended_attempts
+                        && complete_result(&raw, &attempt.probe, framing).is_ok_and(|result| {
+                            let rows: Vec<_> = result.rows.into_iter().map(Value::Object).collect();
+                            discovery::lists_unusable_names(&attempt.probe, &rows)
+                        })
+                };
+                let valid_ending = if attempt.outcome == "completed-unusable"
+                    && (earlier_measurements || refused_for_a_name())
                 {
                     // Historical list completion is independent of current measurement rules.
                     normalize_classified(&raw, true, framing).is_ok()
@@ -1197,6 +1205,7 @@ fn init_resumable_with_owner(
 ) -> Result<StepOutput, Diagnostic> {
     // Hold the state lock throughout initialization; a partially initialized run is never exposed.
     discovery::validate_request(&request)?;
+    discovery::refuse_unusable_names(&request)?;
     if request.scout_only && transport != Transport::Native {
         return Err(error(
             "DISCOVERY_TRANSPORT",

@@ -286,6 +286,67 @@ fn account_fields_show_a_domain_qualifier_per_source() {
 }
 
 #[test]
+fn people_and_event_names_are_not_labelled_as_hosts() {
+    let world = World::of(&[(
+        "synthetic-vpn",
+        Source::live(
+            &["event.action", "host.name", "user.name"],
+            json!([
+                {"event.action":"vpn.connect","host.name":"gw-1.example.com","user.name":"rosa.ruiz"},
+                {"event.action":"user.session.start","host.name":"gw-2.corp.local","user.name":"carol.clark"}
+            ]),
+        ),
+    )]);
+    let (_, pack, report) = run(&request(&["synthetic-vpn"], json!({})), &world);
+    let pack = pack.unwrap_or_else(|| panic!("{:?}", report.diagnostics));
+    for (field, label) in [
+        ("event.action", "text"),
+        ("host.name", "hostname"),
+        ("user.name", "text"),
+    ] {
+        assert_eq!(
+            shapes(&pack, "synthetic-vpn", field),
+            Some(json!([label])),
+            "{field}"
+        );
+    }
+}
+
+/// Releases through 0.1.20 labelled every dotted name as a host. The same import still repeats.
+#[test]
+fn an_observation_with_the_earlier_host_label_replays_unchanged() {
+    let result = json!({"result":[
+        {"client.address":"gw-1.example.com","user.name":"rosa.ruiz","status":"cmd.exe"},
+        {"client.address":"192.0.2.10","user.name":"analyst","status":"vpn.connect"}
+    ]});
+    let mut earlier = observe(&result, None).unwrap();
+    let relabel = |saved: &mut cqlmatic::inventory::QueryObservation, labels: [&[&str]; 3]| {
+        for (field, labels) in saved.fields.iter_mut().zip(labels) {
+            field.value_shapes = labels.iter().map(|label| label.to_string()).collect();
+        }
+        saved.id.clear();
+        saved.id = cqlmatic::sha256_hex(&serde_json::to_vec(&saved).unwrap());
+        saved.validate().unwrap();
+    };
+    relabel(
+        &mut earlier,
+        [
+            &["bare_ip", "hostname"],
+            &["hostname", "text"],
+            &["hostname", "text"],
+        ],
+    );
+    assert_eq!(observe(&result, Some(&earlier)).unwrap(), earlier);
+    // Any other difference is still refused.
+    let mut altered = earlier.clone();
+    relabel(
+        &mut altered,
+        [&["bare_ip"], &["hostname", "text"], &["hostname", "text"]],
+    );
+    assert!(observe(&result, Some(&altered)).is_err());
+}
+
+#[test]
 fn the_sample_projects_at_most_twenty_prioritized_eligible_fields() {
     let mut fields: Vec<String> = (1..=25).map(|i| format!("p{i:04}")).collect();
     fields.extend(

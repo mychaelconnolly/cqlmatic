@@ -2850,6 +2850,7 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
                 "FIELD_MEASUREMENT_NOT_APPLIED"
                     | "SOURCE_MEASUREMENT_NOT_APPLIED"
                     | "DISCOVERY_VALUES_NOT_APPLIED"
+                    | "DISCOVERY_NAMES_NOT_APPLIED"
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)
@@ -4544,6 +4545,52 @@ mod recovery_tests {
                 inspect_state_for_producer(&run.state, reader)
                     .unwrap_err()
                     .code,
+                "MCP_STATE_TAMPERED",
+                "{producer}"
+            );
+        }
+    }
+
+    /// Releases through 0.1.20 refused a whole listing for one name that a map cannot hold.
+    #[test]
+    fn a_listing_that_an_earlier_release_refused_for_one_name_stays_readable() {
+        for (producer, reader) in [
+            (SAMPLELESS_PRODUCER, "0.1.21"),
+            (PREVIOUS_PRODUCER, "0.1.21"),
+            ("0.1.17", "0.1.21"),
+            ("0.1.20", "0.1.21"),
+        ] {
+            let run = ready_kind(false, true);
+            let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
+            let mut attempt = saved["session"]["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|attempt| attempt["probe"]["kind"] == "fieldset")
+                .unwrap()
+                .clone();
+            released_json(&mut saved, producer);
+            saved["status"] = json!("paused");
+            saved["answers"] = json!({});
+            let mut inspect = |names: &[&str]| {
+                let rows: Vec<_> = names.iter().map(|name| json!({"field":name})).collect();
+                let raw = serde_json::to_vec(&json!({"result":rows})).unwrap();
+                attempt["outcome"] = json!("completed-unusable");
+                attempt["terminal"] = json!({"file":run.directory.join("answer.json"),
+                    "raw_hex":raw_hex(&raw),"raw_sha256":sha256_hex(&raw)});
+                saved["session"]["attempts"] = json!([attempt]);
+                fs::write(&run.state, serde_json::to_vec(&saved).unwrap()).unwrap();
+                inspect_ended_history(&run.state, producer, reader)
+            };
+            for name in ["\u{1b}[0mlevel", "na\u{85}me", ""] {
+                let history = inspect(&["user", name])
+                    .unwrap_or_else(|error| panic!("{producer} {name:?}: {error:?}"));
+                assert_eq!(history.status, "paused");
+                assert!(!has_in_flight(&history));
+            }
+            // Nothing in this listing was ever a reason to refuse it.
+            assert_eq!(
+                inspect(&["user", "host.name"]).unwrap_err().code,
                 "MCP_STATE_TAMPERED",
                 "{producer}"
             );

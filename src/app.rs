@@ -5122,6 +5122,8 @@ fn ground(
                 Some("in() source selector".into())
             } else if r.field.starts_with('@') {
                 Some("metadata field".into())
+            } else if let Some(problem) = environment::field_name_problem(&r.field) {
+                Some(format!("a map cannot hold this field name ({problem})"))
             } else if candidates.iter().any(|s| records_kind_field(s, &r.field)) {
                 Some("recorded kind field".into())
             } else if candidates.is_empty() {

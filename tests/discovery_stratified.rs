@@ -668,24 +668,30 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
     ] {
         let name = format!("a{character}b");
         let quoted = format!(r#""a{escape}b""#);
+        // No map holds a field name with a control character.
+        let (field, quoted_field) = if name.contains(char::is_control) {
+            ("a name".to_owned(), r#""a name""#.to_owned())
+        } else {
+            (name.clone(), quoted.clone())
+        };
         let facet = |limit| {
             format!(
-                "groupBy([{quoted}], function=count(as=events), limit=max) | sort(events, order=desc, limit={limit})"
+                "groupBy([{quoted_field}], function=count(as=events), limit=max) | sort(events, order=desc, limit={limit})"
             )
         };
         let mut r = request();
         r.sources[0].repo = Some(name.clone());
-        r.kind_fields = vec![name.clone()];
-        r.value_fields = vec![name.clone()];
+        r.kind_fields = vec![field.clone()];
+        r.value_fields = vec![field.clone()];
         let mut scenario = Scenario {
-            sampled: vec![name.clone()],
+            sampled: vec![field.clone()],
             ..Scenario::default()
         };
         scenario.facets.insert(
-            name.clone(),
+            field.clone(),
             vec![
-                json!({name.clone(): name.clone(), "events": 10}),
-                json!({name.as_str(): "common", "events": 999990}),
+                json!({field.as_str(): name.as_str(), "events": 10}),
+                json!({field.as_str(): "common", "events": 999990}),
             ],
         );
         let listing = "fieldset() | head(20000)";
@@ -706,10 +712,10 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
                     ).into(),
                 ),
                 ("record-kind-facet", facet(50)),
-                ("kind-fieldset", format!("{quoted} = {quoted} | {listing}")),
-                ("population", format!("stats([count(as=total), count(field={quoted}, as=c0)])")),
+                ("kind-fieldset", format!("{quoted_field} = {quoted} | {listing}")),
+                ("population", format!("stats([count(as=total), count(field={quoted_field}, as=c0)])")),
                 ("population", r#"stats([count(as=total), count(field="rare.new", as=c0), count(field="recent", as=c1)])"#.into()),
-                ("value-sample", format!(r#"head(10) | select([{quoted}, "rare.new", "recent"])"#)),
+                ("value-sample", format!(r#"head(10) | select([{quoted_field}, "rare.new", "recent"])"#)),
                 ("value-facet", facet(25)),
             ];
             assert_eq!(probes.len(), expected.len(), "{name:?}: {probes:?}");

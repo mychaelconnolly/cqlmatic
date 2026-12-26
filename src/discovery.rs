@@ -59,6 +59,8 @@ const SHORT_LISTING_BUDGET: &str = "4000-retained/4001-sentinel";
 pub const TARGETED_LISTING_OMITTED_METHOD: &str = "targeted-population-only";
 /// Provenance sampling budget emitted when targeted `population_fields` omits a field listing.
 pub const TARGETED_LISTING_OMITTED_BUDGET: &str = "listing-omitted";
+/// Left-out names that a warning shows. It counts the others.
+const SHOWN_NAMES: usize = 10;
 const MAX_SOURCES: usize = 100;
 pub const MAX_QUERIES: u32 = 1000;
 const POPULATION_CHUNK: usize = 20;
@@ -720,7 +722,33 @@ fn window(r: &DiscoverRequest, sample: bool) -> Result<Window, Diagnostic> {
         r.end.clone(),
     ))
 }
+/// The platform refuses unprintable characters in the text of a query and accepts `\uXXXX`, also
+/// in a regular expression. It takes characters above U+FFFF and the variation selectors of
+/// emoji as they are, and searches of saved runs hold them that way.
+fn escape_unprintable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // `escape_debug` also escapes a combining mark, but only at the start of a text.
+        let printable = matches!(c, ' '..='~')
+            || matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{10000}'..)
+            || !c.is_control() && format!("a{c}").escape_debug().eq(['a', c]);
+        if printable {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\u{:04X}", c as u32));
+        }
+    }
+    out
+}
+/// A field name as a query can use it: in quotes, with escapes. A very long one is cut.
+fn shown_name(name: &str) -> String {
+    let start: String = name.chars().take(80).collect();
+    let cut = if start.len() < name.len() { "..." } else { "" };
+    let quoted = start.replace('\\', r"\\").replace('"', r#"\""#);
+    format!("\"{}{cut}\"", escape_unprintable(&quoted))
+}
 fn checked_query(query: String) -> Result<String, Diagnostic> {
+    let query = escape_unprintable(&query);
     let parsed = crate::language::parser::parse(&query).map_err(|e| e.diagnostic)?;
     let checked = crate::language::validate::validate(&parsed, &query);
     if checked.status != Acceptance::Accepted {
@@ -773,6 +801,27 @@ pub fn check_source_count(r: &DiscoverRequest) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+/// Refuses a new run that asks for a field no map can hold. Saved runs of earlier releases may
+/// name one and stay readable.
+pub fn refuse_unusable_names(r: &DiscoverRequest) -> Result<(), Diagnostic> {
+    let declared = r.contracts.iter().map(|c| &c.contract.declared_fields);
+    for name in r
+        .population_fields
+        .iter()
+        .map(|selection| &selection.fields)
+        .chain([&r.value_fields, &r.kind_fields])
+        .chain(declared)
+        .flatten()
+    {
+        if let Some(problem) = environment::field_name_problem(name) {
+            return Err(fail(&format!(
+                "The request names the field {} ({problem}), and a map cannot hold it. Leave it out of the request.",
+                shown_name(name)
+            )));
+        }
+    }
+    Ok(())
+}
 /// Admission of a new run against one reading of the clock: the window has ended, the pack it
 /// would extend was not created later than now, and the query limit covers every selected source
 /// completing live. Activation still requires a candidate created after its predecessor.
@@ -795,6 +844,7 @@ pub fn admit(
             "The active pack was created at {created_at}, after the current time {now}, so no new discovery pack can follow it yet. Prepare discovery after that time."
         )));
     }
+    refuse_unusable_names(r)?;
     validate_partial_mandatory_cap(r)?;
     if let Some(expected) = try_expected_searches(r)? {
         if expected.minimum_all_live > MAX_QUERIES {
@@ -953,6 +1003,8 @@ fn fieldset_name(row: &Value) -> Option<&str> {
 
 struct FieldListing {
     fields: Vec<String>,
+    /// Listed names that no map can hold. They cost only themselves.
+    left_out: BTreeSet<String>,
     partial: bool,
 }
 
@@ -1015,8 +1067,13 @@ fn fieldset_listing(query: &str, rows: &[Value]) -> Result<FieldListing, Diagnos
     }
     let partial = listing_is_partial(query, rows.len());
     let mut fields = Vec::with_capacity(rows.len());
+    let mut left_out = BTreeSet::new();
     for row in rows {
         let name = fieldset_name(row).ok_or_else(|| fail("Unrecognized fieldset result shape."))?;
+        if environment::field_name_problem(name).is_some() {
+            left_out.insert(name.to_string());
+            continue;
+        }
         plan::checked_field(name)?;
         fields.push(name.to_string());
     }
@@ -1029,7 +1086,41 @@ fn fieldset_listing(query: &str, rows: &[Value]) -> Result<FieldListing, Diagnos
         }
         _ => {}
     }
-    Ok(FieldListing { fields, partial })
+    Ok(FieldListing {
+        fields,
+        left_out,
+        partial,
+    })
+}
+/// Whether this is a field listing with a name that no map can hold.
+pub(crate) fn lists_unusable_names(probe: &Probe, rows: &[Value]) -> bool {
+    matches!(probe.kind.as_str(), "fieldset" | "kind-fieldset")
+        && fieldset_listing(&probe.query, rows).is_ok_and(|listing| !listing.left_out.is_empty())
+}
+fn left_out_notice(source: &str, names: &BTreeSet<String>) -> Diagnostic {
+    let shown = names
+        .iter()
+        .take(SHOWN_NAMES)
+        .map(|name| {
+            let problem = environment::field_name_problem(name).unwrap_or_default();
+            format!("{} ({problem})", shown_name(name))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match names.len().saturating_sub(SHOWN_NAMES) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let (count, them) = match names.len() {
+        1 => ("1 field name was".into(), "it"),
+        count => (format!("{count} field names were"), "them"),
+    };
+    Diagnostic::warning(
+        "DISCOVERY_NAMES_NOT_APPLIED",
+        format!(
+            "Source {source}: {count} left out, because a map cannot hold {them}: {shown}{more}. The other names of the source are not affected. A query can use such a name in quotes, with the escapes shown here."
+        ),
+    )
 }
 fn field_selection<'a>(r: &'a DiscoverRequest, s: &Scope) -> Option<&'a [String]> {
     r.population_fields
@@ -3481,6 +3572,7 @@ impl<B: SearchBackend> Run<'_, B> {
             }
             data.sources.push(source);
             let mut listing_capture = BTreeMap::new();
+            let mut left_out = BTreeSet::new();
             for (index, capture) in
                 self.report
                     .captures
@@ -3491,10 +3583,16 @@ impl<B: SearchBackend> Run<'_, B> {
                             && matches!(capture.probe.kind.as_str(), "fieldset" | "kind-fieldset")
                     })
             {
-                for field in fieldset_listing(&capture.probe.query, &capture.receipt.events)?.fields
-                {
+                let listing = fieldset_listing(&capture.probe.query, &capture.receipt.events)?;
+                left_out.extend(listing.left_out);
+                for field in listing.fields {
                     listing_capture.entry(field).or_insert(index);
                 }
+            }
+            if !left_out.is_empty() {
+                self.report
+                    .diagnostics
+                    .push(left_out_notice(&sid, &left_out));
             }
             let mut namespace_fields: BTreeSet<(String, bool)> = fields
                 .iter()

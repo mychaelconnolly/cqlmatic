@@ -2667,6 +2667,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 output(&discovery::initial_plan(&r)?, true)?;
                 return Ok(0);
             }
+            discovery::refuse_unusable_names(&r)?;
             admit(&r)?;
             let path = pack.ok_or_else(|| input_error("--execute requires --pack PATH."))?;
             let receipt =
