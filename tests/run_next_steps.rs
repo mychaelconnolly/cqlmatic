@@ -159,6 +159,8 @@ fn rows(query: &str) -> Value {
         json!([row])
     } else if query.ends_with("count(as=events)") {
         json!([{"events":10}])
+    } else if query.contains("groupBy([\"user\"]") {
+        json!([{"user":"synthetic","events":10}])
     } else {
         json!([{"user":"synthetic"}])
     }
@@ -801,4 +803,98 @@ fn a_standalone_relay_prints_at_most_five_ready_searches() {
     }
     assert_eq!(reply["status"], "complete", "{reply}");
     assert!(reply.get("next_action").is_none(), "{reply}");
+}
+
+/// Maps the fields of the confirmed source and asks for `values`.
+fn full_map(dir: &Temp, window: &str, values: &[&str], answer: impl Fn(&str) -> Value) -> Value {
+    let mut run = prepare(window, 60);
+    if !values.is_empty() {
+        run["value_fields"] = json!(values);
+    }
+    answer_all(dir, run, answer)
+}
+
+fn answer_all(dir: &Temp, run: Value, answer: impl Fn(&str) -> Value) -> Value {
+    dir.call(run);
+    let mut reply = dir.poll();
+    for _ in 0..40 {
+        if reply["state"] != "probe" {
+            return reply;
+        }
+        let query = reply["probe"]["arguments"]["query_string"]
+            .as_str()
+            .unwrap();
+        reply = dir.answer(&reply, &json!({"result":answer(query)}));
+    }
+    panic!("the run did not end: {reply}");
+}
+
+#[test]
+fn a_pending_value_sample_names_the_field_and_how_to_get_it() {
+    let dir = Temp::new();
+    dir.confirm(&["synthetic"]);
+    let quiet = full_map(&dir, HOUR, &["user"], |_| json!([{"total":0}]));
+    assert_eq!(quiet["state"], "failed", "{quiet}");
+    let done = full_map(&dir, DAY, &[], rows);
+    assert_eq!(done["state"], "complete", "{done}");
+    let status = dir.status();
+    let source = &status["sources"][0];
+    assert_eq!(source["measurements"], "pending", "{source}");
+    for text in [
+        source["next_actions"].to_string(),
+        status["next_actions"].to_string(),
+    ] {
+        assert_names(&text, "prepare-discovery", &["value_fields"]);
+    }
+    assert!(
+        source["next_actions"].to_string().contains("user"),
+        "{source}"
+    );
+    let residual = dir.call(json!({"kind":"prepare-native-residual",
+        "source_id":source["source_id"],"max_fields":100,"start":"2026-01-01T00:00:00Z",
+        "end":DAY,"max_queries":60,"max_seconds":60}));
+    assert_names(
+        next(&residual["action"]["residual"]),
+        "prepare-discovery",
+        &["value_fields", "user"],
+    );
+    assert_eq!(full_map(&dir, DAY, &["user"], rows)["state"], "complete");
+    assert_eq!(dir.status()["sources"][0]["measurements"], "done");
+}
+
+#[test]
+fn a_field_without_run_proof_names_the_way_that_needs_no_key() {
+    let wide = |query: &str| {
+        if query.contains("| fieldset()") {
+            json!([{"field":"user"},{"field":"extra"}])
+        } else if query.contains("select([\"extra\"") {
+            json!([{"extra":"synthetic"}])
+        } else {
+            rows(query)
+        }
+    };
+    let other = Temp::new();
+    other.confirm(&["synthetic"]);
+    assert_eq!(full_map(&other, HOUR, &[], wide)["state"], "complete");
+    let pack = other.status()["active_pack"]["path"].clone();
+
+    let dir = Temp::new();
+    dir.confirm(&["synthetic"]);
+    assert_eq!(full_map(&dir, HOUR, &[], rows)["state"], "complete");
+    dir.call(json!({"kind":"import-pack","pack_file":pack,"mode":"update"}));
+    let status = dir.status();
+    let steps = status["sources"][0]["next_actions"].to_string();
+    assert!(steps.contains("lacks matching run proof"), "{steps}");
+    let fields = ["prepare-native-residual", "population_fields"];
+    assert_names(&steps, "prepare-discovery", &fields);
+    assert_names(
+        &status["next_actions"].to_string(),
+        "prepare-discovery",
+        &fields,
+    );
+    let mut run = prepare(DAY, 60);
+    run["population_fields"] = json!([{"source":{"type":"synthetic"},"fields":["extra"]}]);
+    assert_eq!(answer_all(&dir, run, wide)["state"], "complete");
+    let steps = dir.status()["sources"][0]["next_actions"].to_string();
+    assert!(!steps.contains("lacks matching run proof"), "{steps}");
 }
