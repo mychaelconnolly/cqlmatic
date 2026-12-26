@@ -220,6 +220,25 @@ pub(crate) fn brief_message(error: &Diagnostic) -> Option<String> {
     Some(format!("{reason}{back} Full output names the file."))
 }
 
+/// The run that the present default inventory would leave open. An error while its search still
+/// waits for an answer: after a switch, the answer would go to the other inventory.
+fn unfinished_run(present: &InventoryState, path: &Path) -> Result<Option<usize>, Diagnostic> {
+    let now = discovery::timestamp();
+    let Some(RetainedRun::Settle(index)) = retained_blocker(present, path, &now) else {
+        return Ok(None);
+    };
+    let relay = inspect_selected_run_readonly(present, index)?;
+    if let Some(probe) = mcp::outstanding_probe_id(&relay)
+        && !mcp::time_limit_passed(&relay, &now)
+    {
+        return Err(fail(&format!(
+            "Discovery run_index {index} of the present default inventory {} waits for the answer to its search {probe}. After a switch, that answer would go to the wrong inventory. Submit it with next-probe. If the search was cancelled, report that with settle-cancelled-discovery. Then send make-default again. It is also accepted once the time limit of the run has passed.",
+            path.display()
+        )));
+    }
+    Ok(Some(index))
+}
+
 pub(super) fn make_default(
     selected: &Selected,
     include_quiet_census: bool,
@@ -298,6 +317,10 @@ pub(super) fn make_default(
             json!(present)
         )));
     }
+    let unfinished_run = match &previous {
+        Some(previous) => unfinished_run(previous, &current.path)?,
+        None => None,
+    };
     let bytes = serde_json::to_vec_pretty(&Choice {
         format: CHOICE_FORMAT.into(),
         schema_version: 1,
@@ -315,9 +338,19 @@ pub(super) fn make_default(
     } else {
         format!("There was no inventory at {}. ", current.path.display())
     });
+    if let Some(index) = unfinished_run {
+        message.push_str(&format!(
+            "Its discovery run_index {index} is not finished; switch back to go on with it. "
+        ));
+    }
     let mut extra = json!({"kind":"make-default","changed":true,
         "previous":previous.is_some().then_some(&current.path),"executes_searches":false});
-    if let Some(detail) = &report.completion_detail
+    let complete =
+        report.full_map_complete || report.selected_scope_complete || report.quick_scope_complete;
+    if let Some(completion) = report.known_quiet_completion() {
+        message.push_str(&format!("The new map has {completion}. "));
+    } else if !complete
+        && let Some(detail) = &report.completion_detail
         && let Some(next) = &detail.next_action
     {
         message.push_str("The new map is not finished yet; still_open says what is missing. ");
