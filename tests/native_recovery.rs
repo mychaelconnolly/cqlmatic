@@ -1886,7 +1886,7 @@ fn binding_hash(saved: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     match saved["discovery_algorithm"].as_str().unwrap() {
-        "bounded-discovery-v7" => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
+        "bounded-discovery-v8" => bytes.extend_from_slice(b"\0bounded-discovery-v8"),
         "bounded-discovery-v6" => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         "bounded-discovery-v5" => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         "bounded-discovery-v4" => bytes.extend_from_slice(b"\0bounded-discovery-v4"),

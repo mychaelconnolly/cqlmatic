@@ -195,7 +195,7 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     match checkpoint["discovery_algorithm"].as_str() {
-        Some("bounded-discovery-v7") => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
+        Some("bounded-discovery-v8") => bytes.extend_from_slice(b"\0bounded-discovery-v8"),
         Some("bounded-discovery-v6") => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         Some("bounded-discovery-v5") => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         Some("bounded-discovery-v4") => bytes.extend_from_slice(b"\0bounded-discovery-v4"),

@@ -1561,6 +1561,14 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
             inventory::render_source_field_coverage(&source.field_coverage),
         )
         .map_err(|_| fail(OUTPUT_FAILED))?;
+        if let Some(last) = &source.last_event {
+            writeln!(
+                out,
+                "  Last event {}, {} before the end of the census window ({}).",
+                last.at, last.before_window_end, last.window_end
+            )
+            .map_err(|_| fail(OUTPUT_FAILED))?;
+        }
         if let Some(known) = &source.known_quiet {
             writeln!(
                 out,

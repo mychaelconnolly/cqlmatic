@@ -19,7 +19,7 @@ use cqlmatic::{
     mcp, network, sha256_hex, storage, value_shapes,
 };
 use inventory_cli::default_inventory::Selected;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Read, Write},
@@ -609,8 +609,8 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             })
             .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
-        if let Some(dates) = app::map_last_observed(&a.grounding) {
-            writeln!(io::stderr().lock(), "map last observed: {}", human(&dates))
+        if let Some(dates) = app::map_dates(&a.grounding) {
+            writeln!(io::stderr().lock(), "map dates: {}", human(&dates))
                 .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
         let unchecked = &a.grounding.values_not_compared;
@@ -950,7 +950,7 @@ fn derived_value_shapes(
     for source in &pack.data.sources {
         if let (Some(id), Some(inventory)) = (
             source["id"].as_str(),
-            inventory_source_id(&source["selectors"]),
+            inventory::source_id(&source["selectors"]),
         ) {
             sources.entry(inventory).or_default().push(id);
         }
@@ -1929,31 +1929,36 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
     }
     Ok(0)
 }
-fn add_inventory_source_id(row: &mut Value) {
-    if let Some(id) = inventory_source_id(&row["selectors"]) {
-        row["inventory_source_id"] = json!(id);
+/// What a reader has to know about the evidence of a source before trusting its field list.
+fn source_notes(
+    pack: &Pack,
+    state: Option<&InventoryState>,
+) -> BTreeMap<String, Map<String, Value>> {
+    let mut notes = BTreeMap::<String, Map<String, Value>>::new();
+    for (id, window) in discovery::sampled_listings(pack) {
+        let note = notes.entry(id).or_default();
+        note.insert("field_listing".into(), json!("sampled"));
+        note.insert("field_listing_window".into(), json!(window));
+    }
+    for (id, last) in inventory::last_events(pack, state) {
+        notes
+            .entry(id)
+            .or_default()
+            .insert("last_event".into(), json!(last));
+    }
+    notes
+}
+fn add_source_notes(row: &mut Value, notes: &BTreeMap<String, Map<String, Value>>) {
+    if let Some(note) = row["id"].as_str().and_then(|id| notes.get(id))
+        && let Some(row) = row.as_object_mut()
+    {
+        row.extend(note.clone());
     }
 }
-/// The inventory source a pack source's selectors stand for: exact repository and type, with no
-/// narrower event family or differing source type.
-fn inventory_source_id(selectors: &Value) -> Option<String> {
-    let repo = selectors["repo"].as_str();
-    let type_ = selectors["type"].as_str();
-    ((repo.is_some() || type_.is_some())
-        && selectors["event_family"].is_null()
-        && selectors["sourcetype"]
-            .as_str()
-            .is_none_or(|value| Some(value) == type_)
-        && repo.into_iter().chain(type_).all(|value| {
-            !value.trim().is_empty() && cqlmatic::language::plan::checked_text(value).is_ok()
-        }))
-    .then(|| {
-        discovery::source_id(&Scope {
-            repo: repo.map(str::to_owned),
-            type_: type_.map(str::to_owned),
-            event: None,
-        })
-    })
+fn add_inventory_source_id(row: &mut Value) {
+    if let Some(id) = inventory::source_id(&row["selectors"]) {
+        row["inventory_source_id"] = json!(id);
+    }
 }
 
 fn prospective_path(path: &Path) -> io::Result<PathBuf> {
@@ -2100,6 +2105,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         "--summary is an overview; use --full, --field, or --source for details.",
                     ));
                 }
+                let notes = source_notes(&p, state.as_ref());
                 let sources = p
                     .data
                     .sources
@@ -2110,6 +2116,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                             "inventory_status":source["inventory_status"],
                             "field_count":p.data.fields.iter().filter(|field| field["source_id"] == id).count()});
                         add_inventory_source_id(&mut row);
+                        add_source_notes(&mut row, &notes);
                         row
                     })
                     .collect::<Vec<_>>();
@@ -2219,7 +2226,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 output(&p, true)?;
             } else if field.is_some() || source.is_some() {
                 let shapes = shapes();
-                let view = inspect_paging::build_filtered_page(
+                let mut view = inspect_paging::build_filtered_page(
                     &p,
                     &shapes,
                     source.as_deref(),
@@ -2228,10 +2235,31 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     offset.unwrap_or(0),
                     continuation.as_deref(),
                 )?;
+                // The notes of the sources of this page, or of the named source if it has no field.
+                let notes = source_notes(&p, state.as_ref());
+                let fields = view["fields"].as_array().filter(|page| !page.is_empty());
+                let shown = |row: &Value| match fields {
+                    Some(fields) => fields.iter().any(|f| f["source_id"] == row["id"]),
+                    None => source.is_some() && source_matches(row),
+                };
+                let noted = p.data.sources.iter().filter(|row| shown(row));
+                let noted = noted.filter_map(|row| {
+                    let mut noted = json!({"id":row["id"],"selectors":row["selectors"]});
+                    noted
+                        .as_object_mut()?
+                        .extend(notes.get(row["id"].as_str()?)?.clone());
+                    Some(noted)
+                });
+                let noted: Vec<_> = noted.take(limit as usize).collect();
+                if !noted.is_empty() {
+                    view["sources"] = json!(noted);
+                }
                 output(&view, true)?;
             } else {
+                let notes = source_notes(&p, state.as_ref());
                 for row in &mut p.data.sources {
                     add_inventory_source_id(row);
+                    add_source_notes(row, &notes);
                 }
                 output(
                     &json!({"format_version":p.format_version,"environment":p.environment,"pack_id":p.content_digest,"created_at":p.created_at,"sources":p.data.sources,"field_count":p.data.fields.len(),"value_count":p.data.values.len(),"annotations":p.data.annotations}),

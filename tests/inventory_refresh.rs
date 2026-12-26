@@ -597,6 +597,27 @@ fn new_metadata_reopens_deferred_work_without_binding_inheritance() {
     assert!(state.acknowledge_inventory_work(&[work], true).is_err());
 }
 
+#[test]
+fn a_refresh_keeps_the_newest_event_that_its_census_covered() {
+    let row = |label: &str, time: &str| {
+        let time = cqlmatic::environment::parse_time(time).unwrap();
+        let last = (time.unix_timestamp() * 1000).to_string();
+        json!({"#repo":"synthetic","#type":"known","@sourcetype":label,"events":2,"last_event":last})
+    };
+    let rows = [
+        row("one", "2026-01-01T22:00:00Z"),
+        row("two", "2026-01-01T23:00:00Z"),
+        row("three", "2026-01-03T00:00:00Z"),
+    ];
+    let raw = serde_json::to_vec(&json!({"result":rows})).unwrap();
+    let mut state = self::state();
+    let id = completed(&mut state, &raw);
+    state.import_refresh(&id, &raw, LATER).unwrap();
+    let last = state.sources[0].last_event.as_ref().unwrap();
+    assert_eq!(last.at, "2026-01-01T23:00:00Z");
+    assert_eq!(last.window_end, NOW);
+}
+
 /// Imports a census for `source()` over the day ending `end`, then a first refresh of `label`.
 fn first_refresh_after_census(census: &str, end: &str, label: &str) -> (InventoryState, usize) {
     let mut state = self::state();

@@ -140,7 +140,7 @@ fn an_unmapped_type_dates_the_map_and_allows_for_a_parser_change() {
     let message = unmapped_source(query, &pack(), false);
     assert_eq!(
         message,
-        "#type=new-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it: `#repo=example`. `#repo=example | groupBy([#type], limit=max)` shows which types the repository holds now. To add the new type to the map, scout again, submit confirm-target with expected_sources that holds the new source and every source to keep, and then submit prepare-discovery."
+        "#type=new-parser matches no mapped source. Types in the map for #repo=example: example-parser (searched until 2026-01-08T00:00:00Z). Check the spelling against these. #type is the name of the parser, so a parser change after these times looks exactly like this. If the parser changed, use a selector that does not name it: `#repo=example`. `#repo=example | groupBy([#type], limit=max)` shows which types the repository holds now. To add the new type to the map, scout again, submit confirm-target with expected_sources that holds the new source and every source to keep, and then submit prepare-discovery."
     );
     assert_eq!(message, unmapped_source(query, &pack(), true));
     assert_eq!(
@@ -154,7 +154,7 @@ fn a_type_mapped_only_for_another_repository_gets_the_same_advice() {
     let message = unmapped_source("#repo=example #type=other-parser | count()", &pack(), false);
     assert!(
         message.starts_with(
-            "#repo=example #type=other-parser matches no mapped source. Types in the map for #repo=example and when it last observed each: example-parser (2026-01-08T00:00:00Z)."
+            "#repo=example #type=other-parser matches no mapped source. Types in the map for #repo=example: example-parser (searched until 2026-01-08T00:00:00Z)."
         ),
         "{message}"
     );
@@ -441,7 +441,7 @@ fn a_long_type_list_starts_with_the_nearest_spelling_and_counts_the_rest() {
     );
     assert!(
         message.contains(
-            "last observed each: vendor-syslog (2026-01-08T00:00:00Z); parser-00 (2026-01-08T00:00:00Z);"
+            "for #repo=example: vendor-syslog (searched until 2026-01-08T00:00:00Z); parser-00 (searched until 2026-01-08T00:00:00Z);"
         ),
         "{message}"
     );
@@ -450,7 +450,7 @@ fn a_long_type_list_starts_with_the_nearest_spelling_and_counts_the_rest() {
 }
 
 #[test]
-fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
+fn a_check_that_used_mapped_sources_says_until_when_the_map_searched_them() {
     let mut later = source("example", "later-parser");
     later["evidence"]["observation_window"] = json!("2026-02-01T00:00:00Z/2026-02-02T00:00:00Z");
     // An import without a window: the newest retrieval of an observation counts, a parser
@@ -500,7 +500,7 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
             ),
         ],
     );
-    let entry = |type_: &str, at: Option<&str>| json!({"selector": format!("#repo=example #type={type_}"), "last_observed": at});
+    let entry = |type_: &str, at: Option<&str>| json!({"selector": format!("#repo=example #type={type_}"), "searched_until": at});
     let example = entry("example-parser", Some(OBSERVED));
     for strict in [false, true] {
         for (query, expected) in [
@@ -529,7 +529,7 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
                 result
                     .diagnostics
                     .iter()
-                    .all(|d| !d.message.contains("last observed")),
+                    .all(|d| !d.message.contains("searched until")),
                 "{query}: {result:?}"
             );
         }
@@ -553,7 +553,7 @@ fn a_check_that_used_mapped_sources_says_when_the_map_last_observed_them() {
         mapped_sources(&joined),
         json!([
             example,
-            {"selector": "#repo=other #type=other-parser", "last_observed": OBSERVED},
+            {"selector": "#repo=other #type=other-parser", "searched_until": OBSERVED},
         ])
     );
 }
@@ -677,12 +677,15 @@ fn a_date_needs_events_and_is_the_end_of_the_newest_window() {
             false,
         );
         assert_eq!(
-            mapped_sources(&result)[0]["last_observed"],
+            mapped_sources(&result)[0]["searched_until"],
             json!(expected),
             "{what}"
         );
         let message = unmapped_source("#repo=example #type=new-parser", &pack, false);
-        let date = expected.unwrap_or("no dated observation");
+        let date = match expected {
+            Some(date) => format!("searched until {date}"),
+            None => "no dated observation".into(),
+        };
         assert!(
             message.contains(&format!("example-parser ({date}).")),
             "{what}: {message}"
@@ -792,8 +795,8 @@ fn a_listed_selector_is_a_query_that_selects_the_source() {
     assert_eq!(
         listed,
         json!([
-            {"selector": "#repo=\"mail logs\" #type=\"old parser\"", "last_observed": OBSERVED},
-            {"selector": "#repo=\"mail logs\" #type=/\\Aparser\\*\\z/", "last_observed": OBSERVED},
+            {"selector": "#repo=\"mail logs\" #type=\"old parser\"", "searched_until": OBSERVED},
+            {"selector": "#repo=\"mail logs\" #type=/\\Aparser\\*\\z/", "searched_until": OBSERVED},
         ])
     );
     let selector = listed[0]["selector"].as_str().unwrap();
@@ -817,7 +820,7 @@ fn a_source_without_a_repository_is_not_listed_for_a_repository() {
     let result = check("#repo=example | count()", Some(&pack), false);
     assert_eq!(
         mapped_sources(&result),
-        json!([{"selector": "#repo=example #type=example-parser", "last_observed": OBSERVED}]),
+        json!([{"selector": "#repo=example #type=example-parser", "searched_until": OBSERVED}]),
         "{result:?}"
     );
 }
@@ -861,21 +864,21 @@ impl Cli {
 fn json_brief_and_text_show_the_date_without_changing_the_result() {
     let cli = Cli::new(&pack());
     let query = "#repo=example #type=example-parser | count()";
-    let line = "#repo=example #type=example-parser at 2026-01-08T00:00:00Z";
+    let line = "#repo=example #type=example-parser (searched until 2026-01-08T00:00:00Z)";
 
     let (code, stdout, _) = cli.run(&["check", query, "--json", "--fail-on-warning"]);
     let full: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!((code, &full["outcome"]), (Some(0), &json!("ready")));
     assert_eq!(full["diagnostics"], json!([]));
     assert_eq!(
-        full["grounding"]["mapped_sources"][0]["last_observed"],
+        full["grounding"]["mapped_sources"][0]["searched_until"],
         OBSERVED
     );
 
     let (code, stdout, _) = cli.run(&["check", query, "--json", "--brief"]);
     let brief: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!((code, &brief["outcome"]), (Some(0), &json!("ready")));
-    assert_eq!(brief["grounding"]["map_last_observed"], line);
+    assert_eq!(brief["grounding"]["map_dates"], line);
 
     let (code, stdout, stderr) = cli.run(&["check", query, "--fail-on-warning"]);
     assert_eq!(code, Some(0));
@@ -883,7 +886,7 @@ fn json_brief_and_text_show_the_date_without_changing_the_result() {
         stdout.starts_with("accepted (") && stdout.lines().count() == 1,
         "{stdout}"
     );
-    assert_eq!(stderr, format!("map last observed: {line}\n"));
+    assert_eq!(stderr, format!("map dates: {line}\n"));
 
     // Generated CQL stays alone on standard output.
     let plan = cli.profile.path().join("plan.json");
@@ -894,8 +897,8 @@ fn json_brief_and_text_show_the_date_without_changing_the_result() {
     .unwrap();
     let (code, stdout, stderr) = cli.run(&["generate", "--plan", plan.to_str().unwrap()]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(!stdout.contains("last observed"), "{stdout}");
-    assert_eq!(stderr, format!("map last observed: {line}\n"));
+    assert!(!stdout.contains("map dates"), "{stdout}");
+    assert_eq!(stderr, format!("map dates: {line}\n"));
 }
 
 #[test]
@@ -907,14 +910,11 @@ fn brief_and_text_name_five_sources_and_count_the_rest() {
     let query = "#repo=example | count()";
     let (_, stdout, _) = cli.run(&["check", query, "--json", "--brief"]);
     let brief: Value = serde_json::from_str(&stdout).unwrap();
-    let line = brief["grounding"]["map_last_observed"].as_str().unwrap();
+    let line = brief["grounding"]["map_dates"].as_str().unwrap();
     assert_eq!(line.matches("#type=").count(), 5, "{line}");
     assert!(line.ends_with("; 35 more"), "{line}");
     let (_, _, stderr) = cli.run(&["check", query]);
-    assert!(
-        stderr.contains(&format!("map last observed: {line}\n")),
-        "{stderr}"
-    );
+    assert!(stderr.contains(&format!("map dates: {line}\n")), "{stderr}");
     let (_, stdout, _) = cli.run(&["check", query, "--json"]);
     let full: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(
@@ -1014,7 +1014,7 @@ fn the_nearest_types_come_first_in_a_long_list() {
         ("ind23-parser", "kind23-parser"),
     ] {
         let message = unmapped_source(&format!("#repo=example #type={type_}"), &pack, false);
-        let list = message.split("last observed each: ").nth(1).unwrap();
+        let list = message.split(" for #repo=example: ").nth(1).unwrap();
         assert!(
             list.starts_with(&format!("{nearest} (")),
             "{type_}: {message}"
@@ -1049,7 +1049,7 @@ fn longer_parser_names_list_the_shared_beginning_first_without_choosing_it() {
         ("FW-PALOALTO-NGFW-v2", "fw-paloalto-ngfw"),
     ] {
         let message = unmapped_source(&format!("#repo=example #type={type_}"), &pack, false);
-        let list = message.split("last observed each: ").nth(1).unwrap();
+        let list = message.split(" for #repo=example: ").nth(1).unwrap();
         assert!(list.starts_with(&format!("{nearest} (")), "{message}");
         assert!(list.contains("; 5 more."), "{message}");
         assert_eq!(offers(&message), ["#repo=example", SETTLE], "{message}");
@@ -1073,9 +1073,9 @@ fn names_that_are_not_plain_words_stand_in_quotes() {
     );
     let message = unmapped_source("#repo=example #type=trail", &pack, false);
     for part in [
-        "\"trail \" (2026",
-        &format!("\"{forged}\" (2026"),
-        " plain (2026",
+        "\"trail \" (searched until 2026",
+        &format!("\"{forged}\" (searched until 2026"),
+        " plain (searched until 2026",
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }

@@ -364,7 +364,10 @@ fn the_sample_projects_at_most_twenty_prioritized_eligible_fields() {
         .map(String::from),
     );
     let names: Vec<&str> = fields.iter().map(String::as_str).collect();
-    let world = World::of(&[("synthetic-wide", Source::live(&names, json!([])))]);
+    let mut source = Source::live(&names, json!([]));
+    // Too many events for one listing of the whole window.
+    source.volume = 100_000;
+    let world = World::of(&[("synthetic-wide", source)]);
     let r = request(&["synthetic-wide"], json!({}));
     let probes = plan(&r, &world);
     let sample = samples(&probes);

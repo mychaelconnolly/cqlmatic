@@ -800,6 +800,7 @@ fn existing_saved_leads_upgrade_cleanly_across_confirmed_repo_only_and_open_work
         id: discovery::source_id(&s_unconfirmed),
         selectors: s_unconfirmed.clone(),
         scouted_events: Some(4),
+        last_event: None,
         expected: false,
         review: None,
         binding: None,

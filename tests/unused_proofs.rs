@@ -108,10 +108,7 @@ fn a_refreshed_map_drops_the_proofs_of_earlier_runs() {
         updated = environment::import_update(&updated, &new, &BTreeSet::new())
             .unwrap()
             .pack;
-        // An update leaves out the listing that nothing names.
-        let first = ids("alpha", 1, &["fieldset"]);
-        let used = &ids("alpha", day, &["volume", "population"]) | &first;
-        assert_eq!(proofs(&updated), used, "day {day}");
+        assert_eq!(proofs(&updated), ids("alpha", day, USED), "day {day}");
     }
 }
 
@@ -167,6 +164,26 @@ fn the_latest_field_listing_stays_because_a_check_reads_it() {
     // A later complete listing ends the doubt.
     let map = environment::merge(&map, &run("alpha", 4, Some("observed-only"))).unwrap();
     assert!(codes(&map, query).contains("CQL_UNMAPPED_FIELD"));
+}
+
+#[test]
+fn the_count_of_the_latest_listing_stays_because_a_check_compares_their_windows() {
+    let query = "#repo=alpha | other=* | count()";
+    // The first run counts a day and lists only the names of its last 15 minutes.
+    let mut first = run("alpha", 1, Some("observed-only")).data;
+    let listing = first.provenance.last_mut().unwrap();
+    listing["observation_window"] = json!("2026-01-01T23:45:00Z/2026-01-02T00:00:00Z");
+    let first = pack(1, first);
+    assert!(!codes(&first, query).contains("CQL_UNMAPPED_FIELD"));
+    // The next run counts ten minutes and lists nothing.
+    let next = serde_json::to_string(&run("alpha", 2, None).data).unwrap();
+    let next = next.replace(&window(2), "2026-01-02T23:50:00Z/2026-01-03T00:00:00Z");
+    let next = pack(2, serde_json::from_str(&next).unwrap());
+    let map = environment::merge(&first, &next).unwrap();
+    let mut expected = ids("alpha", 2, &["volume", "population"]);
+    expected.extend(ids("alpha", 1, &["volume", "fieldset"]));
+    assert_eq!(proofs(&map), expected);
+    assert_eq!(codes(&map, query), codes(&first, query));
 }
 
 #[test]
@@ -252,6 +269,6 @@ fn a_later_listing_does_not_replace_one_that_says_something_else() {
         .push(proof("alpha", 2, "kind-fieldset", "partial"));
     let map = environment::merge(&run("alpha", 1, Some("partial")), &pack(2, kind)).unwrap();
     let mut both = ids("alpha", 2, &["volume", "population", "kind-fieldset"]);
-    both.extend(ids("alpha", 1, &["fieldset"]));
+    both.extend(ids("alpha", 1, &["volume", "fieldset"]));
     assert_eq!(proofs(&map), both);
 }

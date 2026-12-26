@@ -125,7 +125,7 @@ def synthetic_replay(binary, out):
     rounds = 0
     while step.get("status") == "needs-probes":
         rounds += 1
-        if rounds > 5:
+        if rounds > 6:
             raise RuntimeError("Replay round bound exceeded")
         answers = [(probe, fixture(probe)) for probe in step["probes"]]
         if not answers:

@@ -78,6 +78,7 @@ fn inventory(events: Option<u64>, expected: bool) -> InventoryState {
             id,
             selectors: scope("example-web"),
             scouted_events: events,
+            last_event: None,
             expected,
             review: None,
             binding: None,

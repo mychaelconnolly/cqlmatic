@@ -2,7 +2,9 @@
 use crate::{
     contracts::*,
     environment::{self, Observation, Pack, observation},
-    inventory::{FieldObservation, InventoryHint, QueryObservation, UnverifiedFieldLead},
+    inventory::{
+        FieldObservation, InventoryHint, LastEventStatus, QueryObservation, UnverifiedFieldLead,
+    },
     language::{self, ast::*},
 };
 use std::borrow::Cow;
@@ -4706,7 +4708,13 @@ fn ground(
         })
     });
     let map_index = OnceCell::new();
-    let mut listing_cache = BTreeMap::<&str, SourceListing>::new();
+    // With a sampled listing, the names that it has.
+    let mut listing_cache = BTreeMap::<&str, (SourceListing, Vec<String>)>::new();
+    let listings = std::cell::LazyCell::new(|| {
+        pack.map(|pack| crate::discovery::Listings::of(&pack.data.provenance))
+    });
+    let sampled = |source: &environment::LegacySource| listings.as_ref()?.sampled(source);
+    let field_names = OnceCell::new();
     let mut dropped = BTreeMap::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unexported_locations = BTreeMap::new();
@@ -5108,7 +5116,9 @@ fn ground(
                         let fields = records
                             .get(source.id.as_str())
                             .map_or(&[][..], Vec::as_slice);
+                        // A sample in time does not show that a field is gone.
                         last_seen(index, source, fields, &read, &r.field)
+                            .filter(|_| sampled(source).is_none())
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(newest) = seen.and_then(|seen| seen.into_iter().max()) {
@@ -5159,22 +5169,55 @@ fn ground(
                             continue;
                         }
                     }
-                    match status {
-                        Some(MapField::Unlisted) => {
-                            let listing =
-                                *listing_cache.entry(source.id.as_str()).or_insert_with(|| {
-                                    let index =
-                                        map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
-                                    source_listing(p, index, source, bound_inventory)
-                                });
-                            match listing {
-                                SourceListing::CompleteOrUnknown => unlisted_complete.push(source),
-                                SourceListing::Partial | SourceListing::LegacyPending => {
-                                    unlisted_incomplete.push((source, listing))
-                                }
-                            }
+                    let negative = match status {
+                        Some(MapField::Unlisted) => None,
+                        Some(MapField::NotObserved(negative)) => Some(negative),
+                        None => {
+                            tag_forms.open.insert(source.id.as_str(), false);
+                            continue;
                         }
-                        Some(MapField::NotObserved(negative)) if !has_other_form => {
+                        _ => continue,
+                    };
+                    // A zero over the window of a sample says no more than its list without the name.
+                    // Beside a list that stopped at its limit, a run counts only tags without being
+                    // asked to.
+                    let short = || listings.as_ref()?.short(source);
+                    let unproven = negative.is_none_or(|zero| {
+                        short().is_some_and(|(window, partial)| {
+                            zero.observation_window.as_deref() == Some(window)
+                                && (!partial || r.field.starts_with('#'))
+                        })
+                    });
+                    let open = if unproven {
+                        let (listing, known) =
+                            listing_cache.entry(source.id.as_str()).or_insert_with(|| {
+                                let index = map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                                match source_listing(p, index, source, bound_inventory) {
+                                    SourceListing::CompleteOrUnknown
+                                        if sampled(source).is_some() =>
+                                    {
+                                        let names =
+                                            field_names.get_or_init(|| listed_names(decoded_of(p)));
+                                        let known = names.get(source.id.as_str());
+                                        let known = known.into_iter().flatten();
+                                        let known = known.map(|&(path, tag)| map_path(path, tag));
+                                        (SourceListing::Sampled, known.collect())
+                                    }
+                                    listing => (listing, Vec::new()),
+                                }
+                            });
+                        // A name one letter from a listed one is more likely misspelled than
+                        // missing from a sample.
+                        let misspelled = known.iter().any(|name| near_name(name, &read));
+                        (*listing != SourceListing::CompleteOrUnknown && !misspelled)
+                            .then_some(*listing)
+                    } else {
+                        None
+                    };
+                    match (open, negative) {
+                        (Some(listing), _) => unlisted_incomplete.push((source, listing)),
+                        (None, None) => unlisted_complete.push(source),
+                        (None, Some(negative)) if !has_other_form => {
                             let skipped_newer = skipped_in_newer_run(p, source, negative);
                             let refresh_kind = negative_refresh_kind(p, source, negative);
                             absent
@@ -5185,9 +5228,6 @@ fn ground(
                                 ))
                                 .or_default()
                                 .push(source);
-                        }
-                        None => {
-                            tag_forms.open.insert(source.id.as_str(), false);
                         }
                         _ => {}
                     }
@@ -5207,7 +5247,9 @@ fn ground(
                 }
                 if has_other_form {
                     tag_forms.open.extend(unlisted_incomplete.into_iter().map(
-                        |(source, listing)| (source.id.as_str(), listing == SourceListing::Partial),
+                        |(source, listing)| {
+                            (source.id.as_str(), listing != SourceListing::LegacyPending)
+                        },
                     ));
                     tag_form_groups
                         .entry(tag_forms)
@@ -5215,16 +5257,19 @@ fn ground(
                         .insert(r.field.clone());
                     None
                 } else if !unlisted_incomplete.is_empty() {
-                    let has_partial = unlisted_incomplete
-                        .iter()
-                        .any(|(_, listing)| *listing == SourceListing::Partial);
-                    let has_legacy = unlisted_incomplete
-                        .iter()
-                        .any(|(_, listing)| *listing == SourceListing::LegacyPending);
-                    let kind = match (has_partial, has_legacy) {
-                        (true, false) => IncompleteKind::Partial,
-                        (false, true) => IncompleteKind::LegacyPending,
-                        _ => IncompleteKind::Mixed,
+                    let only = |wanted| {
+                        unlisted_incomplete
+                            .iter()
+                            .all(|(_, listing)| *listing == wanted)
+                    };
+                    let kind = if only(SourceListing::Partial) {
+                        IncompleteKind::Partial
+                    } else if only(SourceListing::LegacyPending) {
+                        IncompleteKind::LegacyPending
+                    } else if only(SourceListing::Sampled) {
+                        IncompleteKind::Sampled
+                    } else {
+                        IncompleteKind::Mixed
                     };
                     let sources: Vec<_> = unlisted_incomplete
                         .into_iter()
@@ -5244,6 +5289,9 @@ fn ground(
                             }
                             IncompleteKind::LegacyPending => {
                                 format!("pending discovery on legacy source ({shown})")
+                            }
+                            IncompleteKind::Sampled => {
+                                format!("field list from a sample in time ({shown})")
                             }
                             IncompleteKind::Mixed => {
                                 format!("incomplete field coverage ({shown})")
@@ -5571,6 +5619,10 @@ fn ground(
         .filter(|proof| is_deployment_provenance(proof))
         .filter_map(|proof| Some((proof["id"].as_str()?, proof)))
         .collect();
+    let last_events = pack
+        .filter(|_| !selected_sources.is_empty() || !unmapped_selections.is_empty())
+        .map(|p| crate::inventory::last_events(p, bound_inventory))
+        .unwrap_or_default();
     if !selected_sources.is_empty() {
         let mut dates: Vec<_> = selected_sources
             .into_values()
@@ -5581,15 +5633,26 @@ fn ground(
                     .filter_map(|&(field, is_repo)| exact(field, selector(selectors?, is_repo)?))
                     .collect::<Vec<_>>()
                     .join(" ");
-                (last_observed(source, &observations), selector)
+                let searched_until = searched_until(source, &observations);
+                let last_event = last_events.get(&source.id).cloned();
+                let newest = last_event
+                    .as_ref()
+                    .and_then(|last| parse_time_or_date(&last.at));
+                (
+                    newest.or(searched_until),
+                    selector,
+                    searched_until,
+                    last_event,
+                )
             })
             .collect();
-        dates.sort();
+        dates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         g.mapped_sources = dates
             .into_iter()
-            .map(|(date, selector)| MappedSource {
+            .map(|(_, selector, date, last_event)| MappedSource {
                 selector,
-                last_observed: date.and_then(utc_text),
+                last_event,
+                searched_until: date.and_then(utc_text),
             })
             .collect();
     }
@@ -5713,6 +5776,7 @@ fn ground(
             };
             let advice = unmapped_type_advice(
                 &observations,
+                &last_events,
                 &mapped,
                 repo,
                 type_,
@@ -5849,7 +5913,6 @@ fn ground(
             format!("{description} {}{confirm}", names(&fields)),
         ));
     }
-    let field_names = OnceCell::new();
     for (sources, group) in unmapped_fields {
         let sources = few(&sources);
         let field_names =
@@ -5928,6 +5991,18 @@ fn ground(
                 "{} {verb} not listed in the map for {sources}; the map is incomplete (legacy import with discovery still pending and no completed field listing).",
                 names(&group.fields),
             ),
+            IncompleteKind::Sampled => {
+                let windows: BTreeSet<_> =
+                    group.sources.iter().filter_map(|s| sampled(s)).collect();
+                let covered = match Vec::from_iter(&windows)[..] {
+                    [window] => format!("covers only {window}"),
+                    _ => "covers only a sample in time".into(),
+                };
+                format!(
+                    "{} {verb} not listed in the map for {sources}; the map is incomplete (its field list {covered}, not the whole measured window).",
+                    names(&group.fields),
+                )
+            }
             IncompleteKind::Mixed => format!(
                 "{} {verb} not listed in the map for {sources}; the map is incomplete for those sources.",
                 names(&group.fields),
@@ -6172,8 +6247,10 @@ const SOURCE_KINDS: [&str; 2] = ["#event.dataset", "#event.module"];
 
 /// What to do about a `#type` that the map lacks for a repository it has. A misspelled type and a
 /// changed parser look the same, so the text serves both readers.
+#[allow(clippy::too_many_arguments)]
 fn unmapped_type_advice(
     observations: &Observations<'_>,
+    last_events: &BTreeMap<String, LastEventStatus>,
     mapped: &[&environment::LegacySource],
     repo: &str,
     type_: &str,
@@ -6253,28 +6330,28 @@ fn unmapped_type_advice(
         }
     }
     let repo_display = display_name(repo);
-    let (type_advice, spelling) = if types.is_empty() {
+    let (type_advice, spelling, since) = if types.is_empty() {
         (
             format!(" The map found no #type in #repo={repo_display}."),
             "",
+            "the last observation",
         )
     } else {
         let types = first_items(
             types.into_iter().map(|(_, name, source)| {
-                let date = last_observed(source, observations).and_then(utc_text);
+                let date = searched_until(source, observations).and_then(utc_text);
                 format!(
                     "{} ({})",
                     display_name(name),
-                    date.as_deref().unwrap_or(UNDATED)
+                    source_date(last_events.get(&source.id), date.as_deref())
                 )
             }),
             10,
         );
         (
-            format!(
-                " Types in the map for #repo={repo_display} and when it last observed each: {types}."
-            ),
+            format!(" Types in the map for #repo={repo_display}: {types}."),
             " Check the spelling against these.",
+            "these times",
         )
     };
     let elsewhere = if elsewhere.is_empty() {
@@ -6346,7 +6423,7 @@ fn unmapped_type_advice(
         .map(|query| format!(" `{query}` shows which types the repository holds now."))
         .unwrap_or_default();
     format!(
-        "{type_advice}{elsewhere}{spelling} #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it{selector}.{types_now} To add the new type to the map, scout again, submit confirm-target with expected_sources that holds the new source and every source to keep, and then submit prepare-discovery."
+        "{type_advice}{elsewhere}{spelling} #type is the name of the parser, so a parser change after {since} looks exactly like this. If the parser changed, use a selector that does not name it{selector}.{types_now} To add the new type to the map, scout again, submit confirm-target with expected_sources that holds the new source and every source to keep, and then submit prepare-discovery."
     )
 }
 
@@ -6363,14 +6440,23 @@ fn exact(field: &str, value: &str) -> Option<String> {
 
 const UNDATED: &str = "no dated observation";
 
-/// The mapped sources behind a check and when the map last observed each, as one short line.
-pub fn map_last_observed(grounding: &Grounding) -> Option<String> {
+/// When a source last sent an event or, when no census says so, until when the map searched it.
+fn source_date(last_event: Option<&LastEventStatus>, searched_until: Option<&str>) -> String {
+    match (last_event, searched_until) {
+        (Some(last), _) => format!(
+            "last event {}, {} before the end of the search window",
+            last.at, last.before_window_end
+        ),
+        (None, Some(date)) => format!("searched until {date}"),
+        (None, None) => UNDATED.into(),
+    }
+}
+
+/// The mapped sources behind a check with the date of each, as one short line.
+pub fn map_dates(grounding: &Grounding) -> Option<String> {
     let sources = grounding.mapped_sources.iter().map(|source| {
-        let selector = &source.selector;
-        match &source.last_observed {
-            Some(date) => format!("{selector} at {date}"),
-            None => format!("{selector} ({UNDATED})"),
-        }
+        let date = source_date(source.last_event.as_ref(), source.searched_until.as_deref());
+        format!("{} ({date})", source.selector)
     });
     (sources.len() > 0).then(|| first_items(sources, 5))
 }
@@ -6548,6 +6634,38 @@ fn map_path(path: &str, tag: bool) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Whether `name` is `listed` in another letter case, without its `#`, with another separator, or
+/// with one letter added, left out, changed or swapped. Digits and short words often tell real
+/// fields apart, as in `RemoteAddressIP4` and `RemoteAddressIP6`, or `user.id` and `user.ip`.
+fn near_name(listed: &str, name: &str) -> bool {
+    let fold = |s: &str| Vec::from_iter(s.trim_start_matches('#').to_lowercase().chars());
+    let (a, b) = (fold(listed), fold(name));
+    let same = |(x, y): &(&char, &char)| x == y;
+    let start = a.iter().zip(&b).take_while(same).count();
+    let (rest_a, rest_b) = (&a[start..], &b[start..]);
+    let end = rest_a
+        .iter()
+        .rev()
+        .zip(rest_b.iter().rev())
+        .take_while(same);
+    let end = end.count();
+    let changed = match (&rest_a[..rest_a.len() - end], &rest_b[..rest_b.len() - end]) {
+        ([], []) => return true,
+        ([x], []) | ([], [x]) => [*x, *x],
+        ([x], [y]) => [*x, *y],
+        ([x, y], [z, w]) if (x, y) == (w, z) => [*x, *y],
+        _ => return false,
+    };
+    let separator = |c: &char| matches!(c, '.' | '_' | '-');
+    let word = |chars: &[char]| {
+        let before = chars[..start].iter().rev().take_while(|c| !separator(c));
+        let after = chars[start..].iter().take_while(|c| !separator(c));
+        before.count() + after.count()
+    };
+    changed.iter().all(separator)
+        || changed.iter().all(|c| c.is_alphabetic()) && word(&a).min(word(&b)) >= 5
 }
 
 fn field_sources<'a>(
@@ -6915,12 +7033,15 @@ fn tag_form_advice(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SourceListing {
     CompleteOrUnknown,
+    /// Complete for a shorter window than the source was measured over.
+    Sampled,
     Partial,
     LegacyPending,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum IncompleteKind {
+    Sampled,
     Partial,
     LegacyPending,
     Mixed,
@@ -7362,9 +7483,9 @@ pub(crate) fn provenance_time_key(
 /// Observations of the deployment by provenance id. Parser declarations are not among them.
 type Observations<'a> = HashMap<&'a str, &'a serde_json::Value>;
 
-/// When the map last observed events of `source`: the newest window end of the source and of its
-/// linked observations, or without any window their newest retrieval.
-fn last_observed(
+/// Until when the map searched a `source` that had events: the newest window end of the source and
+/// of its linked observations, or without any window their newest retrieval.
+fn searched_until(
     source: &environment::LegacySource,
     observations: &Observations<'_>,
 ) -> Option<time::OffsetDateTime> {

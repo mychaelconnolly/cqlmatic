@@ -167,6 +167,14 @@ fn rows(query: &str) -> Value {
         json!([{"user":"synthetic"}])
     }
 }
+/// The same rows for a source with so many events that its fields come from the last 15 minutes.
+fn busy_rows(query: &str) -> Value {
+    if query.contains("groupBy([#event.dataset]") {
+        json!([{"total":60_000}])
+    } else {
+        rows(query)
+    }
+}
 fn prepare(end: &str, max_queries: u32) -> Value {
     json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":end,
         "max_queries":max_queries,"max_seconds":120})
@@ -292,7 +300,7 @@ fn a_timed_out_search_over_the_last_minutes_names_their_length() {
         let query = reply["probe"]["arguments"]["query_string"]
             .as_str()
             .unwrap();
-        reply = dir.answer(&reply, &json!({"result":rows(query)}));
+        reply = dir.answer(&reply, &json!({"result":busy_rows(query)}));
     }
     assert_eq!(reply["probe"]["arguments"]["start"], "2026-01-01T23:45:00Z");
     let stopped = dir.answer(&reply, &hosted("timeout"));
@@ -969,7 +977,7 @@ fn a_standalone_timeout_over_the_last_minutes_names_their_length() {
             break;
         }
         let query = arguments["query_string"].as_str().unwrap();
-        reply = relay.answer(&probe, &json!({"result":rows(query)}));
+        reply = relay.answer(&probe, &json!({"result":busy_rows(query)}));
     }
     let step = next(&reply);
     assert_names(step, "last 15 minutes", &NEW_RUN);

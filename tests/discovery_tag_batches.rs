@@ -93,6 +93,8 @@ fn quick(extra: Value) -> DiscoverRequest {
     request(extra)
 }
 
+/// More events than one listing of the whole window reads, so the listing is a sample.
+const LARGE: u64 = 100_000;
 /// Synthetic answers. Counts and listings are kept per window: the sample window (the final 15
 /// minutes) and the full request window, which holds the sample window.
 #[derive(Clone, Default)]
@@ -113,7 +115,7 @@ impl World {
         Self {
             sample: strings(sample),
             total_a: 100,
-            total_w: 1000,
+            total_w: LARGE,
             ..Self::default()
         }
     }
@@ -502,8 +504,8 @@ fn assert_grounded(dir: &Temp, pack: &Path, query: &str) {
 #[test]
 fn tag_stage_order() {
     // Quick: base, then one tag batch, then the kind facets and rare listings it gates, then
-    // population and the value sample. Relay and native execution issue the same searches in
-    // the same order.
+    // population and a value sample of each window. Relay and native execution issue the same
+    // searches in the same order.
     let (r, world) = quick_rare_kinds();
     let (probes, _, _) = completed(&r, &world);
     assert_eq!(
@@ -521,6 +523,7 @@ fn tag_stage_order() {
             "kind-fieldset",
             "population",
             "population",
+            "value-sample",
             "value-sample"
         ]
     );
@@ -531,7 +534,7 @@ fn tag_stage_order() {
     ));
     assert_no_repeated_columns(&probes);
 
-    // Full: the tag batch answers alone, before population, so no tag column repeats.
+    // Full: the same stages, so no tag column repeats. The rare listings name nothing new.
     let (r, world) = full_tagged_listing();
     let mut answers = BTreeMap::new();
     let mut stages = Vec::new();
@@ -551,12 +554,14 @@ fn tag_stage_order() {
             "volume-dataset",
             "fieldset",
             "tag-batch",
-            "population,record-kind-facet,record-kind-facet,record-kind-facet",
+            "record-kind-facet,record-kind-facet,record-kind-facet",
+            "kind-fieldset,kind-fieldset,kind-fieldset,kind-fieldset",
+            "population",
             "value-sample"
         ]
     );
     let (probes, _, _) = completed(&r, &world);
-    assert_eq!(probes.len(), 8);
+    assert_eq!(probes.len(), 12);
     assert_no_repeated_columns(&probes);
     assert!(
         probes
@@ -723,12 +728,12 @@ fn cap_and_tags() {
     let mut world = World {
         sample,
         total_a: 100,
-        total_w: 1000,
+        total_w: LARGE,
         ..World::default()
     }
     .a(&[("#Vendor", 7), ("Vendor", 30), ("#requested.kind", 12)])
-    .w(&[("#requested.kind", 120), ("rare.one", 4)])
-    .facet("#requested.kind", &[("alpha", 5), ("beta", 7)]);
+    .w(&[("#requested.kind", 60_000), ("rare.one", 4)])
+    .facet("#requested.kind", &[("alpha", 20_000), ("beta", 40_000)]);
     world.rare = strings(&["rare.one"]);
     for index in 0..17 {
         world.a.insert(format!("f{index:02}"), 40);
@@ -801,7 +806,7 @@ fn cap_and_tags() {
     assert_eq!(zero["observation_window"], format!("{SAMPLE_START}/{END}"));
     let requested = field(&pack, "#requested.kind");
     assert_eq!(requested["coverage"]["observed"], true);
-    assert_eq!(requested["coverage"]["rate"], 0.12);
+    assert_eq!(requested["coverage"]["rate"], 0.6);
     assert_eq!(requested["observation_window"], format!("{START}/{END}"));
     assert_genuine(&report, &pack, "#requested.kind");
     for name in ["Vendor.extra.a", "Vendor.extra.b", "@extra"] {
@@ -810,15 +815,14 @@ fn cap_and_tags() {
             "{name}"
         );
     }
-    // The observed requested kind also gets its value sample.
-    let id = requested["id"].clone();
+    // The facet of the observed requested kind also supplies its requested values.
+    assert!(probes.iter().all(|probe| probe.kind != "value-facet"));
+    let values = pack.data.values.iter();
+    let values = values.filter(|value| value["field_id"] == requested["id"]);
+    let values = values.filter_map(|value| value["value"].as_str());
     assert_eq!(
-        pack.data
-            .values
-            .iter()
-            .filter(|value| value["field_id"] == id)
-            .count(),
-        1
+        values.collect::<BTreeSet<_>>(),
+        BTreeSet::from(["alpha", "beta"])
     );
 
     // Observed requested kinds beyond the cap are refused once the batch shows them, before
@@ -848,11 +852,11 @@ fn cap_and_tags() {
 
 #[test]
 fn residual_windows() {
-    // The Quick run takes 12 searches and its value sample, where separate tag checks took 21,
+    // The Quick run takes 12 searches and two value samples, where separate tag checks took 21,
     // with the same logical fields, counts and genuine proofs.
     let (r, world) = quick_rare_kinds();
     let (probes, pack, report) = completed(&r, &world);
-    assert_eq!(probes.len(), 13);
+    assert_eq!(probes.len(), 14);
     let mut logical = strings(&[
         "#Cps.version",
         "#Vendor",
@@ -873,7 +877,7 @@ fn residual_windows() {
     for name in &logical {
         let (count, total) = match world.a.get(name) {
             Some(count) => (*count, 100),
-            None => (world.w[name], 1000),
+            None => (world.w[name], LARGE),
         };
         assert_eq!(
             field(&pack, name)["coverage"]["rate"],
@@ -924,7 +928,7 @@ fn residual_windows() {
     let r = request(
         json!({"start":SAMPLE_START,"population_fields":[{"source":{"repo":"synthetic_repo"},"fields":["user","#Vendor","extra"]}]}),
     );
-    let world = World::new(&["user"]).w(&[("user", 900), ("#Vendor", 300), ("extra", 10)]);
+    let world = World::new(&["user"]).w(&[("user", 90_000), ("#Vendor", 30_000), ("extra", 10)]);
     let (probes, pack, report) = completed(&r, &world);
     assert_eq!(
         kinds(&probes),
@@ -948,8 +952,8 @@ fn residual_windows() {
 
     // Sparse fallback: the batch and every residual column use the full window.
     let mut world = World::new(&[])
-        .w(&[("user", 900), ("#type", 1000)])
-        .facet("#type", &[("only", 1000)]);
+        .w(&[("user", 900), ("#type", LARGE)])
+        .facet("#type", &[("only", LARGE)]);
     world.full = strings(&["#type", "user"]);
     let r = request(json!({}));
     let (probes, pack, report) = completed(&r, &world);
@@ -974,7 +978,7 @@ fn residual_windows() {
     );
     let world = World::new(&["user"])
         .a(&[("user", 100)])
-        .w(&[("user", 1000), ("#event.module", 40)]);
+        .w(&[("user", LARGE), ("#event.module", 4000)]);
     let run = Relay::new(r.clone());
     assert_eq!(run.drive(&r, &world, |_| false).status, "complete");
     let active = storage::read_pack(&run.pack).unwrap();
@@ -1006,7 +1010,7 @@ fn residual_windows() {
     let r = quick(json!({}));
     let mut world = World::new(&["#type", "user"])
         .a(&[("#type", 100), ("user", 100)])
-        .w(&[("#event_simpleName", 30)])
+        .w(&[("#event_simpleName", 3000)])
         .facet("#type", &[("t1", 10), ("t2", 20)]);
     world.rare = strings(&["#event_simpleName"]);
     let run = Relay::new(r.clone());
@@ -1050,8 +1054,8 @@ fn rate_and_work_boundary() {
     // W = A, repo-only: the tag batch counts #type in every event and its singleton kind facet,
     // retrieved later over the same window, agrees. The batch rate and proof are kept.
     let r = request(json!({"start":SAMPLE_START}));
-    let base = World::new(&["#type", "user"]).w(&[("#type", 1000), ("user", 500)]);
-    let singleton = base.clone().facet("#type", &[("only", 1000)]);
+    let base = World::new(&["#type", "user"]).w(&[("#type", LARGE), ("user", 500)]);
+    let singleton = base.clone().facet("#type", &[("only", LARGE)]);
     let later =
         |probe: &Probe| (probe.kind == "record-kind-facet").then_some("2026-02-02T00:00:00Z");
     for (world, retrieval, rate, kind) in [
@@ -1080,7 +1084,7 @@ fn rate_and_work_boundary() {
     let world = World {
         sample: strings(&["Vendor", "user"]),
         total_a: 10,
-        total_w: 100,
+        total_w: LARGE,
         ..World::default()
     }
     .a(&[("#Vendor", 5), ("Vendor", 10), ("user", 10)]);
@@ -1194,18 +1198,15 @@ fn rate_and_work_boundary() {
             let checkpoint_bytes = fs::read(&checkpoint).unwrap();
             let earlier = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             // The literal type selector's volume answers its #type facet. 0.1.16, 0.1.20 and the
-            // current plan list datasets with the volume; 0.1.15 and the sampleless plan keep
-            // their own figures, the latter without the value sample.
-            for cost in [current, v6] {
+            // current plan list datasets with the volume, and the current one can take a second
+            // value sample; 0.1.15 and the sampleless plan keep their own figures, the latter
+            // without the value sample.
+            for (cost, high) in [(current, 21), (v6, 20), (v5, 20)] {
                 assert_eq!(
                     (cost.expected_low, cost.minimum_all_live, cost.expected_high),
-                    (Some(3), Some(3), Some(20))
+                    (Some(3), Some(3), Some(high))
                 );
             }
-            assert_eq!(
-                (v5.expected_low, v5.minimum_all_live, v5.expected_high),
-                (Some(3), Some(3), Some(20))
-            );
             assert_eq!(
                 (v4.expected_low, v4.minimum_all_live, v4.expected_high),
                 (Some(4), Some(4), Some(21))
@@ -1377,7 +1378,6 @@ fn intervening_recent_capture_does_not_hide_equal_time_contradiction() {
     // Same pattern when an empty W record-kind-facet contradicts the positive W dataset listing. A
     // dataset listing of 50 rows takes its own facet search.
     let empty_kind = World {
-        total_w: 2500,
         datasets: (0..50)
             .map(|index| json!({"#event.dataset":format!("synthetic-{index:02}"),"events":50}))
             .collect(),
