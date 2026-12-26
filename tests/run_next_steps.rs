@@ -466,6 +466,90 @@ fn a_reserved_search_is_not_offered_after_the_time_limit() {
     assert_eq!(dir.finish(dir.poll())["state"], "complete");
 }
 
+/// A run that was paused while its search was out.
+fn cancelling_run(dir: &Temp) -> Value {
+    dir.quick("sources-only", &["synthetic"]);
+    let prepared = dir.call(prepare(DAY, 10));
+    dir.poll();
+    dir.call(json!({"kind":"pause-discovery","run_index":0}));
+    prepared["status"]["discovery_runs"][0]["state_path"].clone()
+}
+
+#[test]
+fn a_run_that_waits_for_its_last_search_names_both_ways_to_settle_it() {
+    for never_ran in [false, true] {
+        let dir = Temp::new();
+        cancelling_run(&dir);
+        let waiting = dir.poll();
+        assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+        let step = next(&waiting);
+        assert_names(step, "answer", &["run_index=0", "saved original result"]);
+        assert_names(step, "settle-cancelled-discovery", &REPORT);
+        assert!(step.contains("not-started"), "{step}");
+        assert_names(step, "resume-discovery", &["run_index=0"]);
+        assert!(!step.contains("max_seconds"), "{step}");
+        // A brief reply has no report, so the step says where it is.
+        let brief = dir.brief(json!({"kind":"next-probe","run_index":0}))["action"].clone();
+        assert_eq!(next(&brief), step);
+        assert!(brief.get("cancellation_report").is_none(), "{brief}");
+        assert!(step.contains("without --brief"), "{step}");
+
+        let settled = if never_ran {
+            let report = dir.file("report.json", &never_started(&waiting));
+            dir.call(settle(&waiting, &report))["action"].clone()
+        } else {
+            dir.answer(&waiting, &json!({"result":[{"events":10}]}))
+        };
+        assert_names(next(&settled), "resume-discovery", &["run_index=0"]);
+        assert_eq!(dir.poll()["state"], "paused");
+        dir.call(json!({"kind":"resume-discovery","run_index":0}));
+        assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    }
+}
+
+#[test]
+fn a_run_that_waits_for_its_last_search_after_the_time_limit_asks_for_more_time() {
+    let dir = Temp::new();
+    let run = cancelling_run(&dir);
+    let_the_time_run_out(std::path::Path::new(run.as_str().unwrap()));
+    let waiting = dir.poll();
+    assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+    let step = next(&waiting);
+    assert_names(step, "settle-cancelled-discovery", &REPORT);
+    assert_names(step, "resume-discovery", &["run_index=0", "max_seconds"]);
+    let report = dir.file("report.json", &never_started(&waiting));
+    dir.call(settle(&waiting, &report));
+    dir.call(json!({"kind":"resume-discovery","run_index":0,"max_seconds":600}));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+#[test]
+fn a_paused_run_behind_an_open_capability_check_names_that_check() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["synthetic"]);
+    assert_eq!(full_map(&dir, DAY, &[], rows)["state"], "complete");
+    dir.call(prepare(HOUR, 60));
+    dir.call(json!({"kind":"pause-discovery","run_index":1}));
+    let session = json!({"execution_context_id":"synthetic-auth","session_id":"synthetic-session"});
+    let host = dir.file("host.json", &host_evidence(1));
+    let prepared = dir.call(with(
+        &session,
+        json!({"kind":"prepare-capabilities","case_ids":["array-union"],
+            "host_evidence_file":host,"max_queries":2,"max_seconds":60}),
+    ));
+    dir.call(with(
+        &session,
+        json!({"kind":"dispatch-capability","case_id":"array-union",
+            "run_id":prepared["action"]["capability"]["run_id"]}),
+    ));
+    for brief in [false, true] {
+        let polled = dir.reply(json!({"kind":"next-probe","run_index":1}), brief);
+        assert_eq!(polled["action"]["state"], "paused", "{polled}");
+        let step = next(&polled["action"]);
+        assert_names(step, "submit-capability", &["capability attempt"]);
+    }
+}
+
 #[test]
 fn a_settled_search_names_a_step_that_the_run_can_take() {
     let dir = Temp::new();
