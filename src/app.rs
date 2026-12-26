@@ -6210,7 +6210,8 @@ fn ground(
         let diagnostic = warning_at(
             "CQL_DROPPED_FIELD",
             format!(
-                "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+                "{} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it.",
+                crate::language::ast::named_field(&field)
             ),
             location,
         );
