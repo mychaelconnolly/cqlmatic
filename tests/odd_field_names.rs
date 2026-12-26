@@ -92,6 +92,7 @@ impl World {
                 let row = p.fields.iter().map(|name| (name.clone(), json!("v")));
                 vec![Value::Object(row.collect())]
             }
+            "value-facet" => vec![json!({p.field.as_deref().unwrap():"v","events":50})],
             other => panic!("unexpected search {other}"),
         }
     }
@@ -182,7 +183,12 @@ fn check(query: &str, pack: &Pack) -> Analysis {
 
 #[test]
 fn a_name_that_a_map_cannot_hold_costs_only_itself() {
-    for extra in [json!({}), json!({"max_population_fields_per_source":20})] {
+    for extra in [
+        json!({}),
+        json!({"max_population_fields_per_source":20}),
+        // Only a partial listing makes a run measure a field that it does not name.
+        json!({"value_fields":["user","not.listed"]}),
+    ] {
         let r = request(&["first", "odd", "last"], extra.clone());
         let plain = World::of(&[
             ("first", &["user"]),
