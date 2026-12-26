@@ -149,6 +149,8 @@ fn timestamp_comparisons_identify_seconds_without_blocking_short_offsets() {
     for query in [
         "@timestamp >= 1735084800000",
         "@timestamp > 999999999",
+        "@timestamp > 1735084800000000000",
+        "test(@timestamp > 18446744073709551615)",
         "test(@timestamp > 1735084800000)",
         "test(bytes > 1735084800)",
     ] {
@@ -339,6 +341,55 @@ fn lowercase_advice_requires_a_use_that_depends_on_case() {
         "lower(h) | join({host=*}, field=h, key=host, include=[label]) | select([label])",
     ] {
         expect(query, Outcome::NeedsFix, "CQL_UNUSED_LOWER");
+    }
+}
+
+#[test]
+fn a_date_compared_with_the_timestamp_becomes_epoch_milliseconds() {
+    for query in [
+        r#"test(@timestamp > "2026-01-01T10:00:00Z")"#,
+        r#"test("2026-01-01T10:00" <= @timestamp)"#,
+        r#"x := if(@timestamp >= "2026-01-01 10:00:00", then=1, else=2)"#,
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
+        assert!(
+            message.starts_with("@timestamp holds epoch milliseconds, not a date. For ")
+                && message.ends_with(", write 1767261600000."),
+            "{message}"
+        );
+    }
+    let message = expect(
+        "test(@timestamp > 2026-01-01)",
+        Outcome::NeedsFix,
+        "CQL_TIMESTAMP_SECONDS",
+    );
+    assert!(message.ends_with("For 2026-01-01 in UTC, write 1767225600000."));
+    for query in [
+        r#"@timestamp := formatTime("%F", field=@timestamp) | test(@timestamp > "2026-01-01")"#,
+        r#"test(created > "2026-01-01T10:00:00Z")"#,
+        "test(@timestamp > 2026-1-1)",
+    ] {
+        quiet(query, "CQL_TIMESTAMP_SECONDS");
+    }
+    for (query, advice) in [
+        (
+            r#"@timestamp >= "2026-01-01T10:00:00Z""#,
+            "For 2026-01-01T10:00:00Z, write 1767261600000 if the field holds epoch milliseconds.",
+        ),
+        (
+            "@timestamp > 2026-01-01T10:00",
+            "For 2026-01-01T10:00 in UTC, write 1767261600000 if the field holds epoch milliseconds.",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_NUMERIC_FILTER" && d.message.ends_with(advice)),
+            "{query}: {result:?}"
+        );
     }
 }
 

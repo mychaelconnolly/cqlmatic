@@ -646,6 +646,7 @@ fn is_builtin_field(field: &str) -> bool {
 pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_DROPPED_FIELD",
     "CQL_TEXT_ARITHMETIC",
+    "CQL_MODULO_SPACING",
     "CQL_CONSTANT_TEST",
     "CQL_SPLIT_SEPARATOR",
     "CQL_TIMESTAMP_SECONDS",
