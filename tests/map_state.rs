@@ -439,3 +439,62 @@ fn a_full_list_of_suggestions_still_takes_new_names_and_new_sources() {
     let work = &map.saved()["pending_inventory"][0];
     assert_eq!(work["source"]["type"], "beta", "{work}");
 }
+
+#[test]
+fn a_measured_map_names_reconcile_as_its_one_missing_step() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    let brief = map.brief();
+    assert_eq!(
+        next_action(&brief),
+        "Reconcile with reviewed_at to finish the Quick scope. It needs no parser review."
+    );
+    assert!(
+        map.status_output(&[])
+            .contains("Environment inventory: work remains")
+    );
+    map.reconcile();
+    let text = map.status_output(&[]);
+    assert!(
+        text.contains("Environment inventory: selected sources complete for Quick"),
+        "{text}"
+    );
+
+    // An open measurement comes first.
+    map.confirm(&["alpha", "beta"]);
+    let status = map.status();
+    let steps: Vec<_> = status["next_actions"].as_array().unwrap().iter().collect();
+    let reconcile = steps
+        .iter()
+        .position(|step| step.as_str().unwrap().contains("reconcile"));
+    assert!(reconcile.is_some_and(|index| index > 0), "{status}");
+    assert!(
+        steps[reconcile.unwrap()]
+            .as_str()
+            .unwrap()
+            .starts_with("Then reconcile"),
+        "{status}"
+    );
+
+    // Full discovery needs the reviews first, and then nothing else either.
+    let map = Map::new(full(), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    let status = map.status();
+    let mut steps = status["next_actions"].as_array().unwrap().iter();
+    assert!(
+        steps.any(|step| step.as_str().unwrap().contains("parser reviews")),
+        "{status}"
+    );
+    map.review("alpha");
+    let brief = map.brief();
+    assert_eq!(
+        next_action(&brief),
+        "Reconcile with reviewed_at. No other step is left before it."
+    );
+    map.reconcile();
+    let text = map.status_output(&[]);
+    assert!(
+        text.contains("Environment inventory: selected sources complete\n"),
+        "{text}"
+    );
+}
