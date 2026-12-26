@@ -3008,6 +3008,8 @@ fn act(
             default_inventory::restore_default(&selected.named, include_quiet_census)
         }
         action => {
+            // A menu can stay open while the chosen file goes away.
+            selected.require()?;
             let (mut report, extra, state) = apply_request_options(
                 &selected.path,
                 action,
@@ -4388,9 +4390,12 @@ fn prune_projection(action: &Value) -> Value {
 }
 
 fn inventory_writer(path: &Path) -> Result<storage::Writer, Diagnostic> {
+    default_inventory::refuse_new_start(path)?;
     protect_state(path)?;
     let writer = storage::Writer::acquire(path)?;
     protect_state(path)?;
+    // Its lock file now tells whether another spelling of the path means the same file.
+    default_inventory::refuse_new_start(path)?;
     Ok(writer)
 }
 

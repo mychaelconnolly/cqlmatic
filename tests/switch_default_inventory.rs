@@ -864,6 +864,113 @@ fn a_missing_or_damaged_choice_is_named_with_the_way_back_and_nothing_falls_back
 }
 
 #[test]
+fn the_path_of_a_missing_chosen_inventory_is_not_used_for_another_one() {
+    let home = Home::new();
+    let (default, new) = (home.default_state(), home.new_state());
+    home.build(None, "search-all", &["old-parser"]);
+    home.install_hooks();
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    home.act(Some(&new), make_default());
+    // The finished map is moved away, and its path is wanted for a map of another tenant.
+    fs::rename(&new, new.with_extension("moved")).unwrap();
+    let another_tenant = EnvironmentId {
+        tenant: "1".repeat(32),
+        ..environment("search-all")
+    };
+    let named = new.to_str().unwrap();
+    let explained = |what: &str, message: &str| {
+        assert!(
+            message.contains(named) && message.contains("restore-default"),
+            "{what}: {message}"
+        );
+    };
+    for action in [
+        json!({"kind":"init"}),
+        json!({"kind":"prepare-scout","environment":another_tenant,
+            "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"}),
+        confirm(another_tenant.clone(), &["new-parser"]),
+        make_default(),
+    ] {
+        explained(
+            &action.to_string(),
+            &home.refused(Some(&new), action.clone()),
+        );
+        assert!(!new.exists(), "{action}");
+    }
+    for args in [
+        vec!["status", "--json", "--state", named],
+        vec!["env", "inventory", "--json", "--state", named],
+    ] {
+        explained(&args.join(" "), &refusal(&home.run(&args)));
+    }
+    let checked = home.json(&["check", NEW, "--json", "--inventory-state", named]);
+    assert_eq!(checked["outcome"], "needs-context", "{checked}");
+    explained(
+        "check",
+        &checked["diagnostics"].to_string().replace(r"\\", r"\"),
+    );
+
+    // Every other path stays free, also one in the same folder.
+    for other in [
+        new.with_file_name("other.json"),
+        home.0.join("other").join("state.json"),
+    ] {
+        home.act(Some(&other), json!({"kind":"init"}));
+        assert!(other.exists());
+    }
+
+    // After the way back the path is free, and searches are recorded in the earlier inventory.
+    let reply = home.act(Some(&new), restore_default());
+    assert_eq!(reply["action"]["changed"], true, "{reply}");
+    home.act(Some(&new), json!({"kind":"init"}));
+    home.act(Some(&new), confirm(another_tenant, &["new-parser"]));
+    let (started, earlier) = (fs::read(&new).unwrap(), fs::read(&default).unwrap());
+    home.hook("PostToolUse", search("PostToolUse", NEW));
+    assert_eq!(fs::read(&new).unwrap(), started);
+    assert_ne!(fs::read(&default).unwrap(), earlier);
+}
+
+#[test]
+fn a_missing_chosen_inventory_is_recognized_in_other_letters() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let folder = new.parent().unwrap().to_owned();
+    let other_file = folder.join("ZUSTAND É.json");
+    if !other_file.exists() {
+        return; // This file system tells the two spellings apart.
+    }
+    home.act(Some(&new), make_default());
+    let moved = home.0.join("moved");
+    let refused = |state: &Path, action: Value| {
+        let message = home.refused(Some(state), action.clone());
+        assert!(
+            message.contains("does not exist") && message.contains("restore-default"),
+            "{} {action}: {message}",
+            state.display()
+        );
+        assert!(!new.exists(), "{} {action}", state.display());
+    };
+
+    fs::rename(&new, &moved).unwrap();
+    refused(&other_file, json!({"kind":"init"}));
+    let status = home.run(&["status", "--json", "--state", other_file.to_str().unwrap()]);
+    assert!(refusal(&status).contains("restore-default"), "{status:?}");
+    let back = home.act(Some(&other_file), restore_default());
+    assert_eq!(back["action"]["changed"], true, "{back}");
+
+    fs::rename(&moved, &new).unwrap();
+    home.act(Some(&new), make_default());
+    fs::rename(&folder, &moved).unwrap();
+    let other_folder = home.0.join("NEUE ÜBERSICHT").join(new.file_name().unwrap());
+    refused(&other_folder, json!({"kind":"init"}));
+    refused(
+        &other_folder,
+        confirm(environment("search-all"), &["new-parser"]),
+    );
+}
+
+#[test]
 fn switching_back_works_when_neither_inventory_can_be_read() {
     let home = Home::new();
     let (default, new) = (home.default_state(), home.new_state());
@@ -1537,6 +1644,39 @@ fn a_check_reads_the_chosen_inventory_after_a_running_capture_is_saved() {
         map(environment("search-all"), &["new-parser"]).content_digest,
         "{checked}"
     );
+}
+
+#[test]
+fn a_check_that_waited_names_a_chosen_inventory_that_is_gone() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    home.act(Some(&new), make_default());
+    let moved = new.with_extension("moved");
+    let pack = home.0.join("new-parser.pack.json");
+    for source in [
+        vec![],
+        vec!["--pack", pack.to_str().unwrap()],
+        vec!["--inventory-state", new.to_str().unwrap()],
+    ] {
+        let capture = running_capture(&new);
+        let args = [&["check", NEW, "--json"], source.as_slice()].concat();
+        let checked = std::thread::scope(|scope| {
+            let check = scope.spawn(|| home.json(&args));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            fs::rename(&new, &moved).unwrap();
+            drop(capture);
+            check.join().unwrap()
+        });
+        assert_eq!(checked["outcome"], "needs-context", "{args:?}: {checked}");
+        let diagnostics = checked["diagnostics"].to_string();
+        assert!(
+            diagnostics.contains("INVENTORY_DEFAULT") && diagnostics.contains("restore-default"),
+            "{args:?}: {diagnostics}"
+        );
+        fs::rename(&moved, &new).unwrap();
+    }
 }
 
 fn copy_folder(from: &Path, to: &Path) {

@@ -49,6 +49,25 @@ impl Selected {
         })
     }
 
+    /// The refusal when the chosen inventory, which stands in for `location`, does not exist.
+    pub(crate) fn missing(&self, location: &Path) -> Diagnostic {
+        unusable(format!(
+            "The inventory chosen as the default, {}, does not exist. Put that file back, or {} to use the inventory at {} again.",
+            self.path.display(),
+            way_back(location),
+            location.display()
+        ))
+    }
+
+    /// Refuses a chosen inventory that does not exist. Installed hooks would use a new one there at
+    /// once, with an empty map or for another tenant.
+    pub(super) fn require(&self) -> Result<(), Diagnostic> {
+        match &self.replaces {
+            Some(location) if is_gone(&self.path) => Err(self.missing(location)),
+            _ => Ok(()),
+        }
+    }
+
     /// Adds the chosen file and the way back to a failure to read it.
     pub(crate) fn explain(&self, mut error: Diagnostic) -> Diagnostic {
         if let Some(location) = &self.replaces {
@@ -134,28 +153,34 @@ pub(super) fn way_back(location: &Path) -> String {
 /// The inventory to use for the state file that a command names: the one chosen in its place, or
 /// the file itself. The choice of the chosen inventory's own location is not followed.
 pub(crate) fn follow(named: PathBuf) -> Result<Selected, Diagnostic> {
-    let Some(choice) = choice_beside(&named)? else {
-        return Ok(Selected {
+    let selected = match choice_beside(&named)? {
+        Some(choice) => Selected {
+            named,
+            path: choice.state,
+            replaces: Some(choice.replaces),
+        },
+        None => Selected {
             replaces: replaced_by(&named),
             path: named.clone(),
             named,
-        });
+        },
     };
-    if std::fs::symlink_metadata(&choice.state)
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
-        return Err(unusable(format!(
-            "The inventory chosen as the default, {}, does not exist. Put that file back, or {} to use the inventory at {} again.",
-            choice.state.display(),
-            way_back(&named),
-            choice.replaces.display()
-        )));
+    // Also when a command names the chosen file itself.
+    selected.require()?;
+    Ok(selected)
+}
+
+fn is_gone(state: &Path) -> bool {
+    std::fs::symlink_metadata(state).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Refuses a write that would start the chosen inventory again, also when its file went away after
+/// the command looked it up.
+pub(super) fn refuse_new_start(state: &Path) -> Result<(), Diagnostic> {
+    if is_gone(state) {
+        follow(state.to_owned())?;
     }
-    Ok(Selected {
-        named,
-        path: choice.state,
-        replaces: Some(choice.replaces),
-    })
+    Ok(())
 }
 
 /// The default location, when `state` is the inventory chosen in its place.
@@ -513,6 +538,45 @@ mod tests {
                 assert_eq!(saved.active_pack.unwrap().content_digest, old_map);
                 assert_eq!(saved.unverified_leads.len(), 1);
                 assert_eq!(std::fs::read(&new).unwrap(), untouched);
+            },
+        );
+    }
+
+    #[test]
+    fn a_chosen_inventory_that_goes_away_is_not_started_again() {
+        with_default_location(
+            "a_chosen_inventory_that_goes_away_is_not_started_again",
+            |folder| {
+                let (old, new) = (
+                    state_path(None).unwrap(),
+                    folder.join("newer").join("state.json"),
+                );
+                build(&old, "old-parser");
+                std::fs::create_dir(new.parent().unwrap()).unwrap();
+                build(&new, "new-parser");
+                make_default(&follow(new.clone()).unwrap(), true).unwrap();
+                // An open menu has looked the inventory up before its folder goes away.
+                let selected = selected_state(None).unwrap();
+                std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
+                for found_again in [true, false] {
+                    if !found_again {
+                        // A command with another default location cannot look the choice up again.
+                        std::fs::remove_file(choice_file(&old).unwrap()).unwrap();
+                    }
+                    for action in [
+                        json!({"kind":"set-discovery-mode","mode":"full"}),
+                        json!({"kind":"batch","actions":[
+                            {"kind":"reconcile","reviewed_at":"2026-12-02T00:00:00Z"}]}),
+                    ] {
+                        let result = act(
+                            &selected,
+                            serde_json::from_value(action.clone()).unwrap(),
+                            true,
+                        );
+                        assert!(!new.parent().unwrap().exists(), "{found_again} {action}");
+                        assert_eq!(result.unwrap_err().code, UNUSABLE, "{action}");
+                    }
+                }
             },
         );
     }

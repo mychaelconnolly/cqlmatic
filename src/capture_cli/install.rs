@@ -1854,11 +1854,17 @@ fn same_state(left: &Path, right: &Path) -> bool {
             fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         })
     };
+    let same_lock = || {
+        storage::writer_lock_path(left).is_ok_and(|left| {
+            storage::writer_lock_path(right).is_ok_and(|right| same_existing_path(&left, &right))
+        })
+    };
     // Equivalent filenames must refer to the same capture directory when one exists.
     (same_existing_path(left, right)
         && (same_existing_path(&left_captures, &right_captures)
             || both_missing(&left_captures, &right_captures)))
-        || (both_missing(left, right) && same_existing_path(&left_captures, &right_captures))
+        || (both_missing(left, right)
+            && (same_existing_path(&left_captures, &right_captures) || same_lock()))
 }
 
 #[cfg(unix)]
