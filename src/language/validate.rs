@@ -22,7 +22,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
-        diagnostics: super::parser::lexical_diagnostics(query),
+        diagnostics: Vec::new(),
+        stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
         dropped: BTreeSet::new(),
@@ -37,6 +38,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         correlation_seen: false,
         table_columns: BTreeMap::new(),
         table_queries: BTreeMap::new(),
+        unused_tables: BTreeSet::new(),
+        dynamic_table_name: false,
         correlation_columns: BTreeMap::new(),
         narrowed: false,
         aggregate_input: false,
@@ -50,6 +53,21 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         in_branch: false,
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    if !checker.unused_tables.is_empty()
+        && !checker
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "CQL_UNSUPPORTED_FUNCTION")
+    {
+        for table in std::mem::take(&mut checker.unused_tables) {
+            checker.emit(
+                "CQL_TABLE_UNUSED",
+                format!("Table '{table}' is unused. Read it with match(file=...), or remove its defineTable()."),
+                None,
+                false,
+            );
+        }
+    }
     if checker.projection_names.exceeded_budget() {
         checker.unsupported(
             "CQL_UNSUPPORTED_BUDGET",
@@ -352,6 +370,7 @@ struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
+    stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
     dropped: BTreeSet<String>,
@@ -366,6 +385,8 @@ struct Checker<'a> {
     correlation_seen: bool,
     table_columns: BTreeMap<String, Option<BTreeSet<String>>>,
     table_queries: BTreeMap<String, Pipeline>,
+    unused_tables: BTreeSet<String>,
+    dynamic_table_name: bool,
     correlation_columns: BTreeMap<usize, Option<BTreeSet<String>>>,
     narrowed: bool,
     aggregate_input: bool,
@@ -379,14 +400,23 @@ struct Checker<'a> {
     in_branch: bool,
 }
 impl Checker<'_> {
+    fn location(&self, call: Option<&Call>) -> Option<Box<Span>> {
+        call.filter(|c| c.start < c.end)
+            .map(|c| (c.start, c.end))
+            .or(self.stage_range)
+            .map(|(start, end)| Box::new(span(self.query, start, end)))
+    }
+
     fn emit(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>, warning: bool) {
         let mut d = if warning {
             Diagnostic::warning(code, message)
         } else {
             Diagnostic::error(code, message)
         };
+        if code != "CQL_UNSUPPORTED_BUDGET" {
+            d.span = self.location(call);
+        }
         if let Some(c) = call {
-            d.span = Some(Box::new(span(self.query, c.start, c.end)));
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
@@ -657,7 +687,13 @@ impl Checker<'_> {
             && self.enclosed_queries == 0
             && self.aggregate_parents.is_empty();
         let mut order = own_stages.then(StageOrder::default);
+        let enclosing_range = self.stage_range;
         for (index, original_step) in p.steps.iter().enumerate() {
+            self.stage_range = p
+                .step_ranges
+                .get(index)
+                .filter(|range| !range.is_empty())
+                .map(|range| (range.start, range.end));
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
                     && matches!(
@@ -677,7 +713,8 @@ impl Checker<'_> {
                 diagnostic.span = advice
                     .range
                     .as_ref()
-                    .map(|range| Box::new(span(self.query, range.start, range.end)));
+                    .map(|range| Box::new(span(self.query, range.start, range.end)))
+                    .or_else(|| self.location(None));
                 self.diagnostics.push(diagnostic);
             }
             let transformed;
@@ -767,7 +804,7 @@ impl Checker<'_> {
             match step {
                 Step::Filter(f) => {
                     let previous = std::mem::take(&mut self.fields);
-                    self.filter(f, tables, false);
+                    self.filter(f, tables, true, false);
                     if !after_aggregate {
                         self.check_or_free_text(f);
                     }
@@ -929,7 +966,11 @@ impl Checker<'_> {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
                     }
                     let previous = std::mem::take(&mut self.fields);
-                    self.field(field);
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.field(field);
+                    }
                     if !narrowed
                         && field == "@rawstring"
                         && arms.iter().any(|(pattern, _)| costly_raw_pattern(pattern))
@@ -949,7 +990,11 @@ impl Checker<'_> {
                         );
                     }
                     for (pattern, _) in arms {
-                        self.pattern(pattern);
+                        if let Pattern::Predicate { call, negated } = pattern {
+                            self.function(call, tables, false, *negated, false, None);
+                        } else {
+                            self.pattern(pattern, false, false);
+                        }
                     }
                     self.projected_reads(
                         previous,
@@ -961,10 +1006,14 @@ impl Checker<'_> {
                     let merged = self.branches(
                         arms.iter()
                             .map(|(pattern, p)| {
-                                (
-                                    p,
-                                    (!matches!(pattern, Pattern::Any)).then_some(field.as_str()),
-                                )
+                                let proven = match pattern {
+                                    Pattern::Any => false,
+                                    Pattern::Predicate { call, negated } => {
+                                        !negated && call_fields_proven_present(call).contains(field)
+                                    }
+                                    _ => true,
+                                };
+                                (p, proven.then_some(field.as_str()))
                             })
                             .collect(),
                         context,
@@ -1099,6 +1148,11 @@ impl Checker<'_> {
                         index.checked_sub(1).map(|previous| &p.steps[previous]),
                     );
                     self.strict_default(c, spec.name, &args);
+                    if spec.name == "sort"
+                        && args.get("limit").and_then(|v| v.text()) == Some("max")
+                    {
+                        self.info("CQL_SORT_LIMIT", "sort(limit=max) keeps at most the target's configured StateRowLimit. Check the result for a row cap.", Some(c));
+                    }
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -1232,18 +1286,21 @@ impl Checker<'_> {
                             removed.clear();
                         }
                         "definetable" | "remotetable" => {
-                            if let Some(n) = args
-                                .get("name")
-                                .filter(|value| !has_parameter(value))
-                                .and_then(|v| v.text())
-                                && !tables.insert(n.into())
-                            {
-                                self.emit(
-                                    "CQL_DUPLICATE_TABLE",
-                                    "Table names must be unique.",
-                                    Some(c),
-                                    false,
-                                );
+                            if let Some(name) = args.get("name") {
+                                if has_parameter(name) {
+                                    self.dynamic_table_name = true;
+                                } else if let Some(name) = name.text() {
+                                    if !tables.insert(name.into()) {
+                                        self.emit(
+                                            "CQL_DUPLICATE_TABLE",
+                                            "Table names must be unique.",
+                                            Some(c),
+                                            false,
+                                        );
+                                    } else if spec.name == "defineTable" {
+                                        self.unused_tables.insert(name.into());
+                                    }
+                                }
                             }
                         }
                         "match" => {
@@ -1464,6 +1521,7 @@ impl Checker<'_> {
             }
         }
         self.nesting -= 1;
+        self.stage_range = enclosing_range;
         self.narrowed = enclosing_narrowed;
         (
             self.aggregate_input,
@@ -1586,7 +1644,13 @@ impl Checker<'_> {
             _ => {}
         }
     }
-    fn filter(&mut self, f: &Filter, tables: &mut BTreeSet<String>, negated: bool) {
+    fn filter(
+        &mut self,
+        f: &Filter,
+        tables: &mut BTreeSet<String>,
+        allows_global: bool,
+        negated: bool,
+    ) {
         if !self.narrowed
             && match f {
                 Filter::Compare { field, value, .. } => {
@@ -1601,7 +1665,11 @@ impl Checker<'_> {
         match f {
             Filter::Compare { field, op, value } => {
                 self.field(field);
-                self.pattern(value);
+                self.pattern(
+                    value,
+                    matches!(op.as_str(), "=" | "!=" | "like"),
+                    allows_global && op == "=",
+                );
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
                     && !matches!(value,Pattern::Text(s) if s.parse::<serde_json::Number>().is_ok())
@@ -1631,11 +1699,12 @@ impl Checker<'_> {
                         false,
                     );
                 }
+                let allows_global = allows_global && matches!(f, Filter::And(_));
                 for x in xs {
-                    self.filter(x, tables, negated)
+                    self.filter(x, tables, allows_global, negated)
                 }
             }
-            Filter::Not(x) => self.filter(x, tables, true),
+            Filter::Not(x) => self.filter(x, tables, false, true),
             Filter::Call(c) => {
                 if let Some(resolved) = catalog::resolve(c)
                     && resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter
@@ -1664,16 +1733,38 @@ impl Checker<'_> {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
                     self.free_text(None);
                 }
-                self.pattern(p);
+                self.pattern(p, true, false);
             }
             Filter::Bool(_) => {}
         }
     }
-    fn pattern(&mut self, p: &Pattern) {
-        match p{
-        Pattern::Regex{pattern,flags}=>self.regex(pattern,flags,None),
-        Pattern::Parameter(_)=>self.unsupported("CQL_UNSUPPORTED_PARAMETER","Bind parameters through a semantic plan; unresolved saved-query parameters are outside this profile.",None,false),_=>{}
+    fn pattern(&mut self, p: &Pattern, text_filter: bool, allows_global: bool) {
+        match p {
+            Pattern::Regex { pattern, flags } => {
+                if !allows_global && flags.contains('g') {
+                    self.emit(
+                        "CQL_REGEX_FLAGS",
+                        "The g flag requires a positive field comparison outside OR or NOT. Use field=/pattern/g or regex(..., repeat=true) to extract each match.",
+                        None,
+                        false,
+                    );
+                }
+                self.regex(pattern, flags, None);
+            }
+            Pattern::Parameter(name) => self.unsupported_parameter(name, text_filter),
+            _ => {}
+        }
     }
+    fn unsupported_parameter(&mut self, name: &str, text_filter: bool) {
+        let name = parameter_name(name);
+        let message = if text_filter {
+            format!("Give the parameter a value to check the query, such as ?{{{name}=\"*\"}}.")
+        } else {
+            format!(
+                "Use ?{{{name}=VALUE}} to supply the parameter and replace VALUE with a value that fits here."
+            )
+        };
+        self.unsupported("CQL_UNSUPPORTED_PARAMETER", message, None, false);
     }
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
@@ -1693,12 +1784,7 @@ impl Checker<'_> {
                 self.value(right, tables);
             }
             Value::Unary { value, .. } => self.value(value, tables),
-            Value::Parameter(_) => self.unsupported(
-                "CQL_UNSUPPORTED_PARAMETER",
-                "An unresolved query parameter cannot be validated by this profile.",
-                None,
-                false,
-            ),
+            Value::Parameter(name) => self.unsupported_parameter(name, false),
             _ => {}
         }
     }
@@ -1821,7 +1907,7 @@ impl Checker<'_> {
             }
         }
         for mut diagnostic in resolved.diagnostics {
-            diagnostic.span = Some(Box::new(span(self.query, c.start, c.end)));
+            diagnostic.span = self.location(Some(c));
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
         }
@@ -1835,6 +1921,15 @@ impl Checker<'_> {
             .filter(|(_, value)| !has_parameter(value))
             .map(|(name, value)| (name.clone(), *value))
             .collect();
+        self.array_name_values(c, spec.name, &known_args);
+        self.format_and_time_values(c, spec.name, &known_args);
+        self.other_literal_values(c, spec.name, &known_args);
+        if spec.name == "cidr" {
+            self.cidr_values(c, &args);
+        }
+        if matches!(spec.name, "sort" | "table") {
+            self.sort_options(c, spec.name, &args, &known_args);
+        }
         if matches!(
             spec.name,
             "eventSize" | "eventFieldCount" | "eventInternals"
@@ -1884,6 +1979,20 @@ impl Checker<'_> {
             "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
         ) {
             for name in ["start", "end"] {
+                if spec.name != "join"
+                    && known_args
+                        .get(name)
+                        .and_then(|value| value.text())
+                        .is_some_and(|text| text.trim_start().starts_with('+'))
+                {
+                    self.unsupported(
+                        "CQL_UNSUPPORTED_DURATION",
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write a lookback such as 5m, or epoch milliseconds.", spec.name),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
                 if let Some(value) = known_args.get(name)
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                     && interval_value(value).is_none()
@@ -2226,23 +2335,8 @@ impl Checker<'_> {
         }
         self.joins |= matches!(spec.name, "join" | "selfJoin" | "selfJoinFilter");
         self.correlation_seen |= spec.name == "correlate";
-        if matches!(spec.name, "match" | "matchAsArray" | "readFile")
-            && c.args.iter().any(|a| a.name.as_deref() == Some("table"))
-        {
-            for table in args
-                .get("file")
-                .into_iter()
-                .flat_map(|v| catalog::fields(v))
-            {
-                if !tables.contains(&table) {
-                    self.emit(
-                        "CQL_TABLE_NOT_DEFINED",
-                        format!("Table '{table}' has not been defined."),
-                        Some(c),
-                        false,
-                    );
-                }
-            }
+        if matches!(spec.name, "match" | "matchAsArray" | "readFile" | "cidr") {
+            self.lookup_name_values(c, spec.name, &ordered, tables);
         }
         if matches!(spec.name, "join" | "match" | "matchAsArray") {
             let other = if spec.name == "join" { "key" } else { "column" };
@@ -2271,20 +2365,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "match" {
-            let glob = args.get("glob").and_then(|v| v.boolean()) == Some(true)
-                || known_args.get("mode").and_then(|v| v.text()) == Some("glob");
-            if glob
-                && ["field", "column"]
-                    .iter()
-                    .any(|k| matches!(args.get(*k), Some(Value::Array(_))))
-            {
-                self.emit(
-                    "CQL_GLOB_MATCH_KEYS",
-                    "Glob matching accepts a single scalar field and column, not arrays.",
-                    Some(c),
-                    false,
-                );
-            }
+            self.lookup_mode_values(c, &known_args);
             if args.contains_key("mode") && args.contains_key("glob") {
                 self.unsupported(
                     "CQL_UNSUPPORTED_MATCH_MODE",
@@ -2581,6 +2662,9 @@ impl Checker<'_> {
             let Some(kind) = spec.argument_kind(name) else {
                 continue;
             };
+            if spec.name == "split" && name == "field" && value.text() == Some("") {
+                continue;
+            }
             if matches!(value, Value::Parameter(_)) {
                 self.value(value, tables);
                 continue;
@@ -2671,10 +2755,7 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if matches!(spec.name, "select" | "table")
-                        && name == "fields"
-                        && f.contains(['*', '?'])
-                    {
+                    if spec.field_pattern_argument(name) && f.contains(['*', '?']) {
                         continue;
                     }
                     if spec.name.starts_with("array:") && name == "array" {
@@ -3081,6 +3162,382 @@ impl Checker<'_> {
         }
         args
     }
+    fn array_name_values(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        let name = match function {
+            "array:contains" | "array:length" | "array:regex" => "array",
+            "array:sort"
+            | "array:dedup"
+            | "array:rename"
+            | "matchAsArray"
+            | "bitfield:extractFlagsAsArray" => "asArray",
+            _ => return,
+        };
+        if let Some(value) = args.get(name).and_then(|v| catalog::static_field_name(v))
+            && !value.ends_with("[]")
+        {
+            self.emit(
+                "CQL_ARGUMENT_TYPE",
+                format!("Argument '{name}' requires a quoted array name ending in [], such as \"tags[]\"."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
+    fn cidr_values(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let Some(subnet) = args.get("subnet") else {
+            if !args.contains_key("file") || !args.contains_key("column") {
+                self.emit(
+                    "CQL_ARGUMENT_REQUIRED",
+                    "cidr() requires subnet or both file and column.",
+                    Some(call),
+                    false,
+                );
+            }
+            return;
+        };
+        let subnets = match subnet {
+            Value::Array(items) => items.as_slice(),
+            value => std::slice::from_ref(*value),
+        };
+        if let Some(subnet) = subnets
+            .iter()
+            .filter_map(catalog::static_field_name)
+            .find(|subnet| !valid_cidr_subnet(subnet))
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                format!("Invalid subnet {subnet:?}. Use an IPv4 or IPv6 address with an optional prefix length from 0 to 32 or 128, respectively."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
+    fn sort_options(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+        known: &BTreeMap<String, &Value>,
+    ) {
+        if known.contains_key("order") && known.contains_key("reverse") {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Use either order or reverse.",
+                Some(call),
+                false,
+            );
+        }
+        let key = if function == "sort" {
+            "field"
+        } else {
+            "sortby"
+        };
+        let count = match args.get(key) {
+            None => 1,
+            Some(value) => match catalog::static_field_list(value) {
+                Some(fields) => fields.len(),
+                None => return,
+            },
+        };
+        for option in ["order", "type"] {
+            if let Some(Value::Array(values)) = known.get(option)
+                && values.len() != 1
+                && values.len() != count
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    format!("{option} needs one value or one per sort key ({count})."),
+                    Some(call),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn lookup_mode_values(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let mode = args.get("mode").and_then(|v| v.text());
+        let glob = mode == Some("glob") || args.get("glob").and_then(|v| v.boolean()) == Some(true);
+        let cidr = mode == Some("cidr");
+        if (glob || cidr)
+            && ["field", "column"]
+                .iter()
+                .any(|k| matches!(args.get(*k), Some(Value::Array(keys)) if keys.len() > 1))
+        {
+            self.emit(
+                if glob {
+                    "CQL_GLOB_MATCH_KEYS"
+                } else {
+                    "CQL_ARGUMENT_VALUE"
+                },
+                "Use mode=string for lookups with multiple keys. Glob and CIDR modes take one key.",
+                Some(call),
+                false,
+            );
+        }
+        if cidr && args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true) {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Remove ignoreCase=true when using mode=cidr.",
+                Some(call),
+                false,
+            );
+        }
+    }
+
+    fn lookup_name_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        arguments: &[(String, &Value)],
+        tables: &BTreeSet<String>,
+    ) {
+        let explicit_table = call
+            .args
+            .iter()
+            .any(|arg| arg.name.as_deref() == Some("table"));
+        for (_, value) in arguments.iter().filter(|(name, _)| name == "file") {
+            if has_parameter(value) {
+                self.unused_tables.retain(|name| !tables.contains(name));
+            }
+            let names = match value {
+                Value::Array(values) => values.as_slice(),
+                value => std::slice::from_ref(*value),
+            };
+            for name in names.iter().filter_map(catalog::static_field_name) {
+                if tables.contains(name) {
+                    self.unused_tables.remove(name);
+                } else if self.dynamic_table_name {
+                    continue;
+                } else if explicit_table {
+                    self.emit(
+                        "CQL_TABLE_NOT_DEFINED",
+                        format!("Table '{name}' has not been defined."),
+                        Some(call),
+                        false,
+                    );
+                } else if !name.rsplit_once('.').is_some_and(|(_, extension)| {
+                    extension.eq_ignore_ascii_case("csv")
+                        || function != "readFile" && extension.eq_ignore_ascii_case("json")
+                }) {
+                    let suffix = if function == "readFile" {
+                        ".csv"
+                    } else {
+                        ".csv or .json"
+                    };
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!("Lookup {name:?} needs a {suffix} filename or a defined table."),
+                        Some(call),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn format_and_time_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if let Some(zone) = args.get("timezone").and_then(|value| value.text()) {
+            if !timezone_name(zone) {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "Use a time zone name with its capital letters, such as Europe/London or UTC, or an offset such as +05:30. Abbreviations of daylight saving time, such as EDT and CEST, are not supported.",
+                    Some(call),
+                    false,
+                );
+            } else if let Some((_, meaning, usual, name)) =
+                MISREAD_ZONES.iter().find(|(short, ..)| *short == zone)
+            {
+                self.emit(
+                    "CQL_TIMEZONE_ABBREVIATION",
+                    format!("The time zone {zone} means {meaning} here. For {usual}, use {name}."),
+                    Some(call),
+                    true,
+                );
+            }
+        }
+        let format = args.get("format").and_then(|value| value.text());
+        let message = match (function, format) {
+            ("format", Some(format)) => match format_field_count(format) {
+                Some(count) => {
+                    let fields = args
+                        .get("field")
+                        .and_then(|v| catalog::static_field_list(v));
+                    if let Some(fields) = fields
+                        && count != fields.len()
+                    {
+                        self.emit(
+                            "CQL_ARGUMENT_VALUE",
+                            format!(
+                                "Format references {count} fields, but field supplies {}.",
+                                fields.len()
+                            ),
+                            Some(call),
+                            false,
+                        );
+                    }
+                    return;
+                }
+                None => {
+                    "Invalid format specifier. Use supported specifiers such as %s or %d, and %% for a percent sign."
+                }
+            },
+            ("formatTime", Some(format)) if !valid_time_format(format) => {
+                "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
+            }
+            ("parseTimestamp", Some(format)) if !valid_timestamp_pattern(format) => {
+                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
+            }
+            ("duration", _)
+                if args
+                    .get("duration")
+                    .and_then(|value| value.text())
+                    .is_some_and(|duration| !valid_duration_literal(duration)) =>
+            {
+                "Invalid duration. Use a whole number and a duration unit, such as 5m or 2 days."
+            }
+            _ => return,
+        };
+        self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
+    }
+
+    fn other_literal_values(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        let text = |name| args.get(name).and_then(|value| value.text());
+        let present = |name: &str| args.contains_key(name);
+        let supplied = |name: &str| {
+            call.args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some(name))
+        };
+        let message = match function {
+            "array:sort"
+                if text("order").is_some_and(|order| {
+                    !matches!(order, "asc" | "desc" | "ascending" | "descending")
+                }) =>
+            {
+                "Array sort order must be asc or desc."
+            }
+            "array:sort"
+                if text("type").is_some_and(|kind| !matches!(kind, "string" | "number")) =>
+            {
+                "Array sort type must be string or number."
+            }
+            "parseInt"
+                if text("endian").is_some_and(|endian| !matches!(endian, "big" | "little")) =>
+            {
+                "parseInt endian must be big or little."
+            }
+            "parseUri" if text("defaultBase").is_some_and(|base| !uri_base_shape(base)) => {
+                "Use // or a scheme prefix such as https:// for defaultBase."
+            }
+            "reverseDns"
+                if text("server")
+                    .is_some_and(|server| server.parse::<std::net::IpAddr>().is_err()) =>
+            {
+                "Use an IP address for the DNS server."
+            }
+            "unit:convert" if text("to").is_some_and(|unit| !valid_conversion_target(unit)) => {
+                "Use a unit such as MB or a rate such as MB/s."
+            }
+            "hashRewrite"
+                if text("salt").is_some_and(|salt| {
+                    salt.is_empty()
+                        || !salt
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                }) =>
+            {
+                "Use letters, digits, underscores, hyphens or periods in the salt."
+            }
+            "communityId"
+                if ["sourceport", "destinationport", "icmpcode", "icmptype"]
+                    .iter()
+                    .all(|name| !supplied(name) || present(name))
+                    && (present("sourceport") != present("destinationport")
+                        || present("icmpcode") != present("icmptype")) =>
+            {
+                "Supply both sourceport and destinationport together, and both icmpcode and icmptype together."
+            }
+            "transpose" if present("pivot") && (present("header") || present("column")) => {
+                "Use pivot by itself, or use header and column."
+            }
+            "defineTable" if text("name").is_some_and(|name| name.contains('.')) => {
+                "Choose a table name without periods."
+            }
+            "worldMap"
+                if ["ip", "lat", "lon"]
+                    .iter()
+                    .all(|name| !supplied(name) || present(name))
+                    && !matches!(
+                        (present("ip"), present("lat"), present("lon")),
+                        (true, false, false) | (false, true, true)
+                    ) =>
+            {
+                "Use ip by itself, or provide both lat and lon."
+            }
+            "readFile"
+                if matches!(args.get("file"), Some(Value::Array(files)) if files.is_empty())
+                    && call
+                        .args
+                        .iter()
+                        .filter(|arg| {
+                            arg.name
+                                .as_deref()
+                                .is_none_or(|name| matches!(name, "file" | "table"))
+                        })
+                        .count()
+                        == 1 =>
+            {
+                "Give readFile at least one file or table name."
+            }
+            "top" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give top at least one grouping field."
+            }
+            "collect" if matches!(args.get("fields"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give collect at least one field."
+            }
+            "rename" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give rename at least one field mapping."
+            }
+            "series" if matches!(args.get("collect"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give series at least one collection field, or omit collect."
+            }
+            _ => "",
+        };
+        if !message.is_empty() {
+            self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
+        }
+        let bounds = match function {
+            "geohash" | "worldMap" => Some(("precision", 1, 12)),
+            "subnet" => Some(("bits", 0, 32)),
+            _ => None,
+        };
+        if let Some((name, low, high)) = bounds
+            && args
+                .get(name)
+                .and_then(|value| value.unsigned_integer())
+                .is_some_and(|value| !(low..=high).contains(&value))
+        {
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                format!("{name} must be from {low} through {high}."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
     fn correlation(
         &mut self,
         call: &Call,
@@ -3112,10 +3569,16 @@ impl Checker<'_> {
                 }
             })
             .collect::<BTreeSet<_>>();
-        if names.is_empty() && args.get("query").is_none_or(|value| !has_parameter(value)) {
+        if (names.is_empty()
+            || names.len() + aggregations.len() < 2
+                && args
+                    .get("aggregation")
+                    .is_none_or(|value| !has_parameter(value)))
+            && args.get("query").is_none_or(|value| !has_parameter(value))
+        {
             self.emit(
                 "CQL_CORRELATION_BINDINGS",
-                "Correlation requires at least one mandatory named query.",
+                "Correlation requires a mandatory named query and at least two queries in total.",
                 Some(call),
                 false,
             );
@@ -3127,7 +3590,17 @@ impl Checker<'_> {
         if let Some(globals) = args.get("globalConstraints").filter(|v| !has_parameter(v)) {
             equated.extend(catalog::fields(globals));
         }
-        let mut has_link = false;
+        let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut has_conditional_link = false;
+        if matches!(args.get("globalConstraints"), Some(Value::Array(fields)) if fields.is_empty())
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "globalConstraints requires at least one field.",
+                Some(call),
+                false,
+            );
+        }
         let sequence = args.get("sequence").and_then(|v| v.boolean()) == Some(true);
         let unresolved_sequence = args
             .get("sequence")
@@ -3137,6 +3610,14 @@ impl Checker<'_> {
             .filter(|value| !has_parameter(value))
             .and_then(|v| v.text())
             .and_then(super::plan::duration_millis);
+        if within.is_some_and(|span| span < 1_000) {
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                "Correlation within must be at least one second.",
+                Some(call),
+                false,
+            );
+        }
         if args.contains_key("sequenceBy") && !sequence && !unresolved_sequence {
             self.emit(
                 "CQL_SEQUENCE_REQUIRED",
@@ -3224,6 +3705,9 @@ impl Checker<'_> {
                 }
                 match attr.name.as_deref() {
                     Some("include") if !aggregation => {
+                        if matches!(&attr.value, Value::Array(fields) if fields.is_empty()) {
+                            self.emit("CQL_ARGUMENT_VALUE", "Query include requires at least one field. Omit include to use the default.", Some(call), false);
+                        }
                         if !catalog::query_all_fields(&attr.value) && !argument_type(&attr.value,"A") { self.emit("CQL_QUERY_INCLUDE","Query include requires a field list or explicit *.",Some(call),false); }
                         if !catalog::query_all_fields(&attr.value) && catalog::fields(&attr.value).contains("*") { self.unsupported("CQL_UNSUPPORTED_INCLUDE_STAR","A quoted literal star include is not qualified; use explicit all-fields syntax.",Some(call),false); }
                     }
@@ -3316,16 +3800,20 @@ impl Checker<'_> {
                 }
             }
             let links = catalog::correlation_links(pipeline);
-            has_link |= !links.is_empty();
             for (field, target, nested) in links {
                 if nested {
+                    has_conditional_link |= !aggregation;
                     self.unsupported("CQL_UNSUPPORTED_LINK_CONTEXT","Place links directly in the named query pipeline; conditional link graphs are unsupported.",Some(call),false);
                 }
                 if let Some((other, key)) = target.split_once('.') {
                     if !names.contains(other) || other == name || !super::ast::bare_field(key) {
                         self.emit("CQL_LINK_TARGET","Links need a different mandatory query and a qualified bare field reference.",Some(call),false);
-                    } else if !aggregation && !nested && field == key {
-                        equated.insert(field.to_owned());
+                    } else if !aggregation && !nested {
+                        graph.entry(name).or_default().push(other);
+                        graph.entry(other).or_default().push(name);
+                        if field == key {
+                            equated.insert(field.to_owned());
+                        }
                     }
                     if !super::ast::bare_field(field) {
                         self.unsupported(
@@ -3395,13 +3883,14 @@ impl Checker<'_> {
                 );
             }
         }
-        if mandatory.len() > 1
-            && !has_link
+        if names.len() > 1
+            && !has_conditional_link
             && args
                 .get("globalConstraints")
-                .is_none_or(|v| catalog::fields(v).is_empty())
+                .is_none_or(|value| !has_parameter(value) && catalog::fields(value).is_empty())
+            && !connected_correlation(&names, &graph)
         {
-            self.emit("CQL_CORRELATION_UNLINKED","No equality links were supplied; review the intended Cartesian constellation pattern.",Some(call),true);
+            self.emit("CQL_CORRELATION_UNLINKED", "Connect all mandatory queries with equality links (<=>) or shared globalConstraints.", Some(call), false);
         }
         self.info("CQL_CORRELATION_CAPABILITY","Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.",Some(call));
     }
@@ -3450,6 +3939,7 @@ impl Checker<'_> {
             Value::Call(call) => {
                 let pipeline = Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(call.clone())],
                 };
                 self.nonaggregate(&pipeline);
@@ -3580,19 +4070,15 @@ impl Checker<'_> {
                 false,
             );
         }
-        if flags.contains('i') && !pattern.is_ascii() {
+        let analysis = regex_analysis_with_case(pattern, flags.contains('i'));
+        if let Ok(info) = &analysis
+            && let Some(ch) = info.cased_literal
+        {
             self.unsupported(
                 "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
-                "Unicode case folding is outside the supported regex subset.",
-                c,
-                false,
-            );
-        }
-        let analysis = regex_analysis(pattern);
-        if analysis.as_ref().is_ok_and(|info| info.case_insensitive) && !pattern.is_ascii() {
-            self.unsupported(
-                "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
-                "Inline Unicode case folding is outside the supported regex subset.",
+                format!(
+                    "Case-insensitive matching of {ch:?} is outside the supported regex subset."
+                ),
                 c,
                 false,
             );
@@ -3624,7 +4110,26 @@ impl Checker<'_> {
                     false,
                 );
             }
-            Ok(_) => {
+            Ok(info) => {
+                if let Some(call) = c.filter(|call| call.name.eq_ignore_ascii_case("replace"))
+                    && let Some(replacement) = call
+                        .args
+                        .iter()
+                        .find(|arg| matches!(arg.name.as_deref(), Some("with" | "replacement")))
+                        .and_then(|arg| catalog::static_field_name(&arg.value))
+                    && let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        if index.is_empty() {
+                            "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
+                        } else {
+                            format!("Replacement reference ${index} has no matching regex capture.")
+                        },
+                        c,
+                        false,
+                    );
+                }
                 if let Some(escape) = regex_path_escape(pattern) {
                     self.emit(
                         "CQL_REGEX_PATH_ESCAPE",
@@ -3737,7 +4242,6 @@ fn call_writes(call: &Call, output: &str, initial: bool) -> bool {
         "regex" => {
             initial
                 || args.get("strict").and_then(|v| v.boolean()) != Some(false)
-                    && args.get("repeat").and_then(|v| v.boolean()) != Some(true)
                     && args
                         .get("regex")
                         .and_then(|v| v.text())
@@ -3758,6 +4262,26 @@ pub(crate) fn positive_regexes(filter: &Filter) -> Vec<&str> {
         Filter::And(filters) => filters.iter().flat_map(positive_regexes).collect(),
         _ => vec![],
     }
+}
+
+fn repeating_regex_filter(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            op,
+            value: Pattern::Regex { flags, .. },
+            ..
+        } => op == "=" && flags.contains('g'),
+        Filter::Call(call) if call.name.eq_ignore_ascii_case("regex") => {
+            catalog::resolve(call).is_some_and(|resolved| regex_may_repeat(&resolved.arguments))
+        }
+        Filter::And(parts) => parts.iter().any(repeating_regex_filter),
+        _ => false,
+    }
+}
+
+fn regex_may_repeat(args: &BTreeMap<String, &Value>) -> bool {
+    args.get("repeat")
+        .is_some_and(|value| value.boolean() != Some(false))
 }
 
 pub fn regex_captures(pattern: &str) -> BTreeSet<String> {
@@ -4135,12 +4659,19 @@ impl<'a> LiteralScan<'a> {
                 }
                 Step::Match { field, arms } => {
                     events.clear();
-                    self.reads_by_query[query].insert(field.clone());
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.reads_by_query[query].insert(field.clone());
+                    }
                     if !arms.is_empty() {
                         let before = live.clone();
                         let mut outcomes = Vec::with_capacity(arms.len());
-                        for (_, arm) in arms {
+                        for (pattern, arm) in arms {
                             let mut local = before.clone();
+                            if let Pattern::Predicate { call, .. } = pattern {
+                                self.call(call, query, &local);
+                            }
                             self.pipeline(arm, query, &mut local);
                             outcomes.push(local);
                         }
@@ -4212,7 +4743,9 @@ impl<'a> LiteralScan<'a> {
         for (name, value) in &resolved.ordered {
             match spec.argument_role(name) {
                 catalog::ArgumentRole::InputField => {
-                    self.reads_by_query[query].extend(catalog::fields(value));
+                    self.reads_by_query[query].extend(catalog::fields(value).into_iter().filter(
+                        |field| !spec.field_pattern_argument(name) || !field.contains(['*', '?']),
+                    ));
                 }
                 catalog::ArgumentRole::Renames => self.reads_by_query[query].extend(
                     catalog::rename_bindings(&resolved.arguments)
@@ -4338,7 +4871,7 @@ fn kv_token(text: &str) -> (&str, &str) {
 // Check spelling before conversion: floating point can hide fractions or cross long bounds.
 fn long_literal(value: &Value) -> Option<i64> {
     let (number, negative) = match value {
-        Value::Number(number) => (number.as_str(), false),
+        Value::Number(number) => (number.strip_prefix('+').unwrap_or(number), false),
         Value::Unary { op, value } if matches!(op.as_str(), "-" | "+") => {
             let Value::Number(number) = value.as_ref() else {
                 return None;
@@ -4492,6 +5025,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
         Value::Call(call) => bounded_single(
             &Pipeline {
                 advisories: vec![],
+                step_ranges: vec![],
                 steps: vec![Step::Call(call.clone())],
             },
             false,
@@ -4503,6 +5037,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
             bounded_single(
                 &Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(Call::new(name, vec![]))],
                 },
                 false,
@@ -4622,6 +5157,7 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
     };
     for step in steps {
         state = match step.semantic().as_ref() {
+            Step::Filter(filter) if repeating_regex_filter(filter) => RowEffect::UNBOUNDED,
             Step::Filter(_) | Step::Link { .. } => state,
             Step::Assign { value, .. } => match catalog::assigned_aggregate(value) {
                 None => state,
@@ -4740,13 +5276,7 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                     "split" => RowEffect::UNBOUNDED,
                     "join" => fan_out(state, args.get("max").copied()),
                     "match" => fan_out(state, args.get("nrows").copied()),
-                    "regex"
-                        if args
-                            .get("repeat")
-                            .is_some_and(|v| v.boolean() != Some(false)) =>
-                    {
-                        RowEffect::UNBOUNDED
-                    }
+                    "regex" if regex_may_repeat(args) => RowEffect::UNBOUNDED,
                     _ => match resolved.function.resolved_effect(args) {
                         Effect::Filter | Effect::Transform | Effect::Definition => state,
                         Effect::Aggregate if single_aggregate(&Value::Call(call.clone())) => {
@@ -4941,9 +5471,7 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
                             .is_none_or(|v| v.unsigned_integer() == Some(1))
                     }
                     "split" => single = false,
-                    "regex" if args.get("repeat").and_then(|v| v.boolean()) == Some(true) => {
-                        single = false
-                    }
+                    "regex" if regex_may_repeat(args) => single = false,
                     _ if matches!(
                         resolved.function.resolved_effect(args),
                         Effect::Aggregate | Effect::Source | Effect::Correlation
@@ -4957,6 +5485,7 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
             Step::Assign { value, .. } if catalog::assigned_aggregate(value).is_some() => {
                 single = single_aggregate(value);
             }
+            Step::Filter(filter) if repeating_regex_filter(filter) => single = false,
             Step::Case(branches) => single &= branches.iter().all(|p| bounded_single(p, single)),
             Step::Match { arms, .. } => {
                 single &= arms.iter().all(|(_, p)| bounded_single(p, single))
@@ -5123,7 +5652,7 @@ fn finite_number_literals(value: &Value) -> bool {
     }
 }
 
-fn numeric_expression(value: &Value) -> bool {
+pub(super) fn numeric_expression(value: &Value) -> bool {
     match value {
         Value::Number(_) => numeric_literal(value).is_some(),
         Value::Word(_) => true,
@@ -5152,7 +5681,7 @@ fn filters_events(call: &Call) -> bool {
         .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
 }
 
-fn retains_every_row(p: &Pipeline) -> bool {
+pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
     p.steps.iter().all(|step| match step {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
@@ -5212,6 +5741,440 @@ fn call_sets_fields(call: &Call) -> bool {
 
 fn imports_columns(args: &BTreeMap<String, &Value>) -> bool {
     !matches!(args.get("include"), Some(Value::Array(xs)) if xs.is_empty())
+}
+
+fn connected_correlation<'a>(
+    names: &BTreeSet<&'a str>,
+    graph: &BTreeMap<&str, Vec<&'a str>>,
+) -> bool {
+    let mut pending: Vec<_> = names.first().copied().into_iter().collect();
+    let mut reached = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if reached.insert(name)
+            && let Some(neighbors) = graph.get(name)
+        {
+            pending.extend(neighbors);
+        }
+    }
+    reached.len() == names.len()
+}
+
+const TIME_FORMAT_MODIFIERS: &[u8] = b"ABCDFHILMNQRSTYZabcdehjklmprsyz";
+
+fn uri_base_shape(base: &str) -> bool {
+    base == "//"
+        || base.strip_suffix("://").is_some_and(|scheme| {
+            scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        })
+}
+
+fn valid_conversion_target(unit: &str) -> bool {
+    let (unit, rate) = unit
+        .split_once('/')
+        .map_or((unit, None), |(unit, rate)| (unit, Some(rate)));
+    unit.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && rate.is_none_or(|rate| {
+            matches!(
+                rate,
+                "ns" | "us"
+                    | "ms"
+                    | "s"
+                    | "sec"
+                    | "m"
+                    | "min"
+                    | "h"
+                    | "hour"
+                    | "d"
+                    | "day"
+                    | "w"
+                    | "week"
+            )
+        })
+}
+
+fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<&str> {
+    let mut chars = replacement.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == '$' {
+            let Some(&(start, _)) = chars.peek().filter(|(_, next)| next.is_ascii_digit()) else {
+                return Some("");
+            };
+            let mut end = start;
+            while let Some((index, _)) = chars.next_if(|&(_, ch)| ch.is_ascii_digit()) {
+                end = index + 1;
+            }
+            let number = &replacement[start..end];
+            if !number
+                .parse::<usize>()
+                .is_ok_and(|index| index <= capture_count)
+            {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn valid_time_format(mut format: &str) -> bool {
+    while let Some((_, suffix)) = format.split_once('%') {
+        let Some((&modifier, _)) = suffix.as_bytes().split_first() else {
+            return false;
+        };
+        if modifier != b'%' && !TIME_FORMAT_MODIFIERS.contains(&modifier) {
+            return false;
+        }
+        format = &suffix[1..];
+    }
+    true
+}
+
+fn format_field_count(mut format: &str) -> Option<usize> {
+    let mut implicit = 0;
+    let mut previous = None;
+    let mut highest = 0;
+    while let Some((_, suffix)) = format.split_once('%') {
+        let after_digits = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let (index, suffix) = if let Some(rest) = after_digits.strip_prefix('$') {
+            let index = suffix[..suffix.len() - after_digits.len()]
+                .parse::<usize>()
+                .ok()
+                .filter(|index| *index != 0)?;
+            (Some(index), rest)
+        } else {
+            (None, suffix)
+        };
+        let (reuse, suffix) = suffix
+            .strip_prefix('<')
+            .map_or((false, suffix), |s| (true, s));
+        if reuse && index.is_some() {
+            return None;
+        }
+        let suffix = suffix.trim_start_matches(['-', '+', ' ', '#', '0', ',']);
+        let after_width = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let width = &suffix[..suffix.len() - after_width.len()];
+        if !width.is_empty() {
+            width
+                .parse::<u32>()
+                .ok()
+                .filter(|width| *width <= 1_048_576)?;
+        }
+        let suffix = after_width;
+        let suffix = suffix.strip_prefix('.').map_or(suffix, |s| {
+            s.trim_start_matches(|c: char| c.is_ascii_digit())
+        });
+        let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
+        let (kind, rest) = suffix.split_at_checked(1)?;
+        format = rest;
+        match kind {
+            "t" | "T" => {
+                let (modifier, rest) = format.split_at_checked(1)?;
+                if !TIME_FORMAT_MODIFIERS.contains(modifier.as_bytes().first()?) {
+                    return None;
+                }
+                format = rest;
+            }
+            "%" | "n" => {
+                previous = index;
+                continue;
+            }
+            "b" | "c" | "d" | "e" | "f" | "g" | "i" | "o" | "s" | "x" | "B" | "C" | "E" | "G"
+            | "X" => {}
+            _ => return None,
+        }
+        let index = index.or(previous.filter(|_| reuse)).unwrap_or_else(|| {
+            implicit += 1;
+            implicit
+        });
+        previous = Some(index);
+        highest = highest.max(index);
+    }
+    Some(highest)
+}
+
+fn valid_timestamp_pattern(format: &str) -> bool {
+    if [
+        "millis",
+        "milliseconds",
+        "nanos",
+        "nanoseconds",
+        "seconds",
+        "unixTimeMillis",
+        "unixTimeMilliseconds",
+        "unixTimeSeconds",
+        "unixtime",
+    ]
+    .iter()
+    .any(|name| format.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let mut chars = format.chars().peekable();
+    let mut literal = false;
+    let mut optional = 0usize;
+    while let Some(ch) = chars.next() {
+        let valid = match ch {
+            '\'' => {
+                literal = !literal;
+                true
+            }
+            _ if literal => true,
+            '[' => {
+                optional += 1;
+                true
+            }
+            ']' if optional > 0 => {
+                optional -= 1;
+                true
+            }
+            ']' | '{' | '}' | '#' => false,
+            ch if ch.is_ascii_alphabetic() => {
+                let mut width = 1;
+                while chars.next_if_eq(&ch).is_some() {
+                    width += 1;
+                }
+                match ch {
+                    'a' | 'F' | 'W' => width == 1,
+                    'd' | 'h' | 'H' | 'k' | 'K' | 'm' | 's' | 'w' => width <= 2,
+                    'D' => width <= 3,
+                    'B' => matches!(width, 1 | 4 | 5),
+                    'O' | 'v' => matches!(width, 1 | 4),
+                    'V' => width == 2,
+                    'c' => width <= 5 && width != 2,
+                    'z' => width <= 4,
+                    'E' | 'G' | 'L' | 'M' | 'Q' | 'X' | 'Z' | 'e' | 'q' | 'x' => width <= 5,
+                    'S' => width <= 9,
+                    'A' | 'N' | 'g' | 'n' | 'u' | 'y' => width <= 19,
+                    'Y' => true,
+                    'p' => chars.peek().is_some_and(char::is_ascii_alphabetic),
+                    _ => false,
+                }
+            }
+            _ => true,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    !literal
+}
+
+const ZONE_AREAS: [&str; 17] = [
+    "Africa",
+    "America",
+    "Antarctica",
+    "Arctic",
+    "Asia",
+    "Atlantic",
+    "Australia",
+    "Brazil",
+    "Canada",
+    "Chile",
+    "Etc",
+    "Europe",
+    "Indian",
+    "Mexico",
+    "Pacific",
+    "SystemV",
+    "US",
+];
+
+/// The time zone names without an area. They are old, and none are added anymore.
+const ZONES_WITHOUT_AREA: [&str; 68] = [
+    "ACT",
+    "AET",
+    "AGT",
+    "ART",
+    "AST",
+    "BET",
+    "BST",
+    "CAT",
+    "CET",
+    "CNT",
+    "CST",
+    "CST6CDT",
+    "CTT",
+    "Cuba",
+    "EAT",
+    "ECT",
+    "EET",
+    "EST",
+    "EST5EDT",
+    "Egypt",
+    "Eire",
+    "GB",
+    "GB-Eire",
+    "GMT",
+    "GMT0",
+    "Greenwich",
+    "HST",
+    "Hongkong",
+    "IET",
+    "IST",
+    "Iceland",
+    "Iran",
+    "Israel",
+    "JST",
+    "Jamaica",
+    "Japan",
+    "Kwajalein",
+    "Libya",
+    "MET",
+    "MIT",
+    "MST",
+    "MST7MDT",
+    "NET",
+    "NST",
+    "NZ",
+    "NZ-CHAT",
+    "Navajo",
+    "PLT",
+    "PNT",
+    "PRC",
+    "PRT",
+    "PST",
+    "PST8PDT",
+    "Poland",
+    "Portugal",
+    "ROK",
+    "SST",
+    "Singapore",
+    "Turkey",
+    "UCT",
+    "UT",
+    "UTC",
+    "Universal",
+    "VST",
+    "W-SU",
+    "WET",
+    "Z",
+    "Zulu",
+];
+
+/// Abbreviations that many people read as another time zone: what each one means here, what they
+/// have in mind, and the name for that.
+const MISREAD_ZONES: [(&str, &str, &str, &str); 4] = [
+    (
+        "EST",
+        "-05:00 all year",
+        "local time in New York",
+        "America/New_York",
+    ),
+    (
+        "MST",
+        "-07:00 all year",
+        "local time in Denver",
+        "America/Denver",
+    ),
+    ("BST", "Asia/Dhaka", "British Summer Time", "Europe/London"),
+    (
+        "AST",
+        "America/Anchorage",
+        "Atlantic Standard Time",
+        "America/Halifax",
+    ),
+];
+
+fn timezone_name(zone: &str) -> bool {
+    let offset = zone
+        .strip_prefix("UTC")
+        .or_else(|| zone.strip_prefix("GMT"))
+        .or_else(|| zone.strip_prefix("UT"))
+        .unwrap_or(zone);
+    if let Some(offset) = offset.strip_prefix(['+', '-']) {
+        if !offset.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+            return false;
+        }
+        let (hour, minute, second) = match offset.len() {
+            1 | 2 => (offset, "0", "0"),
+            4 => (&offset[..2], &offset[2..], "0"),
+            5 if offset.as_bytes()[2] == b':' => (&offset[..2], &offset[3..], "0"),
+            6 => (&offset[..2], &offset[2..4], &offset[4..]),
+            8 if offset.as_bytes()[2] == b':' && offset.as_bytes()[5] == b':' => {
+                (&offset[..2], &offset[3..5], &offset[6..])
+            }
+            _ => return false,
+        };
+        return hour.parse::<u16>().is_ok_and(|hour| {
+            minute.parse::<u16>().is_ok_and(|minute| {
+                second.parse::<u16>().is_ok_and(|second| {
+                    hour <= 18
+                        && minute < 60
+                        && second < 60
+                        && (hour < 18 || minute == 0 && second == 0)
+                })
+            })
+        });
+    }
+    let Some((area, places)) = zone.split_once('/') else {
+        return ZONES_WITHOUT_AREA.contains(&zone);
+    };
+    // New places are added from time to time, so only the way they are written is checked.
+    ZONE_AREAS.contains(&area)
+        && places.split('/').all(|place| {
+            place.starts_with(|c: char| c.is_ascii_uppercase())
+                && place
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        })
+}
+
+fn valid_duration_literal(duration: &str) -> bool {
+    let unit = duration.trim_start_matches(|c: char| c.is_ascii_digit());
+    let multiplier = match unit.trim_start_matches(|c: char| c.is_ascii_whitespace()) {
+        "ms" | "millis" | "millisecond" | "milliseconds" => 1,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
+        "m" | "min" | "minute" | "minutes" => 60_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+        "d" | "day" | "days" => 86_400_000,
+        "w" | "week" | "weeks" => 7 * 86_400_000,
+        "mon" | "month" | "months" => 30 * 86_400_000,
+        "q" | "qtr" | "qtrs" | "quarter" | "quarters" => 90 * 86_400_000,
+        "y" | "yr" | "yrs" | "year" | "years" => 365 * 86_400_000,
+        _ => return false,
+    };
+    duration[..duration.len() - unit.len()]
+        .parse::<i64>()
+        .is_ok_and(|value| value.checked_mul(multiplier).is_some())
+}
+
+fn valid_cidr_subnet(subnet: &str) -> bool {
+    let subnet = subnet.trim();
+    let (address, prefix) = subnet
+        .split_once('/')
+        .map_or((subnet, None), |(address, prefix)| (address, Some(prefix)));
+    let maximum = if address.contains(':') {
+        if address.contains('.') || address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        128
+    } else {
+        // The decimal IPv4 form permits leading zeroes.
+        let mut octets = address.split('.');
+        if !(0..4).all(|_| {
+            octets.next().is_some_and(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && part.parse::<u8>().is_ok()
+            })
+        }) || octets.next().is_some()
+        {
+            return false;
+        }
+        32
+    };
+    prefix.is_none_or(|prefix| {
+        prefix
+            .parse::<i32>()
+            .is_ok_and(|bits| (0..=maximum).contains(&bits))
+    })
 }
 
 fn argument_type(v: &Value, kind: &str) -> bool {
@@ -5456,6 +6419,7 @@ fn narrowing_filter(filter: &Filter) -> bool {
                 && matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=")
                 && match value {
                     Pattern::Text(text) => text.chars().any(|character| character != '*'),
+                    Pattern::Predicate { .. } => true,
                     Pattern::Regex { pattern, .. } => !matches!(pattern.as_str(), "" | ".*" | ".+"),
                     _ => false,
                 }
@@ -5724,9 +6688,7 @@ fn table_row_bound(pipeline: &Pipeline) -> Option<u64> {
                         }
                     }
                     "split" => bound = None,
-                    "regex" if args.get("repeat").and_then(|v| v.boolean()) == Some(true) => {
-                        bound = None;
-                    }
+                    "regex" if regex_may_repeat(args) => bound = None,
                     _ if matches!(
                         resolved.function.resolved_effect(args),
                         Effect::Aggregate | Effect::Source | Effect::Correlation
@@ -5740,6 +6702,7 @@ fn table_row_bound(pipeline: &Pipeline) -> Option<u64> {
             Step::Assign { value, .. } if catalog::assigned_aggregate(value).is_some() => {
                 bound = single_aggregate(value).then_some(1);
             }
+            Step::Filter(filter) if repeating_regex_filter(filter) => bound = None,
             Step::Case(_) | Step::Match { .. } => bound = None,
             _ => {}
         }
@@ -5931,7 +6894,8 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
             if class_start.is_none()
                 && let Some(&next) = chars.get(i + 1)
                 && REGEX_ESCAPE_LETTERS.contains(next)
-                && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic)
+                && let Some(&letter) = chars.get(i + 2).filter(|c| c.is_ascii_alphabetic())
+                && !(next == 's' && letter.is_ascii_uppercase())
             {
                 let path_segment = is_path_segment_prefix(&chars, i);
                 let drive = !path_segment
@@ -6096,10 +7060,11 @@ const REGEX_REPETITION_LIMIT_MESSAGE: &str = "Repetition exceeds the conservativ
 #[derive(Debug)]
 pub struct RegexAnalysis {
     pub captures: BTreeSet<String>,
+    capture_count: usize,
     /// Nonempty captures on every successful path within the supported regex profile;
     /// backend materialization remains scoped evidence.
     pub guaranteed: BTreeSet<String>,
-    pub case_insensitive: bool,
+    cased_literal: Option<char>,
     /// True when the regex parsed completely within the modeled syntax except that a repetition
     /// count exceeded the conservative profile limit.
     pub repetition_limit_exceeded: bool,
@@ -6114,8 +7079,15 @@ pub fn regex_syntax(pattern: &str) -> std::result::Result<(), (bool, String)> {
 
 /// Parses the qualified syntax and capture paths without running a substitute regex engine.
 pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool, String)> {
+    regex_analysis_with_case(pattern, false)
+}
+
+fn regex_analysis_with_case(
+    pattern: &str,
+    ignore_case: bool,
+) -> std::result::Result<RegexAnalysis, (bool, String)> {
     enum Escape {
-        Literal(char),
+        Literal(u32),
         Class,
         Anchor,
     }
@@ -6147,12 +7119,28 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
         at: usize,
         depth: usize,
         names: BTreeSet<String>,
-        case_insensitive: bool,
+        repeated_names: BTreeSet<String>,
+        capture_count: usize,
+        cased_literal: Option<char>,
         repetition_limit_exceeded: bool,
     }
     impl Rx {
-        fn err<T>(&self, unknown: bool, s: &str) -> std::result::Result<T, (bool, String)> {
+        fn err<T>(
+            &self,
+            unknown: bool,
+            s: impl Into<String>,
+        ) -> std::result::Result<T, (bool, String)> {
             Err((unknown, s.into()))
+        }
+        fn literal(&mut self, value: u32, ignore_case: bool) {
+            if ignore_case
+                && self.cased_literal.is_none()
+                && let Some(ch) = char::from_u32(value)
+                && !ch.is_ascii()
+                && (ch.to_uppercase().ne([ch]) || ch.to_lowercase().ne([ch]))
+            {
+                self.cased_literal = Some(ch);
+            }
         }
         fn escape(&mut self) -> std::result::Result<Escape, (bool, String)> {
             let Some(c) = self.xs.get(self.at).copied() else {
@@ -6165,33 +7153,50 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
             if "bB".contains(c) {
                 return Ok(Escape::Anchor);
             }
-            if "hHvVpPQEkK0123456789".contains(c) {
-                return self.err(
-                    true,
-                    "This escape requires a broader, cloud-qualified regex profile.",
-                );
-            }
-            if "\\.+*?()[]{}^$|/-".contains(c) {
-                Ok(Escape::Literal(c))
-            } else if "nrt".contains(c) {
-                Ok(Escape::Literal(match c {
-                    'n' => '\n',
-                    'r' => '\r',
-                    _ => '\t',
-                }))
-            } else if "Az".contains(c) {
-                Ok(Escape::Anchor)
-            } else {
-                self.err(true, "Escape is outside the conservative regex profile.")
-            }
+            let literal = match c {
+                'A' | 'z' => return Ok(Escape::Anchor),
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'x' if self.xs.get(self.at) == Some(&'{') => {
+                    return self.err(
+                        true,
+                        r"Braced escape \x{...} is outside the supported regex subset.",
+                    );
+                }
+                'x' | 'u' => {
+                    let digits = if c == 'x' { 2 } else { 4 };
+                    let mut value = 0;
+                    for _ in 0..digits {
+                        let Some(digit) = self.xs.get(self.at).and_then(|ch| ch.to_digit(16))
+                        else {
+                            return self.err(
+                                false,
+                                format!(r"Escape \{c} requires {digits} hexadecimal digits."),
+                            );
+                        };
+                        self.at += 1;
+                        value = value * 16 + digit;
+                    }
+                    return Ok(Escape::Literal(value));
+                }
+                ch if ch > '\u{ff}' || !(ch.is_alphabetic() || ch.is_ascii_digit()) => ch,
+                _ => {
+                    return self.err(
+                        true,
+                        format!(r"Escape \{c} is outside the supported regex subset."),
+                    );
+                }
+            };
+            Ok(Escape::Literal(literal.into()))
         }
-        fn class(&mut self) -> std::result::Result<(), (bool, String)> {
+        fn class(&mut self, ignore_case: bool) -> std::result::Result<(), (bool, String)> {
             if self.xs.get(self.at) == Some(&'^') {
                 self.at += 1;
             }
             let start = self.at;
             let leading_bracket = self.xs.get(start) == Some(&']');
-            let mut prev = None;
+            let mut prev: Option<u32> = None;
             let mut range_start = None;
             loop {
                 let Some(c) = self.xs.get(self.at).copied() else {
@@ -6219,26 +7224,43 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                     continue;
                 }
                 let current = if c == '\\' {
+                    let escaped = self.xs.get(self.at).copied();
                     match self.escape()? {
                         Escape::Literal(c) => Some(c),
                         _ if range_start.is_some() => {
-                            return self
-                                .err(true, "Class range endpoints must be literal characters.");
+                            return self.err(
+                                true,
+                                format!(
+                                    r"Escape \{} is outside the supported class range endpoints.",
+                                    escaped.unwrap_or_default()
+                                ),
+                            );
                         }
                         Escape::Class => None,
                         Escape::Anchor => {
                             return self.err(
                                 true,
-                                "Boundary escapes in character classes are outside the supported regex subset.",
+                                format!(r"Boundary escape \{} in a character class is outside the supported regex subset.", escaped.unwrap_or_default()),
                             );
                         }
                     }
                 } else {
-                    Some(c)
+                    Some(c.into())
                 };
+                if let Some(cp) = current {
+                    self.literal(cp, ignore_case);
+                }
                 if let Some(first) = range_start.take() {
-                    if current.is_some_and(|last| first > last) {
-                        return self.err(false, "Reversed regex range.");
+                    if let Some(last) = current {
+                        if first.max(last) > u32::from(u16::MAX) {
+                            return self.err(
+                                true,
+                                "Regex class ranges with endpoints above U+FFFF are outside the supported subset. List each intended character as a separate alternative.",
+                            );
+                        }
+                        if first > last {
+                            return self.err(false, "Reversed regex range.");
+                        }
                     }
                     prev = None;
                 } else {
@@ -6246,7 +7268,11 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 }
             }
         }
-        fn group(&mut self, inside: bool) -> std::result::Result<Facts, (bool, String)> {
+        fn group(
+            &mut self,
+            inside: bool,
+            mut ignore_case: bool,
+        ) -> std::result::Result<Facts, (bool, String)> {
             self.depth += 1;
             if self.depth > 32 {
                 return self.err(true, "Regex nesting exceeds the profile budget.");
@@ -6271,6 +7297,8 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 match ch {
                     '(' => {
                         let mut capture = None;
+                        let mut child_ignore_case = ignore_case;
+                        let numbered = self.xs.get(self.at) != Some(&'?');
                         if self.xs.get(self.at) == Some(&'?') {
                             self.at += 1;
                             match self.xs.get(self.at) {
@@ -6278,11 +7306,31 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                                 Some('<') => {
                                     self.at += 1;
                                     let start = self.at;
-                                    while self.xs.get(self.at).is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') { self.at += 1; }
-                                    if self.at == start || self.xs.get(self.at) != Some(&'>') { return self.err(true, "Unsupported named group or lookbehind."); }
-                                    if !self.xs[start].is_ascii_alphabetic() && self.xs[start] != '_' { return self.err(true, "Capture names must start with a letter or underscore in this profile."); }
+                                    if matches!(self.xs.get(self.at), Some('=' | '!')) {
+                                        return self.err(true, "Regex lookbehind is outside the supported regex subset.");
+                                    }
+                                    let Some(&first) = self.xs.get(start).filter(|&&ch| ch != '>') else {
+                                        return self.err(false, "Invalid regex capture name.");
+                                    };
+                                    if !(first.is_alphanumeric() || "_@#".contains(first)) {
+                                        return self.err(true, "Start the regex capture name with a letter, digit, _, @, or #.");
+                                    }
+                                    self.at += 1;
+                                    // Use Rust's Unicode alphanumerics so names work across scripts.
+                                    while self.xs.get(self.at).is_some_and(|&ch| {
+                                        ch.is_alphanumeric() || "_.-[]".contains(ch)
+                                    }) {
+                                        self.at += 1;
+                                    }
+                                    match self.xs.get(self.at) {
+                                        Some('>') if self.at > start + 1 || !matches!(first, '@' | '#') => {}
+                                        Some('>' | '@' | '#') | None => return self.err(false, "Invalid regex capture name."),
+                                        Some(_) => return self.err(true, "The regex capture name contains a character outside the supported subset."),
+                                    }
                                     let name = self.xs[start..self.at].iter().collect::<String>();
-                                    if !self.names.insert(name.clone()) { return self.err(false, "Duplicate capture name."); }
+                                    if !self.names.insert(name.clone()) {
+                                        self.repeated_names.insert(name.clone());
+                                    }
                                     capture = Some(name);
                                     self.at += 1;
                                 }
@@ -6297,32 +7345,41 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                                         }
                                         if !"ims".contains(flag) { break; }
                                         if !flags.insert(flag) { return self.err(false, "Duplicate inline flag."); }
-                                        if minus { disabled = true; }
-                                        else if flag == 'i' { self.case_insensitive = true; }
+                                        disabled |= minus;
+                                        if flag == 'i' { child_ignore_case = !minus; }
                                         self.at += 1;
                                     }
                                     if flags.is_empty() || minus && !disabled { return self.err(false, "Inline flags require a modifier after a separator."); }
-                                    if self.xs.get(self.at) == Some(&')') { self.at += 1; continue; }
+                                    if self.xs.get(self.at) == Some(&')') {
+                                        ignore_case = child_ignore_case;
+                                        self.at += 1;
+                                        continue;
+                                    }
                                     if self.xs.get(self.at) != Some(&':') { return self.err(true, "Unqualified inline modifier."); }
                                     self.at += 1;
                                 }
                                 _ => return self.err(true, "Lookarounds and engine-specific groups are outside the supported regex subset."),
                             }
                         }
-                        atom = self.group(true)?;
+                        if numbered || capture.is_some() {
+                            self.capture_count += 1;
+                        }
+                        atom = self.group(true, child_ignore_case)?;
                         if !atom.nullable
                             && let Some(name) = capture
                         {
                             atom.guaranteed.insert(name);
                         }
                     }
-                    '[' => self.class()?,
-                    '\\' => {
-                        if matches!(self.escape()?, Escape::Anchor) {
+                    '[' => self.class(ignore_case)?,
+                    '\\' => match self.escape()? {
+                        Escape::Anchor => {
                             repeatable = false;
                             atom.nullable = true;
                         }
-                    }
+                        Escape::Class => {}
+                        Escape::Literal(value) => self.literal(value, ignore_case),
+                    },
                     '^' | '$' => {
                         repeatable = false;
                         atom.nullable = true;
@@ -6335,7 +7392,7 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                     '*' | '+' | '?' | '{' | '}' => {
                         return self.err(false, "Regex quantifier has no atom or is malformed.");
                     }
-                    _ => {}
+                    _ => self.literal(ch.into(), ignore_case),
                 }
                 if let Some(next) = self.xs.get(self.at).copied()
                     && "*+?{".contains(next)
@@ -6417,19 +7474,23 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
         at: 0,
         depth: 0,
         names: BTreeSet::new(),
-        case_insensitive: false,
+        repeated_names: BTreeSet::new(),
+        capture_count: 0,
+        cased_literal: None,
         repetition_limit_exceeded: false,
     };
-    let facts = rx.group(false)?;
-    let guaranteed = if rx.repetition_limit_exceeded {
-        BTreeSet::new()
-    } else {
-        facts.guaranteed
-    };
+    let mut guaranteed = rx.group(false, ignore_case)?.guaranteed;
+    if rx.repetition_limit_exceeded {
+        guaranteed.clear();
+    } else if !rx.repeated_names.is_empty() {
+        // Match paths alone cannot establish how an engine resolves repeated names.
+        guaranteed.retain(|name| !rx.repeated_names.contains(name));
+    }
     Ok(RegexAnalysis {
         captures: rx.names,
+        capture_count: rx.capture_count,
         guaranteed,
-        case_insensitive: rx.case_insensitive,
+        cased_literal: rx.cased_literal,
         repetition_limit_exceeded: rx.repetition_limit_exceeded,
     })
 }

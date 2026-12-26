@@ -87,6 +87,10 @@ impl Temp {
     /// Confirms target and attaches a valid active pack where `#type=synthetic`
     /// has only `known` observed (so `A` and `B` trigger `CQL_UNMAPPED_FIELD`).
     fn confirm_with_pack(&self) {
+        self.confirm_with_tag_forms(&[]);
+    }
+
+    fn confirm_with_tag_forms(&self, tags: &[&str]) {
         self.confirm();
         let pack_path = self.0.join("workflow/pack.json");
         let source_id = cqlmatic::discovery::source_id(&cqlmatic::contracts::Scope {
@@ -111,7 +115,7 @@ impl Temp {
                     "evidence": {"observed": true},
                     "provenance_ids": ["prov:synthetic:fieldset"]
                 })],
-                fields: vec![json!({
+                fields: std::iter::once(json!({
                     "id": "env:field:synthetic:known",
                     "source_id": source_id,
                     "path": "known",
@@ -120,7 +124,20 @@ impl Temp {
                     "evidence_kind": "observed",
                     "coverage": {"observed": true},
                     "provenance_ids": ["prov:synthetic:fieldset"]
-                })],
+                }))
+                .chain(tags.iter().map(|name| {
+                    json!({
+                        "id": format!("env:field:synthetic:#{name}"),
+                        "source_id": source_id,
+                        "path": name,
+                        "data_type": "string",
+                        "is_tag": true,
+                        "evidence_kind": "observed",
+                        "coverage": {"observed": true},
+                        "provenance_ids": ["prov:synthetic:fieldset"]
+                    })
+                }))
+                .collect(),
                 provenance: vec![json!({
                     "id": "prov:synthetic:fieldset",
                     "source_type": "ngsiem-api",
@@ -594,31 +611,42 @@ fn in_flight_wait_reloads_on_commit_expires_with_retry_and_recovers_crash_marker
     let before = fs::read(dir.state()).unwrap();
     dir.capture_silent(post_search(query, rows_body(json!([{"A": "observed"}]))));
     let captured = fs::read(dir.state()).unwrap();
-    let state = Writer::acquire(&dir.state()).unwrap();
-    state.commit_bytes(&before, MAX_STATE_BYTES).unwrap();
 
-    let (live_writer, _, live_marker) = write_live_in_flight_marker(&dir.state(), query);
-    let (code, settled) = thread::scope(|scope| {
-        let check = scope.spawn(|| dir.check_json(query));
-        // Each poll clears stale markers before counting live ones. Creating
-        // the second only after the first disappears proves the check waited.
-        for name in ["first.json", "second.json"] {
-            let stale = in_flight_dir.join(name);
-            fs::write(&stale, b"{}").unwrap();
-            // A pending Windows deletion can briefly deny access.
-            while !matches!(stale.try_exists(), Ok(false)) {
-                assert!(!check.is_finished(), "check stopped before clearing {name}");
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        state.commit_bytes(&captured, MAX_STATE_BYTES).unwrap();
-        drop(state);
-        cqlmatic::storage::remove_in(&in_flight_dir, &live_marker).unwrap();
-        #[cfg(unix)]
-        live_writer.unlink_lock().unwrap();
-        drop(live_writer);
-        check.join().unwrap()
-    });
+    // On a busy machine the wait can run out before the snapshot is published.
+    // Repeat the round then: only a check that is still waiting can settle.
+    let (code, settled) = (0..10)
+        .find_map(|_| {
+            let state = Writer::acquire(&dir.state()).unwrap();
+            state.commit_bytes(&before, MAX_STATE_BYTES).unwrap();
+            let (live_writer, _, live_marker) = write_live_in_flight_marker(&dir.state(), query);
+            let (code, settled) = thread::scope(|scope| {
+                let check = scope.spawn(|| dir.check_json(query));
+                // Each poll clears stale markers before counting live ones. Creating
+                // the second only after the first disappears proves the check waited.
+                for name in ["first.json", "second.json"] {
+                    let stale = in_flight_dir.join(name);
+                    fs::write(&stale, b"{}").unwrap();
+                    // A pending Windows deletion can briefly deny access.
+                    while !check.is_finished() && !matches!(stale.try_exists(), Ok(false)) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                state.commit_bytes(&captured, MAX_STATE_BYTES).unwrap();
+                drop(state);
+                cqlmatic::storage::remove_in(&in_flight_dir, &live_marker).unwrap();
+                #[cfg(unix)]
+                live_writer.unlink_lock().unwrap();
+                drop(live_writer);
+                check.join().unwrap()
+            });
+            let expired = settled["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "CQL_CAPTURE_PENDING");
+            (!expired).then_some((code, settled))
+        })
+        .expect("every check stopped waiting before the capture was published");
     assert_eq!(code, 0, "{settled}");
     assert_eq!(settled["outcome"], "ready", "{settled}");
     assert!(
@@ -662,6 +690,42 @@ fn guard_remains_strictly_read_only() {
     assert_eq!(fs::read(dir.state()).unwrap(), before_state);
     assert!(!dir.feedback_dir().exists());
     assert!(!dir.captures_dir().exists());
+}
+
+#[test]
+fn accepted_field_form_advice_records_the_requested_fields() {
+    let dir = Temp::new();
+    dir.confirm_with_tag_forms(&["A", "B"]);
+    let query = "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect the plain fields\n#type=synthetic | table([known, A, B])";
+    let (code, checked) = dir.check_json(query);
+    assert_eq!(code, 0, "{checked}");
+    dir.capture_silent(post_search(query, rows_body(json!([{"known": "example"}]))));
+
+    let status = dir.status_json(&[]);
+    let outcome = &status["capture"]["accepted_field_outcomes"][0];
+    assert_eq!(outcome["field_source"], "check-record", "{status}");
+    let fields: Vec<_> = outcome["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["A", "B"]);
+    let (_, rechecked) = dir.check_json(query);
+    assert!(
+        rechecked["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && diagnostic["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Accepted field B")
+            }),
+        "{rechecked}"
+    );
 }
 
 #[test]

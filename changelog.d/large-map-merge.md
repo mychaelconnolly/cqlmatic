@@ -1,0 +1,1 @@
+- Adding results to a large map is fast again. On a map with 60,000 fields, the last answer of a discovery run took about 30 seconds and `import-pack` with `mode` `update` took longer, because each field searched the whole map again. Both now take a few seconds.

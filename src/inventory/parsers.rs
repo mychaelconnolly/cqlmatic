@@ -1176,23 +1176,7 @@ fn split_top_level(input: &str, delimiter: u8) -> Result<Vec<&str>, ()> {
         if b == b'/' && !prev_can_end_value {
             word_start = None;
             i += 1;
-            let mut escaped = false;
-            let mut closed = false;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\n' || c == b'\r' {
-                    return Err(());
-                }
-                i += 1;
-                if c == b'/' && !escaped {
-                    closed = true;
-                    break;
-                }
-                escaped = c == b'\\' && !escaped;
-            }
-            if !closed {
-                return Err(());
-            }
+            i += crate::language::parser::regex_delimiter(&input[i..]).map_err(|_| ())? + 1;
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }

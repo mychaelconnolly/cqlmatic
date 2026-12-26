@@ -624,6 +624,14 @@ impl Function {
                     | "time:year"
             )
     }
+
+    pub fn field_pattern_argument(&self, name: &str) -> bool {
+        matches!(
+            (self.name, name),
+            ("select" | "table" | "selectLast", "fields")
+                | ("selectFromMax" | "selectFromMin", "include")
+        )
+    }
     pub fn default_read_fields(&self, args: &BTreeMap<String, &Value>) -> &'static [&'static str] {
         if self.name == "parseTimestamp" {
             return if args.contains_key("timezone") || args.contains_key("timezoneField") {
@@ -1130,15 +1138,9 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
             if let Some(pattern) = args.get("regex").and_then(|v| v.text())
                 && let Ok(info) = crate::language::validate::regex_analysis(pattern)
             {
-                if args.get("repeat").and_then(|v| v.boolean()) == Some(true) {
-                    writes
-                        .fields
-                        .extend(info.captures.into_iter().map(|field| format!("{field}[]")));
-                } else {
-                    writes.fields.extend(info.captures);
-                    if spec.resolved_effect(args) == Effect::Filter {
-                        writes.required.extend(info.guaranteed);
-                    }
+                writes.fields.extend(info.captures);
+                if spec.resolved_effect(args) == Effect::Filter {
+                    writes.required.extend(info.guaranteed);
                 }
             }
         }
@@ -1402,7 +1404,13 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
             Step::Case(branches) => branches.iter().for_each(|p| projection_names(p, names)),
             Step::Match { field, arms } => {
                 names.insert(field.clone());
-                for (_, p) in arms {
+                for (pattern, p) in arms {
+                    if let crate::language::ast::Pattern::Predicate {
+                        call: predicate, ..
+                    } = pattern
+                    {
+                        call(predicate, names);
+                    }
                     projection_names(p, names);
                 }
             }
@@ -1518,6 +1526,15 @@ pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
 pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     let resolved = resolve(call)?;
     let args = &resolved.arguments;
+    if matches!(
+        resolved.function.name,
+        "selectLast" | "selectFromMax" | "selectFromMin"
+    ) && args.iter().any(|(name, value)| {
+        resolved.function.field_pattern_argument(name)
+            && fields(value).iter().any(|field| field.contains(['*', '?']))
+    }) {
+        return None;
+    }
     let argument_fields = |name: &str| args.get(name).map(|v| fields(v)).unwrap_or_default();
     let mut outputs = BTreeSet::new();
     let mut retains = false;
@@ -2210,11 +2227,11 @@ pub fn search(term: &str, limit: usize, full: bool) -> Vec<serde_json::Value> {
     }).collect()
 }
 
-pub fn standard(name: &str, term: &str, limit: usize) -> Vec<serde_json::Value> {
+pub fn standard(name: &str, term: &str, limit: usize) -> (Vec<serde_json::Value>, usize) {
     let data = match name {
         "cps" => include_str!("../data/corpus/standards/cps.jsonl"),
         "ecs" => include_str!("../data/corpus/standards/ecs.jsonl"),
-        _ => return vec![],
+        _ => return (vec![], 0),
     };
     let needle = term.to_lowercase();
     let mut out = Vec::new();
@@ -2234,14 +2251,15 @@ pub fn standard(name: &str, term: &str, limit: usize) -> Vec<serde_json::Value> 
                     .is_some_and(|s| s.to_lowercase().contains(&needle))
             }) {
                 out.push(serde_json::json!({"standard":"ecs","version":record["version"],"path":field,"field_set":record["field_set"],"provenance_ids":record["provenance_ids"],"evidence":"documented standard; not deployment observation"}));
-                if out.len() >= limit {
-                    return out;
-                }
             }
         }
-        if out.len() >= limit {
-            break;
-        }
     }
-    out
+    out.sort_by_key(|record| {
+        !record["path"]
+            .as_str()
+            .is_some_and(|path| path.eq_ignore_ascii_case(term))
+    });
+    let total = out.len();
+    out.truncate(limit);
+    (out, total)
 }
