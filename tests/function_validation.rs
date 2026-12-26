@@ -1991,16 +1991,40 @@ fn sort_options_follow_sort_keys() {
         ("sort", "[host,user,zone]"),
         ("table", "[shown], sortby=[host,user,zone]"),
     ] {
-        for option in ["order=[asc,desc]", "type=[hex,string]", "order=[]", "order=desc,reverse=false"] {
-            invalid(&format!("{function}({keys}, {option}, limit=20)"), "CQL_ARGUMENT_VALUE");
+        for option in [
+            "order=[asc,desc]",
+            "type=[hex,string]",
+            "order=[]",
+            "order=desc,reverse=false",
+        ] {
+            invalid(
+                &format!("{function}({keys}, {option}, limit=20)"),
+                "CQL_ARGUMENT_VALUE",
+            );
         }
-        for option in ["order=ASC", "order=[asc]", "order=[asc,desc,asc]", "type=[string]", "type=[hex,string,number]", "reverse=true"] {
+        for option in [
+            "order=ASC",
+            "order=[asc]",
+            "order=[asc,desc,asc]",
+            "type=[string]",
+            "type=[hex,string,number]",
+            "reverse=true",
+        ] {
             ready(&format!("{function}({keys}, {option}, limit=20)"));
         }
     }
-    invalid("table([host,user], sortby=user, type=[number,string], limit=20)", "CQL_ARGUMENT_VALUE");
-    invalid("table([host,user], order=[asc,desc], limit=20)", "CQL_ARGUMENT_VALUE");
-    invalid("sort([host,user], order=[asc,desc,asc], limit=20)", "CQL_ARGUMENT_VALUE");
+    invalid(
+        "table([host,user], sortby=user, type=[number,string], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
+    invalid(
+        "table([host,user], order=[asc,desc], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
+    invalid(
+        "sort([host,user], order=[asc,desc,asc], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
     ready("table([host,user], sortby=user, order=[asc], limit=20)");
     ready("sort(?keys, order=[asc,desc], limit=20)");
 }

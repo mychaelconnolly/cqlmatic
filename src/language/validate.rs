@@ -1903,6 +1903,9 @@ impl Checker<'_> {
         if spec.name == "cidr" {
             self.cidr_values(c, &args);
         }
+        if matches!(spec.name, "sort" | "table") {
+            self.sort_options(c, spec.name, &args, &known_args);
+        }
         if matches!(
             spec.name,
             "eventSize" | "eventFieldCount" | "eventInternals"
@@ -3208,6 +3211,48 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
+        }
+    }
+
+    fn sort_options(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+        known: &BTreeMap<String, &Value>,
+    ) {
+        if known.contains_key("order") && known.contains_key("reverse") {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Use either order or reverse.",
+                Some(call),
+                false,
+            );
+        }
+        let key = if function == "sort" {
+            "field"
+        } else {
+            "sortby"
+        };
+        let count = match args.get(key) {
+            None => 1,
+            Some(value) => match catalog::static_field_list(value) {
+                Some(fields) => fields.len(),
+                None => return,
+            },
+        };
+        for option in ["order", "type"] {
+            if let Some(Value::Array(values)) = known.get(option)
+                && values.len() != 1
+                && values.len() != count
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    format!("{option} needs one value or one per sort key ({count})."),
+                    Some(call),
+                    false,
+                );
+            }
         }
     }
 
