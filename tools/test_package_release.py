@@ -417,6 +417,32 @@ class ReleaseNameTests(unittest.TestCase):
                 self.assertEqual(self.findings(self.guide(line)), [])
         self.assertEqual(self.findings(self.guide("## 0.0.1\n\n- Run `npx cqlmatic@0.0.1 setup`.", "CHANGELOG.md")), [])
 
+    def test_earlier_release_renamed_to_this_one_is_reported(self):
+        for line in ("CQLmatic {} or earlier stopped it because a source had more than 4,000 field names.",
+                     "An inventory from release `{}` or older does not hold the time.",
+                     "Executables of {} and earlier refuse a path that passes through a link.",
+                     "Releases up to {} reject an inventory that holds a known quiet source.",
+                     "Up to release **{}**, a run ended there.",
+                     "`plan-v6` for `0.0.1` through `{}`, and `plan-v7` for later releases."):
+            files = self.guide(line.format(RELEASE.VERSION))
+            files["CHANGELOG.md"] = f"# Changelog\n\n## {RELEASE.VERSION}\n\n- New.\n\n## 0.0.9\n\n- Old.\n".encode()
+            files["changelog.d/released.sha256"] = b"0  CHANGELOG.md\n"
+            with self.subTest(line=line):
+                found = self.findings(files)
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*" + RELEASE.VERSION + ".*expected .*0\\.0\\.9")
+                self.assertEqual(self.findings({**files, **self.guide(line.format("0.0.9"))}), [])
+                # Between releases the version still names the last release, so the sentence is right.
+                files["changelog.d/example.md"] = b"- A change since the last release.\n"
+                self.assertEqual(self.findings(files), [])
+
+    def test_range_that_includes_this_release_is_accepted(self):
+        for line in ("`plan-v6` for `0.0.1` through `{}`), and its target must match.",
+                     "Since {}, later releases read it.",
+                     "Releases before {} refuse the file."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION))), [])
+
 
 if __name__ == "__main__":
     unittest.main()
