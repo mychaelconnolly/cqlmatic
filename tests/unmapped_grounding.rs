@@ -122,6 +122,61 @@ fn warnings<'a>(result: &'a Analysis, code: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[test]
+fn a_grounding_warning_at_one_stage_has_a_position() {
+    let pack = pack();
+    for (query, code, line, text) in [
+        (
+            "#repo=alpha_repo\n| dest.made_up=x",
+            "CQL_UNMAPPED_FIELD",
+            2,
+            "dest.made_up=x",
+        ),
+        (
+            "// source selection\n#repo=unknown_repo\n| count()",
+            "CQL_UNMAPPED_SOURCE",
+            2,
+            "#repo=unknown_repo",
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let diagnostic = result.diagnostics.iter().find(|d| d.code == code).unwrap();
+        let span = diagnostic
+            .span
+            .as_ref()
+            .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+        assert_eq!((span.line, &query[span.start..span.end]), (line, text));
+    }
+}
+
+#[test]
+fn a_grounding_warning_across_stages_has_no_single_position() {
+    let result = check(
+        "#repo=alpha_repo | made.up=a | made.up=b",
+        Some(&pack()),
+        false,
+    );
+    let warnings: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_UNMAPPED_FIELD")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{result:?}");
+    assert!(warnings[0].span.is_none(), "{warnings:?}");
+}
+
+#[test]
+fn match_guard_reads_require_field_grounding() {
+    let query = "#repo=alpha_repo | made.up match { in(values=[a]) => y:=1; * => y:=2 }";
+    let mapped = pack();
+    let ordinary = check(query, Some(&mapped), false);
+    assert_eq!(ordinary.outcome, Outcome::NeedsFix, "{ordinary:?}");
+    assert!(one_warning(&ordinary, "CQL_UNMAPPED_FIELD").contains("made.up"));
+    let strict = check(query, Some(&mapped), true);
+    assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+    assert_eq!(strict.grounding.missing, ["alpha_repo:*:made.up"]);
+}
+
 fn assert_no_warning(query: &str, pack: &Pack) {
     let result = check(query, Some(pack), false);
     assert_eq!(
@@ -419,6 +474,16 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
             assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
             let message = one_warning(&result, "CQL_DROPPED_FIELD");
             assert!(message.starts_with("'src.ip' "), "{message}");
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "CQL_DROPPED_FIELD")
+                .unwrap();
+            let span = diagnostic
+                .span
+                .as_ref()
+                .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+            assert_eq!(&query[span.start..span.end], "src.ip=*");
             assert_eq!(result.exit_code(true), 1, "{query}");
         }
     }
@@ -433,6 +498,9 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         "#repo=alpha_repo | drop(src.ip) | x := src.ip",
         r#"#repo=alpha_repo | drop(src.ip) | "login" | src.ip=*"#,
         "#repo=alpha_repo | drop(src.ip) | /login/ | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | text:contains(string=user.name, substring="a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | test(user.name != "a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | !test(user.name == "a") | src.ip=*"#,
         // A removal after a parser counts even when an earlier step removed the same name.
         "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | parseJson(field=user.name) | drop(src.ip) | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | rename(field=src.ip, as=new_ip) | src.ip=*",
@@ -581,20 +649,34 @@ fn a_literal_selector_is_checked_when_the_other_selector_is_not_literal() {
 
 #[test]
 fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
-    for (query, field) in [
-        ("#repo=alpha_repo | Vendor=* | count()", "Vendor"),
-        ("#repo=alpha_repo | #src.ip=* | count()", "#src.ip"),
+    for (query, field, other_form) in [
+        (
+            "#repo=alpha_repo | Vendor=* | count()",
+            "Vendor",
+            Some("#Vendor"),
+        ),
+        (
+            "#repo=alpha_repo | #src.ip=* | count()",
+            "#src.ip",
+            Some("src.ip"),
+        ),
         (
             "#repo=alpha_repo | src.ip.octet=* | count()",
             "src.ip.octet",
+            None,
         ),
         // The map lists event.category[0]; this reads element 0 of an `event` array.
         (
             "#repo=alpha_repo | event[0].category=* | count()",
             "event[0].category",
+            None,
         ),
         // Only a documented object or array parent covers an unlisted member.
-        ("#repo=alpha_repo | seen.inner=* | count()", "seen.inner"),
+        (
+            "#repo=alpha_repo | seen.inner=* | count()",
+            "seen.inner",
+            None,
+        ),
     ] {
         let mut fields = fields();
         fields.push(json!({
@@ -610,6 +692,12 @@ fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
         let pack = pack_from(sources(), fields, "synthetic-view");
         let message = one_warning(&check(query, Some(&pack), false), "CQL_UNMAPPED_FIELD");
         assert!(message.starts_with(&format!("{field} ")), "{message}");
+        if let Some(other_form) = other_form {
+            assert!(
+                message.contains(&format!("form `{other_form}`")),
+                "{message}"
+            );
+        }
     }
     let mut fields = fields();
     fields.push(json!({
@@ -655,7 +743,9 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         "datasets": ["audit", "auth"],
         "record_kinds": [{"field": "#event.kind", "values": ["login", "logout"], "truncated": false}]
     });
-    let pack = pack_from(sources, fields(), "synthetic-view");
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.kind", true));
+    let pack = pack_from(sources, fields, "synthetic-view");
     for query in [
         "#repo=alpha_repo | #event.dataset=auth | count()",
         "#repo=alpha_repo | #event.kind=login | count()",

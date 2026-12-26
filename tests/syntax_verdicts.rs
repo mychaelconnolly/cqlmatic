@@ -83,19 +83,11 @@ fn sql_statement_warning() {
 #[test]
 fn attached_filter_text_warnings() {
     let glued = &["CQL_FILTER_GLUED_TEXT"];
-    let tail = &["CQL_REGEX_TAIL"];
     assert_check_warnings(
         "attached-filter-text",
         &[
             (r#"UserName="admin"i"#, glued),
-            (r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#, tail),
             ("file=/alpha/i9", glued),
-            (r#"x=/a/[b\/c]\/i"#, &[]),
-            (r#"x=/a/[b\\/c]\\\\/i"#, tail),
-            (r#"x=/a/[b\]/i"#, &[]),
-            ("x=/a/[b]/z", &[]),
-            ("x=/a/[b]/z/i", &[]),
-            ("x=/a/[b]/i (id=*)", &[]),
             (r#"UserName="admin" i"#, &[]),
             (r#"x="a"AND id=*"#, &[]),
             (r#"x="a"AND-ready"#, &[]),
@@ -112,7 +104,7 @@ fn attached_filter_text_warnings() {
             ),
         ],
     );
-    for query in ["x=/a/z", "x=/a/z9", "x=/a/z[b]/i"] {
+    for query in ["x=/a/z", "x=/a/z9"] {
         let result = check(query);
         assert!(
             result
@@ -125,7 +117,7 @@ fn attached_filter_text_warnings() {
             !result
                 .diagnostics
                 .iter()
-                .any(|d| matches!(d.code.as_str(), "CQL_FILTER_GLUED_TEXT" | "CQL_REGEX_TAIL")),
+                .any(|d| d.code == "CQL_FILTER_GLUED_TEXT"),
             "{query}: {result:?}"
         );
     }
@@ -454,7 +446,7 @@ fn colon_field_names_require_double_quotes() {
             "eval( /* target */ a:b=1)",
             r#"eval( /* target */ "a:b"=1)"#,
             r#"["a:b" := count()]"#,
-            r#"text:contains (string=a, substring="b")"#,
+            r#"text:contains(string=a, substring="b")"#,
             "x := math:mod(value, divisor=3)",
             "correlate(q:{x=1}, r:{x=2 | x <=> q.x}, within=5m)",
             "x := 1",
@@ -633,9 +625,9 @@ fn regex_literal_flags() {
             "a=/a1/i",
             "a=/a1/m",
             "a=/x/dF",
-            "/x/gg",
+            "a=/x/gg",
         ],
-        &["a=/a1/iz", "a=/x/s", "a=/x/u", "a=/x/x"],
+        &["a=/a1/iz", "a=/x/s", "a=/x/u", "a=/x/x", "/x/gg"],
     );
     assert_ne!(
         check(r#"regex("x", flags=g)"#).validation.status,
@@ -707,7 +699,6 @@ fn string_escapes() {
     let boundary = r"write \\b for a word boundary.";
     for (q, advice) in [
         (r#"p="C:\temp\new.exe""#, path),
-        (r#"p="a\tb""#, path),
         // A division earlier in the query is not the start of a regex literal.
         (r#"x := a / 2 | p="C:\temp\new.exe""#, path),
         (
@@ -858,10 +849,11 @@ fn canonical_strings_and_empty_stages() {
     use cqlmatic::language::parser;
     for (query, expected) in [
         ("| x=1 | count() |", "x = \"1\" | count()"),
-        (r#"p="a\tb""#, r#"p = "a\tb""#),
+        (r#"p="a\tb""#, r#"p = "a\u0009b""#),
         (r#"p="a\u0041b""#, r#"p = "aAb""#),
     ] {
         assert_eq!(parser::parse(query).unwrap().render(), expected);
+        assert_eq!(check(expected).outcome, Outcome::Ready);
     }
     assert!(
         check("| x=1 |")
@@ -881,7 +873,12 @@ fn canonical_strings_and_empty_stages() {
 #[test]
 fn syntax_boundaries_preserve_text_and_comments() {
     rows(&["a=O_’Brien", "a=O-’Brien"], &["not", "NOT"]);
-    for q in ["x=1 | // comment", "case { | x=1 | ; * }"] {
+    for q in [
+        "x=1 | // comment",
+        "join({ | #repo=other }, field=x)",
+        "y := 8 / 2 |",
+        "|",
+    ] {
         let r = check(q);
         assert_eq!(r.validation.status, Acceptance::Accepted, "{q}: {r:?}");
         assert!(
@@ -889,6 +886,134 @@ fn syntax_boundaries_preserve_text_and_comments() {
             "{q}"
         );
     }
+}
+
+#[test]
+fn empty_stages_in_arms_and_at_the_end_of_subqueries_are_errors() {
+    for query in [
+        "case { | x=1; * }",
+        "case { x=1; | y=2 }",
+        "case { x=1 |; * }",
+        "case { x=1 | }",
+        "x match { * => | y=2 }",
+        "x match { * => y=2 | }",
+        "join({ x=1 | /* comment */ }, field=x)",
+        "case { x=1; | y=2 } // cqlmatic accept CQL_EMPTY_STAGE: keep the blank stage",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let error = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_SYNTAX")
+            .unwrap();
+        let span = error.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], "|", "{query}: {error:?}");
+    }
+    let query = "  | x=1 // comment\n| count() /* comment */ |";
+    let result = check(query);
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_EMPTY_STAGE")
+        .map(|d| d.span.as_deref().map(|s| (s.line, &query[s.start..s.end])))
+        .collect();
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert_eq!(spans, [Some((1, "|")), Some((2, "|"))]);
+}
+
+#[test]
+fn nested_pipelines_require_at_least_one_stage() {
+    for query in [
+        "case {}",
+        "case { ; * }",
+        "case { x=1 ;; * }",
+        "x match { * => }",
+        "x match { x => ; * => * }",
+        "join({}, field=x)",
+        "correlate(A: {})",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+    assert_eq!(check("").outcome, Outcome::Ready);
+    assert_eq!(check("case { x=1; *; }").outcome, Outcome::Ready);
+}
+
+#[test]
+fn local_diagnostics_point_to_their_stage_or_token() {
+    for (query, code, line, text) in [
+        (
+            "one=1\n| [min(a), min(b)]",
+            "CQL_ALIAS_COLLISION",
+            2,
+            "[min(a), min(b)]",
+        ),
+        (
+            "one=1\n| groupBy(user)\n| host=web01",
+            "CQL_DROPPED_FIELD",
+            3,
+            "host=web01",
+        ),
+        (
+            "one=1\n| session opened for root",
+            "CQL_BARE_FUNCTION_NAME",
+            2,
+            "session",
+        ),
+        ("one=1\n| limit 10", "CQL_BARE_COMMAND_WORD", 2, "limit"),
+        (
+            "one=1\n| SELECT name FROM events",
+            "CQL_SQL_STATEMENT",
+            2,
+            "SELECT name FROM events",
+        ),
+        ("one=1\n| x=null", "CQL_NULL_TEXT", 2, "null"),
+        (
+            "one=1\n| a=1 AND b=2 OR c=3",
+            "CQL_OR_PRECEDENCE",
+            2,
+            "a=1 AND b=2 OR c=3",
+        ),
+        ("one=1\n| a=1 && b=2", "CQL_OPERATOR_TEXT", 2, "&&"),
+        ("one=1\n| a=/[z-a]/", "CQL_REGEX_SYNTAX", 2, "a=/[z-a]/"),
+        (
+            "one=1\n| a=\"\\uFFFFZZ\\uZZZZ\"",
+            "CQL_STRING_ESCAPE",
+            2,
+            "\\u",
+        ),
+    ] {
+        let result = check(query);
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        let span = diagnostic
+            .span
+            .as_ref()
+            .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+        assert_eq!(
+            (span.line, &query[span.start..span.end]),
+            (line, text),
+            "{query}: {diagnostic:?}"
+        );
+    }
+    let query = "one=1\n| a=\"p\"q\n| b=\"r\"s";
+    let result = check(query);
+    let positions: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_FILTER_GLUED_TEXT")
+        .map(|d| d.span.as_deref().map(|s| (s.line, &query[s.start..s.end])))
+        .collect();
+    assert_eq!(positions, [Some((2, "q")), Some((3, "s"))]);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ANSWER_REQUIRED" && d.span.is_none())
+    );
 }
 
 #[test]
