@@ -1048,6 +1048,7 @@ const MEASURE_REMAINING: &str = "For native discovery, prepare-native-residual b
 pub(super) fn global_measurement_step(
     sources: &[SourceStatus],
     open_measurements: usize,
+    values: bool,
 ) -> String {
     let totals = expected_residual_totals(sources, true);
     let u = totals.counts.unmeasured;
@@ -1094,7 +1095,7 @@ pub(super) fn global_measurement_step(
             .filter(|s| s.expected && s.measurements != Progress::Done)
             .map(|s| pending_values(&s.fields).len())
             .collect();
-        if !open.is_empty() && open.iter().all(|&names| names > 0) {
+        if values && !open.is_empty() && open.iter().all(|&names| names > 0) {
             let count: usize = open.iter().sum();
             return format!(
                 "An earlier run asked for values of {count} {} and got none. Submit prepare-discovery with their names in value_fields and a window with events, then relay with next-probe. The next_actions of each source name them.",
@@ -1163,7 +1164,7 @@ fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Opti
             || totals.unproven_fields > 0
             || totals.partial_sources > 0)
     {
-        Some(global_measurement_step(sources, open_measurements))
+        Some(global_measurement_step(sources, open_measurements, true))
     } else if mode == DiscoveryMode::Quick || open_measurements == 0 {
         residual_coverage_note(sources)
     } else {

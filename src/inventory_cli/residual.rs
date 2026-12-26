@@ -273,7 +273,8 @@ pub(super) fn prepare(
             .any(|field| field.needs_measurement_proof);
     let pending = !names.is_empty() && !enough || source.measurements != Progress::Done || partial;
     let values = inventory::pending_values(&source.fields);
-    let values_step = (!values.is_empty()).then(|| inventory::pending_values_step(&values));
+    let values_step = (state.measures_values() && !values.is_empty())
+        .then(|| inventory::pending_values_step(&values));
     let detail = json!({
         "pending":pending,"blocked_total":blockers.len(),
         "blocked_fields":blockers.iter().take(100).map(|(field, reason)| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
