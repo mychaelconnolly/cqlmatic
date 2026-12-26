@@ -417,6 +417,20 @@ fn a_search_with_rows_adds_its_source_and_status_names_both_ways_on() {
 }
 
 #[test]
+fn a_source_that_the_inventory_lists_is_not_called_a_misspelling() {
+    let map = Map::finished(quick("sources-and-fields"));
+    map.census((&day(1), &day(2)), &[("alpha", 100), ("beta", 5)]);
+    let query = "#repo=synthetic_repo #type=beta | select([user])";
+    map.capture(query, json!([{"user":"example"}]));
+    let work = map.saved()["pending_inventory"][0].clone();
+    assert_eq!(work["source"]["type"], "beta", "{work}");
+    assert_eq!(work["new_source"], true, "{work}");
+    assert!(map.source("beta").is_object());
+    let status = map.status();
+    assert!(!status.to_string().contains("does not list"), "{status}");
+}
+
+#[test]
 fn a_full_list_of_suggestions_still_takes_new_names_and_new_sources() {
     let map = Map::finished(quick("sources-and-fields"));
     let mut state = map.saved();
@@ -582,6 +596,25 @@ fn a_failed_run_of_a_source_that_is_no_longer_selected_leaves_nothing_open() {
     map.reconcile();
     assert_eq!(map.brief()["quick_scope_complete"], true);
     failed_run_is_open(&map, false);
+}
+
+#[test]
+fn a_failed_run_without_its_checkpoint_stays_open() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], NO_ALPHA), "failed");
+    assert_eq!(map.run(2, &["alpha"], ALPHA), "complete");
+    failed_run_is_open(&map, false);
+    let checkpoint = map.saved()["discovery_runs"][0]["state_path"].clone();
+    fs::remove_file(checkpoint.as_str().unwrap()).unwrap();
+    // Every new search is refused until somebody looks at this run.
+    let brief = map.brief();
+    assert_eq!(brief["counts"]["discovery_unfinished"], 1, "{brief}");
+    assert_eq!(
+        brief["refresh"]["blocker"], "recorded-discovery-recovery-required",
+        "{brief}"
+    );
+    let notices = brief["notices"].to_string();
+    assert!(!notices.contains("does not block a refresh"), "{notices}");
 }
 
 #[test]
