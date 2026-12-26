@@ -498,3 +498,77 @@ fn a_measured_map_names_reconcile_as_its_one_missing_step() {
         "{text}"
     );
 }
+
+fn failed_run_is_open(map: &Map, open: bool) {
+    let brief = map.brief();
+    assert_eq!(
+        brief["counts"]["discovery_unfinished"],
+        u64::from(open),
+        "{brief}"
+    );
+    assert_eq!(
+        notices(&brief).contains(&"DISCOVERY_UNFINISHED_RECORDED"),
+        open,
+        "{brief}"
+    );
+    assert_eq!(brief["failed_discovery"].is_object(), open, "{brief}");
+    assert_eq!(
+        brief["refresh"]["blocker"], "manual-refresh-available",
+        "{brief}"
+    );
+}
+
+#[test]
+fn a_failed_run_is_unfinished_until_a_later_run_measures_its_sources() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
+    let both: World = &[("alpha", 100, &["user"]), ("beta", 50, &["user"])];
+    // Too few searches for two sources.
+    let window = (day(1), day(2));
+    let window = (window.0.as_str(), window.1.as_str());
+    assert_eq!(map.run_over(window, &["alpha", "beta"], both, 6), "failed");
+    failed_run_is_open(&map, true);
+    let host = map.file(
+        "host.json",
+        &json!({"schema_version":1,"environment":environment(),"session_id":"synthetic",
+            "verified_at":cqlmatic::discovery::timestamp(),
+            "mechanism":"provider-enforced-search-lifetime","max_search_seconds":60,
+            "capability_reference":"Synthetic","verification_evidence":"Synthetic"}),
+    );
+    assert_eq!(map.run(2, &["alpha"], both), "complete");
+    failed_run_is_open(&map, true);
+    assert_eq!(map.run(2, &["beta"], both), "complete");
+    failed_run_is_open(&map, false);
+    assert_eq!(map.brief()["counts"]["failures"], 1);
+
+    // The words about a refresh follow the action itself.
+    map.act(json!({"kind":"prepare-refresh","session_id":"synthetic","host_evidence_file":host}));
+}
+
+#[test]
+fn a_failed_run_of_quiet_sources_is_finished_once_they_are_recorded_as_quiet() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
+    let world: World = &[("alpha", 100, &["user"]), ("beta", 0, &[])];
+    assert_eq!(map.run(1, &["alpha", "beta"], world), "complete");
+    assert_eq!(map.run(2, &["beta"], world), "failed");
+    failed_run_is_open(&map, true);
+    map.act(json!({"kind":"confirm-quiet-source","source_id":id("beta"),
+        "reason":"Switched off","reviewed_at":day(20)}));
+    map.reconcile();
+    assert_eq!(map.brief()["complete_except_known_quiet"], true);
+    failed_run_is_open(&map, false);
+}
+
+#[test]
+fn a_run_that_can_still_go_on_blocks_a_refresh() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    map.act(
+        json!({"kind":"prepare-discovery","start":day(1),"end":day(2),"max_queries":60,
+        "max_seconds":600}),
+    );
+    let brief = map.brief();
+    assert_eq!(brief["counts"]["discovery_unfinished"], 1, "{brief}");
+    assert_eq!(
+        brief["refresh"]["blocker"], "recorded-discovery-unfinished",
+        "{brief}"
+    );
+}
