@@ -169,12 +169,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
 
         // --check --json reports direct invocation, timeout_seconds, and elapsed_ms without writing.
         let before = snapshot_tree(&dir.0);
-        let checked = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked["healthy"], true, "{checked}");
         assert_eq!(checked["guard"], "ok", "{checked}");
         assert_eq!(checked["invocation"], "direct", "{checked}");
@@ -212,12 +209,9 @@ fn direct_install_check_upgrade_and_uninstall_preserve_manual_entries() {
         fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
         // --check still validates the pre-upgrade wrapped hook cleanly.
-        let checked_wrapped = run_json(
-            cqlmatic(&dir.0)
-                .args(["env", "capture", "--client", client, "--server", SERVER])
-                .args(["--check", "--json", "--state"])
-                .arg(&state),
-        );
+        let (code, line, stderr) = check_guard_raw(&dir.0, client, &state, true);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{line}");
+        let checked_wrapped: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(checked_wrapped["healthy"], true, "{checked_wrapped}");
         assert_eq!(
             checked_wrapped["invocation"], "wrapped",
@@ -288,7 +282,7 @@ fn direct_unix_fail_open_handles_special_paths_missing_binary_and_errexit() {
     fs::create_dir(&special).unwrap();
     let state = special.join("state.json");
     let copied_exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &copied_exe).unwrap();
+    cli_support::copy_runner(&copied_exe);
 
     let mut install_cmd = Command::new(&copied_exe);
     isolated(&mut install_cmd, &dir.0)
@@ -893,6 +887,16 @@ fn status_guard_events_is_opt_in_read_only_and_bounded_across_all_views() {
     );
     assert_eq!(snapshot_tree(&dir.0), before);
 
+    // The published schema has every section of the full output.
+    let schema = run_json(cqlmatic(&dir.0).args(["--schema", "status"]));
+    let listed = &schema["$defs"]["InventoryStatus"]["properties"];
+    for output in [&plain, &full] {
+        assert!(output["capture"].is_object(), "{output}");
+        for key in output.as_object().unwrap().keys() {
+            assert!(listed[key].is_object(), "schemas/status.json has no {key}");
+        }
+    }
+
     // 3. Summary status --json --summary --guard-events includes guard_health.
     let summary = run_json(
         cqlmatic(&dir.0)
@@ -1049,7 +1053,7 @@ fn check_guard_raw(
     if json {
         cmd.arg("--json");
     }
-    let out = cmd.output().unwrap();
+    let out = cli_support::guard_check(&mut cmd);
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
@@ -1603,12 +1607,23 @@ fn upgrade_backfills_managed_fields_deduplicates_and_is_idempotent_for_both_clie
     }
 }
 
+/// Writes a script that can be run at once. `sh` writes it: a file that this process writes can
+/// still be open in a child process that another test starts at that moment, and Linux will not
+/// run such a file. `copy_runner` waits by running the file, but one of these scripts must not run.
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success());
 }
 
 #[cfg(unix)]
@@ -1803,7 +1818,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     fs::create_dir_all(&special).unwrap();
     let state = special.join("state.json");
     let exe = special.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &exe).unwrap();
+    cli_support::copy_runner(&exe);
 
     // 1. Supported `env KEY=VAL` launcher with special path.
     let env_prog = format!(
@@ -1837,7 +1852,7 @@ fn check_probes_supported_custom_launchers_and_refuses_unrecognized_commands() {
     let space_dir = dir.0.join("plain space");
     fs::create_dir_all(&space_dir).unwrap();
     let space_exe = space_dir.join("cqlmatic");
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &space_exe).unwrap();
+    cli_support::copy_runner(&space_exe);
     let dq_prog = format!("\"{}\"", space_exe.to_str().unwrap());
     fs::remove_file(settings_file(&dir.0, "codex")).ok();
     run_json(
@@ -2084,11 +2099,8 @@ fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure()
             .arg("--state")
             .arg(&state),
     );
-    let file = settings_file(&dir.0, "claude-code");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(1);
-    fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
 
+    // The registered limit stays at five seconds: on a busy machine the script needs time to start.
     let (code, line, _) = check_guard_raw(&dir.0, "claude-code", &state, true);
     assert_eq!(code, Some(1), "{line}");
     let checked: Value = serde_json::from_str(&line).unwrap();
@@ -2158,4 +2170,82 @@ fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure()
             );
         }
     }
+}
+
+#[test]
+fn a_report_that_skipped_every_search_says_so() {
+    let dir = Temp::new("other-spelling");
+    let events = dir.0.join("events.jsonl");
+    let arguments = search_args("count()");
+    let event = |kind: &str| {
+        json!({"event": kind, "session_id": "s", "call_id": "1", "timestamp": "2026-12-10T01:00:00Z",
+            "tool_name": format!("mcp__{SERVER}__falcon_search_ngsiem"), "arguments": arguments})
+    };
+    let mut timeout = event("guard_outcome");
+    timeout["outcome"] = json!("timeout");
+    let header = json!({"record": "header", "format": EVENT_FORMAT, "schema_version": 1,
+        "client": "claude-code", "hook_scope": "paired-hooks", "rotated": false, "incomplete": false});
+    fs::write(
+        &events,
+        format!("{header}\n{}\n{timeout}\n", event("tool_call")),
+    )
+    .unwrap();
+    let warnings = |client: &str, server: &str| {
+        let report = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", server])
+                .args(["--json", "--guard-events"])
+                .arg(&events),
+        );
+        report["warnings"].to_string()
+    };
+    let skipped = "No search matched the selected client and server";
+    let timestamps = "No valid RFC 3339 timestamps";
+    assert!(!warnings("claude-code", SERVER).contains(skipped));
+    for (client, server, named) in [
+        (
+            "claude-code",
+            "Synthetic-Server",
+            "2 events name another server",
+        ),
+        ("codex", SERVER, "2 events name another client"),
+    ] {
+        let text = warnings(client, server);
+        assert!(text.contains(skipped) && text.contains(named), "{text}");
+        assert!(!text.contains(timestamps), "{text}");
+    }
+
+    // The compact status is what an agent reads.
+    let brief = |client: &str, server: &str| {
+        let mut status = run_json(
+            cqlmatic(&dir.0)
+                .args(["status", "--json", "--brief", "--guard-events"])
+                .arg(&events)
+                .args(["--guard-client", client, "--guard-server", server]),
+        );
+        status["guard_health"].take()
+    };
+    for (client, server) in [("claude-code", "Synthetic-Server"), ("codex", SERVER)] {
+        let other = brief(client, server);
+        assert_eq!(other["executed_calls"], 0, "{other}");
+        assert_eq!(other["ignored_events"], 2, "{other}");
+    }
+    assert_eq!(brief("claude-code", SERVER)["ignored_events"], 0);
+
+    // One search that matched is reported as such, whatever else the log holds.
+    let mut elsewhere = event("tool_call");
+    elsewhere["tool_name"] = json!("mcp__elsewhere__falcon_search_ngsiem");
+    let mut both = fs::read_to_string(&events).unwrap();
+    both.push_str(&format!("{elsewhere}\n"));
+    fs::write(&events, both).unwrap();
+    assert_eq!(brief("claude-code", SERVER)["ignored_events"], 1);
+    assert!(!warnings("claude-code", SERVER).contains(skipped));
+
+    // The name was right also for a search that is left out for want of a call id.
+    let mut unnamed = event("tool_call");
+    unnamed["call_id"].take();
+    fs::write(&events, format!("{header}\n{unnamed}\n{elsewhere}\n")).unwrap();
+    let text = warnings("claude-code", SERVER);
+    assert!(text.contains("and were not matched"), "{text}");
+    assert!(!text.contains(skipped), "{text}");
 }

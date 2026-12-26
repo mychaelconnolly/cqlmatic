@@ -4,7 +4,8 @@
 //! search tool calls against explicit guard and capture outcomes by `(client, session_id, call_id)`
 //! with canonical search-argument SHA-256 consistency checks, and emits aggregate counts only.
 //! Raw queries, arguments, transcripts, session IDs, and call IDs are never retained or emitted.
-use super::{CaptureArgs, Client, MAX_TALLY_BYTES, captures_directory};
+use super::{CaptureArgs, Client, MAX_HOOK_NOTE_BYTES, MAX_TALLY_BYTES, captures_directory};
+use crate::inventory_cli::default_inventory::Selected;
 use clap::ValueEnum;
 use cqlmatic::{contracts::Diagnostic, setup::SEARCH_TOOL, sha256_hex, storage};
 use serde::Serialize;
@@ -23,7 +24,6 @@ const MAX_EVENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 const MAX_EVENT_RECORDS: usize = 50_000;
 const MAX_TRACKED_CALLS: usize = 25_000;
-const MAX_HOOK_MARKER_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -243,7 +243,7 @@ pub(crate) struct GuardHealthOptions<'a> {
     pub events_path: &'a Path,
     pub client_filter: Option<GuardEventClient>,
     pub server_filter: Option<&'a str>,
-    pub state_path: Option<&'a Path>,
+    pub inventory: Option<&'a Selected>,
 }
 
 impl GuardHealthReport {
@@ -259,6 +259,7 @@ impl GuardHealthReport {
             "unobserved_executed_calls": self.counts.unobserved_executed_calls,
             "explicit_unknown_executed_calls": self.counts.explicit_unknown_executed_calls,
             "unknown_issues": self.unknowns.total_issues(),
+            "ignored_events": self.ignored.other_clients + self.ignored.other_servers,
             "log_incomplete": self.source.log_rotated
                 || self.source.log_incomplete
                 || self.source.bounded_truncation
@@ -276,11 +277,16 @@ pub(super) fn run_cli(args: &CaptureArgs, events_path: &Path) -> Result<i32, Dia
             "Only claude-code and codex have the guard hook.",
         ));
     };
+    let inventory = args
+        .state
+        .clone()
+        .map(crate::inventory_cli::default_inventory::follow)
+        .transpose()?;
     let report = reconcile(&GuardHealthOptions {
         events_path,
         client_filter: Some(client),
         server_filter: Some(&args.server),
-        state_path: args.state.as_deref(),
+        inventory: inventory.as_ref(),
     })?;
     if args.json {
         let encoded = serde_json::to_string(&report).map_err(|_| {
@@ -303,7 +309,7 @@ pub(crate) fn inspect_for_status(
     events_path: &Path,
     client_filter: Option<GuardEventClient>,
     server_filter: Option<&str>,
-    state_path: Option<&Path>,
+    inventory: Option<&Selected>,
 ) -> Result<GuardHealthReport, Diagnostic> {
     if let Some(server) = server_filter
         && server.is_empty()
@@ -314,7 +320,7 @@ pub(crate) fn inspect_for_status(
         events_path,
         client_filter,
         server_filter,
-        state_path,
+        inventory,
     })
 }
 
@@ -473,6 +479,8 @@ struct Reconciler<'a> {
     observed_start: Option<(OffsetDateTime, String)>,
     observed_end: Option<(OffsetDateTime, String)>,
     events_without_timestamp: u64,
+    /// A search on the selected client and server was read, also one that could not be used.
+    search_matched: bool,
     calls: BTreeMap<CallKey, CallRecord>,
     unknowns: GuardUnknowns,
     ignored: GuardIgnoredCounts,
@@ -490,6 +498,7 @@ pub(crate) fn reconcile(options: &GuardHealthOptions<'_>) -> Result<GuardHealthR
         observed_start: None,
         observed_end: None,
         events_without_timestamp: 0,
+        search_matched: false,
         calls: BTreeMap::new(),
         unknowns: GuardUnknowns::default(),
         ignored: GuardIgnoredCounts::default(),
@@ -877,6 +886,7 @@ impl Reconciler<'_> {
                 return;
             }
         };
+        self.search_matched = true;
 
         // Timestamp (optional, validated when present).
         match obj.get("timestamp") {
@@ -1361,7 +1371,7 @@ impl Reconciler<'_> {
         self.unknowns.unverified_executed_calls = counts.unverified_executed_calls;
 
         let (state_tally, state_hooks, state_warning) =
-            read_state_capture_info(self.options.state_path);
+            read_state_capture_info(self.options.inventory);
         if let Some(warning) = state_warning {
             self.extra_warnings.push(warning);
         }
@@ -1534,7 +1544,20 @@ impl Reconciler<'_> {
                 "Hook scope was not declared (guard-only, paired-hooks, or pass-through).".into(),
             );
         }
-        if self.observed_start.is_none()
+        let left_out: Vec<_> = [
+            (self.ignored.other_clients, "client"),
+            (self.ignored.other_servers, "server"),
+        ]
+        .into_iter()
+        .filter(|(events, _)| *events > 0)
+        .map(|(events, what)| format!("{events} events name another {what}"))
+        .collect();
+        if !self.search_matched && !left_out.is_empty() {
+            warnings.push(format!(
+                "No search matched the selected client and server: {} and were left out. Check the spelling against the client's tool names.",
+                left_out.join(", ")
+            ));
+        } else if self.observed_start.is_none()
             && self.header.declared_start.is_none()
             && self.records_read > 0
         {
@@ -1727,16 +1750,16 @@ fn canonical_object_sha256(map: &Map<String, Value>) -> String {
 }
 
 fn read_state_capture_info(
-    state_path: Option<&Path>,
+    inventory: Option<&Selected>,
 ) -> (
     Option<BTreeMap<String, u64>>,
     Option<StateHookNote>,
     Option<String>,
 ) {
-    let Some(state) = state_path else {
+    let Some(inventory) = inventory else {
         return (None, None, None);
     };
-    let Some(dir) = captures_directory(state) else {
+    let Some(dir) = captures_directory(&inventory.path) else {
         return (None, None, None);
     };
     let mut warning = None;
@@ -1754,9 +1777,8 @@ fn read_state_capture_info(
         },
         _ => None,
     };
-    let marker_path = dir.join("hooks.json");
-    let state_hooks = match fs::metadata(&marker_path) {
-        Ok(meta) if meta.is_file() => storage::read_bytes(&marker_path, MAX_HOOK_MARKER_BYTES)
+    let state_hooks = super::hook_note(inventory).and_then(|note| {
+        storage::read_bytes(&note, MAX_HOOK_NOTE_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|note| {
@@ -1772,9 +1794,8 @@ fn read_state_capture_info(
                     server,
                     hooks,
                 })
-            }),
-        _ => None,
-    };
+            })
+    });
     (state_tally, state_hooks, warning)
 }
 
@@ -1903,7 +1924,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
 
@@ -1939,7 +1960,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "GUARD_HEALTH_INPUT");
@@ -2003,7 +2024,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
 
@@ -2046,7 +2067,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
         assert_eq!(report.unknowns.malformed_records, 1);
