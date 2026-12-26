@@ -114,6 +114,13 @@ impl Temp {
         }
         panic!("the run did not end: {reply}");
     }
+    /// The message of a refused action.
+    fn refused(&self, action: Value, brief: bool) -> String {
+        let output = self.send(&action, brief);
+        assert_eq!(output.status.code(), Some(2), "{action}: {output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        diagnostic["message"].as_str().unwrap().to_owned()
+    }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -132,7 +139,11 @@ fn rows(query: &str) -> Value {
         json!([{"field":"user"}])
     } else if query.contains("stats([count(as=total)") {
         let mut row = json!({"total":10});
-        let count = if query.contains("count(field=\"#") { 0 } else { 10 };
+        let count = if query.contains("count(field=\"#") {
+            0
+        } else {
+            10
+        };
         for index in 0..query.matches(", as=c").count() {
             row[format!("c{index}")] = json!(count);
         }
@@ -280,4 +291,207 @@ fn a_timed_out_search_over_the_last_minutes_names_their_length() {
     dir.call(prepare("2026-01-01T12:00:00Z", 20));
     let done = dir.finish(dir.poll());
     assert_eq!(done["state"], "complete", "{done}");
+}
+
+/// An error answer of the hosted search tool, as its documented object.
+fn tool_error(text: &str, status: u64) -> Value {
+    json!({"result":{"error":text,"details":{"body":{"errors":[{"message":"synthetic"}]},
+        "status_code":status}}})
+}
+
+#[test]
+fn a_refused_start_with_a_definite_status_leaves_the_run_free() {
+    for status in [400, 401, 403, 404, 405, 413, 415, 422, 429] {
+        let dir = Temp::new();
+        dir.quick("sources-only", &["synthetic"]);
+        dir.call(prepare(DAY, 10));
+        let error = tool_error(
+            &format!("Failed to start NGSIEM search: Request failed with status code {status}"),
+            status,
+        );
+        let stopped = dir.answer(&dir.poll(), &error);
+        assert_eq!(stopped["state"], "paused", "{status}: {stopped}");
+        assert!(stopped.get("outstanding_probe_id").is_none(), "{stopped}");
+        assert!(next(&stopped).contains("nothing ran"), "{stopped}");
+        // Another window can be prepared at once, and the same run can go on.
+        if status == 403 {
+            dir.call(prepare(HOUR, 10));
+            assert_eq!(dir.finish(dir.poll())["state"], "complete");
+        } else {
+            dir.call(json!({"kind":"resume-discovery","run_index":0}));
+            assert_eq!(dir.finish(dir.poll())["state"], "complete");
+        }
+    }
+}
+
+#[test]
+fn an_error_that_does_not_prove_a_refused_start_is_settled_by_the_same_search() {
+    for error in [
+        tool_error("Failed to start NGSIEM search: Request failed", 500),
+        tool_error("Failed to start NGSIEM search: Request failed", 408),
+        tool_error("Failed to start NGSIEM search: Request failed", 409),
+        tool_error("Failed to start NGSIEM search: Request failed", 499),
+        tool_error("Access denied", 403),
+        tool_error("Failed to read NGSIEM search: Forbidden", 403),
+        json!({"result":{"error":"Failed to start NGSIEM search: Request failed with status code 403"}}),
+        json!({"isError":true,"content":[{"type":"text","text":"Your sign-in has expired."}]}),
+    ] {
+        let dir = Temp::new();
+        dir.quick("sources-only", &["synthetic"]);
+        dir.call(prepare(DAY, 10));
+        let first = dir.poll();
+        let stuck = dir.answer(&first, &error);
+        assert_eq!(stuck["state"], "cleanup-pending", "{error}: {stuck}");
+        assert_eq!(stuck["outstanding_probe_id"], first["outstanding_probe_id"]);
+        let step = next(&stuck);
+        for word in ["correct its cause", "exact reserved search once more"] {
+            assert!(step.contains(word), "{word}: {step}");
+        }
+        assert_same_step_everywhere(&dir, step);
+        // The reply holds that search, so nothing has to be remembered from before.
+        let poll = dir.poll();
+        assert_eq!(poll["outstanding_probe"], first["probe"]);
+        assert!(poll.get("probe").is_none(), "{poll}");
+        assert_eq!(poll["dispatched"], false);
+        assert_eq!(poll["cost"]["searches"]["used"], 1);
+
+        let settled = dir.answer(&poll, &json!({"result":[{"events":10}]}));
+        assert_eq!(settled["settled"], true, "{settled}");
+        dir.call(json!({"kind":"resume-discovery","run_index":0}));
+        assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    }
+}
+
+/// A run whose search tool answered with an error that proves nothing about the search.
+fn stuck_run(dir: &Temp) -> Value {
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(DAY, 10));
+    let stuck = dir.answer(&dir.poll(), &tool_error("Bad gateway", 502));
+    assert_eq!(stuck["state"], "cleanup-pending", "{stuck}");
+    stuck
+}
+fn settle(stuck: &Value, file: &std::path::Path) -> Value {
+    json!({"kind":"settle-cancelled-discovery","run_index":0,
+        "probe_id":stuck["outstanding_probe_id"],"evidence_file":file})
+}
+fn host_evidence(seconds: u64) -> Value {
+    json!({"schema_version":1,"environment":environment(),"session_id":"synthetic-session",
+        "verified_at":"2026-01-01T00:00:00Z","mechanism":"provider-enforced-search-lifetime",
+        "max_search_seconds":seconds,"capability_reference":"Synthetic provider capability",
+        "verification_evidence":"Synthetic check of the provider's search lifetime"})
+}
+fn with(base: &Value, more: Value) -> Value {
+    let mut report = base.clone();
+    for (key, value) in more.as_object().unwrap() {
+        report[key] = value.clone();
+    }
+    report
+}
+
+#[test]
+fn a_search_that_never_started_can_be_settled_with_evidence() {
+    let dir = Temp::new();
+    let stuck = stuck_run(&dir);
+    let step = next(&stuck);
+    assert_names(
+        step,
+        "settle-cancelled-discovery",
+        &["run_index=0", "probe_id", "evidence_file"],
+    );
+    assert_names(step, "not-started", &["recorded_at", "evidence"]);
+    let base = &stuck["cancellation_report"];
+    let now = cqlmatic::discovery::timestamp();
+    let good = with(
+        base,
+        json!({"outcome":"not-started","recorded_at":now,"evidence":"The host shows no search for it"}),
+    );
+    for (change, field) in [
+        (json!({"evidence":" "}), "evidence"),
+        (json!({"recorded_at":"2026-01-01T00:00:00Z"}), "recorded_at"),
+        (json!({"recorded_at":"2999-01-01T00:00:00Z"}), "recorded_at"),
+        (json!({"search_started_at":now}), "search_started_at"),
+        (json!({"cleanup":"confirmed"}), "cleanup"),
+        (json!({"outcome":"unknown"}), "outcome"),
+        (json!({"query_sha256":"0".repeat(64)}), "query_sha256"),
+    ] {
+        let file = dir.file("report.json", &with(&good, change.clone()));
+        let message = dir.refused(settle(&stuck, &file), false);
+        assert!(message.contains(field), "{change}: {message}");
+    }
+    let mut incomplete = good.clone();
+    incomplete.as_object_mut().unwrap().remove("evidence");
+    let file = dir.file("report.json", &incomplete);
+    let message = dir.refused(settle(&stuck, &file), false);
+    assert!(message.contains("evidence"), "{message}");
+
+    let file = dir.file("report.json", &good);
+    let settled = dir.call(settle(&stuck, &file));
+    assert_names(
+        next(&settled["action"]),
+        "resume-discovery",
+        &["run_index=0"],
+    );
+    dir.call(json!({"kind":"resume-discovery","run_index":0}));
+    let done = dir.finish(dir.poll());
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(done["cost"]["searches"]["used"], 2);
+}
+
+#[test]
+fn a_search_whose_lifetime_is_over_can_be_settled_with_evidence() {
+    let dir = Temp::new();
+    let stuck = stuck_run(&dir);
+    let step = next(&stuck);
+    assert_names(
+        step,
+        "lifetime-expired",
+        &[
+            "recorded_at",
+            "evidence",
+            "search_started_at",
+            "host_evidence",
+        ],
+    );
+    let started = cqlmatic::discovery::timestamp();
+    let report = |more: Value| {
+        with(
+            &stuck["cancellation_report"],
+            with(
+                &json!({"outcome":"lifetime-expired","recorded_at":cqlmatic::discovery::timestamp(),
+                    "evidence":"The provider stops a search after this time",
+                    "search_started_at":started,"host_evidence":host_evidence(1)}),
+                more,
+            ),
+        )
+    };
+    let mut elsewhere = host_evidence(1);
+    elsewhere["environment"]["view"] = json!("another-view");
+    for (change, word) in [
+        (json!({"host_evidence":host_evidence(600)}), "lifetime"),
+        (
+            json!({"host_evidence":host_evidence(601)}),
+            "max_search_seconds",
+        ),
+        (json!({"host_evidence":elsewhere}), "environment"),
+        (json!({"host_evidence":null}), "host_evidence"),
+        (json!({"search_started_at":null}), "search_started_at"),
+        (
+            json!({"search_started_at":"2026-01-01T00:00:00Z"}),
+            "search_started_at",
+        ),
+    ] {
+        let file = dir.file("report.json", &report(change.clone()));
+        let message = dir.refused(settle(&stuck, &file), false);
+        assert!(message.contains(word), "{change}: {message}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let file = dir.file("report.json", &report(json!({})));
+    let settled = dir.call(settle(&stuck, &file));
+    assert_names(
+        next(&settled["action"]),
+        "resume-discovery",
+        &["run_index=0"],
+    );
+    dir.call(prepare(HOUR, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
 }
