@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tarfile
@@ -17,6 +18,7 @@ import zipfile
 SPEC = importlib.util.spec_from_file_location("package_release", Path(__file__).with_name("package-release.py"))
 RELEASE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RELEASE)
+REPO = Path(__file__).resolve().parents[1]
 
 
 def pe_image(dependency="kernel32.dll", delayed=None, codeview=False):
@@ -323,6 +325,194 @@ class ReleaseTests(unittest.TestCase):
         archive.write_bytes(archive.read_bytes() + b"unexpected gzip tail")
         with self.assertRaisesRegex(ValueError, "Invalid gzip stream"):
             RELEASE.verify_tar(archive, {}, {})
+
+
+class ReleaseNameTests(unittest.TestCase):
+    """Every place that tells a user which release to install or read about names this one."""
+
+    @staticmethod
+    def checkout(root=REPO):
+        """The files that a release takes in: tracked files, or those an extracted release lists."""
+        if (root / ".git").exists():
+            names = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode("utf-8").split("\0")[:-1]
+        else:
+            names = RELEASE.read_manifest((root / "SOURCE-SHA256SUMS").read_bytes())
+        return {name: (root / name).read_bytes() for name in names if (root / name).is_file()}
+
+    @staticmethod
+    def findings(files):
+        try:
+            RELEASE.install_guides(files)
+        except ValueError as error:
+            return str(error).splitlines()
+        return []
+
+    def guide(self, line, name="docs/EXAMPLE.md"):
+        version = RELEASE.VERSION
+        current = f"npx cqlmatic@{version} setup\ncqlmatic-v{version}-windows-x86_64.zip\n".encode()
+        return {"README.md": current, "docs/SETUP.md": current, name: ("# Example\n\n" + line + "\n").encode()}
+
+    def test_only_files_of_the_release_are_read(self):
+        with tempfile.TemporaryDirectory(prefix="cqlmatic-source-test-") as work:
+            root = Path(work)
+            for name in ("README.md", "note.md"):
+                (root / name).write_text("npx cqlmatic@0.0.1 setup\n", encoding="utf-8")
+            (root / "SOURCE-SHA256SUMS").write_text("0" * 64 + "  README.md\n", encoding="utf-8")
+            self.assertEqual(set(self.checkout(root)), {"README.md"})
+            (root / "SOURCE-SHA256SUMS").unlink()
+            subprocess.check_output(["git", "init", "--quiet"], cwd=root)
+            subprocess.check_output(["git", "add", "--", "README.md"], cwd=root)
+            self.assertEqual(set(self.checkout(root)), {"README.md"})
+
+    def test_checkout_names_one_release(self):
+        RELEASE.install_guides(self.checkout())
+
+    def test_stale_release_is_reported_with_file_line_and_expected_version(self):
+        for line in ("npx cqlmatic@{} setup",
+                     'npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@{}',
+                     "- `cqlmatic-v{}-source.zip`",
+                     "shasum -a 256 cqlmatic-{}.tgz",
+                     "$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v{}/cqlmatic.exe'",
+                     '$Cqlmatic = "$env:LOCALAPPDATA\\Programs\\CQLmatic\\v{}\\cqlmatic.exe"',
+                     "https://github.com/example/cqlmatic/releases/tag/v{}",
+                     "https://github.com/example/CQLmatic/releases/tag/v{}",
+                     f"from [Release v{RELEASE.VERSION}](https://github.com/example/CQLmatic/releases/tag/v{{}})",
+                     "https://github.com/example/cqlmatic/releases/download/v{}/SHA256SUMS",
+                     "https://github.com/example/cqlmatic/blob/v{}/examples/example.plan.json",
+                     "https://github.com/example/CQLmatic/blob/v{}/examples/example.plan.json",
+                     "git rev-parse 'refs/tags/v{}^{{commit}}'",
+                     "Create the annotated `v{}` tag.",
+                     "[install v{} from GitHub](docs/SETUP.md#install-from-github)",
+                     '<a href="https://example.com/setup/">install v{} from GitHub</a>',
+                     "Download it from the [v{} release](https://example.com/).",
+                     "from [Release v{}](https://example.com/)",
+                     "### Try v{}",
+                     "Version `{}` guides you through setup.",
+                     "This reference describes CQLmatic **{}** and its profile.",
+                     "This reference describes package **{}**.",
+                     "This manual describes **CQLmatic {}**.",
+                     "Align the metadata, docs and notes at `{}`.",
+                     "Adoption requires the running release (`{}`)."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION))), [])
+                found = self.findings(self.guide(line.format("0.0.1")))
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*0\.0\.1.*expected " + RELEASE.VERSION)
+
+    def test_expected_version_is_the_one_in_cargo_toml(self):
+        with tempfile.TemporaryDirectory(prefix="cqlmatic-version-test-") as work:
+            script = Path(work) / "tools" / "package-release.py"
+            script.parent.mkdir()
+            script.write_bytes((REPO / "tools" / "package-release.py").read_bytes())
+            (Path(work) / "Cargo.toml").write_text('[package]\nversion = "0.0.2"\n', encoding="utf-8")
+            (Path(work) / "package.json").write_text('{"version": "0.0.1"}', encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("package_release_copy", script)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        self.assertEqual(module.VERSION, "0.0.2")
+
+    def test_link_to_the_try_heading_of_an_earlier_release_is_reported(self):
+        line = "Use a [supported Node.js release](../README.md#try-v{})."
+        self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION.replace(".", "")))), [])
+        found = self.findings(self.guide(line.format("001")))
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*try-v001.*expected " + RELEASE.VERSION)
+
+    def test_version_step_is_told_every_file_that_names_the_release(self):
+        files = self.checkout()
+        with patch.object(RELEASE, "VERSION", "99.0.0"):
+            found = self.findings(files)
+        for finding in found:
+            place = re.fullmatch(r"(.+?):(\d+): found (.+), expected 99\.0\.0", finding)
+            if place:
+                self.assertIn(place[3], files[place[1]].decode("utf-8").splitlines()[int(place[2]) - 1], finding)
+        self.assertTrue(all("expected 99.0.0" in finding for finding in found), found)
+        self.assertLessEqual({"Cargo.toml", "Cargo.lock", "package.json", "npm/native-manifest.json", "npm/cqlmatic.cjs",
+                              "site/package.json", "site/package-lock.json", "site/build.mjs", "site/public/index.html",
+                              "tools/windows-release.ps1", ".github/ISSUE_TEMPLATE/tester_feedback.yml",
+                              "README.md", "RELEASE-NOTES.md", "USAGE.md", "docs/RELEASING.md", "docs/SETUP.md",
+                              "integrations/agent/AGENTS-snippet.md", "integrations/agent/SKILL.md"},
+                             {finding.split(":")[0] for finding in found})
+        for name, places in (("npm/cqlmatic.cjs", 2), ("site/build.mjs", 4), ("site/package-lock.json", 2)):
+            self.assertEqual(sum(finding.startswith(name + ":") for finding in found), places, name)
+
+    def site(self, versions, pages="(1, 2)", documents=2):
+        listed = "".join(f"  ['docs/{number}.md', '/{number}/', 'Guide {number}', 'Reference'],\n" for number in range(documents))
+        build = f"export const DOCUMENTS = [\n{listed}].map(([source]) => ({{ source }}));\n"
+        lists = f"SITE_VERSIONS = {versions}\nSITE_DOCUMENTATION_PAGES = {pages}\n"
+        return {**self.guide("Example."), "site/build.mjs": build.encode(), "tools/verify-site.py": lists.encode()}
+
+    def test_release_missing_from_the_website_deploy_list_is_reported(self):
+        version = RELEASE.VERSION
+        for versions in (f'("0.0.1", "{version}")', f"('0.0.1', '{version}')", f'(\n    "0.0.1",\n    "{version}",\n)'):
+            with self.subTest(versions=versions):
+                self.assertEqual(self.findings(self.site(versions)), [])
+        for versions in ('("0.0.1", "0.0.2")', '("0.0.1",\n                 "0.0.2")', f'("0.0.1", "{version}0")',
+                         f'("0.0.1", "0.0.2" "{version}")', f'("0.0.1",  # "{version}" later\n                 "0.0.2")'):
+            with self.subTest(versions=versions):
+                found = self.findings(self.site(versions))
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^tools/verify-site\.py:1: SITE_VERSIONS .*expected " + version + "$")
+
+    def test_guide_page_that_the_website_deploy_would_refuse_is_reported(self):
+        versions = f'("{RELEASE.VERSION}",)'
+        self.assertEqual(self.findings(self.site(versions, documents=1)), [])
+        for documents in (0, 3):
+            with self.subTest(documents=documents):
+                found = self.findings(self.site(versions, documents=documents))
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], rf"^tools/verify-site\.py:2: SITE_DOCUMENTATION_PAGES .*expected {documents}$")
+
+    def test_website_deploy_lists_of_the_checkout_are_read(self):
+        files = self.checkout()
+        page = b"  ['docs/NEW.md', '/new/', 'New guide', 'Reference'],\n"
+        files["site/build.mjs"] = files["site/build.mjs"].replace(b"  ['USAGE.md',", page + b"  ['USAGE.md',")
+        with patch.object(RELEASE, "VERSION", "99.0.0"):
+            found = [finding for finding in self.findings(files) if finding.startswith("tools/verify-site.py:")]
+        self.assertEqual(len(found), 2, found)
+        for finding, name in zip(found, ("SITE_VERSIONS", "SITE_DOCUMENTATION_PAGES")):
+            line = files["tools/verify-site.py"].decode("utf-8").splitlines()[int(finding.split(":")[1]) - 1]
+            self.assertTrue(line.startswith(name + " = "), finding)
+
+    def test_sentences_about_earlier_releases_keep_their_version(self):
+        for line in ("CQLmatic 0.0.1 rejects states and checkpoints that record a pause.",
+                     "You can inspect checkpoints from `0.0.1` through `0.0.9` as history.",
+                     "A partial listing from CQLmatic 0.0.1 or earlier stopped at 4,000 names.",
+                     "CQLmatic v0.0.1 benchmark: 88% fewer rejected queries",
+                     "Release v0.0.1 rejects states and checkpoints that record a pause.",
+                     "Version `0.0.1` rejects them too, and the guide of that time describes CQLmatic **0.0.1**.",
+                     "You can still install v0.0.1 or try v0.0.1 to resume such a run.",
+                     "The annotated `v0.0.1` tag names the first release.",
+                     "Never move the existing `v0.0.1` tag."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line)), [])
+        self.assertEqual(self.findings(self.guide("## 0.0.1\n\n- Run `npx cqlmatic@0.0.1 setup`.", "CHANGELOG.md")), [])
+
+    def test_earlier_release_renamed_to_this_one_is_reported(self):
+        for line in ("CQLmatic {} or earlier stopped it because a source had more than 4,000 field names.",
+                     "An inventory from release `{}` or older does not hold the time.",
+                     "Executables of {} and earlier refuse a path that passes through a link.",
+                     "Releases up to {} reject an inventory that holds a known quiet source.",
+                     "Up to release **{}**, a run ended there.",
+                     "`plan-v6` for `0.0.1` through `{}`, and `plan-v7` for later releases."):
+            files = self.guide(line.format(RELEASE.VERSION))
+            files["CHANGELOG.md"] = f"# Changelog\n\n## {RELEASE.VERSION}\n\n- New.\n\n## 0.0.9\n\n- Old.\n".encode()
+            files["changelog.d/released.sha256"] = b"0  CHANGELOG.md\n"
+            with self.subTest(line=line):
+                found = self.findings(files)
+                self.assertEqual(len(found), 1, found)
+                self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*" + RELEASE.VERSION + ".*expected .*0\\.0\\.9")
+                self.assertEqual(self.findings({**files, **self.guide(line.format("0.0.9"))}), [])
+                # Between releases the version still names the last release, so the sentence is right.
+                files["changelog.d/example.md"] = b"- A change since the last release.\n"
+                self.assertEqual(self.findings(files), [])
+
+    def test_range_that_includes_this_release_is_accepted(self):
+        for line in ("`plan-v6` for `0.0.1` through `{}`), and its target must match.",
+                     "Since {}, later releases read it.",
+                     "Releases before {} refuse the file."):
+            with self.subTest(line=line):
+                self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION))), [])
 
 
 if __name__ == "__main__":

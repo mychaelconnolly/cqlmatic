@@ -14,6 +14,22 @@ Use the owner's GitHub noreply identity for author, committer and annotated-tag 
 
 Inspect the complete source, comments, reference data, workflows, metadata and history before uploading, including private GitHub uploads. Exclude credentials, tenant identifiers, raw telemetry, operational captures, local notes, caches and personal build paths. Preserve synthetic tests, necessary guides and attribution. Immediately before changing visibility, inspect all retained Actions logs, summaries, annotations and artifacts, including failed attempts.
 
+## Change the version
+
+Set the new version in `Cargo.toml` first. Then change it in every other place that names the current release, and only there. This check fails with the file, the line and the expected version of each such place, in the package and site metadata, the README, `USAGE.md`, the guides, the release notes and the landing page:
+
+```sh
+python3 -m unittest discover -s tools -p test_package_release.py
+```
+
+Work through the list until the check passes. Do not search and replace the version: a sentence about an earlier release keeps its version, for example "0.1.13 rejects" or "0.1.12 and earlier". The hosted checks run the same check on every pull request. It knows a place by its wording (`NAMED_RELEASE` in `tools/package-release.py`). When you name the current release in a new way, add the wording there.
+
+- Add the new version to `SITE_VERSIONS` in `tools/verify-site.py` and keep the earlier ones for a rollback.
+- When you add a guide page to the website, the check asks for the new number of pages in `SITE_DOCUMENTATION_PAGES` in the same file. Keep the earlier numbers there too.
+- In `site/build.mjs`, add the outgoing `try-v` anchor to the earlier ones.
+- Change the version in `npm/launcher.test.cjs` and `site/build.test.mjs`; their own tests fail until you do.
+- Where a guide lists the releases whose saved history can be read, add the outgoing release.
+
 ## Freeze source and artifacts
 
 1. Align Cargo, npm and site metadata, README, docs and notes at `0.1.20` (retaining earlier site rollback versions and compatibility anchors), then, with the new version in `Cargo.toml`, run `python3 tools/changelog.py release` to move the entries in `changelog.d/` into a new changelog section, word for word; keep schema and capability versions independent. Inspect and stage explicit reviewed paths. Generated binaries and website outputs stay outside the source allowlist.
