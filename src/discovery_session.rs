@@ -2122,7 +2122,14 @@ fn step_resumable_locked(
         let result = match normalized {
             Ok(result) => result,
             Err(d) => {
-                if let Some(outcome) = attempt_ending(&raw, &attempt.probe, ResultFraming::Exact) {
+                // After an unresolved reply, a refused start belongs to another call.
+                let ending =
+                    attempt_ending(&raw, &attempt.probe, ResultFraming::Exact).filter(|outcome| {
+                        *outcome != "not-started"
+                            || attempt.rejected_results.is_empty()
+                            || d.message.starts_with(REJECTED_AT_START)
+                    });
+                if let Some(outcome) = ending {
                     let session = state.session.as_mut().expect("session checked");
                     let a = session.attempts.last_mut().expect("attempt checked");
                     a.outcome = outcome.into();
@@ -2690,9 +2697,12 @@ fn native_storage_reply(
         active_pack_updated: false,
         diagnostics: vec![diagnostic],
         outstanding_probe: None,
+        cancellation_report: None,
         next_action: None,
         last_ended: None,
         owner: RelayOwner::Standalone,
+        expired: false,
+        can_resume: false,
         completion: None,
         terminal_failure: false,
         quiet_source_ids: None,

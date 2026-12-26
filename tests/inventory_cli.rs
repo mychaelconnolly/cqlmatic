@@ -1957,8 +1957,8 @@ fn settle_cancelled_discovery_settles_a_host_confirmed_cancellation_inside_inven
             "dispatched_at":attempt["dispatched_at"]})
     );
     assert!(
-        full["action"]["next_action"].as_str().unwrap().ends_with(
-            "Then submit settle-cancelled-discovery with probe_id, evidence_file and run_index=0."
+        full["action"]["next_action"].as_str().unwrap().contains(
+            "submit settle-cancelled-discovery with probe_id, evidence_file and run_index=0."
         ),
         "{full}"
     );

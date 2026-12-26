@@ -2624,13 +2624,13 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         notices.push(json!({"code":"REFRESH_RESERVED","severity":"info",
             "message":"A refresh attempt is reserved. Dispatch requires its exact verified session. Reservation does not establish that a backend search is running."}));
     }
-    if status
+    if let Some(step) = status
         .next_actions
         .iter()
-        .any(|step| step == IMPORT_REFRESH)
+        .find(|step| step.starts_with(IMPORT_REFRESH))
     {
         notices.push(json!({"code":"REFRESH_IMPORT_PENDING","severity":"info",
-            "message":IMPORT_REFRESH}));
+            "message":step}));
     }
     if blocker == "target-required" {
         notices.push(json!({"code":"INVENTORY_TARGET_REQUIRED","severity":"info",
@@ -6418,6 +6418,11 @@ impl InventoryState {
         Ok(())
     }
 
+    /// A run in the selected mode takes `value_fields`.
+    pub fn measures_values(&self) -> bool {
+        self.discovery_mode == DiscoveryMode::Full || self.quick_depth != QuickDepth::SourcesOnly
+    }
+
     /// The refusal of a selection that names a source outside the confirmed target.
     fn unselected_source_error(&self, ids: &[String]) -> Diagnostic {
         let known: Vec<_> = self
@@ -7989,6 +7994,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 field_coverage::global_measurement_step(
                     &quiet::measurable(&status.sources),
                     open.measurements,
+                    state.measures_values(),
                 )
             })
         };
@@ -8085,12 +8091,22 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if state
+    let waiting: Vec<_> = state
         .refresh_attempts
-        .last()
-        .is_some_and(RefreshAttempt::awaits_import)
-    {
-        notes.push(IMPORT_REFRESH.into());
+        .iter()
+        .filter(|attempt| attempt.awaits_import())
+        .map(|attempt| attempt.id.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        // Three IDs leave room in a brief; the others follow when these are imported.
+        let listed = waiting[..waiting.len().min(3)].join(", ");
+        let more = waiting.len().saturating_sub(3);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        notes.push(format!("{IMPORT_REFRESH} attempt_id: {listed}{more}."));
     }
     if !state.suspended_parser_reviews.is_empty() {
         notes.push(SUSPENDED_PARSER_REVIEWS.into());
@@ -8662,6 +8678,7 @@ fn assess_source(
         next_actions.push(residual.clone());
     } else if !measured
         && quiet_step.is_none()
+        && state.measures_values()
         && let names = field_coverage::pending_values(&fields_vec)
         && !names.is_empty()
     {
