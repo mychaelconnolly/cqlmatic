@@ -5760,7 +5760,18 @@ fn valid_conversion_target(unit: &str) -> bool {
         && rate.is_none_or(|rate| {
             matches!(
                 rate,
-                "s" | "sec" | "m" | "min" | "h" | "hour" | "d" | "day" | "w" | "week"
+                "ns" | "us"
+                    | "ms"
+                    | "s"
+                    | "sec"
+                    | "m"
+                    | "min"
+                    | "h"
+                    | "hour"
+                    | "d"
+                    | "day"
+                    | "w"
+                    | "week"
             )
         })
 }
@@ -5863,8 +5874,10 @@ fn valid_timestamp_pattern(format: &str) -> bool {
         "millis",
         "milliseconds",
         "nanos",
+        "nanoseconds",
         "seconds",
         "unixTimeMillis",
+        "unixTimeMilliseconds",
         "unixTimeSeconds",
         "unixtime",
     ]
