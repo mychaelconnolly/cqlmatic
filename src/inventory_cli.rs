@@ -2735,14 +2735,22 @@ fn next_probe_guidance(
         }
         "activation-blocked" | "activating" | "activated" =>
             "Pack activation is pending. Submit discovery-step with the same run_index and answers: [] to retry activation without another search.".to_owned(),
-        "cancel-requested" => format!(
-            "The run pauses when its outstanding search is settled. Submit the saved original result as answer with run_index={index}.{} Only next-probe without --brief returns the report. Then submit resume-discovery with run_index={index}{} to continue this run.",
-            cancellation_advice(index),
-            if expired { " and max_seconds, 1 to 3600," } else { "" }
-        ),
+        "cancel-requested" => cancel_requested_action(index, expired),
         "superseded" => CURRENT_INVENTORY_ACTION.to_owned(),
         _ => FULL_STEP.to_owned(),
     }
+}
+
+fn cancel_requested_action(index: usize, expired: bool) -> String {
+    format!(
+        "The run pauses when its outstanding search is settled. Submit next-probe with run_index={index} and the saved original result as answer.{} Only next-probe without --brief returns the report. Then submit resume-discovery with run_index={index}{} to continue this run.",
+        cancellation_advice(index),
+        if expired {
+            " and max_seconds, 1 to 3600,"
+        } else {
+            ""
+        }
+    )
 }
 
 fn relay_failure_cause(relay: &mcp::State) -> Option<Diagnostic> {
@@ -6303,7 +6311,9 @@ fn action_brief(action: &Value) -> Value {
             .is_some_and(|index| {
                 DiscoveryStepAdvice::ALL.into_iter().any(|advice| {
                     advice.message(index) == next || advice.message_with_time(index) == next
-                })
+                }) || [false, true]
+                    .into_iter()
+                    .any(|expired| cancel_requested_action(index, expired) == next)
             })
     };
     if let Some((_, _, guidance)) = terminal {
@@ -8676,7 +8686,12 @@ fn apply(
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             let mut reply = json!({"relay":output,"executes_searches":false});
-            if output.needs_more_time {
+            if output.status == "cancel-requested" {
+                let relay = mcp::inspect_state(Path::new(&run.state_path))
+                    .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+                let expired = mcp::time_limit_passed(&relay, now);
+                reply["next_action"] = json!(cancel_requested_action(run_index, expired));
+            } else if output.needs_more_time {
                 reply["next_action"] = json!(DiscoveryStepAdvice::MoreTime.message(run_index));
             }
             Ok(reply)
