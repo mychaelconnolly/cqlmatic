@@ -1,1 +1,2 @@
 - Catch missing `[]` in array argument names during local checks and generation.
+- Report malformed literal CIDR subnets and missing subnet or lookup arguments before a search.
