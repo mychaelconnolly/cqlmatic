@@ -183,6 +183,13 @@ pub fn quote(s: &str) -> String {
     out.push('"');
     out
 }
+/// A field name in a sentence: in single quotes, or as a query takes it when that needs double quotes.
+pub(crate) fn named_field(name: &str) -> String {
+    match field(name) {
+        plain if plain == name => format!("'{name}'"),
+        quoted => quoted,
+    }
+}
 /// `text` with those escapes and without quotes, for names inside a longer message.
 pub fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
