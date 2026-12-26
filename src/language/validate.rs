@@ -19,6 +19,18 @@ pub struct Report {
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
+    validate_with_pattern_samples(pipeline, query, None)
+}
+
+/// Whether sampled values of a field have a pattern. The flag asks for the samples of every
+/// source, for a filter inside a branch or a nested query.
+type PatternSamples<'a> = Option<&'a dyn Fn(&str, TextPattern, bool) -> bool>;
+
+pub(crate) fn validate_with_pattern_samples(
+    pipeline: &Pipeline,
+    query: &str,
+    pattern_samples: PatternSamples<'_>,
+) -> Report {
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
@@ -51,6 +63,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
         synthetic_input: false,
         time_interval_seen: false,
         in_branch: false,
+        pattern_samples,
+        written: BTreeSet::new(),
     };
     checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
     if !checker.unused_tables.is_empty()
@@ -398,6 +412,9 @@ struct Checker<'a> {
     synthetic_input: bool,
     time_interval_seen: bool,
     in_branch: bool,
+    pattern_samples: PatternSamples<'a>,
+    /// Fields that the query wrote itself so far, in any of its pipelines.
+    written: BTreeSet<String>,
 }
 impl Checker<'_> {
     fn location(&self, call: Option<&Call>) -> Option<Box<Span>> {
@@ -679,6 +696,7 @@ impl Checker<'_> {
             mut removed,
             mut present,
         } = state.clone();
+        let mut filter_facts = BTreeMap::new();
         let mut mandatory_link = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
         let own_stages = context == QueryContext::Plain
@@ -804,6 +822,21 @@ impl Checker<'_> {
                     self.info(code, message, call);
                 }
             }
+            match original_step {
+                Step::Filter(f) if !f.has_call() && !filter_sets_fields(f) => {
+                    if let Some(message) = check_conjunction(f, &mut filter_facts) {
+                        self.emit("CQL_FILTER_CONTRADICTION", message, None, true);
+                    }
+                    self.check_inequality_disjunctions(f);
+                }
+                Step::Assign { field, value } if !matches!(value, Value::Call(_)) => {
+                    filter_facts.remove(field.as_str());
+                }
+                Step::Call(call) if keeps_fields(call) => {}
+                Step::Filter(Filter::Not(f)) if matches!(f.as_ref(), Filter::Call(call) if keeps_fields(call)) =>
+                    {}
+                _ => filter_facts.clear(),
+            }
             match step {
                 Step::Filter(f) => {
                     let previous = std::mem::take(&mut self.fields);
@@ -811,7 +844,7 @@ impl Checker<'_> {
                     if !after_aggregate {
                         self.check_or_free_text(f);
                     }
-                    self.check_empty_negations(f, &present);
+                    self.check_empty_negations(f, &present, &filter_facts);
                     present.extend(fields_proven_present(f));
                     narrowed |= narrowing_filter(f);
                     self.projected_reads(
@@ -826,6 +859,7 @@ impl Checker<'_> {
                         for cap in &captures {
                             removed.remove(cap);
                         }
+                        self.written.extend(captures.iter().cloned());
                         if let Some(available) = &mut projected {
                             available.extend(captures);
                         }
@@ -900,6 +934,7 @@ impl Checker<'_> {
                     }
                 }
                 Step::Case(branches) => {
+                    self.check_branch_order(branches.iter().map(retains_every_row));
                     if !branches.iter().any(retains_every_row) && branches.iter().any(sets_fields) {
                         self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
                     }
@@ -933,6 +968,12 @@ impl Checker<'_> {
                     present = merged.present;
                 }
                 Step::Match { field, arms } => {
+                    // The parser has already reported an unquoted `true` in front of other arms.
+                    if !p.advisories.iter().any(|(stage, advice)| {
+                        *stage == index && advice.code == "CQL_UNREACHABLE_BRANCH"
+                    }) {
+                        self.check_branch_order(arms.iter().map(catch_all_arm));
+                    }
                     if !arms.iter().any(catch_all_arm) && arms.iter().any(|(_, p)| sets_fields(p)) {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
                     }
@@ -1380,6 +1421,7 @@ impl Checker<'_> {
                                 for cap in &captures {
                                     removed.remove(cap);
                                 }
+                                self.written.extend(captures.iter().cloned());
                                 if let Some(available) = &mut projected {
                                     available.extend(captures);
                                 }
@@ -1530,7 +1572,44 @@ impl Checker<'_> {
             present,
         };
     }
-    fn check_empty_negations(&mut self, f: &Filter, present: &BTreeSet<String>) {
+    fn check_branch_order(&mut self, mut catches_all: impl ExactSizeIterator<Item = bool>) {
+        let branches = catches_all.len();
+        if let Some(index) = catches_all.position(|all| all)
+            && index + 1 < branches
+        {
+            self.emit("CQL_UNREACHABLE_BRANCH", format!(
+                "The first branch that keeps every event is branch {}. Later branches never run. Move that branch last.",
+                index + 1
+            ), None, true);
+        }
+    }
+    fn check_inequality_disjunctions(&mut self, f: &Filter) {
+        match f {
+            Filter::And(terms) => {
+                for term in terms {
+                    self.check_inequality_disjunctions(term);
+                }
+            }
+            Filter::Or(_) => {
+                if let Some((name, first, second)) = disjoint_inequalities(f, &mut BTreeMap::new())
+                {
+                    let name = field(name);
+                    let first = quote(first);
+                    let second = quote(second);
+                    self.emit("CQL_FILTER_NO_EFFECT", format!(
+                        "This OR always matches because {name} cannot equal both {first} and {second}. To exclude both values, write not in({name}, values=[{first}, {second}])."
+                    ), None, true);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn check_empty_negations(
+        &mut self,
+        f: &Filter,
+        present: &BTreeSet<String>,
+        facts: &BTreeMap<&str, RequiredValue<'_>>,
+    ) {
         let target = match f {
             Filter::Compare {
                 field,
@@ -1553,14 +1632,17 @@ impl Checker<'_> {
         };
         if let Some((field, expr)) = target {
             if !present.contains(field) {
-                self.emit(
-                    "CQL_EMPTY_STRING_NEGATION",
+                let tested = super::ast::field(field);
+                let message = if facts.get(field) == Some(&RequiredValue::Absent) {
                     format!(
-                        "{expr} also matches events where {field} is missing; add {field}=* (or match {field}=/.+/) to require the field to be present."
-                    ),
-                    None,
-                    true,
-                );
+                        "{expr} also matches missing fields. A filter requires {tested} to be absent. Replace that absence filter with {tested}=* to require a present, nonempty value."
+                    )
+                } else {
+                    format!(
+                        "{expr} also matches events where {field} is missing; add {tested}=* (or match {tested}=/.+/) to require the field to be present."
+                    )
+                };
+                self.emit("CQL_EMPTY_STRING_NEGATION", message, None, true);
             }
             return;
         }
@@ -1571,12 +1653,12 @@ impl Checker<'_> {
                     local.extend(fields_proven_present(x));
                 }
                 for x in xs {
-                    self.check_empty_negations(x, &local);
+                    self.check_empty_negations(x, &local, facts);
                 }
             }
             Filter::Or(xs) => {
                 for x in xs {
-                    self.check_empty_negations(x, present);
+                    self.check_empty_negations(x, present, facts);
                 }
             }
             _ => {}
@@ -1652,6 +1734,12 @@ impl Checker<'_> {
                     matches!(op.as_str(), "=" | "!=" | "like"),
                     allows_global && op == "=",
                 );
+                if let Pattern::Text(text) = value
+                    && matches!(op.as_str(), "=" | "!=")
+                {
+                    let values = std::slice::from_ref(text);
+                    self.check_text_patterns(field, values, (op == "!=") != negated, false, None);
+                }
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
                     && !matches!(value,Pattern::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite))
@@ -1719,6 +1807,102 @@ impl Checker<'_> {
             }
             Filter::Bool(_) => {}
         }
+    }
+    /// Reports a quoted regex or a network that a filter compares as text. The suggested form keeps
+    /// every value of an `in()` list, and it ignores case when the list does.
+    fn check_text_patterns(
+        &mut self,
+        name: &str,
+        values: &[String],
+        negative: bool,
+        ignore_case: bool,
+        call: Option<&Call>,
+    ) {
+        let Some(observed) = self.pattern_samples else {
+            return;
+        };
+        let stored = |kind| observed(name, kind, self.nesting > 1);
+        let kinds: Vec<_> = values.iter().map(|value| text_pattern(value)).collect();
+        let is_network = |kind: &Option<TextPattern>| *kind == Some(TextPattern::Network);
+        let networks = kinds.iter().any(is_network)
+            && names_an_address(name)
+            && !self.written.contains(name)
+            && values
+                .iter()
+                .zip(&kinds)
+                .all(|(value, kind)| !is_network(kind) || network_of_addresses(value))
+            && !stored(TextPattern::Network);
+        let Some((found, kind)) = values.iter().zip(&kinds).find_map(|(value, &kind)| {
+            let kind = kind?;
+            match kind {
+                TextPattern::Network => networks,
+                TextPattern::Regex => !stored(kind),
+            }
+            .then_some((quote(value), kind))
+        }) else {
+            return;
+        };
+        let name = field(name);
+        let op = if negative { "!=" } else { "=" };
+        let not = if negative { "not " } else { "" };
+        let (mut subnets, mut listed, mut terms) = (Vec::new(), Vec::new(), Vec::new());
+        for (value, kind) in values.iter().zip(&kinds) {
+            match (kind, value.parse::<std::net::IpAddr>()) {
+                (Some(TextPattern::Regex), _) => {
+                    let cased = !value
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|flags| flags.contains('i'));
+                    let flag = if ignore_case && cased { "i" } else { "" };
+                    terms.push(format!("{name}{op}{value}{flag}"));
+                }
+                (Some(TextPattern::Network), _) if networks => subnets.push(quote(value)),
+                (_, Ok(address)) if networks => {
+                    let bits = if address.is_ipv4() { 32 } else { 128 };
+                    subnets.push(quote(&format!("{value}/{bits}")));
+                }
+                _ if ignore_case => listed.push(quote(value)),
+                _ => terms.push(format!("{name}{op}{}", quote(value))),
+            }
+        }
+        // A function call is a stage or a case branch of its own; it joins no other filter.
+        let mut parts = Vec::new();
+        if networks {
+            let subnet = match subnets.as_slice() {
+                [one] => one.clone(),
+                all => format!("[{}]", all.join(", ")),
+            };
+            parts.push(format!("{not}cidr({name}, subnet={subnet})"));
+        }
+        if !listed.is_empty() {
+            let values = listed.join(", ");
+            parts.push(format!(
+                "{not}in({name}, values=[{values}], ignoreCase=true)"
+            ));
+        }
+        let calls = !parts.is_empty();
+        parts.append(&mut terms);
+        let form = match parts.as_slice() {
+            [one] if calls => format!("the stage {one}"),
+            [one] => one.clone(),
+            all if calls && negative => format!("the stages {}", all.join(" | ")),
+            all if calls => format!("the stage case {{ {} }}", all.join("; ")),
+            all if negative => all.join(" "),
+            all => format!("({})", all.join(" or ")),
+        };
+        let mut hint = match kind {
+            TextPattern::Network => format!("To find addresses in the network, use {form}."),
+            TextPattern::Regex => format!("To match the pattern, use {form}."),
+        };
+        if networks {
+            hint += " The text comparison is right when the field stores networks.";
+        }
+        self.emit(
+            "CQL_PATTERN_AS_TEXT",
+            format!("This filter compares {name} with the text {found}. {hint}"),
+            call,
+            true,
+        );
     }
     fn pattern(&mut self, p: &Pattern, text_filter: bool, allows_global: bool) {
         match p {
@@ -1805,6 +1989,7 @@ impl Checker<'_> {
         }
     }
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
+        self.written.insert(field.into());
         self.mutation(field, call);
         if super::plan::checked_field(field).is_err() {
             self.emit("CQL_OUTPUT_FIELD", "Output field names must be nonempty and cannot contain forbidden control characters.", call, false);
@@ -1894,6 +2079,17 @@ impl Checker<'_> {
         }
         let ordered = resolved.ordered;
         let args = resolved.arguments;
+        if self.pattern_samples.is_some()
+            && spec.name == "in"
+            && !args.values().any(|value| has_parameter(value))
+            && let Some(name) = args.get("field").and_then(|value| value.text())
+            && let Some(Value::Array(values)) = args.get("values")
+        {
+            let values: Vec<_> = values.iter().filter_map(Value::string_value).collect();
+            let ignore_case =
+                args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
+            self.check_text_patterns(name, &values, negated, ignore_case, Some(c));
+        }
         if spec.name == "wildcard" && !args.contains_key("field") {
             self.free_text(Some(c));
         }
@@ -5668,9 +5864,14 @@ fn first_aggregate(name: &str, effect: Effect) -> bool {
         )
 }
 
-fn filters_events(call: &Call) -> bool {
-    catalog::resolve(call)
-        .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
+fn row_preserving_transform(call: &Call) -> bool {
+    catalog::resolve(call).is_some_and(|r| {
+        let removes_invalid = r.function.name == "parseXml"
+            && r.arguments.get("strict").and_then(|v| v.boolean()) == Some(true);
+        r.function.resolved_effect(&r.arguments) == Effect::Transform
+            && r.function.name != "split"
+            && !removes_invalid
+    })
 }
 
 pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
@@ -5681,14 +5882,14 @@ pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
         | Step::Assign {
             value: Value::Call(call),
             ..
-        } => !filters_events(call),
+        } => row_preserving_transform(call),
         Step::Assign { .. } | Step::Link { .. } => true,
         Step::Case(branches) => branches.iter().any(retains_every_row),
         Step::Match { arms, .. } => arms.iter().any(catch_all_arm),
     })
 }
 
-fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
+pub(super) fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
     matches!(pattern, Pattern::Any) && retains_every_row(p)
 }
 
@@ -5715,6 +5916,11 @@ fn filter_sets_fields(filter: &Filter) -> bool {
         Filter::And(filters) | Filter::Or(filters) => filters.iter().any(filter_sets_fields),
         _ => false,
     }
+}
+
+fn keeps_fields(call: &Call) -> bool {
+    catalog::function(&call.name).is_some_and(|f| f.effect == Effect::Filter)
+        && !call_sets_fields(call)
 }
 
 fn call_sets_fields(call: &Call) -> bool {
@@ -6811,6 +7017,229 @@ fn rename_present(args: &BTreeMap<String, &Value>, present: &mut BTreeSet<String
             present.insert(new.into());
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequiredValue<'a> {
+    Absent,
+    Present,
+    Exact(&'a str),
+}
+
+fn scalar_comparison(filter: &Filter) -> Option<(&str, &str, bool)> {
+    let (filter, negated) = match filter {
+        Filter::Not(inner) => (inner.as_ref(), true),
+        _ => (filter, false),
+    };
+    let Filter::Compare {
+        field,
+        op,
+        value: Pattern::Text(text),
+    } = filter
+    else {
+        return None;
+    };
+    if !matches!(op.as_str(), "=" | "!=") || field.contains(['[', ']']) {
+        return None;
+    }
+    Some((field, text, (op == "=") != negated))
+}
+
+fn exact_filter_value(text: &str) -> bool {
+    !text.contains(['*', '?'])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TextPattern {
+    Network,
+    Regex,
+}
+
+fn network_prefix(text: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (address, bits) = text.split_once('/')?;
+    if !bits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (address, bits) = (
+        address.parse::<std::net::IpAddr>().ok()?,
+        bits.parse().ok()?,
+    );
+    (bits <= if address.is_ipv4() { 32 } else { 128 }).then_some((address, bits))
+}
+
+/// Whether `text` is the prefix of one network: not of every address, as in `0.0.0.0/0`, and not
+/// a host with its prefix length, as in `192.168.1.10/24`.
+fn network_of_addresses(text: &str) -> bool {
+    network_prefix(text).is_some_and(|(address, bits)| {
+        let host = match address {
+            std::net::IpAddr::V4(a) => u32::MAX
+                .checked_shr(bits.into())
+                .is_some_and(|mask| a.to_bits() & mask != 0),
+            std::net::IpAddr::V6(a) => u128::MAX
+                .checked_shr(bits.into())
+                .is_some_and(|mask| a.to_bits() & mask != 0),
+        };
+        bits > 0 && !host
+    })
+}
+
+/// Whether the last word of a field name says that the field holds one address, as in `src_ip`,
+/// `RemoteAddressIP4` and `sourceIPAddress`, and no word says that it holds a network, as in `cidrIp`.
+fn names_an_address(name: &str) -> bool {
+    let name = name.replace("IPv", "Ipv");
+    let mut spaced = String::with_capacity(name.len() + 8);
+    let mut previous = ' ';
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next_is_lowercase = chars.peek().is_some_and(char::is_ascii_lowercase);
+        if c.is_ascii_uppercase()
+            && (previous.is_ascii_lowercase() || previous.is_ascii_uppercase() && next_is_lowercase)
+        {
+            spaced.push(' ');
+        }
+        spaced.push(if c.is_ascii_alphabetic() {
+            c.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+        previous = c;
+    }
+    let words: Vec<_> = spaced.split_whitespace().collect();
+    let holds_network = |word: &&str| {
+        matches!(
+            word.strip_suffix('s').unwrap_or(word),
+            "cidr"
+                | "subnet"
+                | "net"
+                | "network"
+                | "prefix"
+                | "range"
+                | "block"
+                | "route"
+                | "mask"
+                | "acl"
+        )
+    };
+    matches!(
+        words.last(),
+        Some(&("ip" | "ipv" | "aip" | "addr" | "address"))
+    ) && !words.iter().any(holds_network)
+}
+
+/// Whether the text between two slashes has syntax that only a regex has. Directories and routes
+/// such as `/mnt/d`, `/$metadata/`, `/(admin)/` and `/[id]/` have none.
+fn has_regex_syntax(pattern: &str) -> bool {
+    let placeholder = pattern
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| !inner.contains(['[', ']']));
+    let (mut escaped, mut groups) = (false, 0);
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|(_, c)| *c);
+        if std::mem::take(&mut escaped) {
+            if c.is_ascii_alphabetic() {
+                return true;
+            }
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '^' if at == 0 && next.is_some() => return true,
+            '$' if at > 0 && next.is_none() => return true,
+            '.' if matches!(next, Some('*' | '+')) => return true,
+            '[' if !placeholder => return true,
+            '(' => groups += 1,
+            ')' => groups -= 1,
+            '|' if groups > 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn text_pattern(text: &str) -> Option<TextPattern> {
+    if network_prefix(text).is_some() {
+        return Some(TextPattern::Network);
+    }
+    let (pattern, flags) = text.strip_prefix('/')?.rsplit_once('/')?;
+    (has_regex_syntax(pattern)
+        && super::parser::valid_literal_regex_flags(flags)
+        && escape_regex_delimiter(pattern) == pattern
+        && regex_syntax(pattern).is_ok())
+    .then_some(TextPattern::Regex)
+}
+
+fn different_exact_values(a: &str, b: &str) -> bool {
+    a != b && !matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn check_conjunction<'a>(
+    filter: &'a Filter,
+    required: &mut BTreeMap<&'a str, RequiredValue<'a>>,
+) -> Option<String> {
+    if let Filter::And(terms) = filter {
+        return terms
+            .iter()
+            .find_map(|term| check_conjunction(term, required));
+    }
+    let (name, text, equal) = scalar_comparison(filter)?;
+    let next = if text == "*" {
+        if equal {
+            RequiredValue::Present
+        } else {
+            RequiredValue::Absent
+        }
+    } else if equal && exact_filter_value(text) {
+        RequiredValue::Exact(text)
+    } else {
+        return None;
+    };
+    use RequiredValue::{Absent, Exact, Present};
+    let prior = required.entry(name).or_insert(next);
+    match (*prior, next) {
+        (Absent, Present | Exact(_)) | (Present | Exact(_), Absent) => {
+            let name = field(name);
+            Some(format!(
+                "These filters require {name} to be both present and absent. Keep only the intended condition."
+            ))
+        }
+        (Exact(a), Exact(b)) if different_exact_values(a, b) => {
+            let name = field(name);
+            let a = quote(a);
+            let b = quote(b);
+            let filters =
+                format!("{name}={a} and {name}={b} cannot both match. To match either value,");
+            let alternatives = if name.starts_with('#') {
+                format!("write ({name}={a} or {name}={b}).")
+            } else {
+                format!("write in({name}, values=[{a}, {b}]).")
+            };
+            Some(format!("{filters} {alternatives}"))
+        }
+        (Present, Exact(_)) => {
+            *prior = next;
+            None
+        }
+        _ => None,
+    }
+}
+
+fn disjoint_inequalities<'a>(
+    filter: &'a Filter,
+    excluded: &mut BTreeMap<&'a str, &'a str>,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if let Filter::Or(terms) = filter {
+        return terms
+            .iter()
+            .find_map(|term| disjoint_inequalities(term, excluded));
+    }
+    let (name, text, equal) = scalar_comparison(filter)?;
+    if equal || !exact_filter_value(text) {
+        return None;
+    }
+    let first = *excluded.entry(name).or_insert(text);
+    different_exact_values(first, text).then_some((name, first, text))
 }
 
 fn fields_proven_present(filter: &Filter) -> BTreeSet<String> {
