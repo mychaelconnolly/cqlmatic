@@ -734,6 +734,8 @@ fn brief_with_every_notice_and_the_largest_counts_stays_within_the_bound() {
     for retained in [
         RetainedRun::Settle(usize::MAX),
         RetainedRun::Unreadable(usize::MAX),
+        RetainedRun::LostPack(usize::MAX),
+        RetainedRun::LostReceipt(usize::MAX),
         RetainedRun::ProducerMismatch(usize::MAX),
     ] {
         let mut advised = assess_at(&state, &[], NOW).unwrap();

@@ -56,9 +56,16 @@ impl Inventory {
     }
 
     fn status(&self) -> Output {
-        cli_support::binary_in(env!("CARGO_BIN_EXE_cqlmatic"), &self.root)
+        self.status_with(&[])
+    }
+
+    fn status_with(&self, flags: &[&str]) -> Output {
+        let binary = std::env::var_os("CQLMATIC_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_cqlmatic").into());
+        cli_support::binary_in(binary, &self.root)
             .args(["status", "--json", "--state"])
             .arg(&self.state)
+            .args(flags)
             .output()
             .unwrap()
     }
@@ -210,6 +217,50 @@ fn imports_refuse_damaged_or_missing_snapshots_without_changing_state() {
 }
 
 #[test]
+fn status_reports_unavailable_history_and_a_new_inventory_can_import_the_active_pack() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let active = PathBuf::from(inventory.read().active_pack.unwrap().path);
+    let before = fs::read(&inventory.state).unwrap();
+
+    for (contents, issue) in [
+        (None, "does not exist"),
+        (Some(b"{".to_vec()), "Invalid pack JSON"),
+        (Some(fs::read(&active).unwrap()), "digest differs"),
+    ] {
+        if let Some(contents) = contents {
+            fs::write(&retained, contents).unwrap();
+        } else {
+            fs::remove_file(&retained).unwrap();
+        }
+        let status = ok(inventory.status());
+        assert_eq!(status["active_pack"]["path"], json!(active));
+        let guidance = status["next_actions"].as_array().unwrap();
+        assert!(
+            guidance
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|step| { step.contains(retained.to_str().unwrap()) && step.contains(issue) }),
+            "{guidance:?}"
+        );
+        assert_eq!(fs::read(&inventory.state).unwrap(), before);
+        let brief = ok(inventory.status_with(&["--brief"]));
+        let notices = brief["notices"].as_array().unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice["code"] == "INVENTORY_EVIDENCE")
+        );
+        assert!(!brief.to_string().contains("pack.json"), "{brief}");
+    }
+
+    let replacement = Inventory::new();
+    replacement.confirm();
+    ok(replacement.request(json!({"kind":"import-pack","pack_file":active}), &[]));
+    assert!(ok(replacement.status())["active_pack"]["path"].is_string());
+}
+
+#[test]
 fn status_refuses_a_damaged_active_pack_and_one_of_another_environment() {
     let inventory = Inventory::new();
     inventory.imports();
@@ -219,7 +270,8 @@ fn status_refuses_a_damaged_active_pack_and_one_of_another_environment() {
         assert_eq!(result.status.code(), Some(2), "{result:?}");
         let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
         assert_eq!(diagnostic["code"], code, "{diagnostic}");
-        assert_eq!(diagnostic["message"], message);
+        let text = diagnostic["message"].as_str().unwrap();
+        assert!(text.contains(&active) && text.contains(message), "{text}");
     };
     ok(inventory.status());
 
@@ -258,6 +310,210 @@ fn import_accepts_a_reformatted_retained_pack() {
     fs::write(retained, serde_json::to_vec(&pack).unwrap()).unwrap();
     let result = ok(inventory.request(inventory.import_action(3), &[]));
     assert_eq!(result["action"]["pack_updated"], true);
+}
+
+#[test]
+fn prune_lists_and_removes_only_leftovers_owned_by_the_selected_inventory() {
+    let inventory = Inventory::new();
+    inventory.confirm();
+    ok(inventory.request(inventory.import_action(1), &[]));
+    let saved = inventory.read();
+    let active = PathBuf::from(saved.active_pack.unwrap().path);
+    let parent = inventory.state.parent().unwrap();
+    let prefix = active
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let prefix = prefix.rsplit_once('-').unwrap().0;
+    let orphan = parent.join(format!("{prefix}-2"));
+    let empty = parent.join(format!("{prefix}-5"));
+    let complete = parent.join(format!("{prefix}-6"));
+    let occupied = parent.join(format!("{prefix}-3"));
+    let foreign = parent.join("inventory-000000000000-import-2");
+    let shared = parent.join(format!("{prefix}-4"));
+    for path in [&occupied, &foreign, &shared, &complete] {
+        fs::create_dir(path).unwrap();
+        fs::copy(&active, path.join("pack.json")).unwrap();
+    }
+    for path in [&orphan, &empty] {
+        fs::create_dir(path).unwrap();
+    }
+    let pack = fs::read(&active).unwrap();
+    fs::write(orphan.join("pack.json"), &pack[..pack.len() / 2]).unwrap();
+    fs::write(empty.join(".pack.json.lock"), b"").unwrap();
+    fs::write(orphan.join(".pack.json.lock"), b"").unwrap();
+    fs::write(occupied.join("notes.txt"), b"keep").unwrap();
+
+    let mut sibling = inventory.read();
+    sibling.packs[0].path = shared.join("pack.json").to_str().unwrap().into();
+    sibling.active_pack = Some(sibling.packs[0].clone());
+    fs::write(
+        parent.join("sibling.json"),
+        serde_json::to_vec(&sibling).unwrap(),
+    )
+    .unwrap();
+
+    let owner = inventory.state.canonicalize().unwrap();
+    let key = cqlmatic::sha256_hex(owner.to_str().unwrap().as_bytes());
+    let temporary = parent.join(format!(".cqlmatic-{}-1-0.tmp", &key[..12]));
+    let legacy = parent.join(".cqlmatic-1-0.tmp");
+    let unrelated = parent.join(format!(".cqlmatic-{}-1-no.tmp", &key[..12]));
+    for path in [&temporary, &legacy, &unrelated] {
+        fs::write(path, b"interrupted write").unwrap();
+    }
+
+    let before = fs::read(&inventory.state).unwrap();
+    let preview = ok(inventory.request(prune(true), &[]));
+    assert_eq!(preview["action"]["eligible_count"], 3, "{preview}");
+    let items = preview["action"]["items"].as_array().unwrap();
+    for path in [&orphan, &empty, &temporary] {
+        assert!(
+            items.iter().any(|item| item["path"] == json!(path)),
+            "{items:?}"
+        );
+        assert!(path.exists());
+    }
+
+    let applied = ok(inventory.request(prune(false), &[]));
+    for action in [&preview["action"], &applied["action"]] {
+        assert_eq!(
+            unreferenced(action),
+            [occupied.as_path(), &complete],
+            "{action}"
+        );
+        assert_eq!(action["kept_count"], 3, "{action}");
+    }
+    assert_eq!(applied["action"]["removed_count"], 3, "{applied}");
+    assert_eq!(applied["action"]["marked_count"], 0);
+    assert_eq!(fs::read(&inventory.state).unwrap(), before);
+    assert!(!orphan.exists() && !empty.exists() && !temporary.exists());
+    for path in [
+        &active,
+        &occupied,
+        &foreign,
+        &shared,
+        &complete.join("pack.json"),
+        &legacy,
+        &unrelated,
+    ] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    let repeated = ok(inventory.request(prune(false), &[]));
+    assert_eq!(repeated["action"]["removed_count"], 0);
+}
+
+/// The import folders that prune keeps because no state file in their folder names them.
+fn unreferenced(action: &Value) -> Vec<PathBuf> {
+    let kept = action["kept"].as_array().unwrap().iter();
+    kept.filter(|item| item["reason"] == "unreferenced-import")
+        .map(|item| item["path"].as_str().unwrap().into())
+        .collect()
+}
+
+#[test]
+fn prune_keeps_the_map_of_an_inventory_that_was_moved_or_put_away() {
+    // Moved to another folder, replaced by an older backup, or set aside after damage: another
+    // state file still needs the map, and prune cannot see that file.
+    for case in ["moved", "backup", "damaged"] {
+        let inventory = Inventory::new();
+        inventory.confirm();
+        let backup = fs::read(&inventory.state).unwrap();
+        ok(inventory.request(inventory.import_action(1), &[]));
+        let saved = fs::read(&inventory.state).unwrap();
+        let active = PathBuf::from(inventory.read().active_pack.unwrap().path);
+        let folder = inventory.root.join("elsewhere");
+        fs::create_dir(&folder).unwrap();
+        let moved = Inventory {
+            root: folder.clone(),
+            state: folder.join("state.json"),
+        };
+        match case {
+            "moved" => {
+                fs::rename(&inventory.state, &moved.state).unwrap();
+                ok(moved.status());
+                inventory.confirm();
+            }
+            "backup" => fs::write(&inventory.state, &backup).unwrap(),
+            _ => {
+                fs::write(inventory.state.with_file_name("state.json.broken"), b"").unwrap();
+                fs::remove_file(&inventory.state).unwrap();
+                inventory.confirm();
+            }
+        }
+
+        for dry_run in [true, false] {
+            let action = ok(inventory.request(prune(dry_run), &[]))["action"].take();
+            assert_eq!(action["eligible_count"], 0, "{case}: {action}");
+            assert_eq!(
+                unreferenced(&action),
+                [active.parent().unwrap()],
+                "{case}: {action}"
+            );
+        }
+        match case {
+            "moved" => {
+                let status = ok(moved.status());
+                assert_eq!(status["active_pack"]["path"], json!(active));
+            }
+            "backup" => {
+                fs::write(&inventory.state, &saved).unwrap();
+                ok(inventory.status());
+            }
+            _ => {
+                ok(inventory.request(json!({"kind":"import-pack","pack_file":active}), &[]));
+            }
+        }
+    }
+}
+
+#[test]
+fn prune_removes_only_an_import_that_never_finished_writing() {
+    let inventory = Inventory::new();
+    inventory.confirm();
+    ok(inventory.request(inventory.import_action(1), &[]));
+    let active = PathBuf::from(inventory.read().active_pack.unwrap().path);
+    let folder = active.parent().unwrap().to_str().unwrap();
+    let folder = PathBuf::from(format!("{}-2", folder.rsplit_once('-').unwrap().0));
+    fs::create_dir(&folder).unwrap();
+    // Another release can write a pack that this one does not read.
+    let mut newer: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    newer["format_version"] = json!(99);
+    fs::write(folder.join("pack.json"), newer.to_string()).unwrap();
+    let action = ok(inventory.request(prune(false), &[]))["action"].take();
+    assert_eq!(unreferenced(&action), [folder.as_path()], "{action}");
+    assert_eq!(action["removed_count"], 0, "{action}");
+
+    let pack = fs::read(&active).unwrap();
+    fs::write(folder.join("pack.json"), &pack[..pack.len() / 2]).unwrap();
+    let action = ok(inventory.request(prune(false), &[]))["action"].take();
+    assert_eq!(action["removed_count"], 1, "{action}");
+    assert!(!folder.exists() && active.exists());
+}
+
+#[test]
+fn prune_keeps_every_import_folder_while_a_neighbouring_state_file_cannot_be_read() {
+    let inventory = Inventory::new();
+    inventory.confirm();
+    ok(inventory.request(inventory.import_action(1), &[]));
+    let active = PathBuf::from(inventory.read().active_pack.unwrap().path);
+    let folder = active.parent().unwrap().to_str().unwrap();
+    let folder = PathBuf::from(format!("{}-2", folder.rsplit_once('-').unwrap().0));
+    fs::create_dir(&folder).unwrap();
+    let neighbour = inventory.state.with_file_name("neighbour.json");
+    fs::write(&neighbour, b"{\"format\":\"cqlmatic-inventory-state\",").unwrap();
+    for dry_run in [true, false] {
+        let action = ok(inventory.request(prune(dry_run), &[]))["action"].take();
+        assert_eq!(action["eligible_count"], 0, "{action}");
+        assert_eq!(action["warnings"][0]["path"], json!(neighbour), "{action}");
+        assert!(folder.exists());
+    }
+    fs::remove_file(&neighbour).unwrap();
+    let action = ok(inventory.request(prune(false), &[]))["action"].take();
+    assert_eq!(action["removed_count"], 1, "{action}");
+    assert!(!folder.exists());
 }
 
 #[test]
@@ -584,6 +840,18 @@ fn prune_liveness() {
     assert_eq!(state.packs[0].content_digest, state.packs[2].content_digest);
     let old = Path::new(&state.packs[0].path);
     let active = Path::new(&state.packs[2].path);
+    let backup = inventory.root.join("older-copy.json");
+    fs::rename(old, &backup).unwrap();
+    let status = ok(inventory.status());
+    assert_eq!(status["active_pack"]["path"], json!(active));
+    assert!(
+        status["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| { step.as_str().unwrap().contains(old.to_str().unwrap()) })
+    );
+    fs::rename(&backup, old).unwrap();
     ok(inventory.request(prune(false), &[]));
     assert!(!old.exists());
     assert!(active.exists());
@@ -1619,4 +1887,79 @@ fn prune_selector_receipt_cleanup_and_retry() {
     let partial_failed = ok(inventory.request(failed_prune, &[]));
     assert_eq!(partial_failed["action"]["partial_remove_count"], 1);
     assert_eq!(fs::read(&failed_selectors).unwrap(), b"user selectors file");
+}
+
+#[test]
+fn a_lost_run_file_is_named_instead_of_the_checkpoint_that_is_there() {
+    let inventory = Inventory::new();
+    inventory.confirm();
+    inventory.prepare();
+    inventory.settle(0, 10);
+    inventory.prepare();
+    inventory.settle(1, 10);
+    let run = inventory.read().discovery_runs[0].clone();
+    let steps = |status: &Value| -> Vec<String> {
+        serde_json::from_value(status["next_actions"].clone()).unwrap()
+    };
+    let prepare = json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z",
+        "end":NOW,"max_queries":9,"max_seconds":600});
+
+    for (path, named_by_status) in [(&run.pack_path, true), (&run.receipt_path, false)] {
+        let file = Path::new(path);
+        let original = fs::read(file).unwrap();
+        for changed in [false, true] {
+            if changed {
+                fs::write(file, b"{").unwrap();
+            } else {
+                fs::remove_file(file).unwrap();
+            }
+            let status = ok(inventory.status());
+            let steps = steps(&status);
+            assert!(
+                !steps.iter().any(|step| step.contains("The checkpoint of")),
+                "{steps:?}"
+            );
+            let about: Vec<_> = steps
+                .iter()
+                .filter(|step| step.contains(path.as_str()) || step.contains("run_index 0"))
+                .collect();
+            assert_eq!(about.len(), 1, "{steps:?}");
+            assert_eq!(about[0].contains(path.as_str()), named_by_status);
+            assert!(
+                named_by_status || about[0].contains("receipt_path"),
+                "{about:?}"
+            );
+            // No other step offers a search that the lost file refuses.
+            assert!(
+                !steps.iter().any(|step| step.contains("prepare-scout")),
+                "{steps:?}"
+            );
+            let brief = ok(inventory.status_with(&["--brief"]));
+            assert!(!brief.to_string().contains(".json"), "{brief}");
+            assert!(!brief.to_string().contains("The checkpoint of"), "{brief}");
+
+            let refused = inventory.request(prepare.clone(), &[]);
+            assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+            let refused: Value = serde_json::from_slice(&refused.stderr).unwrap();
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains(path.as_str()), "{message}");
+            assert!(message.contains("separate inventory"), "{message}");
+            assert_eq!(refused["pointer"], "/discovery_runs/0");
+            let refused = inventory.request(prepare.clone(), &["--brief"]);
+            let refused = String::from_utf8([refused.stdout, refused.stderr].concat()).unwrap();
+            assert!(!refused.contains(".json"), "{refused}");
+            assert!(!refused.contains("checkpoint could not"), "{refused}");
+        }
+        fs::write(file, original).unwrap();
+    }
+
+    let checkpoint = Path::new(&run.state_path);
+    fs::remove_file(checkpoint).unwrap();
+    let steps = steps(&ok(inventory.status()));
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("The checkpoint of discovery run_index 0 is missing")),
+        "{steps:?}"
+    );
 }

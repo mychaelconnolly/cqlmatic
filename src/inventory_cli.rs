@@ -146,8 +146,17 @@ fn fail(message: &str) -> Diagnostic {
 fn discovery_run_failure(index: usize, message: &str) -> Diagnostic {
     discovery_run_diagnostic(index, fail(message))
 }
+fn names_run_file(message: &str) -> bool {
+    [mcp::RUN_PACK_PROBLEM, mcp::RUN_RECEIPT_PROBLEM]
+        .iter()
+        .any(|problem| message.contains(problem))
+}
+
 fn discovery_run_diagnostic(index: usize, mut diagnostic: Diagnostic) -> Diagnostic {
     if diagnostic.pointer.is_none() {
+        if names_run_file(&diagnostic.message) {
+            diagnostic.message = format!("{} {SNAPSHOT_LOST}", diagnostic.message);
+        }
         diagnostic.message = format!("Discovery run_index {index}: {}", diagnostic.message);
         diagnostic.pointer = Some(format!("/discovery_runs/{index}"));
     }
@@ -257,6 +266,14 @@ const INCOMPATIBLE_SELECTOR_PREFIX: &str =
 const INVENTORY_EXISTS: &str = "Inventory already exists; ";
 const UNRESOLVED_DISCOVERY: &str = "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search.";
 const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restore the file at this run's state_path in full status before preparing another run.";
+const INVENTORY_STATE_LIMIT: &str = "The inventory state would exceed 256 MiB. For a parser import, supply fewer parser definitions.";
+const SNAPSHOT_PROBLEM: &str = "Cannot use retained inventory snapshot";
+const SNAPSHOT_PROBLEM_BRIEF: &str =
+    "A retained inventory snapshot is missing, unreadable or changed.";
+const RUN_FILE_PROBLEM_BRIEF: &str =
+    "The saved pack or receipt of a discovery run is missing, unreadable or changed.";
+const SNAPSHOT_LOST: &str =
+    "If it is lost, confirm the target in a separate inventory and import the last good pack.";
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
@@ -268,6 +285,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         return Some(reason);
     }
     Some(match (code, message) {
+        ("LOCAL_SIZE", INVENTORY_STATE_LIMIT) => INVENTORY_STATE_LIMIT,
+        (_, msg) if msg.starts_with(SNAPSHOT_PROBLEM) => SNAPSHOT_PROBLEM_BRIEF,
         ("INVENTORY_INPUT", msg) if msg.starts_with(INCOMPATIBLE_SELECTOR_PREFIX) => {
             INCOMPATIBLE_SELECTOR_PREFIX
         }
@@ -314,7 +333,7 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         }
         (
             "INVENTORY_INPUT",
-            "Cannot resolve evidence path." | "Retained inventory snapshot does not exist.",
+            "Cannot resolve evidence path.",
         ) => "An evidence file is missing or unreadable.",
         (
             "INVENTORY_INPUT",
@@ -510,6 +529,7 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ("PACK_JSON", _) => "The pack JSON is invalid.",
         ("PACK_DIGEST", _) => "The pack digest does not match.",
         ("PACK_VERSION", _) => "The pack format is unsupported. Export a compatible pack.",
+        ("MCP_STATE_TAMPERED", msg) if names_run_file(msg) => RUN_FILE_PROBLEM_BRIEF,
         ("MCP_STATE_TAMPERED", _) => "The checkpoint could not be verified.",
         ("MCP_STATE_RESTART", _) => "The checkpoint format or discovery algorithm is incompatible.",
         (
@@ -729,21 +749,26 @@ pub(crate) fn read_with_pack_reload<S, P>(
 
 pub(crate) fn read_consistent<T>(
     path: &Path,
+    read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    read_consistent_when(path, read, |_| true)
+}
+
+/// Reads again when the state changed during a read that failed or whose result is not `settled`.
+fn read_consistent_when<T>(
+    path: &Path,
     mut read: impl FnMut(&[u8]) -> Result<T, Diagnostic>,
+    settled: impl Fn(&T) -> bool,
 ) -> Result<T, Diagnostic> {
     let mut bytes = storage::read_bytes(path, MAX_STATE_BYTES)?;
     for retries in 0..=3 {
-        match read(&bytes) {
-            Ok(result) => return Ok(result),
-            Err(error) => {
-                if retries == 3 {
-                    return Err(error);
-                }
-                match storage::read_bytes(path, MAX_STATE_BYTES) {
-                    Ok(current) if current != bytes => bytes = current,
-                    _ => return Err(error),
-                }
-            }
+        let result = read(&bytes);
+        if retries == 3 || result.as_ref().is_ok_and(&settled) {
+            return result;
+        }
+        match storage::read_bytes(path, MAX_STATE_BYTES) {
+            Ok(current) if current != bytes => bytes = current,
+            _ => return result,
         }
     }
     unreachable!("the final read returns its result")
@@ -753,7 +778,7 @@ fn read_status(
     path: &Path,
     include_quiet_census: bool,
 ) -> Result<(InventoryState, InventoryStatus), Diagnostic> {
-    let (state, report, _) = read_status_packs(path, include_quiet_census)?;
+    let (state, report, _) = read_status_with_history(path, include_quiet_census, true)?;
     Ok((state, report))
 }
 
@@ -761,28 +786,60 @@ fn read_status_packs(
     path: &Path,
     include_quiet_census: bool,
 ) -> Result<(InventoryState, InventoryStatus, Vec<Pack>), Diagnostic> {
-    let (state, loaded) = if crate::setup_cli::private_input_exists(path)? {
-        read_with_pack_reload(
+    read_status_with_history(path, include_quiet_census, false)
+}
+
+fn read_status_with_history(
+    path: &Path,
+    include_quiet_census: bool,
+    allow_unneeded_history: bool,
+) -> Result<(InventoryState, InventoryStatus, Vec<Pack>), Diagnostic> {
+    let assess = |state: InventoryState| {
+        let mut problems = Vec::new();
+        let loaded = packs_with_history(&state, allow_unneeded_history.then_some(&mut problems))?;
+        let mut report = live_status_options(
+            &state,
             path,
-            |bytes| {
-                let state: InventoryState = serde_json::from_slice(bytes)
-                    .map_err(|error| inventory_decode_error(&error.to_string()))?;
-                state.validate()?;
-                Ok(state)
-            },
-            packs,
-        )?
-    } else {
-        (InventoryState::new(&discovery::timestamp())?, vec![])
+            &loaded,
+            &discovery::timestamp(),
+            include_quiet_census,
+        )?;
+        // The problem already names the pack that blocks this run.
+        if let Some(inventory::RetainedRun::LostPack(index)) = report.retained_run_blocker
+            && let pack = &state.discovery_runs[index].pack_path
+            && problems.iter().any(|problem| problem.contains(pack))
+        {
+            let step = inventory::lost_pack_step(index);
+            report.next_actions.retain(|action| *action != step);
+        }
+        report.next_actions.splice(..0, problems);
+        Ok((state, report, loaded))
     };
-    let report = live_status_options(
-        &state,
+    if !crate::setup_cli::private_input_exists(path)? {
+        return assess(InventoryState::new(&discovery::timestamp())?);
+    }
+    read_consistent_when(
         path,
-        &loaded,
-        &discovery::timestamp(),
-        include_quiet_census,
-    )?;
-    Ok((state, report, loaded))
+        |bytes| {
+            let state: InventoryState = serde_json::from_slice(bytes)
+                .map_err(|error| inventory_decode_error(&error.to_string()))?;
+            state.validate()?;
+            assess(state)
+        },
+        |(_, report, _)| !reports_lost_file(report),
+    )
+}
+
+/// A file that a prune removed during the read looks lost too.
+fn reports_lost_file(report: &InventoryStatus) -> bool {
+    use inventory::RetainedRun::{LostPack, LostReceipt, Unreadable};
+    matches!(
+        report.retained_run_blocker,
+        Some(Unreadable(_) | LostPack(_) | LostReceipt(_))
+    ) || report
+        .next_actions
+        .iter()
+        .any(|step| step.starts_with(SNAPSHOT_PROBLEM))
 }
 
 fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
@@ -793,75 +850,130 @@ fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
 fn load_packs<T>(
     state: &InventoryState,
     mut read: impl FnMut(&PackReference, &Path) -> Result<Option<T>, Diagnostic>,
+    mut on_error: impl FnMut(&PackReference, Diagnostic) -> Result<(), Diagnostic>,
 ) -> Result<Vec<T>, Diagnostic> {
     verify_native_snapshots(state)?;
+    #[cfg(test)]
+    concurrent_command("packs");
     let mut packs = Vec::new();
     for reference in state.packs.iter().filter(|p| p.pruned_at.is_none()) {
         let path = Path::new(&reference.path);
-        if !crate::setup_cli::private_input_exists(path)? {
-            return Err(fail("Retained inventory snapshot does not exist."));
-        }
-        if let Some(pack) = read(reference, path)? {
-            packs.push(pack);
+        let result = crate::setup_cli::private_input_exists(path).and_then(|exists| {
+            if exists {
+                read(reference, path)
+            } else {
+                Err(fail("Retained inventory snapshot does not exist."))
+            }
+        });
+        match result {
+            Ok(pack) => packs.extend(pack),
+            Err(mut error) => {
+                error.message = format!(
+                    "{SNAPSHOT_PROBLEM} at {}. {} Restore the original file. {SNAPSHOT_LOST}",
+                    path.display(),
+                    error.message
+                );
+                on_error(reference, error)?;
+            }
         }
     }
     Ok(packs)
 }
 
 #[cfg(test)]
+type ConcurrentCommand = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
 thread_local! {
     static RETAINED_PACK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONCURRENT_COMMAND: std::cell::RefCell<Option<ConcurrentCommand>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the command that a test placed before this stage of a lock-free read.
+#[cfg(test)]
+fn concurrent_command(stage: &str) {
+    let due = CONCURRENT_COMMAND.with_borrow_mut(|step| step.take_if(|(at, _)| *at == stage));
+    if let Some((_, run)) = due {
+        run();
+    }
 }
 
 fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
+    packs_with_history(state, None)
+}
+
+fn packs_with_history(
+    state: &InventoryState,
+    mut problems: Option<&mut Vec<String>>,
+) -> Result<Vec<Pack>, Diagnostic> {
     let needed_digests = needed_snapshot_digests(state);
-    load_packs(state, |reference, path| {
-        let needed = needed_digests
+    let needed = |reference: &PackReference| {
+        needed_digests
             .as_ref()
-            .is_none_or(|digests| digests.contains(reference.content_digest.as_str()));
-        let bytes = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
-        if !needed
-            && state.target.as_ref().is_some_and(|target| {
-                storage::matches_retained_pack(
-                    &bytes,
-                    &reference.content_digest,
-                    &target.environment,
-                )
-            })
-        {
-            return Ok(None);
-        }
-        #[cfg(test)]
-        RETAINED_PACK_READS.set(RETAINED_PACK_READS.get() + 1);
-        let mut pack = storage::decode_pack(&bytes)?;
-        if state
-            .target
-            .as_ref()
-            .is_some_and(|target| target.environment != pack.environment)
-        {
-            return Err(Diagnostic::error(
-                "INVENTORY_EVIDENCE",
-                "Referenced pack belongs to another target environment.",
-            ));
-        }
-        if reference.content_digest != pack.content_digest {
-            return Err(Diagnostic::error(
-                "INVENTORY_EVIDENCE",
-                "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
-            ));
-        }
-        if state.active_pack.as_ref().is_some_and(|active| {
-            Path::new(&active.path) == path && active.content_digest == pack.content_digest
-        }) {
-            pack.bind_selector_review(selectors::confirmed(
-                state,
-                path,
-                &pack.content_digest,
-                &pack.data.sources,
-            ));
-        }
-        Ok(needed.then_some(pack))
-    })
+            .is_none_or(|digests| digests.contains(reference.content_digest.as_str()))
+    };
+    load_packs(
+        state,
+        |reference, path| {
+            let needed = needed(reference);
+            let bytes = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
+            if !needed
+                && state.target.as_ref().is_some_and(|target| {
+                    storage::matches_retained_pack(
+                        &bytes,
+                        &reference.content_digest,
+                        &target.environment,
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            RETAINED_PACK_READS.set(RETAINED_PACK_READS.get() + 1);
+            let mut pack = storage::decode_pack(&bytes)?;
+            if state
+                .target
+                .as_ref()
+                .is_some_and(|target| target.environment != pack.environment)
+            {
+                return Err(Diagnostic::error(
+                    "INVENTORY_EVIDENCE",
+                    "Referenced pack belongs to another target environment.",
+                ));
+            }
+            if reference.content_digest != pack.content_digest {
+                return Err(Diagnostic::error(
+                    "INVENTORY_EVIDENCE",
+                    "The pack digest differs from its saved reference.",
+                ));
+            }
+            if state.active_pack.as_ref().is_some_and(|active| {
+                Path::new(&active.path) == path && active.content_digest == pack.content_digest
+            }) {
+                pack.bind_selector_review(selectors::confirmed(
+                    state,
+                    path,
+                    &pack.content_digest,
+                    &pack.data.sources,
+                ));
+            }
+            Ok(needed.then_some(pack))
+        },
+        |reference, error| {
+            let repeated_active_digest = state.active_pack.as_ref().is_some_and(|active| {
+                active.content_digest == reference.content_digest && active.path != reference.path
+            });
+            if let Some(problems) = problems.as_deref_mut()
+                && (!needed(reference) || repeated_active_digest)
+            {
+                problems.push(error.message);
+                Ok(())
+            } else {
+                Err(error)
+            }
+        },
+    )
 }
 
 fn needed_snapshot_digests(state: &InventoryState) -> Option<BTreeSet<&str>> {
@@ -1546,6 +1658,16 @@ fn status_brief(
     session_id: Option<&str>,
 ) -> Value {
     let mut brief = inventory::brief(report, session_id);
+    if report
+        .next_actions
+        .iter()
+        .any(|step| step.starts_with(SNAPSHOT_PROBLEM))
+    {
+        brief["notices"].as_array_mut().expect("status notices").push(json!({
+            "code":"INVENTORY_EVIDENCE","severity":"warning",
+            "message":"A historical snapshot is unavailable. Read the full status output for its path and recovery steps."
+        }));
+    }
     if report.default_inventory.is_some() {
         brief["default_inventory"] = json!("chosen");
     }
@@ -2745,7 +2867,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
         ("DISCOVERY_MAP_FULL", _) => (
             "DISCOVERY_MAP_FULL",
             "The map has no room for this source.",
-            "Map this source in a separate inventory.",
+            "Map this source in a separate inventory: pass --state FILE with a new file to each inventory command. To check queries on it, pass --inventory-state FILE.",
         ),
         ("DISCOVERY_EVIDENCE", _) => (
             "DISCOVERY_EVIDENCE",
@@ -2916,7 +3038,11 @@ fn reservation_diagnostic(error: Diagnostic, outstanding: bool) -> Value {
         | "SETUP_PROTECTION" => true,
         _ => false,
     };
-    let message = if fixed {
+    let message = if fixed && error.message.contains(SNAPSHOT_PROBLEM) {
+        SNAPSHOT_PROBLEM_BRIEF
+    } else if fixed && names_run_file(&error.message) {
+        RUN_FILE_PROBLEM_BRIEF
+    } else if fixed {
         &error.message
     } else if outstanding {
         "The reservation reported an error."
@@ -4273,6 +4399,152 @@ fn cleanup_prune_unit(
         .map_err(|error| storage::access_error("LOCAL_IO", "could not be synced", parent, &error))
 }
 
+struct PruneLeftover {
+    path: PathBuf,
+    bytes: u64,
+    import: bool,
+}
+
+impl PruneLeftover {
+    fn clean(&self, reclaimed: &mut u64) -> Result<(), Diagnostic> {
+        if self.import {
+            let pack = self.path.join("pack.json");
+            let lock = lock_prune_path(&pack).map_err(|(error, _)| error)?;
+            let (artifact, size) = prune_artifact(&pack, true)?;
+            cleanup_prune_file(&pack, &artifact, size, lock, reclaimed)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Only an empty directory allocated for this inventory's import is removed."
+            )]
+            std::fs::remove_dir(&self.path)
+        } else {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The held inventory writer owns this abandoned state candidate."
+            )]
+            let result = std::fs::remove_file(&self.path);
+            if result.is_ok() {
+                *reclaimed += self.bytes;
+            }
+            result
+        }
+        .map_err(|error| {
+            storage::access_error("LOCAL_IO", "cannot be removed", &self.path, &error)
+        })?;
+        if let Some(parent) = self.path.parent() {
+            storage::sync_directory(parent).map_err(|error| {
+                storage::access_error("LOCAL_IO", "could not be synced", parent, &error)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// What stopped commands left behind, and the import folders with a map that no state file here
+/// names. Another state file can still need such a map: a moved inventory or a backup.
+fn prune_leftovers(
+    pruning: &PruneInventory<'_>,
+) -> Result<(Vec<PruneLeftover>, Vec<PathBuf>), Diagnostic> {
+    let owner = &pruning.owner;
+    let parent = owner
+        .parent()
+        .ok_or_else(|| fail("Inventory state needs a parent directory."))?;
+    let prefix = storage::bound_candidate_prefix(&absolute_path(owner)?);
+    let mut referenced = pruning.siblings.directories.clone();
+    referenced.extend(
+        recorded_inventory_paths(pruning.state)
+            .filter_map(|path| normalized_directory(path, pruning.fold_case)),
+    );
+    let mut leftovers = Vec::new();
+    let mut unreferenced = Vec::new();
+    for entry in std::fs::read_dir(parent).map_err(|_| fail("Cannot list inventory leftovers."))? {
+        let entry = entry.map_err(|_| fail("Cannot inspect an inventory directory entry."))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let exact_number = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
+        let kind = entry
+            .file_type()
+            .map_err(|e| storage::access_error("LOCAL_IO", "cannot be inspected", &path, &e))?;
+        if kind.is_file()
+            && name
+                .strip_prefix(&prefix)
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .and_then(|name| name.split_once('-'))
+                .is_some_and(|(pid, counter)| exact_number(pid) && exact_number(counter))
+        {
+            let bytes = entry
+                .metadata()
+                .map_err(|e| storage::access_error("LOCAL_IO", "cannot be measured", &path, &e))?
+                .len();
+            leftovers.push(PruneLeftover {
+                path,
+                bytes,
+                import: false,
+            });
+        } else if kind.is_dir()
+            && pruning.siblings.indeterminate.is_empty()
+            && !referenced.contains(&path.with_file_name(entry_name(&path, pruning.fold_case)))
+            && name
+                .rsplit_once("-import-")
+                .is_some_and(|(_, number)| exact_number(number))
+        {
+            let pack = path.join("pack.json");
+            let pack_name = absolute_path(&pack)?;
+            if managed_prune_directory(
+                pruning.path,
+                owner,
+                &[(&pack_name, "pack.json")],
+                "import",
+                pruning.fold_case,
+            )?
+            .is_none()
+            {
+                continue;
+            }
+            let size = match prune_artifact(&pack, true) {
+                Ok((_, None)) => None,
+                Ok((file, size)) if interrupted_write(&file) => size,
+                _ => {
+                    unreferenced.push(path);
+                    continue;
+                }
+            };
+            let lock = storage::writer_lock_path(&pack)?;
+            let detached = detached_path(&pack);
+            let entries = std::fs::read_dir(&path)
+                .map_err(|e| storage::access_error("LOCAL_IO", "cannot be listed", &path, &e))?;
+            let mut owned = true;
+            for child in entries {
+                let child = child.map_err(|_| fail("Cannot inspect a leftover import file."))?;
+                if !child.file_type().is_ok_and(|kind| kind.is_file())
+                    || ![&pack, &lock, &detached].contains(&&child.path())
+                {
+                    owned = false;
+                    break;
+                }
+            }
+            if owned {
+                leftovers.push(PruneLeftover {
+                    path,
+                    bytes: size.unwrap_or(0),
+                    import: true,
+                });
+            }
+        }
+    }
+    leftovers.sort_by(|a, b| a.path.cmp(&b.path));
+    unreferenced.sort();
+    Ok((leftovers, unreferenced))
+}
+
+/// Whether a pack file ends before its JSON does. A file that is whole but not readable here can
+/// be the map of another release.
+fn interrupted_write(pack: &Path) -> bool {
+    storage::read_bytes(pack, environment::MAX_PACK_BYTES)
+        .is_ok_and(|bytes| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err())
+}
+
 fn prune_inventory(
     path: &Path,
     dry_run: bool,
@@ -4307,6 +4579,11 @@ fn prune_inventory(
         .map(|path| json!({"path":path,"reason":"indeterminate-sibling"}))
         .collect();
     let mut units = pruning.classify(include_failed, &mut kept)?;
+    let (mut leftovers, mut unreferenced) = if dry_run {
+        prune_leftovers(&pruning)?
+    } else {
+        Default::default()
+    };
     units.sort_by(|a, b| {
         b.date
             .cmp(&a.date)
@@ -4353,6 +4630,7 @@ fn prune_inventory(
             match lock_prune_batch(&units, &pruning.owner) {
                 Ok(guards) => {
                     pruning.siblings = prune_siblings(&pruning.owner, pruning.fold_case)?;
+                    (leftovers, unreferenced) = prune_leftovers(&pruning)?;
                     let verified = units
                         .iter()
                         .zip(&guards)
@@ -4442,16 +4720,45 @@ fn prune_inventory(
             }
         }
     }
-    let items: Vec<_> = units.iter().map(|unit| json!({
+    kept.extend(
+        unreferenced
+            .iter()
+            .map(|path| json!({"path":path,"reason":"unreferenced-import"})),
+    );
+    let leftover_count = leftovers.len();
+    leftovers.truncate(PRUNE_BATCH.saturating_sub(units.len()));
+    remaining_eligible += leftover_count - leftovers.len();
+    reclaimable += leftovers.iter().map(|leftover| leftover.bytes).sum::<u64>();
+    if writer.is_some() {
+        for leftover in &leftovers {
+            match leftover.clean(&mut reclaimed) {
+                Ok(()) => {
+                    retired += 1;
+                    cleanup.push(json!({"path":leftover.path,"outcome":"removed"}));
+                }
+                Err(error) => {
+                    cleanup.push(json!({"path":leftover.path,"outcome":"partial-remove"}));
+                    warnings.push(json!({"path":leftover.path,"reason":error.message}));
+                }
+            }
+        }
+    }
+    let mut items: Vec<_> = units.iter().map(|unit| json!({
         "path":unit.directory, "bytes":unit.bytes, "cleanup_pending":unit.pending,
         "run_index":match unit.entry {PruneEntry::Run(index) => Some(index), PruneEntry::Import(_) => None},
     })).collect();
+    items.extend(leftovers.iter().map(|leftover| {
+        json!({
+            "path":leftover.path,"bytes":leftover.bytes,"cleanup_pending":false,"run_index":null,
+            "reason":if leftover.import {"abandoned-import"} else {"abandoned-state-write"},
+        })
+    }));
     let report = live_status(&state, path, &packs(&state)?, &now)?;
     let action = json!({
         "kind":"prune", "outcome":if dry_run {"preview"} else {"applied"},
         "scope":"Sibling inventory references are checked only in the same parent directory.",
         "reclaimable_bytes":reclaimable, "reclaimed_bytes":reclaimed,
-        "eligible_count":eligible_count, "remaining_eligible":remaining_eligible,
+        "eligible_count":eligible_count + leftover_count, "remaining_eligible":remaining_eligible,
         "kept_count":kept.len(), "marked_count":marked, "removed_count":retired,
         "partial_remove_count":cleanup.len()-retired, "pending_cleanup_count":
             state.discovery_runs.iter().filter(|run| run.cleanup_pending).count()
@@ -4499,7 +4806,7 @@ fn prune_projection(action: &Value) -> Value {
 fn inventory_writer(path: &Path) -> Result<storage::Writer, Diagnostic> {
     default_inventory::refuse_new_start(path)?;
     protect_state(path)?;
-    let writer = storage::Writer::acquire(path)?;
+    let writer = storage::Writer::acquire(path)?.with_bound_candidates()?;
     protect_state(path)?;
     // Its lock file now tells whether another spelling of the path means the same file.
     default_inventory::refuse_new_start(path)?;
@@ -4994,8 +5301,7 @@ fn apply_locked_with_capture(
             writer.confirm_parent_durable()?;
         } else {
             state.updated_at = now;
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|_| fail("Cannot serialize inventory state."))?;
+            let bytes = serialize_state_bounded(&state, MAX_STATE_BYTES)?;
             writer.commit_bytes(&bytes, MAX_STATE_BYTES)?;
         }
         // An existing snapshot cannot gain permission through a failed import.
@@ -5078,6 +5384,8 @@ fn retained_blocker(
     if state.capability_blocked() {
         return None;
     }
+    #[cfg(test)]
+    concurrent_command("runs");
     let Err(refused) =
         check_retained_searches_for_owner(state, Some(inventory_path), None, None, now)
     else {
@@ -5089,6 +5397,12 @@ fn retained_blocker(
         .strip_prefix("/discovery_runs/")?
         .parse()
         .ok()?;
+    if refused.message.contains(mcp::RUN_PACK_PROBLEM) {
+        return Some(inventory::RetainedRun::LostPack(index));
+    }
+    if refused.message.contains(mcp::RUN_RECEIPT_PROBLEM) {
+        return Some(inventory::RetainedRun::LostReceipt(index));
+    }
     let run = state.discovery_runs.get(index)?;
     let path = Path::new(&run.state_path);
     let relay = crate::setup_cli::private_input_exists(path)
@@ -5150,12 +5464,16 @@ fn batch_shape(actions: &[BatchAction]) -> Result<(), Diagnostic> {
 }
 
 fn packs_verified(state: &InventoryState) -> Result<Vec<VerifiedPack>, Diagnostic> {
-    load_packs(state, |_, path| {
-        let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
-        let pack: Pack = serde_json::from_slice(&data)
-            .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
-        VerifiedPack::new(pack).map(Some)
-    })
+    load_packs(
+        state,
+        |_, path| {
+            let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
+            let pack: Pack = serde_json::from_slice(&data)
+                .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
+            VerifiedPack::new(pack).map(Some)
+        },
+        |_, error| Err(error),
+    )
 }
 
 fn live_status_verified(
@@ -5207,10 +5525,7 @@ fn serialize_state_bounded(state: &InventoryState, limit: u64) -> Result<Vec<u8>
     };
     match serde_json::to_writer_pretty(&mut out, state) {
         Ok(()) => Ok(out.buf),
-        Err(_) if out.overflowed => Err(Diagnostic::error(
-            "LOCAL_SIZE",
-            "State exceeds its byte budget.",
-        )),
+        Err(_) if out.overflowed => Err(Diagnostic::error("LOCAL_SIZE", INVENTORY_STATE_LIMIT)),
         Err(_) => Err(fail("Cannot serialize inventory state.")),
     }
 }
@@ -10850,10 +11165,25 @@ mod tests {
         for (code, advice) in [
             ("DISCOVERY_RUN_SIZE", "one source at a time"),
             ("DISCOVERY_MAP_FULL", "separate inventory"),
+            ("DISCOVERY_MAP_FULL", "--inventory-state FILE"),
         ] {
             let (diagnostic, next) = relay_failure(&Diagnostic::error(code, ""), false, 1000);
             assert_eq!(diagnostic["code"], code);
             assert!(next.contains(advice), "{next}");
+        }
+    }
+
+    #[test]
+    fn brief_snapshot_errors_do_not_expose_the_file_path() {
+        let diagnostic = fail(&format!("{SNAPSHOT_PROBLEM} at private-pack.json."));
+        let run_diagnostic = discovery_run_diagnostic(0, diagnostic.clone());
+        for diagnostic in [diagnostic, run_diagnostic] {
+            let brief = brief_failure_for(&diagnostic);
+            assert!(brief.message.starts_with(SNAPSHOT_PROBLEM_BRIEF));
+            assert!(!brief.message.contains("private-pack.json"));
+            let next = reservation_diagnostic(diagnostic, false);
+            assert_eq!(next["message"], SNAPSHOT_PROBLEM_BRIEF);
+            assert_eq!(next["code"], "INVENTORY_INPUT");
         }
     }
 
@@ -11494,6 +11824,69 @@ mod tests {
     }
 
     #[test]
+    fn status_reads_again_when_a_prune_finished_in_between() {
+        for (kind, stage) in [("import", "packs"), ("run", "packs"), ("run", "runs")] {
+            let directory = std::env::temp_dir().join(format!(
+                "cqlmatic-status-during-{kind}-prune-{stage}-{}",
+                std::process::id()
+            ));
+            crate::setup_cli::protect_directory(&directory).unwrap();
+            let path = directory.join("state.json");
+            let environment = json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"});
+            work_action(
+                &path,
+                json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
+                MAX_STATE_BYTES,
+            );
+            work_action(
+                &path,
+                json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+                    "context":"Synthetic concurrent prune","expected_sources":[{"type":"first"},{"type":"second"}]}),
+                MAX_STATE_BYTES,
+            );
+            for (source, day) in [("first", 1), ("second", 2)] {
+                if kind == "run" {
+                    source_work_run(&path, source, 0, MAX_STATE_BYTES);
+                    continue;
+                }
+                let data = environment::PackData {
+                    sources: vec![json!({"id":format!("env:repo:{source}"),"kind":"source",
+                        "name":source,"inventory_status":"observed-only","selectors":{"type":source},
+                        "provenance_ids":["prov:synthetic"]})],
+                    provenance: vec![
+                        json!({"id":"prov:synthetic","source_type":"mcp-observation",
+                        "canonical_source":"Synthetic pack","retrieved_at":"2026-01-01T00:00:00Z",
+                        "redaction_status":"none","coverage_status":"observed-only"}),
+                    ],
+                    ..Default::default()
+                };
+                let environment = serde_json::from_value(environment.clone()).unwrap();
+                let created = format!("2026-01-0{day}T00:00:00Z");
+                let input = directory.join("input.json");
+                fixture_write(&input, &Pack::new(environment, created, data).unwrap());
+                work_action(
+                    &path,
+                    json!({"kind":"import-pack","pack_file":input}),
+                    MAX_STATE_BYTES,
+                );
+            }
+            let quiet = read_status(&path, true).unwrap().1.next_actions;
+
+            let state = path.clone();
+            let prune = move || {
+                let (_, action, _) = prune_inventory(&state, false, 0, false).unwrap();
+                assert_eq!(action["removed_count"], 1, "{action}");
+            };
+            CONCURRENT_COMMAND.set(Some((stage, Box::new(prune))));
+            let (state, report) = read_status(&path, true).unwrap();
+            assert!(CONCURRENT_COMMAND.with_borrow(Option::is_none));
+            assert_eq!(report.next_actions, quiet, "{kind} {stage}");
+            assert!(state.packs[0].pruned_at.is_some(), "{kind} {stage}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
     fn optional_work_budget_saves_progress_prioritizes_new_runs_and_preserves_validation() {
         let directory =
             std::env::temp_dir().join(format!("cqlmatic-work-budget-{}", std::process::id()));
@@ -11861,6 +12254,21 @@ mod tests {
             "INVENTORY_WORK_EVIDENCE_LIMITED"
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn inventory_state_overflow_names_the_limit_in_full_and_brief_output() {
+        let state = InventoryState::new("2026-01-02T00:00:00Z").unwrap();
+        let error = serialize_state_bounded(&state, 32).unwrap_err();
+        for error in [&error, &brief_failure_for(&error)] {
+            assert_eq!(error.code, "LOCAL_SIZE");
+            assert!(error.message.contains("inventory state"), "{error:?}");
+            assert!(error.message.contains("256 MiB"), "{error:?}");
+            assert!(
+                error.message.contains("fewer parser definitions"),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

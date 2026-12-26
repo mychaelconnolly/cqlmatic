@@ -98,6 +98,18 @@ fn a_pack_imports_into_a_large_map_quickly() {
 }
 
 #[test]
+fn a_pack_of_other_sources_is_appended_to_a_large_map_quickly() {
+    let (held, new) = (map(0..SOURCES, 2), map(SOURCES..2 * SOURCES, 5));
+    let merged = quickly(|| environment::import_history(&held, &new).unwrap()).data;
+    let both = |a: &[Value], b: &[Value]| [a, b].concat();
+    assert_eq!(merged.sources, both(&held.data.sources, &new.data.sources));
+    assert_eq!(merged.fields, both(&held.data.fields, &new.data.fields));
+    assert_eq!(merged.values, both(&held.data.values, &new.data.values));
+    let proofs = both(&held.data.provenance, &new.data.provenance);
+    assert_eq!(merged.provenance, proofs);
+}
+
+#[test]
 fn a_map_above_64_mib_is_saved_and_read_back() {
     let mut data = map(0..1, 2).data;
     data.provenance[0]["notes"] = json!("n".repeat(65 << 20));
