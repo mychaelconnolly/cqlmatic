@@ -224,19 +224,27 @@ pub(crate) fn brief_message(error: &Diagnostic) -> Option<String> {
 /// waits for an answer: after a switch, the answer would go to the other inventory.
 fn unfinished_run(present: &InventoryState, path: &Path) -> Result<Option<usize>, Diagnostic> {
     let now = discovery::timestamp();
-    let Some(RetainedRun::Settle(index)) = retained_blocker(present, path, &now) else {
-        return Ok(None);
-    };
-    let relay = inspect_selected_run_readonly(present, index)?;
-    if let Some(probe) = mcp::outstanding_probe_id(&relay)
-        && !mcp::time_limit_passed(&relay, &now)
-    {
-        return Err(fail(&format!(
-            "Discovery run_index {index} of the present default inventory {} waits for the answer to its search {probe}. After a switch, that answer would go to the wrong inventory. Submit it with next-probe. If the search was cancelled, report that with settle-cancelled-discovery. Then send make-default again. It is also accepted once the time limit of the run has passed.",
-            path.display()
-        )));
+    for (index, run) in present.discovery_runs.iter().enumerate() {
+        if run.pruned_at.is_some() {
+            continue;
+        }
+        // A checkpoint that cannot be read takes no answer.
+        let Ok(relay) = inspect_selected_run_readonly(present, index) else {
+            continue;
+        };
+        if let Some(probe) = mcp::outstanding_probe_id(&relay)
+            && !mcp::time_limit_passed(&relay, &now)
+        {
+            return Err(fail(&format!(
+                "Discovery run_index {index} of the present default inventory {} waits for the answer to its search {probe}. After a switch, that answer would go to the wrong inventory. Submit it with next-probe. If the search was cancelled, report that with settle-cancelled-discovery. Then send make-default again. It is also accepted once the time limit of the run has passed.",
+                path.display()
+            )));
+        }
     }
-    Ok(Some(index))
+    Ok(match retained_blocker(present, path, &now) {
+        Some(RetainedRun::Settle(index)) => Some(index),
+        _ => None,
+    })
 }
 
 pub(super) fn make_default(
@@ -565,7 +573,6 @@ mod tests {
                         },
                         fields: vec!["unlisted".into()],
                     }],
-                    true,
                 )
                 .unwrap();
                 let saved = load(&old).unwrap();
