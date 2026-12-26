@@ -731,3 +731,62 @@ fn an_array_write_can_recreate_explicitly_removed_physical_members() {
         check(q, true).grounding
     );
 }
+
+#[test]
+fn an_explicitly_removed_index_stays_absent_until_rewritten() {
+    let prefix = r#"createEvents(["alpha,beta"]) | parts := splitString(@rawstring,by=",")"#;
+    for strict in [false, true] {
+        for removal in [r#"drop(["parts[0]"])"#, "select([parts[1]])"] {
+            let query = format!("{prefix} | {removal} | parts[0]=*");
+            let result = check(&query, strict);
+            assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert_eq!(
+                result.grounding.basis["*:*:parts[0]"], "not exported by preceding query",
+                "{query}"
+            );
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_DROPPED_FIELD"),
+                "{query}: {result:?}"
+            );
+        }
+        for tail in [
+            r#"drop(["parts[1]"]) | parts[0]=*"#,
+            r#"drop(["parts[0]"]) | "parts[0]" := "alpha" | parts[0]=*"#,
+            r#"drop(["parts[0]"]) | parts := splitString(@rawstring,by=",") | parts[0]=*"#,
+            r#"drop(["parts[0]"]) | select(["*"]) | parts[1]=*"#,
+        ] {
+            let query = format!("{prefix} | {tail}");
+            let result = check(&query, strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        }
+        let query = format!(r#"{prefix} | drop(["parts[0]"]) | select(["*"]) | parts[0]=*"#);
+        assert_ne!(check(&query, strict).outcome, Outcome::Ready, "{query}");
+    }
+}
+
+#[test]
+fn either_split_string_spelling_restores_only_its_own_array_members() {
+    let prefix = r#"createEvents(["alpha,beta"]) | parts := splitString(@rawstring,by=",") | drop(["parts[0]", "other[0]"])"#;
+    for write in [
+        r#"splitString(@rawstring, by=",", as=parts)"#,
+        r#"parts := splitString(@rawstring, by=",")"#,
+    ] {
+        for strict in [false, true] {
+            let restored = format!("{prefix} | {write} | parts[0]=*");
+            let result = check(&restored, strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{restored}: {result:?}");
+            let unrelated = format!("{prefix} | {write} | other[0]=*");
+            let result = check(&unrelated, strict);
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_DROPPED_FIELD"),
+                "{unrelated}: {result:?}"
+            );
+        }
+    }
+}

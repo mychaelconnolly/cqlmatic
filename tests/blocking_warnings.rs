@@ -336,6 +336,31 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | select([user, host]) | host=*",
     ),
     (
+        "CQL_TEXT_ARITHMETIC",
+        r#"full := user + "@" + domain"#,
+        r#"full := format("%s@%s", field=[user, domain])"#,
+    ),
+    (
+        "CQL_CONSTANT_TEST",
+        r#"test("user" == "bob")"#,
+        r#"test(user == "bob")"#,
+    ),
+    (
+        "CQL_SPLIT_SEPARATOR",
+        r#"splitString(ip, by=".", index=0)"#,
+        r#"splitString(ip, by="[.]", index=0)"#,
+    ),
+    (
+        "CQL_TIMESTAMP_SECONDS",
+        "@timestamp > 1735084800",
+        "@timestamp > 1735084800000",
+    ),
+    (
+        "CQL_UNUSED_LOWER",
+        "lower(user) | groupBy(user, limit=max)",
+        "user := lower(user) | groupBy(user, limit=max)",
+    ),
+    (
         "CQL_UNEXPORTED_FIELD",
         "correlate(first: { kind=a }, second: { kind=b | select([@timestamp]) | user <=> first.user }, within=5m)",
         "correlate(first: { kind=a }, second: { kind=b | select([@timestamp, user]) | user <=> first.user }, within=5m)",

@@ -38,6 +38,8 @@ pub(crate) fn validate_with_pattern_samples(
         stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
+        opaque_reads: false,
+        default_reads: Vec::new(),
         dropped: BTreeSet::new(),
         projected_input: None,
         projected_origin_input: ProjectionOrigin::Projected,
@@ -61,6 +63,7 @@ pub(crate) fn validate_with_pattern_samples(
         enclosed_queries: 0,
         stored_input: true,
         synthetic_input: false,
+        timestamp_written: false,
         time_interval_seen: false,
         in_branch: false,
         pattern_samples,
@@ -332,6 +335,7 @@ struct PipelineState {
     projected_origin: ProjectionOrigin,
     removed: BTreeSet<String>,
     present: BTreeSet<String>,
+    timestamp_written: bool,
 }
 impl PipelineState {
     fn merge(branches: &[Self]) -> Self {
@@ -343,6 +347,7 @@ impl PipelineState {
         merged.aggregated = branches.iter().any(|b| b.aggregated);
         merged.after_aggregate = branches.iter().any(|b| b.after_aggregate);
         merged.synthetic = branches.iter().any(|b| b.synthetic);
+        merged.timestamp_written = branches.iter().any(|b| b.timestamp_written);
         merged.replaced = branches.iter().any(|b| b.replaced);
         merged.ordered = branches.iter().all(|b| b.ordered);
         merged.narrowed = branches.iter().all(|b| b.narrowed);
@@ -373,13 +378,20 @@ impl PipelineState {
                     b.removed.contains(field)
                         || b.projected
                             .as_ref()
-                            .is_some_and(|cols| !cols.contains(field))
+                            .is_some_and(|cols| !cols.contains(field) && !element_of(cols, field))
                 })
             })
             .collect();
         merged
     }
 }
+struct DefaultRead {
+    field: &'static str,
+    function: &'static str,
+    start: usize,
+    end: usize,
+}
+
 struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
@@ -387,6 +399,8 @@ struct Checker<'a> {
     stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
+    opaque_reads: bool,
+    default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
     projected_input: Option<BTreeSet<String>>,
     projected_origin_input: ProjectionOrigin,
@@ -410,6 +424,7 @@ struct Checker<'a> {
     enclosed_queries: usize,
     stored_input: bool,
     synthetic_input: bool,
+    timestamp_written: bool,
     time_interval_seen: bool,
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
@@ -475,6 +490,7 @@ impl Checker<'_> {
         );
     }
     fn free_text(&mut self, call: Option<&Call>) {
+        self.opaque_reads = true;
         if self.after_aggregate {
             self.emit(
                 "CQL_FREE_TEXT_AFTER_AGGREGATE",
@@ -498,6 +514,18 @@ impl Checker<'_> {
         self.fields.insert(f.into());
         if self.local_binding(f).is_none() {
             self.reads.insert(f.into());
+        }
+    }
+    fn array_input(&mut self, prefix: &str) {
+        let array = format!("{}[]", prefix.trim_end_matches("[]"));
+        if self.projected_input.as_ref().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|member| crate::app::array_covers(&array, member))
+        }) {
+            self.fields.insert(prefix.into());
+        } else {
+            self.field(&array);
         }
     }
     /// Whether an earlier step of this pipeline removed `field` or left it out of a closed projection.
@@ -538,46 +566,65 @@ impl Checker<'_> {
         let fields = std::mem::replace(&mut self.fields, previous);
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
-        if let Some(available) = available {
-            let patterns: Vec<_> = available
-                .iter()
-                .filter(|f| f.contains(['*', '?']))
-                .collect();
-            for field in reads.iter().filter(|field| {
-                !available.contains(*field)
-                    && !element_of(available, field)
+        let defaults = std::mem::take(&mut self.default_reads);
+        let patterns: Vec<_> = available
+            .into_iter()
+            .flatten()
+            .filter(|f| f.contains(['*', '?']))
+            .collect();
+        for field in &reads {
+            let default = defaults.iter().find(|read| read.field == field);
+            let absent = available.is_some_and(|fields| {
+                !fields.contains(field)
+                    && !element_of(fields, field)
                     && !patterns
                         .iter()
                         .any(|p| catalog::field_pattern_matches(p, field))
-            }) {
-                self.dropped.insert(field.clone());
-                let mut code = "CQL_DROPPED_FIELD";
-                let message = if removed.contains(field) {
-                    format!(
-                        "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
-                    )
-                } else {
-                    match origin {
-                        ProjectionOrigin::CreateEvents => {
-                            code = "CQL_SYNTHETIC_FIELD_BEFORE_PARSE";
-                            format!(
-                                "createEvents emits raw strings, so '{field}' does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
-                            )
-                        }
-                        ProjectionOrigin::Correlate => format!(
-                            "'{field}' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
-                        ),
-                        ProjectionOrigin::ReadFile => format!(
-                            "'{field}' is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
-                        ),
-                        ProjectionOrigin::Projected => format!(
-                            "'{field}' is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
-                        ),
-                    }
-                };
-                self.emit(code, message, call, true);
+            });
+            if !(absent || removed.contains(field) && (available.is_some() || default.is_some())) {
+                continue;
             }
+            self.dropped.insert(field.clone());
+            if let Some(read) = default {
+                self.emit(
+                    "CQL_DROPPED_FIELD",
+                    missing_default_field(read, available),
+                    None,
+                    true,
+                );
+                let diagnostic = self.diagnostics.last_mut().expect("just emitted");
+                diagnostic.span = Some(Box::new(span(self.query, read.start, read.end)));
+                diagnostic.reference =
+                    catalog::function(read.function).map(|f| f.reference_id.into());
+                continue;
+            }
+            let mut code = "CQL_DROPPED_FIELD";
+            let message = if removed.contains(field) {
+                format!(
+                    "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+                )
+            } else {
+                match origin {
+                    ProjectionOrigin::CreateEvents => {
+                        code = "CQL_SYNTHETIC_FIELD_BEFORE_PARSE";
+                        format!(
+                            "createEvents emits raw strings, so '{field}' does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
+                        )
+                    }
+                    ProjectionOrigin::Correlate => format!(
+                        "'{field}' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
+                    ),
+                    ProjectionOrigin::ReadFile => format!(
+                        "'{field}' is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
+                    ),
+                    ProjectionOrigin::Projected => format!(
+                        "'{field}' is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
+                    ),
+                }
+            };
+            self.emit(code, message, call, true);
         }
+        self.reads = reads;
     }
     fn pipeline(&mut self, p: &Pipeline, context: QueryContext, tables: &mut BTreeSet<String>) {
         self.pipeline_state(
@@ -602,6 +649,7 @@ impl Checker<'_> {
                 } else {
                     BTreeSet::new()
                 },
+                timestamp_written: context == QueryContext::Continuing && self.timestamp_written,
                 ..PipelineState::default()
             },
         );
@@ -681,7 +729,9 @@ impl Checker<'_> {
             self.synthetic_input,
         );
         let enclosing_after_aggregate = self.after_aggregate;
+        let enclosing_timestamp_written = self.timestamp_written;
         let enclosing_reads = std::mem::take(&mut self.reads);
+        let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
         let enclosing_origin = self.projected_origin_input;
         let enclosing_removed = std::mem::take(&mut self.removed_input);
@@ -697,6 +747,7 @@ impl Checker<'_> {
             mut projected_origin,
             mut removed,
             mut present,
+            mut timestamp_written,
         } = state.clone();
         let mut filter_facts = BTreeMap::new();
         let mut mandatory_link = false;
@@ -706,6 +757,7 @@ impl Checker<'_> {
             && self.aggregate_parents.is_empty();
         let mut order = own_stages.then(StageOrder::default);
         let enclosing_range = self.stage_range;
+        let mut lower = None::<(&Call, &str, bool)>;
         for (index, original_step) in p.steps.iter().enumerate() {
             self.stage_range = p
                 .step_ranges
@@ -756,6 +808,8 @@ impl Checker<'_> {
                 original_step
             };
             self.reads.clear();
+            self.default_reads.clear();
+            self.opaque_reads = false;
             self.projected_input = projected.clone();
             self.projected_origin_input = projected_origin;
             self.removed_input = removed.clone();
@@ -765,6 +819,7 @@ impl Checker<'_> {
             self.ordered_input = ordered;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
+            self.timestamp_written = timestamp_written;
             if context == QueryContext::Mandatory
                 && mandatory_link
                 && !matches!(step, Step::Link { .. })
@@ -841,6 +896,33 @@ impl Checker<'_> {
             }
             match step {
                 Step::Filter(f) => {
+                    if let Filter::Compare {
+                        field,
+                        op,
+                        value: Pattern::Text(text),
+                    } = f
+                        && matches!(op.as_str(), "=" | "!=")
+                        && let Some(day) = [
+                            "Monday",
+                            "Tuesday",
+                            "Wednesday",
+                            "Thursday",
+                            "Friday",
+                            "Saturday",
+                            "Sunday",
+                        ]
+                        .iter()
+                        .position(|name| text.eq_ignore_ascii_case(name))
+                        && let Some(previous) = index.checked_sub(1).map(|prior| &p.steps[prior])
+                        && weekday_output(previous, field)
+                    {
+                        self.emit(
+                            "CQL_WEEKDAY_NAME",
+                            format!("time:dayOfWeek() returns numbers from 1 (Monday) to 7 (Sunday). Use {} here, or use time:dayOfWeekName() to compare names.", day + 1),
+                            None,
+                            true,
+                        );
+                    }
                     let previous = std::mem::take(&mut self.fields);
                     self.filter(f, tables, true, false);
                     if !after_aggregate {
@@ -858,6 +940,7 @@ impl Checker<'_> {
                     );
                     for pattern in positive_regexes(f) {
                         let captures = regex_captures(pattern);
+                        timestamp_written |= captures.contains("@timestamp");
                         for cap in &captures {
                             removed.remove(cap);
                         }
@@ -894,7 +977,34 @@ impl Checker<'_> {
                             self.emit("CQL_ASSIGN_ALIAS", "Direct assignment and an explicit as argument cannot be combined; choose one output name.", Some(call), false);
                         }
                     }
-                    if let Some(call) = catalog::assigned_aggregate(value) {
+                    if let Some(call) = catalog::aliased_call(field, value) {
+                        let args = self.function(&call, tables, false, false, false);
+                        self.projected_reads(
+                            previous,
+                            projected.as_ref(),
+                            projected_origin,
+                            &removed,
+                            Some(&call),
+                        );
+                        if let Some(writes) = catalog::output_writes(&call) {
+                            for written in writes.fields {
+                                record_output(&mut projected, &mut removed, written);
+                            }
+                        }
+                        if call.name.eq_ignore_ascii_case("rename") {
+                            for (old, new) in catalog::rename_bindings(&args) {
+                                if old != new {
+                                    removed.insert(old.into());
+                                    removed.remove(new);
+                                }
+                                if let Some(fields) = &mut projected {
+                                    fields.remove(old);
+                                    fields.insert(new.into());
+                                }
+                            }
+                            rename_present(&args, &mut present);
+                        }
+                    } else if let Some(call) = catalog::assigned_aggregate(value) {
                         self.function(call, tables, false, false, false);
                         self.projected_reads(
                             previous,
@@ -930,9 +1040,12 @@ impl Checker<'_> {
                             present.insert(field.clone());
                         }
                     }
-                    removed.remove(field);
-                    if let Some(xs) = &mut projected {
-                        xs.insert(field.clone());
+                    timestamp_written |= field == "@timestamp";
+                    if catalog::aliased_call(field, value).is_none() {
+                        removed.remove(field);
+                        if let Some(xs) = &mut projected {
+                            xs.insert(field.clone());
+                        }
                     }
                 }
                 Step::Case(branches) => {
@@ -956,6 +1069,7 @@ impl Checker<'_> {
                             projected_origin,
                             removed: removed.clone(),
                             present: present.clone(),
+                            timestamp_written,
                         },
                     );
                     aggregated = merged.aggregated;
@@ -968,6 +1082,7 @@ impl Checker<'_> {
                     projected_origin = merged.projected_origin;
                     removed = merged.removed;
                     present = merged.present;
+                    timestamp_written = merged.timestamp_written;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -1044,6 +1159,7 @@ impl Checker<'_> {
                             projected_origin,
                             removed: removed.clone(),
                             present: present.clone(),
+                            timestamp_written,
                         },
                     );
                     aggregated = merged.aggregated;
@@ -1056,6 +1172,7 @@ impl Checker<'_> {
                     projected_origin = merged.projected_origin;
                     removed = merged.removed;
                     present = merged.present;
+                    timestamp_written = merged.timestamp_written;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -1086,6 +1203,7 @@ impl Checker<'_> {
                 }
                 Step::Call(c) => {
                     let Some(spec) = catalog::function(&c.name) else {
+                        lower = None;
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
                             format!("Function '{}' is outside profile {PROFILE}.", c.name),
@@ -1187,6 +1305,7 @@ impl Checker<'_> {
                                 projected_origin,
                                 removed: removed.clone(),
                                 present: present.clone(),
+                                timestamp_written,
                             },
                         );
                         if context != QueryContext::Plain {
@@ -1204,6 +1323,7 @@ impl Checker<'_> {
                         }
                         synthetic = c.name.eq_ignore_ascii_case("createEvents");
                         replaced = true;
+                        timestamp_written = false;
                         aggregated = false;
                         ordered = false;
                         narrowed = false;
@@ -1237,7 +1357,6 @@ impl Checker<'_> {
                             present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
                             projected = selected;
                             projected_origin = ProjectionOrigin::Projected;
-                            removed.clear();
                         }
                         "drop" => {
                             let dropped = arg_fields(args.get("fields").copied());
@@ -1254,6 +1373,7 @@ impl Checker<'_> {
                         "rename" => {
                             rename_present(&args, &mut present);
                             for (old, new) in catalog::rename_bindings(&args) {
+                                timestamp_written |= new == "@timestamp" && old != new;
                                 if old != new {
                                     removed.insert(old.into());
                                     removed.remove(new);
@@ -1353,9 +1473,13 @@ impl Checker<'_> {
                             removed.clear();
                         }
                         "splitstring" if !args.contains_key("index") => {
-                            projected = None;
-                            projected_origin = ProjectionOrigin::Projected;
-                            removed.clear();
+                            if args.get("as").is_some_and(|value| has_parameter(value)) {
+                                projected = None;
+                                projected_origin = ProjectionOrigin::Projected;
+                                removed.clear();
+                            } else if let Some(output) = spec.default_output(&args) {
+                                record_output(&mut projected, &mut removed, format!("{output}[]"));
+                            }
                         }
                         "eval" => {
                             if let Some(resolved) = catalog::resolve(c) {
@@ -1365,6 +1489,7 @@ impl Checker<'_> {
                                     }
                                 }
                             }
+                            timestamp_written |= args.contains_key("@timestamp");
                             for key in args.keys() {
                                 removed.remove(key);
                             }
@@ -1375,6 +1500,7 @@ impl Checker<'_> {
                         "default" => {
                             if let Some(fields) = args.get("field") {
                                 let defaulted = catalog::fields(fields);
+                                timestamp_written |= defaulted.contains("@timestamp");
                                 present.extend(defaulted.iter().cloned());
                                 for f in &defaulted {
                                     removed.remove(f);
@@ -1419,6 +1545,7 @@ impl Checker<'_> {
                         "regex" => {
                             if let Some(pattern) = args.get("regex").and_then(|v| v.text()) {
                                 let captures = regex_captures(pattern);
+                                timestamp_written |= captures.contains("@timestamp");
                                 for cap in &captures {
                                     removed.remove(cap);
                                 }
@@ -1429,9 +1556,12 @@ impl Checker<'_> {
                             }
                         }
                         _ => {
+                            timestamp_written |= spec.name == "setField"
+                                && matches!(args.get("target"), Some(Value::String(field)) if field == "@timestamp");
                             if let Some(output) = spec.default_output(&args).or_else(|| {
                                 args.get("as").and_then(|v| v.text()).map(str::to_string)
                             }) {
+                                timestamp_written |= output == "@timestamp";
                                 removed.remove(&output);
                                 if let Some(xs) = &mut projected {
                                     xs.insert(output);
@@ -1450,6 +1580,7 @@ impl Checker<'_> {
                             removed.clear();
                         } else {
                             for o in &outputs {
+                                timestamp_written |= o == "@timestamp";
                                 removed.remove(o);
                             }
                             if let Some(available) = &mut projected {
@@ -1458,6 +1589,15 @@ impl Checker<'_> {
                         }
                     }
                     if let Some((outputs, retains)) = catalog::aggregate_outputs(c) {
+                        timestamp_written |= outputs.contains("@timestamp")
+                            && match spec.name {
+                                "collect" | "table" | "selectLast" | "selectFromMax"
+                                | "selectFromMin" | "selfJoin" | "series" => false,
+                                "groupBy" | "bucket" => {
+                                    !arg_fields(args.get("field").copied()).contains("@timestamp")
+                                }
+                                _ => true,
+                            };
                         if !(retains && matches!(name.as_str(), "head" | "tail" | "sort")) {
                             present.clear();
                             if name == "count" {
@@ -1480,7 +1620,6 @@ impl Checker<'_> {
                             })
                         } else {
                             projected_origin = ProjectionOrigin::Projected;
-                            removed.clear();
                             Some(if name == "table" {
                                 expand_projection(
                                     outputs,
@@ -1488,6 +1627,7 @@ impl Checker<'_> {
                                     &self.projection_names,
                                 )
                             } else {
+                                removed.clear();
                                 outputs
                             })
                         };
@@ -1517,6 +1657,28 @@ impl Checker<'_> {
                     }
                 }
             }
+            if let Some((_, input, read_input)) = &mut lower {
+                if self.opaque_reads || self.reads.contains("_lower") {
+                    lower = None;
+                } else {
+                    *read_input |= self.reads.contains(*input) && uses_letter_case(step, input);
+                    if !*read_input && overwrites_lower_input(step, input) {
+                        lower = None;
+                    }
+                }
+            }
+            if own_stages
+                && !self.in_branch
+                && let Step::Call(call) = original_step
+                && call.name.eq_ignore_ascii_case("lower")
+                && let Some(resolved) = catalog::resolve(call)
+                && !resolved.arguments.contains_key("as")
+                && let Some(Value::Word(input) | Value::String(input)) =
+                    resolved.arguments.get("field")
+                && input != "_lower"
+            {
+                lower = Some((call, input, false));
+            }
             if let Some(function) = match step {
                 Step::Call(call)
                 | Step::Assign {
@@ -1532,6 +1694,21 @@ impl Checker<'_> {
                 has_input = true;
             }
         }
+        if let Some((call, input, read_input)) = lower
+            && projected_origin == ProjectionOrigin::Projected
+            && projected.as_ref().is_some_and(|fields| {
+                (read_input || !removed.contains(input) && projection_has(fields, input))
+                    && (removed.contains("_lower") || !projection_has(fields, "_lower"))
+            })
+        {
+            let input = field(input);
+            self.emit(
+                "CQL_UNUSED_LOWER",
+                format!("lower() writes _lower, but the later steps read {input} and discard _lower. To lowercase {input} in place, use {input} := lower({input})."),
+                Some(call),
+                true,
+            );
+        }
         self.nesting -= 1;
         self.stage_range = enclosing_range;
         self.narrowed = enclosing_narrowed;
@@ -1542,7 +1719,11 @@ impl Checker<'_> {
             self.synthetic_input,
         ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
+        self.timestamp_written = enclosing_timestamp_written;
         self.reads = enclosing_reads;
+        self.default_reads = enclosing_default_reads;
+        // The enclosing step may read fields inside this query.
+        self.opaque_reads = true;
         self.projected_input = enclosing_projection;
         self.projected_origin_input = enclosing_origin;
         self.removed_input = enclosing_removed;
@@ -1558,6 +1739,7 @@ impl Checker<'_> {
             projected_origin,
             removed,
             present,
+            timestamp_written,
         };
     }
     fn check_branch_order(&mut self, mut catches_all: impl ExactSizeIterator<Item = bool>) {
@@ -1696,6 +1878,24 @@ impl Checker<'_> {
             _ => {}
         }
     }
+    fn timestamp_seconds(&mut self, literal: &str) {
+        if !self.timestamp_written
+            && literal.len() == 10
+            && literal.as_bytes()[0].is_ascii_digit()
+            && let Ok(seconds) = literal.parse::<u64>()
+            && seconds >= 1_000_000_000
+        {
+            self.emit(
+                "CQL_TIMESTAMP_SECONDS",
+                format!(
+                    "@timestamp uses milliseconds. If {literal} is epoch seconds, write {}.",
+                    seconds * 1000
+                ),
+                None,
+                true,
+            );
+        }
+    }
     fn filter(
         &mut self,
         f: &Filter,
@@ -1726,6 +1926,11 @@ impl Checker<'_> {
                     && matches!(op.as_str(), "=" | "!=")
                 {
                     self.check_text_patterns(field, &[text], (op == "!=") != negated, None);
+                }
+                if field == "@timestamp"
+                    && let Pattern::Text(literal) = value
+                {
+                    self.timestamp_seconds(literal);
                 }
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
@@ -1873,6 +2078,7 @@ impl Checker<'_> {
         }
     }
     fn unsupported_parameter(&mut self, name: &str, text_filter: bool) {
+        self.opaque_reads = true;
         let name = parameter_name(name);
         let message = if text_filter {
             format!("Give the parameter a value to check the query, such as ?{{{name}=\"*\"}}.")
@@ -1947,6 +2153,9 @@ impl Checker<'_> {
         }
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
+        self.scalar_operand(v, tables, false);
+    }
+    fn scalar_operand(&mut self, v: &Value, tables: &mut BTreeSet<String>, in_sum: bool) {
         match v {
             Value::Word(field) => self.field(field),
             Value::Call(c) => {
@@ -1972,9 +2181,66 @@ impl Checker<'_> {
                 }
                 self.function(c, tables, true, false, false);
             }
-            Value::Binary { left, right, .. } => {
-                self.scalar_value(left, tables);
-                self.scalar_value(right, tables);
+            Value::Binary {
+                left,
+                op,
+                right,
+                range,
+            } => {
+                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    match (left.as_ref(), right.as_ref()) {
+                        (Value::Word(field), Value::Number(literal))
+                        | (Value::Number(literal), Value::Word(field))
+                            if field == "@timestamp" =>
+                        {
+                            self.timestamp_seconds(literal);
+                        }
+                        _ => {}
+                    }
+                } else if op == "-"
+                    && matches!(left.as_ref(), Value::Call(call) if call.name.eq_ignore_ascii_case("now") && call.args.is_empty())
+                    && let Some(offset @ (60 | 300 | 900 | 3600 | 86400 | 604800)) =
+                        long_literal(right)
+                {
+                    self.emit(
+                        "CQL_SHORT_TIME_OFFSET",
+                        format!("now() uses milliseconds. If you meant to subtract {offset} seconds, use {}.", offset * 1000),
+                        None,
+                        true,
+                    );
+                }
+                let sum = op == "+";
+                let text_advice = if sum && !in_sum && sum_has_text(v) {
+                    let mut format = String::new();
+                    let mut fields = Vec::new();
+                    let message = if append_format_parts(v, &mut format, &mut fields)
+                        && !fields.is_empty()
+                    {
+                        format!(
+                            "Arithmetic with text produces no value. To join the text, use format({}, field=[{}]).",
+                            quote(&format),
+                            fields.join(", ")
+                        )
+                    } else {
+                        "Arithmetic with text produces no value. Use format() to join text.".into()
+                    };
+                    Some(message)
+                } else if matches!(op.as_str(), "-" | "*" | "/" | "%")
+                    && (nonnumeric_text(left) || nonnumeric_text(right))
+                {
+                    Some("Arithmetic with text produces no value. Use numeric operands.".into())
+                } else {
+                    None
+                };
+                if let Some(message) = text_advice {
+                    let mut diagnostic = Diagnostic::warning("CQL_TEXT_ARITHMETIC", message);
+                    diagnostic.span = range
+                        .as_ref()
+                        .map(|r| Box::new(span(self.query, r.start, r.end)));
+                    self.diagnostics.push(diagnostic);
+                }
+                self.scalar_operand(left, tables, sum);
+                self.scalar_operand(right, tables, sum);
             }
             Value::Unary { value, .. } => self.scalar_value(value, tables),
             Value::Array(_) | Value::Query { .. } => self.unsupported(
@@ -1995,6 +2261,7 @@ impl Checker<'_> {
         preamble: bool,
     ) -> BTreeMap<String, &'a Value> {
         let Some(resolved) = catalog::resolve(c) else {
+            self.opaque_reads = true;
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
                 format!("Function '{}' is outside this profile.", c.name),
@@ -2037,6 +2304,78 @@ impl Checker<'_> {
         {
             let values: Vec<_> = values.iter().filter_map(Value::text).collect();
             self.check_text_patterns(name, &values, negated, Some(c));
+        }
+        if spec.name == "test"
+            && let Some(Value::Binary {
+                left, op, right, ..
+            }) = args.get("expression")
+            && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+            && left != right
+            && let Value::String(name) = left.as_ref()
+            && (matches!(right.as_ref(), Value::String(_) | Value::Bool(_))
+                || numeric_literal(right).is_some())
+            && name.parse::<f64>().is_err()
+        {
+            let values = if matches!(right.as_ref(), Value::String(_)) {
+                "fixed texts"
+            } else {
+                "fixed values"
+            };
+            let mut message =
+                format!("This test compares {values} and gives the same result for every event.");
+            if field(name) == *name {
+                message.push_str(&format!(" To read the field, write {name} without quotes."));
+            } else if super::plan::checked_field(name).is_ok() {
+                message.push_str(&format!(
+                    " To read the field, use getField({}).",
+                    quote(name)
+                ));
+            }
+            self.emit("CQL_CONSTANT_TEST", message, Some(c), true);
+        }
+        if spec.name == "concat"
+            && let Some(Value::Array(fields)) = args.get("field")
+            && let Some(separator) = fields.iter().find_map(|value| match value {
+                Value::String(text)
+                    if !text.is_empty() && text.chars().all(|ch| !ch.is_alphanumeric()) =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+        {
+            self.emit(
+                "CQL_CONCAT_SEPARATOR",
+                format!("concat() reads {} as a field name. To insert it as literal text, use format().", quote(separator)),
+                Some(c),
+                true,
+            );
+        }
+        for field in spec.default_read_fields(&args) {
+            if field.starts_with('<') {
+                self.opaque_reads = true;
+            } else if spec.name != "writeJson" {
+                if spec.name == "split" {
+                    self.array_input(field);
+                } else {
+                    self.field(field);
+                }
+                if self.local_binding(field).is_none() {
+                    self.default_reads.push(DefaultRead {
+                        field,
+                        function: spec.name,
+                        start: c.start,
+                        end: c.end,
+                    });
+                }
+            }
+        }
+        if spec.name == "getField"
+            && let Some(Value::String(field)) = args.get("source")
+        {
+            self.field(field);
+        } else if spec.name == "getField" || spec.effect == Effect::Source {
+            self.opaque_reads = true;
         }
         if spec.name == "wildcard" && !args.contains_key("field") {
             self.free_text(Some(c));
@@ -2701,7 +3040,7 @@ impl Checker<'_> {
                     false,
                 );
             }
-            self.info("CQL_APPROXIMATE_DISTINCT", "count(distinct=true) estimates cardinality. Use explicit exact grouping when exactness is required, and check execution caps.", Some(c));
+            self.info("CQL_APPROXIMATE_DISTINCT", "count(distinct=true) estimates cardinality. Use explicit exact grouping when exactness is required, and check execution caps. Values that differ only in letter case count separately, so use lower() first if they mean the same thing.", Some(c));
         }
         if spec.name == "groupBy" {
             let empty = matches!(args.get("field"),Some(Value::Array(xs)) if xs.is_empty());
@@ -2769,6 +3108,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "eval" {
+            let timestamp_written = self.timestamp_written;
             let mut written = BTreeSet::new();
             for (name, value) in &ordered {
                 self.output_field(name, Some(c));
@@ -2781,7 +3121,9 @@ impl Checker<'_> {
                         .filter(|field| !written.contains(field) && !element_of(&written, field)),
                 );
                 written.insert(name.clone());
+                self.timestamp_written |= name == "@timestamp";
             }
+            self.timestamp_written = timestamp_written;
         }
         let rename_singleton = spec.name == "rename"
             && args.contains_key("as")
@@ -2894,20 +3236,15 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if spec.field_pattern_argument(name) && f.contains(['*', '?']) {
+                    let pattern = f.contains(['*', '?']);
+                    self.opaque_reads |= pattern && catalog::projection_matches(&f, "_lower");
+                    if spec.field_pattern_argument(name) && pattern {
                         continue;
                     }
-                    if spec.name.starts_with("array:") && name == "array" {
-                        let array = format!("{}[]", f.trim_end_matches("[]"));
-                        if self.projected_input.as_ref().is_some_and(|fields| {
-                            fields
-                                .iter()
-                                .any(|member| crate::app::array_covers(&array, member))
-                        }) {
-                            self.fields.insert(f);
-                            continue;
-                        }
-                        self.field(&array);
+                    if spec.name.starts_with("array:") && name == "array"
+                        || spec.name == "split" && name == "field"
+                    {
+                        self.array_input(&f);
                     } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
                     {
                         self.field(&f);
@@ -2958,6 +3295,24 @@ impl Checker<'_> {
             if kind == "r"
                 && let Some(pattern) = value.text()
             {
+                if matches!(pattern, "." | "|" | "^" | "$") {
+                    let escaped = quote(&format!("\\{pattern}"));
+                    if spec.name == "splitString" && name == "by" {
+                        self.emit(
+                            "CQL_SPLIT_SEPARATOR",
+                            format!("splitString() reads {pattern:?} as a regular expression. To split on that character, use by={escaped}."),
+                            Some(c),
+                            true,
+                        );
+                    } else if spec.name == "replace" && name == "regex" {
+                        self.emit(
+                            "CQL_REPLACE_PATTERN",
+                            format!("replace() reads {pattern:?} as a regular expression. To replace that character literally, use {escaped}."),
+                            Some(c),
+                            true,
+                        );
+                    }
+                }
                 let flags = c
                     .args
                     .iter()
@@ -3016,6 +3371,7 @@ impl Checker<'_> {
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Independent {
                 let outer = std::mem::take(&mut self.bindings);
                 let fields = std::mem::take(&mut self.fields);
+                let opaque_reads = self.opaque_reads;
                 let enclosed = std::mem::take(&mut self.enclosed_queries);
                 let parents = std::mem::take(&mut self.aggregate_parents);
                 if let Value::Query { pipeline, .. } = value {
@@ -3034,6 +3390,7 @@ impl Checker<'_> {
                 }
                 self.bindings = outer;
                 self.fields = fields;
+                self.opaque_reads = opaque_reads;
                 self.enclosed_queries = enclosed;
                 self.aggregate_parents = parents;
             } else {
@@ -4146,6 +4503,7 @@ impl Checker<'_> {
                     projected: self.projected_input.clone(),
                     projected_origin: self.projected_origin_input,
                     removed: self.removed_input.clone(),
+                    timestamp_written: self.timestamp_written,
                     ..PipelineState::default()
                 };
                 self.pipeline_state(
@@ -4269,6 +4627,20 @@ impl Checker<'_> {
     }
 }
 
+fn record_output(
+    projected: &mut Option<BTreeSet<String>>,
+    removed: &mut BTreeSet<String>,
+    output: String,
+) {
+    removed.remove(&output);
+    if output.contains("[]") {
+        removed.retain(|field| !crate::app::array_covers(&output, field));
+    }
+    if let Some(fields) = projected {
+        fields.insert(output);
+    }
+}
+
 /// Whether `field` indexes an element of an array output named in `available`, such as
 /// `out[0]` after an aggregate that writes `out[]`.
 fn element_of(available: &BTreeSet<String>, field: &str) -> bool {
@@ -4289,6 +4661,220 @@ fn element_of(available: &BTreeSet<String>, field: &str) -> bool {
     }
     logical.push_str(rest);
     logical != field && available.contains(&logical)
+}
+
+fn nonnumeric_text(value: &Value) -> bool {
+    matches!(value, Value::String(text) if text.trim().parse::<f64>().is_err())
+}
+
+fn sum_has_text(value: &Value) -> bool {
+    match value {
+        Value::Binary {
+            left, op, right, ..
+        } if op == "+" => sum_has_text(left) || sum_has_text(right),
+        value => nonnumeric_text(value),
+    }
+}
+
+fn append_format_parts(value: &Value, format: &mut String, fields: &mut Vec<String>) -> bool {
+    match value {
+        Value::Binary {
+            left, op, right, ..
+        } if op == "+" => {
+            return append_format_parts(left, format, fields)
+                && append_format_parts(right, format, fields);
+        }
+        Value::Word(name) => {
+            format.push_str("%s");
+            fields.push(field(name));
+        }
+        Value::String(text) => format.push_str(&text.replace('%', "%%")),
+        _ => return false,
+    }
+    true
+}
+
+fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>>) -> String {
+    let field = field(read.field);
+    let reason = if read.function == "sort" {
+        format!("sort() without a field sorts by {field}")
+    } else {
+        format!("{}() reads {field} by default", read.function)
+    };
+    let remedy = match read.function {
+        "sort" => "Name the field to sort by.",
+        "bucket" | "timeChart" | "session" | "series" => {
+            "Keep or restore @timestamp before this call."
+        }
+        "split" => "Name the array field to split.",
+        "asn" | "ipLocation" => "Name the IP address field.",
+        "parseUrl" => "Name the URL field.",
+        "geohash" if read.field == "ip.lat" => "Set lat to the latitude field.",
+        "geohash" => "Set lon to the longitude field.",
+        _ if read.field == "@timestamp" => "Name the timestamp field.",
+        _ => "Name the input field.",
+    };
+    let mut message = format!("{reason}, which is not available here. {remedy}");
+    if let Some(fields) = available.filter(|fields| {
+        (1..=4).contains(&fields.len())
+            && fields
+                .iter()
+                .all(|f| !f.contains(['*', '?']) && f.len() <= 64)
+    }) {
+        let names: Vec<_> = fields.iter().map(|name| super::ast::field(name)).collect();
+        message.push_str(&format!(" Available fields are {}.", names.join(", ")));
+    }
+    message
+}
+
+fn projection_has(fields: &BTreeSet<String>, field: &str) -> bool {
+    fields
+        .iter()
+        .any(|name| catalog::projection_matches(name, field))
+}
+
+fn uses_letter_case(step: &Step, field: &str) -> bool {
+    match step {
+        Step::Filter(filter) => filter_uses_letter_case(filter, field),
+        Step::Call(call) => call_uses_letter_case(call, field),
+        _ => false,
+    }
+}
+
+fn filter_uses_letter_case(filter: &Filter, input: &str) -> bool {
+    match filter {
+        Filter::Compare { field, op, value } if field == input => match value {
+            Pattern::Regex { flags, .. } => !flags.contains('i'),
+            Pattern::Text(text) => {
+                matches!(op.as_str(), "=" | "!=") && text.chars().any(char::is_alphabetic)
+            }
+            _ => false,
+        },
+        Filter::And(filters) | Filter::Or(filters) => {
+            filters.iter().any(|f| filter_uses_letter_case(f, input))
+        }
+        Filter::Not(filter) => filter_uses_letter_case(filter, input),
+        Filter::Call(call) => call_uses_letter_case(call, input),
+        _ => false,
+    }
+}
+
+fn call_uses_letter_case(call: &Call, input: &str) -> bool {
+    let Some(resolved) = catalog::resolve(call) else {
+        return false;
+    };
+    let args = &resolved.arguments;
+    let names_field = |arg| arg_fields(args.get(arg).copied()).contains(input);
+    let ignores_case = args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
+    match resolved.function.name {
+        "test" => args
+            .get("expression")
+            .is_some_and(|expr| compares_text_in_test(expr, input)),
+        "table" => sort_uses_text(
+            args.get("sortby").copied(),
+            args.get("type").copied(),
+            input,
+        ),
+        "sort" => sort_uses_text(args.get("field").copied(), args.get("type").copied(), input),
+        "timeChart" => names_field("series"),
+        "regex" => {
+            names_field("field")
+                && !args
+                    .get("flags")
+                    .and_then(|v| v.text())
+                    .is_some_and(|flags| flags.contains('i'))
+        }
+        "wildcard" => {
+            names_field("field")
+                && !ignores_case
+                && args
+                    .get("pattern")
+                    .and_then(|v| v.text())
+                    .is_some_and(|pattern| pattern.chars().any(char::is_alphabetic))
+        }
+        "match" | "matchAsArray" => names_field("field") && !ignores_case,
+        "in" => {
+            names_field("field")
+                && !ignores_case
+                && args
+                    .get("values")
+                    .and_then(|v| v.string_array())
+                    .is_some_and(|values| {
+                        values
+                            .iter()
+                            .any(|text| text.chars().any(char::is_alphabetic))
+                    })
+        }
+        "groupBy" | "top" | "bucket" | "join" | "selfJoin" | "selfJoinFilter" => {
+            names_field("field")
+        }
+        _ => false,
+    }
+}
+
+fn sort_uses_text(fields: Option<&Value>, types: Option<&Value>, input: &str) -> bool {
+    let Some(fields) = fields.and_then(Value::string_array) else {
+        return false;
+    };
+    let Some(types) = types.and_then(Value::string_array) else {
+        return false;
+    };
+    fields.iter().enumerate().any(|(i, name)| {
+        name == input
+            && types
+                .get(if types.len() == 1 { 0 } else { i })
+                .is_some_and(|kind| matches!(kind.as_str(), "string" | "any"))
+    })
+}
+
+fn compares_text_in_test(value: &Value, input: &str) -> bool {
+    let Value::Binary {
+        left, op, right, ..
+    } = value
+    else {
+        return matches!(value, Value::Unary { value, .. } if compares_text_in_test(value, input));
+    };
+    let compares = |field: &Value, other: &Value| {
+        let same = match field {
+            Value::Word(field) => field == input,
+            Value::Call(call) if call.name.eq_ignore_ascii_case("getField") => catalog::resolve(call)
+                .is_some_and(|r| matches!(r.arguments.get("source"), Some(Value::String(field)) if field == input)),
+            _ => false,
+        };
+        same && matches!(other, Value::String(text) if text.chars().any(char::is_alphabetic))
+    };
+    matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+        && (compares(left, right) || compares(right, left))
+}
+
+fn overwrites_lower_input(step: &Step, input: &str) -> bool {
+    match step {
+        Step::Assign { field, .. } => field == input,
+        Step::Call(call) => {
+            catalog::output_writes(call).is_some_and(|writes| writes.fields.contains(input))
+        }
+        _ => false,
+    }
+}
+
+fn weekday_output(step: &Step, field: &str) -> bool {
+    match step {
+        Step::Assign {
+            field: output,
+            value: Value::Call(call),
+        } => output == field && call.name.eq_ignore_ascii_case("time:dayOfWeek"),
+        Step::Call(call) if call.name.eq_ignore_ascii_case("time:dayOfWeek") => {
+            catalog::resolve(call).is_some_and(|resolved| {
+                resolved
+                    .arguments
+                    .get("as")
+                    .and_then(|value| value.text())
+                    .unwrap_or("_dayOfWeek")
+                    == field
+            })
+        }
+        _ => false,
+    }
 }
 
 fn inline_writes(value: &Value, output: &str, initial: bool) -> bool {
@@ -5795,7 +6381,9 @@ pub(super) fn numeric_expression(value: &Value) -> bool {
         Value::Call(_) => finite_number_literals(value),
         Value::String(s) => s.parse::<f64>().is_ok_and(f64::is_finite),
         Value::Unary { op, value } => matches!(op.as_str(), "+" | "-") && numeric_expression(value),
-        Value::Binary { op, left, right } => {
+        Value::Binary {
+            op, left, right, ..
+        } => {
             matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
                 && numeric_expression(left)
                 && numeric_expression(right)

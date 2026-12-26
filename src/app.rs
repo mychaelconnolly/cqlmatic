@@ -643,6 +643,11 @@ fn is_builtin_field(field: &str) -> bool {
 /// `// cqlmatic accept CODE: why the query is right` comment in it accepts that code.
 pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_DROPPED_FIELD",
+    "CQL_TEXT_ARITHMETIC",
+    "CQL_CONSTANT_TEST",
+    "CQL_SPLIT_SEPARATOR",
+    "CQL_TIMESTAMP_SECONDS",
+    "CQL_UNUSED_LOWER",
     "CQL_UNEXPORTED_FIELD",
     "CQL_SORT_HEAD",
     "CQL_DEFAULT_ROW_LIMIT",
@@ -1197,14 +1202,17 @@ impl Flow {
             return false;
         }
         self.conditional.contains(field)
-            || self
-                .conditional_arrays
-                .iter()
-                .any(|a| array_element(field, a))
+            || !self.removed.contains(field)
+                && self
+                    .conditional_arrays
+                    .iter()
+                    .any(|a| array_element(field, a))
     }
     fn produces(&self, field: &str) -> bool {
         !self.conditional(field)
-            && (self.derived.contains(field) || self.arrays.iter().any(|a| array_element(field, a)))
+            && (self.derived.contains(field)
+                || !self.removed.contains(field)
+                    && self.arrays.iter().any(|a| array_element(field, a)))
     }
     fn unverified(&self, field: &str) -> bool {
         (self.unverified_fields.contains(field)
@@ -1258,16 +1266,22 @@ impl Flow {
             && !self.conditional.contains(field)
     }
     fn absent(&self, field: &str) -> bool {
-        self.removed_in(&self.removed, field)
-            || !self.unverified(field)
-                && self.available.as_ref().is_some_and(|fields| {
-                    !fields.contains(field)
-                        && !self
-                            .arrays
-                            .iter()
-                            .chain(&self.conditional_arrays)
-                            .any(|a| array_element(field, a))
-                })
+        self.removed_in(&self.removed, field) || self.projected_out(field)
+    }
+    fn projected_out(&self, field: &str) -> bool {
+        !self.unverified(field)
+            && self.available.as_ref().is_some_and(|fields| {
+                !fields.contains(field)
+                    && !self
+                        .arrays
+                        .iter()
+                        .chain(&self.conditional_arrays)
+                        .any(|a| array_element(field, a))
+            })
+    }
+    /// An earlier step removed the field, and no step since then can have written it.
+    fn stays_removed(&self, field: &str) -> bool {
+        self.removed_in(&self.removed, field) && self.removed_in(&self.unwritten_removals, field)
     }
     fn array_absent(&self, array: &str) -> bool {
         !self.array_produces(array)
@@ -1512,7 +1526,7 @@ fn project_patterns(
     let Some(names) = names.get() else { return };
     for field in names {
         if !matches(field) {
-            if state.available.is_none()
+            if (state.available.is_none() || state.unverified(field))
                 && !(field.contains("[]")
                     && names.iter().any(|member| {
                         array_element(member, field) && matches(member) && !state.absent(member)
@@ -1799,8 +1813,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         relaxed_event: state.relaxed_event,
         unavailable,
         unexported_by: unavailable.then(|| state.unexported_by(field)).flatten(),
-        removed: state.removed_in(&state.removed, field)
-            && state.removed_in(&state.unwritten_removals, field),
+        removed: state.stays_removed(field),
     });
 }
 fn element_written(fields: &BTreeSet<String>, array: &str) -> bool {
@@ -2089,10 +2102,14 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             .collect();
         let (mut outputs, unknown_prefixes) =
             crate::catalog::correlation_outputs(&resolved.arguments, &queries, &columns);
-        let removed: BTreeSet<String> = contexts
-            .iter()
-            .flat_map(|(name, flow)| flow.removed.iter().map(move |f| format!("{name}.{f}")))
-            .collect();
+        let labelled = |fields: fn(&Flow) -> &BTreeSet<String>| -> BTreeSet<String> {
+            contexts
+                .iter()
+                .flat_map(|(name, flow)| fields(flow).iter().map(move |f| format!("{name}.{f}")))
+                .collect()
+        };
+        let removed = labelled(|flow| &flow.removed);
+        let unwritten_removals = labelled(|flow| &flow.unwritten_removals);
         outputs.retain(|f| {
             f.split_once('.').map_or_else(
                 || !removed_matches(&removed, f),
@@ -2145,6 +2162,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             derived: outputs.clone(),
             available: Some(outputs.clone()),
             removed: removed.clone(),
+            unwritten_removals,
             unknown_prefixes,
             tables: state.tables.clone(),
             export: Some(Export::Correlate {
@@ -2159,12 +2177,17 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             ..Flow::default()
         });
     }
+    // The omitted sort key is evidence from this pipeline, not a source field.
     for field in resolved.function.default_read_fields(&resolved.arguments) {
         if field.starts_with('<') {
             add_unknown(state, field, out);
         } else if resolved.function.name == "split" {
             add_array(state, field, out);
-        } else {
+        } else if resolved.function.name != "sort"
+            || state.produces(field)
+            || state.conditional(field)
+            || state.absent(field)
+        {
             add(state, field, out);
         }
     }
@@ -2581,6 +2604,7 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
             });
         }
         merged.derived = first.derived.clone();
+        merged.conditional.clear();
         merged.origin = if branches.iter().all(|b| b.origin == first.origin) {
             first.origin
         } else {
@@ -2687,7 +2711,29 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
         .collect();
     merged.removed = candidate_removed
         .into_iter()
-        .filter(|field| branches.iter().all(|branch| branch.absent(field)))
+        .filter(|field| {
+            branches.iter().all(|branch| {
+                if field.ends_with("[]") {
+                    branch.array_absent(field)
+                } else {
+                    branch.absent(field)
+                }
+            })
+        })
+        .collect();
+    merged.unwritten_removals = branches
+        .iter()
+        .flat_map(|branch| branch.unwritten_removals.iter().cloned())
+        .filter(|field| {
+            branches.iter().all(|branch| {
+                branch.stays_removed(field)
+                    || if field.ends_with("[]") {
+                        !branch.removed.contains(field) && branch.array_absent(field)
+                    } else {
+                        branch.projected_out(field)
+                    }
+            })
+        })
         .collect();
     merged
 }
@@ -3108,7 +3154,6 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
         {
             constrain(&mut state, &p.steps[index..], out.ignore_event);
         }
-        let removed = state.removed.clone();
         match step {
             Step::Filter(f) => {
                 scan_filter(f, &state, out, false);
@@ -3498,16 +3543,59 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 }
             }
         }
-        if !adds_no_fields(step) {
-            state.unwritten_removals.clear();
-        }
-        let removing = std::mem::take(&mut state.removing);
         state
             .unwritten_removals
-            .extend(state.removed.difference(&removed).cloned().chain(removing));
+            .retain(|field| !may_write_unnamed(step, field));
+        let removing = std::mem::take(&mut state.removing);
+        state.unwritten_removals.extend(removing);
     }
     out.stage_range = enclosing_range;
     state
+}
+
+/// Whether a step can write `field` though the query does not name it there. A step that writes
+/// only named fields brings back no other field that an earlier step removed.
+fn may_write_unnamed(step: &Step, field: &str) -> bool {
+    match step {
+        Step::Filter(filter) => filter_may_write_unnamed(filter),
+        Step::Call(call) => {
+            let Some(resolved) =
+                crate::catalog::resolve(call).filter(|resolved| resolved.diagnostics.is_empty())
+            else {
+                return true;
+            };
+            let effect = resolved.function.resolved_effect(&resolved.arguments);
+            effect == crate::catalog::Effect::Aggregate
+                && crate::catalog::aggregate_outputs(call).is_none()
+                || resolved.function.name == "regex"
+                    && resolved
+                        .arguments
+                        .get("regex")
+                        .and_then(|v| v.text())
+                        .is_none_or(|pattern| language::validate::regex_analysis(pattern).is_err())
+                || crate::catalog::output_writes(call)
+                    .and_then(|writes| writes.dynamic_prefix)
+                    .is_some_and(|prefix| field.starts_with(&prefix))
+        }
+        // The branches of a `case` or `match` are joined with what each of them removed.
+        _ => false,
+    }
+}
+
+fn filter_may_write_unnamed(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            value: Pattern::Regex { pattern, .. },
+            ..
+        }
+        | Filter::Text(Pattern::Regex { pattern, .. }) => {
+            language::validate::regex_analysis(pattern).is_err()
+        }
+        Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => false,
+        Filter::Call(call) => !call_adds_no_fields(call),
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().any(filter_may_write_unnamed),
+        Filter::Not(filter) => filter_may_write_unnamed(filter),
+    }
 }
 
 fn adds_no_fields(step: &Step) -> bool {

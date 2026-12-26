@@ -2986,7 +2986,10 @@ pub fn disjunctive_type_source_hints(query: &str) -> Vec<InventoryHint> {
     }
 
     fn test_expr_types(value: &AstValue) -> Option<BTreeSet<String>> {
-        let AstValue::Binary { left, op, right } = value else {
+        let AstValue::Binary {
+            left, op, right, ..
+        } = value
+        else {
             return None;
         };
         match op.as_str() {
