@@ -1,0 +1,1 @@
+- Catch missing `[]` in array argument names during local checks and generation.

@@ -1899,6 +1899,7 @@ impl Checker<'_> {
             .filter(|(_, value)| !has_parameter(value))
             .map(|(name, value)| (name.clone(), *value))
             .collect();
+        self.array_name_values(c, spec.name, &known_args);
         if matches!(
             spec.name,
             "eventSize" | "eventFieldCount" | "eventInternals"
@@ -3159,6 +3160,24 @@ impl Checker<'_> {
         }
         args
     }
+    fn array_name_values(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        let name = match function {
+            "array:contains" | "array:length" | "array:regex" => "array",
+            "array:sort" | "array:dedup" | "array:rename" => "asArray",
+            _ => return,
+        };
+        if let Some(value) = args.get(name).and_then(|v| catalog::static_field_name(v))
+            && !value.ends_with("[]")
+        {
+            self.emit(
+                "CQL_ARGUMENT_TYPE",
+                format!("Argument '{name}' requires a quoted array name ending in [], such as \"tags[]\"."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
     fn correlation(
         &mut self,
         call: &Call,

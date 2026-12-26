@@ -2054,7 +2054,7 @@ fn check_array_query(
 
 #[test]
 fn direct_merge_aligns_qualified_array_shape_with_update_and_blocks_declared_promotion() {
-    let query = "#repo=events | array:length(items)";
+    let query = "#repo=events | array:length(\"items[]\")";
 
     // 1. Qualified observed array metadata (true, array type, or both) survives unknown
     //    replacements identically across merge_with_notices and import_update.
@@ -2401,18 +2401,18 @@ fn direct_merge_aligns_qualified_array_shape_with_update_and_blocks_declared_pro
     assert_eq!(merged.data.fields[1]["data_type"], "unknown");
     assert_eq!(merged.data.fields[1]["is_array"], false);
     assert_eq!(
-        check_array_query(&merged, "#repo=events | array:length(items)", true).outcome,
+        check_array_query(&merged, "#repo=events | array:length(\"items[]\")", true).outcome,
         Outcome::Ready
     );
     assert_eq!(
-        check_array_query(&merged, "#repo=other | array:length(items)", true).outcome,
+        check_array_query(&merged, "#repo=other | array:length(\"items[]\")", true).outcome,
         Outcome::NeedsContext
     );
 }
 
 #[test]
 fn direct_merge_resolves_array_shape_contradictions_conservatively_with_notices() {
-    let query = "#repo=events | array:length(items)";
+    let query = "#repo=events | array:length(\"items[]\")";
 
     // 1. Self-contradictory incoming (`data_type: "array"` + `is_array: false`, matched and
     //    unmatched) and self-contradictory retained records merged with unknown incoming.
