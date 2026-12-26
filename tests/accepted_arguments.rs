@@ -1,6 +1,6 @@
 use cqlmatic::{
     app,
-    contracts::{Analysis, CheckRequest, Context, Outcome},
+    contracts::{Analysis, CheckRequest, Context, Outcome, Severity},
 };
 
 fn check(query: &str) -> Analysis {
@@ -183,7 +183,200 @@ fn leading_hash_output_names_survive_projection_and_grounding() {
             .iter()
             .any(|d| d.code == "CQL_DROPPED_FIELD")
     );
-    assert_eq!(check(r#"count(as="")"#).outcome, Outcome::Invalid);
+}
+
+#[test]
+fn an_empty_output_name_is_accepted_with_a_warning() {
+    for query in [
+        r#"rename(old, as="")"#,
+        r#"rename([old], as="")"#,
+        r#"rename([[old, ""], [b, c]])"#,
+        r#"count(as="")"#,
+        r#"groupBy(a, function=count(as="  "))"#,
+        r#""" := lower(a)"#,
+        r#"eval(""=lower(a))"#,
+        r#"groupBy(a) | rename(a, as="") | table(["", _count])"#,
+        r#"rename(old, as="") | rename("", as=b) | b=1"#,
+        r#"rename(old, as="") | rename([["", b]]) | b=1"#,
+        r#"rename(old, as="") | count("")"#,
+        r#"rename(old, as="") | drop([""])"#,
+        r#"bitfield:extractFlags(field=flags, output=[[1, ""]])"#,
+        r#"parseFixedWidth(field=line, columns=[a, ""], widths=[1, 2])"#,
+        r#"parseCsv(field=line, columns=[a, " "])"#,
+        r#"count(as="") | rename([""], as=total) | total>1"#,
+        r#"rename(old, as="") | match(file="map.csv", field=[a, ""], strict=false)"#,
+    ] {
+        let result = ready(query);
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert_eq!(warnings[0].code, "CQL_OUTPUT_FIELD", "{query}");
+        assert!(warnings[0].message.contains("blank name"), "{warnings:?}");
+    }
+    for (query, code) in [
+        (
+            r#"parseCsv(field=line, columns=[a, "", b])"#,
+            "CQL_OUTPUT_FIELD",
+        ),
+        (r#"parseCsv(field=line, columns="")"#, "CQL_OUTPUT_FIELD"),
+        // A lookup needs a name for a single key, even if the query wrote an empty one.
+        (
+            r#"rename(old, as="") | match(file="map.csv", field="", strict=false)"#,
+            "CQL_ARGUMENT_TYPE",
+        ),
+        (
+            r#"rename(old, as="") | match(file="map.csv", field=[""], strict=false)"#,
+            "CQL_ARGUMENT_TYPE",
+        ),
+        (
+            r#"rename(old, as="") | match(file="map.csv", field=a, column="", strict=false)"#,
+            "CQL_ARGUMENT_TYPE",
+        ),
+        (
+            r#"rename(old, as="") | matchAsArray(file="map.csv", field="", asArray="b[]", nrows=2)"#,
+            "CQL_ARGUMENT_TYPE",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        let errors = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error);
+        assert_eq!(
+            errors.map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            [code],
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    // Nothing in these queries writes the empty name that they read, and one field is not a list.
+    for query in [
+        r#"count("")"#,
+        r#"groupBy([a, ""])"#,
+        r#"table([""])"#,
+        r#"drop([""])"#,
+        r#"rename("", as=b)"#,
+        r#"rename([["", b]])"#,
+        r#"rename([[a, b, ""]])"#,
+        r#"rename(old, as="") | lower([""])"#,
+        r#"rename(old, as="") | groupBy([[""]])"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_TYPE"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_sort_order_may_be_any_beginning_of_its_word() {
+    for query in [
+        "sort(a, order=des)",
+        "sort(a, order=D)",
+        "sort(a, order=descend)",
+        "sort([a, b], order=[ASCEND, d])",
+        "table(a, sortby=a, order=a)",
+    ] {
+        ready(query);
+    }
+    for query in [
+        r#"sort(a, order="")"#,
+        "sort(a, order=down)",
+        "sort(a, order=descendingly)",
+        "sort(a, order=scending)",
+        "sort([a, b], order=[asc, up])",
+        r#"array:sort("a[]", order=des)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_VALUE"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn an_element_name_that_nothing_reads_may_be_empty() {
+    for query in [
+        r#"array:filter(array="a[]", function={false}, var="")"#,
+        r#"array:filter(array="a[]", function={true}, var="", asArray="b[]")"#,
+        r#"array:exists(array="a[]", var="", condition={kind=login})"#,
+    ] {
+        ready(query);
+    }
+    for name in [" ", "a b", "a.b", "a[0]"] {
+        let query = format!(r#"array:filter(array="a[]", function={{true}}, var="{name}")"#);
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARRAY_BINDING")
+        );
+    }
+}
+
+#[test]
+fn parentheses_around_a_named_argument_change_nothing() {
+    for (query, plain) in [
+        ("count((as=n)) | n>1", "count(as=n) | n>1"),
+        ("count(((as=n))) | n>1", "count(as=n) | n>1"),
+        (
+            r#"bucket(span=1day, ( field="Tactic" ), function=count(), limit=50)"#,
+            r#"bucket(span=1day, field="Tactic", function=count(), limit=50)"#,
+        ),
+        (
+            "groupBy([a], (function=[count(), max(b)]), limit=max)",
+            "groupBy([a], function=[count(), max(b)], limit=max)",
+        ),
+        ("eval((x=1), ((y=x+1))) | y=2", "eval(x=1, y=x+1) | y=2"),
+    ] {
+        let result = ready(query);
+        assert_eq!(result.exit_code(true), 0, "{query}");
+        let codes = |analysis: &Analysis| {
+            let mut codes: Vec<_> = analysis
+                .diagnostics
+                .iter()
+                .map(|d| d.code.clone())
+                .collect();
+            codes.sort();
+            codes
+        };
+        assert_eq!(codes(&result), codes(&ready(plain)), "{query}");
+    }
+    for (query, code) in [
+        ("count((as=n)", "CQL_SYNTAX"),
+        ("count((as=n)))", "CQL_UNSUPPORTED_SYNTAX"),
+        ("count((as=n), (as=m))", "CQL_DUPLICATE_ARGUMENT"),
+        ("count((as==n))", "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION"),
+        // The name is no argument of the function, so this is a condition in parentheses.
+        ("test((kind=login))", "CQL_SYNTAX"),
+        ("eval((x==1))", "CQL_ARGUMENT_COUNT"),
+    ] {
+        let result = check(query);
+        assert_ne!(result.outcome, Outcome::Ready, "{query}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }
 
 #[test]

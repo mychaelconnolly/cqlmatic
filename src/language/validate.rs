@@ -58,6 +58,7 @@ pub(crate) fn validate_with_pattern_samples(
         unused_tables: BTreeSet::new(),
         dynamic_table_name: false,
         correlation_columns: BTreeMap::new(),
+        clauses: Vec::new(),
         narrowed: false,
         aggregate_input: false,
         after_aggregate: false,
@@ -440,6 +441,8 @@ struct Checker<'a> {
     unused_tables: BTreeSet<String>,
     dynamic_table_name: bool,
     correlation_columns: BTreeMap<usize, Option<BTreeSet<String>>>,
+    /// The events after each where clause of the self join that was read last.
+    clauses: Vec<PipelineState>,
     narrowed: bool,
     aggregate_input: bool,
     after_aggregate: bool,
@@ -673,32 +676,18 @@ impl Checker<'_> {
         self.reads = reads;
     }
     fn pipeline(&mut self, p: &Pipeline, context: QueryContext, tables: &mut BTreeSet<String>) {
-        self.pipeline_state(
-            p,
-            context,
-            tables,
-            &mut PipelineState {
-                narrowed: context == QueryContext::Continuing && self.narrowed,
-                after_aggregate: context == QueryContext::Continuing && self.after_aggregate,
-                projected: if context == QueryContext::Continuing {
-                    self.projected_input.clone()
-                } else {
-                    None
-                },
-                projected_origin: if context == QueryContext::Continuing {
-                    self.projected_origin_input
-                } else {
-                    ProjectionOrigin::Projected
-                },
-                removed: if context == QueryContext::Continuing {
-                    self.removed_input.clone()
-                } else {
-                    BTreeSet::new()
-                },
-                timestamp_written: context == QueryContext::Continuing && self.timestamp_written,
-                ..PipelineState::default()
-            },
-        );
+        self.pipeline_state(p, context, tables, &mut PipelineState::default());
+    }
+    fn continuing_state(&self) -> PipelineState {
+        PipelineState {
+            narrowed: self.narrowed,
+            after_aggregate: self.after_aggregate,
+            projected: self.projected_input.clone(),
+            projected_origin: self.projected_origin_input,
+            removed: self.removed_input.clone(),
+            timestamp_written: self.timestamp_written,
+            ..PipelineState::default()
+        }
     }
     fn branches(
         &mut self,
@@ -1501,6 +1490,21 @@ impl Checker<'_> {
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
+                        }
+                        // The events that match a clause pass with the fields that it set.
+                        "selfjoinfilter"
+                            if args
+                                .get("prefilter")
+                                .is_some_and(|value| value.boolean() != Some(false)) =>
+                        {
+                            for clause in std::mem::take(&mut self.clauses) {
+                                removed.retain(|field| clause.removed.contains(field));
+                                projected =
+                                    projected.zip(clause.projected).map(|(mut known, columns)| {
+                                        known.extend(columns);
+                                        known
+                                    });
+                            }
                         }
                         "definetable" | "remotetable" => {
                             if let Some(name) = args.get("name") {
@@ -2307,8 +2311,39 @@ impl Checker<'_> {
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
         self.written.insert(field.into());
         self.mutation(field, call);
-        if super::plan::checked_field(field).is_err() {
-            self.emit("CQL_OUTPUT_FIELD", "Output field names must be nonempty and cannot contain forbidden control characters.", call, false);
+        if super::plan::checked_text(field).is_err() {
+            self.emit(
+                "CQL_OUTPUT_FIELD",
+                "Output field names cannot contain forbidden control characters.",
+                call,
+                false,
+            );
+        } else if field.trim().is_empty() {
+            let refused = field.is_empty()
+                && call.is_some_and(|call| call.name.eq_ignore_ascii_case("parseCsv"));
+            let message = if refused {
+                "parseCsv() needs a name for every column."
+            } else {
+                "This output has a blank name, which gives a column without a header. Give it a name if a later step or a reader needs one."
+            };
+            self.emit("CQL_OUTPUT_FIELD", message, call, !refused);
+        }
+    }
+    /// Whether `value` fits a field argument of this kind once empty names count: one to read only
+    /// if the query wrote it, and any that a pair gives to its output.
+    fn fits_with_empty_names(&self, value: &Value, kind: &str) -> bool {
+        let read = |item: &Value| {
+            argument_type(item, "f") || item.text().is_some_and(|name| self.written.contains(name))
+        };
+        match (kind, value) {
+            ("F", Value::Array(items)) => items.iter().all(read),
+            ("P", Value::Array(pairs)) => pairs.iter().all(|pair| {
+                matches!(pair, Value::Parameter(_))
+                    || matches!(pair, Value::Array(pair) if matches!(pair.as_slice(),
+                        [from, to] if read(from) && (argument_type(to, "f") || to.text().is_some())))
+            }),
+            ("f" | "F" | "P", item) => read(item),
+            _ => false,
         }
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
@@ -2924,9 +2959,6 @@ impl Checker<'_> {
         }
         if matches!(spec.name, "parseCsv" | "parseFixedWidth") {
             if let Some(columns) = args.get("columns") {
-                for field in catalog::fields(columns) {
-                    self.output_field(&field, Some(c));
-                }
                 let mut names = BTreeSet::new();
                 if let Some(repeated) = columns
                     .items()
@@ -2984,20 +3016,6 @@ impl Checker<'_> {
                     Some(c),
                     false,
                 );
-            }
-        }
-        if spec.name == "bitfield:extractFlags"
-            && let Some(Value::Array(pairs)) = args.get("output")
-        {
-            for pair in pairs {
-                if let Value::Array(pair) = pair
-                    && let Some(field) = pair
-                        .get(1)
-                        .filter(|value| !has_parameter(value))
-                        .and_then(|v| v.text())
-                {
-                    self.output_field(field, Some(c));
-                }
             }
         }
         if spec.name == "lowercase"
@@ -3398,7 +3416,7 @@ impl Checker<'_> {
         let rename_singleton = spec.name == "rename"
             && args.contains_key("as")
             && matches!(args.get("field"), Some(Value::Array(values))
-                if matches!(values.as_slice(), [field] if argument_type(field, "f")));
+                if matches!(values.as_slice(), [field] if self.fits_with_empty_names(field, "f")));
         for (name, value) in &args {
             if spec.name == "eval" {
                 continue;
@@ -3450,10 +3468,14 @@ impl Checker<'_> {
                 spec.name == "top" && name == "rest" && matches!(value, Value::Bool(_));
             let sample_number =
                 spec.name == "sample" && name == "percentage" && numeric_literal(value).is_some();
+            // A lookup needs a name for a single key.
+            let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
+                && matches!(value.items(), [key] if key.text() == Some(""));
             if !(argument_type(value, kind)
                 || boolean_string
                 || sample_number
                 || kind == "P" && rename_singleton
+                || !unnamed_key && self.fits_with_empty_names(value, kind)
                 || spec.name == "window"
                     && name == "span"
                     && value.text().is_some_and(fixed_time_span))
@@ -3657,11 +3679,13 @@ impl Checker<'_> {
                     self.bindings.pop();
                 }
             } else if kind == "q[]" {
+                let mut clauses = Vec::new();
                 for item in value.items() {
                     if let Value::Query { pipeline, .. } = item {
-                        self.filter_query(pipeline, c, tables);
+                        clauses.push(self.filter_query(pipeline, c, tables));
                     }
                 }
+                self.clauses = clauses;
             } else if kind == "e[]" {
                 for item in value.items() {
                     self.scalar_value(item, tables);
@@ -3732,7 +3756,9 @@ impl Checker<'_> {
                 }
                 self.emit("CQL_ARRAY_OUTPUT_REUSE", "Use a fresh output-array namespace or verify explicit cleanup. Old indexed fields beyond a gap can survive reuse; no cleanup is inserted.", Some(c), true);
             }
+            // An empty name binds nothing, for a function that does not read the element.
             if let Some(binding) = known_args.get("var").and_then(|v| v.text())
+                && !binding.is_empty()
                 && (!super::ast::bare_field(binding) || binding.contains(['.', '[', ']', '@', '#']))
             {
                 self.emit(
@@ -3802,8 +3828,12 @@ impl Checker<'_> {
                             .or_else(|| numeric_literal(value).map(|_| value.render()))
                             .or_else(|| matches!(value, Value::Bool(_)).then(|| value.render()))
                         && !(if rule.name == "order" {
-                            ["asc", "desc", "ascending", "descending"]
-                                .contains(&choice.to_ascii_lowercase().as_str())
+                            let choice = choice.to_ascii_lowercase();
+                            // Any beginning of the two words names the order.
+                            !choice.is_empty()
+                                && ["ascending", "descending"]
+                                    .iter()
+                                    .any(|word| word.starts_with(&choice))
                         } else {
                             rule.choices.iter().any(|allowed| {
                                 if rule.choices == ["false", "true"]
@@ -4730,27 +4760,46 @@ impl Checker<'_> {
         self.info("CQL_CORRELATION_CAPABILITY","Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.",Some(call));
     }
 
-    fn filter_query(&mut self, pipeline: &Pipeline, call: &Call, tables: &BTreeSet<String>) {
+    fn filter_query(
+        &mut self,
+        pipeline: &Pipeline,
+        call: &Call,
+        tables: &BTreeSet<String>,
+    ) -> PipelineState {
         if pipeline
             .steps
             .iter()
             .any(|step| match step.semantic().as_ref() {
-                Step::Filter(_) => false,
-                Step::Call(c) => catalog::resolve(c)
-                    .is_some_and(|r| r.function.resolved_effect(&r.arguments) != Effect::Filter),
-                _ => true,
+                Step::Call(c)
+                | Step::Assign {
+                    value: Value::Call(c),
+                    ..
+                } => catalog::resolve(c).is_some_and(|r| {
+                    !matches!(
+                        r.function.resolved_effect(&r.arguments),
+                        Effect::Filter | Effect::Transform
+                    )
+                }),
+                _ => false,
             })
         {
             self.emit(
                 "CQL_FILTER_QUERY_REQUIRED",
-                "This argument requires a subquery containing filters only.",
+                "This argument requires a subquery that only filters or transforms events. Leave out aggregates, sources and definitions.",
                 Some(call),
                 false,
             );
         }
         self.enclosed_queries += 1;
-        self.pipeline(pipeline, QueryContext::Continuing, &mut tables.clone());
+        let mut state = self.continuing_state();
+        self.pipeline_state(
+            pipeline,
+            QueryContext::Continuing,
+            &mut tables.clone(),
+            &mut state,
+        );
         self.enclosed_queries -= 1;
+        state
     }
     fn inline(&mut self, value: &Value, tables: &mut BTreeSet<String>) {
         // Element pseudo-fields do not belong to the enclosing event's projection.
