@@ -1,4 +1,5 @@
 - `check` names and locates unreadable characters anywhere in query text, including no-break spaces pasted into strings, regexes or comments. Earlier versions could accept the query or report an unrelated syntax error.
+- `generate` escapes unreadable characters inside quoted values, for example writing `\u00A0` for a no-break space.
 - `check` rejects loose brackets in text filters and regex literals after `like`. Quote bracket text and use `field=/pattern/` for a regex comparison.
 - A space or comment before a function's opening parenthesis no longer makes the checker read a free-text filter as a function call. For example, `error (status=500 or status=503)` now checks as a text term and a group.
 - Quoted strings decode two-digit hexadecimal escapes such as `\x64` and preserve literal sequences such as `\Users`. Invalid hexadecimal escapes now point to the backslash and explain how to write it literally.

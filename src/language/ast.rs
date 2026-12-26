@@ -151,7 +151,26 @@ pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
 }
 
 pub fn quote(s: &str) -> String {
-    serde_json::to_string(s).expect("string serializes")
+    use std::fmt::Write as _;
+
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => quoted.push_str(r#"\""#),
+            '\\' => quoted.push_str(r"\\"),
+            '\t' => quoted.push_str(r"\t"),
+            '\n' => quoted.push_str(r"\n"),
+            '\r' => quoted.push_str(r"\r"),
+            '\x0c' => quoted.push_str(r"\f"),
+            _ if unreadable_character(c).is_some() => {
+                write!(quoted, r"\u{:04X}", u32::from(c)).expect("writing to a String");
+            }
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 pub fn escape_regex_delimiter(pattern: &str) -> String {
     let mut out = String::new();
