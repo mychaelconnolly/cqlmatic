@@ -1266,9 +1266,15 @@ fn optional_cli_phase_preserves_the_active_field_pack_and_blocks_other_dispatch(
     let active = original.active_pack.as_ref().unwrap();
     let pack_bytes = std::fs::read(&active.path).unwrap();
     let digest = original.evidence_digest().unwrap();
-    let prepared = inventory_call(directory, preparation);
+    // The brief reply names the run that the next step, dispatch-capability, asks for.
+    let prepared = inventory_command(directory, preparation)
+        .arg("--brief")
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{prepared:?}");
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
     assert_eq!(prepared["action"]["executes_searches"], false);
-    let run_id = prepared["action"]["capability"]["run_id"].as_str().unwrap();
+    let run_id = prepared["action"]["run_id"].as_str().unwrap();
     let dispatched = inventory_call(
         directory,
         json!({"kind":"dispatch-capability","run_id":run_id,"case_id":"array-union",

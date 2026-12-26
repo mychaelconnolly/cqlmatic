@@ -1,29 +1,25 @@
 //! Filtered field paging, stable ordering, continuation binding, and actionable pointers
 //! for `cqlmatic env inspect`.
 
+use crate::capture_cli;
 use cqlmatic::{contracts::Diagnostic, environment::Pack, sha256_hex};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CONTINUATION_PREFIX: &str = "v1:";
 
-pub fn field_matches(path: &str, filter: &str) -> bool {
-    path.to_ascii_lowercase()
-        .contains(&filter.to_ascii_lowercase())
-}
-
 /// Clap value parser for `env inspect --limit` that teaches working commands when out of range.
 pub fn parse_limit(raw: &str) -> Result<u32, String> {
     let value: u32 = raw.parse().map_err(|_| {
         format!(
-            "'{raw}' is not a valid page size in 1..=100. Keep --limit in 1..=100 and page with --offset and --continuation, or use `cqlmatic env inspect --source <id> --full` to return all matching records in the pack layout (under data.*)."
+            "'{raw}' is not a valid page size in 1..=100. Keep --limit in 1..=100 and page with --offset and --continuation, or use `cqlmatic env inspect --source <id> --full` with the same FILE or --state to return all matching records in the pack layout (under data.*)."
         )
     })?;
     if (1..=100).contains(&value) {
         Ok(value)
     } else {
         Err(format!(
-            "{value} is not in 1..=100. Keep --limit in 1..=100 and page with --offset and --continuation, or use `cqlmatic env inspect --source <id> --full` to return all matching records without the limit (pack layout under data.*, not compact fields[]/values[])."
+            "{value} is not in 1..=100. Keep --limit in 1..=100 and page with --offset and --continuation, or use `cqlmatic env inspect --source <id> --full` with the same FILE or --state to return all matching records without the limit (pack layout under data.*, not compact fields[]/values[])."
         ))
     }
 }
@@ -76,7 +72,7 @@ pub fn validate_flags(flags: &InspectPagingFlags<'_>) -> Result<(), Diagnostic> 
     if flags.offset.unwrap_or(0) > 0 && flags.continuation.is_none() {
         return Err(Diagnostic::error(
             "CLI_INPUT",
-            "Field paging past offset 0 requires --continuation TOKEN from the previous page so a changed pack or filter forces a restart from offset 0. Start at --offset 0, or use `cqlmatic env inspect --source <id> --full` to return all matching records in the pack layout under data.*.",
+            "Field paging past offset 0 requires --continuation TOKEN from the previous page so a changed pack or filter forces a restart from offset 0. Start at --offset 0, or use `cqlmatic env inspect --source <id> --full` with the same FILE or --state to return all matching records in the pack layout under data.*.",
         ));
     }
     Ok(())
@@ -156,16 +152,29 @@ fn value_sort_key(row: &Value) -> (&str, &str) {
     )
 }
 
-fn format_cli_arg(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
-    {
-        value.to_string()
-    } else {
-        format!("{value:?}")
-    }
+/// What a filtered inspection reads. `input` is the pack file or `--state` of the call, written for
+/// the shell, so that a printed command reads the same map.
+#[derive(Clone, Copy)]
+pub struct Selection<'a> {
+    pub input: &'a str,
+    pub source: Option<&'a str>,
+    pub field: Option<&'a str>,
+}
+
+/// Whether a field record matches `--field`, in any ASCII letter case. A leading `#`, as a query
+/// writes it, asks for tags. Most records keep a tag's name without it, and some do not say whether
+/// the field is a tag.
+pub fn field_matches(row: &Value, wanted: &str) -> bool {
+    let (path, wanted) = (
+        row["path"].as_str().map(str::to_ascii_lowercase),
+        wanted.to_ascii_lowercase(),
+    );
+    path.is_some_and(|path| match wanted.strip_prefix('#') {
+        Some(name) => {
+            row["is_tag"] != false && path.strip_prefix('#').unwrap_or(&path).starts_with(name)
+        }
+        None => path.contains(&wanted),
+    })
 }
 
 /// Builds the compact filtered inspection view with stable field ordering, offset paging,
@@ -173,12 +182,12 @@ fn format_cli_arg(value: &str) -> String {
 pub fn build_filtered_page(
     pack: &Pack,
     shapes: &BTreeMap<String, Vec<String>>,
-    source: Option<&str>,
-    field: Option<&str>,
+    selection: Selection<'_>,
     limit: u32,
     offset: usize,
     continuation: Option<&str>,
 ) -> Result<Value, Diagnostic> {
+    let Selection { source, field, .. } = selection;
     if let Some(token) = continuation {
         verify_continuation(token, &pack.content_digest, source, field)?;
     }
@@ -190,13 +199,7 @@ pub fn build_filtered_page(
                 || row.pointer("/selectors/repo").and_then(Value::as_str) == Some(q)
         })
     };
-    let field_matches = |row: &Value| {
-        field.is_none_or(|q| {
-            row["path"]
-                .as_str()
-                .is_some_and(|path| field_matches(path, q))
-        })
-    };
+    let field_matches = |row: &Value| field.is_none_or(|q| field_matches(row, q));
 
     let ids: BTreeSet<&str> = pack
         .data
@@ -312,8 +315,7 @@ pub fn build_filtered_page(
     out.insert("continuation".into(), json!(next_continuation));
 
     if let Some(hint) = next_action_hint(
-        source,
-        field,
+        selection,
         limit,
         remaining_fields,
         omitted_values,
@@ -327,36 +329,32 @@ pub fn build_filtered_page(
 }
 
 fn next_action_hint(
-    source: Option<&str>,
-    field: Option<&str>,
+    selection: Selection<'_>,
     limit: u32,
     remaining_fields: usize,
     omitted_values: usize,
     next_offset: Option<usize>,
     continuation: Option<&str>,
 ) -> Option<String> {
-    let mut filter_flags = String::new();
-    if let Some(s) = source {
-        filter_flags.push_str(&format!(" --source {}", format_cli_arg(s)));
+    let Selection {
+        input,
+        source,
+        field,
+    } = selection;
+    let mut command = format!("cqlmatic env inspect{input}");
+    for (flag, value) in [("--source", source), ("--field", field)] {
+        if let Some(value) = value {
+            command.push(' ');
+            command.push_str(&capture_cli::shell_flag(flag, value));
+        }
     }
-    if let Some(f) = field {
-        filter_flags.push_str(&format!(" --field {}", format_cli_arg(f)));
-    }
-    let full_example = if source.is_some() {
-        format!("cqlmatic env inspect{filter_flags} --full")
-    } else {
-        format!(
-            "cqlmatic env inspect{filter_flags} --full (or cqlmatic env inspect --source <id> --full)"
-        )
-    };
-
     if let (Some(next), Some(token)) = (next_offset, continuation) {
         Some(format!(
-            "{remaining_fields} matching field(s) remain after this page. Continue with `cqlmatic env inspect{filter_flags} --limit {limit} --offset {next} --continuation {token}` (keep the same snapshot and filters), or retrieve all matching records without paging via `{full_example}` (--full returns the pack layout under data.sources/data.fields/data.values/data.provenance/data.annotations with filtered: true and source_pack_digest instead of compact fields[]/values[])."
+            "{remaining_fields} matching field(s) remain after this page. Continue with `{command} --limit {limit} --offset {next} --continuation {token}` (keep the same snapshot and filters), or retrieve all matching records without paging via `{command} --full` (--full returns the pack layout under data.sources/data.fields/data.values/data.provenance/data.annotations with filtered: true and source_pack_digest instead of compact fields[]/values[])."
         ))
     } else if omitted_values > 0 {
         Some(format!(
-            "{omitted_values} matching value sample(s) are outside this page. Retrieve all matching records without the page limit via `{full_example}` (--full returns the pack layout under data.* with filtered: true and source_pack_digest instead of compact fields[]/values[])."
+            "{omitted_values} matching value sample(s) are outside this page. Retrieve all matching records without the page limit via `{command} --full` (--full returns the pack layout under data.* with filtered: true and source_pack_digest instead of compact fields[]/values[])."
         ))
     } else {
         None
@@ -369,6 +367,12 @@ mod tests {
     use cqlmatic::{
         contracts::{Cloud, EnvironmentId},
         environment::PackData,
+    };
+
+    const WIDE: Selection<'_> = Selection {
+        input: "",
+        source: Some("env:repo:wide"),
+        field: None,
     };
 
     fn wide_pack(field_count: usize, tag_seed: &str) -> Pack {
@@ -461,16 +465,9 @@ mod tests {
         let mut continuation: Option<String> = None;
 
         loop {
-            let page = build_filtered_page(
-                &pack,
-                &shapes,
-                Some("env:repo:wide"),
-                None,
-                100,
-                offset,
-                continuation.as_deref(),
-            )
-            .unwrap();
+            let page =
+                build_filtered_page(&pack, &shapes, WIDE, 100, offset, continuation.as_deref())
+                    .unwrap();
             assert!(page.get("content_digest").is_none());
             assert_eq!(page["source_pack_digest"], pack.content_digest);
             assert_eq!(page["matched_fields"], 121);
@@ -499,28 +496,20 @@ mod tests {
         let pack_b = wide_pack(121, "v2");
         assert_ne!(pack_a.content_digest, pack_b.content_digest);
         let shapes = BTreeMap::new();
-        let page1 =
-            build_filtered_page(&pack_a, &shapes, Some("env:repo:wide"), None, 100, 0, None)
-                .unwrap();
+        let page1 = build_filtered_page(&pack_a, &shapes, WIDE, 100, 0, None).unwrap();
         let token = page1["continuation"].as_str().unwrap();
 
-        let err_pack = build_filtered_page(
-            &pack_b,
-            &shapes,
-            Some("env:repo:wide"),
-            None,
-            100,
-            100,
-            Some(token),
-        )
-        .unwrap_err();
+        let err_pack =
+            build_filtered_page(&pack_b, &shapes, WIDE, 100, 100, Some(token)).unwrap_err();
         assert!(err_pack.message.contains("Restart"), "{err_pack:?}");
 
         let err_filter = build_filtered_page(
             &pack_a,
             &shapes,
-            Some("env:repo:wide"),
-            Some("f_00"),
+            Selection {
+                field: Some("f_00"),
+                ..WIDE
+            },
             100,
             100,
             Some(token),

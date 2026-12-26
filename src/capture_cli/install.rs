@@ -487,13 +487,13 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         && statuses
             .values()
             .any(|status| *status == json!(Status::Manual));
-    crate::line(
+    crate::output(
         &json!({
             "path": path, "events": events, "command": command, "entry": entry,
             "hooks": statuses, "installed": installed, "changed": changed,
             "dry_run": args.dry_run, "next_actions": next_actions,
-        })
-        .to_string(),
+        }),
+        false,
     )?;
     refusal.map_or(Ok(i32::from(kept)), Err)
 }
@@ -665,7 +665,7 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         if let Some(error) = &map_error {
             report["map_reason"] = json!(error.message);
         }
-        crate::line(&report.to_string())?;
+        crate::output(&report, false)?;
     } else {
         let settings = path.display();
         let install = format!(
@@ -1621,6 +1621,32 @@ fn unescape_powershell(inner: &str) -> Option<String> {
     Some(text)
 }
 
+/// `text` as one word of a printed command, quoted only where the shell needs it.
+pub(crate) fn shell_word(text: &str) -> String {
+    if is_plain_word(text) {
+        text.to_owned()
+    } else {
+        Shell::local().quote(text)
+    }
+}
+
+/// `flag` with its value for a printed command. A value that starts with a dash is joined to it.
+pub(crate) fn shell_flag(flag: &str, value: &str) -> String {
+    if is_plain_word(value) {
+        format!("{flag} {value}")
+    } else {
+        Shell::local().argument(flag, value)
+    }
+}
+
+fn is_plain_word(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
 impl Shell {
     fn for_client(client: Client) -> Self {
         if !cfg!(windows) || client == Client::Cline {
@@ -1658,6 +1684,15 @@ impl Shell {
                 }
                 escaped
             }
+        }
+    }
+
+    /// The shell in which a person or an agent runs a command that this program prints.
+    fn local() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Bash
         }
     }
 
@@ -3731,6 +3766,23 @@ mod tests {
         let health = judge(notice.as_bytes());
         assert_eq!(health, Health::CheckFailed);
         assert!(!health.needs_upgrade(None));
+    }
+
+    #[test]
+    fn printed_commands_quote_only_what_the_shell_would_change() {
+        assert_eq!(shell_word("maps/pack-1.json"), "maps/pack-1.json");
+        assert_eq!(shell_word("my $maps/pack.json"), "'my $maps/pack.json'");
+        assert_eq!(shell_word("#type"), "'#type'");
+        assert_eq!(shell_word(""), "''");
+        assert_eq!(shell_flag("--field", "user.name"), "--field user.name");
+        assert_eq!(shell_flag("--field", "a b"), "--field 'a b'");
+        assert_eq!(shell_flag("--field", "-dash"), "'--field=-dash'");
+        let quoted = if cfg!(windows) {
+            "'it''s'"
+        } else {
+            r"'it'\''s'"
+        };
+        assert_eq!(shell_word("it's"), quoted);
     }
 
     #[test]
