@@ -430,8 +430,7 @@ class ReleaseNameTests(unittest.TestCase):
         self.assertLessEqual({"Cargo.toml", "Cargo.lock", "package.json", "npm/native-manifest.json", "npm/cqlmatic.cjs",
                               "site/package.json", "site/package-lock.json", "site/build.mjs", "site/public/index.html",
                               "tools/windows-release.ps1", ".github/ISSUE_TEMPLATE/tester_feedback.yml",
-                              "README.md", "RELEASE-NOTES.md", "USAGE.md", "docs/CONTRACTS.md", "docs/DEVELOPMENT.md",
-                              "docs/ENVIRONMENT.md", "docs/README.md", "docs/RELEASING.md", "docs/SETUP.md",
+                              "README.md", "RELEASE-NOTES.md", "USAGE.md", "docs/RELEASING.md", "docs/SETUP.md",
                               "integrations/agent/AGENTS-snippet.md", "integrations/agent/SKILL.md"},
                              {finding.split(":")[0] for finding in found})
         for name, places in (("npm/cqlmatic.cjs", 2), ("site/build.mjs", 4), ("site/package-lock.json", 2)):

@@ -28,7 +28,7 @@ Work through the list until the check passes. Do not search and replace the vers
 - When you add a guide page to the website, the check asks for the new number of pages in `SITE_DOCUMENTATION_PAGES` in the same file. Keep the earlier numbers there too.
 - In `site/build.mjs`, add the outgoing `try-v` anchor to the earlier ones.
 - Change the version in `npm/launcher.test.cjs` and `site/build.test.mjs`; their own tests fail until you do.
-- In `docs/ENVIRONMENT.md` and `docs/INVENTORY.md`, add the outgoing release to the releases whose saved history can be read.
+- Where a guide lists the releases whose saved history can be read, add the outgoing release.
 
 ## Freeze source and artifacts
 
