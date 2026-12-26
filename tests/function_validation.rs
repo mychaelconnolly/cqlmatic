@@ -2094,3 +2094,39 @@ fn lookup_names_and_table_usage_are_checked() {
     ready(r#"match(file="hosts.JSON", field=host, strict=true)"#);
     ready(r#"readFile("hosts.CSV")"#);
 }
+
+#[test]
+fn correlation_needs_two_connected_mandatory_queries() {
+    invalid("correlate(A:{kind=a})", "CQL_CORRELATION_BINDINGS");
+    invalid(
+        "correlate(A:{kind=a}, aggregation=[N:{count()}])",
+        "CQL_CORRELATION_BINDINGS",
+    );
+    for query in [
+        "correlate(A:{kind=a}, B:{kind=b})",
+        "correlate(A:{kind=a}, B:{kind=b | user != A.user})",
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, C:{kind=c})",
+        "correlate(A:{kind=a | user <=> B.user}, B:{kind=b}, C:{kind=c | user <=> D.user}, D:{kind=d})",
+        "correlate(A:{kind=a}, B:{kind=b}, aggregation=[N:{user <=> A.user | user <=> B.user | count()}])",
+    ] {
+        invalid(query, "CQL_CORRELATION_UNLINKED");
+    }
+    invalid(
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, within=500ms)",
+        "CQL_ARGUMENT_RANGE",
+    );
+    for query in [
+        "correlate(A:{kind=a} include:[], B:{kind=b | user <=> A.user})",
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, globalConstraints=[])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        "correlate(A:{kind=a | user <=> B.user}, B:{kind=b}, within=1s)",
+        "correlate(A:{kind=a}, B:{kind=b}, globalConstraints=[user])",
+        "correlate(A:{kind=a}, B:{kind=b}, C:{kind=c | user <=> A.user | user <=> B.user})",
+        "correlate(query=[A:{kind=a}, B:{kind=b | user <=> A.user}, C:{kind=c | user <=> B.user}])",
+    ] {
+        ready(query);
+    }
+}
