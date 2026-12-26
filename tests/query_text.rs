@@ -266,3 +266,33 @@ fn a_hex_escape_that_looks_like_a_path_segment_warns() {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
     }
 }
+
+#[test]
+fn line_breaks_and_tabs_are_valid_output_text() {
+    for query in [
+        r#"format("%s\nSender: %s", field=[a,b], as=c)"#,
+        r#"msg := format("User: %s\tHost: %s", field=[user, host])"#,
+        r#"replace(regex=";", with="\nnext: ", field=msg)"#,
+        r#"replace(";", replacement="\tstop", field=msg)"#,
+        r#"concat(["a", "\tb"], as=c)"#,
+        r#"c := "Line 1\nLine 2""#,
+        r#"default(field=msg, value="\nmissing")"#,
+        r#"eval(c="\nnext")"#,
+        r#"CommandLine=/C:\\Program\sFiles/i"#,
+        r#"regex("C:\\\\Program\\sFiles")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    for query in [
+        r#"path="C:\temp""#,
+        r#"c := "C:\temp""#,
+        r#"eval(c="C:\\Users\new.exe")"#,
+        r#"format("C:\temp %s", field=[a], as=c)"#,
+        r#"replace(regex=";", with="C:\temp", field=msg)"#,
+        r#"CommandLine=/C:\Windows\System32/"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
+}
