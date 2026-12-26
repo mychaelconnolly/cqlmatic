@@ -22,7 +22,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
-        diagnostics: super::parser::lexical_diagnostics(query),
+        diagnostics: Vec::new(),
+        stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
         dropped: BTreeSet::new(),
@@ -352,6 +353,7 @@ struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
+    stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
     dropped: BTreeSet<String>,
@@ -379,14 +381,23 @@ struct Checker<'a> {
     in_branch: bool,
 }
 impl Checker<'_> {
+    fn location(&self, call: Option<&Call>) -> Option<Box<Span>> {
+        call.filter(|c| c.start < c.end)
+            .map(|c| (c.start, c.end))
+            .or(self.stage_range)
+            .map(|(start, end)| Box::new(span(self.query, start, end)))
+    }
+
     fn emit(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>, warning: bool) {
         let mut d = if warning {
             Diagnostic::warning(code, message)
         } else {
             Diagnostic::error(code, message)
         };
+        if code != "CQL_UNSUPPORTED_BUDGET" {
+            d.span = self.location(call);
+        }
         if let Some(c) = call {
-            d.span = Some(Box::new(span(self.query, c.start, c.end)));
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
@@ -561,7 +572,7 @@ impl Checker<'_> {
     }
     fn branches(
         &mut self,
-        branches: Vec<(&Pipeline, Option<&str>)>,
+        branches: Vec<(&Pipeline, BTreeSet<String>)>,
         context: QueryContext,
         tables: &BTreeSet<String>,
         incoming: PipelineState,
@@ -573,7 +584,7 @@ impl Checker<'_> {
         };
         let enclosing_branch = std::mem::replace(&mut self.in_branch, true);
         let mut outcomes = Vec::new();
-        for (pipeline, guaranteed_field) in branches {
+        for (pipeline, guaranteed) in branches {
             for original_step in &pipeline.steps {
                 let semantic_step = original_step.semantic();
                 let step = semantic_step.as_ref();
@@ -588,9 +599,7 @@ impl Checker<'_> {
                 }
             }
             let mut branch = incoming.clone();
-            if let Some(field) = guaranteed_field {
-                branch.present.insert(field.into());
-            }
+            branch.present.extend(guaranteed);
             self.pipeline_state(pipeline, context, &mut tables.clone(), &mut branch);
             outcomes.push(branch);
         }
@@ -657,7 +666,13 @@ impl Checker<'_> {
             && self.enclosed_queries == 0
             && self.aggregate_parents.is_empty();
         let mut order = own_stages.then(StageOrder::default);
+        let enclosing_range = self.stage_range;
         for (index, original_step) in p.steps.iter().enumerate() {
+            self.stage_range = p
+                .step_ranges
+                .get(index)
+                .filter(|range| !range.is_empty())
+                .map(|range| (range.start, range.end));
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
                     && matches!(
@@ -677,7 +692,8 @@ impl Checker<'_> {
                 diagnostic.span = advice
                     .range
                     .as_ref()
-                    .map(|range| Box::new(span(self.query, range.start, range.end)));
+                    .map(|range| Box::new(span(self.query, range.start, range.end)))
+                    .or_else(|| self.location(None));
                 self.diagnostics.push(diagnostic);
             }
             let transformed;
@@ -896,7 +912,7 @@ impl Checker<'_> {
                         self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
                     }
                     let merged = self.branches(
-                        branches.iter().map(|p| (p, None)).collect(),
+                        branches.iter().map(|p| (p, BTreeSet::new())).collect(),
                         context,
                         tables,
                         PipelineState {
@@ -929,7 +945,11 @@ impl Checker<'_> {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
                     }
                     let previous = std::mem::take(&mut self.fields);
-                    self.field(field);
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.field(field);
+                    }
                     if !narrowed
                         && field == "@rawstring"
                         && arms.iter().any(|(pattern, _)| costly_raw_pattern(pattern))
@@ -949,7 +969,11 @@ impl Checker<'_> {
                         );
                     }
                     for (pattern, _) in arms {
-                        self.pattern(pattern);
+                        if let Pattern::Predicate { call, negated } = pattern {
+                            self.function(call, tables, false, *negated, false, None);
+                        } else {
+                            self.pattern(pattern, false);
+                        }
                     }
                     self.projected_reads(
                         previous,
@@ -961,10 +985,15 @@ impl Checker<'_> {
                     let merged = self.branches(
                         arms.iter()
                             .map(|(pattern, p)| {
-                                (
-                                    p,
-                                    (!matches!(pattern, Pattern::Any)).then_some(field.as_str()),
-                                )
+                                let proven = match pattern {
+                                    Pattern::Any => BTreeSet::new(),
+                                    Pattern::Predicate { negated: true, .. } => BTreeSet::new(),
+                                    Pattern::Predicate { call, .. } => {
+                                        call_fields_proven_present(call)
+                                    }
+                                    _ => BTreeSet::from([field.clone()]),
+                                };
+                                (p, proven)
                             })
                             .collect(),
                         context,
@@ -1431,7 +1460,24 @@ impl Checker<'_> {
                                 outputs
                             })
                         };
-                    } else if matches!(effect, Effect::Aggregate | Effect::Correlation) {
+                    } else if effect == Effect::Aggregate {
+                        present.clear();
+                        // selectLast(["host*"]) keeps the names that fit. Other results are unknown.
+                        let selected = args
+                            .iter()
+                            .find(|(argument, _)| spec.field_pattern_argument(argument));
+                        if selected.is_none() {
+                            removed.clear();
+                        }
+                        projected = selected.map(|(_, value)| {
+                            expand_projection(
+                                catalog::fields(value),
+                                incoming_projection.as_ref(),
+                                &self.projection_names,
+                            )
+                        });
+                        projected_origin = ProjectionOrigin::Projected;
+                    } else if effect == Effect::Correlation {
                         present.clear();
                     }
                     if matches!(effect, Effect::Aggregate | Effect::Correlation) {
@@ -1469,6 +1515,7 @@ impl Checker<'_> {
             }
         }
         self.nesting -= 1;
+        self.stage_range = enclosing_range;
         self.narrowed = enclosing_narrowed;
         (
             self.aggregate_input,
@@ -1606,7 +1653,7 @@ impl Checker<'_> {
         match f {
             Filter::Compare { field, op, value } => {
                 self.field(field);
-                self.pattern(value);
+                self.pattern(value, matches!(op.as_str(), "=" | "!=" | "like"));
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
                     && !matches!(value,Pattern::Text(s) if s.parse::<serde_json::Number>().is_ok())
@@ -1669,16 +1716,28 @@ impl Checker<'_> {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
                     self.free_text(None);
                 }
-                self.pattern(p);
+                self.pattern(p, true);
             }
             Filter::Bool(_) => {}
         }
     }
-    fn pattern(&mut self, p: &Pattern) {
-        match p{
-        Pattern::Regex{pattern,flags}=>self.regex(pattern,flags,None),
-        Pattern::Parameter(_)=>self.unsupported("CQL_UNSUPPORTED_PARAMETER","Bind parameters through a semantic plan; unresolved saved-query parameters are outside this profile.",None,false),_=>{}
+    fn pattern(&mut self, p: &Pattern, text_filter: bool) {
+        match p {
+            Pattern::Regex { pattern, flags } => self.regex(pattern, flags, None),
+            Pattern::Parameter(name) => self.unsupported_parameter(name, text_filter),
+            _ => {}
+        }
     }
+    fn unsupported_parameter(&mut self, name: &str, text_filter: bool) {
+        let name = parameter_name(name);
+        let message = if text_filter {
+            format!("Give the parameter a value to check the query, such as ?{{{name}=\"*\"}}.")
+        } else {
+            format!(
+                "Use ?{{{name}=VALUE}} to supply the parameter and replace VALUE with a value that fits here."
+            )
+        };
+        self.unsupported("CQL_UNSUPPORTED_PARAMETER", message, None, false);
     }
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
@@ -1698,12 +1757,7 @@ impl Checker<'_> {
                 self.value(right, tables);
             }
             Value::Unary { value, .. } => self.value(value, tables),
-            Value::Parameter(_) => self.unsupported(
-                "CQL_UNSUPPORTED_PARAMETER",
-                "An unresolved query parameter cannot be validated by this profile.",
-                None,
-                false,
-            ),
+            Value::Parameter(name) => self.unsupported_parameter(name, false),
             _ => {}
         }
     }
@@ -1826,7 +1880,7 @@ impl Checker<'_> {
             }
         }
         for mut diagnostic in resolved.diagnostics {
-            diagnostic.span = Some(Box::new(span(self.query, c.start, c.end)));
+            diagnostic.span = self.location(Some(c));
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
         }
@@ -2600,6 +2654,9 @@ impl Checker<'_> {
             let Some(kind) = spec.argument_kind(name) else {
                 continue;
             };
+            if spec.name == "split" && name == "field" && value.text() == Some("") {
+                continue;
+            }
             if matches!(value, Value::Parameter(_)) {
                 self.value(value, tables);
                 continue;
@@ -2690,10 +2747,7 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if matches!(spec.name, "select" | "table")
-                        && name == "fields"
-                        && f.contains(['*', '?'])
-                    {
+                    if spec.field_pattern_argument(name) && f.contains(['*', '?']) {
                         continue;
                     }
                     if spec.name.starts_with("array:") && name == "array" {
@@ -3469,6 +3523,7 @@ impl Checker<'_> {
             Value::Call(call) => {
                 let pipeline = Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(call.clone())],
                 };
                 self.nonaggregate(&pipeline);
@@ -4154,12 +4209,19 @@ impl<'a> LiteralScan<'a> {
                 }
                 Step::Match { field, arms } => {
                     events.clear();
-                    self.reads_by_query[query].insert(field.clone());
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.reads_by_query[query].insert(field.clone());
+                    }
                     if !arms.is_empty() {
                         let before = live.clone();
                         let mut outcomes = Vec::with_capacity(arms.len());
-                        for (_, arm) in arms {
+                        for (pattern, arm) in arms {
                             let mut local = before.clone();
+                            if let Pattern::Predicate { call, .. } = pattern {
+                                self.call(call, query, &local);
+                            }
                             self.pipeline(arm, query, &mut local);
                             outcomes.push(local);
                         }
@@ -4231,7 +4293,9 @@ impl<'a> LiteralScan<'a> {
         for (name, value) in &resolved.ordered {
             match spec.argument_role(name) {
                 catalog::ArgumentRole::InputField => {
-                    self.reads_by_query[query].extend(catalog::fields(value));
+                    self.reads_by_query[query].extend(catalog::fields(value).into_iter().filter(
+                        |field| !spec.field_pattern_argument(name) || !field.contains(['*', '?']),
+                    ));
                 }
                 catalog::ArgumentRole::Renames => self.reads_by_query[query].extend(
                     catalog::rename_bindings(&resolved.arguments)
@@ -4511,6 +4575,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
         Value::Call(call) => bounded_single(
             &Pipeline {
                 advisories: vec![],
+                step_ranges: vec![],
                 steps: vec![Step::Call(call.clone())],
             },
             false,
@@ -4522,6 +4587,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
             bounded_single(
                 &Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(Call::new(name, vec![]))],
                 },
                 false,
@@ -5475,6 +5541,7 @@ fn narrowing_filter(filter: &Filter) -> bool {
                 && matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=")
                 && match value {
                     Pattern::Text(text) => text.chars().any(|character| character != '*'),
+                    Pattern::Predicate { .. } => true,
                     Pattern::Regex { pattern, .. } => !matches!(pattern.as_str(), "" | ".*" | ".+"),
                     _ => false,
                 }

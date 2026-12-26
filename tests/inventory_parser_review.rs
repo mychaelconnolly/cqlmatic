@@ -968,6 +968,10 @@ fn surviving_output_proof_rejects_drops_renames_unknown_stages_and_branch_only_w
         ["User".to_owned()].into_iter().collect()
     );
     assert!(surviving_script_outputs(r#"msg = /foo|fake := "x"|bar/"#, &[]).is_empty());
+    assert_eq!(
+        surviving_script_outputs(r#"$helper() | msg=/[^/]+/ | leaf := "value""#, &[]),
+        ["leaf".to_owned()].into_iter().collect(),
+    );
 
     // `fields_to_tag` promotes only surviving assignments; never invents unwritten tags
     assert_eq!(

@@ -1,0 +1,6 @@
+- A slash inside a regex character class, such as `/[^/]+/`, no longer cuts the literal short in query checks and parser review.
+- Check accepts bare star-prefixed arguments such as `select(*)` and `selectLast([*])`. Use double quotes around patterns containing quote characters.
+- Check pinpoints stray pipes and rejects empty stages in branches and at the end of subqueries.
+- Match arms can use single-field predicates such as `in()` and `cidr()`. Negate them with `!`, `not` or `NOT`. A bare `true` guard counts as a fallback. Check also accepts `split(field="")` for root JSON arrays.
+- Check handles empty defaults and bare text defaults such as `a-b` and `a/b`. A list, a function call or an expression as a default is now `invalid`: write `in(user, values=[?{name="a"}])` instead of `in(user, values=?{name=["a"]})`. Check also suggests a context-appropriate way to supply an unresolved parameter. Scalar comparisons that use `<=>` now get advice to use `==`.
+- Check highlights the relevant token or stage for local diagnostics, including dropped fields and glued filter text.

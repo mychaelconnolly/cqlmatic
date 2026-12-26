@@ -763,6 +763,38 @@ fn filter_fields_also_check_pack_coverage() {
 }
 
 #[test]
+fn a_match_checks_the_coverage_of_the_tested_fields_like_a_case() {
+    for (step, checked) in [
+        (r#"case { a.b.user="x"; * }"#, true),
+        (r#"a.b.user match { "x" => *; * => * }"#, true),
+        (r#"a.b.user match { in(values=["x"]) => * }"#, true),
+        (
+            r#"other match { in(field=a.b.user, values=["x"]) => *; * => * }"#,
+            true,
+        ),
+        (
+            r#"a.b.user match { in(field=other, values=["x"]) => * }"#,
+            false,
+        ),
+        ("a.b.user match { * => * }", false),
+    ] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("#repo=example | {step} | count()"),
+                result: json!({"result":[{"_count":"24"}]}),
+                context: Context::default(),
+            },
+            Some(&coverage_pack()),
+        );
+        let mut codes = result.findings.iter().map(|f| f.code.as_str());
+        let found = codes.any(|code| code == "RESULT_KEY_COVERAGE");
+        assert_eq!(found, checked, "{step}: {:?}", result.findings);
+    }
+}
+
+#[test]
 fn a_source_that_every_branch_repeats_also_checks_pack_coverage() {
     for (filter, checked) in [
         (
