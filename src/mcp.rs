@@ -383,6 +383,21 @@ pub fn hosted_attempt_ending(raw: &[u8]) -> Option<&'static str> {
     hosted_attempt_ending_framed(raw, true)
 }
 
+/// Classify an error for assessment advice using its text after decoding the saved frame.
+pub(crate) fn assess_error_ending(raw: &[u8]) -> Option<&'static str> {
+    let body = hosted_answer_body(raw, ResultFraming::Extended)?;
+    let text = body.get("result")?.as_object()?.get("error")?.as_str()?;
+    if text.starts_with("NGSIEM search timed out after ") {
+        Some("timed-out")
+    } else if text.starts_with("Failed to start NGSIEM search:") {
+        Some("not-started")
+    } else if text.starts_with("Failed to poll NGSIEM search status:") {
+        Some("failed-after-start")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn hosted_attempt_ending_framed(raw: &[u8], extended: bool) -> Option<&'static str> {
     hosted_attempt_ending_with_framing(raw, ResultFraming::saved(extended, false))
 }

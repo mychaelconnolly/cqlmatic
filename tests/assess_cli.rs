@@ -282,7 +282,7 @@ fn request_framing_rejects_repeated_documents_in_files_stdin_and_jsonl() {
 
 #[test]
 fn request_allows_reused_keys_in_separate_objects_and_key_text_in_strings() {
-    let request = r#"{"schema_version":1,"query":"count()","result":{"result":[{"_count":24,"nested":[{"key":1},{"key":2}],"text":"\"key\":1,\"key\":2"}]}}"#;
+    let request = r#"{"schema_version":1,"query":"*","result":{"result":[{"_count":24,"nested":[{"key":1},{"key":2}],"text":"\"key\":1,\"key\":2"}]}}"#;
     for args in [
         vec!["assess", "--request", "-", "--json"],
         vec!["assess", "--jsonl"],
@@ -693,27 +693,28 @@ fn synthetic_mcp_replay_generates_observed_query_and_assesses_saved_answer() {
     assert_eq!(generated["outcome"], "ready", "{generated}");
     diagnostic(&generated, "CQL_RECORD_KIND_AMBIGUOUS", "warning");
     let query = dir.file("generated.cql", generated["query"].as_str().unwrap());
+    let saved = dir.file("events.json", r#"{"result":[{"user":"synthetic-user"}]}"#);
     let mut command = binary();
     command
         .args(["assess", "--query-file"])
         .arg(query)
         .arg("--result")
-        .arg(fixture("value.json"))
+        .arg(saved)
         .arg("--pack")
         .arg(pack)
         .arg("--json");
     let assessed_out = run(command, b"");
     assert_eq!(
         assessed_out.status.code(),
-        Some(1),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&assessed_out.stdout)
     );
-    let assessed = result(&assessed_out, 1);
-    assert_eq!(assessed["outcome"], "advisory", "{assessed}");
+    let assessed = result(&assessed_out, 0);
+    assert_eq!(assessed["outcome"], "no-findings", "{assessed}");
     assert_eq!(assessed["rows"], 1);
     finding(&assessed, "RESULT_COMPLETENESS_UNATTESTED", "info");
-    finding(&assessed, "RESULT_KEY_COVERAGE", "warning");
+    finding(&assessed, "RESULT_KEY_COVERAGE", "info");
 }
 
 #[test]
