@@ -249,7 +249,7 @@ fn names_from_the_listing_of_a_rare_kind_follow_the_same_rule() {
 #[test]
 fn a_name_with_an_invisible_character_is_searched_with_its_escape_and_mapped() {
     let mut listed = INVISIBLE.to_vec();
-    listed.push("user");
+    listed.extend(["user", "caf\u{e9} e\u{301} \u{2764}\u{fe0f} \u{1f525}"]);
     let world = World::of(&[("synthetic", &listed)]);
     for extra in [json!({}), json!({"max_population_fields_per_source":20})] {
         let (probes, pack, report) = world.run(&request(&["synthetic"], extra));
@@ -275,6 +275,8 @@ fn a_name_with_an_invisible_character_is_searched_with_its_escape_and_mapped() {
         let text: String = probes.iter().map(|probe| probe.query.as_str()).collect();
         assert!(text.contains(r#"count(field="\ufeffTimestamp""#), "{text}");
         assert!(text.contains(r#""Source\u00a0IP""#), "{text}");
+        // Printable text stays as earlier releases wrote it.
+        assert!(text.contains("\"caf\u{e9} e\u{301} \u{2764}\u{fe0f} \u{1f525}\""), "{text}");
         assert!(
             notices(&report, LEFT_OUT).is_empty(),
             "{:?}",
