@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify native Windows output and build release archives from a reviewed commit."""
 import argparse
+import ast
 import gzip
 import hashlib
 import io
@@ -124,6 +125,12 @@ NAMING_FILES = {".github/ISSUE_TEMPLATE/tester_feedback.yml", "Cargo.lock", "Car
                 "site/package.json", "tools/windows-release.ps1"}
 
 
+def constant(source, name):
+    """The line and the value of a module's constant."""
+    return next((node.lineno, ast.literal_eval(node.value)) for node in ast.parse(source).body
+                if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name)
+
+
 def install_guides(files):
     findings = []
     for name in ("README.md", "docs/SETUP.md"):
@@ -150,12 +157,16 @@ def install_guides(files):
             previous = next(release for release in re.findall(r"(?m)^## (\S+)$", files["CHANGELOG.md"].decode("utf-8"))
                             if release != VERSION)
             findings.append(f"{name}:{line}: found {match[0]}, expected an earlier release such as {previous}")
-    # The website deploy refuses a version that is not in this list, after GitHub and npm are published.
-    verifier = files.get("tools/verify-site.py", b"").decode("utf-8")
-    sites = re.search(r"(?m)^SITE_VERSIONS = \([^)]*\)", verifier)
-    if sites and f'"{VERSION}"' not in sites[0]:
-        line = verifier.count("\n", 0, sites.start()) + 1
-        findings.append(f"tools/verify-site.py:{line}: SITE_VERSIONS lacks this release, expected {VERSION}")
+    # The website deploy refuses a build outside these lists, after GitHub and npm are published.
+    verifier = "tools/verify-site.py"
+    if verifier in files:
+        documents = re.search(r"(?s)export const DOCUMENTS = \[(.*?)\]\.map\(", files["site/build.mjs"].decode("utf-8"))[1]
+        pages = len(re.findall(r"(?m)^\s*\[", documents))
+        for name, needed, meaning in (("SITE_VERSIONS", VERSION, "this release"),
+                                      ("SITE_DOCUMENTATION_PAGES", pages, "the number of guide pages in site/build.mjs")):
+            line, allowed = constant(files[verifier], name)
+            if needed not in allowed:
+                findings.append(f"{verifier}:{line}: {name} lacks {meaning}, expected {needed}")
     require(not findings, "\n".join(findings))
 
 

@@ -25,6 +25,7 @@ python3 -m unittest discover -s tools -p test_package_release.py
 Work through the list until the check passes. Do not search and replace the version: a sentence about an earlier release keeps its version, for example "0.1.13 rejects" or "0.1.12 and earlier". The hosted checks run the same check on every pull request. It knows a place by its wording (`NAMED_RELEASE` in `tools/package-release.py`). When you name the current release in a new way, add the wording there.
 
 - Add the new version to `SITE_VERSIONS` in `tools/verify-site.py` and keep the earlier ones for a rollback.
+- When the website gains or loses a guide page, the check also asks for the new number of pages in `SITE_DOCUMENTATION_PAGES`. Keep the earlier numbers there too.
 - In `site/build.mjs`, add the outgoing `try-v` anchor to the earlier ones.
 - Change the version in `npm/launcher.test.cjs` and `site/build.test.mjs`; their own tests fail until you do.
 - In `docs/ENVIRONMENT.md` and `docs/INVENTORY.md`, add the outgoing release to the releases whose saved history can be read.

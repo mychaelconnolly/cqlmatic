@@ -450,7 +450,7 @@ class ReleaseNameTests(unittest.TestCase):
             with self.subTest(versions=versions):
                 self.assertEqual(self.findings(self.site(versions)), [])
         for versions in ('("0.0.1", "0.0.2")', '("0.0.1",\n                 "0.0.2")', f'("0.0.1", "{version}0")',
-                         f'("0.0.1" "{version}")', f'("0.0.1",  # "{version}" later\n                 "0.0.2")'):
+                         f'("0.0.1", "0.0.2" "{version}")', f'("0.0.1",  # "{version}" later\n                 "0.0.2")'):
             with self.subTest(versions=versions):
                 found = self.findings(self.site(versions))
                 self.assertEqual(len(found), 1, found)
