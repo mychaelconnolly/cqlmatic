@@ -993,7 +993,6 @@ fn save_inventory_hints(
     quick: &SavedInventory,
     leads: Vec<UnverifiedFieldLead>,
     mut hints: Vec<InventoryHint>,
-    compared_with_map: bool,
 ) -> Result<(usize, usize), Diagnostic> {
     let path = quick.selected.path.as_path();
     let parent = path
@@ -1055,7 +1054,7 @@ fn save_inventory_hints(
     };
     // A query does not show that a source exists. Beside a map or a recorded review, a source
     // that is missing there can only be a misspelling or wait for a search that returns rows.
-    if compared_with_map || current.reconciled_at.is_some() {
+    if current.active_pack.is_some() || current.reconciled_at.is_some() {
         hints.clear();
     }
     let (boundary, _checkpoint_guard) = inventory_cli::inventory_capture_boundary(&current);
@@ -1162,7 +1161,6 @@ fn inventory_result(
     let Some(query) = query else {
         return result;
     };
-    let compared_with_map = result.grounding.pack_id.is_some();
     let hints = app::inventory_hints(&query).and_then(|mut hints| {
         for disjunctive in inventory::disjunctive_type_source_hints(&query) {
             if !hints
@@ -1177,7 +1175,7 @@ fn inventory_result(
         } else {
             Vec::new()
         };
-        save_inventory_hints(quick, leads, hints, compared_with_map)
+        save_inventory_hints(quick, leads, hints)
     });
     match hints {
         Ok((added, notifications)) => {
@@ -3650,7 +3648,6 @@ mod tests {
                 },
                 fields: vec!["user".into()],
             }],
-            false,
         )
         .unwrap();
         assert_eq!((added, notifications), (0, 2));
@@ -3676,7 +3673,7 @@ mod tests {
         }
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
-            save_inventory_hints(&earlier, vec![], vec![], false).unwrap(),
+            save_inventory_hints(&earlier, vec![], vec![]).unwrap(),
             (0, 2)
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
