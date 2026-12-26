@@ -765,7 +765,7 @@ fn a_saved_check_keeps_the_names_that_need_quotes() {
     let dir = Temp::new();
     dir.confirm_with_pack();
     let query = r#"// cqlmatic accept CQL_UNMAPPED_FIELD: inspect them
-#type=synthetic | table(["one, two", "say \"hi\"", "user\u00A0name", "two words", plain])"#;
+#type=synthetic | table(["one, two", "say \"hi\"", "a\", b", "user\u00A0name", "two words", plain])"#;
     let (code, checked) = dir.check_json(query);
     assert_eq!(code, 0, "{checked}");
     let rows = json!([{"one, two": "example", "two words": "example", "plain": "example"}]);
@@ -788,6 +788,7 @@ fn a_saved_check_keeps_the_names_that_need_quotes() {
     assert_eq!(
         fields,
         [
+            ("a\", b", "empty-in-sample"),
             ("one, two", "populated"),
             ("plain", "populated"),
             ("say \"hi\"", "empty-in-sample"),
