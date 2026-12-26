@@ -66,7 +66,67 @@ fn field_like_identifier(text: &str) -> bool {
 }
 
 fn bare_pattern_delimiter(c: char) -> bool {
-    c.is_whitespace() || "|(){},;<>!=\"".contains(c)
+    query_space(c) || "|(){},;<>!=\"".contains(c)
+}
+
+fn query_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+fn invisible_character_name(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\x0b' => "vertical tab",
+        '\x7f' => "delete",
+        '\u{85}' => "next line",
+        '\u{1}'..='\u{8}' | '\u{e}'..='\u{1f}' | '\u{80}'..='\u{9f}' => "control character",
+        '\u{a0}' => "no-break space",
+        '\u{ad}' => "soft hyphen",
+        '\u{600}'..='\u{605}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' => {
+            "formatting character"
+        }
+        '\u{61c}' => "Arabic letter mark",
+        '\u{1680}' => "Ogham space mark",
+        '\u{180e}' => "Mongolian vowel separator",
+        '\u{2000}' => "en quad",
+        '\u{2001}' => "em quad",
+        '\u{2002}' => "en space",
+        '\u{2003}' => "em space",
+        '\u{2004}' => "three-per-em space",
+        '\u{2005}' => "four-per-em space",
+        '\u{2006}' => "six-per-em space",
+        '\u{2007}' => "figure space",
+        '\u{2008}' => "punctuation space",
+        '\u{2009}' => "thin space",
+        '\u{200a}' => "hair space",
+        '\u{200b}' => "zero-width space",
+        '\u{200c}' => "zero-width non-joiner",
+        '\u{200d}' => "zero-width joiner",
+        '\u{200e}' => "left-to-right mark",
+        '\u{200f}' => "right-to-left mark",
+        '\u{2028}' => "line separator",
+        '\u{2029}' => "paragraph separator",
+        '\u{202a}' => "left-to-right embedding",
+        '\u{202b}' => "right-to-left embedding",
+        '\u{202c}' => "pop directional formatting",
+        '\u{202d}' => "left-to-right override",
+        '\u{202e}' => "right-to-left override",
+        '\u{202f}' => "narrow no-break space",
+        '\u{205f}' => "medium mathematical space",
+        '\u{2060}' => "word joiner",
+        '\u{2061}' => "function application",
+        '\u{2062}' => "invisible times",
+        '\u{2063}' => "invisible separator",
+        '\u{2064}' => "invisible plus",
+        '\u{2066}' => "left-to-right isolate",
+        '\u{2067}' => "right-to-left isolate",
+        '\u{2068}' => "first strong isolate",
+        '\u{2069}' => "pop directional isolate",
+        '\u{206a}'..='\u{206f}' => "directional formatting character",
+        '\u{3000}' => "ideographic space",
+        '\u{feff}' => "zero-width no-break space",
+        '\u{fff9}'..='\u{fffb}' => "interlinear annotation character",
+        _ => return None,
+    })
 }
 
 pub(super) fn valid_literal_regex_flags(flags: &str) -> bool {
@@ -272,6 +332,11 @@ enum ExpressionContext {
 
 impl Parser<'_> {
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
+        if let Some(c) = self.rest().chars().next()
+            && let Some(name) = invisible_character_name(c)
+        {
+            return Err(self.invisible_character(c, name));
+        }
         let end = self.input[self.pos..]
             .chars()
             .next()
@@ -310,6 +375,24 @@ impl Parser<'_> {
             unsupported,
         })
     }
+    fn invisible_character(&self, c: char, name: &str) -> Failure {
+        let mut diagnostic = Diagnostic::error(
+            "CQL_SYNTAX",
+            format!(
+                "U+{:04X} ({name}) is not valid here. Replace it with a space or remove it.",
+                c as u32
+            ),
+        );
+        diagnostic.span = Some(Box::new(span(
+            self.input,
+            self.pos,
+            self.pos + c.len_utf8(),
+        )));
+        Failure {
+            diagnostic,
+            unsupported: false,
+        }
+    }
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.depth += 1;
         self.nodes += 1;
@@ -345,8 +428,8 @@ impl Parser<'_> {
     }
     fn space(&mut self) {
         loop {
-            while let Some(c) = self.rest().chars().next().filter(|c| c.is_whitespace()) {
-                self.pos += c.len_utf8();
+            while self.rest().starts_with(query_space) {
+                self.pos += 1;
             }
             if self.rest().starts_with("//") {
                 let start = self.pos;
@@ -1085,6 +1168,11 @@ impl Parser<'_> {
         }
         let mut text = String::new();
         while let Some(c) = self.rest().chars().next() {
+            if (!c.is_ascii() || c.is_ascii_control())
+                && let Some(name) = invisible_character_name(c)
+            {
+                return Err(self.invisible_character(c, name));
+            }
             if c == '$' {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
@@ -1740,7 +1828,7 @@ pub(super) fn lexical_diagnostics(input: &str) -> Vec<Diagnostic> {
             previous = Some('v');
         } else {
             let c = chars[i];
-            if !c.is_whitespace() {
+            if !query_space(c) {
                 if (c == '|' && matches!(previous, None | Some('{' | ';')))
                     || (matches!(c, '}' | ';') && previous == Some('|'))
                 {
