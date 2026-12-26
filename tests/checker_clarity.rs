@@ -281,7 +281,9 @@ fn correlate_export_hint_edge_cases() {
     }
 
     // 2. Putting a projected-out built-in in include: [@id] does NOT grant query-produced grounding.
-    let proj_inc = check("correlate(A:{select(@timestamp)} include:[@id]) | A.@id=*");
+    let proj_inc = check(
+        "correlate(A:{select(@timestamp)} include:[@id],B:{@timestamp <=> A.@timestamp}) | A.@id=*",
+    );
     assert_eq!(
         proj_inc
             .grounding
@@ -304,7 +306,9 @@ fn correlate_export_hint_edge_cases() {
             CheckRequest {
                 schema_version: 1,
                 id: None,
-                query: format!("correlate(A:{{{body}}}) | A.@id=*"),
+                query: format!(
+                    "correlate(A:{{{body}}},B:{{@timestamp <=> A.@timestamp}}) | A.@id=*"
+                ),
                 context: Context {
                     require_observed: true,
                     ..Context::default()
@@ -351,7 +355,7 @@ fn correlate_export_hint_edge_cases() {
     );
 
     let rebuilt_rename = check(
-        r#"correlate(A:{drop(@id)}) | A.@id:="rebuilt" | rename(A.@id,as=event_id) | A.@id=*"#,
+        r#"correlate(A:{drop(@id)},B:{@timestamp <=> A.@timestamp}) | A.@id:="rebuilt" | rename(A.@id,as=event_id) | A.@id=*"#,
     );
     assert!(
         diags_by_code(&rebuilt_rename, "CQL_UNEXPORTED_FIELD").is_empty(),
@@ -416,7 +420,7 @@ fn correlate_export_hint_edge_cases() {
 
     // 10. Rebuilt array element after array:drop inside a correlate branch stays exported,
     // while an unrebuilt element of the dropped array stays unavailable.
-    let rebuilt_query = r#"correlate(A: { #repo=example | splitString(user, by=",", as=answers) | array:drop("answers[]") | "answers[0]" := "x" } include: ["answers[0]"]) | "A.answers[0]" = *"#;
+    let rebuilt_query = r#"correlate(A: { #repo=example | splitString(user, by=",", as=answers) | array:drop("answers[]") | "answers[0]" := "x" } include: ["answers[0]"], B:{@timestamp <=> A.@timestamp}) | "A.answers[0]" = *"#;
     let rebuilt = check(rebuilt_query);
     assert!(
         diags_by_code(&rebuilt, "CQL_UNEXPORTED_FIELD").is_empty(),
@@ -457,7 +461,7 @@ fn correlate_export_hint_edge_cases() {
         rebuilt_strict.grounding.basis
     );
 
-    let unrebuilt_query = r#"correlate(A: { #repo=example | splitString(user, by=",", as=answers) | array:drop("answers[]") | "answers[0]" := "x" } include: ["answers[0]", "answers[1]"]) | "A.answers[1]" = *"#;
+    let unrebuilt_query = r#"correlate(A: { #repo=example | splitString(user, by=",", as=answers) | array:drop("answers[]") | "answers[0]" := "x" } include: ["answers[0]", "answers[1]"], B:{@timestamp <=> A.@timestamp}) | "A.answers[1]" = *"#;
     let unrebuilt = check(unrebuilt_query);
     let unrebuilt_diags = diags_by_code(&unrebuilt, "CQL_UNEXPORTED_FIELD");
     assert_eq!(unrebuilt_diags.len(), 1, "{:?}", unrebuilt.diagnostics);
