@@ -1,0 +1,146 @@
+//! A name can hold a character that nobody can see, such as a no-break space. What CQLmatic prints
+//! must show that character, in the form in which a query can hold it.
+#[path = "support/cli.rs"]
+mod cli_support;
+
+use cli_support::IsolatedProfile;
+use cqlmatic::{contracts::*, environment::*, storage::Writer};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+const SOURCE: &str = "#repo=synthetic_repo #type=example-parser";
+const WINDOW: &str = "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z";
+/// Each name, the same name in a query, and how JSON shows its invisible character.
+const NAMES: [(&str, &str, &str); 4] = [
+    ("user\u{a0}name", r#""user\u00A0name""#, r"user\u00a0name"),
+    (
+        "\u{feff}Timestamp",
+        r#""\uFEFFTimestamp""#,
+        r"\ufeffTimestamp",
+    ),
+    (
+        "zero\u{200b}width",
+        r#""zero\u200Bwidth""#,
+        r"zero\u200bwidth",
+    ),
+    (
+        "right\u{202e}left",
+        r#""right\u202Eleft""#,
+        r"right\u202eleft",
+    ),
+];
+
+fn save_pack(folder: &Path) -> PathBuf {
+    let mut data = PackData {
+        provenance: vec![json!({
+            "id": "prov:run", "source_type": "ngsiem-api", "canonical_source": "Synthetic run",
+            "retrieved_at": "2026-01-09T00:00:00Z", "redaction_status": "none",
+            "coverage_status": "complete", "observation_window": WINDOW
+        })],
+        ..PackData::default()
+    };
+    data.sources.push(json!({
+        "id": "env:repo:example", "kind": "repo", "name": "example-parser",
+        "selectors": {"repo": "synthetic_repo", "type": "example-parser"},
+        "inventory_status": "observed-only", "provenance_ids": ["prov:run"],
+        "evidence": {"observed": true, "observation_window": WINDOW}
+    }));
+    for path in NAMES.iter().map(|(name, ..)| *name).chain(["José"]) {
+        data.fields.push(json!({
+            "id": format!("env:field:example:{path}"), "source_id": "env:repo:example",
+            "path": path, "is_tag": false, "data_type": "string", "evidence_kind": "observed",
+            "coverage": {"observed": true}, "observation_window": WINDOW,
+            "provenance_ids": ["prov:run"]
+        }));
+    }
+    let environment = EnvironmentId {
+        cloud: Cloud::Us1,
+        tenant: "0".repeat(32),
+        view: "search-all".into(),
+    };
+    let pack = Pack::new(environment, "2026-01-10T00:00:00Z".into(), data).unwrap();
+    let path = folder.join("pack.json");
+    Writer::acquire(&path).unwrap().commit(&pack).unwrap();
+    path
+}
+
+fn run(profile: &IsolatedProfile, args: &[&str]) -> (String, String) {
+    let output = profile.command().args(args).output().unwrap();
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn assert_visible(text: &str) {
+    for (name, ..) in NAMES {
+        assert!(!text.contains(name), "{name:?} is printed raw: {text}");
+    }
+}
+
+#[test]
+fn json_shows_invisible_characters_and_keeps_the_name() {
+    let profile = IsolatedProfile::new("invisible-json");
+    let pack = save_pack(profile.path());
+    let pack = pack.to_str().unwrap();
+    for view in [&["--full"][..], &["--source", "synthetic_repo"]] {
+        let args = [&["env", "inspect", pack, "--json"], view].concat();
+        let (text, _) = run(&profile, &args);
+        assert_visible(&text);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        let fields = reply["data"]["fields"]
+            .as_array()
+            .or(reply["fields"].as_array())
+            .unwrap();
+        for (name, _, shown) in NAMES {
+            assert!(text.contains(shown), "{shown}: {text}");
+            assert!(fields.iter().any(|f| f["path"] == name), "{name:?}: {text}");
+        }
+        // Letters that everybody can see stay as they are, except where PowerShell changes them.
+        assert_eq!(text.contains("José"), !cfg!(windows), "{text}");
+    }
+    let query = format!("{SOURCE} {}=* | count()", NAMES[0].1);
+    let (text, _) = run(&profile, &["check", "--json", "--pack", pack, &query]);
+    assert_visible(&text);
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert!(reply["grounding"].to_string().contains(NAMES[0].0));
+}
+
+#[test]
+fn a_name_in_a_message_can_be_pasted_into_a_query() {
+    let profile = IsolatedProfile::new("invisible-text");
+    let pack = save_pack(profile.path());
+    let pack = pack.to_str().unwrap();
+    let check = |field: &str, options: &[&str]| {
+        let query = format!("{SOURCE} {field}=* | count()");
+        run(
+            &profile,
+            &[&["check", "--pack", pack, &query], options].concat(),
+        )
+        .1
+    };
+    for (typed, wanted) in [
+        ("\"user name\"", NAMES[0].1),
+        ("Timestmp", NAMES[1].1),
+        ("zerowidth", NAMES[2].1),
+        ("rightleft", NAMES[3].1),
+    ] {
+        let text = check(typed, &[]);
+        assert_visible(&text);
+        assert!(text.contains(&format!("lists `{wanted}`")), "{text}");
+        assert!(!check(wanted, &[]).contains("CQL_UNMAPPED_FIELD"));
+    }
+    // A name that the map does not have.
+    let text = check(r#""user\u00A0nome""#, &["--require-observed"]);
+    assert!(!text.contains('\u{a0}'), "{text}");
+    assert!(
+        text.contains(r"missing context: synthetic_repo:example-parser:user\u00A0nome: "),
+        "{text}"
+    );
+    let query = r#"(#repo="synthetic\u00A0repo" or #repo="other repo") | count()"#;
+    let (_, text) = run(&profile, &["check", "--pack", pack, query]);
+    assert!(
+        text.contains(r#"("other repo"; "synthetic\u00A0repo")"#),
+        "{text}"
+    );
+}
