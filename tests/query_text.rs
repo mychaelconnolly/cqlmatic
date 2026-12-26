@@ -383,7 +383,7 @@ fn compared_text_warns_about_control_escapes_without_a_drive_letter() {
         r#"path="*\temp\*""#,
         r#"in(ImageFileName, values=["*\Temp\run.exe", "*\tmp\n.exe"])"#,
         r#"path match { "*\temp\new.exe" => flag:=1; * => flag:=0 }"#,
-        r#"array:contains(array=paths, value="*\temp\new.exe")"#,
+        r#"array:contains(array="paths[]", value="*\temp\new.exe")"#,
         r#"wildcard("*\temp\new.exe", field=path)"#,
         r#"text:contains(string=path, substring="\temp\new.exe")"#,
         r#"test(path == "\temp\new.exe")"#,
