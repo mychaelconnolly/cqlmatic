@@ -2250,6 +2250,8 @@ fn time_zone_names_are_checked() {
         "America/",
         "/Berlin",
         "Mars/Phobos",
+        "Europe/Ber.lin",
+        "Europe/Ber~lin",
     ] {
         for query in [
             format!(r#"formatTime("%F %T", as=day, timezone="{zone}")"#),
@@ -2289,6 +2291,17 @@ fn time_zone_names_are_checked() {
         ));
         assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
         assert!(result.diagnostics.is_empty(), "{zone}: {result:?}");
+    }
+    // Every name without an area.
+    let names = "ACT AET AGT ART AST BET BST CAT CET CNT CST CST6CDT CTT Cuba EAT ECT EET EST EST5EDT \
+        Egypt Eire GB GB-Eire GMT GMT0 Greenwich HST Hongkong IET IST Iceland Iran Israel JST Jamaica \
+        Japan Kwajalein Libya MET MIT MST MST7MDT NET NST NZ NZ-CHAT Navajo PLT PNT PRC PRT PST \
+        PST8PDT Poland Portugal ROK SST Singapore Turkey UCT UT UTC Universal VST W-SU WET Z Zulu";
+    for zone in names.split_whitespace() {
+        let result = check(&format!(
+            r#"formatTime("%T", as=day, timezone="{zone}") | count()"#
+        ));
+        assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
     }
 }
 
