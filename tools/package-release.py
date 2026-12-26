@@ -109,12 +109,13 @@ def release_metadata(files):
             and native["version"] == VERSION, "Release metadata versions differ")
 
 
-# Wording that names the release a user installs or reads about. A sentence about an earlier release
-# uses other words, such as "CQLmatic 0.1.13 rejects", and keeps its version.
+# Commands, addresses, labels and phrases that name the release a user installs or reads about. Running text
+# about an earlier release, such as "Release v0.1.13 rejects", is not among them and keeps its version.
 NAMED_RELEASE = re.compile(r"""(?mx)(?:
-    cqlmatic@ | cqlmatic-v? | CQLmatic[/\\]v | cqlmatic/(?:blob|releases/tag)/v | refs/tags/v
-    | \b(?:[Ii]nstall|Release|Try|annotated)\ `?v | \[v(?=[0-9.]+\ release) | ^\#\ CQLmatic\ v | ^name:\ v | <span>v
-    | \bVersion\ ` | \bnotes\ at\ ` | describes\ (?:CQLmatic\ |package\ |\*\*)+ | running\ release\ \(`
+    (?i:cqlmatic)(?:@ | -v? | [/\\]v | /(?:blob|releases/(?:download|tag))/v) | refs/tags/v
+    | [\[>](?:[Ii]nstall|Release|Try)\ v | \[v(?=[0-9.]+\ release) | <span>v | ^\#+\ (?:CQLmatic|Try)\ v | ^name:\ v
+    | \bVersion\ `(?=[0-9.]+`\ (?:guides|provides)\b) | \bThis\ \w+\ describes\ (?:CQLmatic\ |package\ |\*\*)+
+    | \bCreate\ the\ annotated\ `v | \bnotes\ at\ ` | running\ release\ \(`
     | \A\{\s*"version":\ " | "?name"?\ ?[:=]\ "cqlmatic(?:-site)?",?\s+"?version"?\ ?[:=]\ "
     | for\ CQLmatic\ (?=[0-9.]+`) | 'cqlmatic\  | must\ both\ be\  | commit,\ version:\ ' | pkg\.version\ !==\ '
     )([0-9]+\.[0-9]+\.[0-9]+) | (?:\#|\[\[')try-v([0-9]+)""")
