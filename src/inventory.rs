@@ -8366,6 +8366,15 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     if !state.suspended_parser_reviews.is_empty() {
         notes.push(SUSPENDED_PARSER_REVIEWS.into());
     }
+    let mut runs = state.discovery_runs.iter().enumerate();
+    let failure = runs.rfind(|(index, run)| {
+        run.status == "failed"
+            && run.pruned_at.is_none()
+            && !status.settled_failures.contains(index)
+    });
+    if !blocked && let Some((index, _)) = failure {
+        notes.push(format!("Discovery run_index {index} failed. Before another run, send next-probe for it: the reply names the reason and the next step."));
+    }
     if unresolved {
         notes.push("Lost responses, client waits without an answer, transport errors and unrecognized errors stay unresolved. Use timed-out for a hosted cutoff and not-started for a recognized start rejection. For a recognized poll failure from the hosted search tool, set search_started_at to the answer's arrival time and use lifetime-expired with recorded_at at least the retained provider lifetime later.".into());
     }

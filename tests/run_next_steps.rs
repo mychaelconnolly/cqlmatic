@@ -1378,6 +1378,26 @@ fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
 
     let silent = dir.poll()["source_id"].clone();
     let status = dir.status();
+    // Another run over the same sources would fail in the same way.
+    let points_to = |index: usize| {
+        let steps = dir.status()["next_actions"].to_string();
+        let named = steps.contains(&format!(
+            "Discovery run_index {index} failed. Before another"
+        ));
+        assert_eq!(
+            steps.contains(" failed. Before another run"),
+            named,
+            "{steps}"
+        );
+        named
+    };
+    assert!(points_to(0));
+    // Without its checkpoint next-probe cannot answer for the run.
+    let checkpoint = PathBuf::from(status["discovery_runs"][0]["state_path"].as_str().unwrap());
+    let aside = checkpoint.with_extension("aside");
+    fs::rename(&checkpoint, &aside).unwrap();
+    assert!(!points_to(0));
+    fs::rename(&aside, &checkpoint).unwrap();
     let sources = status["sources"].as_array().unwrap();
     let (named, others): (Vec<_>, Vec<_>) = sources
         .iter()
@@ -1386,12 +1406,24 @@ fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
     let mut run = prepare(DAY, 60);
     run["source_ids"] = json!([others[0]["source_id"]]);
     assert_eq!(answer_all(&dir, run, answer)["state"], "complete");
-    let mut run = prepare(HOUR, 60);
-    run["source_ids"] = json!([silent]);
-    assert_eq!(answer_all(&dir, run, rows)["state"], "complete");
+    // One of its sources is still open.
+    assert!(points_to(0));
+    let run_silent = |end: &str, answer: &dyn Fn(&str) -> Value| {
+        let mut run = prepare(end, 60);
+        run["source_ids"] = json!([silent]);
+        answer_all(&dir, run, answer)["state"].clone()
+    };
+    assert_eq!(run_silent(DAY, &answer), "failed");
+    assert!(points_to(2));
+    assert_eq!(run_silent(HOUR, &rows), "complete");
+    assert!(!points_to(2));
     for source in dir.status()["sources"].as_array().unwrap() {
         assert_eq!(source["measurements"], "done", "{source}");
     }
+    assert_eq!(run_silent(DAY, &answer), "failed");
+    assert!(points_to(4));
+    dir.call(json!({"kind":"prune","dry_run":false,"include_failed":true}));
+    assert!(!points_to(4));
 }
 
 #[test]
