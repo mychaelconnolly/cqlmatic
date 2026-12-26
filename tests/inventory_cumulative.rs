@@ -1652,6 +1652,50 @@ fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
 }
 
 #[test]
+fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
+    let ws = Workspace::new("failed-native-presence");
+    ws.confirm_full_selected();
+    let prepared = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(1), "end": day(2),
+        "max_queries": 40, "max_seconds": 600}),
+    );
+    let index = &prepared["action"]["run_index"];
+    let probe = &prepared["action"]["relay"]["probes"][0];
+    assert_eq!(probe["kind"], "volume-dataset", "{probe}");
+    let answer = ws.root.join("no-events.json");
+    write_json(&answer, &json!({"result": [{"total": 0}]}));
+    ws.call(json!({"kind": "dispatch-discovery", "run_index": index,
+        "probe_id": probe["probe_id"]}));
+    let ended = ws.call(json!({"kind": "discovery-step", "run_index": index,
+        "answers": [{"probe_id": probe["probe_id"], "result_file": answer}]}));
+    assert_eq!(ended["action"]["relay"]["status"], "failed", "{ended}");
+    let unfinished = || {
+        let output = ws
+            .command()
+            .args(["status", "--json", "--brief", "--state"])
+            .arg(ws.state())
+            .output()
+            .unwrap();
+        let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+        brief["counts"]["discovery_unfinished"].clone()
+    };
+    assert_eq!(unfinished(), 1);
+
+    let imported =
+        ws.import_native(&ws.run_native(native_full_request(2, 3, None), &["user"], None));
+    let source = &imported["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert_eq!(unfinished(), 0);
+
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    ws.finish_relay_full(3, 4, &[]);
+    let after = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    let source = &after["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert!(source["native_measurement"].is_object(), "{source}");
+}
+
+#[test]
 fn a_cut_off_listing_stays_pending_and_does_not_reject_other_names() {
     for relayed in [false, true] {
         let ws = Workspace::new("cut-off");
