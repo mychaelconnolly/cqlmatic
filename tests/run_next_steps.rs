@@ -1237,6 +1237,32 @@ fn a_pending_value_sample_names_the_field_and_how_to_get_it() {
 }
 
 #[test]
+fn a_pending_value_sample_names_an_invisible_character_as_a_request_takes_it() {
+    const NAME: &str = "user\u{a0}name";
+    let answer = |query: &str| {
+        let rows = rows(&query.replace(r"user\u00A0name", "user")).to_string();
+        serde_json::from_str(&rows.replace("\"user\"", &json!(NAME).to_string())).unwrap()
+    };
+    let dir = Temp::new();
+    dir.confirm(&["synthetic"]);
+    full_map(&dir, HOUR, &[NAME], |_| json!([{"total":0}]));
+    let done = full_map(&dir, DAY, &[], answer);
+    assert_eq!(done["state"], "complete", "{done}");
+    let status = dir.status();
+    let steps = status["sources"][0]["next_actions"].as_array().unwrap();
+    let step = steps.iter().filter_map(Value::as_str);
+    let step = step.clone().find(|step| step.contains("value_fields"));
+    let step = step.unwrap_or_else(|| panic!("{steps:?}"));
+    let shown = step.split_once("values of ").unwrap().1;
+    let shown = shown.split_once(" and got none").unwrap().0;
+    let name: String = serde_json::from_str(shown).unwrap_or_else(|e| panic!("{shown}: {e}"));
+    assert_eq!(name, NAME);
+    assert!(shown.is_ascii(), "{shown}");
+    assert_eq!(full_map(&dir, DAY, &[&name], answer)["state"], "complete");
+    assert_eq!(dir.status()["sources"][0]["measurements"], "done");
+}
+
+#[test]
 fn values_are_not_asked_for_in_a_mode_that_measures_none() {
     let dir = Temp::new();
     dir.confirm(&["synthetic"]);
