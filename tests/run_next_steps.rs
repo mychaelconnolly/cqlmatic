@@ -121,6 +121,15 @@ impl Temp {
         let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
         diagnostic["message"].as_str().unwrap().to_owned()
     }
+    fn status(&self) -> Value {
+        let output = cli_support::command_in(&self.0)
+            .args(["status", "--json", "--state"])
+            .arg(self.state())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -494,4 +503,57 @@ fn a_search_whose_lifetime_is_over_can_be_settled_with_evidence() {
     );
     dir.call(prepare(HOUR, 10));
     assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+const TARGET: [&str; 4] = ["environment", "scope", "context", "expected_sources"];
+
+/// A finished map of one type, and a census that shows a second one.
+fn new_type(dir: &Temp) -> String {
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(HOUR, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    dir.call(json!({"kind":"prepare-scout","environment":environment(),
+        "start":"2026-01-01T00:00:00Z","end":DAY,"max_seconds":60}));
+    let census = dir.file(
+        "census.json",
+        &json!({"result":[{"#type":"synthetic","events":10},{"#type":"arrived","events":10}]}),
+    );
+    dir.call(json!({"kind":"import-scout","result_file":census,
+        "retrieved_at":"2026-01-02T00:05:00Z"}));
+    let status = dir.status();
+    let sources = status["sources"].as_array().unwrap();
+    let found = sources
+        .iter()
+        .find(|s| s["selectors"]["type"] == "arrived")
+        .unwrap_or_else(|| panic!("{status}"));
+    let steps = found["next_actions"].to_string();
+    assert_names(&steps, "confirm-target", &TARGET);
+    assert!(steps.contains("every source"), "{steps}");
+    found["source_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_type_outside_the_target_is_added_with_confirm_target() {
+    let dir = Temp::new();
+    let id = new_type(&dir);
+    let mut run = prepare(DAY, 10);
+    run["source_ids"] = json!([id]);
+    let refusal = dir.refused(run.clone(), false);
+    assert_names(&refusal, "confirm-target", &TARGET);
+    assert!(refusal.contains("every source"), "{refusal}");
+    let brief = dir.refused(run.clone(), true);
+    assert!(brief.contains("confirm-target"), "{brief}");
+    assert!(brief.contains("every source"), "{brief}");
+    // An ID that the inventory does not hold is still answered with the IDs that exist.
+    let mut unknown = run.clone();
+    unknown["source_ids"] = json!(["env:source:unknown"]);
+    assert!(!dir.refused(unknown, false).contains("confirm-target"));
+
+    dir.confirm(&["synthetic", "arrived"]);
+    dir.call(run);
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    let status = dir.status();
+    for source in status["sources"].as_array().unwrap() {
+        assert_eq!(source["measurements"], "done", "{source}");
+    }
 }
