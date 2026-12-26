@@ -1192,14 +1192,8 @@ fn values_are_not_asked_for_in_a_mode_that_measures_none() {
     ] {
         assert!(!text.contains("value_fields"), "{text}");
     }
-    assert_names(
-        &status["next_actions"].to_string(),
-        "prepare-discovery",
-        &["next-probe"],
-    );
-    let done = answer_all(&dir, prepare(DAY, 10), rows);
-    assert_eq!(done["state"], "complete", "{done}");
-    assert_eq!(dir.status()["sources"][0]["measurements"], "done");
+    // The complete Full run counts for this mode too.
+    assert_eq!(status["sources"][0]["measurements"], "done", "{status}");
 }
 
 #[test]
