@@ -358,6 +358,7 @@ fn guard_failure_answer() -> String {
 
 fn listed(diagnostic: &Diagnostic) -> String {
     let message = diagnostic.message.replace(['\r', '\n'], " ");
+    let message = cqlmatic::language::ast::visible(&message);
     match &diagnostic.span {
         Some(span) => format!(
             "- {} at line {}, column {}: {message}",

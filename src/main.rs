@@ -565,6 +565,11 @@ fn human(text: &str) -> String {
     }
     safe
 }
+/// The same for a message about a query: a character that nobody can see is written as the escape
+/// that a query takes.
+fn about_query(text: &str) -> String {
+    cqlmatic::language::ast::visible(&human(text))
+}
 fn line(text: &str) -> Result<(), Diagnostic> {
     let mut out = io::stdout().lock();
     writeln!(out, "{text}")
@@ -642,7 +647,7 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             ))?;
         }
         for d in &a.diagnostics {
-            let text = format!("{}: {}", human(&d.code), human(&d.message));
+            let text = format!("{}: {}", human(&d.code), about_query(&d.message));
             (if d.severity == Severity::Warning {
                 terminal::warning_stderr(&text)
             } else {
@@ -651,7 +656,7 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
         if let Some(dates) = app::map_dates(&a.grounding) {
-            writeln!(io::stderr().lock(), "map dates: {}", human(&dates))
+            writeln!(io::stderr().lock(), "map dates: {}", about_query(&dates))
                 .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
         let unchecked = &a.grounding.values_not_compared;
@@ -680,7 +685,7 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
                 writeln!(
                     io::stderr().lock(),
                     "{label}: {}{}",
-                    cqlmatic::language::ast::visible(f),
+                    about_query(f),
                     a.grounding
                         .basis
                         .get(f)
@@ -691,9 +696,12 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             }
         }
         for f in &a.grounding.conflicting {
-            let f = cqlmatic::language::ast::visible(f);
-            writeln!(io::stderr().lock(), "conflicting context: {f}")
-                .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
+            writeln!(
+                io::stderr().lock(),
+                "conflicting context: {}",
+                about_query(f)
+            )
+            .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
     }
     Ok(a.exit_code(common.fail_on_warning))
@@ -1731,7 +1739,7 @@ fn emit_assessment(result: &AssessResult, json: bool) -> Result<i32, Diagnostic>
                     Severity::Warning => "warning",
                     Severity::Info => "info",
                 },
-                human(&finding.message)
+                about_query(&finding.message)
             );
             if finding.severity == Severity::Warning {
                 terminal::warning_stdout(&text).map_err(|_| {

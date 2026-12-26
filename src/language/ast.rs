@@ -183,7 +183,7 @@ pub fn quote(s: &str) -> String {
     out.push('"');
     out
 }
-/// `text` with those escapes and without quotes, for a name inside a longer message.
+/// `text` with those escapes and without quotes, for names inside a longer message.
 pub fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
