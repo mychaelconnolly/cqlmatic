@@ -351,7 +351,7 @@ Send each request on standard input to `cqlmatic env inventory --request - --jso
 
    ```json
    {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
-   {"schema_version":1,"action":{"kind":"import-scout","result_file":"/private/inventory/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":".local/private-query/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
    ```
 
    A reply with `retained: true` means that this census is already saved: there is nothing to run and nothing to import. If the user authorized a repeat, send `prepare-scout` again with `"rerun":true`.
