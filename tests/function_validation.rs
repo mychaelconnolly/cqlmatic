@@ -2214,7 +2214,6 @@ fn time_arguments_check_literal_syntax() {
         r#"formatTime("%FT%T%z %%", as=day, timezone="Etc/GMT+5")"#,
         r#"formatTime("%Y", as=day, timezone="UTC+05:30")"#,
         r#"formatTime("%Y", as=day, timezone="Europe/New_Region")"#,
-        r#"formatTime("%Y", as=day, timezone=Mars)"#,
         r#"parseTimestamp("yyyy-MM-dd'T'HH:mm:ss[.SSSSSSSSS]XXXXX", field=ts)"#,
         r#"parseTimestamp("YYYY-MM-DD", field=ts)"#,
         r#"parseTimestamp("SECONDS", field=ts)"#,
@@ -2229,6 +2228,87 @@ fn time_arguments_check_literal_syntax() {
         r#"formatTime("%Y", as=day, timezone=?tz)"#,
         "CQL_UNSUPPORTED_PARAMETER",
     );
+}
+
+#[test]
+fn time_zone_names_are_checked() {
+    for zone in [
+        "EDT",
+        "PDT",
+        "CEST",
+        "AEST",
+        "utc",
+        "gmt",
+        "Mars",
+        "Berlin",
+        "Eastern",
+        "UTC2",
+        "New_York",
+        "europe/berlin",
+        "EUROPE/BERLIN",
+        "America/new_york",
+        "America/",
+        "/Berlin",
+        "Mars/Phobos",
+    ] {
+        for query in [
+            format!(r#"formatTime("%F %T", as=day, timezone="{zone}")"#),
+            format!(r#"timeChart(span=1d, timezone="{zone}")"#),
+        ] {
+            invalid(&query, "CQL_ARGUMENT_VALUE");
+        }
+    }
+    for zone in [
+        "UTC",
+        "GMT",
+        "Z",
+        "GMT0",
+        "GMT+0",
+        "UTC-5",
+        "-0500",
+        "+05:30",
+        "PST",
+        "CST",
+        "HST",
+        "JST",
+        "EST5EDT",
+        "GB-Eire",
+        "NZ-CHAT",
+        "W-SU",
+        "Japan",
+        "US/Eastern",
+        "Etc/GMT+5",
+        "SystemV/EST5",
+        "America/Argentina/Buenos_Aires",
+        "America/Port-au-Prince",
+        "Africa/Dar_es_Salaam",
+        "Europe/New_Region",
+    ] {
+        let result = check(&format!(
+            r#"formatTime("%F %T", as=day, timezone="{zone}")"#
+        ));
+        assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
+        assert!(result.diagnostics.is_empty(), "{zone}: {result:?}");
+    }
+}
+
+#[test]
+fn abbreviations_that_mean_another_time_zone_get_a_note() {
+    for (zone, meaning, name) in [
+        ("EST", "-05:00", "America/New_York"),
+        ("MST", "-07:00", "America/Denver"),
+        ("BST", "Asia/Dhaka", "Europe/London"),
+        ("AST", "America/Anchorage", "America/Halifax"),
+    ] {
+        let result = check(&format!(r#"formatTime("%F %T", as=day, timezone={zone})"#));
+        assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
+        let [note] = result.diagnostics.as_slice() else {
+            panic!("{zone}: {result:?}");
+        };
+        assert_eq!(note.code, "CQL_TIMEZONE_ABBREVIATION", "{note:?}");
+        assert!(note.message.contains(meaning), "{note:?}");
+        assert!(note.message.contains(name), "{note:?}");
+    }
 }
 
 #[test]
