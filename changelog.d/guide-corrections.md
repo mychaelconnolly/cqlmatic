@@ -1,0 +1,5 @@
+- The inventory guide now lists the requests that renew a finished map and that add one source to it, in the order to send them. The troubleshooting page and the agent checklist link to them. Before, you had to put the steps together from two guides, and the section about refresh asked for evidence that most users cannot get.
+- The guides now say that Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside an inline query, so that `check` judges other text than you typed. They use `check --file FILE` instead. They also say that PowerShell has no `<` redirection for the `--jsonl` examples.
+- The environment guide now says that `generate` and `check` save field names as unverified suggestions in Full mode too. It said that only Quick mode does.
+- The query examples now give the right outcome for a function call inside `or`: `invalid` with `CQL_FUNCTION_FILTER_COMPOSITION`. They said `unsupported` with `CQL_UNSUPPORTED_SYNTAX`.
+- The guides now say that the saved runs and receipts of every later release stay readable too, not only those up to 0.1.19. Links to the supported Node.js versions no longer depend on the release number.

@@ -5,7 +5,7 @@
 If the user shares the GitHub, website or npm link and says “install this,” install the CLI and skill for the client they are using. No Falcon account or API key is needed.
 
 1. Check the user's OS, CPU and client. Ask which client only if unclear. Run on the user's machine. If you only have a remote chat, explain that limit and give the matching local steps.
-2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-v0120). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
+2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-cqlmatic). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
 
    ```sh
    npx cqlmatic@0.1.20 --version
@@ -33,7 +33,7 @@ The checks use saved evidence. MCP needs a host report with the search tool avai
 
 The MCP server handles searches. Connecting runs no search. It needs no parser API key.
 
-With a [supported, patched Node.js release](../README.md#try-v0120) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.20 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
+With a [supported, patched Node.js release](../README.md#try-cqlmatic) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.20 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
 Run `npx` in a foreground terminal. For unattended process supervision, use the native executable directly: npm can add stderr notices, and cancellation directed only at its parent PID may not reach the command. See [input and output rules](../USAGE.md#input-and-output-rules).
 
@@ -47,7 +47,7 @@ Native setup covers **Codex CLI**, **VS Code Local**, **Claude Code**, **GitHub 
 
 ## Install from GitHub
 
-On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-v0120).
+On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-cqlmatic).
 
 1. Download `cqlmatic-0.1.20.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.1.20) into a new folder you plan to keep.
 2. In that folder, run `shasum -a 256 cqlmatic-0.1.20.tgz` on macOS or `sha256sum cqlmatic-0.1.20.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
