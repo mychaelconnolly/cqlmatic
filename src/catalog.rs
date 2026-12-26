@@ -164,9 +164,13 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         resolved.arguments.insert(name.into(), &arg.value);
         resolved.ordered.push((name.into(), &arg.value));
         if function.name != "eval" && !function.arguments.iter().any(|(key, _)| *key == name) {
+            let hint = match (function.name, name) {
+                ("slidingTimeWindow", "timestampfield") => " Use 'timestampField'.",
+                _ => "",
+            };
             resolved.diagnostics.push(Diagnostic::error(
                 "CQL_ARGUMENT_UNKNOWN",
-                format!("Unknown '{}' argument '{name}'.", function.name),
+                format!("Unknown '{}' argument '{name}'.{hint}", function.name),
             ));
         }
     }
@@ -327,8 +331,21 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
     static RULES: OnceLock<Rules> = OnceLock::new();
     RULES
         .get_or_init(|| {
-            serde_json::from_str(include_str!("../data/function-parameters.json"))
-                .expect("bundled parameter facts are verified")
+            let mut rules: Rules =
+                serde_json::from_str(include_str!("../data/function-parameters.json"))
+                    .expect("bundled parameter facts are verified");
+            for function in &mut rules.functions {
+                for parameter in &mut function.parameters {
+                    match (function.name.as_str(), parameter.name.as_str()) {
+                        ("top", "limit") => parameter.maximum = Some(f64::from(i32::MAX)),
+                        ("slidingTimeWindow", "timestampfield") => {
+                            parameter.name = "timestampField".into();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            rules
         })
         .functions
         .iter()
@@ -505,6 +522,10 @@ impl Function {
             .find(|(key, _)| *key == name)
             .map(|(_, kind)| *kind)
     }
+    fn supports_output_assignment(&self) -> bool {
+        self.argument_kind("as").is_some() && self.name != "array:reduceColumn"
+    }
+
     pub fn argument_scope(&self, name: &str) -> ArgumentScope {
         if matches!(
             self.name,
@@ -1545,6 +1566,8 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
         "fieldset" => {
             outputs.insert("field".into());
         }
+        "fieldstats" => outputs.extend(["#type", "field", "_count", "distinct"].map(str::to_owned)),
+        "sankey" => outputs.extend(["source", "target", "weight"].map(str::to_owned)),
         "groupBy" | "stats" | "bucket" | "timeChart" | "session" => {
             if matches!(resolved.function.name, "groupBy" | "bucket") {
                 outputs = argument_fields("field");
@@ -1628,14 +1651,14 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             );
         }
         "percentile" => {
-            let defaults = Value::Array(vec![
+            let defaults = [
                 Value::Number("50".into()),
                 Value::Number("75".into()),
                 Value::Number("99".into()),
-            ]);
-            let Value::Array(values) = args.get("percentiles").copied().unwrap_or(&defaults) else {
-                return None;
-            };
+            ];
+            let values = args
+                .get("percentiles")
+                .map_or(defaults.as_slice(), |v| v.items());
             let prefix = args.get("as").and_then(|v| v.text()).unwrap_or("");
             for value in values {
                 // Each name carries the 32-bit float percentile value rounded half-up to at most four decimal places.
@@ -1732,8 +1755,25 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
     let selector_copies = |call: &Call, name: &String| {
         resolve(call).is_some_and(|selector| {
             match selector.function.name {
-                "selectLast" | "table" => selector.arguments.get("fields"),
+                "collect" | "selectLast" | "table" => selector.arguments.get("fields"),
                 "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
+                "fieldstats" => return name == "#type",
+                "groupBy" => {
+                    let writes_key = match selector.arguments.get("function").copied() {
+                        None => name == "_count",
+                        Some(function) => {
+                            let values = match function {
+                                Value::Array(values) => values.as_slice(),
+                                value => std::slice::from_ref(value),
+                            };
+                            values.iter().any(|value| {
+                                aggregate_value_outputs(value)
+                                    .is_none_or(|(outputs, _)| outputs.contains(name))
+                            })
+                        }
+                    };
+                    selector.arguments.get("field").filter(|_| !writes_key)
+                }
                 _ => None,
             }
             .is_some_and(|copied| fields(copied).contains(name))
@@ -1783,20 +1823,13 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
     duplicates
 }
 
-/// Direct assignment supplies these transformations' documented output alias.
+/// A direct function assignment supplies the call's output alias.
 pub fn aliased_call(field: &str, value: &Value) -> Option<Call> {
     let Value::Call(call) = value else {
         return None;
     };
     let resolved = resolve(call)?;
-    if resolved.arguments.contains_key("as") {
-        return None;
-    }
-    if !(matches!(
-        resolved.function.name,
-        "rename" | "parseUrl" | "eventSize" | "formatTime"
-    ) || resolved.function.name == "splitString" && !resolved.arguments.contains_key("index"))
-    {
+    if !resolved.function.supports_output_assignment() || resolved.arguments.contains_key("as") {
         return None;
     }
     let mut call = call.clone();
@@ -1812,12 +1845,7 @@ pub fn assigned_aggregate(value: &Value) -> Option<&Call> {
         return None;
     };
     let spec = function(&call.name)?;
-    let (outputs, retains) = aggregate_outputs(call)?;
-    (spec.effect == Effect::Aggregate
-        && !retains
-        && outputs.len() == 1
-        && outputs.iter().all(|field| !field.contains("[]")))
-    .then_some(call)
+    (spec.effect == Effect::Aggregate && spec.supports_output_assignment()).then_some(call)
 }
 
 pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)> {
@@ -1978,18 +2006,25 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
 }
 
 pub fn rename_bindings<'a>(args: &BTreeMap<String, &'a Value>) -> Vec<(&'a str, &'a str)> {
-    match args.get("field").copied() {
+    let field = args.get("field").copied();
+    if let Some(alias) = args.get("as").and_then(|v| v.text()) {
+        let source = match field {
+            Some(Value::Array(sources)) => match sources.as_slice() {
+                [source] => source.text(),
+                _ => None,
+            },
+            Some(source) => source.text(),
+            None => None,
+        };
+        return source.map(|source| (source, alias)).into_iter().collect();
+    }
+    match field {
         Some(Value::Array(pairs)) => pairs
             .iter()
             .filter_map(|pair| match pair {
                 Value::Array(pair) if pair.len() == 2 => Some((pair[0].text()?, pair[1].text()?)),
                 _ => None,
             })
-            .collect(),
-        Some(field) => field
-            .text()
-            .zip(args.get("as").and_then(|v| v.text()))
-            .into_iter()
             .collect(),
         _ => vec![],
     }
@@ -2073,7 +2108,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("selfJoin", Aggregate, ["field"], ["field","where"], ["collect":"F","field":"F","limit":"i","postfilter":"b","prefilter":"b","select":"F","where":"q[]"]),
     function!("setField", Transform, [], ["target","value"], ["target":"e","value":"e"]),
     function!("setTimeInterval", Definition, [], ["start"], ["end":"t","start":"t","timezone":"s"]),
-    function!("slidingTimeWindow", Aggregate, ["function"], ["function","span"], ["current":"s","function":"g","span":"t","timestampfield":"f"]),
+    function!("slidingTimeWindow", Aggregate, ["function"], ["function","span"], ["current":"s","function":"g","span":"t","timestampField":"f"]),
     function!("slidingWindow", Aggregate, ["function"], ["events","function"], ["current":"s","events":"i","function":"g"]),
     function!("start", Transform, ["as"], [], ["as":"s"]),
     function!("stdDev", Aggregate, ["field"], ["field"], ["as":"s","field":"f"]),
@@ -2165,7 +2200,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("in", Filter, ["field"], ["field","values"], ["field":"f","values":"s[]","ignoreCase":"b"]),
     function!("wildcard", Filter, ["pattern"], ["pattern"], ["pattern":"s","field":"F","ignoreCase":"b","includeEverythingOnAsterisk":"b"]),
     function!("regex", Filter, ["regex"], ["regex"], ["regex":"r","field":"f","flags":"s","strict":"b","repeat":"b","limit":"i"]),
-    function!("parseJson", Transform, ["field"], [], ["field":"f","prefix":"s","exclude":"F","include":"F","handleNull":"s","removePrefixes":"s[]","excludeEmpty":"b"]),
+    function!("parseJson", Transform, ["field"], [], ["field":"F","prefix":"s","exclude":"F","include":"F","handleNull":"s","removePrefixes":"s[]","excludeEmpty":"b"]),
     function!("kvParse", Transform, ["field"], [], ["field":"F","as":"s","prefix":"s","excludeEmpty":"b","onDuplicate":"s","separator":"s","separatorPadding":"s","override":"b"]),
     function!("lower", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s","type":"s"]),
     function!("upper", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s"]),
@@ -2183,8 +2218,8 @@ pub static FUNCTIONS: &[Function] = &[
     function!("array:filter", Transform, ["array"], ["array","function"], ["array":"y","asArray":"y","function":"u","var":"s"], "cql:function:array.filter"),
     function!("objectArray:eval", Transform, ["array"], ["array","asArray","function"], ["array":"y","asArray":"y","function":"u","var":"s"], "cql:function:objectArray.eval"),
     function!("objectArray:exists", Filter, ["array"], ["array","condition"], ["array":"y","condition":"u","var":"s"], "cql:function:objectArray.exists"),
-    function!("join", Filter, ["query"], ["query","field"], ["query":"q","field":"F","key":"F","include":"F","mode":"s","limit":"i","max":"i","start":"s","end":"s","view":"s","repo":"s","live":"b"]),
-    function!("defineTable", Definition, ["query"], ["name","query","include"], ["name":"s","query":"q","include":"F","start":"s","end":"s","view":"s"]),
+    function!("join", Filter, ["query"], ["query","field"], ["query":"q","field":"F","key":"F","include":"F","mode":"s","limit":"i","max":"i","start":"t","end":"t","view":"s","repo":"s","live":"b"]),
+    function!("defineTable", Definition, ["query"], ["name","query","include"], ["name":"s","query":"q","include":"F","start":"t","end":"t","view":"s"]),
     function!("match", Filter, ["file"], ["file","field"], ["file":"s","table":"s","field":"F","column":"F","include":"F","strict":"b","ignoreCase":"b","nrows":"l","glob":"b","mode":"s"]),
     function!("asn", Transform, ["field"], [], ["field":"f","as":"s"]),
     function!("ipLocation", Transform, ["field"], [], ["field":"f","as":"s"]),

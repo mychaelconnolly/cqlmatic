@@ -559,7 +559,6 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
         r#"array:filter("v[]",var=x,function=match(table="missing",field=x))"#,
         r#"array:filter("v[]",var=x,function=match())"#,
         r#"array:filter("v[]",var=x,function=neighbor(x))"#,
-        r##"array:filter("#tag[]",var=x,function=test(x>0))"##,
         r#"array:eval("v[bad][]",asArray="out[]",var=x,function={out:=x})"#,
         r#"array:eval("v[]",asArray="a..b[]",var=x,function={"a..b":=x})"#,
         r#"array:eval("v[]",asArray="out[]",var=x,function={splitString(x,by=",",as=out)})"#,
@@ -573,6 +572,7 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
     for q in [
         r#"array:eval("v[]",asArray="out[]",var=x,function={splitString(x,by=",",index=0,as=out)})"#,
         r#"array:eval("v[]",asArray="out[]",var=x,function={out:=1 | splitString(x,by=",",as=out)})"#,
+        r##"array:filter("#tag[]",var=x,function=test(x>0))"##,
         r##"array:filter("#tag[]",asArray="out[]",var=x,function=test(x>0))"##,
     ] {
         let r = check(q, false);
@@ -601,14 +601,29 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
             "array:eval",
             json!([{"value":{"kind":"literal","value":"v[bad][]"}},{"name":"function","value":{"kind":"query","plan":{"source":{},"steps":[{"op":"assign","field":"v[bad]","expression":{"kind":"literal","value":1}}]}}}]),
         ),
-        (
-            "array:filter",
-            json!([{"value":{"kind":"literal","value":"#tag[]"}},{"name":"function","value":{"kind":"call","function":"test","args":[{"value":{"kind":"literal","value":true}}]}}]),
-        ),
     ] {
         let req:GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"steps":[{"op":"call","function":function,"args":args}]}}})).unwrap();
         assert_ne!(app::generate(req, None).outcome, Outcome::Ready);
     }
+    let req: GenerateRequest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "input": {"mode": "plan", "plan": {"source": {}, "steps": [{
+            "op": "call", "function": "array:filter", "args": [
+                {"value": {"kind": "literal", "value": "#tag[]"}},
+                {"name": "function", "value": {"kind": "call", "function": "test", "args": [
+                    {"value": {"kind": "literal", "value": true}}
+                ]}}
+            ]
+        }]}}
+    }))
+    .unwrap();
+    let result = app::generate(req, None);
+    assert_eq!(
+        result.outcome,
+        accepted_outcome(&result),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]

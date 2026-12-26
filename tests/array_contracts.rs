@@ -219,8 +219,9 @@ fn typed_string_arrays_cannot_emit_nested_executable_values() {
 }
 
 #[test]
-fn checked_self_join_requires_an_array_of_unlabeled_filter_queries() {
+fn checked_self_join_accepts_single_or_multiple_unlabeled_filter_queries() {
     for clauses in [
+        "{ kind=login }",
         r#"[{ kind=login }, { in(user, values=["alice"]) | test(true) }]"#,
         r#"[{ user=alice OR user=bob }, { not wildcard("admin*", field=user) }]"#,
     ] {
@@ -233,7 +234,6 @@ fn checked_self_join_requires_an_array_of_unlabeled_filter_queries() {
         r#"[in(user, values=["alice"])]"#,
         "[[{ kind=login }]]",
         "[{ kind=login }, true]",
-        "{ kind=login }",
         "[A: { kind=login }]",
         r#"[{ selfJoinFilter(user, where=[{ kind=login }]) }]"#,
     ] {
@@ -277,15 +277,16 @@ fn typed_self_join_queries_preserve_the_filter_context() {
             ),
         ],
     )]);
-    let valid = generate(vec![array_call(
-        "selfJoinFilter",
-        "where",
+    for value in [
+        filter.clone(),
         Expression::Array {
             items: vec![filter],
         },
-    )]);
-    assert_eq!(valid.outcome, Outcome::Ready);
-    assert!(valid.query.is_some());
+    ] {
+        let valid = generate(vec![array_call("selfJoinFilter", "where", value)]);
+        assert_eq!(valid.outcome, Outcome::Ready, "{:?}", valid.diagnostics);
+        assert!(valid.query.is_some());
+    }
     let declaration = call(
         "defineTable",
         vec![named("name", text("t")), named("query", query(vec![]))],

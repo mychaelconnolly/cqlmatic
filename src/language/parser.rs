@@ -752,6 +752,23 @@ impl Parser<'_> {
                 self.check_field_name(start, &name)?;
                 let negated = self.eat("!");
                 self.space();
+                if self.rest().starts_with('/') {
+                    if negated {
+                        return self.fail(
+                            "A bound regex literal does not take ! before the opening slash.",
+                            false,
+                        );
+                    }
+                    let value = self.comparison_pattern(&name, true)?;
+                    if !self.ending() {
+                        return self.fail("Use a pipe after a bound regex literal.", false);
+                    }
+                    return Ok(Step::Filter(Filter::Compare {
+                        field: name,
+                        op: "=".into(),
+                        value,
+                    }));
+                }
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
@@ -1491,17 +1508,25 @@ impl Parser<'_> {
                         None => ExpressionContext::Value,
                     });
                     let value_start = p.pos;
-                    let mut value = p.expression_in_context(0, context)?;
+                    let mut value = if parameter == Some("format")
+                        && let Some(format) = p.bare_format()
+                    {
+                        Value::Word(format)
+                    } else {
+                        p.expression_in_context(0, context)?
+                    };
                     if name.eq_ignore_ascii_case("sample")
                         && matches!(argname.as_deref(), None | Some("percentage"))
                     {
                         coerce_quoted_number(&mut value);
                     } else if name.eq_ignore_ascii_case("percentile")
-                        && argname.as_deref() == Some("percentiles")
-                        && let Value::Array(values) = &mut value
+                        && parameter == Some("percentiles")
                     {
-                        for value in values {
-                            coerce_quoted_number(value);
+                        match &mut value {
+                            Value::Array(values) => {
+                                values.iter_mut().for_each(coerce_quoted_number)
+                            }
+                            value => coerce_quoted_number(value),
                         }
                     }
                     // Only a string that is itself the argument denotes the regular expression.
@@ -1555,6 +1580,27 @@ impl Parser<'_> {
                 field_binding: None,
             })
         })
+    }
+    fn bare_format(&mut self) -> Option<String> {
+        self.space();
+        let start = self.pos;
+        let rest = self.rest();
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || "_%.".contains(c)))
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        if !token.contains('%') {
+            return None;
+        }
+        let token = token.to_owned();
+        self.pos += end;
+        self.space();
+        if self.rest().starts_with([',', ')']) {
+            Some(token)
+        } else {
+            self.rewind(start);
+            None
+        }
     }
     fn number_atom(&mut self) -> Option<Value> {
         self.space();

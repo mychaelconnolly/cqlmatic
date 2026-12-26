@@ -266,6 +266,13 @@ pub fn field(s: &str) -> String {
 }
 
 impl Value {
+    pub(crate) fn items(&self) -> &[Self] {
+        match self {
+            Self::Array(values) => values,
+            value => std::slice::from_ref(value),
+        }
+    }
+
     pub fn string_array(&self) -> Option<Vec<String>> {
         match self {
             Self::Array(values) => values.iter().map(Self::string_value).collect(),
