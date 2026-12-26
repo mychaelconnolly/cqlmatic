@@ -331,7 +331,8 @@ class ReleaseNameTests(unittest.TestCase):
 
     @staticmethod
     def checkout():
-        names = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO).decode("utf-8").split("\0")[:-1]
+        names = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                        cwd=REPO).decode("utf-8").split("\0")[:-1]
         return {name: (REPO / name).read_bytes() for name in names if (REPO / name).is_file()}
 
     @staticmethod

@@ -129,6 +129,10 @@ def install_guides(files):
         if not all(text.encode() in files[name] for text in
                    (f"npx cqlmatic@{VERSION} setup", f"cqlmatic-v{VERSION}-windows-x86_64.zip")):
             findings.append(f"{name}: Current install instructions missing, expected {VERSION}")
+    version = rf"{re.escape(VERSION)}(?![0-9])[`*]*"
+    earlier = re.compile(rf"(?<![0-9.]){version} (?:or|and) (?:earlier|older)\b|\b[Uu]p to (?:\w+ )?[`*]*{version}"
+                         rf"|\bthrough [`*]*{version}[^.\n]*\blater releases\b")
+    unreleased = any(name.startswith("changelog.d/") and name.endswith(".md") for name in files)
     for name in sorted(files):
         if name not in NAMING_FILES and (not name.endswith((".md", ".html")) or name.startswith(("CHANGELOG", "changelog.d/"))):
             continue
@@ -137,6 +141,14 @@ def install_guides(files):
             if match[1] != VERSION and match[2] != VERSION.replace(".", ""):
                 line = text.count("\n", 0, match.end()) + 1
                 findings.append(f"{name}:{line}: found {match[0].splitlines()[-1].strip()}, expected {VERSION}")
+        if unreleased:
+            # VERSION is still the last release, and "VERSION or earlier" is right.
+            continue
+        for match in earlier.finditer(text):
+            line = text.count("\n", 0, match.end()) + 1
+            previous = next(release for release in re.findall(r"(?m)^## (\S+)$", files["CHANGELOG.md"].decode("utf-8"))
+                            if release != VERSION)
+            findings.append(f"{name}:{line}: found {match[0]}, expected an earlier release such as {previous}")
     # The website deploy refuses a version that is not in this list, after GitHub and npm are published.
     verifier = files.get("tools/verify-site.py", b"").decode("utf-8")
     sites = re.search(r"(?m)^SITE_VERSIONS = \([^)]*\)", verifier)

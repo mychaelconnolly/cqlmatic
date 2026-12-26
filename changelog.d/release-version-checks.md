@@ -1,0 +1,2 @@
+- The guides, the README and the website name one release throughout. The checks now stop a release while an install command, a download link or a folder path still names an earlier version. Before, a guide could tell you to install the previous release, and no check noticed.
+- Sentences about what an earlier release did keep the version of that release when a new one comes out.
