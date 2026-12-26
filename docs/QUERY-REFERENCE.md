@@ -68,7 +68,9 @@ Each `select` or `table` filters the fields still available at that stage. After
 
 For example, after `parts := splitString(user, by=",")`, a projection that keeps only `user*` drops the generated parts. Adding `parts[0]` retains that index alone. Adding `"parts[?]"` retains single-digit indices, so `parts[0]` survives and `parts[10]` drops out.
 
-Successive patterns can keep a common index. For example, `select(["parts[1?]"]) | select(["parts[?2]"])` leaves `parts[12]` available to `array:length(parts)` if it exists. Dropping that last matching index removes the array from the projection.
+Use quoted array names ending in `[]`, such as `"tags[]"`, with `array:contains`, `array:length` and `array:regex`. The `asArray` names for `array:sort`, `array:dedup` and `array:rename` use the same form.
+
+Successive patterns can keep a common index. For example, `select(["parts[1?]"]) | select(["parts[?2]"])` leaves `parts[12]` available to `array:length("parts[]")` if it exists. Dropping that last matching index removes the array from the projection.
 
 If the combination of index patterns exceeds the analysis budget, the checker reports `CQL_UNSUPPORTED_BUDGET`. Simplify the patterns or name the indices you need.
 
