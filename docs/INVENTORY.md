@@ -617,7 +617,7 @@ Build a new map in its own inventory when the one in use should keep answering u
 
    ```sh
    cqlmatic status --state PATH_TO_NEW_INVENTORY/state.json --json --summary
-   cqlmatic check --file .local/query.cql --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
+   cqlmatic check --file PATH_TO_QUERY.cql --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
    ```
 
 4. Switch. Save `{"schema_version":1,"action":{"kind":"make-default"}}` as `make-default.json` and send it to the new inventory.
