@@ -49,9 +49,6 @@ struct Pending(BTreeMap<String, (String, Value)>);
 impl Pending {
     /// Notes a `tools/call` request on its way to the server.
     fn sent(&mut self, line: &[u8]) {
-        if !line.windows(10).any(|bytes| bytes == b"tools/call") {
-            return;
-        }
         let Ok(message) = serde_json::from_slice::<Value>(line) else {
             return;
         };

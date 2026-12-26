@@ -18,7 +18,7 @@ use clap::{Args, ValueEnum};
 use cqlmatic::{
     app,
     contracts::{Analysis, Diagnostic, EnvironmentId, Outcome, Severity},
-    discovery,
+    discovery, environment,
     inventory::{
         self, InventoryAction, InventoryHint, InventoryState, QueryObservation,
         QueryResultAssertion, UnverifiedFieldLead,
@@ -41,6 +41,7 @@ use std::{
 const DEFAULT_REPOSITORY: &str = "search-all";
 const MAX_PAYLOAD_BYTES: u64 = 2 * mcp::MAX_RESULT_BYTES as u64;
 const MAX_TALLY_BYTES: u64 = 65_536;
+const MAX_HOOK_NOTE_BYTES: u64 = 65_536;
 const MAX_AUDIT_BYTES: u64 = 1_048_576;
 /// A file no saved observation refers to may be removed once it is this old. A running capture
 /// finishes well within it.
@@ -141,6 +142,7 @@ struct Search {
     body: Option<Vec<u8>>,
     /// The search tool's whole arguments, when the call passed nothing besides them.
     arguments: Option<Value>,
+    answered_at: String,
 }
 
 pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
@@ -240,9 +242,6 @@ fn search_on_other_server(hook: &Value, client: Client) -> bool {
 
 const GUARD_EVENT: &str = "PreToolUse";
 const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard.";
-const GUARD_MAP_UNAVAILABLE_NOTICE: &str = "CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
-const GUARD_MAP_UNAVAILABLE_LINE: &str = "- Configured inventory map could not be loaded; only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
-const GUARD_MAP_UNAVAILABLE_DENY_NOTE: &str = "Note: the configured inventory map could not be loaded, so only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
 
 thread_local! {
     static SUPPRESS_GUARD_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -323,6 +322,7 @@ where
     if analysis.outcome == Outcome::Error {
         return Some(guard_failure_answer());
     }
+    let inspect = map_unavailable.then(|| how_to_inspect(args));
     // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
     let is_discovery_probe = saved
         .as_ref()
@@ -331,9 +331,22 @@ where
         if is_discovery_probe {
             return None;
         }
-        return Some(deny(&analysis, map_unavailable));
+        return Some(deny(&analysis, inspect));
     }
-    note(&analysis, map_unavailable && !is_discovery_probe).map(answer)
+    note(&analysis, inspect.filter(|_| !is_discovery_probe)).map(answer)
+}
+
+/// The command that gives the reason. The agent reads this, so it never shows the path.
+fn how_to_inspect(args: &CaptureArgs) -> &'static str {
+    let is_default = args.state.as_deref().is_none_or(|state| {
+        inventory_cli::state_location(None)
+            .is_ok_and(|default| install::same_state_file(state, &default))
+    });
+    if is_default {
+        "`cqlmatic status`"
+    } else {
+        "`cqlmatic status --state FILE`, where FILE is the --state value of this hook's command in the client's hook settings"
+    }
 }
 
 fn guard_failure_answer() -> String {
@@ -352,15 +365,16 @@ fn listed(diagnostic: &Diagnostic) -> String {
 }
 
 /// Stops a search whose query still has a blocking warning it neither fixed nor accepted.
-fn deny(analysis: &Analysis, map_unavailable: bool) -> String {
+/// `inspect` says how to find out why the map is unavailable, if it is.
+fn deny(analysis: &Analysis, inspect: Option<&str>) -> String {
     let mut lines: Vec<String> = analysis
         .diagnostics
         .iter()
         .filter(|d| app::is_unanswered_blocking(d))
         .map(listed)
         .collect();
-    if map_unavailable {
-        lines.push(GUARD_MAP_UNAVAILABLE_DENY_NOTE.to_owned());
+    if let Some(inspect) = inspect {
+        lines.push(format!("Note: the configured inventory map could not be loaded, so only static checks ran and source/field grounding was skipped. To see why, run {inspect}."));
     }
     let reason = fit(
         "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right to it, naming that warning's code and at least 8 non-space characters explaining why.",
@@ -382,7 +396,7 @@ fn silent_cap(diagnostic: &Diagnostic) -> bool {
                 && diagnostic.message == validate::GROUPBY_DEFAULT_LIMIT)
 }
 
-fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
+fn note(analysis: &Analysis, inspect: Option<&str>) -> Option<String> {
     if analysis.outcome == Outcome::Error {
         return Some(GUARD_FAILURE_NOTICE.to_owned());
     }
@@ -404,7 +418,7 @@ fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
         .map(|d| d.code.as_str())
         .collect();
     if issues.is_empty() && accepted.is_empty() {
-        return map_unavailable.then(|| GUARD_MAP_UNAVAILABLE_NOTICE.to_owned());
+        return inspect.map(|inspect| format!("CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. To see why, run {inspect}."));
     }
     let heading = if analysis.outcome == Outcome::Invalid {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
@@ -422,8 +436,8 @@ fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
         })
         .into_iter()
         .collect();
-    if map_unavailable {
-        lines.push(GUARD_MAP_UNAVAILABLE_LINE.to_owned());
+    if let Some(inspect) = inspect {
+        lines.push(format!("- Configured inventory map could not be loaded; only static checks ran and source/field grounding was skipped. To see why, run {inspect}."));
     }
     lines.extend(issues);
     Some(fit(heading, lines, (200, 8_000)))
@@ -608,8 +622,11 @@ mod guard_tests {
     #[test]
     fn note_returns_fixed_failure_notice_on_outcome_error() {
         let failed = Analysis::failed(None, Diagnostic::error("INTERNAL", "secret details"));
-        assert_eq!(note(&failed, false).as_deref(), Some(GUARD_FAILURE_NOTICE));
-        assert_eq!(note(&failed, true).as_deref(), Some(GUARD_FAILURE_NOTICE));
+        assert_eq!(note(&failed, None).as_deref(), Some(GUARD_FAILURE_NOTICE));
+        assert_eq!(
+            note(&failed, Some("`cqlmatic status`")).as_deref(),
+            Some(GUARD_FAILURE_NOTICE)
+        );
     }
 
     #[test]
@@ -645,12 +662,31 @@ fn capture(
     match call(hook, Some(payload), &args.server, args.client) {
         Some(call) if search_arguments(&call).is_some() => record(state, call),
         _ => {
-            if search_on_other_server(hook, args.client) {
+            if search_on_other_server(hook, args.client) && !has_own_hook(args, hook) {
                 count_failure(state, "hook-server-not-matched");
             }
             Ok(())
         }
     }
+}
+
+/// Whether the hook note names a server whose own hook sees this search too.
+fn has_own_hook(args: &CaptureArgs, hook: &Value) -> bool {
+    let note = inventory_cli::state_location(args.state.clone())
+        .ok()
+        .and_then(|state| Some(captures_directory(&state)?.join("hooks.json")))
+        .and_then(|note| storage::read_bytes(&note, MAX_HOOK_NOTE_BYTES).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let others = note["others"].as_array().into_iter().flatten();
+    others.chain([&note]).any(|noted| {
+        install::same_client(noted, args.client)
+            && install::same_profile(noted, args.client)
+            && noted["server"].as_str().is_some_and(|server| {
+                let call = call(hook, None, server, args.client);
+                call.as_ref().and_then(search_arguments).is_some()
+            })
+    })
 }
 
 /// Records a finished tool call when it is a search of the confirmed inventory's target.
@@ -831,9 +867,17 @@ fn observe(
         }
         return "not-creditable";
     }
-    let retrieved_at = discovery::timestamp();
-    // A call without `end` searched up to the moment it ran.
-    let end = search.end.unwrap_or_else(|| retrieved_at.clone());
+    let retrieved_at = search.answered_at;
+    // A call without `end`, or with one that is still ahead, searched up to the moment it ran.
+    // An `end` that no search accepts is left for the check below to refuse.
+    let is_ahead = |end: &String| {
+        let time = |text: &str| environment::parse_time(text).ok();
+        environment::normalize_request_time(end).is_ok() && time(end) > time(&retrieved_at)
+    };
+    let end = search
+        .end
+        .filter(|end| !is_ahead(end))
+        .unwrap_or_else(|| retrieved_at.clone());
     // Judge the search before anything is written; most that fail here are aggregates.
     let Ok(observation) = QueryObservation::from_result(
         search.query.as_bytes(),
@@ -1162,6 +1206,8 @@ pub(crate) struct Call {
     /// The result as the client handed it over; absent when the call failed.
     pub(crate) response: Option<Box<RawValue>>,
     saved: Option<Saved>,
+    /// When the answer arrived here; recording it can wait for another search.
+    answered_at: String,
 }
 
 impl Call {
@@ -1182,6 +1228,7 @@ impl Call {
             arguments,
             response: result,
             saved: None,
+            answered_at: discovery::timestamp(),
         }
     }
 }
@@ -1239,6 +1286,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             .and_then(|text| serde_json::from_str::<Box<RawValue>>(&text).ok());
         Some(nested.unwrap_or(value))
     };
+    let answered_at = discovery::timestamp();
     // The tool's own name, when `name` places it on this server.
     let on_server = |name: &str, before: &str, after: &str| {
         name.strip_prefix(before)?
@@ -1266,6 +1314,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                         .join("tool-results"),
                     name: "",
                 }),
+            answered_at,
         },
         Client::Cline => {
             // The command-line client sends `tool_result`; the editor extension `postToolUse`.
@@ -1295,6 +1344,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     parsed_response(&output)
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::CopilotApp | Client::CopilotCli | Client::CopilotVscode => Call {
@@ -1310,6 +1360,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                 directory: std::env::temp_dir(),
                 name: "-copilot-tool-output-",
             }),
+            answered_at,
         },
         Client::Cursor => Call {
             tool: text("tool_name")
@@ -1318,6 +1369,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             arguments: parsed(&hook["tool_input"]),
             response: parsed_response(&["result_json"]),
             saved: None,
+            answered_at,
         },
         Client::GeminiCli => {
             let context = &hook["mcp_context"];
@@ -1334,6 +1386,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     None
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::Kiro => {
@@ -1349,6 +1402,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     response(&["tool_response", "result", "0"])
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::QwenCode => Call {
@@ -1357,11 +1411,24 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             response: if text("hook_event_name") == Some("PostToolUseFailure") {
                 None
             } else {
-                response(&["tool_response", "returnDisplay"])
+                response(&["tool_response", "returnDisplay"]).map(without_saved_note)
             },
             saved: None,
+            answered_at,
         },
     })
+}
+
+/// Qwen Code hands over a long result in full and adds where it also saved it. A line break
+/// inside a JSON result is escaped, so the note cannot be part of one.
+fn without_saved_note(display: Box<RawValue>) -> Box<RawValue> {
+    let result = serde_json::from_str::<String>(display.get())
+        .ok()
+        .and_then(|text| {
+            let (result, _) = text.rsplit_once("\nOutput too long and was saved to:\n")?;
+            serde_json::value::to_raw_value(result).ok()
+        });
+    result.unwrap_or(display)
 }
 
 fn search_arguments(call: &Call) -> Option<&Value> {
@@ -1384,6 +1451,7 @@ fn search(call: Call) -> Option<Search> {
         start: text("start")?,
         end: text("end"),
         body: body(&call),
+        answered_at: call.answered_at.clone(),
         // A gateway call that passes anything else is not the search a probe asked for.
         arguments: (call.tool == SEARCH_TOOL
             || call
@@ -1471,6 +1539,7 @@ mod tests {
             end: Some("2026-01-01T01:00:00Z".into()),
             body: Some(br#"{"result":[{"user":"ann"}]}"#.to_vec()),
             arguments: None,
+            answered_at: discovery::timestamp(),
         };
         assert_eq!(
             observe(&path, &directory, &state, &environment, search),
