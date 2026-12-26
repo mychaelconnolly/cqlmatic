@@ -388,6 +388,9 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ("INVENTORY_EVIDENCE", "No dispatched refresh lifetime exists.") => {
             "There is no recorded dispatch for the lifetime settlement. Check the attempt before submitting its actual outcome."
         }
+        ("INVENTORY_EVIDENCE", message) if message.starts_with(inventory::CONFIRM_SOURCE) => {
+            inventory::CONFIRM_SOURCE
+        }
         (
             "INVENTORY_EVIDENCE",
             "Discovery requires at least one expected source in the confirmed target; follow next_actions in status first.",

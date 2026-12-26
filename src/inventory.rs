@@ -58,6 +58,9 @@ pub const REFRESH_SECONDS: u64 = 300;
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
 pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
 
+/// How a source outside the target gets into it. `confirm-target` replaces the whole selection.
+pub const CONFIRM_SOURCE: &str = "This source is not in the confirmed target. Submit confirm-target with environment, scope, context and expected_sources that holds the selectors of this source and of every source to keep. Then submit prepare-discovery.";
+
 pub fn source_selection_count(count: usize) -> String {
     if count == 1 {
         format!("{SOURCE_SELECTION_PREFIX}There is 1 valid inventory source ID.")
@@ -6395,6 +6398,28 @@ impl InventoryState {
         Ok(())
     }
 
+    /// The refusal of a selection that names a source outside the confirmed target.
+    fn unselected_source_error(&self, ids: &[String]) -> Diagnostic {
+        let known: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|source| !source.expected && ids.contains(&source.id))
+            .collect();
+        let mut listed = known.iter().map(|source| source.id.as_str());
+        match listed.next() {
+            Some(first) => {
+                let more = listed.count();
+                let others = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                fail(&format!("{CONFIRM_SOURCE} Source: {first}{others}."))
+            }
+            None => self.source_selection_error(true),
+        }
+    }
+
     fn source_selection_error(&self, expected_only: bool) -> Diagnostic {
         let expected = self.sources.iter().filter(|source| source.expected);
         let other = self
@@ -6780,7 +6805,7 @@ impl InventoryState {
             .iter()
             .any(|id| !self.sources.iter().any(|s| s.expected && &s.id == id))
         {
-            return Err(self.source_selection_error(true));
+            return Err(self.unselected_source_error(ids));
         }
         if sources.is_empty() {
             return Err(fail(
@@ -8604,6 +8629,8 @@ fn assess_source(
     next_actions.extend(quiet_step.map(str::to_owned));
     if measurement_excused {
         // The user recorded why this measurement is missing.
+    } else if !source.expected && !measured && quiet_step.is_none() {
+        next_actions.push(CONFIRM_SOURCE.into());
     } else if let Some(residual) = &field_coverage.residual_action {
         next_actions.push(residual.clone());
     } else if !measured && quiet_step.is_none() {
