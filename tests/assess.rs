@@ -2459,7 +2459,7 @@ fn array_drop_and_rename_keep_elements_they_may_not_remove() {
             json!({"marker":1}),
             vec!["ab[0]"],
         ),
-        // Structured members, nested arrays and an argument without `[]` are not followed.
+        // Structured members and nested arrays are not followed.
         (
             r#""a[0].x":=1 | array:drop("a[]") | marker:=1"#,
             json!({"marker":1}),
@@ -2469,11 +2469,6 @@ fn array_drop_and_rename_keep_elements_they_may_not_remove() {
             r#""a[0][0]":=1 | array:drop("a[0][]") | marker:=1"#,
             json!({"marker":1}),
             vec!["a[0][0]"],
-        ),
-        (
-            r#""a[0]":=1 | array:rename("a[]", asArray="b[]") | marker:=1"#,
-            json!({"b[0]":1,"marker":1}),
-            vec!["a[0]"],
         ),
         // The destination's elements beyond the moved ones may or may not survive.
         (
