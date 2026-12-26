@@ -566,6 +566,8 @@ fn status_only_exposes_retained_restrictions_in_full_summary_and_text() {
         ("sourcetype", "example", true),
         ("sourcetype", RESTRICTED, false),
         ("event_family", RESTRICTED, false),
+        ("sourcetype", "odd\u{a0}type", false),
+        ("event_family", "odd\u{a0}family", false),
     ] {
         let inventory = Inventory::new();
         inventory.confirm(vec![scope("alpha")]);
@@ -591,7 +593,8 @@ fn status_only_exposes_retained_restrictions_in_full_summary_and_text() {
         assert!(text.status.success(), "{text:?}");
         if !key.is_empty() {
             let text = String::from_utf8(text.stdout).unwrap();
-            assert!(text.contains(&format!("{key}={value:?}")), "{text}");
+            let shown = value.replace('\u{a0}', r"\u00A0");
+            assert!(text.contains(&format!("{key}=\"{shown}\"")), "{text}");
             let expected = if compatible {
                 "discovery-compatible"
             } else {
