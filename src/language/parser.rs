@@ -1114,6 +1114,15 @@ impl Parser<'_> {
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
         let pattern = self.pattern(allow_regex)?;
+        if self.rest().starts_with(']')
+            && let Pattern::Regex { pattern, .. } = &pattern
+            && pattern.rfind('[') > pattern.rfind(']')
+        {
+            return self.fail(
+                r"Escape a slash inside the regex character class as \/.",
+                true,
+            );
+        }
         if quoted
             || (regex
                 && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
