@@ -805,6 +805,32 @@ fn a_refused_start_with_an_http_status_keeps_the_text_of_earlier_releases() {
     }
 }
 
+/// Two status numbers contradict each other, however the text spells them.
+#[test]
+fn a_refused_start_needs_one_status_number() {
+    for (text, ending) in [
+        ("Request failed with status code 403", Some("not-started")),
+        ("403 Forbidden (status 403)", Some("not-started")),
+        (
+            "Access denied. Trace ID: 0a1b500c-1234-4567-89ab-500a12345678",
+            Some("not-started"),
+        ),
+        ("Request failed with status code 500", None),
+        ("HTTP 500 Internal Server Error", None),
+        ("HTTP/1.1 500", None),
+        ("Request failed (status 500)", None),
+        ("403 Forbidden, then status=503.", None),
+    ] {
+        let text = format!("Failed to start NGSIEM search: {text}");
+        let body = json!({"result":{"error":text,"details":{"body":{},"status_code":403}}});
+        assert_eq!(
+            mcp::hosted_attempt_ending(body.to_string().as_bytes()),
+            ending,
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn hosted_ending_near_misses_remain_unrecognized() {
     let timeout: Value =

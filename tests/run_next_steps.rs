@@ -336,8 +336,16 @@ fn a_refused_start_with_a_definite_status_leaves_the_run_free() {
 }
 
 #[test]
-fn an_error_that_does_not_prove_a_refused_start_is_settled_by_the_same_search() {
+fn an_unclear_error_is_settled_before_the_search_runs_again() {
     for error in [
+        tool_error(
+            "Failed to start NGSIEM search: HTTP 500 Internal Server Error",
+            403,
+        ),
+        tool_error(
+            "Failed to start NGSIEM search: Request failed (status 500)",
+            403,
+        ),
         tool_error("Failed to start NGSIEM search: Request failed", 500),
         tool_error("Failed to start NGSIEM search: Request failed", 408),
         tool_error("Failed to start NGSIEM search: Request failed", 409),
@@ -355,22 +363,197 @@ fn an_error_that_does_not_prove_a_refused_start_is_settled_by_the_same_search() 
         assert_eq!(stuck["state"], "cleanup-pending", "{error}: {stuck}");
         assert_eq!(stuck["outstanding_probe_id"], first["outstanding_probe_id"]);
         let step = next(&stuck);
-        for word in ["correct its cause", "exact reserved search once more"] {
-            assert!(step.contains(word), "{word}: {step}");
-        }
+        assert!(!step.contains("once more"), "{step}");
+        assert_names(step, "settle-cancelled-discovery", &REPORT);
+        assert_names(step, "resume-discovery", &["not-started", "counts it"]);
         assert_same_step_everywhere(&dir, step);
-        // The reply holds that search, so nothing has to be remembered from before.
+        // The reply still says which search it is.
         let poll = dir.poll();
         assert_eq!(poll["outstanding_probe"], first["probe"]);
         assert!(poll.get("probe").is_none(), "{poll}");
         assert_eq!(poll["dispatched"], false);
         assert_eq!(poll["cost"]["searches"]["used"], 1);
 
-        let settled = dir.answer(&poll, &json!({"result":[{"events":10}]}));
-        assert_eq!(settled["settled"], true, "{settled}");
+        let settled = dir.call(settle(
+            &poll,
+            &dir.file("report.json", &never_started(&poll)),
+        ));
+        assert_names(
+            next(&settled["action"]),
+            "resume-discovery",
+            &["run_index=0"],
+        );
         dir.call(json!({"kind":"resume-discovery","run_index":0}));
-        assert_eq!(dir.finish(dir.poll())["state"], "complete");
+        let again = dir.poll();
+        assert_eq!(again["probe"], first["probe"]);
+        assert_eq!(again["cost"]["searches"]["used"], 2);
+        assert_eq!(dir.finish(again)["state"], "complete");
     }
+}
+
+/// What a report on a search without an answer needs beside its outcome.
+const REPORT: [&str; 6] = [
+    "run_index=0",
+    "probe_id",
+    "evidence_file",
+    "cancellation_report",
+    "recorded_at",
+    "evidence",
+];
+/// The report that the search of `reply` never started.
+fn never_started(reply: &Value) -> Value {
+    with(
+        &reply["cancellation_report"],
+        json!({"outcome":"not-started","recorded_at":cqlmatic::discovery::timestamp(),
+            "evidence":"The sign-in had expired before the call"}),
+    )
+}
+
+/// It is the answer to another call, and the first search may still run.
+#[test]
+fn a_refused_start_after_an_unclear_error_leaves_the_search_unsettled() {
+    let dir = Temp::new();
+    let stuck = stuck_run(&dir);
+    let refused = tool_error("Failed to start NGSIEM search: Request failed", 403);
+    let still = dir.answer(&stuck, &refused);
+    assert_eq!(still["state"], "cleanup-pending", "{still}");
+    assert_eq!(still["outstanding_probe_id"], stuck["outstanding_probe_id"]);
+    assert_eq!(next(&still), next(&stuck));
+    // The original result can still arrive.
+    let settled = dir.answer(&still, &json!({"result":[{"events":10}]}));
+    assert_eq!(settled["settled"], true, "{settled}");
+    assert_eq!(settled["cost"]["searches"]["used"], 1);
+    dir.call(json!({"kind":"resume-discovery","run_index":0}));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+/// Moves a saved run an hour back, so that its time limit has passed.
+fn let_the_time_run_out(state: &std::path::Path) {
+    let mut saved: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    let earlier = |at: &mut Value| {
+        if let Some(text) = at.as_str() {
+            let moved = cqlmatic::environment::parse_time(text).unwrap() - time::Duration::HOUR;
+            let format = &time::format_description::well_known::Rfc3339;
+            *at = json!(moved.format(format).unwrap());
+        }
+    };
+    earlier(&mut saved["created_at"]);
+    for period in saved["session"]["periods"].as_array_mut().unwrap() {
+        period
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(earlier);
+    }
+    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
+        earlier(&mut attempt["dispatched_at"]);
+    }
+    let session = &saved["session"];
+    let mut binding = serde_json::to_vec(&(
+        &saved["request_sha256"],
+        &saved["created_at"],
+        &saved["pack"],
+        &saved["receipt"],
+        &session["transport"],
+        &session["predecessor_sha256"],
+    ))
+    .unwrap();
+    if session["sparse_fieldset_fallback"] == true {
+        binding.extend(b"\0sparse-fieldset-fallback-v1");
+    }
+    if let Some(owner) = session.get("inventory_owner") {
+        binding.extend(b"\0inventory-owner-v1\0");
+        binding.extend(serde_json::to_vec(owner).unwrap());
+    }
+    binding.extend(b"\0bounded-discovery-v7");
+    saved["session"]["binding_sha256"] = json!(cqlmatic::sha256_hex(&binding));
+    fs::write(state, saved.to_string()).unwrap();
+}
+
+#[test]
+fn a_reserved_search_is_not_offered_after_the_time_limit() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    let prepared = dir.call(prepare(DAY, 10));
+    dir.poll();
+    let run = prepared["status"]["discovery_runs"][0]["state_path"].clone();
+    let_the_time_run_out(std::path::Path::new(run.as_str().unwrap()));
+    let late = dir.poll();
+    let step = next(&late);
+    assert!(step.contains("do not run it"), "{step}");
+    assert_names(step, "settle-cancelled-discovery", &REPORT);
+    assert!(step.contains("not-started"), "{step}");
+    let settled = dir.call(settle(
+        &late,
+        &dir.file("report.json", &never_started(&late)),
+    ));
+    let step = next(&settled["action"]);
+    assert_eq!(step, next(&dir.poll()));
+    assert!(step.contains("enough time"), "{step}");
+    dir.call(prepare(DAY, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+#[test]
+fn a_settled_search_names_a_step_that_the_run_can_take() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(DAY, 1));
+    let stuck = dir.answer(&dir.poll(), &tool_error("Bad gateway", 502));
+    let settled = dir.brief(settle(
+        &stuck,
+        &dir.file("report.json", &never_started(&stuck)),
+    ));
+    let step = next(&settled["action"]);
+    assert_eq!(step, next(&dir.poll()));
+    assert!(step.contains("larger max_queries"), "{step}");
+    assert!(!step.contains("resume-discovery"), "{step}");
+    dir.call(prepare(DAY, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+/// Reads the paused run `index` where `resume-discovery` refuses it, and follows the step.
+fn step_of_a_run_that_cannot_resume(dir: &Temp, index: usize) -> String {
+    let look = json!({"kind":"discovery-step","run_index":index,"answers":[]});
+    for brief in [false, true] {
+        let step = next(&dir.reply(look.clone(), brief)["action"]).to_owned();
+        assert_names(&step, "next-probe", &[&format!("run_index={index}")]);
+        assert!(!step.contains("resume-discovery"), "{step}");
+    }
+    let polled = dir.call(json!({"kind":"next-probe","run_index":index}));
+    next(&polled["action"]).to_owned()
+}
+
+#[test]
+fn an_earlier_run_is_not_resumed_where_that_is_refused() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(DAY, 10));
+    dir.answer(&dir.poll(), &hosted("rejected"));
+    dir.call(prepare(HOUR, 10));
+    let other = dir.poll();
+    let step = step_of_a_run_that_cannot_resume(&dir, 0);
+    assert!(step.contains("run_index=1"), "{step}");
+    assert_eq!(dir.finish(other)["state"], "complete");
+    let step = step_of_a_run_that_cannot_resume(&dir, 0);
+    assert!(step.contains("Prepare discovery again"), "{step}");
+    dir.call(prepare(DAY, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+#[test]
+fn a_run_is_not_resumed_while_an_earlier_one_searches() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    for end in [DAY, HOUR] {
+        dir.call(prepare(end, 10));
+        dir.answer(&dir.poll(), &hosted("rejected"));
+    }
+    dir.call(json!({"kind":"resume-discovery","run_index":0}));
+    let earlier = dir.call(json!({"kind":"next-probe","run_index":0}))["action"].clone();
+    let step = step_of_a_run_that_cannot_resume(&dir, 1);
+    assert!(step.contains("run_index=0"), "{step}");
+    assert_eq!(dir.finish(earlier)["state"], "complete");
 }
 
 /// A run whose search tool answered with an error that proves nothing about the search.
@@ -603,6 +786,22 @@ fn a_finished_refresh_names_its_import() {
         String::from_utf8(output.stdout).unwrap()
     };
     assert_names(&look("--brief"), "import-refresh", &fields);
+    // A later refresh does not hide it, whether it is prepared or ended without a result.
+    let later = prepare_refresh(&dir);
+    let named = |when: &str| {
+        for flag in ["--brief", "--summary"] {
+            let status = look(flag);
+            assert_names(&status, "import-refresh", &fields);
+            assert!(
+                status.contains(&format!("attempt_id: {}.", id.as_str().unwrap())),
+                "{when}: {status}"
+            );
+        }
+    };
+    named("prepared");
+    let ended = end_refresh_without_result(&dir, &later);
+    assert!(ended.get("next_action").is_none(), "{ended}");
+    named("ended");
     let imported = dir.call(
         json!({"kind":"import-refresh","attempt_id":id,"result_file":result,
         "retrieved_at":cqlmatic::discovery::timestamp()}),
@@ -616,16 +815,26 @@ fn a_refresh_without_a_result_names_no_import() {
     let dir = Temp::new();
     dir.quick("sources-only", &["synthetic"]);
     let id = prepare_refresh(&dir);
+    let settled = end_refresh_without_result(&dir, &id);
+    assert!(settled.get("next_action").is_none(), "{settled}");
+}
+/// Settles the latest refresh as one that was never sent.
+fn end_refresh_without_result(dir: &Temp, id: &Value) -> Value {
     let stored: Value = serde_json::from_slice(&fs::read(dir.state()).unwrap()).unwrap();
+    let attempt = stored["refresh_attempts"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
     let report = dir.file(
-        "settlement.json",
+        "ended.json",
         &json!({"schema_version":1,"attempt_id":id,"environment":environment(),
-            "session_id":"synthetic-session","arguments":stored["refresh_attempts"][0]["arguments"],
+            "session_id":"synthetic-session","arguments":attempt["arguments"],
             "termination":"not-started","recorded_at":cqlmatic::discovery::timestamp(),
             "evidence":"It was never sent"}),
     );
-    let settled = dir.call(json!({"kind":"settle-refresh","attempt_id":id,"evidence_file":report}));
-    assert!(settled["action"].get("next_action").is_none(), "{settled}");
+    dir.call(json!({"kind":"settle-refresh","attempt_id":id,"evidence_file":report}))["action"]
+        .clone()
 }
 
 #[test]
@@ -680,23 +889,26 @@ impl Standalone {
             .args(arguments)
             .output()
             .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(
-            matches!(output.status.code(), Some(0 | 3)),
+            matches!(output.status.code(), Some(0 | 3))
+                || output.status.code() == Some(2) && reply["status"] == "failed",
             "{arguments:?}: {output:?}"
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        reply
     }
     fn start(sources: usize) -> (Self, Value) {
-        let dir = Temp::new();
         let sources: Vec<_> = (0..sources)
             .map(|index| json!({"type":format!("synthetic-{index:02}")}))
             .collect();
-        let request = dir.file(
-            "discover.json",
-            &json!({"schema_version":1,"environment":environment(),
-                "start":"2026-01-01T00:00:00Z","end":HOUR,"sources":sources,
-                "depth":"sources-only","max_queries":40,"max_seconds":300}),
-        );
+        Self::start_with(json!({"sources":sources}))
+    }
+    fn start_with(changes: Value) -> (Self, Value) {
+        let dir = Temp::new();
+        let request = json!({"schema_version":1,"environment":environment(),
+            "start":"2026-01-01T00:00:00Z","end":HOUR,"sources":[{"type":"synthetic"}],
+            "depth":"sources-only","max_queries":40,"max_seconds":300});
+        let request = dir.file("discover.json", &with(&request, changes));
         let (pack, receipt) = (dir.0.join("pack.json"), dir.0.join("receipt.json"));
         let relay = Self(dir);
         let reply = relay.run(&[
@@ -714,6 +926,100 @@ impl Standalone {
         let id = probe["probe_id"].as_str().unwrap();
         self.run(&["--answer", &format!("{id}={}", file.to_str().unwrap())])
     }
+    /// Reserves the first ready search of `reply` and returns it.
+    fn reserve(&self, reply: &Value) -> Value {
+        let probe = reply["probes"][0].clone();
+        self.run(&["--dispatch", probe["probe_id"].as_str().unwrap()]);
+        probe
+    }
+    /// Reports that the reserved search of `reply` never started.
+    fn settle(&self, reply: &Value) -> Value {
+        let file = self.0.file("report.json", &never_started(reply));
+        let id = reply["outstanding_probe"]["probe_id"].as_str().unwrap();
+        self.run(&[
+            "--settle-cancelled",
+            &format!("{id}={}", file.to_str().unwrap()),
+        ])
+    }
+}
+/// How a standalone run is replaced by a new one.
+const NEW_RUN: [&str; 2] = ["--state", "--receipt"];
+
+#[test]
+fn a_standalone_search_that_never_started_is_settled_and_counted() {
+    for (max_queries, left) in [(4, true), (1, false)] {
+        let (relay, first) = Standalone::start_with(json!({"max_queries":max_queries}));
+        let probe = relay.reserve(&first);
+        let stuck = relay.answer(&probe, &tool_error("Your sign-in has expired.", 401));
+        assert_eq!(stuck["status"], "cleanup-pending", "{stuck}");
+        let step = next(&stuck);
+        assert!(!step.contains("once more"), "{step}");
+        assert_names(step, "--settle-cancelled", &["not-started", "--resume"]);
+        assert_names(step, "PROBE_ID=FILE", &REPORT[3..]);
+        // The answer to a second call does not end the first one.
+        let refused = tool_error("Failed to start NGSIEM search: Request failed", 403);
+        let still = relay.answer(&probe, &refused);
+        assert_eq!(still["status"], "cleanup-pending", "{still}");
+        let settled = relay.settle(&still);
+        if !left {
+            assert_names(next(&settled), "max_queries", &NEW_RUN);
+            assert!(!next(&settled).contains("--resume"), "{settled}");
+            continue;
+        }
+        assert!(next(&settled).contains("--resume"), "{settled}");
+        let again = relay.reserve(&relay.run(&["--resume"]));
+        assert_eq!(again, probe);
+        let done = relay.answer(&again, &json!({"result":[{"events":10}]}));
+        assert_eq!(done["status"], "complete", "{done}");
+        assert_eq!(done["cost"]["searches"]["used"], 2);
+    }
+}
+
+#[test]
+fn a_standalone_reserved_search_is_not_offered_after_the_time_limit() {
+    let (relay, first) = Standalone::start(1);
+    relay.reserve(&first);
+    let_the_time_run_out(&relay.0.0.join("relay.json"));
+    let late = relay.run(&[]);
+    let step = next(&late);
+    assert!(step.contains("do not run"), "{step}");
+    assert_names(step, "--settle-cancelled", &["not-started", "--answer"]);
+    assert_names(step, "PROBE_ID=FILE", &REPORT[3..]);
+    assert_names(step, "new run", &NEW_RUN);
+    let settled = relay.settle(&late);
+    assert_names(next(&settled), "max_seconds", &NEW_RUN);
+    assert!(!next(&settled).contains("--resume"), "{settled}");
+}
+
+#[test]
+fn a_standalone_timeout_over_the_last_minutes_names_their_length() {
+    let (relay, mut reply) =
+        Standalone::start_with(json!({"end":DAY,"depth":"full","max_queries":60}));
+    loop {
+        let probe = relay.reserve(&reply);
+        let arguments = &probe["mcp"]["arguments"];
+        if arguments["start"] == "2026-01-01T23:45:00Z" {
+            reply = relay.answer(&probe, &hosted("timeout"));
+            break;
+        }
+        let query = arguments["query_string"].as_str().unwrap();
+        reply = relay.answer(&probe, &json!({"result":rows(query)}));
+    }
+    let step = next(&reply);
+    assert_names(step, "last 15 minutes", &NEW_RUN);
+    assert!(step.contains("--resume"), "{step}");
+}
+
+#[test]
+fn a_standalone_run_with_only_quiet_sources_names_another_window() {
+    let (relay, mut reply) = Standalone::start(2);
+    for _ in 0..2 {
+        let probe = relay.reserve(&reply);
+        reply = relay.answer(&probe, &json!({"result":[{"events":0}]}));
+    }
+    assert_eq!(reply["status"], "failed", "{reply}");
+    assert_names(next(&reply), "window with events", &NEW_RUN);
+    assert_eq!(next(&relay.run(&[])), next(&reply));
 }
 
 #[test]
@@ -737,7 +1043,6 @@ fn a_standalone_relay_shows_its_reserved_search_until_it_is_settled() {
     // An error that proves nothing keeps the same search on show.
     let stuck = relay.answer(&probe, &tool_error("Bad gateway", 502));
     assert_eq!(stuck["outstanding_probe"], probe, "{stuck}");
-    assert!(next(&stuck).contains("once more"), "{stuck}");
 
     let paused = relay.answer(&probe, &json!({"result":[{"events":10}]}));
     assert!(paused.get("outstanding_probe").is_none(), "{paused}");
@@ -758,20 +1063,31 @@ fn a_standalone_relay_shows_its_reserved_search_until_it_is_settled() {
 fn a_run_of_an_inventory_points_back_to_it() {
     let dir = Temp::new();
     dir.quick("sources-only", &["synthetic"]);
-    let prepared = dir.call(prepare(HOUR, 10));
-    let run = prepared["status"]["discovery_runs"][0]["state_path"].clone();
+    dir.call(prepare(HOUR, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    let prepared = dir.call(prepare(DAY, 10));
+    let run = prepared["status"]["discovery_runs"][1]["state_path"].clone();
     let output = cli_support::command_in(&dir.0)
         .args(["env", "discover", "--mcp", "--state", run.as_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let inventory = fs::canonicalize(dir.state()).unwrap();
+    let inventory = inventory.to_str().unwrap();
     assert_names(
         next(&reply),
-        "next-probe",
-        &["env inventory", "--state FILE"],
+        "env inventory --json --state FILE --next-probe --run-index 1",
+        &[inventory],
     );
     assert!(!next(&reply).contains("--dispatch"), "{reply}");
+    let output = cli_support::command_in(&dir.0)
+        .args(["env", "inventory", "--json", "--state", inventory])
+        .args(["--next-probe", "--run-index", "1"])
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(dir.finish(reply["action"].clone())["state"], "complete");
 }
 
 #[test]
@@ -863,6 +1179,30 @@ fn a_pending_value_sample_names_the_field_and_how_to_get_it() {
 }
 
 #[test]
+fn values_are_not_asked_for_in_a_mode_that_measures_none() {
+    let dir = Temp::new();
+    dir.confirm(&["synthetic"]);
+    full_map(&dir, HOUR, &["user"], |_| json!([{"total":0}]));
+    assert_eq!(full_map(&dir, DAY, &[], rows)["state"], "complete");
+    dir.call(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
+    let status = dir.status();
+    for text in [
+        status["sources"][0]["next_actions"].to_string(),
+        status["next_actions"].to_string(),
+    ] {
+        assert!(!text.contains("value_fields"), "{text}");
+    }
+    assert_names(
+        &status["next_actions"].to_string(),
+        "prepare-discovery",
+        &["next-probe"],
+    );
+    let done = answer_all(&dir, prepare(DAY, 10), rows);
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(dir.status()["sources"][0]["measurements"], "done");
+}
+
+#[test]
 fn a_field_without_run_proof_names_the_way_that_needs_no_key() {
     let wide = |query: &str| {
         if query.contains("| fieldset()") {
@@ -945,17 +1285,23 @@ fn brief_refusals_keep_the_reason_of_an_action_that_takes_no_answer() {
 }
 
 #[test]
-fn an_answer_that_is_already_saved_is_not_called_refused() {
+fn a_second_answer_to_the_same_search_is_called_ignored() {
     let dir = Temp::new();
     dir.quick("sources-only", &["synthetic-a", "synthetic-b"]);
     dir.call(prepare(HOUR, 10));
     let first = dir.poll();
     let second = dir.answer(&first, &json!({"result":[{"events":10}]}));
     // The reply above is lost, so the same command is sent again.
+    let missing = dir.call(json!({"kind":"next-probe","run_index":0,"answer":{
+        "probe_id":first["outstanding_probe_id"],"result_file":dir.0.join("missing.json")}}));
+    let other = dir.answer(&first, &json!({"result":[{"events":0}]}));
     let repeated = dir.answer(&first, &json!({"result":[{"events":10}]}));
-    let step = next(&repeated);
-    assert!(step.contains("already saved"), "{step}");
-    assert!(!step.contains("not accepted"), "{step}");
+    for reply in [&missing["action"], &other, &repeated] {
+        let step = next(reply);
+        let words = "This probe already has an answer; the submitted file was ignored.";
+        assert!(step.starts_with(words), "{step}");
+        assert!(!step.contains("not accepted"), "{step}");
+    }
     assert_eq!(repeated["state"], "probe", "{repeated}");
     assert_eq!(repeated["probe"], second["probe"]);
     assert_eq!(repeated["dispatched"], false);
