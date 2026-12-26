@@ -354,15 +354,18 @@ fn filters_and_computations_preserve_nested_query_effect_boundaries() {
     ready(check(
         r#"text:editDistance(target=user,reference="x",maxDistance=5,ignoreCase="true")"#,
     ));
-    ready(check(
+    for query in [
         r#"selfJoinFilter(user,where=[{text:contains(user,substring="a")}])"#,
-    ));
+        "selfJoinFilter(user,where=[{time:hour(@timestamp) | _hour>20}])",
+    ] {
+        ready(check(query));
+    }
     let request = serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"filters":[{"op":"call","function":"text:startsWith","negate":true,"args":[arg(None,field("user")),arg(Some("substring"),literal(json!("admin")))]}]}}})).unwrap();
     let generated = app::generate(request, None);
     assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
     ready(check(generated.query.as_deref().unwrap()));
     for query in [
-        "selfJoinFilter(user,where=[{time:hour(@timestamp)}])",
+        "selfJoinFilter(user,where=[{count(text:length(user))}])",
         r#"groupBy(user,function=text:length(user))"#,
     ] {
         assert_ne!(check(query).outcome, Outcome::Ready, "{query}");

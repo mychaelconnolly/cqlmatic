@@ -8,7 +8,7 @@ use crate::{
     language::{self, ast::*},
 };
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1054,6 +1054,7 @@ struct Requirement {
     relaxed_event: bool,
     unavailable: bool,
     removed: bool,
+    clause_only: bool,
     unexported_by: Option<Exporter>,
 }
 impl Requirement {
@@ -1201,6 +1202,10 @@ struct Flow {
     unverified_fields: BTreeSet<String>,
     unknown_enrichment: bool,
     unknown_prefixes: BTreeSet<String>,
+    // Set by a where clause of selfJoinFilter(), which passes the events on without them.
+    clause_only: BTreeSet<String>,
+    // What the query read from these events itself, in all pipelines that go on with them.
+    event_reads: Rc<RefCell<BTreeSet<String>>>,
     export: Option<Export>,
 }
 #[derive(Clone)]
@@ -1580,6 +1585,7 @@ fn project(state: &mut Flow, fields: BTreeSet<String>) {
     state.arrays.clear();
     state.conditional_arrays.clear();
     state.definite.retain(|field| fields.contains(field));
+    state.clause_only.clear();
     state.available = Some(fields);
     state.export = None;
     state.split_unknown.clear();
@@ -1879,12 +1885,26 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             relaxed_event: state.relaxed_event,
             unavailable,
             removed: false,
+            clause_only: false,
             unexported_by: unavailable.then(|| state.unexported_by(&mapped)).flatten(),
         });
         return;
     }
     let array = field.ends_with("[]");
     let unavailable = state.absent(field);
+    let removed = state.stays_removed(field);
+    let derived = state.produces(field)
+        || array && state.array_produces(field)
+        || element_written(&state.derived, field);
+    let conditional = state.conditional(field)
+        || array && state.array_conditional(field)
+        || element_written(&state.conditional, field);
+    let incoming = !derived && !conditional && !removed && !state.unverified(field);
+    let mut event_reads = state.event_reads.borrow_mut();
+    let clause_only = incoming && state.clause_only.contains(field) && !event_reads.contains(field);
+    if incoming {
+        event_reads.insert(field.into());
+    }
     out.requirements.push(Requirement {
         stage_range: out.stage_range,
         target: state.field_target.clone(),
@@ -1897,12 +1917,8 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         in_selector: state.in_selector.clone(),
         field: field.into(),
         case_literals,
-        derived: state.produces(field)
-            || array && state.array_produces(field)
-            || element_written(&state.derived, field),
-        conditional: state.conditional(field)
-            || array && state.array_conditional(field)
-            || element_written(&state.conditional, field),
+        derived,
+        conditional,
         origin: state.origin,
         uncertain_source: state.uncertain_source || state.unverified(field),
         unverified_output: state.unverified(field),
@@ -1910,7 +1926,8 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         relaxed_event: state.relaxed_event,
         unavailable,
         unexported_by: unavailable.then(|| state.unexported_by(field)).flatten(),
-        removed: state.stays_removed(field),
+        removed,
+        clause_only,
     });
 }
 fn element_written(fields: &BTreeSet<String>, array: &str) -> bool {
@@ -1939,6 +1956,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         relaxed_event: state.relaxed_event,
         unavailable,
         removed: false,
+        clause_only: false,
         unexported_by: unavailable.then(|| state.unexported_by(&field)).flatten(),
         field,
     });
@@ -1966,6 +1984,7 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
         relaxed_event: state.relaxed_event,
         unavailable: false,
         removed: false,
+        clause_only: false,
         unexported_by: None,
     });
 }
@@ -2419,7 +2438,20 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             scan_subquery(pipeline, independent(state), out);
         }
     }
+    let after_clauses = matches!(function, "selfJoin" | "selfJoinFilter")
+        .then(|| resolved.arguments.get("where"))
+        .flatten()
+        .map(|clauses| {
+            // Only events that match a clause pass with prefilter=true.
+            let prefilter = resolved.arguments.get("prefilter");
+            let passed_on = function == "selfJoin"
+                || prefilter.is_some_and(|value| value.boolean() != Some(false));
+            scan_clauses(clauses, state, passed_on, out)
+        });
     for (name, value) in &resolved.arguments {
+        if name == "where" && after_clauses.is_some() {
+            continue;
+        }
         if negated
             && matches!(resolved.function.name, "join" | "match" | "matchAsArray")
             && name == "include"
@@ -2463,7 +2495,10 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             } else {
                 None
             };
-            let state = lookup_input.as_deref().unwrap_or(state);
+            let state = match (name.as_str(), &after_clauses) {
+                ("collect" | "select", Some(after)) => after,
+                _ => lookup_input.as_deref().unwrap_or(state),
+            };
             for field in fields_of(value) {
                 if resolved.function.field_pattern_argument(name) && field.contains(['*', '?']) {
                     if state.available.is_none() || state.unverified(&field) {
@@ -2610,7 +2645,41 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             add_unknown(context, "<lookup-output-columns>", out);
         }
     }
-    foreign
+    foreign.or(after_clauses)
+}
+/// The events after a self join. Each where clause gets the same incoming events, and what it
+/// changes is passed on or stays its own.
+fn scan_clauses(
+    clauses: &Value,
+    state: &Flow,
+    passed_on: bool,
+    out: &mut GroundingScan<'_>,
+) -> Flow {
+    let mut after = Vec::new();
+    for clause in clauses.items() {
+        if let Value::Query { pipeline, .. } = clause {
+            after.push(scan_subquery(pipeline, state.clone(), out));
+        } else {
+            scan_queries(clause, state, out);
+        }
+    }
+    if passed_on {
+        after.insert(0, state.clone());
+        // A clause selects events, but they stay events of the same source.
+        return Flow {
+            scope: state.scope.clone(),
+            uncertain_source: state.uncertain_source,
+            relaxed_type: state.relaxed_type,
+            relaxed_event: state.relaxed_event,
+            ..merge_branches(state, after, true)
+        };
+    }
+    let mut state = state.clone();
+    for clause in after {
+        state.clause_only.extend(clause.derived);
+        state.clause_only.extend(clause.conditional);
+    }
+    state
 }
 fn scan_nested_calls(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
     match value {
@@ -3534,6 +3603,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         let in_selector = state.in_selector.clone();
                         state = exported.clone();
                         state.in_selector = in_selector;
+                    }
+                    if spec.name == "selfJoinFilter"
+                        && let Some(after_clauses) = &exported
+                    {
+                        state = after_clauses.clone();
                     }
                     if matches!(spec.name, "defineTable" | "remoteTable")
                         && let (Some(name), Some(mut exported)) = (
@@ -4804,6 +4878,12 @@ fn ground(
         })
         .map(|(_, source)| format!("{:?}", source.id.chars().take(100).collect::<String>()))
         .collect();
+    let mut clause_fields = BTreeMap::new();
+    for r in &reads {
+        if r.clause_only && !context.confirmed_fields.contains(&r.field) {
+            record_stage(&mut clause_fields, r.field.clone(), r.stage_range);
+        }
+    }
     for r in distinct_reads(reads) {
         if pack.is_some() {
             record_stage(&mut field_locations, r.field.clone(), r.stage_range);
@@ -5057,6 +5137,7 @@ fn ground(
             ) {
                 Ok(Some(basis)) => {
                     query_observed = true;
+                    clause_fields.remove(&r.field);
                     record_basis(&mut g, key, basis);
                     continue;
                 }
@@ -5157,6 +5238,8 @@ fn ground(
                 .iter()
                 .any(|(_, status, _)| matches!(status, Some(MapField::Listed)))
             {
+                // The events have the field themselves.
+                clause_fields.remove(&r.field);
                 let index = || map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
                 let seen = coverage
                     .iter()
@@ -6183,6 +6266,16 @@ fn ground(
     g.stale.sort();
     g.stale.dedup();
     g.values_not_compared = values_not_compared.into_iter().collect();
+    warnings.extend(clause_fields.into_iter().map(|(field, location)| {
+        warning_at(
+            "CQL_WHERE_CLAUSE_FIELD",
+            format!(
+                "Only a where clause of selfJoinFilter() sets {}, and the function passes the events on without it. Set the field after selfJoinFilter().",
+                crate::language::ast::named_field(&field)
+            ),
+            location,
+        )
+    }));
     warnings.extend(unmapped);
     warnings.extend(literal);
     warnings.extend(case_mismatches.into_iter().map(|field| {

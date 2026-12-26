@@ -2015,18 +2015,23 @@ impl Parser<'_> {
                     p.space();
                     let before = p.pos;
                     let mut argname = None;
-                    if let Ok(s) = p.identifier() {
-                        if p.eat("=") {
-                            if p.rest().starts_with('=') {
-                                p.rewind(before);
-                            } else {
-                                argname = Some(s);
-                            }
-                        } else {
-                            p.rewind(before);
-                        }
+                    // Parentheses around a whole named argument change nothing.
+                    let mut parentheses = 0;
+                    while p.eat("(") {
+                        parentheses += 1;
+                    }
+                    if let Ok(s) = p.identifier()
+                        && p.eat("=")
+                        && !p.rest().starts_with('=')
+                        && (parentheses == 0
+                            || spec.is_some_and(|spec| {
+                                spec.name == "eval" || spec.argument_kind(&s).is_some()
+                            }))
+                    {
+                        argname = Some(s);
                     } else {
                         p.rewind(before);
+                        parentheses = 0;
                     }
                     let parameter = spec.and_then(|spec| {
                         argname.as_deref().or_else(|| {
@@ -2103,6 +2108,9 @@ impl Parser<'_> {
                         )
                     ) {
                         p.mark_compared_string(&value, value_start);
+                    }
+                    for _ in 0..parentheses {
+                        p.expect(")")?;
                     }
                     positional += usize::from(argname.is_none());
                     args.push(Arg {

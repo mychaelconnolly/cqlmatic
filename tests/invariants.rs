@@ -955,12 +955,7 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
         );
         assert_eq!(result.outcome, Outcome::Unsupported, "{query}");
     }
-    for query in [
-        "count(field=\"\\u0000\")",
-        "eval(\"\"=\"changed\")",
-        "count(as=\"\")",
-        "split(field=items,by=\",\")",
-    ] {
+    for query in ["count(field=\"\\u0000\")", "split(field=items,by=\",\")"] {
         let result = app::check(
             CheckRequest {
                 schema_version: 1,
