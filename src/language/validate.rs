@@ -40,6 +40,7 @@ pub(crate) fn validate_with_pattern_samples(
         stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
+        lookup_input: None,
         opaque_reads: false,
         default_reads: Vec::new(),
         dropped: BTreeSet::new(),
@@ -407,6 +408,13 @@ struct DefaultRead {
     end: usize,
 }
 
+struct LookupInput {
+    projected: Option<BTreeSet<String>>,
+    origin: ProjectionOrigin,
+    removed: BTreeSet<String>,
+    keys: BTreeSet<String>,
+}
+
 struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
@@ -414,6 +422,7 @@ struct Checker<'a> {
     stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
+    lookup_input: Option<LookupInput>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
@@ -582,12 +591,33 @@ impl Checker<'_> {
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
         let defaults = std::mem::take(&mut self.default_reads);
-        let patterns: Vec<_> = available
-            .into_iter()
-            .flatten()
-            .filter(|f| f.contains(['*', '?']))
-            .collect();
+        let lookup_input = self.lookup_input.take();
+        let [patterns, key_patterns] = [
+            available,
+            lookup_input
+                .as_ref()
+                .and_then(|input| input.projected.as_ref()),
+        ]
+        .map(|fields| {
+            fields
+                .into_iter()
+                .flatten()
+                .filter(|f| f.contains(['*', '?']))
+                .collect::<Vec<_>>()
+        });
         for field in &reads {
+            let (available, origin, removed, patterns) = if let Some(input) = &lookup_input
+                && input.keys.contains(field)
+            {
+                (
+                    input.projected.as_ref(),
+                    input.origin,
+                    &input.removed,
+                    &key_patterns,
+                )
+            } else {
+                (available, origin, removed, &patterns)
+            };
             let default = defaults.iter().find(|read| read.field == field);
             let absent = available.is_some_and(|fields| {
                 !fields.contains(field)
@@ -746,6 +776,7 @@ impl Checker<'_> {
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_timestamp_written = self.timestamp_written;
         let enclosing_reads = std::mem::take(&mut self.reads);
+        let enclosing_lookup_input = self.lookup_input.take();
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
         let enclosing_origin = self.projected_origin_input;
@@ -832,6 +863,40 @@ impl Checker<'_> {
             } else {
                 original_step
             };
+            let lookup_outputs = catalog::expression_lookup_outputs(step);
+            // Lookup keys use the stage input, even when the lookup can write the same field.
+            let changes_projection = match &lookup_outputs {
+                Some(outputs) => {
+                    !outputs.is_empty()
+                        && (!removed.is_empty()
+                            || projected
+                                .as_ref()
+                                .is_some_and(|fields| !outputs.is_subset(fields)))
+                }
+                None => projected.is_some() || !removed.is_empty(),
+            };
+            self.lookup_input = changes_projection.then(|| LookupInput {
+                projected: projected.clone(),
+                origin: projected_origin,
+                removed: removed.clone(),
+                keys: BTreeSet::new(),
+            });
+            match lookup_outputs {
+                Some(outputs) => {
+                    for output in outputs {
+                        present.remove(&output);
+                        filter_facts.remove(output.as_str());
+                        record_output(&mut projected, &mut removed, output);
+                    }
+                }
+                None => {
+                    projected = None;
+                    projected_origin = ProjectionOrigin::Projected;
+                    removed.clear();
+                    present.clear();
+                    filter_facts.clear();
+                }
+            }
             self.reads.clear();
             self.default_reads.clear();
             self.opaque_reads = false;
@@ -1746,6 +1811,7 @@ impl Checker<'_> {
         self.after_aggregate = enclosing_after_aggregate;
         self.timestamp_written = enclosing_timestamp_written;
         self.reads = enclosing_reads;
+        self.lookup_input = enclosing_lookup_input;
         self.default_reads = enclosing_default_reads;
         // The enclosing step may read fields inside this query.
         self.opaque_reads = true;
@@ -2996,11 +3062,13 @@ impl Checker<'_> {
             self.info("CQL_LOOKUP_COMPLETENESS", "Verify lookup/table availability, matching mode, row caps and duplicate cardinality; omitted include imports all non-key columns.", Some(c));
         }
         if let Some((outputs, members)) = spec.named_outputs(&known_args) {
-            for output in outputs {
-                self.output_field(&output, Some(c));
-            }
-            for member in members {
-                self.output_field(&member, Some(c));
+            if !(scalar && spec.name == "ioc:lookup") {
+                for output in outputs {
+                    self.output_field(&output, Some(c));
+                }
+                for member in members {
+                    self.output_field(&member, Some(c));
+                }
             }
             if spec.name == "ioc:lookup"
                 && args
@@ -3019,7 +3087,7 @@ impl Checker<'_> {
                 self.info("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c));
             }
         }
-        if matches!(spec.name, "join" | "match") && !(spec.name == "match" && negated) {
+        if matches!(spec.name, "join" | "match") && !(spec.name == "match" && (negated || scalar)) {
             let columns = args
                 .get("file")
                 .and_then(|v| v.text())
@@ -3252,6 +3320,10 @@ impl Checker<'_> {
             for (name, value) in &ordered {
                 self.output_field(name, Some(c));
                 let prior = std::mem::take(&mut self.reads);
+                let prior_keys = self
+                    .lookup_input
+                    .as_mut()
+                    .map(|input| std::mem::take(&mut input.keys));
                 self.scalar_value(value, tables);
                 let expression_reads = std::mem::replace(&mut self.reads, prior);
                 self.reads.extend(
@@ -3259,6 +3331,12 @@ impl Checker<'_> {
                         .into_iter()
                         .filter(|field| !written.contains(field) && !element_of(&written, field)),
                 );
+                if let Some((input, prior_keys)) = self.lookup_input.as_mut().zip(prior_keys) {
+                    input
+                        .keys
+                        .retain(|field| !written.contains(field) && !element_of(&written, field));
+                    input.keys.extend(prior_keys);
+                }
                 written.insert(name.clone());
                 self.timestamp_written |= name == "@timestamp";
             }
@@ -3402,6 +3480,13 @@ impl Checker<'_> {
                         self.array_input(&f);
                     } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
                     {
+                        if name == "field"
+                            && matches!(spec.name, "match" | "ioc:lookup")
+                            && self.local_binding(&f).is_none()
+                            && let Some(input) = &mut self.lookup_input
+                        {
+                            input.keys.insert(f.clone());
+                        }
                         self.field(&f);
                     }
                 }

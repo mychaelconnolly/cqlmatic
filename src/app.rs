@@ -1145,6 +1145,7 @@ fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
 
 struct GroundingScan<'a> {
     stage_range: Option<(usize, usize)>,
+    lookup_input: Option<Rc<Flow>>,
     projection_names: crate::catalog::ProjectionNames<'a>,
     strict_query: Option<&'a str>,
     literal_equalities: bool,
@@ -1291,6 +1292,11 @@ impl Flow {
     }
     fn unverified(&self, field: &str) -> bool {
         (self.unverified_fields.contains(field)
+            || field.contains('[')
+                && self
+                    .unverified_fields
+                    .iter()
+                    .any(|array| array_covers(array, field))
             || self.unknown_enrichment
             || self
                 .unknown_prefixes
@@ -1748,6 +1754,7 @@ fn requirements<'a>(
 ) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
     let mut out = GroundingScan {
         stage_range: None,
+        lookup_input: None,
         projection_names: crate::catalog::ProjectionNames::new(p),
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !takes_parameters(query),
@@ -1963,6 +1970,10 @@ fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
     });
 }
 fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
+    if let Some(call) = crate::catalog::negated_scalar_lookup(v) {
+        scan_call(call, state, out, true);
+        return;
+    }
     match v {
         Value::Word(s) => add(state, s, out),
         Value::Binary { left, right, .. } => {
@@ -2022,6 +2033,7 @@ fn correlation_inputs(
     // Trace only paths that have not aggregated. The ordinary scan records all query reads.
     let mut trace = GroundingScan {
         stage_range: None,
+        lookup_input: None,
         projection_names: crate::catalog::ProjectionNames::new(pipeline),
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
@@ -2305,11 +2317,16 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
     }
     if resolved.function.name == "eval" {
         let mut local = state.clone();
+        let lookup_input = out.lookup_input.clone();
         for (name, value) in &resolved.ordered {
             expression_fields(value, &local, out);
             let definite = definite_value(value, &local) || local.definite.contains(name);
             write(&mut local, name.clone(), definite);
+            if let Some(input) = &mut out.lookup_input {
+                write(Rc::make_mut(input), name.clone(), definite);
+            }
         }
+        out.lookup_input = lookup_input;
         return None;
     }
     if resolved.function.name == "getField"
@@ -2441,6 +2458,12 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                 add(state, old, out);
             }
         } else if role == crate::catalog::ArgumentRole::InputField {
+            let lookup_input = if name == "field" && matches!(function, "match" | "ioc:lookup") {
+                out.lookup_input.clone()
+            } else {
+                None
+            };
+            let state = lookup_input.as_deref().unwrap_or(state);
             for field in fields_of(value) {
                 if resolved.function.field_pattern_argument(name) && field.contains(['*', '?']) {
                     if state.available.is_none() || state.unverified(&field) {
@@ -3352,6 +3375,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     let semantic_steps: Vec<_> = p.steps.iter().map(Step::semantic).collect();
     let mut next_event_block = 0;
     let enclosing_range = out.stage_range;
+    let enclosing_lookup_input = out.lookup_input.take();
     for (index, step) in semantic_steps.iter().enumerate() {
         out.stage_range = p
             .step_ranges
@@ -3376,6 +3400,46 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
         {
             constrain(&mut state, &p.steps[index..], out.ignore_event);
         }
+        out.lookup_input = None;
+        if let Step::Assign { field, value } = step
+            && let Some(call) = crate::catalog::aliased_call(field, value)
+        {
+            let definite =
+                call.name.eq_ignore_ascii_case("formatTime") && state.definite.contains(field);
+            state = scan_pipeline(
+                &Pipeline {
+                    advisories: vec![],
+                    step_ranges: vec![],
+                    steps: vec![Step::Call(call)],
+                },
+                state,
+                out,
+            );
+            if definite {
+                write(&mut state, field.clone(), true);
+            }
+            continue;
+        }
+        match crate::catalog::expression_lookup_outputs(step) {
+            Some(outputs)
+                if !outputs.is_empty()
+                    && (!state.removed.is_empty()
+                        || !outputs.is_subset(&state.unverified_fields)) =>
+            {
+                out.lookup_input = Some(Rc::new(state.clone()));
+                state.removed.retain(|field| {
+                    !outputs.contains(field)
+                        && !outputs.iter().any(|array| array_covers(array, field))
+                });
+                state.unverified_fields.extend(outputs);
+            }
+            None if !state.unknown_enrichment || !state.removed.is_empty() => {
+                out.lookup_input = Some(Rc::new(state.clone()));
+                state.unknown_enrichment = true;
+                state.removed.clear();
+            }
+            _ => {}
+        }
         match step {
             Step::Filter(f) => {
                 scan_filter(f, &state, out, false);
@@ -3389,23 +3453,6 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 }
             }
             Step::Assign { field, value } => {
-                if let Some(call) = crate::catalog::aliased_call(field, value) {
-                    let definite = call.name.eq_ignore_ascii_case("formatTime")
-                        && state.definite.contains(field);
-                    state = scan_pipeline(
-                        &Pipeline {
-                            advisories: vec![],
-                            step_ranges: vec![],
-                            steps: vec![Step::Call(call)],
-                        },
-                        state,
-                        out,
-                    );
-                    if definite {
-                        write(&mut state, field.clone(), true);
-                    }
-                    continue;
-                }
                 expression_fields(value, &state, out);
                 if crate::catalog::assigned_aggregate(value).is_some() {
                     project(&mut state, BTreeSet::new());
@@ -3775,6 +3822,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
         state.unwritten_removals.extend(removing);
     }
     out.stage_range = enclosing_range;
+    out.lookup_input = enclosing_lookup_input;
     state
 }
 

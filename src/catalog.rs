@@ -1,7 +1,7 @@
 //! Bundled, pinned language knowledge. Packs cannot extend executable semantics.
 use crate::{
     contracts::Diagnostic,
-    language::ast::{Call, Pipeline, Step, Value},
+    language::ast::{Call, Filter, Pipeline, Step, Value},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -578,6 +578,10 @@ impl Function {
         }
     }
     pub fn scalar_computation(&self) -> bool {
+        self.effect == Effect::Filter && !matches!(self.name, "join" | "selfJoinFilter")
+            || self.tracked_scalar_computation()
+    }
+    pub(crate) fn tracked_scalar_computation(&self) -> bool {
         self.name.starts_with("math:")
             || matches!(
                 self.name,
@@ -1187,6 +1191,105 @@ pub fn imported_fields(
         .map(|v| fields(v))
         .unwrap_or_default();
     Some(columns?.difference(&keys).cloned().collect())
+}
+
+pub(crate) fn negated_scalar_lookup(value: &Value) -> Option<&Call> {
+    if let Value::Unary { op, value } = value
+        && op == "!"
+        && let Value::Call(call) = value.as_ref()
+        && ["match", "ioc:lookup"]
+            .iter()
+            .any(|name| call.name.eq_ignore_ascii_case(name))
+    {
+        Some(call)
+    } else {
+        None
+    }
+}
+
+/// Possible lookup writes in scalar operands. An open lookup has no known column list.
+pub(crate) fn expression_lookup_outputs(step: &Step) -> Option<BTreeSet<String>> {
+    fn arguments(call: &Call, outputs: &mut BTreeSet<String>) -> Option<()> {
+        if call.args.iter().any(|arg| {
+            matches!(
+                arg.value,
+                Value::Call(_) | Value::Array(_) | Value::Binary { .. } | Value::Unary { .. }
+            )
+        }) && let Some(resolved) = resolve(call)
+        {
+            for (name, value) in resolved.ordered {
+                if resolved.function.argument_role(&name) == ArgumentRole::Expression {
+                    expression(value, outputs)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn expression(value: &Value, outputs: &mut BTreeSet<String>) -> Option<()> {
+        if let Some(call) = negated_scalar_lookup(value) {
+            return arguments(call, outputs);
+        }
+        match value {
+            Value::Call(call) => {
+                if ["match", "ioc:lookup"]
+                    .iter()
+                    .any(|name| call.name.eq_ignore_ascii_case(name))
+                    && let Some(resolved) = resolve(call)
+                    && resolved.function.resolved_effect(&resolved.arguments) == Effect::Filter
+                {
+                    if resolved.function.name == "match" {
+                        let include = resolved.arguments.get("include")?;
+                        if all_columns(include) || static_field_list(include).is_none() {
+                            return None;
+                        }
+                        outputs.extend(fields(include));
+                    } else if let Some((fields, members)) =
+                        resolved.function.named_outputs(&resolved.arguments)
+                    {
+                        outputs.extend(fields);
+                        outputs.extend(members);
+                    }
+                }
+                arguments(call, outputs)?;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    expression(item, outputs)?;
+                }
+            }
+            Value::Binary { left, right, .. } => {
+                expression(left, outputs)?;
+                expression(right, outputs)?;
+            }
+            Value::Unary { value, .. } => expression(value, outputs)?,
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn conditions(filter: &Filter, outputs: &mut BTreeSet<String>) -> Option<()> {
+        match filter {
+            Filter::Call(call) => arguments(call, outputs)?,
+            Filter::Not(inner) => conditions(inner, outputs)?,
+            Filter::And(items) | Filter::Or(items) => {
+                for item in items {
+                    conditions(item, outputs)?;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    let mut outputs = BTreeSet::new();
+    match step {
+        Step::Assign { value, .. } => expression(value, &mut outputs)?,
+        Step::Call(call) => arguments(call, &mut outputs)?,
+        Step::Filter(filter) => conditions(filter, &mut outputs)?,
+        _ => {}
+    }
+    Some(outputs)
 }
 
 pub fn all_columns(value: &Value) -> bool {

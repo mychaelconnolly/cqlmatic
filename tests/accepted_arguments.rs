@@ -648,3 +648,450 @@ fn time_windows_accept_fixed_month_quarter_and_year_spans() {
         );
     }
 }
+
+#[test]
+fn filter_calls_can_supply_scalar_booleans() {
+    for call in [
+        r#"text:contains(string=CommandLine, substring="-enc")"#,
+        r#"text:startsWith(user, substring="a")"#,
+        r#"text:endsWith(user, substring="a")"#,
+        "test(score>1)",
+        r#"match(file="example.csv", field=user, include=[detail])"#,
+        r#"array:exists("items[]", condition={test(items>1)})"#,
+        r#"array:regex(array="items[]", regex="abc")"#,
+        "ioc:lookup(field=domain, type=domain, strict=true)",
+        r#"hashMatch(input="user", salt="example")"#,
+        "sample(1)",
+        "dropEvent()",
+    ] {
+        for query in [
+            format!("if({call}, then=1, else=0)"),
+            format!("if(!{call}, then=1, else=0)"),
+            format!("test({call} == true)"),
+            format!("eval(result={call})"),
+            format!("coalesce([{call}, false])"),
+            format!("if(true, then={call}, else=false)"),
+            format!("if(false, then=false, else={call})"),
+        ] {
+            ready(&query);
+        }
+    }
+}
+
+#[test]
+fn scalar_booleans_keep_effect_and_assignment_constraints() {
+    for (query, code) in [
+        (
+            r#"x := text:contains(user, substring="x")"#,
+            "CQL_ASSIGN_ALIAS",
+        ),
+        (
+            r#"lower(text:contains(user, substring="x"))"#,
+            "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION",
+        ),
+        (
+            r#"if(join({a=*},field=a),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+        ),
+        (
+            r#"if(selfJoinFilter(field=user,where={user=*}),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+        ),
+        (
+            r#"if(match(file="example.csv",field=user,strict=false),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+        ),
+        (
+            r#"if(!ioc:lookup(field=domain,type=domain,strict=false),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+        ),
+        (
+            r#"if(not match(file="example.csv",field=user,strict=false),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+        ),
+        (
+            r#"if(regex("(?<name>abc)",field=user),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+        ),
+        (
+            r#"if(regex("abc",field=user,repeat=true),then=1,else=0)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+        ),
+        (
+            "if(drop(user),then=1,else=0)",
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+        ),
+    ] {
+        let result = check(query);
+        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn not_before_a_call_is_supported_in_expression_arguments() {
+    for query in [
+        "if(not in(a,values=[1]),then=1,else=0)",
+        "if(NOT in(a,values=[1]),then=1,else=0)",
+        "test(not in(a,values=[1]))",
+        "test(not in(a,values=[1]) == true)",
+        "eval(p=not in(a,values=[1]))",
+        "coalesce([not in(a,values=[1]), false])",
+        "if(true,then=not in(a,values=[1]),else=false)",
+        "if(false,then=true,else=not in(a,values=[1]))",
+        "x := 1 + not in(a,values=[1])",
+        "x := (not in(a,values=[1])) == true",
+        "x := not in(a,values=[1]) == true",
+        "x := !in(a,values=[1])",
+        r#"array:exists("items[]",condition=not test(items>1))"#,
+        r#"array:exists("items[]",condition=(not test(items>1)))"#,
+        r#"objectArray:exists("items[]",condition=not test(items.name=="a"))"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn not_requires_a_call_and_cannot_start_a_direct_assignment() {
+    for query in [
+        "if(not a,then=1,else=0)",
+        "if(not (a>1),then=1,else=0)",
+        "if(not(in(a,values=[1])),then=1,else=0)",
+        "if(not (in(a,values=[1])),then=1,else=0)",
+        "test(not a > 1)",
+        "x := not in(a,values=[1])",
+        "x := (not in(a,values=[1]))",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains('!')),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    assert_ne!(
+        check(r#"array:exists("items[]",condition=!test(items>1))"#).outcome,
+        Outcome::Ready
+    );
+}
+
+#[test]
+fn scalar_lookup_outputs_are_unverified_after_projection() {
+    for (prefix, field) in [
+        (
+            r#"select(user) | eval(pred=match(file="example.csv",field=user,include=[detail]))"#,
+            "detail",
+        ),
+        (
+            r#"select(user) | x := if(match(file="example.csv",field=user,include=[detail]), then=1, else=0)"#,
+            "detail",
+        ),
+        (
+            r#"select(user) | eval(pred=match(file="example.csv",field=user))"#,
+            "detail",
+        ),
+        (
+            "select(domain) | eval(pred=ioc:lookup(field=domain,type=domain,strict=true))",
+            "ioc.detected",
+        ),
+        (
+            "select(domain) | eval(pred=ioc:lookup(field=domain,type=domain,strict=true))",
+            "ioc[0].indicator",
+        ),
+        (
+            r#"createEvents(["example"]) | test(match(file="example.csv",field=@rawstring,include=[detail]))"#,
+            "detail",
+        ),
+    ] {
+        let query = format!("{prefix} | select({field})");
+        let checked = ready(&query);
+        assert!(
+            checked
+                .grounding
+                .basis
+                .get(&format!("*:*:{field}"))
+                .is_some_and(|basis| {
+                    basis.contains("source or field selection unresolved; unverified")
+                        && !basis.contains("query-produced")
+                }),
+            "{query}: {:?}",
+            checked.grounding
+        );
+        let after_drop = check(&format!("{prefix} | drop({field}) | select({field})"));
+        assert!(
+            after_drop
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD"),
+            "{query}: {after_drop:?}"
+        );
+    }
+    let unrelated = check(
+        r#"select(user) | eval(pred=match(file="example.csv",field=user,include=[detail])) | select(other)"#,
+    );
+    assert!(
+        unrelated
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD"),
+        "{unrelated:?}"
+    );
+}
+
+#[test]
+fn directly_negated_scalar_lookups_do_not_open_or_add_result_columns() {
+    for (query, field) in [
+        (
+            r#"groupBy(user) | x := if(not match(file="example.csv", field=user), then="new", else="known") | select([usr,x])"#,
+            "usr",
+        ),
+        (
+            r#"groupBy(user) | test(!match(file="example.csv", field=user, include=[detail])) | select(detail)"#,
+            "detail",
+        ),
+        (
+            r#"groupBy(domain) | test(not ioc:lookup(field=domain,type=domain,strict=true)) | select(ioc.detected)"#,
+            "ioc.detected",
+        ),
+    ] {
+        let checked = check(query);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains(field)),
+            "{query}: {checked:?}"
+        );
+    }
+    ready(
+        r#"groupBy(user) | x := if(not test(match(file="example.csv", field=user)),then=1,else=0) | select(detail)"#,
+    );
+    for wrapper in ["test", "not test"] {
+        ready(&format!(
+            r#"groupBy(user) | {wrapper}(match(file="example.csv",field=user)) | select(detail)"#,
+        ));
+    }
+}
+
+#[test]
+fn negated_scalar_lookup_grounding_matches_the_negated_filter_form() {
+    let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    for strict in [false, true] {
+        for include in ["", ",include=[detail]"] {
+            let call = format!(r#"match(file="example.csv",field=user{include})"#);
+            let grounded = |filter: &str| {
+                app::check(
+                    CheckRequest {
+                        schema_version: 1,
+                        id: None,
+                        query: format!("#repo=example | {filter} | groupBy(user,limit=max)"),
+                        context: Context {
+                            require_observed: strict,
+                            ..Context::default()
+                        },
+                    },
+                    Some(&pack),
+                )
+            };
+            let stage = grounded(&format!("!{call}"));
+            let scalar = grounded(&format!("test(!{call})"));
+            assert_eq!(
+                scalar.grounding.basis, stage.grounding.basis,
+                "{call}, strict={strict}"
+            );
+            assert_eq!(
+                scalar.grounding.missing, stage.grounding.missing,
+                "{call}, strict={strict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_scalar_lookup_can_supply_a_column_read_in_its_own_step() {
+    for query in [
+        r#"groupBy(user) | y := if(match(file="example.csv", field=user, include=[d]), then=d, else="none")"#,
+        r#"groupBy(user) | eval(p=match(file="example.csv",field=user,include=[d]), q=d)"#,
+        r#"groupBy(user) | drop(d) | y := if(match(file="example.csv",field=user,include=[d]),then=d,else="none")"#,
+        r#"groupBy(domain) | y := if(ioc:lookup(field=domain,type=domain,strict=true), then=ioc.detected, else=false)"#,
+    ] {
+        ready(query);
+    }
+    let query = r#"groupBy(user) | y := if(match(file="example.csv",field=user,include=[d]),then=dd,else="none")"#;
+    let checked = check(query);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("'dd'")),
+        "{checked:?}"
+    );
+}
+
+#[test]
+fn scalar_lookup_keys_must_be_available_before_the_step() {
+    for (query, key) in [
+        (
+            r#"groupBy(x) | y := if(match(file="example.csv",field=user),then=1,else=0)"#,
+            "user",
+        ),
+        (
+            r#"groupBy(x) | test(match(file="example.csv",field=user))"#,
+            "user",
+        ),
+        (
+            r#"groupBy(x) | test(match(file="example.csv",field=[x,user],include=[user]))"#,
+            "user",
+        ),
+        (
+            "groupBy(domain) | eval(p=ioc:lookup(field=[domain,ioc.detected],type=domain,strict=true))",
+            "ioc.detected",
+        ),
+        (
+            r#"groupBy(x) | eval(p=match(file="example.csv",field=x,include=[user]),q=match(file="example.csv",field=user))"#,
+            "user",
+        ),
+        (
+            r#"groupBy(x) | eval(p=match(file="example.csv",field=x,include=[user]),q=!match(file="example.csv",field=user))"#,
+            "user",
+        ),
+    ] {
+        let checked = check(query);
+        assert_eq!(checked.outcome, Outcome::NeedsFix, "{query}: {checked:?}");
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains(&format!("'{key}'"))),
+            "{query}: {checked:?}"
+        );
+    }
+    for query in [
+        r#"groupBy(x) | y := if(match(file="example.csv",field=x),then=user,else=0)"#,
+        r#"groupBy(x) | test(match(file="example.csv",field=x,include=[user])) | test(match(file="example.csv",field=user))"#,
+        r#"groupBy(x) | eval(user=x, p=match(file="example.csv",field=user))"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn scalar_lookup_keys_use_the_input_map() {
+    let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    let grounded = |query: &str| {
+        app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context {
+                    require_observed: true,
+                    ..Context::default()
+                },
+            },
+            Some(&pack),
+        )
+    };
+    for query in [
+        r##"#repo=example | test(match(file="example.csv",field=unmapped_key))"##,
+        r##"#repo=example | y := if(match(file="example.csv",field=[user,unmapped_key]),then=1,else=0)"##,
+    ] {
+        let checked = grounded(query);
+        assert_eq!(
+            checked.outcome,
+            Outcome::NeedsContext,
+            "{query}: {checked:?}"
+        );
+        assert!(
+            checked
+                .grounding
+                .missing
+                .iter()
+                .any(|field| field == "example:*:unmapped_key"),
+            "{query}: {checked:?}"
+        );
+    }
+    let query = r##"#repo=example | groupBy(user,limit=max) | test(match(file="example.csv",field=unmapped_key))"##;
+    let checked = grounded(query);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("'unmapped_key'")),
+        "{query}: {checked:?}"
+    );
+
+    let query = r##"#repo=example | groupBy(user,limit=max) | eval(lookup_key=user,p=match(file="example.csv",field=lookup_key,column=user,include=[detail]))"##;
+    let checked = grounded(query);
+    assert!(
+        checked
+            .grounding
+            .basis
+            .iter()
+            .any(|(field, basis)| field.ends_with(":lookup_key") && basis == "query-produced"),
+        "{query}: {checked:?}"
+    );
+}
+
+#[test]
+fn possible_scalar_lookup_writes_invalidate_prior_field_facts() {
+    let prefix = r#"test(match(file="example.csv",field=user,include=[d]))"#;
+    let result = check(&format!(r#"d=* | {prefix} | d!="" "#));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_EMPTY_STRING_NEGATION"),
+        "{result:?}"
+    );
+    let result = check(&format!("d=one | {prefix} | d=two"));
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_FILTER_CONTRADICTION"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn scalar_lookup_outputs_do_not_act_as_structured_element_writes() {
+    for query in [
+        r#"objectArray:exists("items[]", var=row, condition={test(match(file="example.csv",field=row.user,include=[row.detail]))})"#,
+        r#"objectArray:exists("items[]", var=row, condition={test(ioc:lookup(field=row.domain,type=domain,strict=true,prefix=row))})"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn scalar_match_does_not_claim_to_write_a_network_field() {
+    let query =
+        r#"eval(p=match(file="example.csv",field=user,include=[src_ip])) | src_ip=10.0.0.0/8"#;
+    let checked = check(query);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_PATTERN_AS_TEXT"),
+        "{checked:?}"
+    );
+}
+
+#[test]
+fn negated_calls_explain_whitespace_before_the_opening_parenthesis() {
+    let result = check("if(not in (a, values=[1]), then=1, else=0)");
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "CQL_SYNTAX"
+            && d.message == "A function name must be followed immediately by '('."),
+        "{result:?}"
+    );
+}
