@@ -998,10 +998,10 @@ fn oversized_rows_bytes_invalid_shapes_and_incomplete_transports_are_rejected() 
     assert!(none_pack.is_none());
     assert_eq!(report.status, "error", "{:?}", report.diagnostics);
 
-    // 2. An invalid row (empty name, control char, or missing field key) is rejected.
+    // 2. A row that does not hold a name is rejected.
     for bad_row in [
-        json!({"field": ""}),
-        json!({"field": "bad\u{0000}name"}),
+        json!({"field": null}),
+        json!({"field": 7}),
         json!({"wrong_key": "x"}),
     ] {
         let mut bad_answers = answers.clone();
