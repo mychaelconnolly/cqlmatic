@@ -451,9 +451,6 @@ impl Parser<'_> {
                 });
                 return Ok(text);
             }
-            if c == '\n' || c == '\r' {
-                return self.fail("A quoted CQL string cannot span lines.", false);
-            }
             if c == '\\' {
                 let escaped = self.string_escape(&mut text)?;
                 text.push(escaped);
@@ -469,7 +466,10 @@ impl Parser<'_> {
             return self.fail("Unterminated string.", false);
         };
         if c == '\n' || c == '\r' {
-            return self.fail("A quoted CQL string cannot span lines.", false);
+            return self.fail(
+                "A backslash cannot escape a line break in a quoted string.",
+                false,
+            );
         }
         self.pos += c.len_utf8();
         Ok(match c {
@@ -1803,9 +1803,25 @@ fn hex_prefix(text: &str, width: usize) -> Option<u16> {
 
 fn control_escape_advice(raw: &str, usage: StringUse) -> Option<String> {
     let regex = usage == StringUse::Regex;
+    if !raw.contains(['\\', '\n', '\r']) {
+        return None;
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i + 1 < chars.len() {
+        if usage == StringUse::Compared && matches!(chars[i], '\n' | '\r') {
+            let after = i + if chars[i] == '\r' && chars[i + 1] == '\n' {
+                2
+            } else {
+                1
+            };
+            if chars.get(after).is_some_and(char::is_ascii_alphanumeric) {
+                return Some(
+                    "This line break is part of the comparison value. To continue the query on a new line, put the line break after the closing quote."
+                        .into(),
+                );
+            }
+        }
         if chars[i] != '\\' {
             i += 1;
             continue;

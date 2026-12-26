@@ -481,7 +481,7 @@ fn quoted_line_endings_are_read_as_text_and_keep_later_positions() {
 
     for newline in ["\n", "\r\n"] {
         let text = format!("first line{newline}second line %s");
-        let query = format!(r#"format("{text}", as=message)"#);
+        let query = format!(r#"format("{text}", field=[name], as=message)"#);
         let parsed = parse(&query).unwrap();
         let [Step::Call(call)] = parsed.steps.as_slice() else {
             panic!("{parsed:?}");
