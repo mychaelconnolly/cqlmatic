@@ -196,3 +196,32 @@ fn a_field_to_export_is_named_as_an_include_list_takes_it() {
         assert!(!text.contains("not exported"), "{text}");
     }
 }
+
+#[test]
+fn inventory_status_shows_a_source_as_a_query_takes_it() {
+    let profile = IsolatedProfile::new("invisible-status");
+    let state = profile.path().join("inventory").join("state.json");
+    let request = profile.path().join("request.json");
+    let environment = json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"});
+    let act = |action: Value| {
+        let request_text = json!({"schema_version":1,"action":action}).to_string();
+        std::fs::write(&request, request_text).unwrap();
+        let output = profile
+            .command()
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(&state)
+            .arg("--request")
+            .arg(&request)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let source = json!({"repo":"synthetic\u{a0}repo","type":"example\u{200b}parser"});
+    act(
+        json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+        "context":"Synthetic target","expected_sources":[source]}),
+    );
+    let (text, _) = run(&profile, &["status", "--state", state.to_str().unwrap()]);
+    let shown = r#"[#repo="synthetic\u00A0repo" #type="example\u200Bparser"]"#;
+    assert!(text.contains(shown), "{text}");
+}

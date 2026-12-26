@@ -739,6 +739,28 @@ fn accepted_field_form_advice_records_the_requested_fields() {
 }
 
 #[test]
+fn status_shows_the_names_of_a_sample_as_a_query_takes_them() {
+    let dir = Temp::new();
+    dir.confirm_with_pack();
+    let query = r#"// cqlmatic accept CQL_UNMAPPED_FIELD: inspect them
+#type=synthetic #repo="synthetic\u00A0repo" | table(["user\u00A0name", "zero\u200Bwidth", "two words", plain])"#;
+    let rows = json!([{"user\u{a0}name": "example", "plain": "example"}]);
+    dir.capture_silent(post_search(query, rows_body(rows)));
+    let text = dir.status_text();
+    let sample = text.lines().find(|line| line.contains("field sample"));
+    let sample = sample.unwrap_or_else(|| panic!("{text}"));
+    for name in [
+        r#"#repo="synthetic\u00A0repo""#,
+        r#" "user\u00A0name"="#,
+        r#" "zero\u200Bwidth"="#,
+        r#" "two words"="#,
+        " plain=",
+    ] {
+        assert!(sample.contains(name), "{name}: {sample}");
+    }
+}
+
+#[test]
 fn matched_check_record_reports_each_accepted_field_separately_and_keeps_raw_values_out() {
     let dir = Temp::new();
     dir.confirm_with_pack();
