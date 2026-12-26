@@ -560,12 +560,16 @@ impl FalconClient {
             )
             .ok()
             .flatten();
+            let status = response.status().as_u16();
+            let advice = match status {
+                429 | 500..=599 => {
+                    "The sign-in service is busy or not available. It did not refuse the credentials. Run the command again later. A saved run can be resumed and keeps its answers."
+                }
+                _ => "Verify region, credentials, and scopes locally.",
+            };
             return Err(Diagnostic::error(
                 "AUTH_REJECTED",
-                format!(
-                    "OAuth returned HTTP {}. Verify region, credentials, and scopes locally.",
-                    response.status().as_u16()
-                ),
+                format!("OAuth returned HTTP {status}. {advice}"),
             ));
         }
         let value = response_json(response).map_err(|d| {
@@ -1195,6 +1199,9 @@ impl From<Diagnostic> for CleanupFailure {
 pub(crate) fn cleanup_failure_reason(code: &str, status: Option<u16>) -> String {
     let http = status.map_or_else(String::new, |status| format!(", HTTP {status}"));
     let action = match (code, status) {
+        ("AUTH_REJECTED", Some(429 | 500..=599)) => {
+            " The sign-in service is busy or not available. It did not refuse the credentials."
+        }
         ("AUTH_REJECTED", _) => " Check region, credentials, and scopes.",
         (_, Some(401)) => " Check the Falcon credentials.",
         (_, Some(403)) => " Check permission to stop jobs in this repository.",
