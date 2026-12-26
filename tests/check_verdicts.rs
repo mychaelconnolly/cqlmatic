@@ -84,10 +84,10 @@ fn format_time_requires_an_output_field() {
             "CQL_ARGUMENT_REQUIRED",
         ),
         (
-            r#"eval(hour=formatTime("%H") + "h")"#,
+            r#"eval(hour=formatTime("%H") + 1)"#,
             "CQL_ARGUMENT_REQUIRED",
         ),
-        (r#"hour:=formatTime("%H") + "h""#, "CQL_ARGUMENT_REQUIRED"),
+        (r#"hour:=formatTime("%H") + 1"#, "CQL_ARGUMENT_REQUIRED"),
         (r#"hour:=formatTime("%H", as=other)"#, "CQL_ASSIGN_ALIAS"),
         (r#"length(formatTime("%H"), as=size)"#, "CQL_ARGUMENT_TYPE"),
         (r#"size:=length(formatTime("%H"))"#, "CQL_ARGUMENT_TYPE"),
@@ -101,10 +101,10 @@ fn format_time_requires_an_output_field() {
     for query in [
         r#"formatTime("%H", as=formatted)"#,
         r#"eval(hour=formatTime("%H", as=formatted))"#,
-        r#"eval(hour=formatTime("%H", as=formatted) + "h")"#,
+        r#"eval(hour=formatTime("%H", as=formatted) + 1)"#,
         r#"hour:=formatTime("%H")"#,
         r#"hour:=(formatTime("%H"))"#,
-        r#"hour:=formatTime("%H", as=formatted) + "h""#,
+        r#"hour:=formatTime("%H", as=formatted) + 1"#,
     ] {
         expect_check(query, Outcome::Ready, None);
     }
