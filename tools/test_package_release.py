@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tarfile
@@ -378,6 +379,18 @@ class ReleaseNameTests(unittest.TestCase):
                 self.assertEqual(len(found), 1, found)
                 self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*0\.0\.1.*expected " + RELEASE.VERSION)
 
+    def test_expected_version_is_the_one_in_cargo_toml(self):
+        with tempfile.TemporaryDirectory(prefix="cqlmatic-version-test-") as work:
+            script = Path(work) / "tools" / "package-release.py"
+            script.parent.mkdir()
+            script.write_bytes((REPO / "tools" / "package-release.py").read_bytes())
+            (Path(work) / "Cargo.toml").write_text('[package]\nversion = "0.0.2"\n', encoding="utf-8")
+            (Path(work) / "package.json").write_text('{"version": "0.0.1"}', encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("package_release_copy", script)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        self.assertEqual(module.VERSION, "0.0.2")
+
     def test_link_to_the_try_heading_of_an_earlier_release_is_reported(self):
         line = "Use a [supported Node.js release](../README.md#try-v{})."
         self.assertEqual(self.findings(self.guide(line.format(RELEASE.VERSION.replace(".", "")))), [])
@@ -386,8 +399,14 @@ class ReleaseNameTests(unittest.TestCase):
         self.assertRegex(found[0], r"^docs/EXAMPLE\.md:3: .*try-v001.*expected " + RELEASE.VERSION)
 
     def test_version_step_is_told_every_file_that_names_the_release(self):
+        files, version = self.checkout(), RELEASE.VERSION
         with patch.object(RELEASE, "VERSION", "99.0.0"):
-            found = self.findings(self.checkout())
+            found = self.findings(files)
+        for finding in found:
+            name, line = finding.split(":")[:2]
+            if line.isdigit():
+                self.assertRegex(files[name].splitlines()[int(line) - 1].decode(),
+                                 re.escape(version) + "|try-v" + version.replace(".", ""), finding)
         self.assertTrue(all("expected 99.0.0" in finding for finding in found), found)
         self.assertLessEqual({"Cargo.toml", "Cargo.lock", "package.json", "npm/native-manifest.json", "npm/cqlmatic.cjs",
                               "site/package.json", "site/package-lock.json", "site/build.mjs", "site/public/index.html",
