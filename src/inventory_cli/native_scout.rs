@@ -31,9 +31,7 @@ pub(super) fn prepare(
     }
     check_retained_searches(state, None, None, now)?;
     if state.refresh_blocked() {
-        return Err(fail(
-            "Reconcile the unresolved refresh before preparing a new search.",
-        ));
+        return Err(fail(inventory::UNRESOLVED_REFRESH));
     }
     match state.prepare_scout_request(environment, start, end, Some(max_seconds), rerun)? {
         PrepareScoutOutcome::Prepared(plan) => {

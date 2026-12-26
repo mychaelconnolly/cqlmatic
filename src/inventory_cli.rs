@@ -252,6 +252,8 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
 const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
 const INVENTORY_EXISTS: &str = "Inventory already exists; ";
+const UNRESOLVED_DISCOVERY: &str = "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search.";
+const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restore the file at this run's state_path in full status before preparing another run.";
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
@@ -306,8 +308,11 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "An evidence file is missing or unreadable.",
         (
             "INVENTORY_INPUT",
-            "A retained discovery search has unresolved termination or cleanup. Reconcile that exact attempt before another discovery search.",
-        ) => "A retained discovery search needs settlement.",
+            UNRESOLVED_DISCOVERY,
+        ) => UNRESOLVED_DISCOVERY,
+        ("INVENTORY_INPUT" | "INVENTORY_EVIDENCE", inventory::UNRESOLVED_REFRESH) => {
+            inventory::UNRESOLVED_REFRESH
+        }
         ("INVENTORY_INPUT", STALE_DISCOVERY_PREDECESSOR) => {
             "Discovery was prepared against older inventory."
         }
@@ -380,7 +385,7 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "The reported search start does not fit the attempt.",
         ("INVENTORY_EVIDENCE", message)
             if message.starts_with(
-                "Lifetime reconciliation requires host-attested search_started_at.",
+                "A lifetime settlement requires host-attested search_started_at.",
             ) =>
         {
             "A lifetime settlement needs the host-attested search start."
@@ -4524,10 +4529,7 @@ fn apply_locked_with_capture(
                     if !crate::setup_cli::private_input_exists(relay_path)
                         .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                     {
-                        return Err(discovery_run_failure(
-                            index,
-                            "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-                        ));
+                        return Err(discovery_run_failure(index, RUN_FILE_MISSING));
                     }
                     storage::Writer::acquire(relay_path)
                         .map(Some)
@@ -4710,10 +4712,7 @@ fn apply_locked_with_capture(
                 if !crate::setup_cli::private_input_exists(path)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 {
-                    return Err(discovery_run_failure(
-                        index,
-                        "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-                    ));
+                    return Err(discovery_run_failure(index, RUN_FILE_MISSING));
                 }
                 let relay = mcp::inspect_state(path)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
@@ -4729,9 +4728,7 @@ fn apply_locked_with_capture(
                 && matches!(&action, InventoryAction::ResumeDiscovery { .. })
                 && state.refresh_blocked()
             {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before resuming discovery.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
         }
         let prepared = preflight_prepare_discovery(&state, &action, &now, prior)?;
@@ -6700,15 +6697,13 @@ fn check_retained_run(relay: &mcp::State, earlier_ended: bool) -> Result<(), Dia
             "cancel-requested" | "cleanup-pending"
         )
     {
-        return Err(fail(
-            "A retained discovery search has unresolved termination or cleanup. Reconcile that exact attempt before another discovery search.",
-        ));
+        return Err(fail(UNRESOLVED_DISCOVERY));
     }
     match relay.status.as_str() {
         "activated" => Ok(()),
         "failed" | "paused" if mcp::is_resumable(relay) => Ok(()),
         _ => Err(fail(
-            "A retained discovery run is unfinished or its legacy termination is uncertain. Explicitly pause or reconcile it before another discovery search.",
+            "A retained discovery run is unfinished or its legacy termination is uncertain. Submit next-probe with this run_index to continue it, or pause-discovery to set it aside, before another discovery search.",
         )),
     }
 }
@@ -6891,9 +6886,7 @@ fn preflight_prepare_discovery(
         return Ok(None);
     };
     if state.refresh_blocked() {
-        return Err(fail(
-            "Reconcile the unresolved refresh before preparing a new discovery run.",
-        ));
+        return Err(fail(inventory::UNRESOLVED_REFRESH));
     }
     let request = state.discovery_request(
         start.clone(),
@@ -7118,10 +7111,7 @@ fn check_retained_searches_with_prior(
         if !crate::setup_cli::private_input_exists(path)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
         {
-            return Err(discovery_run_failure(
-                index,
-                "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-            ));
+            return Err(discovery_run_failure(index, RUN_FILE_MISSING));
         }
         let relay = mcp::inspect_state(path)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
@@ -7227,9 +7217,7 @@ fn apply(
                 ));
             }
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before optional capability checks.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7301,9 +7289,7 @@ fn apply(
             session_id,
         } => {
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before a capability search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7423,9 +7409,7 @@ fn apply(
             execution_context_id,
         } => {
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before resuming capability checks.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7624,9 +7608,7 @@ fn apply(
         } => {
             check_retained_searches(state, None, None, now)?;
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before preparing a new search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             Ok(
                 match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
@@ -8126,9 +8108,7 @@ fn apply(
         } => {
             let run_index = discovery_run_index(state, run_index)?;
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before dispatching a discovery search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             let selected = state
                 .discovery_runs
@@ -8210,7 +8190,7 @@ fn apply(
             let run_index = discovery_run_index(state, run_index)?;
             if state.capability_blocked() {
                 return Err(fail(
-                    "Reconcile outstanding capability termination before resuming discovery.",
+                    "A capability search has unresolved termination. Submit its terminal settlement with submit-capability before resuming discovery.",
                 ));
             }
             check_retained_searches(state, None, Some(run_index), now)?;
