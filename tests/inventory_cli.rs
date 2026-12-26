@@ -1783,10 +1783,8 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
         canceled["action"]["outstanding_probe_id"],
         reserved["action"]["probe"]["probe_id"]
     );
-    assert_eq!(
-        canceled["action"]["next_action"],
-        "Read the full step output for this run."
-    );
+    let step = canceled["action"]["next_action"].as_str().unwrap();
+    assert!(step.contains("settle-cancelled-discovery"), "{step}");
 
     let probe = &reserved["action"]["probe"]["probe_id"];
     let proof = protected_fixture(
@@ -2108,10 +2106,8 @@ fn next_probe_guides_paused_and_cancel_requested_runs() {
         reserved["action"]["probe"]["probe_id"]
     );
     assert!(canceled["action"].get("probe").is_none());
-    assert_eq!(
-        canceled["action"]["next_action"],
-        "Read the full step output for this run."
-    );
+    let step = canceled["action"]["next_action"].as_str().unwrap();
+    assert!(step.contains("settle-cancelled-discovery"), "{step}");
 }
 
 /// The report fields `next-probe` shows plus the host's three attestation fields.
@@ -5282,6 +5278,11 @@ fn another_completion_supersedes_an_already_reserved_run() {
         "DISCOVERY_SUPERSEDED"
     );
     assert_eq!(brief["status"]["counts"]["discovery_unfinished"], 0);
+    let polled = call(&dir.0, json!({"kind":"next-probe","run_index":1}));
+    assert_eq!(
+        polled["action"]["next_action"],
+        "Prepare discovery again from the current inventory."
+    );
 }
 
 #[test]
