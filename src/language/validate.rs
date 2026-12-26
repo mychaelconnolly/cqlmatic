@@ -5931,13 +5931,14 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
             if class_start.is_none()
                 && let Some(&next) = chars.get(i + 1)
                 && REGEX_ESCAPE_LETTERS.contains(next)
-                && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic)
+                && let Some(&letter) = chars.get(i + 2).filter(|c| c.is_ascii_alphabetic())
+                && !(next == 's' && letter.is_ascii_uppercase())
             {
                 let path_segment = is_path_segment_prefix(&chars, i);
                 let drive = !path_segment
                     && is_drive_prefix(&chars, i)
                     && (next != 's' || has_other_backslash(&chars, i));
-                if (path_segment && next != 's') || drive {
+                if path_segment || drive {
                     return Some(next);
                 }
             }
