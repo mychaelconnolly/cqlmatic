@@ -2356,20 +2356,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "match" {
-            let glob = args.get("glob").and_then(|v| v.boolean()) == Some(true)
-                || known_args.get("mode").and_then(|v| v.text()) == Some("glob");
-            if glob
-                && ["field", "column"]
-                    .iter()
-                    .any(|k| matches!(args.get(*k), Some(Value::Array(_))))
-            {
-                self.emit(
-                    "CQL_GLOB_MATCH_KEYS",
-                    "Glob matching accepts a single scalar field and column, not arrays.",
-                    Some(c),
-                    false,
-                );
-            }
+            self.lookup_mode_values(c, &known_args);
             if args.contains_key("mode") && args.contains_key("glob") {
                 self.unsupported(
                     "CQL_UNSUPPORTED_MATCH_MODE",
@@ -3253,6 +3240,36 @@ impl Checker<'_> {
                     false,
                 );
             }
+        }
+    }
+
+    fn lookup_mode_values(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let mode = args.get("mode").and_then(|v| v.text());
+        let glob = mode == Some("glob") || args.get("glob").and_then(|v| v.boolean()) == Some(true);
+        let cidr = mode == Some("cidr");
+        if (glob || cidr)
+            && ["field", "column"]
+                .iter()
+                .any(|k| matches!(args.get(*k), Some(Value::Array(keys)) if keys.len() > 1))
+        {
+            self.emit(
+                if glob {
+                    "CQL_GLOB_MATCH_KEYS"
+                } else {
+                    "CQL_ARGUMENT_VALUE"
+                },
+                "Use mode=string for lookups with multiple keys. Glob and CIDR modes take one key.",
+                Some(call),
+                false,
+            );
+        }
+        if cidr && args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true) {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Remove ignoreCase=true when using mode=cidr.",
+                Some(call),
+                false,
+            );
         }
     }
 
