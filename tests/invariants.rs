@@ -6,7 +6,10 @@ use cqlmatic::{
     contracts::*,
     discovery::{self, DiscoverRequest},
     environment::{self, Pack, PackData},
-    language,
+    language::{
+        self,
+        ast::{Filter, Pattern, Step},
+    },
     network::{JobPolicy, SearchBackend, run_job},
     storage,
 };
@@ -944,7 +947,7 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     for query in [
         "x := count() + 1",
         "x := createEvents([\"injected\"]) + 1",
-        "eval(x=readFile(\"file\"))",
+        "eval(x=readFile(\"file.csv\"))",
         "groupBy([user], function=unknownAggregate())",
     ] {
         let result = app::check(
@@ -960,8 +963,8 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     }
     for query in [
         "count(field=\"\\u0000\")",
-        "eval(\"#type\"=\"changed\")",
-        "count(as=\"#tag\")",
+        "eval(\"\"=\"changed\")",
+        "count(as=\"\")",
         "split(field=items,by=\",\")",
     ] {
         let result = app::check(
@@ -1089,19 +1092,30 @@ fn identity_is_offline_and_bound_to_the_client_cloud_and_view() {
     assert!(cqlmatic::network::Credentials::load(Some(&path), &other).is_err());
 }
 
+/// Any text that a request can carry. The second part draws often what a query cannot hold as it is.
+const REQUEST_TEXT: &str = concat!(
+    "([^\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]",
+    "|[\\t\\n\\r\u{a0}\u{ad}\u{200b}\u{2028}\u{e000}\u{feff}*\\\\/\"A-Z:]){0,120}"
+);
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
-    fn literal_data_cannot_add_pipeline_stages(s in "[^\\x00-\\x1f]{0,120}") {
+    fn literal_data_cannot_add_pipeline_stages(s in REQUEST_TEXT) {
         let request: GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"filters":[{"op":"eq","field":"user","value":s}],"steps":[{"op":"count"}]}}})).unwrap();
         let result=app::generate(request,None);
-        if s.chars().any(char::is_control) {
+        if s.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\n'|'\r')) {
             prop_assert_eq!(result.outcome,Outcome::Invalid);
             prop_assert!(result.query.is_none());
         } else {
             prop_assert_eq!(result.outcome,Outcome::Ready);
             let parsed=language::parser::parse(result.query.as_ref().unwrap()).unwrap();
             prop_assert_eq!(parsed.steps.len(),2);
+            if let Step::Filter(Filter::Compare{value:Pattern::Text(text),..})=&parsed.steps[0] {
+                prop_assert_eq!(text,&s);
+            } else {
+                prop_assert!(s.contains('*'));
+            }
         }
     }
     #[test]

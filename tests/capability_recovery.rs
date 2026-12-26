@@ -21,7 +21,7 @@ const START: &str = "2026-01-01T00:00:00Z";
 const CONTEXT: &str = "synthetic-auth";
 const SESSION: &str = "synthetic-session";
 
-const UNRESOLVED: &str = "An earlier attempt in this capability checkpoint is unresolved. Reconcile it with submit-capability and its terminal settlement before another dispatch.";
+const UNRESOLVED: &str = "An earlier attempt in this capability checkpoint is unresolved. Settle it with submit-capability and its terminal settlement before another dispatch.";
 const OTHER_CONTEXT: &str = "The execution_context_id differs from the one this capability checkpoint was prepared with. Dispatch with that context; its cases cannot be prepared again under another context while this checkpoint can still dispatch them.";
 const OTHER_SESSION: &str = "The session_id differs from the host session this capability checkpoint was prepared with. Dispatch with that session, or use prepare-capabilities with host evidence for the new session.";
 const NOT_IN_RUN: &str = "This case is not in the capability checkpoint. Pause the checkpoint with pause-capabilities, then use prepare-capabilities for the cases it does not hold.";

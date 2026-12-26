@@ -265,16 +265,31 @@ pub(super) fn prepare(
     let uncertainty = history_status != "valid"
         || stale_records > 0
         || saved.as_ref().is_some_and(|saved| saved.truncated);
+    let partial = source.field_coverage.listing == FieldListingStatus::Partial;
+    let enough = source.field_coverage.counts.open().unmeasured == 0
+        && !source
+            .fields
+            .iter()
+            .any(|field| field.needs_measurement_proof);
+    let pending = !names.is_empty() && !enough || source.measurements != Progress::Done || partial;
+    let values = inventory::pending_values(&source.fields);
+    let values_step = (state.measures_values() && !values.is_empty())
+        .then(|| inventory::pending_values_step(&values));
     let detail = json!({
-        "pending":!names.is_empty() || source.measurements != Progress::Done
-            || source.field_coverage.listing == FieldListingStatus::Partial,"blocked_total":blockers.len(),
+        "pending":pending,"blocked_total":blockers.len(),
         "blocked_fields":blockers.iter().take(100).map(|(field, reason)| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
         "blocked_omitted":blockers.len().saturating_sub(100),"reason_counts":reasons,
         "retry_history":history_status,"retry_history_uncertain":uncertainty,"stale_retry_records":stale_records,
         "retry_history_file":destination,
         "retry_override":retry,
-        "next_action":if request.is_some() {
+        "next_action":if request.is_some() && !pending {
+            "This source needs no more measurements. Authorize the prepared request only when a query needs the population rate of these names."
+        } else if request.is_some() && partial && enough {
+            "This source needs no more measurements. It stays pending because its field listing is partial. Authorize the prepared request only when a query needs the population rate of these names."
+        } else if request.is_some() {
             "Review the dispositions and authorize the prepared request. Missing or stale local retry history cannot establish completion and may omit an earlier unsuccessful attempt."
+        } else if let Some(step) = &values_step {
+            step.as_str()
         } else {
             "No automatic request was prepared. Remaining gaps stay pending; inspect proof and listing coverage, choose a qualifying interval, or deliberately set retry:true for blocked fields after reviewing the reasons. Preparing never runs searches."
         },
@@ -282,12 +297,15 @@ pub(super) fn prepare(
     Ok((request, detail))
 }
 
-fn update(path: &Path, state: &InventoryState, proof: &Path) -> Result<(usize, bool), Diagnostic> {
-    let active = cumulative_pack(state)?
-        .current
-        .ok_or_else(|| fail("No active pack for residual retry history."))?;
-    let (request, audit) = native::audit_snapshot(state, proof, &active)?;
-    let index = inventory::ResidualEvidence::new(&active);
+fn update(
+    path: &Path,
+    state: &InventoryState,
+    proof: &Path,
+    active: Option<&Pack>,
+) -> Result<(usize, bool), Diagnostic> {
+    let active = active.ok_or_else(|| fail("No active pack for residual retry history."))?;
+    let (request, audit) = native::audit_snapshot(state, proof, active)?;
+    let index = inventory::ResidualEvidence::new(active);
     let (start, end) = interval(&request.start, &request.end)?;
     let (destination, owner, target) = identity(path, state)?;
     let (mut saved, invalid) = match read(&destination, &owner, &target) {
@@ -407,8 +425,14 @@ fn update(path: &Path, state: &InventoryState, proof: &Path) -> Result<(usize, b
 }
 
 /// Called with the inventory owner lock held, only after its durable commit succeeds.
-pub(super) fn after_import(path: &Path, state: &InventoryState, proof: &Path, reply: &mut Value) {
-    reply["residual_retry_record"] = match update(path, state, proof) {
+pub(super) fn after_import(
+    path: &Path,
+    state: &InventoryState,
+    proof: &Path,
+    active: Option<&Pack>,
+    reply: &mut Value,
+) {
+    reply["residual_retry_record"] = match update(path, state, proof, active) {
         Ok((count, recovered)) => json!({"status":"saved","records":count,"inventory_saved":true,
             "history_recovered":recovered}),
         Err(_) => json!({"status":"not-saved","inventory_saved":true,
