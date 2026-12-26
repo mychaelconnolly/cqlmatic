@@ -924,9 +924,10 @@ mod native_recovery;
 mod session;
 pub(crate) use native_proof::verify_retained_native_census_identity;
 pub use native_proof::{
-    NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
-    retained_native_snapshot_identity, verify_native_census, verify_native_census_identity,
-    verify_native_proof, verify_native_quiet_run, verify_native_snapshot,
+    NativeProof, QUIET_RUN_REFUSALS, bind_native_one_shot, execute_native_one_shot,
+    native_proof_run_id, retained_native_snapshot_identity, verify_native_census,
+    verify_native_census_identity, verify_native_proof, verify_native_quiet_run,
+    verify_native_snapshot,
 };
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,

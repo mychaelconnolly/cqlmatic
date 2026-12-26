@@ -1849,7 +1849,8 @@ fn next_probe_carries_on_when_the_answer_was_already_delivered() {
         &dir.0,
         json!({"kind":"next-probe","run_index":0,"answer":answer}),
     );
-    assert_eq!(again["action"]["state"], "needs-probes", "{again}");
+    assert_eq!(again["action"]["probe"], action["probe"], "{again}");
+    assert_eq!(again["action"]["dispatched"], false);
     assert_eq!(again["action"]["settled"], false);
     assert_eq!(
         again["action"]["outstanding_probe_id"],

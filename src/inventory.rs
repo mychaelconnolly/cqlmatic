@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod quiet;
 use quiet::Zero;
 pub use quiet::{
-    EventsEvidence, EventsSeen, KnownQuietSource, KnownQuietStatus, NativeVolume, QuietLeftOut,
-    native_volumes,
+    EventsEvidence, EventsSeen, KnownQuietSource, KnownQuietStatus, NO_ZERO, NativeVolume,
+    QuietLeftOut, native_volumes,
 };
 
 mod native_scout;
