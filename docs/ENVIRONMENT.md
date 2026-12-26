@@ -159,7 +159,7 @@ CQLmatic gives each nonempty sampled value one structural tag and stores only th
 | `domain_user` | A domain-qualified account, such as `SYNTH\analyst` |
 | `email` | An address such as `analyst@corp.example` |
 | `url` | An absolute `http` or `https` address with a host |
-| `hostname` | A dotted name ending in an alphabetic label, such as `auth.example.com`; a name ending in a common file suffix such as `.exe` or `.txt` is `text` |
+| `hostname` | A dotted name with a common domain ending. Two labels are enough for `.com`, `.net`, `.org`, `.edu`, `.gov`, `.mil`, `.arpa`, `.local`, `.lan` and `.example`, as in `auth.example.com`. Three are needed for `.internal`, `.corp`, `.intranet`, `.io`, `.co`, `.ai`, `.cloud` and many country codes, as in `www.example.de`. Any other dotted name is `text`, because user names such as `rosa.ruiz` and event names such as `user.signin` look the same |
 | `windows_path` | `C:\…`, `\\server\share`, `\…`, `.\…` or `..\…` |
 | `posix_path` | `/…`, `./…`, `../…` or `~/…` |
 | `iso8601` | An RFC 3339 timestamp with seconds and an explicit offset |

@@ -276,7 +276,10 @@ fn a_name_with_an_invisible_character_is_searched_with_its_escape_and_mapped() {
         assert!(text.contains(r#"count(field="\ufeffTimestamp""#), "{text}");
         assert!(text.contains(r#""Source\u00a0IP""#), "{text}");
         // Printable text stays as earlier releases wrote it.
-        assert!(text.contains("\"caf\u{e9} e\u{301} \u{2764}\u{fe0f} \u{1f525}\""), "{text}");
+        assert!(
+            text.contains("\"caf\u{e9} e\u{301} \u{2764}\u{fe0f} \u{1f525}\""),
+            "{text}"
+        );
         assert!(
             notices(&report, LEFT_OUT).is_empty(),
             "{:?}",

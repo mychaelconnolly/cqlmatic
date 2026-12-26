@@ -42,6 +42,18 @@ const FILE_SUFFIXES: [&str; 21] = [
     "exe", "dll", "sys", "bat", "cmd", "ps1", "sh", "py", "js", "json", "xml", "yaml", "yml",
     "log", "txt", "csv", "zip", "msi", "dmg", "bin", "so",
 ];
+/// Final labels that mark a host. User names (`rosa.ruiz`) and event names (`user.signin`) have
+/// the same written form, so any other dotted name is text.
+const HOST_ENDINGS: [&str; 10] = [
+    "com", "net", "org", "edu", "gov", "mil", "arpa", "local", "lan", "example",
+];
+/// Final labels that mark a host only after two more labels, because names of people and events
+/// can end in them too. Country codes that are common words, such as `in`, are left out.
+const LONG_HOST_ENDINGS: [&str; 39] = [
+    "internal", "corp", "intranet", "io", "co", "au", "br", "ca", "ch", "cn", "cz", "de", "dk",
+    "es", "eu", "fi", "fr", "gr", "hu", "ie", "il", "jp", "kr", "mx", "nl", "nz", "pl", "pt", "ro",
+    "ru", "se", "sg", "tr", "tw", "ua", "uk", "za", "ai", "cloud",
+];
 
 /// The tag of one value, or `None` for null and empty values.
 pub fn classify(value: &Value) -> Option<&'static str> {
@@ -61,6 +73,14 @@ pub fn classify(value: &Value) -> Option<&'static str> {
             let text = text.trim();
             (!text.is_empty()).then(|| classify_text(text))
         }
+    }
+}
+
+/// The tag that releases through 0.1.20 gave: they took every dotted name for a host.
+pub(crate) fn classify_through_0_1_20(value: &Value) -> Option<&'static str> {
+    match (classify(value), value) {
+        (Some("text"), Value::String(text)) if dns_name(text.trim(), true) => Some("hostname"),
+        (tag, _) => tag,
     }
 }
 
@@ -154,7 +174,7 @@ fn classify_text(text: &str) -> &'static str {
         "email"
     } else if let Some(tag) = numeric(text) {
         tag
-    } else if dns_name(text, true) {
+    } else if host_name(text) {
         "hostname"
     } else {
         "text"
@@ -306,6 +326,17 @@ fn numeric(text: &str) -> Option<&'static str> {
         return Some(whole.parse().map_or("integer", integer));
     }
     Some("integer")
+}
+
+fn host_name(text: &str) -> bool {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let ends = |endings: &[&str]| {
+        name.rsplit('.')
+            .next()
+            .is_some_and(|last| endings.iter().any(|end| last.eq_ignore_ascii_case(end)))
+    };
+    dns_name(text, true)
+        && (ends(&HOST_ENDINGS) || name.split('.').count() > 2 && ends(&LONG_HOST_ENDINGS))
 }
 
 /// Two or more DNS labels ending in an alphabetic label. A standalone name ending in a common
