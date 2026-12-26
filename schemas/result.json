@@ -534,6 +534,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "values_not_compared": {
+          "description": "Mapped fields whose case-sensitive text comparisons had no sampled string values.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

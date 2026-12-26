@@ -6750,7 +6750,7 @@ impl InventoryState {
             if self.quick_depth == QuickDepth::SourcesOnly {
                 request.depth = discovery::DiscoveryDepth::SourcesOnly;
             } else {
-                request.max_population_fields_per_source = Some(20);
+                request.max_population_fields_per_source = Some(discovery::QUICK_POPULATION_LIMIT);
             }
         }
         discovery::validate_request(&request)?;
