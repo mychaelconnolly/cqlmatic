@@ -58,6 +58,7 @@ pub const REFRESH_SECONDS: u64 = 300;
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
 pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
 
+pub const UNRESOLVED_REFRESH: &str = "An unresolved refresh blocks other searches. Submit settle-refresh with its attempt_id and evidence_file first.";
 pub const IMPORT_REFRESH: &str = "The refresh search is settled and its result is not imported. Submit import-refresh with its attempt_id, the saved result_file and retrieved_at.";
 
 /// How a source outside the target gets into it. `confirm-target` replaces the whole selection.
@@ -2612,7 +2613,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     }
     if blocker == "termination-unresolved" {
         notices.push(json!({"code":"REFRESH_SETTLEMENT_REQUIRED","severity":"warning",
-            "message":"Refresh termination is unresolved. Reconcile the exact attempt before another search. Lost, client-wait, transport or unrecognized errors stay unresolved. Use timed-out for a hosted cutoff, not-started for a start rejection, or for a poll failure set search_started_at to the answer's arrival time and lifetime-expired after the provider lifetime."}));
+            "message":"Refresh termination is unresolved. Settle the exact attempt with settle-refresh before another search. Lost, client-wait, transport or unrecognized errors stay unresolved. Use timed-out for a hosted cutoff, not-started for a start rejection, or for a poll failure set search_started_at to the answer's arrival time and lifetime-expired after the provider lifetime."}));
     } else if blocker == "awaiting-host-settlement" {
         notices.push(json!({"code":"REFRESH_AWAITING_HOST_SETTLEMENT","severity":"info",
             "message":"Refresh dispatch was recorded. Await the original host result and exact settlement before another search. The recorded phase does not establish backend execution."}));
@@ -2637,7 +2638,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     }
     if discovery_recovery > 0 {
         notices.push(json!({"code":"DISCOVERY_RECOVERY_RECORDED","severity":"warning",
-            "message":"Discovery has recorded unresolved termination or cleanup. Reconcile the saved attempt before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
+            "message":"Discovery has recorded unresolved termination or cleanup. Settle the saved attempt with next-probe before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
     } else if !discovery_work.is_empty() {
         let message = if discovery_blocks {
             "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
@@ -4836,9 +4837,7 @@ impl InventoryState {
             ));
         }
         if self.refresh_blocked() {
-            return Err(fail(
-                "Reconcile the exact unresolved refresh before preparing another attempt.",
-            ));
+            return Err(fail(UNRESOLVED_REFRESH));
         }
         if automatic && !self.refresh_settings.automatic {
             return Err(fail(
@@ -4862,7 +4861,7 @@ impl InventoryState {
         }
         if self.scout_awaiting_capture() {
             return Err(fail(
-                "Finish or safely reconcile pending scouting before preparing refresh; its progress is retained.",
+                "A scout is prepared and its result is not imported. Submit import-scout with result_file and retrieved_at before preparing a refresh; its progress is retained.",
             ));
         }
         let target = self
@@ -4950,7 +4949,7 @@ impl InventoryState {
             .ok_or_else(|| fail("Unknown exact refresh attempt."))?;
         if attempt.phase != RefreshPhase::Prepared || attempt.session_id != session_id {
             return Err(fail(
-                "Dispatch requires the exact prepared refresh and verified host session; dispatched attempts must be reconciled, never retried.",
+                "Dispatch requires the exact prepared refresh and verified host session; an attempt that was already dispatched is never retried. Submit settle-refresh with its attempt_id and evidence_file.",
             ));
         }
         if environment::parse_time(now)? < environment::parse_time(&attempt.prepared_at)? {
@@ -6993,7 +6992,7 @@ pub(crate) fn validate_refresh_settlement(
                 .as_deref()
                 .ok_or_else(|| fail("No dispatched refresh lifetime exists."))?,
         )?;
-        let started = environment::parse_time(report.search_started_at.as_deref().ok_or_else(|| fail("Lifetime reconciliation requires host-attested search_started_at. For a recognized poll failure from the hosted search tool, use the answer's arrival time and wait the retained provider lifetime."))?)?;
+        let started = environment::parse_time(report.search_started_at.as_deref().ok_or_else(|| fail("A lifetime settlement requires host-attested search_started_at. For a recognized poll failure from the hosted search tool, use the answer's arrival time and wait the retained provider lifetime."))?)?;
         if started < dispatched
             || recorded - started
                 < time::Duration::seconds(attempt.search_lifetime_seconds()? as i64)
