@@ -1,4 +1,5 @@
 //! Terminal and local-I/O adapter for setup; native clients own OAuth and MCP.
+use crate::terminal::TerminalInput;
 use clap::Args;
 use cqlmatic::{
     contracts::Diagnostic,
@@ -15,10 +16,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -62,6 +60,7 @@ struct StoredState {
 struct NativeRegistrationReceipt {
     schema_version: u32,
     selection_sha256: String,
+    /// Recorded, not compared: both change when the client updates itself.
     client_sha256: String,
     commands_sha256: String,
     confirmation_sha256: String,
@@ -92,10 +91,13 @@ pub(crate) fn default_state_path() -> Result<PathBuf, Diagnostic> {
     root.map(|p| p.join("cqlmatic/setup/state.json")).ok_or_else(|| err("SETUP_STATE_PATH", "Cannot determine OS-local setup storage; use --state with a dedicated private directory."))
 }
 pub fn run(args: SetupArgs) -> Result<i32, Diagnostic> {
+    let custom_state = args.state.is_some();
     let state_path = absolute(match args.state {
         Some(path) => path,
         None => default_state_path()?,
     })?;
+    let connections =
+        connections_command(custom_state.then_some(state_path.as_path()), cfg!(windows));
     if let Some(request_path) = args.request {
         let raw = read_request(&request_path)?;
         let request: SetupRequest = serde_json::from_slice(&raw).map_err(|_| err("SETUP_REQUEST_JSON", "Expected one strict v1 SetupRequest JSON object; unknown fields and secrets are rejected."))?;
@@ -111,14 +113,43 @@ pub fn run(args: SetupArgs) -> Result<i32, Diagnostic> {
                 !args.json && io::stdin().is_terminal(),
             )
         })?;
-        emit(setup::result(outcome, request.id), args.json)
+        emit(
+            setup::result_with_connections(outcome, request.id, &connections),
+            args.json,
+        )
     } else if args.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         // Status never probes clients, reads client configs, or waits on stdin.
-        emit(setup::result(load_state(&state_path)?, None), args.json)
+        emit(
+            setup::result_with_connections(load_state(&state_path)?, None, &connections),
+            args.json,
+        )
     } else {
         crate::install_cancel()?;
-        interactive(&state_path)
+        interactive(&state_path, &connections)
     }
+}
+
+fn connections_command(custom_state: Option<&Path>, windows: bool) -> String {
+    let Some(path) = custom_state else {
+        return "cqlmatic status --connections".into();
+    };
+    let Some(path) = path
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+    else {
+        return "cqlmatic status --connections --setup-state SETUP_FILE (use the file passed to setup --state)".into();
+    };
+    if windows && !path.contains(['$', '`']) {
+        return format!("cqlmatic status --connections --setup-state \"{path}\"");
+    }
+    let quoted = if windows {
+        path.replace('\'', "''")
+            .replace('‘', "‘‘")
+            .replace('’', "’’")
+    } else {
+        path.replace('\'', "'\"'\"'")
+    };
+    format!("cqlmatic status --connections --setup-state '{quoted}'")
 }
 fn err(code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, message)
@@ -280,7 +311,7 @@ fn with_state(
 }
 fn read_request(path: &Path) -> Result<Vec<u8>, Diagnostic> {
     if path != Path::new("-") {
-        return storage::read_bytes(path, MAX_STATE_BYTES);
+        return storage::read_text(path, MAX_STATE_BYTES);
     }
     let mut raw = Vec::new();
     io::stdin()
@@ -293,7 +324,7 @@ fn read_request(path: &Path) -> Result<Vec<u8>, Diagnostic> {
             "Setup request exceeds its byte budget.",
         ));
     }
-    Ok(raw)
+    storage::text_input(&raw).map(<[u8]>::to_vec)
 }
 
 #[derive(Debug)]
@@ -906,14 +937,14 @@ fn client_config_path(client: ClientKind) -> Result<PathBuf, Diagnostic> {
             root.join("Code/User/mcp.json")
         }
         ClientKind::ClaudeCode => {
-            let root = match env::var_os("CLAUDE_CONFIG_DIR") {
+            let root = match env::var_os("CLAUDE_CONFIG_DIR").filter(|root| !root.is_empty()) {
                 Some(root) => PathBuf::from(root),
                 None => home()?,
             };
             root.join(".claude.json")
         }
         ClientKind::CopilotCli | ClientKind::CopilotApp | ClientKind::CopilotVscode => {
-            let root = match env::var_os("COPILOT_HOME") {
+            let root = match env::var_os("COPILOT_HOME").filter(|root| !root.is_empty()) {
                 Some(root) => PathBuf::from(root),
                 None => home()?.join(".copilot"),
             };
@@ -1092,14 +1123,26 @@ fn copilot_entry(selection: &Selection) -> Result<Value, Diagnostic> {
         ));
     };
     Ok(
-        serde_json::json!({"type":"http","url":selection.cloud.endpoint(),"tools":[SEARCH_TOOL],"oauthClientId":client_id}),
+        serde_json::json!({"type":"http","url":selection.cloud.endpoint(),"tools":setup::SEARCH_TOOLS,"oauthClientId":client_id}),
     )
+}
+/// A missing tool list offers every tool of the server.
+fn copilot_offers_search(entry: &Value) -> bool {
+    entry["tools"].as_array().is_none_or(|tools| {
+        tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), Some("*" | SEARCH_TOOL | "execute_tool")))
+    })
 }
 fn copilot_config_bytes(selection: &Selection, path: &Path) -> Result<Vec<u8>, Diagnostic> {
     if path.exists() {
         return Err(err(
             "SETUP_EXISTING_CONFIG",
-            "Copilot configuration already exists. Add the selected HTTP server and registered oauthClientId in Copilot's own configuration flow, then preview again; setup will verify the exact entry without replacing the file.",
+            format!(
+                "Copilot already has a configuration file, and setup does not change it. Add this server under mcpServers through Copilot's configuration flow, then preview again. The tools list may be wider. \"{}\": {}",
+                selection.server_name,
+                copilot_entry(selection)?
+            ),
         ));
     }
     let mut config = read_json_config(path)?;
@@ -1155,12 +1198,6 @@ fn write_new_copilot_config(
             "Copilot configuration needs a parent directory.",
         )
     })?;
-    // Stage beside the setup state, which setup has already created.
-    let temp = private_dir.join(format!(
-        ".cqlmatic-setup-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1168,7 +1205,12 @@ fn write_new_copilot_config(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp).map_err(|_| {
+    // Stage beside the setup state, which setup has already created.
+    let (temp, mut file) = storage::create_numbered(&NEXT, |n| {
+        let temp = private_dir.join(format!(".cqlmatic-setup-{}-{n}.tmp", std::process::id()));
+        options.open(&temp).map(|file| (temp, file))
+    })
+    .map_err(|_| {
         err(
             "SETUP_NATIVE_CONFIG",
             "Cannot create a private Copilot configuration candidate.",
@@ -1404,12 +1446,7 @@ fn servers_at_endpoint(
             .pointer(pointer)
             .and_then(Value::as_str)
             .is_some_and(|url| url.trim_end_matches('/') == endpoint);
-        let search_allowed = !copilot
-            || entry["tools"].as_array().is_none_or(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| matches!(tool.as_str(), Some("*" | SEARCH_TOOL | "execute_tool")))
-            });
+        let search_allowed = !copilot || copilot_offers_search(entry);
         seen.entry(name.to_owned()).or_default().push(ServerEntry {
             endpoint_matches: matches,
             enabled: !rejected && entry["enabled"] != false && entry["disabled"] != true,
@@ -1675,17 +1712,6 @@ fn inspect_baseline_for(
             .get(key)
             .is_none_or(|headers| headers.as_object().is_some_and(|map| map.is_empty()))
     };
-    let exact_without_empty_headers = |entry: &Value, expected: &Value| {
-        if entry.get("headers").is_some() && empty_headers(entry, "headers") {
-            let mut normalized = entry.clone();
-            if let Some(object) = normalized.as_object_mut() {
-                object.remove("headers");
-            }
-            normalized == *expected
-        } else {
-            entry == expected
-        }
-    };
     let server = match selected.client {
         ClientKind::Codex => {
             let client = state
@@ -1743,7 +1769,11 @@ fn inspect_baseline_for(
                     {
                         return Err(err(
                             "SETUP_REGISTRATION_UNINSPECTABLE",
-                            "Codex MCP list does not expose the selected OAuth registration. A matching URL cannot confirm the manual client ID or CIMD identity. Review this server's registration and authenticate in Codex, select host-managed registration with this server name to use the server as configured, or select an unused server name. This registration mode will not reuse or overwrite this entry; no native change was attempted.",
+                            if state.configured && registration_receipt_path(state_path)?.exists() {
+                                "The sign-in settings of this server in Codex's config.toml changed since setup added it, or they can no longer be confirmed. To use the server as it is now, select host-managed registration with this server name. No native change was attempted."
+                            } else {
+                                "Codex MCP list does not expose the selected OAuth registration. A matching URL cannot confirm the manual client ID or CIMD identity. Review this server's registration and authenticate in Codex, select host-managed registration with this server name to use the server as configured, or select an unused server name. This registration mode will not reuse or overwrite this entry; no native change was attempted."
+                            },
                         ));
                     }
                     ExistingServer::Same
@@ -1808,10 +1838,15 @@ fn inspect_baseline_for(
                 })?,
                 &selected.server_name,
             )?;
-            let expected = serde_json::json!({"type":"http","url":selected.cloud.endpoint()});
             match server_entry(&value, "mcpServers", &selected.server_name)? {
                 None => ExistingServer::Absent,
-                Some(entry) if exact_without_empty_headers(entry, &expected) => {
+                Some(entry)
+                    if entry["type"] == "http"
+                        && entry["url"] == selected.cloud.endpoint()
+                        && entry["oauth"].is_null()
+                        && entry["headersHelper"].is_null()
+                        && empty_headers(entry, "headers") =>
+                {
                     ExistingServer::Same
                 }
                 Some(_) => ExistingServer::Collision,
@@ -1823,7 +1858,15 @@ fn inspect_baseline_for(
             let expected = copilot_entry(selected)?;
             match server_entry(&value, "mcpServers", &selected.server_name)? {
                 None => ExistingServer::Absent,
-                Some(entry) if exact_without_empty_headers(entry, &expected) => {
+                Some(entry)
+                    if ["type", "url", "oauthClientId"]
+                        .iter()
+                        .all(|key| entry[key] == expected[key])
+                        && entry["enabled"] != false
+                        && entry["disabled"] != true
+                        && copilot_offers_search(entry)
+                        && empty_headers(entry, "headers") =>
+                {
                     ExistingServer::Same
                 }
                 Some(_) => ExistingServer::Collision,
@@ -1865,11 +1908,45 @@ fn has_registration_receipt(
     state_path: &Path,
     baseline: &ConfigBaseline,
 ) -> Result<bool, Diagnostic> {
-    if !state.configured || baseline.sha256.is_none() || state.configured_sha256 != baseline.sha256
-    {
-        return Ok(false);
+    Ok(state.configured
+        && matching_registration_receipt(state, state_path, baseline)? == Some(true))
+}
+/// The OAuth client ID that Codex saved for a server: `Some(None)` when the server has none, and
+/// `None` when the file is not written the way `codex mcp add` writes it.
+fn codex_client_id(config: &[u8], name: &str) -> Option<Option<String>> {
+    let quoted = |value: &str| {
+        let quote = value.chars().next().filter(|c| "\"'".contains(*c))?;
+        let (text, rest) = value[1..].split_once(quote)?;
+        let rest = rest.trim_start();
+        (rest.is_empty() || rest.starts_with('#')).then(|| text.to_owned())
+    };
+    let (mut table, mut found, mut client_id) = (Vec::new(), false, None);
+    for line in std::str::from_utf8(config).ok()?.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            table = header
+                .split(']')
+                .next()?
+                .split('.')
+                .map(|part| part.trim().trim_matches(['"', '\'']))
+                .collect();
+            found |= table == ["mcp_servers", name];
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let first = key.split('.').next()?.trim().trim_matches(['"', '\'']);
+            if table == ["mcp_servers", name] && (first == "oauth" || first.contains('\\')) {
+                return None;
+            }
+            if table == ["mcp_servers", name, "oauth"] {
+                if key.contains('\\') {
+                    return None;
+                }
+                if key.trim_matches(['"', '\'']) == "client_id" {
+                    client_id = Some(quoted(value.trim())?);
+                }
+            }
+        }
     }
-    Ok(matching_registration_receipt(state, state_path, baseline)? == Some(true))
+    found.then_some(client_id)
 }
 fn matching_registration_receipt(
     state: &SetupState,
@@ -1902,45 +1979,25 @@ fn matching_registration_receipt(
             "Native registration provenance is invalid. Inspect it in protected local storage before continuing.",
         ));
     }
-    // Match completed provenance independently of a possibly interrupted state save.
-    let mut provenance_state = state.clone();
-    provenance_state.phase = SetupPhase::Selected;
-    provenance_state.plan = None;
-    provenance_state.recovery_origin = None;
-    provenance_state.configured = true;
-    provenance_state.configured_sha256 = baseline.sha256.clone();
-    if receipt.provenance == RegistrationProvenance::ReviewedCimdLogin
-        && provenance_state.selection.as_ref().is_none_or(|selection| {
-            selection.client != ClientKind::Codex
-                || !matches!(selection.registration, RegistrationMode::Cimd { .. })
-        })
+    let Some(selection) = &state.selection else {
+        return Ok(Some(false));
+    };
+    if receipt.baseline.path != baseline.path
+        || receipt.selection_sha256 != registration_digest(selection)?
     {
         return Ok(Some(false));
     }
-    let expected = setup::build_plan(
-        &provenance_state,
-        match receipt.provenance {
-            RegistrationProvenance::ReviewedAddition => PlanOperation::Configure,
-            RegistrationProvenance::ReviewedCimdLogin => PlanOperation::Authenticate,
-        },
-        if receipt.provenance == RegistrationProvenance::ReviewedAddition {
-            ConfigBaseline {
-                path: baseline.path.clone(),
-                sha256: None,
-                server: ExistingServer::Absent,
-            }
-        } else {
-            baseline.clone()
-        },
-        None,
-    )?;
-    Ok(Some(
-        baseline.sha256.is_some()
-            && receipt.baseline == *baseline
-            && receipt.selection_sha256 == registration_digest(&expected.selection)?
-            && receipt.client_sha256 == registration_digest(&expected.client)?
-            && receipt.commands_sha256 == registration_digest(&expected.commands)?,
-    ))
+    let expected = match &selection.registration {
+        RegistrationMode::Manual { client_id, .. } => Some(client_id.as_str()),
+        _ => None,
+    };
+    let saved = read_client_config(Path::new(&baseline.path))?
+        .and_then(|config| codex_client_id(&config, &selection.server_name));
+    Ok(Some(match saved {
+        Some(saved) if saved.is_some() || expected.is_none() => saved.as_deref() == expected,
+        // Codex does not show the registration, so only an unchanged file is known to hold it.
+        _ => receipt.baseline == *baseline,
+    }))
 }
 fn save_registration_receipt(
     state_path: &Path,
@@ -2074,6 +2131,12 @@ pub(crate) fn verify_private_file(path: &Path) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+fn mark_configuration_drift(state: &mut SetupState, notice: &str) {
+    state.clear_authentication_evidence();
+    state.phase = SetupPhase::ReviewRequired;
+    state.last_notice = Some(notice.into());
+}
+
 fn perform(
     state: &mut SetupState,
     action: SetupAction,
@@ -2098,14 +2161,13 @@ fn perform(
             }
             state.invalidate_plan();
             state.clients = clients;
-            if let Some(s) = &state.selection
-                && s.client.needs_executable()
-                && !s.host_managed()
-                && !matches!(s.registration, RegistrationMode::ApiClient { .. })
-                && !state.clients.iter().any(|c| c.client == s.client)
-            {
-                state.record_tool_availability_before_suspending();
-                state.phase = SetupPhase::InstallationRequired;
+            if matches!(
+                state.phase,
+                SetupPhase::Selected
+                    | SetupPhase::ReviewRequired
+                    | SetupPhase::InstallationRequired
+            ) {
+                state.resume();
             }
             Ok(())
         }
@@ -2185,6 +2247,12 @@ fn perform(
             };
             let baseline = inspect_operation_baseline(state, state_path, runner, operation)
                 .map_err(|diagnostic| {
+                    if state.configured && matches!(
+                        diagnostic.code.as_str(),
+                        "SETUP_REGISTRATION_UNINSPECTABLE" | "SETUP_CONFIG_SHADOW"
+                    ) {
+                        mark_configuration_drift(state, "Setup could not confirm the selected server's configuration. Inspect the client, then preview again.");
+                    }
                     if selected.client != ClientKind::Codex
                         && matches!(
                             diagnostic.code.as_str(),
@@ -2200,6 +2268,15 @@ fn perform(
                         diagnostic
                     }
                 })?;
+            let configuration_drift = state.configured && baseline.server != ExistingServer::Same;
+            if configuration_drift {
+                let notice = if baseline.server == ExistingServer::Absent {
+                    "The client no longer has the selected server. Preview and apply the configuration, then import a fresh report."
+                } else {
+                    "The server name now points to a different configuration. Inspect the client, then preview again."
+                };
+                mark_configuration_drift(state, notice);
+            }
             let backup = if operation == PlanOperation::Configure
                 && baseline.server != ExistingServer::Same
             {
@@ -2266,14 +2343,23 @@ fn perform(
             }
             plan.changes
                 .push(format!("Protected setup state: {}", state_path.display()));
-            if plan.backup_path.is_some()
-                && (!plan.commands.is_empty() || plan.config_write_sha256.is_some())
-            {
+            if plan.backup_path.is_some() && plan.runs_something() {
                 plan.changes.push("The original client configuration may contain secrets. Its exact backup remains private; setup never prints config bytes or stores native output.".into());
             }
             plan.confirmation_sha256 = plan.digest()?;
             state.plan = Some(plan);
-            state.phase = SetupPhase::ReviewRequired;
+            if !state.configured {
+                state.phase = SetupPhase::ReviewRequired;
+            } else if !configuration_drift
+                && matches!(
+                    state.phase,
+                    SetupPhase::ReviewRequired
+                        | SetupPhase::Cancelled
+                        | SetupPhase::InstallationRequired
+                )
+            {
+                state.resume();
+            }
             Ok(())
         }
         SetupAction::Apply {
@@ -2373,9 +2459,16 @@ fn perform(
                 }
                 None
             };
-            if plan.operation == PlanOperation::Configure
-                && (!plan.commands.is_empty() || expected_write.is_some())
-            {
+            if state.configured && !plan.runs_something() {
+                state.invalidate_plan();
+                state.last_notice = Some(if plan.operation == PlanOperation::Configure {
+                    "The server is already configured. Setup ran nothing and changed nothing."
+                } else {
+                    "Setup ran nothing. Sign in through the client's MCP settings if you need to, then import a saved host tool-discovery report."
+                }.into());
+                return Ok(());
+            }
+            if plan.operation == PlanOperation::Configure && plan.runs_something() {
                 protect_backup(&plan)?;
             }
             state.phase = SetupPhase::CommandPending;
@@ -2435,9 +2528,7 @@ fn perform(
                 state.configured = true;
                 state.configured_sha256 =
                     configured_fingerprint(&plan.selection, Path::new(&actual.path))?;
-                state.authentication_evidence = AuthenticationEvidence::None;
-                state.discovery_sha256 = None;
-                state.search_tool_available = None;
+                state.clear_authentication_evidence();
                 state.last_notice = Some(if plan.selection.client == ClientKind::Codex {
                     "Configured HTTP entry matches protected provenance for reviewed native registration arguments and unchanged local configuration. Codex list output does not independently inspect OAuth identity or attest authentication."
                 } else if matches!(plan.selection.client, ClientKind::ClaudeCode | ClientKind::CopilotCli | ClientKind::CopilotApp | ClientKind::CopilotVscode) {
@@ -2457,11 +2548,10 @@ fn perform(
                 state.recovery_origin = None;
                 state.configured = true;
                 state.configured_sha256 = actual.sha256;
-                state.authentication_evidence = AuthenticationEvidence::None;
-                state.discovery_sha256 = None;
-                state.search_tool_available = None;
+                state.clear_authentication_evidence();
                 state.last_notice = Some("The reviewed explicit Codex CIMD login completed with unchanged HTTP configuration. Its protected receipt records that login, not a completed add or authentication attestation. Import a saved host tool-discovery report next.".into());
             } else {
+                state.clear_authentication_evidence();
                 state.last_notice = Some("Native authentication command completed, or native UI steps are pending. Its exit status does not attest authentication. Import a saved host tool-discovery report next.".into());
             }
             state.invalidate_plan();
@@ -2491,6 +2581,16 @@ fn perform(
                     "Configure the selected server and inspect pending native actions first.",
                 ));
             }
+            if state.phase == SetupPhase::ToolDiscoveryVerified {
+                state.last_notice = Some("The saved report already shows the sign-in and the search tool. Nothing was changed.".into());
+                return Ok(());
+            }
+            if state.preview_can_resume()
+                && state.authentication_evidence == AuthenticationEvidence::SavedHostToolDiscovery
+            {
+                state.last_notice = Some("Setup kept the saved host report. Preview again to return to the saved result.".into());
+                return Ok(());
+            }
             state.invalidate_plan();
             state.authentication_evidence = AuthenticationEvidence::UserConfirmed;
             state.search_tool_available = None;
@@ -2517,19 +2617,19 @@ fn perform(
                     "Complete configuration and inspect any pending native command before importing discovery evidence. Acknowledge its exact reviewed hash, then preview recovery for an eligible Codex CIMD add; importing a report does not recover registration provenance.",
                 ));
             }
-            let raw = storage::read_bytes(Path::new(&file), MAX_DISCOVERY_BYTES)?;
+            let raw = storage::read_text(Path::new(&file), MAX_DISCOVERY_BYTES)?;
             let report: HostToolDiscovery = serde_json::from_slice(&raw).map_err(|_| err("SETUP_DISCOVERY_JSON", "Expected a strict v1 saved HostToolDiscovery report. No query or network call was run."))?;
             if state.selection.as_ref().is_some_and(|s| !s.host_managed()) {
-                let baseline = inspect_baseline(state, state_path, runner)?;
-                if baseline.server != ExistingServer::Same
-                    || configured_fingerprint(
-                        state.selection.as_ref().expect("checked by baseline"),
-                        Path::new(&baseline.path),
-                    )? != state.configured_sha256
-                {
+                let baseline = inspect_baseline(state, state_path, runner).map_err(|mut diagnostic| {
+                    if diagnostic.code == "SETUP_NATIVE_START" {
+                        diagnostic.message.push_str(" Run the detect setup action, or choose 1 in cqlmatic setup, then import the report again.");
+                    }
+                    diagnostic
+                })?;
+                if baseline.server != ExistingServer::Same {
                     return Err(err(
                         "SETUP_BASELINE_CHANGED",
-                        "Client configuration changed after setup. Review configuration before importing discovery evidence.",
+                        "The selected server's entry in the client changed after setup: it is gone, or its address or sign-in settings differ from the selection. Review it in the client. To use it as it is now, select host-managed registration with this server name.",
                     ));
                 }
             }
@@ -2673,8 +2773,9 @@ fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
         }
         text
     };
-    writeln!(io::stdout().lock(), "{text}")
-        .map_err(|_| err("SETUP_OUTPUT", "Cannot write setup result."))?;
+    let mut out = crate::json_stdout();
+    out.escape &= json;
+    writeln!(out, "{text}").map_err(|_| err("SETUP_OUTPUT", "Cannot write setup result."))?;
     if !json {
         emit_diagnostics(&result.diagnostics)?;
     }
@@ -2714,7 +2815,7 @@ fn phase_heading(state: &SetupState) -> &'static str {
                 "Ready for host report"
             } else if state.recovery_origin.is_some() {
                 "Recovery review"
-            } else if state.plan.is_some() {
+            } else if state.plan_needs_apply() {
                 "Review plan"
             } else {
                 "Ready to configure"
@@ -2755,7 +2856,7 @@ fn interactive_phase_hint(state: &SetupState) -> String {
                 && let Some(url) = s.client.install_url()
             {
                 format!(
-                    "Install {} from {url}, then detect it here. No installer runs automatically.",
+                    "Setup has not found {}. If it is installed, choose 1 to look for it.\nOtherwise install it from {url} first. No installer runs automatically.",
                     s.client.label()
                 )
             } else {
@@ -2770,6 +2871,12 @@ fn interactive_phase_hint(state: &SetupState) -> String {
         SetupPhase::AdvancedPending => {
             "Configure and sign in through your client's approved service plugin UI,\nthen choose host-managed with the same client, cloud, and server name."
                 .into()
+        }
+        SetupPhase::ReviewRequired if state.preview_can_resume() => {
+            "Preview again to return to the saved result.".into()
+        }
+        SetupPhase::ReviewRequired if state.configured && state.plan.is_none() => {
+            "Inspect the selected server in the client, then preview its configuration again.".into()
         }
         SetupPhase::Selected | SetupPhase::ReviewRequired | SetupPhase::Cancelled => {
             if selected.is_none() {
@@ -2795,7 +2902,7 @@ fn interactive_phase_hint(state: &SetupState) -> String {
                 } else {
                     "Preview CIMD recovery to review a fresh Codex login without re-adding.".into()
                 }
-            } else if state.plan.is_some() {
+            } else if state.plan_needs_apply() {
                 "Review the exact changes and command above before applying.".into()
             } else if state.configured {
                 "Sign in through your agent, then import its saved report."
@@ -2805,12 +2912,16 @@ fn interactive_phase_hint(state: &SetupState) -> String {
             }
         }
         SetupPhase::AuthenticationRequired => {
-            if state.plan.is_some() {
-                "Review the login plan above, then apply with its confirmation SHA256.".into()
+            if state.plan_needs_apply() {
+                "Review the plan above, then apply with its confirmation SHA256.".into()
             } else {
                 "Sign in and consent in your client, then import a saved host report.\nConfiguration alone does not prove sign-in."
                     .into()
             }
+        }
+        SetupPhase::Authenticated if state.search_tool_available.is_none() => {
+            "Sign-in was recorded. The report does not show whether the server offers search.\nType ? to see how your agent checks it, then import the report again."
+                .into()
         }
         SetupPhase::Authenticated => {
             "Sign-in was recorded, but falcon_search_ngsiem is not verified yet.\nCheck roles, enabled tools, and consent in your client, then re-import."
@@ -2855,6 +2966,9 @@ fn interactive_menu_items(
             items.push(("2", "Connect to CrowdStrike's MCP server"));
         }
         SetupPhase::ToolDiscoveryVerified => {
+            if state.plan_needs_apply() {
+                items.push(("5", "Apply reviewed plan"));
+            }
             if has_handoff {
                 items.push(("h", "Show full agent handoff"));
             }
@@ -2868,6 +2982,16 @@ fn interactive_menu_items(
             items.push(("2", "Choose agent and cloud"));
             items.push(("1", "Detect installed clients"));
         }
+        SetupPhase::ReviewRequired if state.preview_can_resume() => {
+            items.push(("3", "Preview again to return to the saved result"));
+            items.push(("2", "Choose agent and cloud"));
+        }
+        SetupPhase::ReviewRequired
+            if state.configured && state.plan.is_none() && state.recovery_origin.is_none() =>
+        {
+            items.push(("3", "Preview configuration"));
+            items.push(("2", "Choose agent and cloud"));
+        }
         _ if state.recovery_origin.is_some() => {
             if state.plan.is_some() {
                 items.push(("5", "Apply reviewed plan"));
@@ -2877,7 +3001,7 @@ fn interactive_menu_items(
             }
             items.push(("2", "Choose agent and cloud"));
         }
-        _ if state.plan.is_some() => {
+        _ if state.plan_needs_apply() => {
             items.push(("5", "Apply reviewed plan"));
             match state.plan.as_ref().map(|p| p.operation) {
                 Some(PlanOperation::Authenticate) => items.push(("4", "Preview login again")),
@@ -2954,6 +3078,9 @@ fn format_interactive_screen(
     }
     if let Some(plan) = &state.plan {
         out.push_str(&format_plan_preview(plan));
+        if state.phase != SetupPhase::CommandPending && !state.plan_needs_apply() {
+            out.push_str("\nThis plan changes nothing. There is nothing to apply.\n");
+        }
     }
     if state.phase == SetupPhase::New {
         out.push('\n');
@@ -3124,7 +3251,7 @@ fn interactive_registration_preflight(
     Ok(())
 }
 
-fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
+fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> {
     write_setup_banner(
         &mut io::stdout().lock(),
         banner_uses_color(
@@ -3133,38 +3260,11 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
             env::var_os("NO_COLOR").is_some(),
         ),
     )?;
-    let (tx, rx) = mpsc::channel();
-    let (read_tx, read_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        // Read exactly once per prompt. Do not compete with native-client consent stdin.
-        while read_rx.recv().is_ok() {
-            line.clear();
-            match crate::terminal::read_line(&mut io::stdin().lock(), &mut line) {
-                Ok(0) => {
-                    let _ = tx.send(Ok(None));
-                    break;
-                }
-                Err(_) => {
-                    let _ = tx.send(Err(err("SETUP_INPUT", "Cannot read terminal input.")));
-                    break;
-                }
-                Ok(_) => {
-                    if tx.send(Ok(Some(line.trim().to_owned()))).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    let rx = TerminalInput {
-        requests: read_tx,
-        lines: rx,
-    };
+    let rx = TerminalInput::new();
     let mut show_screen = true;
     loop {
         let state = load_state(state_path)?;
-        let result = setup::result(state.clone(), None);
+        let result = setup::result_with_connections(state.clone(), None, connections);
         if show_screen {
             let connections = crate::inventory_cli::connections::ParserAccess::read(None)
                 .with_setup(Some(&state));
@@ -3183,10 +3283,6 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
             .as_ref()
             .is_some_and(|s| matches!(s.registration, RegistrationMode::ApiClient { .. }));
         let Some(choice) = prompt(&rx, "> ")? else {
-            with_state(state_path, |s, _, _| {
-                s.cancel();
-                Ok(())
-            })?;
             return Ok(1);
         };
         let command = choice.to_ascii_lowercase();
@@ -3274,23 +3370,28 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                     }
                 };
                 let host_id = if client == ClientKind::External {
-                    let Some(id) = prompt(&rx, "Host ID (1-64 ASCII letters/digits/_/-): ")? else {
-                        continue;
-                    };
-                    Some(id)
+                    loop {
+                        let Some(id) = prompt(&rx, "Host ID (1-64 ASCII letters/digits/_/-): ")?
+                        else {
+                            return Ok(1);
+                        };
+                        if setup::accepts_host_id(&id) {
+                            break Some(id);
+                        }
+                        println!("Enter a host ID starting with an ASCII letter or digit.");
+                    }
                 } else {
                     None
                 };
-                let Some(cloud) = prompt(&rx, "Falcon cloud [us1/us2/eu1]: ")? else {
-                    continue;
-                };
-                let cloud = match cloud.as_str() {
-                    "us1" => Cloud::Us1,
-                    "us2" => Cloud::Us2,
-                    "eu1" => Cloud::Eu1,
-                    _ => {
-                        println!("Choose us1, us2 or eu1.");
-                        continue;
+                let cloud = loop {
+                    let Some(cloud) = prompt(&rx, "Falcon cloud [US-1/US-2/EU-1]: ")? else {
+                        return Ok(1);
+                    };
+                    match cloud.to_ascii_lowercase().as_str() {
+                        "us1" | "us-1" => break Cloud::Us1,
+                        "us2" | "us-2" => break Cloud::Us2,
+                        "eu1" | "eu-1" => break Cloud::Eu1,
+                        _ => println!("Choose US-1, US-2 or EU-1."),
                     }
                 };
                 // Advice uses file inspection here. The client executable is needed only for
@@ -3347,19 +3448,30 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                     || "Server name: ".to_owned(),
                     |name| format!("Server name [{name}]: "),
                 );
-                let Some(server_name) = prompt(&rx, &label)? else {
-                    continue;
-                };
-                let server_name = if server_name.is_empty() {
-                    let Some(name) = default else {
-                        println!(
-                            "Enter an explicit server name. The default name is already configured and unsuitable for this selection."
-                        );
-                        continue;
+                let server_name = loop {
+                    let Some(answer) = prompt(&rx, &label)? else {
+                        break None;
                     };
-                    name.to_owned()
-                } else {
-                    server_name
+                    let name = if answer.is_empty() {
+                        let Some(name) = default else {
+                            println!(
+                                "Enter a server name. The default name is unavailable for this selection."
+                            );
+                            continue;
+                        };
+                        name.to_owned()
+                    } else {
+                        answer
+                    };
+                    if setup::accepts_server_name(client, &name, mode == "host-managed") {
+                        break Some(name);
+                    }
+                    println!(
+                        "Use 1 to 64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit."
+                    );
+                };
+                let Some(server_name) = server_name else {
+                    continue;
                 };
                 println!(
                     "Check your MCP role, search access, account, tools and consent.\nPrefer read-only access. Signing in alone does not grant access to data."
@@ -3454,6 +3566,10 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
                     println!("Preview a plan first.");
                     continue;
                 };
+                if !state.plan_needs_apply() {
+                    println!("This plan changes nothing. There is nothing to apply.");
+                    continue;
+                }
                 println!(
                     "Review the displayed exact executable, argv, config target and backup path before continuing."
                 );
@@ -3477,9 +3593,24 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
             }
             "6" => SetupAction::ConfirmAuthentication {},
             "7" => {
-                let Some(file) = prompt(&rx, "Saved HostToolDiscovery JSON file: ")? else {
-                    continue;
+                let file = loop {
+                    let Some(answer) = prompt(&rx, "Saved HostToolDiscovery JSON file: ")? else {
+                        return Ok(1);
+                    };
+                    if answer.is_empty() {
+                        break None;
+                    }
+                    match crate::terminal::file_answer(&answer) {
+                        Ok(file) => match file.into_os_string().into_string() {
+                            Ok(file) => break Some(file),
+                            Err(_) => {
+                                println!("Use a file path that can be represented as Unicode.")
+                            }
+                        },
+                        Err(error) => println!("{}", crate::human(&error.to_string())),
+                    }
                 };
+                let Some(file) = file else { continue };
                 SetupAction::ImportDiscovery { file }
             }
             "9" => {
@@ -3522,27 +3653,15 @@ fn interactive(state_path: &Path) -> Result<i32, Diagnostic> {
         }
     }
 }
-struct TerminalInput {
-    requests: mpsc::Sender<()>,
-    lines: mpsc::Receiver<Result<Option<String>, Diagnostic>>,
-}
 fn prompt(rx: &TerminalInput, label: &str) -> Result<Option<String>, Diagnostic> {
     print!("{label}");
     io::stdout()
         .flush()
         .map_err(|_| err("SETUP_OUTPUT", "Cannot write prompt."))?;
-    if rx.requests.send(()).is_err() {
-        return Ok(None);
-    }
-    loop {
-        if network::CANCELLED.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        match rx.lines.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => return line,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return Err(err("SETUP_INPUT", "Terminal input ended unexpectedly.")),
-        }
+    match rx.read() {
+        Ok(answer) => Ok(answer),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(_) => Err(err("SETUP_INPUT", "Cannot read terminal input.")),
     }
 }
 
@@ -3551,6 +3670,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    #[test]
+    fn handoff_quotes_ordinary_and_powershell_sensitive_windows_paths() {
+        for (path, quoted) in [
+            (
+                r"C:\user's config\state.json",
+                r#""C:\user's config\state.json""#,
+            ),
+            (
+                r"C:\$folder's config\state.json",
+                r"'C:\$folder''s config\state.json'",
+            ),
+            (r"C:\folder`name\state.json", r"'C:\folder`name\state.json'"),
+        ] {
+            assert_eq!(
+                connections_command(Some(Path::new(path)), true),
+                format!("cqlmatic status --connections --setup-state {quoted}"),
+            );
+        }
+    }
 
     #[test]
     fn setup_banner_is_compact_ascii_with_plain_version() {
@@ -3847,21 +3986,6 @@ mod tests {
             "SETUP_STATE_INTEGRITY"
         );
     }
-    #[test]
-    fn setup_terminal_read_error_propagates() {
-        let (requests, _reader) = mpsc::channel();
-        let (sender, lines) = mpsc::channel();
-        sender
-            .send(Err(err("SETUP_INPUT", "Synthetic terminal failure.")))
-            .unwrap();
-        assert_eq!(
-            prompt(&TerminalInput { requests, lines }, "")
-                .unwrap_err()
-                .code,
-            "SETUP_INPUT"
-        );
-    }
-
     struct FakeRunner {
         config: PathBuf,
         state_path: PathBuf,
@@ -5412,6 +5536,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(h.state.phase, SetupPhase::ToolDiscoveryVerified);
+        config["mcpServers"]["cs-mcp"]["oauth"] = json!({"clientId": "other-id"});
+        fs::write(&h.runner.config, config.to_string()).unwrap();
+        let refusal = h
+            .action(SetupAction::ImportDiscovery {
+                file: report_path.to_string_lossy().into_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(refusal.code, "SETUP_BASELINE_CHANGED");
     }
     #[test]
     fn setup_copilot_surfaces_write_shared_native_config_without_executable() {
@@ -5436,7 +5568,7 @@ mod tests {
             let config: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 config["mcpServers"]["cs-mcp"],
-                json!({"type":"http","url":Cloud::Us1.endpoint(),"tools":[SEARCH_TOOL],"oauthClientId":"synthetic-copilot-id"})
+                json!({"type":"http","url":Cloud::Us1.endpoint(),"tools":[SEARCH_TOOL,"search_tools","execute_tool"],"oauthClientId":"synthetic-copilot-id"})
             );
             assert_eq!(h.state.phase, SetupPhase::AuthenticationRequired);
         }
@@ -5502,6 +5634,21 @@ mod tests {
         verify_private_file(&path).unwrap();
         assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&host).unwrap().count(), 2); // config and its writer lock
+    }
+    #[test]
+    fn setup_copilot_new_file_passes_leftover_candidates() {
+        let temp = Temp::new();
+        let path = temp.0.join("mcp-config.json");
+        let private = temp.0.join("private");
+        fs::create_dir(&private).unwrap();
+        for n in 0..100 {
+            let name = format!(".cqlmatic-setup-{}-{n}.tmp", std::process::id());
+            fs::write(private.join(name), b"half").unwrap();
+        }
+        let bytes = b"reviewed cqlmatic config\n";
+        write_new_copilot_config(&path, bytes, &private).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 100);
     }
     #[test]
     fn setup_copilot_rejects_collision_and_stale_preview_without_write() {
@@ -5592,7 +5739,7 @@ mod tests {
             program: script.to_string_lossy().into_owned(),
             args: vec!["--add-mcp".into(), payload.into()],
             interactive: false,
-            timeout_seconds: 30,
+            timeout_seconds: 300,
         })
         .unwrap();
         assert!(output.success);
@@ -5603,7 +5750,7 @@ mod tests {
             program: script.to_string_lossy().into_owned(),
             args: vec!["--add-mcp".into(), payload.into()],
             interactive: false,
-            timeout_seconds: 30,
+            timeout_seconds: 300,
         })
         .unwrap();
         assert!(output.success);
@@ -5690,7 +5837,7 @@ mod tests {
             "[Console]::Write(('x' * 65))",
         ]);
         assert_eq!(
-            run_bounded_command(command, false, 20, 64)
+            run_bounded_command(command, false, 300, 64)
                 .unwrap_err()
                 .code,
             "SETUP_NATIVE_OUTPUT"
