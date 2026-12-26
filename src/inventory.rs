@@ -8360,6 +8360,28 @@ fn assess_source(
         .filter(|(_, r)| r.source_ids.contains(&source.id))
         .collect();
     let runs: Vec<_> = indexed.iter().map(|(_, r)| *r).collect();
+    // A run that only asked for presence decides whether the source is quiet (`zero`). The field
+    // work stays as the last run that asked for fields left it.
+    let field_run = indexed.iter().rev().copied().find(|(_, r)| {
+        r.mode == DiscoveryMode::Full || r.quick_depth == QuickDepth::SourcesAndFields
+    });
+    let presence_since =
+        field_run.is_some_and(|(index, _)| indexed.last().is_some_and(|(last, _)| *last > index));
+    let measuring = if state.discovery_mode == DiscoveryMode::Full
+        || state.quick_depth == QuickDepth::SourcesAndFields
+    {
+        field_run
+    } else {
+        indexed.last().copied()
+    };
+    let has_result = |r: &DiscoveryRun| {
+        r.status == "complete"
+            && !r.quiet_source_ids.contains(&source.id)
+            && state
+                .packs
+                .iter()
+                .any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
+    };
     let receipts: Vec<_> = state
         .native_runs
         .iter()
@@ -8374,10 +8396,7 @@ fn assess_source(
     let current_native = receipts
         .iter()
         .filter(|(run, _)| {
-            zero.is_none()
-                && indexed
-                    .last()
-                    .is_none_or(|(index, _)| *index < run.after_relay)
+            zero.is_none() && measuring.is_none_or(|(index, _)| index < run.after_relay)
         })
         .max_by_key(|(_, c)| {
             (
@@ -8403,21 +8422,10 @@ fn assess_source(
     let measurement_excused = known_quiet.as_ref().is_some_and(|known| known.active)
         && zero.is_some_and(|zero| zero.finished)
         && !runs.iter().any(|run| run.is_open());
-    let quick_run = state.discovery_mode == DiscoveryMode::Quick
-        && runs.last().is_some_and(|r| {
-            r.mode == DiscoveryMode::Quick
-                && (r.quick_depth == QuickDepth::SourcesAndFields
-                    || state.quick_depth == QuickDepth::SourcesOnly)
-        });
-    let relay_measured = runs.last().is_some_and(|r| {
-        r.status == "complete"
-            && !r.quiet_source_ids.contains(&source.id)
-            && (r.mode == DiscoveryMode::Full || quick_run)
-            && state
-                .packs
-                .iter()
-                .any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
-    });
+    // A Full run asks for everything that Quick discovery needs.
+    let quick_run = state.discovery_mode == DiscoveryMode::Quick && measuring.is_some();
+    let relay_measured = measuring
+        .is_some_and(|(_, r)| has_result(r) && (r.mode == DiscoveryMode::Full || quick_run));
     for run in &runs {
         let quiet_run = run.quiet_source_ids.contains(&source.id);
         for name in &run.value_fields {
@@ -8470,16 +8478,22 @@ fn assess_source(
         field_coverage::resolve_field_listing(pack_listing, native_measurement.as_ref());
     // Inventory-owned Full discovery always includes a field listing. A later
     // census or population-only refresh can omit that listing without replacing it.
-    let full_relay = relay_measured && runs.last().is_some_and(|r| r.mode == DiscoveryMode::Full);
-    if listing == FieldListingStatus::Unknown && full_relay {
+    let full_relay =
+        relay_measured && measuring.is_some_and(|(_, r)| r.mode == DiscoveryMode::Full);
+    let listed_before = presence_since && field_run.is_some_and(|(_, r)| has_result(r));
+    if listing == FieldListingStatus::Unknown && (full_relay || listed_before) {
         listing = FieldListingStatus::Complete;
     }
     // A later import can add fields outside the relay's verified output.
+    let imported = |p: &PackReference| p.discovery_run.is_none();
     let imported_after_relay = full_relay
-        && state
-            .active_pack
-            .as_ref()
-            .is_some_and(|p| p.discovery_run.is_none());
+        && (state.active_pack.as_ref().is_some_and(imported)
+            || presence_since
+                && measuring.is_some_and(|(_, r)| {
+                    let mut packs = state.packs.iter();
+                    packs.any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
+                        && packs.any(imported)
+                }));
     if !quick && (native_measurement.is_some() || imported_after_relay) {
         let mut credited = BTreeSet::new();
         for (_, coverage) in &receipts {
