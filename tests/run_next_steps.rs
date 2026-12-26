@@ -557,3 +557,71 @@ fn a_type_outside_the_target_is_added_with_confirm_target() {
         assert_eq!(source["measurements"], "done", "{source}");
     }
 }
+
+fn prepare_refresh(dir: &Temp) -> Value {
+    let host = dir.file("host.json", &host_evidence(60));
+    dir.call(
+        json!({"kind":"prepare-refresh","session_id":"synthetic-session",
+        "host_evidence_file":host}),
+    )["action"]["attempt_id"]
+        .clone()
+}
+
+#[test]
+fn a_finished_refresh_names_its_import() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    let id = prepare_refresh(&dir);
+    let sent = dir.call(json!({"kind":"dispatch-refresh","attempt_id":id,
+        "session_id":"synthetic-session"}));
+    assert_names(next(&sent["action"]), "settle-refresh", &["import-refresh"]);
+    let result = dir.file(
+        "census.json",
+        &json!({"result":[{"#type":"arrived","events":1}]}),
+    );
+    let report = dir.file(
+        "settlement.json",
+        &json!({"schema_version":1,"attempt_id":id,"environment":environment(),
+            "session_id":"synthetic-session","arguments":sent["action"]["arguments"],
+            "termination":"completed","recorded_at":cqlmatic::discovery::timestamp(),
+            "result_sha256":cqlmatic::sha256_hex(&fs::read(&result).unwrap()),
+            "evidence":"Synthetic completion"}),
+    );
+    let settled =
+        dir.brief(json!({"kind":"settle-refresh","attempt_id":id,"evidence_file":report}));
+    let fields = ["attempt_id", "result_file", "retrieved_at"];
+    assert_names(next(&settled["action"]), "import-refresh", &fields);
+    // A later look says it as well, until the import is done.
+    let look = |flag: &str| {
+        let output = cli_support::command_in(&dir.0)
+            .args(["status", "--json", flag, "--state"])
+            .arg(dir.state())
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_names(&look("--brief"), "import-refresh", &fields);
+    let imported = dir.call(
+        json!({"kind":"import-refresh","attempt_id":id,"result_file":result,
+        "retrieved_at":cqlmatic::discovery::timestamp()}),
+    );
+    assert_eq!(imported["action"]["phase"], "imported");
+    assert!(!look("--brief").contains("import-refresh"));
+}
+
+#[test]
+fn a_refresh_without_a_result_names_no_import() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    let id = prepare_refresh(&dir);
+    let stored: Value = serde_json::from_slice(&fs::read(dir.state()).unwrap()).unwrap();
+    let report = dir.file(
+        "settlement.json",
+        &json!({"schema_version":1,"attempt_id":id,"environment":environment(),
+            "session_id":"synthetic-session","arguments":stored["refresh_attempts"][0]["arguments"],
+            "termination":"not-started","recorded_at":cqlmatic::discovery::timestamp(),
+            "evidence":"It was never sent"}),
+    );
+    let settled = dir.call(json!({"kind":"settle-refresh","attempt_id":id,"evidence_file":report}));
+    assert!(settled["action"].get("next_action").is_none(), "{settled}");
+}
