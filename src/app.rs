@@ -950,13 +950,13 @@ fn finish(
         }
     }
     for (evidence, source_ids) in record_kind_groups {
-        let prefix = if source_ids.len() <= 3 {
+        let prefix = if source_ids.len() <= FEW_KIND_SOURCES {
             source_ids.join(", ")
         } else {
             format!(
                 "{} (+{} more sources)",
-                source_ids[..3].join(", "),
-                source_ids.len() - 3
+                source_ids[..FEW_KIND_SOURCES].join(", "),
+                source_ids.len() - FEW_KIND_SOURCES
             )
         };
         let bounded = bound_record_kind_evidence(evidence);
@@ -1029,7 +1029,7 @@ impl FamilyConstraint {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Requirement {
     stage_range: Option<(usize, usize)>,
     target: Option<String>,
@@ -1115,6 +1115,29 @@ impl Requirement {
 enum SourceMembership {
     Literal,
     Parameterized,
+}
+
+/// The reads in their order, where those that differ only in the compared literals become one.
+fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
+    let mut distinct = Vec::<(Requirement, Vec<String>)>::new();
+    let mut by_field = HashMap::<String, Vec<usize>>::new();
+    for mut read in reads {
+        let mut literals = std::mem::take(&mut read.case_literals);
+        let same_field = by_field.entry(read.field.clone()).or_default();
+        if let Some(&index) = same_field.iter().find(|&&index| distinct[index].0 == read) {
+            distinct[index].1.append(&mut literals);
+        } else {
+            same_field.push(distinct.len());
+            distinct.push((read, literals));
+        }
+    }
+    distinct
+        .into_iter()
+        .map(|(read, case_literals)| Requirement {
+            case_literals,
+            ..read
+        })
+        .collect()
 }
 
 struct GroundingScan<'a> {
@@ -3897,7 +3920,7 @@ fn exact_in_values(call: &Call, field: &str) -> Option<Vec<String>> {
 }
 
 /// These values of a field, or every value except these.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Names {
     listed: BTreeSet<String>,
     except: bool,
@@ -4136,6 +4159,8 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
     false
 }
 
+const FEW_KIND_SOURCES: usize = 3;
+
 fn record_kind_gaps(
     pipeline: &Pipeline,
     context: &Context,
@@ -4250,7 +4275,18 @@ fn record_kind_gaps(
             .join(" ");
             message.push_str(&format!("; nested query scope {scope}"));
         }
-        for id in ids {
+        // Many sources share one entry, so that the list of kinds is not repeated for each of them.
+        let owners = if ids.len() <= FEW_KIND_SOURCES {
+            ids.into_iter().collect()
+        } else {
+            vec![format!(
+                "{}:{} ({} sources)",
+                state.scope.repo.as_deref().unwrap_or("*"),
+                state.scope.type_.as_deref().unwrap_or("*"),
+                ids.len()
+            )]
+        };
+        for id in owners {
             let key = format!("{id}:@record-kind");
             record_basis(g, key.clone(), message.clone());
             if context.require_observed && !context.accept_mixed_record_kinds {
@@ -4514,28 +4550,30 @@ fn ground(
         .collect();
     let primary = pack.map(decoded_of);
     let pack_sources = primary.map_or(&[][..], |pack| pack.sources.as_slice());
+    let sources_by_id: HashMap<_, _> = pack_sources
+        .iter()
+        .map(|source| (source.id.as_str(), source))
+        .collect();
     let mapped: Vec<_> = pack_sources
         .iter()
         .filter(|source| source_has_repo_or_type(source))
         .collect();
     let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
     let mut field_keys = BTreeMap::new();
-    let check_case = lenient
-        && reads.iter().any(|r| {
-            r.in_selector.get().is_none()
-                && r.is_direct_deployment_input()
-                && !r.uncertain_source
-                && !r.field.starts_with(['#', '@'])
-                && !r.case_literals.is_empty()
-        });
+    let case_comparison = |r: &Requirement| {
+        r.in_selector.get().is_none()
+            && r.is_direct_deployment_input()
+            && !r.uncertain_source
+            && !r.field.starts_with(['#', '@'])
+            && r.case_literals.iter().any(|literal| {
+                !literal.contains('*') && literal.bytes().any(|b| b.is_ascii_alphabetic())
+            })
+    };
+    let check_case = primary.is_some() && reads.iter().any(case_comparison);
     let case_paths: HashSet<String> = if check_case {
         reads
             .iter()
-            .filter(|r| {
-                r.in_selector.get().is_none()
-                    && !r.field.starts_with(['#', '@'])
-                    && !r.case_literals.is_empty()
-            })
+            .filter(|r| case_comparison(r))
             .map(|r| map_path(&r.field, false))
             .collect()
     } else {
@@ -4667,6 +4705,7 @@ fn ground(
                 .is_some_and(|active| active.content_digest == p.content_digest)
         })
     });
+    let map_index = OnceCell::new();
     let mut listing_cache = BTreeMap::<&str, SourceListing>::new();
     let mut dropped = BTreeMap::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
@@ -4679,7 +4718,7 @@ fn ground(
             location.map(|(start, end)| Box::new(language::ast::span(query, start, end)));
         diagnostic
     };
-    let mut unmapped_selections = BTreeSet::new();
+    let mut unmapped_selections = BTreeMap::<_, BTreeSet<String>>::new();
     let mut selected_sources = BTreeMap::new();
     let kind_reads: Vec<_> = reads
         .iter()
@@ -4687,12 +4726,15 @@ fn ground(
         .map(|r| (r.scope.repo.clone(), r.field.clone()))
         .collect();
     let mut partial_overlaps = BTreeMap::<(Option<String>, Option<String>), PartialOverlap>::new();
-    let mut unmapped_fields = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut unmapped_fields = BTreeMap::<BTreeSet<String>, AdviceGroup<'_>>::new();
     let mut tag_form_groups = BTreeMap::<TagFormSources<'_>, BTreeSet<String>>::new();
     let mut parser_fields = BTreeMap::<(bool, Option<TagFormEvidence>), BTreeSet<String>>::new();
-    let mut incomplete_fields = BTreeMap::<(String, IncompleteKind), AdviceGroup<'_>>::new();
+    let mut incomplete_fields =
+        BTreeMap::<(BTreeSet<String>, IncompleteKind), AdviceGroup<'_>>::new();
     let mut measured_absent = BTreeMap::<AbsentKey, AdviceGroup<'_>>::new();
+    let mut last_seen_fields = BTreeMap::<LastSeen<'_>, BTreeSet<String>>::new();
     let mut case_mismatches = BTreeSet::new();
+    let mut values_not_compared = BTreeSet::new();
     let selector_notices: BTreeSet<_> = unreviewed
         .iter()
         .filter(|(_, source)| {
@@ -4705,7 +4747,7 @@ fn ground(
         })
         .map(|(_, source)| format!("{:?}", source.id.chars().take(100).collect::<String>()))
         .collect();
-    for r in reads {
+    for r in distinct_reads(reads) {
         if pack.is_some() {
             record_stage(&mut field_locations, r.field.clone(), r.stage_range);
             let selector = match r.field.as_str() {
@@ -4776,7 +4818,15 @@ fn ground(
             continue;
         }
         let mut selected = select(&r).unwrap_or_else(|| {
-            unmapped_selections.insert((r.scope.repo.clone(), r.scope.type_.clone()));
+            let fields = unmapped_selections
+                .entry((r.scope.repo.clone(), r.scope.type_.clone()))
+                .or_default();
+            if r.in_selector.get().is_none()
+                && r.is_direct_deployment_input()
+                && !SOURCE_KINDS.contains(&r.field.as_str())
+            {
+                fields.insert(r.field.clone());
+            }
             Vec::new()
         });
         if !r.uncertain_source && (r.scope.repo.is_some() || r.scope.type_.is_some()) {
@@ -4881,28 +4931,37 @@ fn ground(
             Vec::new()
         };
         let read = map_path(&r.field, r.field.starts_with('#'));
-        if r.in_selector.get().is_none()
-            && !samples.is_empty()
-            && !r.case_literals.is_empty()
-            && !r.field.starts_with(['#', '@'])
-        {
-            let values = candidates
-                .iter()
-                .filter(|s| {
-                    s.selectors
-                        .as_ref()
-                        .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
-                })
+        if check_case && case_comparison(&r) {
+            let sources = candidates.iter().filter(|s| {
+                s.selectors
+                    .as_ref()
+                    .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
+            });
+            let values = sources
+                .clone()
                 .filter_map(|s| samples.get(s.id.as_str())?.get(read.as_str()))
                 .flatten()
                 .collect::<Vec<_>>();
-            if r.case_literals.iter().any(|literal| {
-                !literal.contains('*')
-                    && values
-                        .iter()
-                        .any(|value| value.eq_ignore_ascii_case(literal))
-                    && !values.contains(&literal)
-            }) {
+            if values.is_empty()
+                && sources
+                    .filter_map(|s| records.get(s.id.as_str()))
+                    .any(|fields| {
+                        matches!(
+                            map_field(fields, &read, &r.field),
+                            MapField::Listed | MapField::Covered(_)
+                        )
+                    })
+            {
+                values_not_compared.insert(r.field.clone());
+            } else if lenient
+                && r.case_literals.iter().any(|literal| {
+                    !literal.contains('*')
+                        && values
+                            .iter()
+                            .any(|value| value.eq_ignore_ascii_case(literal))
+                        && !values.contains(&literal)
+                })
+            {
                 case_mismatches.insert(r.field.clone());
             }
         }
@@ -5041,6 +5100,23 @@ fn ground(
                 .iter()
                 .any(|(_, status, _)| matches!(status, Some(MapField::Listed)))
             {
+                let index = || map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                let seen = coverage
+                    .iter()
+                    .filter(|(_, status, _)| matches!(status, Some(MapField::Listed)))
+                    .map(|(source, _, _)| {
+                        let fields = records
+                            .get(source.id.as_str())
+                            .map_or(&[][..], Vec::as_slice);
+                        last_seen(index, source, fields, &read, &r.field)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(newest) = seen.and_then(|seen| seen.into_iter().max()) {
+                    last_seen_fields
+                        .entry(newest)
+                        .or_default()
+                        .insert(r.field.clone());
+                }
                 None
             } else if r.in_selector.get().is_some() {
                 Some("in() source selector".into())
@@ -5058,11 +5134,10 @@ fn ground(
             } else if !has_other_form && !lenient {
                 None
             } else if !has_other_form && coverage.iter().any(|(_, status, _)| status.is_none()) {
-                let sources = labels(
-                    coverage
-                        .iter()
-                        .filter_map(|(s, status, _)| status.is_none().then_some(*s)),
-                );
+                let sources =
+                    few(&labels(coverage.iter().filter_map(|(s, status, _)| {
+                        status.is_none().then_some(*s)
+                    })));
                 Some(format!("selected source has no field records ({sources})"))
             } else {
                 let mut unlisted_complete = Vec::new();
@@ -5086,14 +5161,9 @@ fn ground(
                         Some(MapField::Unlisted) => {
                             let listing =
                                 *listing_cache.entry(source.id.as_str()).or_insert_with(|| {
-                                    let all_source_fields =
-                                        decoded_of(p).decode_source_fields(&source.id);
-                                    let pairs: Vec<(String, &environment::LegacyField)> =
-                                        all_source_fields
-                                            .iter()
-                                            .map(|f| (String::new(), f))
-                                            .collect();
-                                    source_listing(p, source, &pairs, bound_inventory)
+                                    let index =
+                                        map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                                    source_listing(p, index, source, bound_inventory)
                                 });
                             match listing {
                                 SourceListing::CompleteOrUnknown => unlisted_complete.push(source),
@@ -5159,9 +5229,8 @@ fn ground(
                         .map(|(source, _)| source)
                         .collect();
                     let source_labels = labels(sources.iter().copied());
-                    let entry = incomplete_fields
-                        .entry((source_labels.clone(), kind))
-                        .or_default();
+                    let shown = few(&source_labels);
+                    let entry = incomplete_fields.entry((source_labels, kind)).or_default();
                     entry.sources.extend(sources);
                     entry.fields.insert(r.field.clone());
                     if has_absent {
@@ -5169,22 +5238,23 @@ fn ground(
                     } else {
                         Some(match kind {
                             IncompleteKind::Partial => {
-                                format!("partial field listing ({source_labels})")
+                                format!("partial field listing ({shown})")
                             }
                             IncompleteKind::LegacyPending => {
-                                format!("pending discovery on legacy source ({source_labels})")
+                                format!("pending discovery on legacy source ({shown})")
                             }
                             IncompleteKind::Mixed => {
-                                format!("incomplete field coverage ({source_labels})")
+                                format!("incomplete field coverage ({shown})")
                             }
                         })
                     }
                 } else {
                     if !unlisted_complete.is_empty() {
-                        unmapped_fields
-                            .entry(labels(unlisted_complete))
-                            .or_default()
-                            .insert(r.field.clone());
+                        let group = unmapped_fields
+                            .entry(labels(unlisted_complete.iter().copied()))
+                            .or_default();
+                        group.sources.extend(unlisted_complete);
+                        group.fields.insert(r.field.clone());
                     }
                     None
                 }
@@ -5206,8 +5276,7 @@ fn ground(
             }
             continue;
         }
-        let decoded_p = decoded_of(p);
-        let mut matches = decoded_p
+        let mut matches = decoded_of(p)
             .fields
             .iter()
             .filter(|f| {
@@ -5215,10 +5284,10 @@ fn ground(
                     && (!lenient || !r.array || supplies_array_shape(f, &r, false))
             })
             .filter_map(|f| {
-                decoded_p
-                    .sources
-                    .iter()
-                    .find(|s| s.id == f.source_id && source_matches_requirement(s, &r, !lenient))
+                sources_by_id
+                    .get(f.source_id.as_str())
+                    .copied()
+                    .filter(|source| source_matches_requirement(source, &r, !lenient))
                     .map(|source| {
                         (
                             f,
@@ -5413,7 +5482,7 @@ fn ground(
                 } else {
                     (Some(other.clone()), None)
                 };
-                if unmapped_selections.contains(&selection) {
+                if unmapped_selections.contains_key(&selection) {
                     continue;
                 }
             }
@@ -5444,7 +5513,9 @@ fn ground(
             let all_missing = missing.len() == names.listed.len();
             if all_missing && missing.len() == 1 {
                 let scope = scope_for(missing[0]);
-                unmapped_selections.insert((scope.repo, scope.type_));
+                unmapped_selections
+                    .entry((scope.repo, scope.type_))
+                    .or_default();
                 continue;
             }
             let view_note = view
@@ -5466,11 +5537,11 @@ fn ground(
                 5,
             );
             let diagnostic = if all_missing {
-                let mapped = labels(mapped.iter().take(5).copied());
+                let mapped = labels(mapped.iter().copied());
                 let listed = if mapped.is_empty() {
                     String::new()
                 } else {
-                    format!(" The map includes {mapped}.")
+                    format!(" The map includes {}.", few(&mapped))
                 };
                 Diagnostic::warning(
                     "CQL_UNMAPPED_SOURCE",
@@ -5521,7 +5592,7 @@ fn ground(
             .collect();
     }
     let mut unmapped = source_list_diagnostics;
-    for (repo, type_) in unmapped_selections {
+    for ((repo, type_), fields) in unmapped_selections {
         let lacking: Vec<_> = [(repo.as_deref(), true), (type_.as_deref(), false)]
             .into_iter()
             .filter_map(|(value, is_repo)| {
@@ -5553,6 +5624,12 @@ fn ground(
             )
         };
         let named = |is_repo: bool| if is_repo { "repo" } else { "type" };
+        if let Some(message) =
+            evidence.and_then(|e| counted_source_advice(e, repo.as_deref(), type_.as_deref()))
+        {
+            unmapped.push(warning_at("CQL_INCOMPLETE_MAP", message, location));
+            continue;
+        }
         let head = if lacking.is_empty() {
             format!(
                 "{} matches no mapped source.",
@@ -5563,7 +5640,7 @@ fn ground(
                 "{} {} no mapped source.",
                 lacking
                     .iter()
-                    .map(|(value, is_repo)| format!("#{}={value}", named(*is_repo)))
+                    .map(|(value, is_repo)| format!("#{}={}", named(*is_repo), display_name(value)))
                     .collect::<Vec<_>>()
                     .join(" and "),
                 if lacking.len() == 1 {
@@ -5578,7 +5655,8 @@ fn ground(
             .filter(|(value, _)| Some(*value) == view)
             .map(|(value, is_repo)| {
                 format!(
-                    " {value} is the target view's name, not a mapped {}.",
+                    " {} is the target view's name, not a mapped {}.",
+                    display_name(value),
                     if *is_repo { "repository" } else { "type" }
                 )
             })
@@ -5612,11 +5690,42 @@ fn ground(
                     (field.as_str(), value)
                 })
                 .collect();
-            let advice =
-                unmapped_type_advice(&observations, &mapped, repo, type_, &conditions, accepted);
+            let can_narrow = |source: &environment::LegacySource,
+                              peers: &[&environment::LegacySource]| {
+                fields.iter().all(|field| {
+                    let path = map_path(field, field.starts_with('#'));
+                    let status = |source: &environment::LegacySource| {
+                        let records = records
+                            .get(source.id.as_str())
+                            .map_or(&[][..], Vec::as_slice);
+                        map_field(records, &path, field)
+                    };
+                    match status(source) {
+                        MapField::Listed | MapField::Covered(_) => true,
+                        MapField::NotObserved(_) => false,
+                        MapField::Unlisted => !peers.iter().any(|peer| {
+                            matches!(status(peer), MapField::Listed | MapField::Covered(_))
+                        }),
+                    }
+                })
+            };
+            let advice = unmapped_type_advice(
+                &observations,
+                &mapped,
+                repo,
+                type_,
+                &conditions,
+                accepted,
+                can_narrow,
+            );
+            let field_note = if fields.is_empty() {
+                ""
+            } else {
+                " This check skipped the map's field comparison for this selector."
+            };
             unmapped.push(warning_at(
                 "CQL_UNMAPPED_SOURCE",
-                format!("{head}{views}{advice}"),
+                format!("{head}{views}{advice}{field_note}"),
                 location,
             ));
             continue;
@@ -5635,10 +5744,13 @@ fn ground(
         let listed = if !sharing.is_empty() {
             format!(
                 " Mapped sources with the same #repo or #type: {}.",
-                labels(sharing)
+                few(&labels(sharing))
             )
         } else if !mapped.is_empty() {
-            format!(" Mapped selectors: {}.", labels(mapped.iter().copied()))
+            format!(
+                " Mapped selectors: {}.",
+                few(&labels(mapped.iter().copied()))
+            )
         } else {
             String::new()
         };
@@ -5693,7 +5805,13 @@ fn ground(
         diagnostic.severity = Severity::Info;
         unmapped.push(diagnostic);
     }
-    let names = |fields: &BTreeSet<String>| fields.iter().cloned().collect::<Vec<_>>().join(", ");
+    let names = |fields: &BTreeSet<String>| {
+        fields
+            .iter()
+            .map(|field| crate::language::ast::field(field))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let field_location = |fields: &BTreeSet<String>| {
         common_stage(
             fields
@@ -5729,30 +5847,70 @@ fn ground(
             format!("{description} {}{confirm}", names(&fields)),
         ));
     }
-    for (sources, fields) in unmapped_fields {
+    let field_names = OnceCell::new();
+    for (sources, group) in unmapped_fields {
+        let sources = few(&sources);
+        let field_names =
+            field_names.get_or_init(|| primary.map_or_else(BTreeMap::new, listed_names));
+        let from_inventory = evidence
+            .and_then(|e| e.active_pack)
+            .zip(pack)
+            .is_some_and(|(active, pack)| active.content_digest == pack.content_digest);
+        let advice = field_name_advice(field_names, &group, from_inventory);
         unmapped.push(warning_at(
             "CQL_UNMAPPED_FIELD",
             format!(
-                "{} {} not observed, documented or declared in the map for {sources}.",
-                names(&fields),
-                if fields.len() == 1 { "is" } else { "are" },
+                "{} {} not observed, documented or declared in the map for {sources}.{advice}",
+                names(&group.fields),
+                if group.fields.len() == 1 { "is" } else { "are" },
+            ),
+            field_location(&group.fields),
+        ));
+    }
+    for (group, fields) in tag_form_groups {
+        let mut diagnostic = tag_form_advice(&fields, &group, &sources_by_id);
+        diagnostic.span = field_location(&fields)
+            .map(|(start, end)| Box::new(language::ast::span(query, start, end)));
+        unmapped.push(diagnostic);
+    }
+    for (seen, fields) in last_seen_fields {
+        let (verb, pronoun) = if fields.len() == 1 {
+            ("was", "it")
+        } else {
+            ("were", "them")
+        };
+        let next = if seen.other_form {
+            let forms: Vec<_> = fields
+                .iter()
+                .map(|field| {
+                    format!(
+                        "`{}`",
+                        crate::language::ast::field(&other_form_name(field).1)
+                    )
+                })
+                .collect();
+            format!(
+                "The map has {} from that newer run: use that name for newer events.",
+                forms.join(", ")
+            )
+        } else {
+            format!(
+                "`{} {}=* | count()` over a newer time range tells whether events still carry it.",
+                seen.selector,
+                crate::language::ast::field(fields.first().expect("a group has a field")),
+            )
+        };
+        unmapped.push(warning_at(
+            "CQL_INCOMPLETE_MAP",
+            format!(
+                "{} {verb} last observed during {} ({}). A newer run with a complete field listing, during {}, brought no new measurement of {pronoun}. Either that run did not measure {pronoun}, or newer events no longer carry {pronoun} and a search of them finds nothing. {next}",
+                names(&fields), seen.window, seen.selector, seen.listing
             ),
             field_location(&fields),
         ));
     }
-    if !tag_form_groups.is_empty() {
-        let sources_by_id: BTreeMap<_, _> = pack_sources
-            .iter()
-            .map(|source| (source.id.as_str(), source))
-            .collect();
-        for (group, fields) in tag_form_groups {
-            let mut diagnostic = tag_form_advice(&fields, &group, &sources_by_id);
-            diagnostic.span = field_location(&fields)
-                .map(|(start, end)| Box::new(language::ast::span(query, start, end)));
-            unmapped.push(diagnostic);
-        }
-    }
     for ((sources, kind), group) in incomplete_fields {
+        let sources = few(&sources);
         let verb = if group.fields.len() == 1 { "is" } else { "are" };
         let pronoun = if group.fields.len() == 1 {
             "it"
@@ -5800,8 +5958,9 @@ fn ground(
             "were"
         };
         let base = format!(
-            "{} {verb} measured in the map for {sources} and not observed{}",
+            "{} {verb} measured in the map for {} and not observed{}",
             names(&group.fields),
+            few(&sources),
             window
                 .map(|window| format!(" during {window}"))
                 .unwrap_or_default()
@@ -5893,12 +6052,13 @@ fn ground(
     g.missing.dedup();
     g.stale.sort();
     g.stale.dedup();
+    g.values_not_compared = values_not_compared.into_iter().collect();
     warnings.extend(unmapped);
     warnings.extend(literal);
     warnings.extend(case_mismatches.into_iter().map(|field| {
         Diagnostic::warning(
             "CQL_VALUE_CASE",
-            format!("Comparison on {field} is case-sensitive, and sampled map values for {field} use different letter case. Match the observed letter case, use a case-insensitive regex, or pass ignoreCase=true to in()."),
+            format!("Comparison on {} is case-sensitive. Sampled values use different letter case. Match the sampled spelling or use case-insensitive matching.", crate::language::ast::field(&field)),
         )
     }));
     if !selector_notices.is_empty() {
@@ -5929,6 +6089,82 @@ fn ground(
     (g, dropped, warnings)
 }
 
+fn counted_source_advice(
+    evidence: GroundingEvidence<'_>,
+    repo: Option<&str>,
+    type_: Option<&str>,
+) -> Option<String> {
+    let sources = || evidence.inventory.into_iter().flat_map(|i| &i.sources);
+    let counted: Vec<_> = sources()
+        .filter(|source| {
+            let selectors = &source.selectors;
+            source.scouted_events.is_some_and(|events| events > 0)
+                && selectors.event.is_none()
+                && repo.is_none_or(|repo| selectors.repo.as_deref() == Some(repo))
+                && type_.is_none_or(|type_| selectors.type_.as_deref() == Some(type_))
+        })
+        .collect();
+    let (seen, ids, expected) = if counted.is_empty() {
+        let id = crate::discovery::source_id(&Scope {
+            repo: repo.map(str::to_owned),
+            type_: type_.map(str::to_owned),
+            event: None,
+        });
+        let saved = evidence
+            .query_observations
+            .iter()
+            .chain(evidence.captured_observations)
+            .filter(|saved| saved.source_id == id)
+            .filter(|saved| saved.fields.iter().any(|field| field.positive_rows > 0))
+            .max_by_key(|saved| environment::parse_time(&saved.end).ok())?;
+        let expected = sources().any(|source| source.id == id && source.expected);
+        let seen = format!(
+            "a saved search over {}/{} returned events",
+            saved.start, saved.end
+        );
+        (seen, vec![id], expected)
+    } else {
+        let seen = if let [source] = counted.as_slice() {
+            format!(
+                "the inventory counted {} events",
+                source
+                    .scouted_events
+                    .expect("only positive counts were selected")
+            )
+        } else {
+            format!(
+                "the inventory counted events for {} matching sources",
+                counted.len()
+            )
+        };
+        (
+            seen,
+            counted
+                .iter()
+                .take(FEW)
+                .map(|source| source.id.clone())
+                .collect(),
+            counted.iter().all(|source| source.expected),
+        )
+    };
+    let confirm = if expected {
+        ""
+    } else {
+        "add the source to expected_sources with `confirm-target`, then "
+    };
+    let mut ids = format!("`\"source_ids\":{}`", serde_json::json!(ids));
+    if counted.len() > FEW {
+        ids.push_str(&format!(
+            " ({} more matching sources in inventory status)",
+            counted.len() - FEW
+        ));
+    }
+    Some(format!(
+        "{} is missing from the map, but {seen}. This check skipped the map's field comparison for this selector. To measure fields, {confirm}run `prepare-discovery` with {ids}.",
+        selector_text(repo, type_)
+    ))
+}
+
 /// Fields that tell a repository's sources apart without naming the parser, the preferred one first.
 const SOURCE_KINDS: [&str; 2] = ["#event.dataset", "#event.module"];
 
@@ -5941,10 +6177,18 @@ fn unmapped_type_advice(
     type_: &str,
     conditions: &BTreeMap<&str, Option<String>>,
     accepted: impl Fn(&str) -> bool,
+    can_narrow: impl Fn(&environment::LegacySource, &[&environment::LegacySource]) -> bool,
 ) -> String {
     let mut types = Vec::new();
-    let mut known_kinds = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut peers = Vec::new();
     let mut elsewhere = BTreeSet::new();
+    let rank = |name: &str| {
+        let same_stem = name
+            .rsplit_once(['-', '_', '.'])
+            .zip(type_.rsplit_once(['-', '_', '.']))
+            .is_some_and(|((a, _), (b, _))| a.eq_ignore_ascii_case(b));
+        name_distance(name, type_, true).unwrap_or(if same_stem { 4 } else { u8::MAX })
+    };
     for source in mapped {
         let Some(selectors) = &source.selectors else {
             continue;
@@ -5955,44 +6199,79 @@ fn unmapped_type_advice(
             }
             continue;
         }
+        peers.push(*source);
         if let Some(name) = selector(selectors, false) {
-            types.push((name, *source));
+            types.push((rank(name), name, *source));
         } else if let Some(facet) = type_facet(source).filter(|facet| !facet.truncated) {
-            types.extend(facet.values.iter().map(|name| (name.as_str(), *source)));
-        }
-        if let Some(relationship) = &source.relationship {
-            let datasets = ("#event.dataset", &relationship.datasets);
-            let kinds = relationship.record_kinds.iter();
-            for (field, values) in kinds
-                .map(|k| (k.field.as_str(), &k.values))
-                .chain([datasets])
-            {
-                // Quotes do not stop a star from being a wildcard.
-                let plain = values
+            types.extend(
+                facet
+                    .values
                     .iter()
-                    .map(String::as_str)
-                    .filter(|v| !v.contains('*'));
-                known_kinds.entry(field).or_default().extend(plain);
-            }
+                    .map(|name| (rank(name), name.as_str(), *source)),
+            );
         }
     }
-    types.sort_by_key(|&(name, _)| {
-        let same = name.chars().zip(type_.chars());
-        let same = same.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
-        (std::cmp::Reverse(same), name)
+    types.sort_by_cached_key(|&(rank, name, _)| {
+        let common_start = name
+            .chars()
+            .zip(type_.chars())
+            .take_while(|(known, typed)| known.eq_ignore_ascii_case(typed))
+            .count();
+        (rank, std::cmp::Reverse(common_start), name)
     });
+    let preferred = match (peers.as_slice(), types.as_slice()) {
+        ([only], _) => Some(*only),
+        (_, [(rank, _, best), (next, ..), ..]) if rank < next => Some(*best),
+        _ => None,
+    };
+    let mut known_kinds = BTreeMap::<&str, BTreeSet<&str>>::new();
+    if let Some(relationship) = preferred
+        .filter(|source| {
+            source
+                .selectors
+                .as_ref()
+                .and_then(|s| selector(s, false))
+                .is_some()
+        })
+        .filter(|source| can_narrow(source, &peers))
+        .and_then(|source| source.relationship.as_ref())
+    {
+        let datasets = ("#event.dataset", &relationship.datasets);
+        let kinds = relationship.record_kinds.iter();
+        for (field, values) in kinds
+            .map(|k| (k.field.as_str(), &k.values))
+            .chain([datasets])
+        {
+            // Quotes do not stop a star from being a wildcard.
+            let plain = values
+                .iter()
+                .map(String::as_str)
+                .filter(|v| !v.contains('*'));
+            known_kinds.entry(field).or_default().extend(plain);
+        }
+    }
+    let repo_display = display_name(repo);
     let (type_advice, spelling) = if types.is_empty() {
-        (format!(" The map found no #type in #repo={repo}."), "")
+        (
+            format!(" The map found no #type in #repo={repo_display}."),
+            "",
+        )
     } else {
         let types = first_items(
-            types.into_iter().map(|(name, source)| {
+            types.into_iter().map(|(_, name, source)| {
                 let date = last_observed(source, observations).and_then(utc_text);
-                format!("{name} ({})", date.as_deref().unwrap_or(UNDATED))
+                format!(
+                    "{} ({})",
+                    display_name(name),
+                    date.as_deref().unwrap_or(UNDATED)
+                )
             }),
             10,
         );
         (
-            format!(" Types in the map for #repo={repo} and when it last observed each: {types}."),
+            format!(
+                " Types in the map for #repo={repo_display} and when it last observed each: {types}."
+            ),
             " Check the spelling against these.",
         )
     };
@@ -6000,7 +6279,8 @@ fn unmapped_type_advice(
         String::new()
     } else {
         format!(
-            " The map has #type={type_} for: {}.",
+            " The map has #type={} for: {}.",
+            display_name(type_),
             first_items(elsewhere.into_iter(), 5)
         )
     };
@@ -6015,7 +6295,12 @@ fn unmapped_type_advice(
                 let others = if others.is_empty() {
                     String::new()
                 } else {
-                    let others = first_items(others.into_iter().map(str::to_owned), 5);
+                    let others = first_items(
+                        others
+                            .into_iter()
+                            .map(|name| display_name(name).into_owned()),
+                        5,
+                    );
                     format!(" (other {field} values in the map: {others})")
                 };
                 format!(": `{selector}`{others}")
@@ -6088,9 +6373,19 @@ pub fn map_last_observed(grounding: &Grounding) -> Option<String> {
     (sources.len() > 0).then(|| first_items(sources, 5))
 }
 
+/// How many sources or names of the map a message lists before it counts the rest.
+const FEW: usize = 5;
+
 fn first_items(items: impl ExactSizeIterator<Item = String>, most: usize) -> String {
+    const MOST_CHARS: usize = 160;
     let more = items.len().saturating_sub(most);
-    let mut shown: Vec<_> = items.take(most).collect();
+    let mut shown: Vec<_> = items
+        .take(most)
+        .map(|item| match item.char_indices().nth(MOST_CHARS) {
+            Some((end, _)) => format!("{}...", &item[..end]),
+            None => item,
+        })
+        .collect();
     if more > 0 {
         shown.push(format!("{more} more"));
     }
@@ -6185,13 +6480,21 @@ fn selector(selectors: &environment::Selectors, repo: bool) -> Option<&str> {
 
 fn selector_text(repo: Option<&str>, type_: Option<&str>) -> String {
     [
-        repo.map(|repo| format!("#repo={repo}")),
-        type_.map(|type_| format!("#type={type_}")),
+        repo.map(|repo| format!("#repo={}", display_name(repo))),
+        type_.map(|type_| format!("#type={}", display_name(type_))),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+fn display_name(name: &str) -> Cow<'_, str> {
+    if environment::plain_event_name(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(quote(name))
+    }
 }
 
 fn quoted_selector(repo: Option<&str>, type_: Option<&str>) -> String {
@@ -6205,7 +6508,10 @@ fn quoted_selector(repo: Option<&str>, type_: Option<&str>) -> String {
     .join(" ")
 }
 
-fn labels<'a>(sources: impl IntoIterator<Item = &'a environment::LegacySource>) -> String {
+/// The selectors of these sources, or the name of a source without any.
+fn labels<'a>(
+    sources: impl IntoIterator<Item = &'a environment::LegacySource>,
+) -> BTreeSet<String> {
     sources
         .into_iter()
         .map(|source| {
@@ -6215,12 +6521,13 @@ fn labels<'a>(sources: impl IntoIterator<Item = &'a environment::LegacySource>) 
                 .filter(|s| has_repo_or_type(s))
                 .map(|s| selector_text(selector(s, true), selector(s, false)))
                 .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| source.name.clone())
+                .unwrap_or_else(|| display_name(&source.name).into_owned())
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join("; ")
+        .collect()
+}
+
+fn few(labels: &BTreeSet<String>) -> String {
+    first_items(labels.iter().cloned(), FEW)
 }
 
 fn map_path(path: &str, tag: bool) -> String {
@@ -6362,6 +6669,9 @@ fn other_form_evidence(
     read: &str,
     field: &str,
 ) -> Option<TagFormEvidence> {
+    if !has_tag_counterpart(field) {
+        return None;
+    }
     fields
         .iter()
         .filter(|(path, other)| {
@@ -6392,17 +6702,156 @@ fn other_form_name(field: &str) -> (&'static str, String) {
     }
 }
 
+/// The last sighting of a field that the newest complete field listing of its source lacks.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LastSeen<'a> {
+    end: time::OffsetDateTime,
+    window: &'a str,
+    listing: &'a str,
+    selector: String,
+    other_form: bool,
+}
+
+/// None if the field may well be current in this source, or if the map cannot tell.
+fn last_seen<'a, 'm>(
+    index: impl Fn() -> &'m MapIndex<'a>,
+    source: &'a environment::LegacySource,
+    fields: &[(String, &'a environment::LegacyField)],
+    read: &str,
+    field: &str,
+) -> Option<LastSeen<'a>>
+where
+    'a: 'm,
+{
+    if field.starts_with('@') || records_kind_field(source, field) {
+        return None;
+    }
+    let dated = |f: &'a environment::LegacyField| {
+        let window = f.observation_window.as_deref()?;
+        Some((parse_window(window)?.1, window))
+    };
+    let (end, window) = fields
+        .iter()
+        .filter(|(path, f)| {
+            listed(f) && (path == read || read.ends_with("[]") && path_contains(read, path))
+        })
+        .map(|(_, f)| {
+            (f.evidence_kind != "documented" && field_is_observed(f))
+                .then_some(*f)
+                .and_then(dated)
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()?;
+    // Most fields are as new as their source, and need no look at the listings.
+    let evidence = source.evidence.as_ref()?;
+    let (_, measured_at) = parse_window(evidence.observation_window.as_deref()?)?;
+    if measured_at <= end {
+        return None;
+    }
+    let index = index();
+    let listing = newest_complete_listing(index, source)?;
+    let listed_at = parse_window(listing)?.1;
+    if listed_at != measured_at {
+        return None;
+    }
+    // An update can keep the older proof of a field that the newest listing did not measure.
+    let has_listing_without_counts =
+        index
+            .field_proofs
+            .get(source.id.as_str())
+            .is_some_and(|proofs| {
+                proofs.iter().any(|(id, documented)| {
+                    *documented
+                        && index
+                            .proofs
+                            .get(id)
+                            .is_some_and(|proof| fieldset_kind_from_meta(proof).is_some())
+                })
+            });
+    // At the Quick population limit, the pack cannot show that every listed field was measured.
+    let at_quick_limit = evidence
+        .measured_fields
+        .as_ref()
+        .is_some_and(|fields| fields.len() == crate::discovery::QUICK_POPULATION_LIMIT);
+    if has_listing_without_counts || at_quick_limit {
+        return None;
+    }
+    let is_new = |window: &str| parse_window(window).is_some_and(|(_, end)| end >= listed_at);
+    let (mut new, mut old) = (0, 0);
+    for (window, count) in index.sightings.get(source.id.as_str())? {
+        *(if is_new(window) { &mut new } else { &mut old }) += count;
+    }
+    if old > new {
+        return None;
+    }
+    let selectors = source.selectors.as_ref()?;
+    let (_, other) = other_form_name(read);
+    Some(LastSeen {
+        end,
+        window,
+        listing,
+        selector: selector_text(selector(selectors, true), selector(selectors, false)),
+        other_form: has_tag_counterpart(field)
+            && fields.iter().any(|(path, f)| {
+                *path == other
+                    && field_is_observed(f)
+                    && f.observation_window.as_deref().is_some_and(is_new)
+            }),
+    })
+}
+
+/// The window of the source's newest field listing, unless that listing was cut off.
+fn newest_complete_listing<'a>(
+    index: &MapIndex<'a>,
+    source: &environment::LegacySource,
+) -> Option<&'a str> {
+    let selectors = source.selectors.as_ref()?;
+    let id = crate::discovery::source_id(&Scope {
+        repo: selectors.repo.clone(),
+        type_: selectors.type_.clone(),
+        event: None,
+    });
+    let newest = index
+        .listings
+        .get(id.strip_prefix("env:repo:")?)?
+        .iter()
+        .filter(|(_, kind)| *kind == FieldsetKind::Main)
+        .map(|(pid, _)| index.proofs[pid])
+        .max_by_key(|proof| provenance_time_key(proof))?;
+    matches!(
+        newest["coverage_status"].as_str(),
+        Some("complete" | "observed-only" | "reconciled")
+    )
+    .then(|| newest["observation_window"].as_str())?
+}
+
+fn has_tag_counterpart(field: &str) -> bool {
+    !matches!(
+        field.trim_start_matches('#'),
+        "repo" | "type" | "kind" | "error"
+    )
+}
+
 fn tag_form_advice(
     fields: &BTreeSet<String>,
     sources: &TagFormSources<'_>,
-    sources_by_id: &BTreeMap<&str, &environment::LegacySource>,
+    sources_by_id: &HashMap<&str, &environment::LegacySource>,
 ) -> Diagnostic {
-    let field_names = fields.iter().cloned().collect::<Vec<_>>().join(", ");
+    let field_names = fields
+        .iter()
+        .map(|name| crate::language::ast::field(name))
+        .collect::<Vec<_>>()
+        .join(", ");
     let forms = fields
         .iter()
         .map(|field| {
             let (form, other_name) = other_form_name(field);
-            (field, form, other_name)
+            (
+                crate::language::ast::field(field),
+                form,
+                crate::language::ast::field(&other_name),
+            )
         })
         .collect::<Vec<_>>();
     let (verb, forms_description) = if let [(_, form, other)] = forms.as_slice() {
@@ -6420,7 +6869,8 @@ fn tag_form_advice(
         .map(|(_, _, other)| format!("`{other}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let source_labels = |ids: &BTreeSet<&str>| labels(ids.iter().map(|id| sources_by_id[*id]));
+    let source_labels =
+        |ids: &BTreeSet<&str>| few(&labels(ids.iter().map(|id| sources_by_id[*id])));
     let evidence = sources
         .listed
         .iter()
@@ -6439,7 +6889,7 @@ fn tag_form_advice(
     if sources.open.is_empty() {
         return Diagnostic::warning("CQL_UNMAPPED_FIELD", message);
     }
-    let unknown = labels(sources.open.keys().map(|id| sources_by_id[*id]));
+    let unknown = few(&labels(sources.open.keys().map(|id| sources_by_id[*id])));
     let (subject, pronoun) = if fields.len() == 1 {
         (format!("`{field_names}` exists"), "it")
     } else {
@@ -6485,7 +6935,7 @@ enum NegativeRefresh {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct AbsentKey {
-    sources: String,
+    sources: BTreeSet<String>,
     window: Option<String>,
     refresh_kind: NegativeRefresh,
     skipped_newer: Option<String>,
@@ -6502,6 +6952,185 @@ struct PartialOverlap {
 struct AdviceGroup<'a> {
     sources: Vec<&'a environment::LegacySource>,
     fields: BTreeSet<String>,
+}
+
+fn listed_names<'a>(map: &'a DecodedPack<'_>) -> BTreeMap<&'a str, Vec<(&'a str, bool)>> {
+    let mut names = BTreeMap::<_, Vec<_>>::new();
+    for field in map.typed.iter().flatten().filter(|field| listed(field)) {
+        names.entry(field.source_id.as_str()).or_default().push((
+            field.path.as_str(),
+            field.is_tag == Some(true) || field.path.starts_with('#'),
+        ));
+    }
+    for field in &map.pack.data.fields {
+        let coverage = &field["coverage"];
+        if field["evidence_kind"] == "observed"
+            && coverage["observed"] == false
+            && coverage["declared"] != true
+        {
+            continue;
+        }
+        if let (Some(source), Some(path)) = (field["source_id"].as_str(), field["path"].as_str()) {
+            names
+                .entry(source)
+                .or_default()
+                .push((path, field["is_tag"] == true || path.starts_with('#')));
+        }
+    }
+    names
+}
+
+fn field_name_advice(
+    names: &BTreeMap<&str, Vec<(&str, bool)>>,
+    group: &AdviceGroup<'_>,
+    from_inventory: bool,
+) -> String {
+    let sources: BTreeSet<_> = group
+        .sources
+        .iter()
+        .map(|source| source.id.as_str())
+        .collect();
+    let candidates: BTreeSet<_> = sources
+        .iter()
+        .filter_map(|source| names.get(source))
+        .flatten()
+        .copied()
+        .collect();
+    let mut advice = String::new();
+    let mut lookup = None;
+    for field in group.fields.iter().take(FEW) {
+        let tag = field.starts_with('#');
+        let plain = field.trim_start_matches('#');
+        let nearest = candidates
+            .iter()
+            .filter(|(_, is_tag)| *is_tag == tag)
+            .filter_map(|(name, _)| {
+                let name = name.trim_start_matches('#');
+                let rank = name_distance(plain, name, false)?;
+                let suffix_length = if rank == 3 {
+                    plain.len().min(name.len())
+                } else {
+                    0
+                };
+                Some((rank, std::cmp::Reverse(suffix_length), name))
+            })
+            .min();
+        if let Some((_, _, name)) = nearest {
+            let name = if tag {
+                format!("#{name}")
+            } else {
+                name.to_owned()
+            };
+            advice.push_str(&format!(
+                " The map lists `{}` near {}.",
+                crate::language::ast::field(&name),
+                crate::language::ast::field(field),
+            ));
+        } else if lookup.is_none() {
+            lookup = Some(plain);
+        }
+    }
+    if let Some(name) = lookup {
+        let file = if from_inventory { "" } else { " PACK_FILE" };
+        let mut options = String::new();
+        let source = sources.iter().copied().find(|source| {
+            names.contains_key(source)
+                && source
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+        });
+        if let Some(source) = source {
+            options.push_str(&format!(" --source {source}"));
+        }
+        let paths = source
+            .into_iter()
+            .filter_map(|source| names.get(source))
+            .flatten()
+            .map(|&(path, _)| path)
+            .chain(
+                candidates
+                    .iter()
+                    .filter(|_| source.is_none())
+                    .map(|&(path, _)| path),
+            );
+        if let Some(word) = lookup_word(name, paths) {
+            options.push_str(&format!(" --field {word}"));
+        } else if source.is_none() {
+            options.push_str(" --source SOURCE_ID");
+        }
+        advice.push_str(&format!(
+            " Look up field names with `cqlmatic env inspect{file}{options}`."
+        ));
+        if from_inventory {
+            advice.push_str(" Add `--state FILE` if you selected another inventory.");
+        }
+    }
+    advice
+}
+
+fn lookup_word<'a>(name: &str, paths: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+    let mut words = vec![String::new()];
+    let mut previous = ' ';
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() || ch.is_ascii_uppercase() && previous.is_ascii_lowercase() {
+            words.push(String::new());
+        }
+        if ch.is_ascii_alphanumeric() {
+            words.last_mut().expect("at least one word").push(ch);
+        }
+        previous = ch;
+    }
+    words
+        .into_iter()
+        .rev()
+        .filter(|word| word.len() > 1)
+        .find(|word| {
+            let lower = word.to_ascii_lowercase();
+            paths
+                .clone()
+                .any(|path| path.to_ascii_lowercase().contains(&lower))
+        })
+}
+
+fn name_distance(a: &str, b: &str, prefer_dotted_suffix: bool) -> Option<u8> {
+    if a.eq_ignore_ascii_case(b) {
+        return Some(0);
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let (prefix, suffix) = long.as_bytes().split_at(long.len() - short.len());
+    let dotted_suffix = prefix.ends_with(b".") && suffix.eq_ignore_ascii_case(short.as_bytes());
+    if prefer_dotted_suffix && dotted_suffix {
+        return Some(1);
+    }
+    (1..=2)
+        .filter(|edits| 3 * usize::from(*edits) <= short.len())
+        .find(|edits| within_edits(a.chars(), b.chars(), *edits))
+        .map(|edits| edits + u8::from(prefer_dotted_suffix))
+        .or(dotted_suffix.then_some(3))
+}
+
+fn within_edits(mut a: std::str::Chars<'_>, mut b: std::str::Chars<'_>, edits: u8) -> bool {
+    loop {
+        let (x, y) = (a.clone().next(), b.clone().next());
+        match (x, y) {
+            (None, None) => return true,
+            (None, Some(_)) => return b.take(usize::from(edits) + 1).count() <= usize::from(edits),
+            (Some(_), None) => return a.take(usize::from(edits) + 1).count() <= usize::from(edits),
+            (Some(x), Some(y)) if x.eq_ignore_ascii_case(&y) => {
+                a.next();
+                b.next();
+            }
+            _ if edits == 0 => return false,
+            _ => {
+                let (mut a_next, mut b_next) = (a.clone(), b.clone());
+                a_next.next();
+                b_next.next();
+                return within_edits(a_next.clone(), b_next.clone(), edits - 1)
+                    || within_edits(a_next, b, edits - 1)
+                    || within_edits(a, b_next, edits - 1);
+            }
+        }
+    }
 }
 
 fn version_key(version: &str) -> Vec<u32> {
@@ -6781,10 +7410,104 @@ fn utc_text(date: time::OffsetDateTime) -> Option<String> {
         .ok()
 }
 
+/// The map's proofs, and which source each one is about, gathered once for every source.
+struct MapIndex<'a> {
+    proofs: HashMap<&'a str, &'a serde_json::Value>,
+    /// The field listings of discovery runs, by the key of the source in their id.
+    listings: HashMap<&'a str, Vec<(&'a str, FieldsetKind)>>,
+    /// The proofs of each source's fields, and whether a field that is only documented names them.
+    field_proofs: HashMap<&'a str, BTreeMap<&'a str, bool>>,
+    /// The windows in which fields of each source were observed, and how many fields in each.
+    sightings: HashMap<&'a str, BTreeMap<&'a str, usize>>,
+}
+
+impl<'a> MapIndex<'a> {
+    fn new(map: &DecodedPack<'a>) -> Self {
+        let proofs: HashMap<_, _> = map
+            .pack
+            .data
+            .provenance
+            .iter()
+            .filter(|proof| is_deployment_provenance(proof))
+            .filter_map(|proof| Some((proof["id"].as_str()?, proof)))
+            .collect();
+        let mut listings = HashMap::<_, Vec<_>>::new();
+        for &pid in proofs.keys() {
+            let mut parts = pid.split(':');
+            if let (Some("prov"), Some("api" | "mcp"), Some(_), Some(key), Some(kind), Some(_)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                let kind = match kind {
+                    "fieldset" => FieldsetKind::Main,
+                    "kind-fieldset" => FieldsetKind::Kind,
+                    _ => continue,
+                };
+                listings.entry(key).or_default().push((pid, kind));
+            }
+        }
+        let mut field_proofs = HashMap::<_, BTreeMap<_, bool>>::new();
+        let mut add = |source: &'a str, pid: &'a str, doc_only: bool| {
+            *field_proofs
+                .entry(source)
+                .or_default()
+                .entry(pid)
+                .or_default() |= doc_only;
+        };
+        let mut sightings = HashMap::<_, BTreeMap<_, usize>>::new();
+        let mut saw = |source: &'a str, window: &'a str| {
+            *sightings
+                .entry(source)
+                .or_default()
+                .entry(window)
+                .or_default() += 1;
+        };
+        for field in map.typed.iter().flatten() {
+            if field_is_observed(field)
+                && let Some(window) = &field.observation_window
+            {
+                saw(&field.source_id, window);
+            }
+            let doc_only = field.evidence_kind == "documented"
+                && field.coverage.as_ref().is_none_or(|c| c.observed.is_none());
+            for pid in &field.provenance_ids {
+                add(&field.source_id, pid, doc_only);
+            }
+        }
+        for field in &map.pack.data.fields {
+            let doc_only =
+                field["evidence_kind"] == "documented" && field["coverage"]["observed"].is_null();
+            let ids = field["provenance_ids"].as_array().into_iter().flatten();
+            if let Some(source) = field["source_id"].as_str() {
+                for pid in ids.filter_map(serde_json::Value::as_str) {
+                    add(source, pid, doc_only);
+                }
+                if let Some(window) = field["observation_window"].as_str()
+                    && field["coverage"]["observed"]
+                        .as_bool()
+                        .unwrap_or(field["evidence_kind"] == "observed")
+                {
+                    saw(source, window);
+                }
+            }
+        }
+        Self {
+            proofs,
+            listings,
+            field_proofs,
+            sightings,
+        }
+    }
+}
+
 fn source_listing(
     pack: &Pack,
+    index: &MapIndex<'_>,
     source: &environment::LegacySource,
-    source_fields: &[(String, &environment::LegacyField)],
     bound_inventory: Option<&crate::inventory::InventoryState>,
 ) -> SourceListing {
     let mut source_keys = BTreeSet::new();
@@ -6810,54 +7533,31 @@ fn source_listing(
         source_keys.insert(key.to_owned());
     }
     let source_pids: BTreeSet<&str> = source.provenance_ids.iter().map(String::as_str).collect();
-    let mut field_pids = BTreeMap::<&str, bool>::new();
-    for (_, field) in source_fields {
-        let doc_only = field.evidence_kind == "documented"
-            && field.coverage.as_ref().is_none_or(|c| c.observed.is_none());
-        for pid in &field.provenance_ids {
-            let entry = field_pids.entry(pid.as_str()).or_insert(false);
-            *entry |= doc_only;
-        }
-    }
+    let no_fields = BTreeMap::new();
+    let field_pids = index
+        .field_proofs
+        .get(source.id.as_str())
+        .unwrap_or(&no_fields);
+    let linked = source_pids
+        .iter()
+        .chain(field_pids.keys())
+        .filter_map(|pid| {
+            let proof = *index.proofs.get(pid)?;
+            let doc_only = !source_pids.contains(pid) && field_pids[pid];
+            let kind = fieldset_kind_from_meta(proof).or_else(|| {
+                (doc_only && is_discovery_canonical_source(proof)).then_some(FieldsetKind::Main)
+            })?;
+            Some((proof, kind))
+        });
+    let unlinked = source_keys
+        .iter()
+        .filter_map(|key| index.listings.get(key.as_str()))
+        .flatten()
+        .filter(|(pid, _)| !source_pids.contains(pid) && !field_pids.contains_key(pid))
+        .map(|&(pid, kind)| (index.proofs[pid], kind));
     let mut latest_partial = None;
     let mut latest_complete_main = None;
-    for proof in &pack.data.provenance {
-        if !is_deployment_provenance(proof) {
-            continue;
-        }
-        let Some(pid) = proof["id"].as_str() else {
-            continue;
-        };
-        let meta_kind = fieldset_kind_from_meta(proof);
-        let linked_source = source_pids.contains(pid);
-        let linked_field = field_pids.get(pid).copied();
-        let unlinked_discovery_kind = (!linked_source && linked_field.is_none())
-            .then(|| match pid.split(':').collect::<Vec<_>>().as_slice() {
-                ["prov", "api" | "mcp", _, source_key, "fieldset", _, ..]
-                    if source_keys.contains(*source_key) =>
-                {
-                    Some(FieldsetKind::Main)
-                }
-                ["prov", "api" | "mcp", _, source_key, "kind-fieldset", _, ..]
-                    if source_keys.contains(*source_key) =>
-                {
-                    Some(FieldsetKind::Kind)
-                }
-                _ => None,
-            })
-            .flatten();
-        let kind = if linked_source {
-            meta_kind
-        } else if let Some(doc_only) = linked_field {
-            meta_kind.or_else(|| {
-                (doc_only && is_discovery_canonical_source(proof)).then_some(FieldsetKind::Main)
-            })
-        } else {
-            unlinked_discovery_kind
-        };
-        let Some(kind) = kind else {
-            continue;
-        };
+    for (proof, kind) in linked.chain(unlinked) {
         let key = provenance_time_key(proof);
         match proof["coverage_status"].as_str() {
             Some("partial") => {
@@ -7106,7 +7806,7 @@ fn population_fields_hint<'a>(
             scopes.insert((sel.repo.clone(), sel.type_.clone()));
         }
     }
-    if scopes.is_empty() {
+    if scopes.is_empty() || scopes.len() > FEW {
         return None;
     }
     let selections: Vec<crate::discovery::FieldSelection> = scopes
@@ -7175,27 +7875,24 @@ fn resolve_field_namespace<'a>(
     } else {
         "Narrow the query to one of these selectors, or measure the field at the query's own scope."
     };
-    let labels = namespaces
-        .iter()
-        .map(|&(repo, kind, event, sourcetype)| {
-            let label = [
-                ("#repo", repo),
-                ("#type", kind),
-                ("#event_simpleName", event),
-                ("@sourcetype", sourcetype),
-            ]
-            .into_iter()
-            .filter_map(|(field, value)| value.map(|value| format!("{field}={}", quote(value))))
-            .collect::<Vec<_>>()
-            .join(" ");
-            if label.is_empty() {
-                "unscoped".into()
-            } else {
-                label
-            }
-        })
+    let labels = namespaces.iter().map(|&(repo, kind, event, sourcetype)| {
+        let label = [
+            ("#repo", repo),
+            ("#type", kind),
+            ("#event_simpleName", event),
+            ("@sourcetype", sourcetype),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| format!("{field}={}", quote(value))))
         .collect::<Vec<_>>()
-        .join("; ");
+        .join(" ");
+        if label.is_empty() {
+            "unscoped".into()
+        } else {
+            label
+        }
+    });
+    let labels = first_items(labels, FEW);
     Err(format!("{AMBIGUOUS_FIELD} ({labels}). {next_action}"))
 }
 
@@ -7671,29 +8368,6 @@ impl<'a> DecodedPack<'a> {
     fn has_fields(&self, source_id: &str) -> bool {
         self.sources_with_fields.contains(source_id)
     }
-
-    fn decode_source_fields(&self, source_id: &str) -> Vec<environment::LegacyField> {
-        if !self.typed.is_empty() {
-            return self
-                .typed
-                .iter()
-                .flatten()
-                .filter(|x| x.source_id == source_id)
-                .cloned()
-                .collect();
-        }
-        self.pack
-            .data
-            .fields
-            .iter()
-            .filter(|value| {
-                value.get("source_id").and_then(serde_json::Value::as_str) == Some(source_id)
-            })
-            .filter_map(|value| {
-                <environment::LegacyField as serde::Deserialize>::deserialize(value).ok()
-            })
-            .collect()
-    }
 }
 
 fn query_observation_basis<'a>(
@@ -7743,6 +8417,7 @@ fn query_observation_basis<'a>(
         let mut windows = Vec::new();
         let mut contradicted = false;
         let mut snapshot_bound = false;
+        let mut latest = None;
         for source in &sources {
             if broad_repo_query
                 && source_matches_requirement(source, r, strict)
@@ -7840,9 +8515,11 @@ fn query_observation_basis<'a>(
                     contradicted_types.insert(kind.clone());
                 }
                 if source_negative || measured_absent {
+                    let measured = environment::source_measurement(pack, source);
+                    latest = latest.max(measured);
                     snapshot_bound |= source.inventory_status == "stale"
                         || environment::linked_stale(pack, &source.provenance_ids)
-                        || environment::source_measurement(pack, source).is_none();
+                        || measured.is_none();
                     provenance_ids.extend(source.provenance_ids.iter().cloned());
                     windows.extend(
                         source
@@ -7852,9 +8529,11 @@ fn query_observation_basis<'a>(
                     );
                 }
                 for field in negative_fields {
+                    let measured = environment::field_measurement(pack, field).map(|m| m.key());
+                    latest = latest.max(measured);
                     snapshot_bound |= field.refresh_status.as_deref() == Some("not-reobserved")
                         || environment::linked_stale(pack, &field.provenance_ids)
-                        || environment::field_measurement(pack, field).is_none();
+                        || measured.is_none();
                     provenance_ids.extend(field.provenance_ids.iter().cloned());
                     windows.extend(field.observation_window.clone());
                 }
@@ -7864,7 +8543,8 @@ fn query_observation_basis<'a>(
             active_contradiction |= evidence
                 .and_then(|e| e.active_pack)
                 .is_some_and(|active| active.content_digest == pack.content_digest);
-            contradictions.push((pack, provenance_ids, windows, snapshot_bound));
+            let dated = latest.filter(|_| !snapshot_bound);
+            contradictions.push((pack, provenance_ids, windows, dated));
         }
     }
     if strict {
@@ -7920,12 +8600,9 @@ fn query_observation_basis<'a>(
             continue;
         };
         matching = true;
-        if contradictions
-            .iter()
-            .all(|(pack, ids, windows, snapshot_bound)| {
-                measurement_precedes_observation(pack, ids, windows, *snapshot_bound, observation)
-            })
-        {
+        if contradictions.iter().all(|(pack, ids, windows, dated)| {
+            measurement_precedes_observation(pack, ids, windows, *dated, observation)
+        }) {
             return Ok(Some(format!(
                 "{}; id={}; positive_rows={}; retrieved_at={}; observation_window={}/{}",
                 if observation.caller_assertion
@@ -7980,17 +8657,9 @@ fn query_observation_basis<'a>(
             if contradicted_types
                 .iter()
                 .all(|contradicted_kind| contradicted_kind == kind)
-                && contradictions
-                    .iter()
-                    .all(|(pack, ids, windows, snapshot_bound)| {
-                        measurement_precedes_observation(
-                            pack,
-                            ids,
-                            windows,
-                            *snapshot_bound,
-                            observation,
-                        )
-                    })
+                && contradictions.iter().all(|(pack, ids, windows, dated)| {
+                    measurement_precedes_observation(pack, ids, windows, *dated, observation)
+                })
             {
                 return Ok(Some(format!(
                     "{}; observed on #type={} only, not every type; id={}; positive_rows={}; retrieved_at={}; observation_window={}/{}",
@@ -8022,16 +8691,23 @@ fn measurement_precedes_observation(
     pack: &Pack,
     ids: &BTreeSet<String>,
     windows: &[String],
-    snapshot_bound: bool,
+    dated: Option<environment::MeasurementKey>,
     observation: &QueryObservation,
 ) -> bool {
     let Ok(start) = environment::parse_time(&observation.start) else {
         return false;
     };
+    // The window that ends later wins, as when two maps are merged.
+    if let Some(measured) = dated {
+        return matches!(
+            (environment::parse_time(&observation.end), environment::parse_time(&observation.retrieved_at)),
+            (Ok(end), Ok(retrieved)) if measured < (end, start, retrieved)
+        );
+    }
     let Ok(created) = environment::parse_time(&pack.created_at) else {
         return false;
     };
-    if snapshot_bound && created >= start {
+    if created >= start {
         return false;
     }
     let window_before = |window: &str, before| {

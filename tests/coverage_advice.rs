@@ -491,7 +491,8 @@ fn tag_form_advice_replaces_unmapped_and_incomplete_advice() {
             assert_eq!(
                 warnings(&missing, "CQL_UNMAPPED_FIELD"),
                 [format!(
-                    "missing.field is not observed, documented or declared in the map for {ALPHA_LABEL}."
+                    "missing.field is not observed, documented or declared in the map for {ALPHA_LABEL}. Look up field names with `cqlmatic env inspect PACK_FILE --source {}`.",
+                    alpha_id()
                 )],
             );
         }
@@ -624,7 +625,7 @@ fn tag_form_advice_respects_query_produced_fields_and_source_selection() {
     assert_eq!(
         warnings(&checked, "CQL_UNMAPPED_FIELD"),
         [format!(
-            "#user.name is not observed, documented or declared in the map for {BETA_LABEL}."
+            "#user.name is not observed, documented or declared in the map for {BETA_LABEL}. Look up field names with `cqlmatic env inspect PACK_FILE --source {bid}`."
         )],
     );
 }

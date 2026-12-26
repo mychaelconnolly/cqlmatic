@@ -304,7 +304,15 @@ fn texts(value: &Value) -> Vec<String> {
 fn answer(result: &Analysis) -> Answer {
     let with = |code: &str| {
         let found = result.diagnostics.iter().filter(|x| x.code == code);
-        found.flat_map(|x| names(&x.message)).collect()
+        found
+            .flat_map(|x| {
+                let finding = [" The map lists ", " Look up field names with "]
+                    .into_iter()
+                    .find_map(|prefix| x.message.split_once(prefix).map(|(finding, _)| finding))
+                    .unwrap_or(&x.message);
+                names(finding)
+            })
+            .collect()
     };
     let all = texts(&to_value(result).unwrap());
     let measure = all.iter().filter_map(|x| x.split_once("population_fields"));
@@ -428,6 +436,39 @@ fn a_name_in_neither_form_gets_no_other_one() {
         let missing = reads.iter().filter(|x| x.1 == Known::No);
         !any_other_form(map, reads) && elsewhere(map, missing.map(|x| x.0))
     });
+}
+
+/// These tags say where an event comes from and whether it could be parsed. A field that a parser
+/// calls `type` is not the tag `#type`.
+#[test]
+fn a_field_named_like_a_platform_tag_is_not_sent_to_that_tag() {
+    for (name, tag) in [
+        ("type", "#type"),
+        ("repo", "#repo"),
+        ("kind", "#kind"),
+        ("error", "#error"),
+    ] {
+        for partial in [false, true] {
+            let map = [Source {
+                repo: "repo_a",
+                kind: "type_a",
+                names: vec![tag, "#event.outcome"],
+                partial,
+                kept: "observed",
+            }];
+            let query = format!("#repo=repo_a #type=type_a | {name}=login");
+            let request = json!({"schema_version": 1, "query": query});
+            let result = app::check(from_value(request).unwrap(), Some(&pack(&map)));
+            let found = result.diagnostics.iter();
+            let found: Vec<_> = found
+                .filter(|x| ["CQL_UNMAPPED_FIELD", "CQL_INCOMPLETE_MAP"].contains(&&*x.code))
+                .collect();
+            assert_eq!(found.len(), 1, "{name}: {:?}", result.diagnostics);
+            assert!(!found[0].message.contains(&format!("`{tag}`")), "{found:?}");
+            assert_eq!(result.outcome == Outcome::Ready, partial, "{found:?}");
+            assert_eq!(found[0].message.contains("population_fields"), partial);
+        }
+    }
 }
 
 /// A field that the query makes itself is not compared with the map, even if the map has a tag of

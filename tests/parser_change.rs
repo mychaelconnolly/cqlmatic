@@ -925,3 +925,175 @@ fn brief_and_text_name_five_sources_and_count_the_rest() {
         40
     );
 }
+
+/// One repository with several parsers. Each has its datasets and one field of its own.
+fn shared(parsers: &[(&str, &[&str], &str)]) -> Pack {
+    let (mut sources, mut fields) = (vec![], vec![]);
+    for (type_, datasets, own) in parsers {
+        let mut source = source("example", type_);
+        source["relationship"]["datasets"] = json!(datasets);
+        fields.extend([field(&source, "#event.dataset"), field(&source, own)]);
+        sources.push(source);
+    }
+    pack_from(sources, fields, vec![])
+}
+
+#[test]
+fn the_offer_names_a_dataset_of_the_nearest_parser_that_has_the_fields_of_the_query() {
+    let lease: (&str, &[&str], &str) = ("dhcp", &["dhcp.lease"], "client.mac");
+    let traffic: (&str, &[&str], &str) =
+        ("firewall-old", &["fw.threat", "fw.traffic"], "source.ip");
+    let audit: (&str, &[&str], &str) = ("firewall-audit", &["fw.audit"], "actor.name");
+    let whole = "#repo=example";
+    for (parsers, type_, read, expected) in [
+        // Not the first dataset of the repository.
+        (
+            vec![lease, traffic],
+            "firewall-new",
+            "source.ip",
+            "#repo=example #event.dataset=fw.threat",
+        ),
+        (
+            vec![lease, traffic],
+            "firewall-new",
+            "user.name",
+            "#repo=example #event.dataset=fw.threat",
+        ),
+        (
+            vec![lease, traffic],
+            "dhcpd",
+            "client.mac",
+            "#repo=example #event.dataset=dhcp.lease",
+        ),
+        // The nearest parser never sent this field, and another one did.
+        (vec![lease, traffic], "firewall-new", "client.mac", whole),
+        // No parser is near, or two are equally near.
+        (vec![lease, traffic], "web", "user.name", whole),
+        (
+            vec![("fw-a", &["a"], "x"), ("fw-b", &["b"], "y")],
+            "fw-c",
+            "user.name",
+            whole,
+        ),
+        // The only parser of the repository.
+        (
+            vec![audit],
+            "web",
+            "actor.name",
+            "#repo=example #event.dataset=fw.audit",
+        ),
+        (
+            vec![audit],
+            "web",
+            "actor.nome",
+            "#repo=example #event.dataset=fw.audit",
+        ),
+    ] {
+        let query = format!("#repo=example #type={type_} | {read}=* | count()");
+        let message = unmapped_source(&query, &shared(&parsers), false);
+        assert_eq!(offers(&message), [expected, SETTLE], "{query}: {message}");
+        assert!(
+            !message.contains("dhcp.lease") || expected.contains("dhcp.lease"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_nearest_types_come_first_in_a_long_list() {
+    let names: Vec<_> = (0..25).map(|n| format!("kind{n:02}-parser")).collect();
+    let pack = pack_from(
+        names.iter().map(|name| source("example", name)).collect(),
+        vec![],
+        vec![],
+    );
+    for (type_, nearest) in [
+        ("knd17-parser", "kind17-parser"),
+        ("KIND17-PARSER", "kind17-parser"),
+        ("kind1-parser", "kind10-parser"),
+        ("ind23-parser", "kind23-parser"),
+    ] {
+        let message = unmapped_source(&format!("#repo=example #type={type_}"), &pack, false);
+        let list = message.split("last observed each: ").nth(1).unwrap();
+        assert!(
+            list.starts_with(&format!("{nearest} (")),
+            "{type_}: {message}"
+        );
+        assert!(list.contains("; 15 more"), "{type_}: {message}");
+    }
+}
+
+#[test]
+fn longer_parser_names_list_the_shared_beginning_first_without_choosing_it() {
+    let alpha: Vec<_> = (0..12).map(|n| format!("alpha-parser-{n:02}")).collect();
+    let mut parsers: Vec<(&str, &[&str], &str)> = alpha
+        .iter()
+        .map(|name| (name.as_str(), &[][..], "example.detail"))
+        .collect();
+    parsers.extend([
+        ("dhcp", &["dhcp.lease"][..], "example.detail"),
+        (
+            "examplecorp-cloudtrail",
+            &["cloud.audit"][..],
+            "example.detail",
+        ),
+        (
+            "fw-paloalto-ngfw",
+            &["firewall.traffic"][..],
+            "example.detail",
+        ),
+    ]);
+    let pack = shared(&parsers);
+    for (type_, nearest) in [
+        ("examplecorp-cloudtrail-v2", "examplecorp-cloudtrail"),
+        ("FW-PALOALTO-NGFW-v2", "fw-paloalto-ngfw"),
+    ] {
+        let message = unmapped_source(&format!("#repo=example #type={type_}"), &pack, false);
+        let list = message.split("last observed each: ").nth(1).unwrap();
+        assert!(list.starts_with(&format!("{nearest} (")), "{message}");
+        assert!(list.contains("; 5 more."), "{message}");
+        assert_eq!(offers(&message), ["#repo=example", SETTLE], "{message}");
+    }
+}
+
+#[test]
+fn names_that_are_not_plain_words_stand_in_quotes() {
+    let forged = "x (2026-01-08T00:00:00Z); real-parser";
+    let mut odd = source("third party", "palo alto");
+    odd["name"] = json!("odd");
+    let pack = pack_from(
+        vec![
+            source("example", "trail "),
+            source("example", forged),
+            source("example", "plain"),
+            odd,
+        ],
+        vec![],
+        vec![],
+    );
+    let message = unmapped_source("#repo=example #type=trail", &pack, false);
+    for part in [
+        "\"trail \" (2026",
+        &format!("\"{forged}\" (2026"),
+        " plain (2026",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let result = check(
+        "#repo=\"third party\" #type=\"palo alto\" | \"a c\"=* | count()",
+        Some(&pack),
+        false,
+    );
+    let found = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_UNMAPPED_FIELD");
+    let message = &found.unwrap_or_else(|| panic!("{result:?}")).message;
+    let start = "\"a c\" is not observed, documented or declared in the map for #repo=\"third party\" #type=\"palo alto\".";
+    assert!(message.starts_with(start), "{message}");
+    let message = unmapped_source("#repo=\"no such\" | count()", &pack, false);
+    assert!(
+        message.starts_with("#repo=\"no such\" matches no mapped source."),
+        "{message}"
+    );
+}

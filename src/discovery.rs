@@ -43,6 +43,8 @@ const TAG_CANDIDATES: [&str; 9] = [
 ];
 /// The most fields that one run measures per source.
 pub(crate) const MAX_FIELDS_PER_SOURCE: usize = 4000;
+/// The number of fields a Quick run can select for population measurements.
+pub(crate) const QUICK_POPULATION_LIMIT: usize = 20;
 /// The most names that one field listing keeps. A listing is one search, whatever its size.
 const MAX_LISTED_FIELDS: usize = 20_000;
 /// The rows that a bounded listing of `bounded-discovery-v6` asked for. It kept one name less.
