@@ -376,7 +376,9 @@ impl IndexedPacks {
         Ok(Self::from_verified_map(state, &verified))
     }
 
-    pub(super) fn from_verified_map<'a>(
+    /// Index already validated snapshots after checking every retained reference.
+    #[doc(hidden)]
+    pub fn from_verified_map<'a>(
         state: &InventoryState,
         verified: &BTreeMap<&'a String, &'a Pack>,
     ) -> Self {

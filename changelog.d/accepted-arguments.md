@@ -1,0 +1,6 @@
+- Check accepts `top` limits up to 2,147,483,647 and explains the sketch's precision threshold. Use `timestampField` with that exact spelling in `slidingTimeWindow`.
+- Check allows `collect` and nested `groupBy` to carry through a grouping key. Rewriting the key still triggers a collision warning.
+- Check follows the output of `sankey`, `fieldstats`, `transpose` and `worldMap` after an earlier projection or aggregate.
+- Check accepts output names beginning with `#`, including quoted column headings such as `"# of Queries"`. Later filters on rewritten source tags do not change the selected source.
+- Check treats direct assignments to functions such as `parseTimestamp`, `asn` and `percentile` like the equivalent call with `as`. Later steps use the resulting fields.
+- Check accepts case variants for IOC type and confidence, singleton rename and glob lookup keys, repeated rename targets, signed or leading-dot decimals, fixed-length bucket and window spans in months (30 days), quarters and years, and regex literals bound with `=~`. It also accepts singleton arguments for self-join filters, percentiles and expression lists. JSON parsing accepts field lists, and format strings can use bare tokens such as `%.2f`.
