@@ -18,13 +18,13 @@ const LEFT_OUT: &str = "DISCOVERY_NAMES_NOT_APPLIED";
 /// Names that a map cannot hold, each with the form that the report shows.
 const UNUSABLE: [(&str, &str); 9] = [
     ("req\tid", r#""req\u0009id""#),
-    ("line\nbreak", r#""line\u000abreak""#),
-    ("cr\r", r#""cr\u000d""#),
-    ("\u{1b}[0mlevel", r#""\u001b[0mlevel""#),
+    ("line\nbreak", r#""line\u000Abreak""#),
+    ("cr\r", r#""cr\u000D""#),
+    ("\u{1b}[0mlevel", r#""\u001B[0mlevel""#),
     ("na\u{85}me", r#""na\u0085me""#),
     ("nul\0", r#""nul\u0000""#),
     ("", r#""""#),
-    ("\u{a0}", r#""\u00a0""#),
+    ("\u{a0}", r#""\u00A0""#),
     ("#", r##""#""##),
 ];
 /// Names that are only hard to see.
@@ -273,8 +273,8 @@ fn a_name_with_an_invisible_character_is_searched_with_its_escape_and_mapped() {
             assert!(names(&pack, "synthetic").contains(&name), "{name:?}");
         }
         let text: String = probes.iter().map(|probe| probe.query.as_str()).collect();
-        assert!(text.contains(r#"count(field="\ufeffTimestamp""#), "{text}");
-        assert!(text.contains(r#""Source\u00a0IP""#), "{text}");
+        assert!(text.contains(r#"count(field="\uFEFFTimestamp""#), "{text}");
+        assert!(text.contains(r#""Source\u00A0IP""#), "{text}");
         // Printable text stays as earlier releases wrote it.
         assert!(
             text.contains("\"caf\u{e9} e\u{301} \u{2764}\u{fe0f} \u{1f525}\""),
@@ -296,7 +296,7 @@ fn a_type_with_an_invisible_character_is_searched_with_its_escape() {
     );
     let volume = &discovery::frontier(&r, &BTreeMap::new()).unwrap()[0];
     assert!(
-        volume.query.starts_with(r#"#type = "synthetic\u00a0app""#),
+        volume.query.starts_with(r#"#type = "synthetic\u00A0app""#),
         "{}",
         volume.query
     );
@@ -312,10 +312,10 @@ fn a_query_with_such_a_name_is_not_called_a_misspelling() {
         (result.outcome.clone(), codes, result)
     };
     // The map holds this one.
-    let (outcome, found, _) = codes(r##"#repo="synthetic" "\ufeffTimestamp"=* | count()"##);
+    let (outcome, found, _) = codes(r##"#repo="synthetic" "\uFEFFTimestamp"=* | count()"##);
     assert_eq!((outcome, found), (Outcome::Ready, vec![]));
     // The map cannot hold these, so their absence says nothing.
-    for name in [r"req\u0009id", r"\u001b[0mlevel"] {
+    for name in [r"req\u0009id", r"\u001B[0mlevel"] {
         let (outcome, found, result) =
             codes(&format!(r##"#repo="synthetic" "{name}"=* | count()"##));
         assert_eq!((outcome, found), (Outcome::Ready, vec![]), "{name}");
