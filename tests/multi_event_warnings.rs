@@ -340,7 +340,9 @@ fn generate_reports_a_field_correlate_does_not_export() {
     let read = generate(serde_json::json!({"source": {}, "steps": [
         {"op": "call", "function": "correlate", "args": [{"value": {"kind": "named-query", "name": "first",
             "plan": {"source": {}, "filters": [{"op": "eq", "field": "kind", "value": "a"}]},
-            "include": {"mode": "fields", "fields": ["user"]}}}]},
+            "include": {"mode": "fields", "fields": ["user"]}}},
+            {"value": {"kind": "named-query", "name": "second",
+                "plan": {"source": {}, "steps": [{"op": "link", "field": "user", "to": "first", "key": "user"}]}}}]},
         {"op": "filter", "predicate": {"op": "exists", "field": "first.host"}}
     ]}));
     assert_eq!(
