@@ -1,0 +1,5 @@
+- Checks of large maps use shorter source and type lists, with the omitted count. The search guard keeps useful warning details and preserves the full list of accepted codes in long notes.
+- A source the inventory has already counted can get field measurement instructions where it used to get spelling advice. Later saved searches can override older negative measurements, and check dates an older sighting when a newer complete listing provides enough measurement evidence.
+- Unlisted fields get a nearby spelling or an inspection command. A spelling one or two edits away takes priority over a name that only matches the ending. Field inspection ignores ASCII letter case. Plain fields such as `type` keep their own meaning.
+- Parser advice puts the closest mapped types first, favors a shared beginning among ties, and avoids borrowing datasets from another parser. Map names with spaces or punctuation are quoted.
+- Check names mapped fields whose case-sensitive comparisons had no sampled strings. Previously the reply gave no indication that these values were unchecked.

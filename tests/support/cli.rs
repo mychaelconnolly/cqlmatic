@@ -5,9 +5,26 @@ use std::{
     fs,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Runs `env capture --check`. On Windows it runs again when the registered guard gave no answer
+/// within its five seconds, because a busy machine can need longer than that to start PowerShell.
+/// The tests that expect a timeout are for Unix.
+pub fn guard_check(command: &mut Command) -> Output {
+    let mut output = command.output().unwrap();
+    for _ in 0..4 {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let timed_out =
+            text.contains(r#""guard":"timeout""#) || text.contains("gave no answer within");
+        if !cfg!(windows) || !timed_out {
+            break;
+        }
+        output = command.output().unwrap();
+    }
+    output
+}
 
 /// Environment variables that select a user profile, local data, state, or config root.
 pub const PROFILE_DIR_VARS: &[&str] = &[
@@ -123,6 +140,24 @@ pub fn binary_in(program: impl AsRef<OsStr>, profile: &Path) -> Command {
     command
 }
 
+/// Copies the built executable to `executable` and returns once it can be run.
+pub fn copy_runner(executable: &Path) {
+    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), executable).unwrap();
+    wait_until_runnable(executable);
+}
+
+/// Another test's child process, started while `executable` was written, can hold it open for
+/// writing for a moment, and Linux will not run a file in that state.
+pub fn wait_until_runnable(executable: &Path) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    while let Err(error) = Command::new(executable).arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Build a command for the compiled `cqlmatic` test binary with its own disposable profile root.
 pub fn isolated_command() -> IsolatedCommand {
     isolated_binary(env!("CARGO_BIN_EXE_cqlmatic"))
@@ -136,4 +171,13 @@ pub fn isolated_binary(program: impl AsRef<OsStr>) -> IsolatedCommand {
         command,
         _profile: profile,
     }
+}
+
+/// Lock the process-wide cancel signal, and reset it after a test that failed while holding it.
+pub fn lock_signal(signal: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    signal.lock().unwrap_or_else(|error| {
+        let guard = error.into_inner();
+        cqlmatic::network::CANCELLED.store(false, Ordering::Relaxed);
+        guard
+    })
 }
