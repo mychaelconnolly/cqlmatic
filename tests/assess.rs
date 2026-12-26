@@ -42,6 +42,10 @@ fn grouped_x_rows(n: usize) -> Value {
     })
 }
 
+fn user_rows(n: usize) -> Value {
+    json!({"result": (0..n).map(|i| json!({"user": format!("user_{i}")})).collect::<Vec<_>>()})
+}
+
 #[test]
 fn nonzero_count_is_no_findings_but_not_attested() {
     let request: AssessRequest =
@@ -92,8 +96,9 @@ fn zero_count_follows_aggregate_aliases_without_treating_stale_columns_as_counts
         "count(as=first) | count(as=second)",
         json!({"result":[{"first":0,"second":24}]}),
     );
-    assert_eq!(result.outcome, AssessOutcome::NoFindings);
+    assert_eq!(result.outcome, AssessOutcome::Inconclusive);
     finding(&result, "RESULT_COMPLETENESS_UNATTESTED", Severity::Info);
+    finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
     assert!(
         !result
             .findings
@@ -116,7 +121,7 @@ fn zero_count_follows_aggregate_aliases_without_treating_stale_columns_as_counts
 }
 
 #[test]
-fn zero_grouped_count_in_any_row_is_advisory() {
+fn zero_grouped_count_among_positive_counts_needs_no_control() {
     for zero in [json!(0), json!("0")] {
         let result = assess(
             "groupBy([user])",
@@ -127,11 +132,16 @@ fn zero_grouped_count_in_any_row_is_advisory() {
         );
         assert_eq!(
             result.outcome,
-            AssessOutcome::Advisory,
+            AssessOutcome::NoFindings,
             "{:?}",
             result.findings
         );
-        finding(&result, "RESULT_ZERO_COUNT", Severity::Warning);
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_ZERO_COUNT")
+        );
     }
 }
 
@@ -191,7 +201,7 @@ fn max_groupby_upstream_is_unverified_before_requested_head_size() {
 
 #[test]
 fn requested_table_and_default_top_caps_have_distinct_severity() {
-    let table = assess("table([user], limit=5)", rows(5));
+    let table = assess("table([user], limit=5)", user_rows(5));
     assert_eq!(table.outcome, AssessOutcome::NoFindings);
     assert_eq!(table.caps[0].cap, 5);
     assert!(!table.caps[0].defaulted);
@@ -207,13 +217,13 @@ fn requested_table_and_default_top_caps_have_distinct_severity() {
 #[test]
 fn defaults_and_maxima_for_row_limited_stages_are_recorded() {
     for query in ["head()", "tail()", "sort(user)", "table([user])"] {
-        let result = assess(query, rows(1));
+        let result = assess(query, user_rows(1));
         assert_eq!(result.caps.len(), 1, "{query}");
         assert_eq!(result.caps[0].cap, 200, "{query}");
         assert!(result.caps[0].defaulted, "{query}");
         assert_eq!(result.outcome, AssessOutcome::NoFindings, "{query}");
     }
-    let table_max = assess("table([user], limit=max)", rows(1));
+    let table_max = assess("table([user], limit=max)", user_rows(1));
     assert!(table_max.caps.is_empty());
     assert_eq!(table_max.outcome, AssessOutcome::NoFindings);
     finding(&table_max, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
@@ -264,20 +274,14 @@ fn upstream_numeric_groupby_cap_is_unverifiable_before_larger_head() {
 }
 
 #[test]
-fn upstream_numeric_groupby_cap_is_unverifiable_after_count() {
+fn final_count_can_reveal_that_groupby_reached_its_numeric_cap() {
     let result = assess_accepted(
         "groupBy([user], limit=2) | count()",
         json!({"result":[{"_count":2}]}),
     );
     assert_eq!(result.outcome, AssessOutcome::Inconclusive);
     assert_eq!(result.caps[0].cap, 2);
-    finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Warning);
-    assert!(
-        !result
-            .findings
-            .iter()
-            .any(|f| f.code == "RESULT_CAP_REACHED")
-    );
+    finding(&result, "RESULT_CAP_REACHED", Severity::Warning);
 }
 
 #[test]
@@ -571,7 +575,7 @@ fn explicit_state_row_limit_integer_caps_remain_requested_sizes() {
         ("tail", "tail(limit=2)"),
         ("table", "table([user], limit=2)"),
     ] {
-        let result = assess_accepted(query, rows(2));
+        let result = assess_accepted(query, user_rows(2));
         assert_eq!(result.outcome, AssessOutcome::NoFindings, "{query}");
         assert_eq!(result.caps.len(), 1);
         assert_eq!(result.caps[0].stage, stage);
@@ -1850,7 +1854,8 @@ fn assigned_aggregates_use_the_assignment_name_for_outputs_and_counts() {
         "count(as=old) | total := sum(old)",
         json!({"result":[{"old":0,"total":1}]}),
     );
-    assert_eq!(replaced.outcome, AssessOutcome::NoFindings);
+    assert_eq!(replaced.outcome, AssessOutcome::Inconclusive);
+    finding(&replaced, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
     assert!(!replaced.columns.contains_key("old"));
     let shorthand = assess_accepted("stats(count())", json!({"result":[{"_count":0}]}));
     finding(&shorthand, "RESULT_ZERO_COUNT", Severity::Warning);
@@ -2138,7 +2143,12 @@ fn appended_aggregate_rows_have_conditional_detail_and_summary_columns() {
         "count(as=n) | appendAggregation({ count(as=n) })",
         json!({"result":[{"n":0},{"n":1}]}),
     );
-    finding(&common_count, "RESULT_ZERO_COUNT", Severity::Warning);
+    assert!(
+        !common_count
+            .findings
+            .iter()
+            .any(|f| f.code == "RESULT_ZERO_COUNT")
+    );
     let capped = assess_accepted(
         "head(10) | appendAggregation({ groupBy([user], limit=1) | count(as=total) })",
         json!({"result":[{"user":"a"},{"total":1}]}),
@@ -2538,18 +2548,10 @@ fn group_max_limit_is_unverified_when_returned_rows_do_not_bound_groups() {
             grouped_x_rows(1),
         ),
         (
-            "groupBy([x], limit=max) | sort(_count, limit=5)",
-            grouped_x_rows(5),
-        ),
-        (
             "groupBy([x], limit=max) | sort(_count, limit=max) | head(5)",
             grouped_x_rows(5),
         ),
         ("groupBy([x], limit=max) | head(5)", grouped_x_rows(5)),
-        (
-            "groupBy([x], limit=max) | count()",
-            json!({"result":[{"_count":5}]}),
-        ),
         (
             "defineTable(name=t, query={ #repo=fw_repo | groupBy([x], limit=max) }, include=[x]) | readFile(t)",
             json!({"result":[{"x":"a"}]}),
@@ -2954,8 +2956,8 @@ fn filtering_blocks_the_group_limit_check() {
 #[test]
 fn limit_max_never_asserts_a_numeric_cap_for_any_stage() {
     for (stage, query) in [
-        ("bucket", "bucket(limit=max)"),
-        ("timeChart", "timeChart(limit=max)"),
+        ("bucket", "bucket(field=user, limit=max)"),
+        ("timeChart", "timeChart(series=user, limit=max)"),
         ("collect", "collect([user], limit=max)"),
         ("top", "top(user, limit=max)"),
         ("join", "join({ #repo=fw_repo }, field=user, limit=max)"),
@@ -3035,19 +3037,15 @@ fn omitted_documented_default_limits_are_as_unverified_as_explicit_limits() {
 }
 
 #[test]
-fn assigned_aggregates_behind_group_max_limit_keep_the_unknown_ceiling() {
+fn assigned_counts_measure_groups_without_claiming_the_target_ceiling() {
     for query in [
         "groupBy([x], limit=max) | n := count()",
         "groupBy([x], limit=max) | count(as=n)",
     ] {
         let result = assess_accepted(query, json!({"result":[{"n":2}]}));
-        assert_eq!(result.outcome, AssessOutcome::Inconclusive, "{query}");
+        assert_eq!(result.outcome, AssessOutcome::NoFindings, "{query}");
         assert!(result.caps.is_empty(), "{query}: {:?}", result.caps);
-        assert!(
-            unverified_cap(&result, &["groupBy(limit=max)", "GroupMaxLimit"]),
-            "{query}: {:?}",
-            result.findings
-        );
+        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Info);
     }
     // Numeric grouping caps keep their value in both forms.
     for query in [
@@ -3058,7 +3056,7 @@ fn assigned_aggregates_behind_group_max_limit_keep_the_unknown_ceiling() {
         assert_eq!(result.outcome, AssessOutcome::Inconclusive, "{query}");
         assert_eq!(result.caps[0].stage, "groupBy");
         assert_eq!(result.caps[0].cap, 2);
-        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Warning);
+        finding(&result, "RESULT_CAP_REACHED", Severity::Warning);
     }
 }
 
@@ -3261,7 +3259,14 @@ fn later_aggregates_that_rewrite_a_collected_field_make_its_values_unobservable(
             true,
         ),
     ] {
-        let result = assess_accepted(query, json!({"result":[{"a":"x","b":value,"_count":1}]}));
+        let row = if query.ends_with("table([b])") {
+            json!({"b":value})
+        } else if query.ends_with("groupBy([b])") {
+            json!({"b":value,"_count":1})
+        } else {
+            json!({"a":"x","b":value,"_count":1})
+        };
+        let result = assess_accepted(query, json!({"result":[row]}));
         assert_eq!(
             result.outcome,
             AssessOutcome::NoFindings,
@@ -3285,7 +3290,7 @@ fn later_aggregates_that_rewrite_a_collected_field_make_its_values_unobservable(
 #[test]
 fn per_column_statistics_and_findings_are_bounded_with_a_summary() {
     let result = assess("#repo=fw_repo", unique_key_rows(1_500));
-    assert_eq!(result.outcome, AssessOutcome::Advisory);
+    assert_eq!(result.outcome, AssessOutcome::NoFindings);
     assert_eq!(result.rows, 1_500);
     assert_eq!(result.columns.len(), 1_000);
     assert_eq!(
@@ -3302,8 +3307,9 @@ fn per_column_statistics_and_findings_are_bounded_with_a_summary() {
             .iter()
             .filter(|finding| finding.code == "RESULT_NULL_FIELDS")
             .count(),
-        1_000
+        0
     );
+    finding(&result, "RESULT_SPARSE_COLUMNS", Severity::Info);
     let summary = result
         .findings
         .iter()
@@ -3314,16 +3320,13 @@ fn per_column_statistics_and_findings_are_bounded_with_a_summary() {
     assert!(
         summary[0]
             .message
-            .contains("1000 of 1500 inspected columns")
-            && summary[0]
-                .message
-                .contains("1000 of 1500 columns with missing, null or empty values"),
+            .contains("1000 of 1500 inspected columns"),
         "{}",
         summary[0].message
     );
 
     let at_bound = assess("#repo=fw_repo", unique_key_rows(1_000));
-    assert_eq!(at_bound.outcome, AssessOutcome::Advisory);
+    assert_eq!(at_bound.outcome, AssessOutcome::NoFindings);
     assert_eq!(at_bound.columns.len(), 1_000);
     assert!(
         at_bound
@@ -3347,10 +3350,33 @@ fn per_column_statistics_and_findings_are_bounded_with_a_summary() {
     assert!(wide.findings.iter().any(|finding| {
         finding.code == "RESULT_COLUMN_REPORT_LIMIT"
             && finding.message.contains("1000 of 1200 inspected columns")
-            && finding
-                .message
-                .contains("0 of 0 columns with missing, null or empty values")
     }));
+}
+
+#[test]
+fn sparse_raw_result_names_the_emptiest_columns_once() {
+    let result = assess(
+        "#repo=fw_repo",
+        json!({"result":[
+            {"complete":1,"sometimes":1,"mostly_empty":null,"always_empty":""},
+            {"complete":2,"sometimes":2,"mostly_empty":3},
+            {"complete":3,"sometimes":null},
+            {"complete":4}
+        ]}),
+    );
+    assert_eq!(result.outcome, AssessOutcome::NoFindings);
+    let messages = result
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "RESULT_SPARSE_COLUMNS")
+        .map(|finding| finding.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages,
+        [
+            "3 observed columns have missing, null or empty values. Least filled: always_empty (4/4), mostly_empty (3/4), sometimes (2/4)."
+        ]
+    );
 }
 
 #[test]
@@ -3637,7 +3663,12 @@ fn collected_values_survive_only_listed_value_selectors_and_keys() {
         r#"collect([b], limit=2) | stats({ x="1" | tail(1) | selectLast(b) })"#,
         "collect([b], limit=2) | groupBy(b, function=selectLast(b))",
     ] {
-        let result = assess(query, json!({"result":[{"b":"one\ntwo","_count":1}]}));
+        let row = if query.ends_with("table([b])") {
+            json!({"b":"one\ntwo"})
+        } else {
+            json!({"b":"one\ntwo","_count":1})
+        };
+        let result = assess(query, json!({"result":[row]}));
         assert_eq!(
             result.outcome,
             AssessOutcome::NoFindings,
@@ -4187,7 +4218,7 @@ fn hosted_result_errors_are_inconclusive_without_rows() {
         (
             include_str!("fixtures/mcp/hosted-timeout.json"),
             "RESULT_TIMEOUT",
-            "The MCP search tool timed out.",
+            "The MCP search tool timed out. Narrow the search or time range and run it again.",
         ),
         (
             include_str!("fixtures/mcp/hosted-rejected.json"),
@@ -4436,4 +4467,764 @@ fn grouped_hash_heading_is_assessed_as_a_count() {
     );
     assert_eq!(result.columns["# of Queries"].present, 1);
     finding(&result, "RESULT_ZERO_COUNT", Severity::Warning);
+}
+
+#[test]
+fn time_buckets_only_have_a_series_cap_when_split() {
+    let payload = json!({"result":[{"_bucket":"1","_count":"5"}]});
+    for query in [
+        "timeChart(span=1h)",
+        "bucket(span=1h)",
+        "bucket(span=1h, field=[])",
+    ] {
+        let result = assess(query, payload.clone());
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+        assert!(result.caps.is_empty(), "{query}");
+    }
+    for (query, field) in [
+        ("timeChart(user, span=1h)", "user"),
+        ("bucket(span=1h, field=[user], limit=500)", "user"),
+    ] {
+        let mut split = payload.clone();
+        split["result"][0][field] = json!("alice");
+        let result = assess(query, split);
+        assert_eq!(result.outcome, AssessOutcome::Inconclusive, "{query}");
+        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Warning);
+    }
+}
+
+#[test]
+fn zero_counts_are_reported_only_for_an_all_zero_column() {
+    let query = "groupBy(user, function=[count(), count(code, as=errors)])";
+    let result = assess(
+        query,
+        json!({"result":[{"user":"a","_count":4000,"errors":"0"},{"user":"b","_count":40,"errors":3}]}),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+    let all_zero = assess(
+        query,
+        json!({"result":[{"user":"a","_count":4000,"errors":0},{"user":"b","_count":40,"errors":"0"}]}),
+    );
+    finding(&all_zero, "RESULT_ZERO_COUNT", Severity::Warning);
+}
+
+#[test]
+fn assessment_reads_hosted_error_endings_from_text_alone() {
+    for (text, code, advice) in [
+        (
+            "NGSIEM search timed out after 20 seconds.",
+            "RESULT_TIMEOUT",
+            "Narrow",
+        ),
+        (
+            "Failed to start NGSIEM search: synthetic error",
+            "RESULT_ERROR",
+            "rejected at start",
+        ),
+        (
+            "Failed to poll NGSIEM search status: synthetic error",
+            "RESULT_ERROR",
+            "polling failed",
+        ),
+    ] {
+        let payload = json!({"result":{"error":text,"details":{"extra":true}}});
+        for result in [
+            payload.clone(),
+            json!({"content":[{"type":"text","text":payload.to_string()}],"isError":true}),
+        ] {
+            let result = assess("count()", result);
+            assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+            assert_eq!(result.rows, 0);
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == code && finding.message.contains(advice)),
+                "{:?}",
+                result.findings
+            );
+        }
+    }
+}
+
+#[test]
+fn impossible_row_counts_and_closed_columns_make_results_inconclusive() {
+    for (query, payload, code) in [
+        ("count()", rows(2), "RESULT_CAP_EXCEEDED"),
+        (
+            "stats([count(), sum(a)]) | select([_count,_sum])",
+            json!({"result":[{"_count":1,"_sum":1},{"_count":2,"_sum":2}]}),
+            "RESULT_CAP_EXCEEDED",
+        ),
+        (
+            "groupBy(user)",
+            json!({"result":[{"user":"a","_count":5,"host":"old"}]}),
+            "RESULT_UNEXPECTED_COLUMNS",
+        ),
+        (
+            "select([user])",
+            json!({"result":[{"user":"a","host":"old"}]}),
+            "RESULT_UNEXPECTED_COLUMNS",
+        ),
+    ] {
+        let result = assess(query, payload);
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::Inconclusive,
+            "{query}: {:?}",
+            result.findings
+        );
+        finding(&result, code, Severity::Warning);
+    }
+    for query in ["x=*", "x=1 | flag := 1", "count() | parseJson(raw)"] {
+        let result = assess(
+            query,
+            json!({"result":[{"x":1,"flag":1,"_count":1,"extra":1}]}),
+        );
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_UNEXPECTED_COLUMNS"),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn wildcard_projections_keep_visible_counts_without_inventing_columns() {
+    for selector in ["select", "table"] {
+        for count in [0, 7] {
+            let payload = json!({"result":[{"events":count}]});
+            let wildcard = assess(
+                &format!(r#"count(as=events) | {selector}(["event*"])"#),
+                payload.clone(),
+            );
+            let literal = assess(&format!("count(as=events) | {selector}([events])"), payload);
+            assert_eq!(wildcard.columns, literal.columns, "{selector}");
+            assert_eq!(wildcard.outcome, literal.outcome, "{selector}");
+            assert_eq!(
+                wildcard
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "RESULT_ZERO_COUNT"),
+                count == 0
+            );
+        }
+    }
+    let raw = assess(
+        r#"select(["event*","host"])"#,
+        json!({"result":[{"events":1,"host":"h"},{"host":"h"}]}),
+    );
+    assert_eq!(raw.outcome, AssessOutcome::NoFindings, "{:?}", raw.findings);
+    assert_eq!(
+        raw.columns.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["events", "host"]
+    );
+    let dropped = assess(
+        r#"count(as=events) | select(["host*"]) | events := 0 | select(["event*"])"#,
+        json!({"result":[{"events":0}]}),
+    );
+    assert!(
+        !dropped
+            .findings
+            .iter()
+            .any(|f| f.code == "RESULT_ZERO_COUNT")
+    );
+}
+
+#[test]
+fn implicit_event_tail_is_reported_at_its_default_boundary() {
+    for query in [
+        "#repo=synthetic_repo",
+        "#repo=synthetic_repo | select([user])",
+    ] {
+        let check = app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert!(
+            check
+                .diagnostics
+                .iter()
+                .any(|f| f.code == "CQL_IMPLICIT_TAIL" && f.severity == Severity::Info),
+            "{query}: {:?}",
+            check.diagnostics
+        );
+        for (len, expected) in [
+            (199, AssessOutcome::NoFindings),
+            (200, AssessOutcome::Inconclusive),
+            (201, AssessOutcome::NoFindings),
+        ] {
+            let payload = json!({"result": vec![json!({"user":"alice"}); len]});
+            let result = assess(query, payload);
+            assert_eq!(result.outcome, expected, "{query}: {:?}", result.findings);
+            if len == 200 {
+                finding(&result, "RESULT_CAP_REACHED", Severity::Warning);
+            }
+        }
+    }
+    let explicit = assess(
+        "tail(500) | select([user])",
+        json!({"result": vec![json!({"user":"a"}); 200]}),
+    );
+    assert_eq!(
+        explicit.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        explicit.findings
+    );
+    for query in ["tail(500)", "count()", "groupBy(user) | select([user])"] {
+        let check = app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert!(
+            !check
+                .diagnostics
+                .iter()
+                .any(|f| f.code == "CQL_IMPLICIT_TAIL"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn final_row_count_can_measure_an_earlier_group_limit() {
+    for query in [
+        "groupBy(user, limit=max) | count()",
+        "groupBy(user) | count()",
+    ] {
+        let result = assess(query, json!({"result":[{"_count":"17"}]}));
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+        let at_cap = assess(query, json!({"result":[{"_count":20000}]}));
+        assert_eq!(
+            at_cap.outcome,
+            AssessOutcome::Inconclusive,
+            "{query}: {:?}",
+            at_cap.findings
+        );
+    }
+    let aliased = assess(
+        "groupBy(user, limit=max) | count(as=groups)",
+        json!({"result":[{"groups":17}]}),
+    );
+    assert_eq!(
+        aliased.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        aliased.findings
+    );
+    for query in [
+        "groupBy(user, limit=max) | _count > 2 | count()",
+        "groupBy(user, limit=max) | count(_count, distinct=true)",
+        "groupBy(user, limit=max, function=max(x)) | count()",
+    ] {
+        let result = assess(query, json!({"result":[{"_count":17}]}));
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::Inconclusive,
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn row_preserving_enrichment_and_visible_group_tables_keep_limits_observable() {
+    for stage in [
+        r#"match(file="assets.csv", field=source.ip, strict=false)"#,
+        "reverseDns(source.ip, as=host)",
+        "asn(source.ip)",
+        "kvParse(field=source.ip)",
+        r#"regex("(?<owner>a)", field=source.ip, strict=false)"#,
+    ] {
+        let result = assess(
+            &format!("groupBy(source.ip) | {stage}"),
+            json!({"result":[{"source.ip":"192.0.2.1","_count":1}]}),
+        );
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_UPSTREAM_CAP_UNVERIFIED"
+                    && f.severity == Severity::Warning),
+            "{stage}: {:?}",
+            result.findings
+        );
+    }
+    for stage in [
+        r#"match(file="assets.csv", field=source.ip)"#,
+        r#"match(file="assets.csv", field=source.ip, strict=false, nrows=2)"#,
+        r#"regex("a", field=source.ip, strict=false, repeat=true)"#,
+    ] {
+        let result = assess(
+            &format!("groupBy(source.ip) | {stage}"),
+            json!({"result":[{"source.ip":"192.0.2.1","_count":1}]}),
+        );
+        finding(&result, "RESULT_UPSTREAM_CAP_UNVERIFIED", Severity::Warning);
+    }
+    let payload = json!({"result":[{"user":"a","a":1},{"user":"b","a":2}]});
+    let query = "groupBy(user, function=table([a]))";
+    let result = assess(query, payload.clone());
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+    let filtered = assess(&format!("{query} | a > 0"), payload);
+    finding(
+        &filtered,
+        "RESULT_UPSTREAM_CAP_UNVERIFIED",
+        Severity::Warning,
+    );
+}
+
+#[test]
+fn timestamp_extrema_stay_observable_after_projection_or_sort() {
+    for suffix in ["", " | select([user,last])", " | sort(last)"] {
+        let query = format!("user=* | groupBy(user, function=max(@timestamp, as=last)){suffix}");
+        let result = assess(&query, json!({"result":[{"user":"a","last":1000}]}));
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.message.contains("group without a row")),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+    let result = assess(
+        r#"@timestamp := "missing" | groupBy(user, function=max(@timestamp, as=last)) | sort(last)"#,
+        json!({"result":[{"user":"a","last":1000}]}),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::Inconclusive,
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn requested_top_size_has_a_group_count_followup() {
+    for (query, payload) in [
+        (
+            "groupBy(user, limit=max) | sort(_count, limit=10)",
+            rows(10),
+        ),
+        (
+            "groupBy(user) | sort(_count, limit=10) | select([user])",
+            user_rows(10),
+        ),
+    ] {
+        let result = assess(query, payload);
+        assert_eq!(result.outcome, AssessOutcome::Inconclusive);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_UPSTREAM_CAP_UNVERIFIED"
+                    && f.message.contains("discarded groups before ranking")
+                    && f.message.contains("count()")),
+            "{:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn coverage_follows_relevant_keys_back_to_the_source() {
+    let mut pack = coverage_pack();
+    pack.data.fields[1]["path"] = json!("event.kind");
+    pack.data.fields[1]["is_tag"] = json!(true);
+    pack.data.fields[1]["coverage"]["rate"] = json!(0.5);
+    pack.content_digest = pack.digest().unwrap();
+    for (query, row, expected) in [
+        (
+            r#"a.b.user match { "alice" => * } | count()"#,
+            json!({"_count":3}),
+            Some("a.b.user"),
+        ),
+        (
+            "#event.kind=alert | count()",
+            json!({"_count":3}),
+            Some("#event.kind"),
+        ),
+        ("event.kind=alert | count()", json!({"_count":3}), None),
+        (
+            "rename(a.b.user, as=actor) | actor=alice | count()",
+            json!({"_count":3}),
+            Some("a.b.user"),
+        ),
+        (
+            "actor := a.b.user | top(actor)",
+            json!({"actor":"alice","_count":3}),
+            Some("a.b.user"),
+        ),
+        (
+            "a.b.user := \"alice\" | a.b.user=alice | count()",
+            json!({"_count":3}),
+            None,
+        ),
+        (
+            "a.b.user=alice | a.b.user := \"alice\" | count()",
+            json!({"_count":3}),
+            Some("a.b.user"),
+        ),
+        (
+            "default(field=a.b.user, value=\"none\") | groupBy(a.b.user)",
+            json!({"a.b.user":"none","_count":3}),
+            None,
+        ),
+        (
+            "a.b.user := coalesce([a.b.user,a.b.login]) | groupBy(a.b.user)",
+            json!({"a.b.user":"alice","_count":3}),
+            None,
+        ),
+        (
+            "bucket(span=1h, field=a.b.user)",
+            json!({"a.b.user":"alice","_bucket":1,"_count":3}),
+            Some("a.b.user"),
+        ),
+    ] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("#repo=example | {query}"),
+                result: json!({"result":[row]}),
+                context: Context::default(),
+            },
+            Some(&pack),
+        );
+        let coverage = result
+            .findings
+            .iter()
+            .find(|f| f.code == "RESULT_KEY_COVERAGE");
+        assert_eq!(
+            coverage.is_some(),
+            expected.is_some(),
+            "{query}: {:?}",
+            result.findings
+        );
+        if let Some(key) = expected {
+            assert!(
+                coverage.unwrap().message.contains(&format!("Key '{key}'")),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn coverage_for_mixed_record_kinds_is_source_wide_information() {
+    let mut pack = coverage_pack();
+    let kinds =
+        json!([{"field":"#event_simpleName","values":["Process","Network"],"truncated":false}]);
+    pack.data.sources[0]["relationship"] = json!({"record_kinds":kinds});
+    pack.content_digest = pack.digest().unwrap();
+    let result = assess::assess(
+        AssessRequest {
+            schema_version: 1,
+            id: None,
+            query: "#repo=example #event_simpleName=Process | groupBy(a.b.user)".into(),
+            result: json!({"result":[{"a.b.user":"alice","_count":3}]}),
+            context: Context::default(),
+        },
+        Some(&pack),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+    finding(&result, "RESULT_KEY_COVERAGE", Severity::Info);
+}
+
+#[test]
+fn repeated_regex_keeps_the_output_columns_open() {
+    for (query, row) in [
+        (
+            r#"e=1 | select([a,b]) | regex("(?<x>u)", field=a, repeat=true)"#,
+            json!({"a":"u","b":2,"x":"u"}),
+        ),
+        (
+            r#"select([a,b]) | a=~regex("(?<x>u)", repeat=true)"#,
+            json!({"a":"u","b":2,"x":"u"}),
+        ),
+        (
+            r#"select([a,b]) | case { b=2 | regex("(?<x>u)", field=a, repeat=true); * }"#,
+            json!({"a":"u","b":2,"x":"u"}),
+        ),
+        (
+            r#"table([a,b]) | regex("(?<x>u)", field=a, repeat=true)"#,
+            json!({"a":"u","b":2,"x":"u"}),
+        ),
+        (
+            r#"groupBy(a) | regex("(?<x>u)", field=a, repeat=true)"#,
+            json!({"a":"u","_count":3,"x":"u"}),
+        ),
+    ] {
+        let result = assess_accepted(query, json!({"result":[row]}));
+        assert!(
+            !result.findings.iter().any(|f| matches!(
+                f.code.as_str(),
+                "RESULT_UNEXPECTED_COLUMNS" | "RESULT_QUERY_COVERAGE"
+            )),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+    let result = assess_accepted(
+        r#"select([a,b]) | regex("(?<x>u)", field=a, repeat=false)"#,
+        json!({"result":[{"a":"u","b":2,"x":"u","foreign":3}]}),
+    );
+    finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
+}
+
+#[test]
+fn in_place_text_normalization_keeps_source_coverage() {
+    let pack = coverage_pack();
+    for (stage, keeps_coverage) in [
+        ("a.b.user := lower(a.b.user)", true),
+        ("a.b.user := upper(a.b.user)", true),
+        (r#"lower("a.b.user", as=a.b.user)"#, true),
+        ("upper(a.b.user, as=a.b.user)", true),
+        ("lowercase(a.b.user)", true),
+        ("lowercase([a.b.user,a.b.login])", true),
+        (r#"lowercase([a.b.user], include=both)"#, true),
+        (r#"replace("x", with="y", field=a.b.user)"#, true),
+        (
+            r#"replace("x", with="y", field=a.b.user, as=a.b.user)"#,
+            true,
+        ),
+        (
+            r#"a.b.user := replace("x", with="y", field=a.b.user)"#,
+            true,
+        ),
+        ("a.b.user := text:trim(a.b.user)", true),
+        ("text:trim(a.b.user, as=a.b.user, mode=end)", true),
+        ("eval(a.b.user=lower(a.b.user))", true),
+        (r#"a.b.user := text:trim("a.b.user")"#, false),
+        ("a.b.user := lower(a.b.login)", false),
+        ("lower(a.b.login, as=a.b.user)", false),
+        (r#"default(field=a.b.user, value="unknown")"#, false),
+        ("a.b.user := coalesce([a.b.user,a.b.login])", false),
+        (
+            r#"a.b.user := if((a.b.login == "alice"), then=a.b.user, else="unknown")"#,
+            false,
+        ),
+        (r#"a.b.user := format("%s", field=[a.b.user])"#, false),
+        ("a.b.user := concat([a.b.user,a.b.login])", false),
+        (
+            r#"a.b.user := "unknown" | a.b.user := lower(a.b.user)"#,
+            false,
+        ),
+        (r#"case { x=1 | a.b.user:="unknown"; * }"#, false),
+    ] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("#repo=example | {stage} | groupBy(a.b.user)"),
+                result: json!({"result":[{"a.b.user":"alice","_count":3}]}),
+                context: Context::default(),
+            },
+            Some(&pack),
+        );
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_QUERY_COVERAGE"),
+            "{stage}: {:?}",
+            result.findings
+        );
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == "RESULT_KEY_COVERAGE"
+                    && f.severity == Severity::Warning
+                    && f.message.contains("Key 'a.b.user'")),
+            keeps_coverage,
+            "{stage}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn full_ranking_cannot_hide_an_exceeded_group_limit() {
+    for (query, payload) in [
+        ("groupBy(user, limit=5) | sort(_count, limit=10)", rows(10)),
+        (
+            "groupBy(user, limit=5) | sort(_count, limit=10) | select([user])",
+            user_rows(10),
+        ),
+    ] {
+        let result = assess_accepted(query, payload);
+        finding(&result, "RESULT_CAP_EXCEEDED", Severity::Warning);
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| f.message.contains("discarded groups before ranking")),
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+    let result = assess_accepted("groupBy(user, limit=10) | sort(_count, limit=10)", rows(10));
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|f| f.message.contains("discarded groups before ranking")),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn final_count_can_measure_distinct_groups() {
+    for (query, payload, outcome, code, severity) in [
+        (
+            "groupBy([a], function=[], limit=max) | count()",
+            json!({"result":[{"_count":"5"}]}),
+            AssessOutcome::NoFindings,
+            "RESULT_UPSTREAM_CAP_UNVERIFIED",
+            Severity::Info,
+        ),
+        (
+            "groupBy([a], function=[], limit=5) | count(as=groups)",
+            json!({"result":[{"groups":5}]}),
+            AssessOutcome::Inconclusive,
+            "RESULT_CAP_REACHED",
+            Severity::Warning,
+        ),
+        (
+            "groupBy([a], function=[], limit=5) | groups := count()",
+            json!({"result":[{"groups":6}]}),
+            AssessOutcome::Inconclusive,
+            "RESULT_CAP_EXCEEDED",
+            Severity::Warning,
+        ),
+        (
+            "groupBy([a], function=tail(3), limit=max) | count()",
+            json!({"result":[{"_count":5}]}),
+            AssessOutcome::Inconclusive,
+            "RESULT_UPSTREAM_CAP_UNVERIFIED",
+            Severity::Warning,
+        ),
+    ] {
+        let result = assess_accepted(query, payload);
+        assert_eq!(result.outcome, outcome, "{query}: {:?}", result.findings);
+        finding(&result, code, severity);
+    }
+}
+
+#[test]
+fn enrichment_can_add_columns_after_a_known_projection() {
+    for (query, row) in [
+        (
+            r#"select([ip,b]) | match(file="assets.csv", field=ip)"#,
+            json!({"ip":"192.0.2.1","b":2,"owner":"team"}),
+        ),
+        (
+            "select([ip,b]) | ioc:lookup(field=ip,type=ip_address)",
+            json!({"ip":"192.0.2.1","b":2,"ioc.detected":true,"ioc":[{"indicator":"192.0.2.1"}]}),
+        ),
+    ] {
+        let result = assess_accepted(query, json!({"result":[row]}));
+        assert_eq!(
+            result.outcome,
+            AssessOutcome::NoFindings,
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn case_with_an_open_branch_has_open_output_columns() {
+    let result = assess_accepted(
+        "case { x=1 | select([a,b]); * }",
+        json!({"result":[{"a":1,"b":2,"other":3}]}),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn wildcard_select_keeps_a_known_output_set_closed() {
+    let result = assess_accepted(
+        r#"select([a,b]) | select(["a*"])"#,
+        json!({"result":[{"a":1,"added":2}]}),
+    );
+    finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
+}
+
+#[test]
+fn coverage_for_truncated_record_kinds_is_source_wide_information() {
+    let mut pack = coverage_pack();
+    pack.data.sources[0]["relationship"] = json!({
+        "record_kinds":[{"field":"#event_simpleName","values":["Process"],"truncated":true}]
+    });
+    pack.content_digest = pack.digest().unwrap();
+    let result = assess::assess(
+        AssessRequest {
+            schema_version: 1,
+            id: None,
+            query: "#repo=example #event_simpleName=Process | groupBy(a.b.user)".into(),
+            result: json!({"result":[{"a.b.user":"alice","_count":3}]}),
+            context: Context::default(),
+        },
+        Some(&pack),
+    );
+    assert_eq!(
+        result.outcome,
+        AssessOutcome::NoFindings,
+        "{:?}",
+        result.findings
+    );
+    finding(&result, "RESULT_KEY_COVERAGE", Severity::Info);
 }

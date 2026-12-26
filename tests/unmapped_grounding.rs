@@ -546,7 +546,7 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         true,
     );
     let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert_eq!(codes, ["CQL_CONTEXT_REQUIRED"]);
+    assert_eq!(codes, ["CQL_IMPLICIT_TAIL", "CQL_CONTEXT_REQUIRED"]);
 }
 
 #[test]

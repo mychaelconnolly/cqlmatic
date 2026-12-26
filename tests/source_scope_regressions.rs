@@ -1732,9 +1732,13 @@ fn disjoint_membership_keeps_lenient_basis_and_warning_exit() {
                     .map(|d| d.code.as_str())
                     .collect::<Vec<_>>(),
                 if unmapped {
-                    vec!["CQL_UNMAPPED_FIELD", "CQL_ANSWER_REQUIRED"]
+                    vec![
+                        "CQL_IMPLICIT_TAIL",
+                        "CQL_UNMAPPED_FIELD",
+                        "CQL_ANSWER_REQUIRED",
+                    ]
                 } else {
-                    vec![]
+                    vec!["CQL_IMPLICIT_TAIL"]
                 }
             );
             assert_eq!(result.exit_code(false), i32::from(unmapped));

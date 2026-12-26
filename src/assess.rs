@@ -76,6 +76,11 @@ enum LimitEvidence<'a> {
         bound: usize,
     },
     MayOmitGroups,
+    GroupCountAtCap {
+        count: usize,
+        bound: usize,
+    },
+    Ranking,
     Blocked(&'a str),
     Collect {
         top_level: bool,
@@ -327,20 +332,24 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
     let normalized = match mcp::normalize(&raw) {
         Ok(normalized) => normalized,
         Err(diagnostic) => {
+            let timeout = (
+                "RESULT_TIMEOUT",
+                "The MCP search tool timed out. Narrow the search or time range and run it again.",
+            );
             let (code, message) = match diagnostic.code.as_str() {
-                "MCP_DEADLINE" => ("RESULT_TIMEOUT", "The MCP search tool timed out."),
-                "MCP_TOOL_ERROR" => (
-                    "RESULT_ERROR",
-                    match mcp::hosted_attempt_ending(&raw) {
-                        Some("not-started") => {
-                            "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting."
-                        }
-                        Some("failed-after-start") => {
-                            "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target."
-                        }
-                        _ => "The MCP search tool reported an error.",
-                    },
-                ),
+                "MCP_DEADLINE" => timeout,
+                "MCP_TOOL_ERROR" => match mcp::assess_error_ending(&raw) {
+                    Some("timed-out") => timeout,
+                    Some("not-started") => (
+                        "RESULT_ERROR",
+                        "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting.",
+                    ),
+                    Some("failed-after-start") => (
+                        "RESULT_ERROR",
+                        "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target.",
+                    ),
+                    _ => ("RESULT_ERROR", "The MCP search tool reported an error."),
+                },
                 "MCP_INCOMPLETE" => (
                     "RESULT_INCOMPLETE",
                     "The MCP search tool reported incomplete results.",
@@ -379,6 +388,27 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         }
     }
     result.rows = normalized.rows.len();
+    if inspection.implicit_tail && result.rows == validate::IMPLICIT_TAIL_ROWS {
+        result.add(
+            AssessOutcome::Inconclusive,
+            Diagnostic::warning(
+                "RESULT_CAP_REACHED",
+                "200 rows reached the default display size for an event search. Append count() to count all matches or use tail(limit=N) with a larger limit.",
+            ),
+        );
+    }
+    if result.rows > 1
+        && inspection.issues.is_empty()
+        && let Some(stage) = inspection.single_row
+    {
+        result.add(
+            AssessOutcome::Inconclusive,
+            Diagnostic::warning(
+                "RESULT_CAP_EXCEEDED",
+                format!("{} rows exceed the one row {stage}() can return. Confirm the executed query and use its complete saved response.", result.rows),
+            ),
+        );
+    }
     for issue in &inspection.issues {
         result.add(
             AssessOutcome::Inconclusive,
@@ -398,6 +428,42 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
     };
     for (index, cap) in caps.iter().enumerate() {
         let evidence = visible_caps.get(&index).copied();
+        if matches!(evidence, Some(LimitEvidence::Ranking)) {
+            result.add(
+                AssessOutcome::Inconclusive,
+                Diagnostic::warning(
+                    "RESULT_UPSTREAM_CAP_UNVERIFIED",
+                    "The requested ranking size was returned. The saved rows cannot show whether groupBy() discarded groups before ranking. Keep the input stages and run groupBy([the same fields], limit=max) | count().",
+                ),
+            );
+            continue;
+        }
+        if let Some(LimitEvidence::GroupCountAtCap { count, bound }) = evidence {
+            let (code, message) = if cap.setting.is_none() && count > bound {
+                (
+                    "RESULT_CAP_EXCEEDED",
+                    exceeded_message(
+                        cap,
+                        count,
+                        "groups",
+                        false,
+                        ", as measured by the final count()",
+                    ),
+                )
+            } else {
+                (
+                    "RESULT_CAP_REACHED",
+                    format!(
+                        "The final count shows {count} groups, at or above the {bound}-group bound used for this check. Narrow the search before counting again."
+                    ),
+                )
+            };
+            result.add(
+                AssessOutcome::Inconclusive,
+                Diagnostic::warning(code, message),
+            );
+            continue;
+        }
         if let Some(LimitEvidence::Below { count, unit, bound }) = evidence {
             if cap.kind == CapKind::Unverified {
                 let message = if cap.info.stage == "groupBy" {
@@ -595,8 +661,8 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         return result;
     }
 
-    if normalized.rows.iter().any(|row| {
-        count_fields.iter().any(|field| {
+    if count_fields.iter().any(|field| {
+        normalized.rows.iter().all(|row| {
             row.get(field).is_some_and(|value| {
                 matches!(value, JsonValue::String(text) if text == "0")
                     || value.as_i64() == Some(0)
@@ -627,6 +693,22 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         .iter()
         .flat_map(|row| row.keys().cloned())
         .collect::<BTreeSet<_>>();
+    if inspection.closed && inspection.issues.is_empty() && inspection.optional_prefixes.is_empty()
+    {
+        let mut unexpected = observed_columns
+            .iter()
+            .filter(|field| !output_fields.contains(*field) && !inspection.conditional(field));
+        if let Some(first) = unexpected.next() {
+            let total = unexpected.count() + 1;
+            result.add(
+                AssessOutcome::Inconclusive,
+                Diagnostic::warning(
+                    "RESULT_UNEXPECTED_COLUMNS",
+                    format!("The saved result has {total} unexpected column(s), including '{first}'. Confirm the executed query and use its complete saved response."),
+                ),
+            );
+        }
+    }
     let columns = if output_fields.is_empty() {
         observed_columns
     } else {
@@ -643,9 +725,13 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
     let (column_stats, _) = column_statistics(&normalized.rows, columns);
     let inspected = column_stats.len();
     let mut flagged = 0;
+    let mut sparse = Vec::new();
     for (column, stats) in column_stats {
         let missing = result.rows - stats.present;
-        if missing + stats.null + stats.empty > 0 && !inspection.conditional(&column) {
+        let unfilled = missing + stats.null + stats.empty;
+        if unfilled > 0 && output_fields.is_empty() {
+            sparse.push((unfilled, column.clone()));
+        } else if unfilled > 0 && !inspection.conditional(&column) {
             flagged += 1;
             if flagged <= MAX_REPORTED_COLUMNS {
                 result.add(
@@ -666,13 +752,34 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
             result.columns.insert(column, stats);
         }
     }
+    if !sparse.is_empty() {
+        sparse.sort_unstable_by(|(a, name_a), (b, name_b)| b.cmp(a).then(name_a.cmp(name_b)));
+        let examples = sparse
+            .iter()
+            .take(3)
+            .map(|(unfilled, field)| format!("{field} ({unfilled}/{})", result.rows))
+            .collect::<Vec<_>>()
+            .join(", ");
+        result.info(
+            "RESULT_SPARSE_COLUMNS",
+            format!(
+                "{} observed columns have missing, null or empty values. Least filled: {examples}.",
+                sparse.len()
+            ),
+        );
+    }
     if inspected > MAX_REPORTED_COLUMNS {
+        let warning_limit = if flagged > MAX_REPORTED_COLUMNS {
+            format!(
+                " Only the first {MAX_REPORTED_COLUMNS} of {flagged} RESULT_NULL_FIELDS warnings are shown. The outcome reflects every inspected column."
+            )
+        } else {
+            String::new()
+        };
         result.info(
             "RESULT_COLUMN_REPORT_LIMIT",
             format!(
-                "Column statistics list the first {} of {inspected} inspected columns by name, and RESULT_NULL_FIELDS findings cover the first {} of {flagged} columns with missing, null or empty values; the outcome reflects every inspected column.",
-                MAX_REPORTED_COLUMNS,
-                flagged.min(MAX_REPORTED_COLUMNS)
+                "Column statistics list the first {MAX_REPORTED_COLUMNS} of {inspected} inspected columns by name.{warning_limit}",
             ),
         );
     }
@@ -849,17 +956,39 @@ struct SourceCoverage {
 #[derive(Clone, Default)]
 struct Inspection {
     caps: Vec<LimitingStage>,
+    implicit_tail: bool,
+    single_row: Option<&'static str>,
+    closed: bool,
     outputs: BTreeSet<String>,
     optional: BTreeSet<String>,
     optional_prefixes: BTreeSet<String>,
+    projection_patterns: BTreeSet<String>,
     counts: BTreeSet<String>,
     source: SourceCoverage,
+    source_origins: BTreeMap<String, Option<String>>,
+    source_fields_replaced: bool,
     dependencies: Vec<SourceCoverage>,
     issues: BTreeSet<String>,
     dynamic: BTreeSet<String>,
 }
 
 impl Inspection {
+    fn source_origin<'a>(&'a self, field: &'a str) -> Option<&'a str> {
+        match self.source_origins.get(field) {
+            Some(origin) => origin.as_deref(),
+            None if !self.source_fields_replaced => Some(field),
+            None => None,
+        }
+    }
+
+    fn record_keys(&mut self, keys: BTreeSet<String>) {
+        let origins = keys
+            .iter()
+            .filter_map(|key| self.source_origin(key).map(str::to_owned))
+            .collect::<Vec<_>>();
+        self.source.fields.extend(origins);
+    }
+
     fn conditional(&self, field: &str) -> bool {
         !self.outputs.contains(field)
             && (self
@@ -869,10 +998,19 @@ impl Inspection {
                 || self
                     .optional_prefixes
                     .iter()
-                    .any(|prefix| field.starts_with(prefix)))
+                    .any(|prefix| field.starts_with(prefix))
+                || self
+                    .projection_patterns
+                    .iter()
+                    .any(|pattern| catalog::projection_matches(pattern, field)))
     }
 
     fn write(&mut self, field: String, required: bool) {
+        self.write_with_origin(field, required, None);
+    }
+
+    fn write_with_origin(&mut self, field: String, required: bool, origin: Option<String>) {
+        self.source_origins.insert(field.clone(), origin);
         self.counts.retain(|count| !output_matches(&field, count));
         for cap in &mut self.caps {
             if cap
@@ -913,9 +1051,40 @@ impl Inspection {
         self.dynamic.extend(other.dynamic.iter().cloned());
     }
 
-    fn project(&mut self, selected: BTreeSet<String>) {
+    fn project(&mut self, mut selected: BTreeSet<String>) {
+        let patterns = selected
+            .extract_if(.., |field| field.contains(['*', '?']))
+            .collect::<BTreeSet<_>>();
+        selected.extend(
+            self.outputs
+                .iter()
+                .chain(&self.optional)
+                .filter(|field| {
+                    patterns
+                        .iter()
+                        .any(|pattern| catalog::projection_matches(pattern, field))
+                })
+                .cloned(),
+        );
+        let known_input = self.closed && self.optional_prefixes.is_empty();
+        if patterns.is_empty() {
+            self.source_origins = selected
+                .iter()
+                .filter_map(|field| {
+                    self.source_origin(field)
+                        .map(|origin| (field.clone(), Some(origin.to_owned())))
+                })
+                .collect();
+            self.source_fields_replaced = true;
+        }
         self.optional.retain(|field| selected.contains(field));
         self.optional_prefixes.clear();
+        self.closed = known_input || patterns.is_empty();
+        self.projection_patterns = if self.closed {
+            BTreeSet::new()
+        } else {
+            patterns
+        };
         self.counts.retain(|field| selected.contains(field));
         for cap in &mut self.caps {
             // A collected field the projection does not keep exactly is gone for good.
@@ -962,6 +1131,35 @@ impl Inspection {
     }
 }
 
+fn normalizes_assignment(value: &Value, field: &str) -> bool {
+    matches!(value, Value::Call(call) if plain_resolved_call(call).is_some_and(|resolved|
+        resolved.arguments.get("as").is_none_or(|name| name.text() == Some(field))
+            && normalizes_input(resolved.function.name, &resolved.arguments, field)))
+}
+
+fn normalizes_input(name: &str, args: &BTreeMap<String, &Value>, field: &str) -> bool {
+    if field.contains(['*', '?']) {
+        return false;
+    }
+    let input = args.get("field").copied();
+    match name {
+        "lower" | "upper" => input.and_then(catalog::static_field_name) == Some(field),
+        "replace" => input.map_or(Some("@rawstring"), catalog::static_field_name) == Some(field),
+        "lowercase" => input
+            .and_then(catalog::static_field_list)
+            .is_some_and(|fields| {
+                fields.contains(&field)
+                    && match args.get("include").and_then(|value| value.text()) {
+                        None | Some("values") => true,
+                        Some("both" | "fields") => fields.as_slice() == [field],
+                        _ => false,
+                    }
+            }),
+        "text:trim" => matches!(input, Some(Value::Word(input)) if input == field),
+        _ => false,
+    }
+}
+
 fn output_matches(pattern: &str, field: &str) -> bool {
     if let Some((prefix, suffix)) = pattern.split_once("[]") {
         field.strip_prefix(prefix).is_some_and(|tail| {
@@ -1003,6 +1201,9 @@ fn inspect_query(pipeline: &Pipeline, query: &str) -> Inspection {
     let mut inspection =
         inspect_pipeline(pipeline, Inspection::default(), &mut BTreeMap::new(), false);
     for diagnostic in validate::validate(pipeline, query).diagnostics {
+        if diagnostic.code == validate::IMPLICIT_TAIL_CODE {
+            inspection.implicit_tail = true;
+        }
         if diagnostic.severity == Severity::Error {
             inspection.issues.insert(format!(
                 "{} identifies an unsupported or invalid query stage; result checks for that stage are incomplete.",
@@ -1023,6 +1224,9 @@ fn inspect_pipeline(
     for (index, step) in semantic_steps.iter().enumerate() {
         let step = step.as_ref();
         let keeps_bound = !nested && keeps_row_bound(step);
+        if !keeps_bound {
+            state.single_row = None;
+        }
         for cap in &mut state.caps {
             cap.final_stage = false;
             if !keeps_bound && cap.row_bound == RowBound::Holds {
@@ -1031,7 +1235,9 @@ fn inspect_pipeline(
         }
         match step {
             Step::Filter(filter) => {
-                filter_fields(filter, &mut state.source.fields);
+                let mut fields = BTreeSet::new();
+                filter_fields(filter, &mut fields);
+                state.record_keys(fields);
                 source_selector(
                     &app::source_first(filter),
                     &mut state.source.repo,
@@ -1062,6 +1268,8 @@ fn inspect_pipeline(
                     state.counts.clear();
                     state.optional.clear();
                     state.optional_prefixes.clear();
+                    state.source_origins.clear();
+                    state.source_fields_replaced = true;
                     state.outputs.insert(field.clone());
                     if counted {
                         state.counts.insert(field.clone());
@@ -1082,7 +1290,13 @@ fn inspect_pipeline(
                     let mut value_result = Inspection::default();
                     inspect_value(value, &state, &mut value_result, tables, nested, false);
                     state.dependency(&value_result);
-                    state.write(field.clone(), true);
+                    let origin = match value {
+                        Value::Word(source) => state.source_origin(source),
+                        _ if normalizes_assignment(value, field) => state.source_origin(field),
+                        _ => None,
+                    }
+                    .map(str::to_owned);
+                    state.write_with_origin(field.clone(), true, origin);
                 }
             }
             Step::Case(branches) => {
@@ -1095,7 +1309,13 @@ fn inspect_pipeline(
                     .collect();
                 state = merge_inspections(state, branches);
             }
-            Step::Match { arms, .. } => {
+            Step::Match { field, arms } => {
+                if arms
+                    .iter()
+                    .any(|(pattern, _)| !matches!(pattern, Pattern::Any))
+                {
+                    state.record_keys(BTreeSet::from([field.clone()]));
+                }
                 let branches = arms
                     .iter()
                     .filter(|(_, branch)| !rejects_all(branch))
@@ -1200,12 +1420,28 @@ fn merge_inspections(mut input: Inspection, branches: Vec<Inspection>) -> Inspec
         return input;
     };
     input.outputs = first.outputs.clone();
+    input.closed = branches.iter().all(|branch| branch.closed);
+    input.single_row = None;
+    input.projection_patterns.clear();
     input.counts = first.counts.clone();
     input.optional.clear();
     input.optional_prefixes.clear();
     input.caps.clear();
     input.dependencies.clear();
     input.source = first.source.clone();
+    input.source_fields_replaced = branches.iter().any(|branch| branch.source_fields_replaced);
+    input.source_origins = branches
+        .iter()
+        .flat_map(|branch| branch.source_origins.keys())
+        .map(|field| {
+            let origin = first.source_origin(field).filter(|origin| {
+                branches
+                    .iter()
+                    .all(|branch| branch.source_origin(field) == Some(*origin))
+            });
+            (field.clone(), origin.map(str::to_owned))
+        })
+        .collect();
     for branch in &branches {
         input.outputs.retain(|field| branch.outputs.contains(field));
         input.counts.retain(|field| branch.counts.contains(field));
@@ -1215,6 +1451,9 @@ fn merge_inspections(mut input: Inspection, branches: Vec<Inspection>) -> Inspec
         input
             .optional_prefixes
             .extend(branch.optional_prefixes.iter().cloned());
+        input
+            .projection_patterns
+            .extend(branch.projection_patterns.iter().cloned());
         input.dependency(branch);
         if input.source.repo != branch.source.repo
             || input.source.type_ != branch.source.type_
@@ -1375,6 +1614,13 @@ fn inspect_call(
         state.counts.clear();
         return;
     }
+    if !nested
+        && effect == catalog::Effect::Aggregate
+        && cap_spec(spec.name).is_none()
+        && validate::single_aggregate(&Value::Call(call.clone()))
+    {
+        state.single_row = Some(spec.name);
+    }
     if spec.name == "regex"
         && args
             .get("regex")
@@ -1459,14 +1705,23 @@ fn inspect_call(
         state.dependency(&value_result);
     }
     if effect == catalog::Effect::Filter {
-        call_filter_fields(call, &mut state.source.fields);
+        let mut fields = BTreeSet::new();
+        call_filter_fields(call, &mut fields);
+        state.record_keys(fields);
     }
-    if spec.name == "groupBy"
-        && let Some(field) = args.get("field")
-    {
-        state.source.fields.extend(catalog::fields(field));
+    let group_key = match spec.name {
+        "groupBy" | "top" | "bucket" => args.get("field"),
+        "timeChart" => args.get("series"),
+        _ => None,
+    };
+    if let Some(field) = group_key {
+        state.record_keys(catalog::fields(field));
     }
-    if let Some((outputs, retains)) = catalog::aggregate_outputs(call) {
+    if spec.name == "table" {
+        if let Some(fields) = args.get("fields") {
+            state.project(catalog::fields(fields));
+        }
+    } else if let Some((outputs, retains)) = catalog::aggregate_outputs(call) {
         let prior_counts = state.counts.clone();
         if !retains {
             // Earlier collected lists stay countable only under outputs proven to copy the value
@@ -1480,6 +1735,15 @@ fn inspect_call(
                 .flat_map(|(_, value)| catalog::fields(value))
                 .collect::<BTreeSet<_>>();
             let copied = copied_outputs(spec.name, args);
+            state.source_origins = copied
+                .iter()
+                .filter_map(|field| {
+                    incoming
+                        .source_origin(field)
+                        .map(|origin| (field.clone(), Some(origin.to_owned())))
+                })
+                .collect();
+            state.source_fields_replaced = true;
             // Names are compared by overlap: an output that can refer to the same data as the
             // collected field but is spelled differently (`b[]` for `b[0]`, `b` for `b[0]`,
             // a wildcard) is never its copy.
@@ -1531,8 +1795,14 @@ fn inspect_call(
                 }
             }
             state.outputs = outputs.clone();
+            state.closed = fixed_reducer(spec.name)
+                || matches!(spec.name, "stats" | "groupBy")
+                    && args
+                        .get("function")
+                        .is_none_or(|value| fixed_reducer_outputs(value));
             state.optional.clear();
             state.optional_prefixes.clear();
+            state.projection_patterns.clear();
             state.counts.clear();
         } else {
             for field in &outputs {
@@ -1581,10 +1851,7 @@ fn inspect_call(
                 .collect();
         } else if spec.name == "count" {
             state.counts.extend(outputs);
-        } else if matches!(
-            spec.name,
-            "table" | "selectLast" | "selectFromMax" | "selectFromMin"
-        ) {
+        } else if matches!(spec.name, "selectLast" | "selectFromMax" | "selectFromMin") {
             state
                 .counts
                 .extend(prior_counts.intersection(&outputs).cloned());
@@ -1632,7 +1899,16 @@ fn inspect_call(
     if let Some(writes) = catalog::output_writes(call) {
         for field in writes.fields {
             let required = writes.required.contains(&field);
-            state.write(field, required);
+            let in_place = normalizes_input(spec.name, args, &field)
+                || (spec.name == "eval"
+                    && args
+                        .get(&field)
+                        .is_some_and(|value| normalizes_assignment(value, &field)));
+            let origin = incoming
+                .source_origin(&field)
+                .filter(|_| in_place)
+                .map(str::to_owned);
+            state.write_with_origin(field, required, origin);
         }
         if let Some(prefix) = writes.dynamic_prefix {
             if !writes.preserves_existing {
@@ -1650,6 +1926,16 @@ fn inspect_call(
             state.optional_prefixes.insert(prefix);
             state.dynamic.insert(spec.name.into());
         }
+    }
+    if (spec.name == "regex" && args.get("repeat").and_then(|v| v.boolean()) == Some(true))
+        || (matches!(effect, catalog::Effect::Filter | catalog::Effect::Transform)
+            && !matches!(
+                spec.name,
+                "select" | "drop" | "rename" | "eval" | "default" | "test"
+            )
+            && !spec.scalar_computation())
+    {
+        state.closed = false;
     }
     // Fields this stage removes or renames away: the catalog's removal arguments (`drop`,
     // `array:drop`), an `array:rename` to a new name, and `lowercase` field renaming. `rename`,
@@ -1697,10 +1983,20 @@ fn inspect_call(
         }
         "drop" => {
             if let Some(fields) = args.get("fields") {
-                for field in catalog::fields(fields) {
-                    state.outputs.remove(&field);
-                    state.optional.remove(&field);
-                    state.counts.remove(&field);
+                let patterns = catalog::fields(fields);
+                let keep = |field: &String| {
+                    !patterns
+                        .iter()
+                        .any(|pattern| catalog::projection_matches(pattern, field))
+                };
+                state.outputs.retain(keep);
+                state.optional.retain(keep);
+                state.counts.retain(keep);
+                for pattern in patterns {
+                    state
+                        .source_origins
+                        .retain(|field, _| !catalog::projection_matches(&pattern, field));
+                    state.source_origins.insert(pattern, None);
                 }
             }
         }
@@ -1754,6 +2050,9 @@ fn inspect_call(
         }
         "rename" => {
             for (old, new) in catalog::rename_bindings(args) {
+                let origin = state.source_origin(old).map(str::to_owned);
+                state.source_origins.insert(old.into(), None);
+                state.source_origins.insert(new.into(), origin);
                 for cap in &mut state.caps {
                     let renamed = cap.value_fields.remove(old);
                     // Another collected name overlapping either side is moved or overwritten in a
@@ -1784,6 +2083,16 @@ fn inspect_call(
                 }
             }
         }
+        "eval" => {
+            for (field, value) in args {
+                if let Value::Word(source) = value {
+                    state.source_origins.insert(
+                        field.clone(),
+                        incoming.source_origin(source).map(str::to_owned),
+                    );
+                }
+            }
+        }
         "join" | "match" => {
             let columns = table
                 .filter(|table| table.optional_prefixes.is_empty())
@@ -1804,6 +2113,21 @@ fn inspect_call(
             }
         }
         _ => {}
+    }
+}
+
+fn fixed_reducer(name: &str) -> bool {
+    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+}
+
+fn fixed_reducer_outputs(value: &Value) -> bool {
+    match value {
+        Value::Call(call) => {
+            catalog::function(&call.name).is_some_and(|spec| fixed_reducer(spec.name))
+        }
+        Value::Word(name) => catalog::function(name).is_some_and(|spec| fixed_reducer(spec.name)),
+        Value::Array(values) => values.iter().all(fixed_reducer_outputs),
+        _ => false,
     }
 }
 
@@ -1983,6 +2307,19 @@ fn collect_call_caps(call: &Call, final_stage: bool, nested: bool, caps: &mut Ve
     let resolved = catalog::resolve(call);
     if let Some(spec) = resolved.as_ref().and_then(|r| cap_spec(r.function.name)) {
         let args = &resolved.as_ref().unwrap().arguments;
+        if spec.series {
+            let split = if spec.name == "bucket" {
+                "field"
+            } else {
+                "series"
+            };
+            if args
+                .get(split)
+                .is_none_or(|value| matches!(value, Value::Array(fields) if fields.is_empty()))
+            {
+                return;
+            }
+        }
         let limit = args.get("limit");
         let (cap, kind, setting) = match limit.map(|value| value.text()) {
             None => (spec.default, CapKind::Silent, None),
@@ -2140,12 +2477,49 @@ fn visible_limits<'a>(
                         },
                     );
                 } else if start == call.start && call.name.eq_ignore_ascii_case(&cap.info.stage) {
-                    let observed = blocked_by
-                        .map(LimitEvidence::Blocked)
-                        .or_else(|| observe_limit(cap, call, &pipeline.steps[index + 1..], rows));
+                    let later = &pipeline.steps[index + 1..];
+                    let observed = group_count_limit(cap, call, later, rows)
+                        .or_else(|| {
+                            if cap.info.stage == "groupBy"
+                                && (cap.kind == CapKind::Unverified || rows.len() <= cap.info.cap)
+                                && let [Step::Call(rank), display @ ..] = later
+                                && let Some(rank) = plain_resolved_call(rank)
+                                && rank.function.name == "sort"
+                                && rank
+                                    .arguments
+                                    .get("limit")
+                                    .and_then(|v| v.unsigned_integer())
+                                    == u64::try_from(rows.len()).ok()
+                                && display.iter().all(|step| {
+                                    keeps_rows(step.semantic().as_ref(), None, rows.len())
+                                })
+                            {
+                                Some(LimitEvidence::Ranking)
+                            } else {
+                                blocked_by.map(LimitEvidence::Blocked)
+                            }
+                        })
+                        .or_else(|| {
+                            observe_limit(cap, call, &pipeline.steps[..index], later, rows)
+                        });
                     if let Some(observed) = observed {
                         evidence.insert(cap_index, observed);
                     }
+                } else if blocked_by.is_none()
+                    && cap.info.stage == "table"
+                    && rows.len() < cap.info.cap
+                    && let Some(group) = catalog::resolve(call)
+                    && group.function.name == "groupBy"
+                    && matches!(group.arguments.get("function"), Some(Value::Call(table)) if table.start == start)
+                {
+                    evidence.insert(
+                        cap_index,
+                        LimitEvidence::Below {
+                            count: rows.len(),
+                            unit: "rows",
+                            bound: cap.info.cap,
+                        },
+                    );
                 }
             }
         }
@@ -2175,6 +2549,7 @@ fn stage_label(step: &Step) -> &str {
 fn observe_limit<'a>(
     cap: &LimitingStage,
     call: &Call,
+    earlier: &[Step],
     later: &'a [Step],
     rows: &[serde_json::Map<String, JsonValue>],
 ) -> Option<LimitEvidence<'a>> {
@@ -2205,7 +2580,7 @@ fn observe_limit<'a>(
         if !group
             .arguments
             .get("function")
-            .is_none_or(|value| emits_group(value))
+            .is_none_or(|value| emits_group(value) || timestamp_extremum(value, earlier))
         {
             return Some(LimitEvidence::MayOmitGroups);
         }
@@ -2224,6 +2599,77 @@ fn observe_limit<'a>(
     (count < bound)
         .then_some(LimitEvidence::Below { count, unit, bound })
         .or_else(|| key_blocker.map(|step| LimitEvidence::Blocked(stage_label(step))))
+}
+
+fn group_count_limit(
+    cap: &LimitingStage,
+    group: &Call,
+    later: &[Step],
+    rows: &[serde_json::Map<String, JsonValue>],
+) -> Option<LimitEvidence<'static>> {
+    if cap.info.stage != "groupBy" {
+        return None;
+    }
+    if cap.kind == CapKind::Unverified && cap.setting.is_none() {
+        return None;
+    }
+    let (assigned, call) = match later {
+        [Step::Call(call)] => (None, call),
+        [
+            Step::Assign {
+                field,
+                value: Value::Call(call),
+            },
+        ] => (Some(field.as_str()), call),
+        _ => return None,
+    };
+    let [row] = rows else { return None };
+    let count = plain_resolved_call(call)?;
+    if count.function.name != "count" || count.arguments.keys().any(|key| key != "as") {
+        return None;
+    }
+    let group = catalog::resolve(group)?;
+    let function = group.arguments.get("function");
+    if !(matches!(cap.unit, CapUnit::Rows)
+        || matches!(function, Some(Value::Array(functions)) if functions.is_empty()))
+        || function.is_some_and(|value| !emits_group(value))
+    {
+        return None;
+    }
+    let name = assigned
+        .or_else(|| count.arguments.get("as").and_then(|value| value.text()))
+        .unwrap_or("_count");
+    let value = row.get(name)?;
+    let count = value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .or_else(|| value.as_str()?.parse::<usize>().ok())?;
+    let bound = if cap.setting.is_some() {
+        GROUP_DEFAULT_LIMIT
+    } else {
+        cap.info.cap
+    };
+    Some(if count < bound {
+        LimitEvidence::Below {
+            count,
+            unit: "groups",
+            bound,
+        }
+    } else {
+        LimitEvidence::GroupCountAtCap { count, bound }
+    })
+}
+
+fn timestamp_extremum(value: &Value, earlier: &[Step]) -> bool {
+    matches!(value, Value::Call(call)
+        if plain_resolved_call(call).is_some_and(|resolved|
+            matches!(resolved.function.name, "min" | "max")
+                && resolved.arguments.get("field").and_then(|value| value.text()) == Some("@timestamp")))
+        && earlier.iter().all(|step| match step {
+            Step::Filter(filter) => read_only_condition(filter),
+            Step::Call(call) => plain_call(call, &["head", "tail", "sort"]),
+            _ => false,
+        })
 }
 
 fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool {
@@ -2280,7 +2726,25 @@ fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool
             .iter()
             .all(|(old, new)| old == new || (disjoint(old) && disjoint(new))),
         "eval" => args.keys().all(|field| disjoint(field)),
-        "in" | "wildcard" | "regex" | "cidr" | "array:contains" | "objectArray:exists" => false,
+        "match" | "regex" | "ioc:lookup" | "reverseDns" | "asn" | "kvParse" => {
+            let preserves_rows = match resolved.function.name {
+                "match" => args
+                    .get("nrows")
+                    .is_none_or(|v| v.unsigned_integer() == Some(1)),
+                "regex" => args
+                    .get("repeat")
+                    .is_none_or(|v| v.boolean() == Some(false)),
+                _ => true,
+            };
+            preserves_rows
+                && resolved.function.resolved_effect(args) == catalog::Effect::Transform
+                && (keys.is_none()
+                    || catalog::output_writes(call).is_some_and(|writes| {
+                        writes.dynamic_prefix.is_none()
+                            && writes.fields.iter().all(|field| disjoint(field))
+                    }))
+        }
+        "in" | "wildcard" | "cidr" | "array:contains" | "objectArray:exists" => false,
         _ if resolved.function.scalar_computation() => {
             keys.is_none()
                 || catalog::output_writes(call).is_some_and(|writes| {
@@ -2428,7 +2892,7 @@ fn unverified_message(cap: &LimitingStage) -> String {
 fn filter_fields(filter: &Filter, fields: &mut BTreeSet<String>) {
     match filter {
         Filter::Compare { field, .. } => {
-            if !field.starts_with('#') {
+            if !matches!(field.as_str(), "#repo" | "#type") {
                 fields.insert(field.clone());
             }
         }
@@ -2779,6 +3243,16 @@ fn check_source_coverage(scope: &SourceCoverage, pack: &Pack, result: &mut Asses
         return;
     }
     let source_id = &sources[0].id;
+    let mixed_kinds = sources[0]
+        .relationship
+        .as_ref()
+        .is_some_and(|relationship| {
+            relationship.datasets.len() > 1
+                || relationship
+                    .record_kinds
+                    .iter()
+                    .any(|kind| kind.truncated || kind.values.len() > 1)
+        });
     let pack_fields = pack
         .data
         .fields
@@ -2800,6 +3274,13 @@ fn check_source_coverage(scope: &SourceCoverage, pack: &Pack, result: &mut Asses
             continue;
         };
         if rate >= 1.0 {
+            continue;
+        }
+        if mixed_kinds {
+            result.info(
+                "RESULT_KEY_COVERAGE",
+                format!("Key '{key}' has observed pack coverage rate {rate} across this source. The source contains multiple record kinds or may contain unlisted kinds. The pack does not measure the rate for each kind."),
+            );
             continue;
         }
         let parent = path.rsplit_once('.').map(|(parent, _)| parent);
