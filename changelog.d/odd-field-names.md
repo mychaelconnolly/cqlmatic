@@ -1,0 +1,3 @@
+- One field name with a tab, a line break or another control character, or a name without text, no longer stops a discovery run. The map gets the other names of the source, and the new warning `DISCOVERY_NAMES_NOT_APPLIED` shows what was left out. Before, the run failed after all its searches or asked for the same search again and again. `check` does not call such a name a misspelling.
+- Discovery searches write an invisible character in a field, type or repository name as `\uXXXX`, for example the byte order mark in `"\ufeffTimestamp"`. Before, the platform refused the search and the source could not be mapped.
+- A new discovery request that names a field a map cannot hold is refused before its first search.
