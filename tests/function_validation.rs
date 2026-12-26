@@ -2230,6 +2230,8 @@ fn function_specific_literal_values_are_checked() {
         "worldMap(lat=lat)",
         "worldMap(lat=lat, lon=lon, ip=ip)",
         "readFile([])",
+        "top([])",
+        "series([])",
     ] {
         invalid(query, "CQL_ARGUMENT_VALUE");
     }
@@ -2257,6 +2259,8 @@ fn function_specific_literal_values_are_checked() {
         "geohash(lat=lat, lon=lon, precision=12)",
         "subnet(ip, bits=0)",
         "subnet(ip, bits=32)",
+        "top([ip])",
+        "series([user])",
     ] {
         ready(query);
     }
