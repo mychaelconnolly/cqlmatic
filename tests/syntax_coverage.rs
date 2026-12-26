@@ -574,9 +574,9 @@ fn parameters_preserve_independent_errors() {
             "bucket(span=\"1m\",function=window(count(),span=?s,buckets=2))",
             "CQL_WINDOW_WIDTH",
         ),
-        ("rename([[?old,\"#tag\"]])", "CQL_OUTPUT_FIELD"),
+        ("rename([[?old,\"\"]])", "CQL_OUTPUT_FIELD"),
         (
-            "bitfield:extractFlags(field=flags,output=[[?bit,\"#tag\"]])",
+            "bitfield:extractFlags(field=flags,output=[[?bit,\"\"]])",
             "CQL_OUTPUT_FIELD",
         ),
         (

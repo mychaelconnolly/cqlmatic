@@ -136,10 +136,6 @@ fn check_rejects_near_misses_of_valid_shapes() {
             r#"objectArray:eval("items[]", function={out:=1})"#,
             "CQL_ARGUMENT_REQUIRED",
         ),
-        (
-            r##"default(field="#category", value="unknown", replaceEmpty=true)"##,
-            "CQL_OUTPUT_FIELD",
-        ),
     ] {
         invalid(query, code);
     }
@@ -991,6 +987,10 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
     assert_eq!(
         time_arguments,
         BTreeSet::from([
+            ("defineTable", "start"),
+            ("defineTable", "end"),
+            ("join", "start"),
+            ("join", "end"),
             ("setTimeInterval", "start"),
             ("setTimeInterval", "end"),
             ("slidingTimeWindow", "span"),
@@ -1052,6 +1052,7 @@ fn a_plus_sign_in_an_interval_endpoint_is_an_offset_and_not_a_field() {
     for (start, end) in [
         ("1h", "+5m"),
         ("1h", r#""+5m""#),
+        ("-5m", "+5m"),
         ("+1400000000000", "+1500000000000"),
     ] {
         ready(&format!(
@@ -1069,7 +1070,6 @@ fn a_plus_sign_in_an_interval_endpoint_is_an_offset_and_not_a_field() {
     for query in [
         "setTimeInterval(start=1h, end=+5m)",
         "setTimeInterval(start=+now)",
-        "join({kind=b}, field=user, start=-5m, end=+5m)",
         "join({kind=b}, field=user, end=+now)",
         "bucket(span=+5m)",
     ] {
@@ -1122,6 +1122,9 @@ fn interval_endpoints_keep_relative_absolute_and_epoch_forms() {
         r#"setTimeInterval(start="2026-01-01T00:00:00Z",end="2026-01-02T00:00:00+00:00")"#,
         "setTimeInterval(start=0,end=1767312000000)",
         r#"setTimeInterval(start="1767225600000",end="1767312000000")"#,
+        "a=b | join({c=d}, field=k, start=-5m, end=-1m)",
+        r#"a=b | join({c=d}, field=k, start="2026-01-01T00:00:00Z", end=now)"#,
+        "defineTable(name=t, query={a=b}, include=[c], start=-1d, end=-1h) | match(t, field=c)",
     ] {
         ready(query);
     }
@@ -1233,7 +1236,6 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         "defineTable(name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "remoteTable(connection=c,name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "readPersistedAggregation(\"hourly\",start=TIME)",
-        "sort(@timestamp)|slidingTimeWindow(function=count(),span=TIME)",
     ];
     for value in [
         "1y",
@@ -1252,6 +1254,13 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
     ] {
         for template in templates {
             unsupported(&template.replace("TIME", value), "CQL_UNSUPPORTED_DURATION");
+        }
+        let window =
+            format!("sort(@timestamp,limit=max)|slidingTimeWindow(function=count(),span={value})");
+        if matches!(value, "1y" | "1mon" | "1q" | "1year") {
+            ready(&window);
+        } else {
+            unsupported(&window, "CQL_UNSUPPORTED_DURATION");
         }
     }
     for query in [
@@ -1695,6 +1704,7 @@ fn default_fills_fields_an_earlier_projection_left_out() {
     }
     for replace in ["false", "true"] {
         for query in [
+            format!(r##"default(field="#category", value="unknown", replaceEmpty={replace})"##),
             format!(
                 r##"createEvents(["x"]) | keep:=1 | select([keep]) | default(field="#category",value="unknown",replaceEmpty={replace}) | select("#category")"##
             ),
@@ -1731,13 +1741,7 @@ fn default_fills_fields_an_earlier_projection_left_out() {
         r##"select([keep,"#a"]) | default(field=["#a","#b"],value="unknown",replaceEmpty=true)"##,
     ] {
         let result = check(query);
-        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
-        assert_eq!(
-            codes(&result, "CQL_OUTPUT_FIELD").len(),
-            1,
-            "{query}: {:?}",
-            result.diagnostics
-        );
+        assert!(codes(&result, "CQL_OUTPUT_FIELD").is_empty(), "{result:?}");
     }
     let unresolved = check("select(?fields) | x:=y");
     assert!(

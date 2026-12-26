@@ -4427,3 +4427,13 @@ fn aggregate_outputs_written_twice_lose_count_attribution_only_for_that_name() {
     );
     assert!(!coverage(&braced, "k"), "{:?}", braced.findings);
 }
+
+#[test]
+fn grouped_hash_heading_is_assessed_as_a_count() {
+    let result = assess_accepted(
+        r##"groupBy(user, function=count(as="# of Queries"), limit=max)"##,
+        json!({"result":[{"user":"example","# of Queries":0}]}),
+    );
+    assert_eq!(result.columns["# of Queries"].present, 1);
+    finding(&result, "RESULT_ZERO_COUNT", Severity::Warning);
+}
