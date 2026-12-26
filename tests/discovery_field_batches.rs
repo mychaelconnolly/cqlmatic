@@ -881,7 +881,7 @@ fn a_narrower_tag_batch_zero_keeps_the_selected_full_window_population() {
 }
 
 #[test]
-fn heterogeneous_empty_value_facets_succeed_but_nonempty_unknown_fields_are_rejected() {
+fn empty_value_facets_succeed_and_values_of_unknown_fields_are_left_out() {
     let mut r = request(&["first"]);
     r.contracts.clear();
     r.value_fields = vec!["absent".into()];
@@ -900,13 +900,12 @@ fn heterogeneous_empty_value_facets_succeed_but_nonempty_unknown_fields_are_reje
         retrievals: BTreeMap::new(),
     };
     let (pack, report) = discovery::execute(&r, &mut backend);
-    assert!(pack.is_none());
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("value field"))
-    );
+    let pack = pack.unwrap();
+    assert!(pack.data.values.is_empty());
+    assert!(pack.data.fields.iter().all(|f| f["path"] != "absent"));
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "DISCOVERY_VALUES_NOT_APPLIED" && diagnostic.message.contains("absent")
+    }));
 }
 
 #[test]

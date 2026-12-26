@@ -1,8 +1,11 @@
 //! Approvals are private to a snapshot and match only unchanged literal scopes.
-use super::{BTreeSet, Diagnostic, Pack, Path, PathBuf, environment, storage};
+use super::{
+    BTreeSet, Diagnostic, InventoryState, Pack, Path, PathBuf, Value, environment, storage,
+};
 use serde::{Deserialize, Serialize};
 
 const LIMIT: u64 = 1 << 20;
+pub(super) const CONFIRM: &str = "repeat import-pack with confirm_selector_digest set to ";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,7 +15,50 @@ struct Receipt {
     selectors: BTreeSet<String>,
 }
 
-pub(crate) fn confirmed(path: &Path, digest: &str) -> BTreeSet<String> {
+/// The reviews of a saved snapshot: its receipt, then the census for sources the receipt lacks.
+pub(crate) fn confirmed(
+    state: &InventoryState,
+    path: &Path,
+    digest: &str,
+    sources: &[Value],
+) -> BTreeSet<String> {
+    let mut keys = receipt(path, digest);
+    keys.extend(census(state, sources, &keys));
+    keys
+}
+
+/// The flagged sources outside `known` whose exact `#repo` and `#type` an imported census counted.
+pub(super) fn census(
+    state: &InventoryState,
+    sources: &[Value],
+    known: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let flagged: Vec<_> = sources
+        .iter()
+        .filter(|raw| {
+            environment::Selectors::deserialize(&raw["selectors"])
+                .is_ok_and(|s| !environment::selector_value_issues(&s).is_empty())
+        })
+        .filter_map(|raw| environment::source(raw).ok())
+        .map(|source| (environment::selector_identity(&source), source.selectors))
+        .filter(|(key, _)| !known.contains(key))
+        .collect();
+    if flagged.is_empty() {
+        return BTreeSet::new();
+    }
+    let census = state.census_sources();
+    flagged
+        .into_iter()
+        .filter(|(_, selectors)| {
+            selectors
+                .as_ref()
+                .is_some_and(|s| census.open_issues(s).is_empty())
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn receipt(path: &Path, digest: &str) -> BTreeSet<String> {
     let file = path.with_extension("selectors.json");
     let read = || {
         if !crate::setup_cli::private_input_exists(&file).ok()? {
@@ -67,6 +113,15 @@ pub(super) fn review(
     Ok(reviewed)
 }
 
+/// The input digest that a review refusal names after the source text it quotes.
+pub(super) fn digest_to_confirm(refusal: &Diagnostic) -> Option<&str> {
+    let (_, digest) = refusal.message.strip_suffix('.')?.rsplit_once(CONFIRM)?;
+    (refusal.code == "PACK_SELECTOR_REVIEW"
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(digest)
+}
+
 pub(super) fn carry(
     path: &Path,
     previous: Option<&Pack>,
@@ -85,7 +140,7 @@ pub(super) fn carry(
             selectors.insert(key);
         }
     }
-    if selectors.is_empty() || selectors == confirmed(path, &pack.content_digest) {
+    if selectors.is_empty() || selectors == receipt(path, &pack.content_digest) {
         return Ok(None);
     }
     let receipt = Receipt {
@@ -146,7 +201,7 @@ pub(crate) fn notice(pack: &Pack) -> Result<Option<Diagnostic>, Diagnostic> {
         (
             "PACK_SELECTOR_REVIEW",
             format!(
-                "Check all {count} flagged literals. To confirm this input, repeat import-pack with confirm_selector_digest set to {}.",
+                "Check all {count} flagged literals. To confirm this input, {CONFIRM}{}.",
                 pack.content_digest
             ),
         )

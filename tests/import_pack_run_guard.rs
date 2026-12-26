@@ -740,6 +740,9 @@ fn rebind_checkpoint(state: &mut Value) {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if state["discovery_algorithm"] == "bounded-discovery-v7" {
+        binding.extend_from_slice(b"\0bounded-discovery-v7");
+    }
     if state["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");
     }

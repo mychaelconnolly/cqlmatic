@@ -51,8 +51,9 @@ in-flight call must settle before `--resume` can continue with the remaining
 budgets. A cancellation request is not proof of remote cleanup. See
 [cancel and resume](../../docs/ENVIRONMENT.md#cancel-and-resume-discovery) for
 strict settlement evidence, native owner limits and activation recovery.
-Discovery rejects responses over 8 MiB or with 10,000 rows or more.
-State is bounded at 64 MiB; raw hex captures
+Discovery rejects responses over 8 MiB, field listings of more than 20,000 rows and
+any other result of 10,000 rows or more.
+State is bounded at 256 MiB; raw hex captures
 consume that budget. Its hashes are unkeyed: they detect corruption and inconsistent
 edits, not a party who rewrites state consistently. The agent is trusted to relay
 MCP output.
