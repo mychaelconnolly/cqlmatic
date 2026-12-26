@@ -7743,6 +7743,7 @@ fn query_observation_basis<'a>(
         let mut windows = Vec::new();
         let mut contradicted = false;
         let mut snapshot_bound = false;
+        let mut latest = None;
         for source in &sources {
             if broad_repo_query
                 && source_matches_requirement(source, r, strict)
@@ -7840,9 +7841,11 @@ fn query_observation_basis<'a>(
                     contradicted_types.insert(kind.clone());
                 }
                 if source_negative || measured_absent {
+                    let measured = environment::source_measurement(pack, source);
+                    latest = latest.max(measured);
                     snapshot_bound |= source.inventory_status == "stale"
                         || environment::linked_stale(pack, &source.provenance_ids)
-                        || environment::source_measurement(pack, source).is_none();
+                        || measured.is_none();
                     provenance_ids.extend(source.provenance_ids.iter().cloned());
                     windows.extend(
                         source
@@ -7852,9 +7855,11 @@ fn query_observation_basis<'a>(
                     );
                 }
                 for field in negative_fields {
+                    let measured = environment::field_measurement(pack, field).map(|m| m.key());
+                    latest = latest.max(measured);
                     snapshot_bound |= field.refresh_status.as_deref() == Some("not-reobserved")
                         || environment::linked_stale(pack, &field.provenance_ids)
-                        || environment::field_measurement(pack, field).is_none();
+                        || measured.is_none();
                     provenance_ids.extend(field.provenance_ids.iter().cloned());
                     windows.extend(field.observation_window.clone());
                 }
@@ -7864,7 +7869,8 @@ fn query_observation_basis<'a>(
             active_contradiction |= evidence
                 .and_then(|e| e.active_pack)
                 .is_some_and(|active| active.content_digest == pack.content_digest);
-            contradictions.push((pack, provenance_ids, windows, snapshot_bound));
+            let dated = latest.filter(|_| !snapshot_bound);
+            contradictions.push((pack, provenance_ids, windows, dated));
         }
     }
     if strict {
@@ -7920,12 +7926,9 @@ fn query_observation_basis<'a>(
             continue;
         };
         matching = true;
-        if contradictions
-            .iter()
-            .all(|(pack, ids, windows, snapshot_bound)| {
-                measurement_precedes_observation(pack, ids, windows, *snapshot_bound, observation)
-            })
-        {
+        if contradictions.iter().all(|(pack, ids, windows, dated)| {
+            measurement_precedes_observation(pack, ids, windows, *dated, observation)
+        }) {
             return Ok(Some(format!(
                 "{}; id={}; positive_rows={}; retrieved_at={}; observation_window={}/{}",
                 if observation.caller_assertion
@@ -7980,17 +7983,9 @@ fn query_observation_basis<'a>(
             if contradicted_types
                 .iter()
                 .all(|contradicted_kind| contradicted_kind == kind)
-                && contradictions
-                    .iter()
-                    .all(|(pack, ids, windows, snapshot_bound)| {
-                        measurement_precedes_observation(
-                            pack,
-                            ids,
-                            windows,
-                            *snapshot_bound,
-                            observation,
-                        )
-                    })
+                && contradictions.iter().all(|(pack, ids, windows, dated)| {
+                    measurement_precedes_observation(pack, ids, windows, *dated, observation)
+                })
             {
                 return Ok(Some(format!(
                     "{}; observed on #type={} only, not every type; id={}; positive_rows={}; retrieved_at={}; observation_window={}/{}",
@@ -8022,16 +8017,23 @@ fn measurement_precedes_observation(
     pack: &Pack,
     ids: &BTreeSet<String>,
     windows: &[String],
-    snapshot_bound: bool,
+    dated: Option<environment::MeasurementKey>,
     observation: &QueryObservation,
 ) -> bool {
     let Ok(start) = environment::parse_time(&observation.start) else {
         return false;
     };
+    // The window that ends later wins, as when two maps are merged.
+    if let Some(measured) = dated {
+        return matches!(
+            (environment::parse_time(&observation.end), environment::parse_time(&observation.retrieved_at)),
+            (Ok(end), Ok(retrieved)) if measured < (end, start, retrieved)
+        );
+    }
     let Ok(created) = environment::parse_time(&pack.created_at) else {
         return false;
     };
-    if snapshot_bound && created >= start {
+    if created >= start {
         return false;
     }
     let window_before = |window: &str, before| {
