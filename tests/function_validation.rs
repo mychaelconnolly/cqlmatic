@@ -1,4 +1,5 @@
 use cqlmatic::{app, catalog, contracts::*};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn check(query: &str) -> Analysis {
@@ -134,10 +135,6 @@ fn check_rejects_near_misses_of_valid_shapes() {
         (
             r#"objectArray:eval("items[]", function={out:=1})"#,
             "CQL_ARGUMENT_REQUIRED",
-        ),
-        (
-            r##"default(field="#category", value="unknown", replaceEmpty=true)"##,
-            "CQL_OUTPUT_FIELD",
         ),
     ] {
         invalid(query, code);
@@ -361,15 +358,16 @@ fn regex_character_classes_follow_bracket_and_hyphen_rules() {
         ("/[,--+]/", "CQL_REGEX_SYNTAX", REVERSED),
         ("/[--+]/", "CQL_REGEX_SYNTAX", REVERSED),
         (r#"regex("[a--0]")"#, "CQL_REGEX_SYNTAX", REVERSED),
+        ("/[a--/", "CQL_SYNTAX", "Unterminated regular expression."),
         (
-            "/[a--/",
+            r#"regex("[a--")"#,
             "CQL_REGEX_SYNTAX",
             "Unclosed regex character class.",
         ),
         (
             r"/[a--\d]/",
             "CQL_UNSUPPORTED_REGEX",
-            "Class range endpoints must be literal characters.",
+            r"Escape \d is outside the supported class range endpoints.",
         ),
     ] {
         let result = check(query);
@@ -886,7 +884,7 @@ fn correlation_aggregation_constraints_read_inputs_before_assigned_reducers() {
     for body in [
         "n:=count()",
         "count(as=n)",
-        "case {true | v:=1; * | v:=2}|n:=count()|head(1)",
+        "case {user=a | v:=1; * | v:=2}|n:=count()|head(1)",
         "user match {a => v:=1; * => v:=2}|n:=count()|head(1)",
     ] {
         let result = app::check(
@@ -912,9 +910,9 @@ fn correlation_constraints_preserve_preaggregate_branch_writes() {
     let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
     for body in [
         "constrained:=1|n:=count()",
-        "case {true | constrained:=1; * | constrained:=1}|n:=count()|head(1)",
+        "case {user=a | constrained:=1; * | constrained:=1}|n:=count()|head(1)",
         "user match {a => constrained:=1; * => constrained:=1}|n:=count()|head(1)",
-        "case {true | constrained:=1; * | drop(constrained)}|constrained:=1|n:=count()",
+        "case {user=a | constrained:=1; * | drop(constrained)}|constrained:=1|n:=count()",
     ] {
         let result = app::check(
             CheckRequest {
@@ -989,6 +987,10 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
     assert_eq!(
         time_arguments,
         BTreeSet::from([
+            ("defineTable", "start"),
+            ("defineTable", "end"),
+            ("join", "start"),
+            ("join", "end"),
             ("setTimeInterval", "start"),
             ("setTimeInterval", "end"),
             ("slidingTimeWindow", "span"),
@@ -1046,6 +1048,65 @@ fn time_intervals_reject_provably_reversed_endpoints() {
 }
 
 #[test]
+fn a_plus_sign_in_an_interval_endpoint_is_an_offset_and_not_a_field() {
+    for (start, end) in [
+        ("1h", "+5m"),
+        ("1h", r#""+5m""#),
+        ("-5m", "+5m"),
+        ("+1400000000000", "+1500000000000"),
+    ] {
+        ready(&format!(
+            "join({{kind=b}}, field=user, start={start}, end={end})"
+        ));
+        for query in [
+            format!("setTimeInterval(start={start}, end={end}) | count()"),
+            format!(
+                "defineTable(name=t, query={{kind=b}}, include=[user], start={start}, end={end}) | match(t, field=user)"
+            ),
+        ] {
+            unsupported(&query, "CQL_UNSUPPORTED_DURATION");
+        }
+    }
+    for query in [
+        "setTimeInterval(start=1h, end=+5m)",
+        "setTimeInterval(start=+now)",
+        "join({kind=b}, field=user, end=+now)",
+        "bucket(span=+5m)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNARY_PLUS"),
+            "{query}: {result:?}"
+        );
+    }
+    invalid("setTimeInterval(start=1h, end=+ 5m)", "CQL_SYNTAX");
+}
+
+#[test]
+fn signed_numbers_are_read_like_unsigned_numbers() {
+    for query in [
+        r#"x := formatTime("%Y", field=+1400000000000, unit=milliseconds)"#,
+        "bitfield:extractFlags(field=a, output=[[+0,b]])",
+    ] {
+        ready(query);
+    }
+    let result = check("x := +5 | groupBy(x)");
+    assert_eq!(result.grounding.basis["*:*:x"], "query-produced");
+    let result = check("x := math:mod(a, divisor=+2)");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_MATH_PARAMETER_CONTRACT"),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn interval_end_rejects_malformed_values() {
     unsupported(
         r#"setTimeInterval(start="7d",end="garbage")"#,
@@ -1061,6 +1122,9 @@ fn interval_endpoints_keep_relative_absolute_and_epoch_forms() {
         r#"setTimeInterval(start="2026-01-01T00:00:00Z",end="2026-01-02T00:00:00+00:00")"#,
         "setTimeInterval(start=0,end=1767312000000)",
         r#"setTimeInterval(start="1767225600000",end="1767312000000")"#,
+        "a=b | join({c=d}, field=k, start=-5m, end=-1m)",
+        r#"a=b | join({c=d}, field=k, start="2026-01-01T00:00:00Z", end=now)"#,
+        "defineTable(name=t, query={a=b}, include=[c], start=-1d, end=-1h) | match(t, field=c)",
     ] {
         ready(query);
     }
@@ -1172,7 +1236,6 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         "defineTable(name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "remoteTable(connection=c,name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "readPersistedAggregation(\"hourly\",start=TIME)",
-        "sort(@timestamp)|slidingTimeWindow(function=count(),span=TIME)",
     ];
     for value in [
         "1y",
@@ -1192,11 +1255,18 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         for template in templates {
             unsupported(&template.replace("TIME", value), "CQL_UNSUPPORTED_DURATION");
         }
+        let window =
+            format!("sort(@timestamp,limit=max)|slidingTimeWindow(function=count(),span={value})");
+        if matches!(value, "1y" | "1mon" | "1q" | "1year") {
+            ready(&window);
+        } else {
+            unsupported(&window, "CQL_UNSUPPORTED_DURATION");
+        }
     }
     for query in [
         "bucket(span=garbage)",
         "timeChart(span=garbage)",
-        "correlate(A:{user=*},B:{user=*},within=garbage)",
+        "correlate(A:{user=*},B:{user <=> A.user},within=garbage)",
     ] {
         assert_eq!(check(query).outcome, Outcome::Unsupported, "{query}");
     }
@@ -1634,6 +1704,7 @@ fn default_fills_fields_an_earlier_projection_left_out() {
     }
     for replace in ["false", "true"] {
         for query in [
+            format!(r##"default(field="#category", value="unknown", replaceEmpty={replace})"##),
             format!(
                 r##"createEvents(["x"]) | keep:=1 | select([keep]) | default(field="#category",value="unknown",replaceEmpty={replace}) | select("#category")"##
             ),
@@ -1670,13 +1741,7 @@ fn default_fills_fields_an_earlier_projection_left_out() {
         r##"select([keep,"#a"]) | default(field=["#a","#b"],value="unknown",replaceEmpty=true)"##,
     ] {
         let result = check(query);
-        assert_ne!(result.outcome, Outcome::Ready, "{query}: {result:?}");
-        assert_eq!(
-            codes(&result, "CQL_OUTPUT_FIELD").len(),
-            1,
-            "{query}: {:?}",
-            result.diagnostics
-        );
+        assert!(codes(&result, "CQL_OUTPUT_FIELD").is_empty(), "{result:?}");
     }
     let unresolved = check("select(?fields) | x:=y");
     assert!(
@@ -1865,5 +1930,578 @@ fn match_warns_when_strict_filtering_is_only_the_default() {
             advisories(query, "CQL_MATCH_STRICT_DEFAULT").is_empty(),
             "{query}"
         );
+    }
+}
+
+#[test]
+fn array_arguments_require_empty_index_suffixes() {
+    for query in [
+        r#"array:contains(tags, value="x")"#,
+        r#"!array:regex("tags", regex="x")"#,
+        r#"array:length("tags[0]")"#,
+        "n := array:length(tags)",
+        "test(array:length(tags) > 1)",
+        r#"array:sort("tags[]", asArray="out")"#,
+        r#"array:dedup("tags[]", asArray="out[0]")"#,
+        r#"array:rename("tags[]", asArray="out")"#,
+        r#"matchAsArray(file="users.csv", field=user, nrows=2, asArray="found")"#,
+        r#"bitfield:extractFlagsAsArray(field=flags, flagNames=[[0, first]], asArray="names[0]")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_TYPE");
+    }
+    for query in [
+        r#"array:contains("tags[]", value="x")"#,
+        r#"array:regex("tags[0][]", regex="x")"#,
+        r#"n := array:length("tags[]")"#,
+        r#"array:sort("tags[]", asArray="out[]")"#,
+        r#"array:dedup("tags[]", asArray="out[]")"#,
+        r#"array:rename("tags[]", asArray="out[]")"#,
+        r#"matchAsArray(file="users.csv", field=user, nrows=2, asArray="found[]")"#,
+        r#"bitfield:extractFlagsAsArray(field=flags, flagNames=[[0, first]], asArray="names[]")"#,
+        r#"concatArray("tags")"#,
+        r#"split("tags")"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn cidr_checks_literal_subnets_and_lookup_pairs() {
+    for query in [
+        "cidr(ip)",
+        r#"cidr(ip, file="network.csv")"#,
+        "cidr(ip, column=network)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_REQUIRED");
+    }
+    for query in [
+        r#"cidr(ip, subnet="192.0.2.1/33")"#,
+        r#"!cidr(ip, subnet=["192.0.2.1/25", "2001:db8::/129"])"#,
+        r#"cidr(ip, subnet="192.0.300.1/24")"#,
+        r#"cidr(ip, subnet="192.0.2.1/")"#,
+        r#"cidr(ip, subnet="10.*")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"cidr(ip, subnet=["192.0.2.1", "192.0.2.1/32", "2001:db8::/128"])"#,
+        r#"cidr(ip, subnet=" 192.000.2.1/+24 ")"#,
+        r#"cidr(ip, subnet=[])"#,
+        r#"cidr(ip, file="network.csv", column=network)"#,
+    ] {
+        ready(query);
+    }
+    unsupported("cidr(ip, subnet=?network)", "CQL_UNSUPPORTED_PARAMETER");
+}
+
+#[test]
+fn sort_options_follow_sort_keys() {
+    for (function, keys) in [
+        ("sort", "[host,user,zone]"),
+        ("table", "[shown], sortby=[host,user,zone]"),
+    ] {
+        for option in [
+            "order=[asc,desc]",
+            "type=[hex,string]",
+            "order=[]",
+            "order=desc,reverse=false",
+        ] {
+            invalid(
+                &format!("{function}({keys}, {option}, limit=20)"),
+                "CQL_ARGUMENT_VALUE",
+            );
+        }
+        for option in [
+            "order=ASC",
+            "order=[asc]",
+            "order=[asc,desc,asc]",
+            "type=[string]",
+            "type=[hex,string,number]",
+            "reverse=true",
+        ] {
+            ready(&format!("{function}({keys}, {option}, limit=20)"));
+        }
+    }
+    invalid(
+        "table([host,user], sortby=user, type=[number,string], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
+    invalid(
+        "table([host,user], order=[asc,desc], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
+    invalid(
+        "sort([host,user], order=[asc,desc,asc], limit=20)",
+        "CQL_ARGUMENT_VALUE",
+    );
+    ready("table([host,user], sortby=user, order=[asc], limit=20)");
+    unsupported(
+        "sort(?keys, order=[asc,desc], limit=20)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+}
+
+#[test]
+fn lookup_modes_count_keys_and_check_case_options() {
+    for mode in ["glob", "cidr"] {
+        for keys in [
+            "field=ip, column=network",
+            "field=[ip], column=[network]",
+            "field=[ip], column=network",
+        ] {
+            ready(&format!(
+                r#"match(file="lookup.csv", {keys}, mode={mode}, strict=true)"#
+            ));
+        }
+        let code = if mode == "glob" {
+            "CQL_GLOB_MATCH_KEYS"
+        } else {
+            "CQL_ARGUMENT_VALUE"
+        };
+        invalid(
+            &format!(
+                r#"match(file="lookup.csv", field=[ip,ip], column=[a,b], mode={mode}, strict=true)"#
+            ),
+            code,
+        );
+    }
+    invalid(
+        r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=true, strict=true)"#,
+        "CQL_ARGUMENT_VALUE",
+    );
+    invalid(
+        r#"match(file="lookup.csv", field=[ip,host], column=[a,b], glob=true, strict=true)"#,
+        "CQL_GLOB_MATCH_KEYS",
+    );
+    ready(r#"match(file="lookup.csv", field=[ip], column=[a], glob=true, strict=true)"#);
+    ready(r#"match(file="lookup.csv", field=ip, mode=cidr, ignoreCase=false, strict=true)"#);
+    ready(r#"match(file="lookup.csv", field=ip, mode=glob, ignoreCase=true, strict=true)"#);
+    ready(
+        r#"match(file="lookup.csv", field=[ip,host], mode=string, ignoreCase=true, strict=true)"#,
+    );
+}
+
+#[test]
+fn lookup_names_and_table_usage_are_checked() {
+    for query in [
+        r#"match(file="hosts", field=host, strict=true)"#,
+        r#"matchAsArray(file="hosts.txt", field=host, nrows=2)"#,
+        r#"cidr(ip, file="networks.txt", column=network)"#,
+        r#"readFile("hosts.json")"#,
+        r#"readFile("hosts.csv", "other.txt")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    let definition = "defineTable({host=*}, name=hosts, include=host)";
+    invalid(&format!("{definition} | count()"), "CQL_TABLE_UNUSED");
+    for query in [
+        "match(file=hosts, field=host, strict=true)",
+        "match(table=hosts, field=host, strict=true)",
+        "matchAsArray(file=hosts, field=host, nrows=2)",
+        "cidr(ip, file=hosts, column=host)",
+        "case {* | match(file=hosts, field=host, strict=true)}",
+        r#"readFile(["others.CSV", hosts])"#,
+        r#"readFile("others.CSV", hosts)"#,
+        "defineTable({readFile(hosts)}, name=derived, include=host) | readFile(derived)",
+    ] {
+        ready(&format!("{definition} | {query}"));
+    }
+    unsupported(
+        &format!("{definition} | match(file=?lookup, field=host, strict=true)"),
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+    unsupported(
+        "defineTable({host=*}, name=?lookup, include=host) | readFile(hosts)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+    ready(r#"match(file="hosts.JSON", field=host, strict=true)"#);
+    ready(r#"readFile("hosts.CSV")"#);
+}
+
+#[test]
+fn correlation_needs_two_queries_and_connected_mandatory_queries() {
+    invalid("correlate(A:{kind=a})", "CQL_CORRELATION_BINDINGS");
+    unsupported(
+        "correlate(A:{kind=a}, B:{kind=b}, globalConstraints=?g)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+    unsupported(
+        "correlate(A:{kind=a | case {* | user <=> B.user}}, B:{kind=b})",
+        "CQL_UNSUPPORTED_LINK_CONTEXT",
+    );
+    ready(r#"correlate(A:{kind=a}, aggregation=[N:{count()} after:"A"])"#);
+    for query in [
+        "correlate(A:{kind=a}, B:{kind=b})",
+        "correlate(A:{kind=a}, B:{kind=b | user != A.user})",
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, C:{kind=c})",
+        "correlate(A:{kind=a | user <=> B.user}, B:{kind=b}, C:{kind=c | user <=> D.user}, D:{kind=d})",
+        "correlate(A:{kind=a}, B:{kind=b}, aggregation=[N:{user <=> A.user | user <=> B.user | count()}])",
+    ] {
+        invalid(query, "CQL_CORRELATION_UNLINKED");
+    }
+    invalid(
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, within=500ms)",
+        "CQL_ARGUMENT_RANGE",
+    );
+    for query in [
+        "correlate(A:{kind=a} include:[], B:{kind=b | user <=> A.user})",
+        "correlate(A:{kind=a}, B:{kind=b | user <=> A.user}, globalConstraints=[])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        "correlate(A:{kind=a | user <=> B.user}, B:{kind=b}, within=1s)",
+        "correlate(A:{kind=a}, B:{kind=b}, globalConstraints=[user])",
+        "correlate(A:{kind=a}, B:{kind=b}, C:{kind=c | user <=> A.user | user <=> B.user})",
+        "correlate(query=[A:{kind=a}, B:{kind=b | user <=> A.user}, C:{kind=c | user <=> B.user}])",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn format_counts_referenced_fields_and_checks_specifiers() {
+    for query in [
+        r#"format("%s on %s", field=[user])"#,
+        r#"format("%s", field=[user,host])"#,
+        r#"format("{} {}", field=[user,host])"#,
+        r#"format("%q", field=user)"#,
+        r#"format("%tJ", field=user)"#,
+        r#"format("%1$s %<s", field=[user,host])"#,
+        r#"format("%0$s", field=user)"#,
+        r#"format("broken %", field=[])"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"format("%1$s %1$s", field=user)"#,
+        r#"format("100%% %s", field=user)"#,
+        r#"format("%2$s %s %s", field=[user,host])"#,
+        r#"format("%2$s %<s", field=[user,host])"#,
+        r#"format("%s %% %<s", field=[user,host])"#,
+        r#"format("%2$s", field=[user,user])"#,
+        r#"format("%,.2f and %hX", field=[a,b])"#,
+        r#"format("%,i", field=a)"#,
+        r#"format("%1$tY-%<tm", field=@timestamp)"#,
+        r#"format("%tY-%<tm-%<td", field=@timestamp)"#,
+        r#"format("%s %<s", field=a)"#,
+        r#"format("static%n", field=[])"#,
+    ] {
+        ready(query);
+    }
+    unsupported(
+        r#"format("%s", field=?fields)"#,
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+}
+
+#[test]
+fn time_arguments_check_literal_syntax() {
+    for query in [
+        r#"formatTime("%J", as=day)"#,
+        r#"formatTime("%2d", as=day)"#,
+        r#"formatTime("%Y", as=day, timezone="Europe/Nowhere City")"#,
+        r#"formatTime("%Y", as=day, timezone="GMT+18:01")"#,
+        r#"formatTime("%Y", as=day, timezone="+19:00")"#,
+        r#"parseTimestamp("YYYY-MM-DDTHH:mm:ssZ", field=ts)"#,
+        r#"parseTimestamp("iso8601", field=ts)"#,
+        r#"parseTimestamp("yyyy'T", field=ts)"#,
+        r#"parseTimestamp("MMMMMM", field=ts)"#,
+        r#"parseTimestamp("yyyy]", field=ts)"#,
+        r#"x := duration("5 parsecs")"#,
+        r#"duration("1h30m")"#,
+        r#"duration("9223372036854775808ms")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"formatTime("%FT%T%z %%", as=day, timezone="Etc/GMT+5")"#,
+        r#"formatTime("%Y", as=day, timezone="UTC+05:30")"#,
+        r#"formatTime("%Y", as=day, timezone="Europe/New_Region")"#,
+        r#"parseTimestamp("yyyy-MM-dd'T'HH:mm:ss[.SSSSSSSSS]XXXXX", field=ts)"#,
+        r#"parseTimestamp("YYYY-MM-DD", field=ts)"#,
+        r#"parseTimestamp("SECONDS", field=ts)"#,
+        r#"parseTimestamp("yyyy-MM-dd['T'HH:mm", field=ts)"#,
+        r#"duration("0ms")"#,
+        r#"duration("1 month")"#,
+        r#"duration("5 hrs")"#,
+    ] {
+        ready(query);
+    }
+    unsupported(
+        r#"formatTime("%Y", as=day, timezone=?tz)"#,
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+}
+
+#[test]
+fn time_zone_names_are_checked() {
+    for zone in [
+        "EDT",
+        "PDT",
+        "CEST",
+        "AEST",
+        "utc",
+        "gmt",
+        "Mars",
+        "Berlin",
+        "Eastern",
+        "UTC2",
+        "New_York",
+        "europe/berlin",
+        "EUROPE/BERLIN",
+        "America/new_york",
+        "America/",
+        "/Berlin",
+        "Mars/Phobos",
+    ] {
+        for query in [
+            format!(r#"formatTime("%F %T", as=day, timezone="{zone}")"#),
+            format!(r#"timeChart(span=1d, timezone="{zone}")"#),
+        ] {
+            invalid(&query, "CQL_ARGUMENT_VALUE");
+        }
+    }
+    for zone in [
+        "UTC",
+        "GMT",
+        "Z",
+        "GMT0",
+        "GMT+0",
+        "UTC-5",
+        "-0500",
+        "+05:30",
+        "PST",
+        "CST",
+        "HST",
+        "JST",
+        "EST5EDT",
+        "GB-Eire",
+        "NZ-CHAT",
+        "W-SU",
+        "Japan",
+        "US/Eastern",
+        "Etc/GMT+5",
+        "SystemV/EST5",
+        "America/Argentina/Buenos_Aires",
+        "America/Port-au-Prince",
+        "Africa/Dar_es_Salaam",
+        "Europe/New_Region",
+    ] {
+        let result = check(&format!(
+            r#"formatTime("%F %T", as=day, timezone="{zone}") | count()"#
+        ));
+        assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
+        assert!(result.diagnostics.is_empty(), "{zone}: {result:?}");
+    }
+}
+
+#[test]
+fn abbreviations_that_mean_another_time_zone_get_a_note() {
+    for (zone, meaning, name) in [
+        ("EST", "-05:00", "America/New_York"),
+        ("MST", "-07:00", "America/Denver"),
+        ("BST", "Asia/Dhaka", "Europe/London"),
+        ("AST", "America/Anchorage", "America/Halifax"),
+    ] {
+        let result = check(&format!(
+            r#"formatTime("%F %T", as=day, timezone={zone}) | count()"#
+        ));
+        assert_eq!(result.outcome, Outcome::Ready, "{zone}: {result:?}");
+        let [note] = result.diagnostics.as_slice() else {
+            panic!("{zone}: {result:?}");
+        };
+        assert_eq!(note.code, "CQL_TIMEZONE_ABBREVIATION", "{note:?}");
+        assert!(note.message.contains(meaning), "{note:?}");
+        assert!(note.message.contains(name), "{note:?}");
+    }
+}
+
+#[test]
+fn function_specific_literal_values_are_checked() {
+    for query in [
+        r#"array:sort("tags[]", order=ASC)"#,
+        r#"array:sort("tags[]", type=hex)"#,
+        r#"unit:convert(x,to="MB/minute")"#,
+        r#"unit:convert(x,to="MB per minute")"#,
+        r#"hashRewrite(field=user, salt="sample salt")"#,
+        r#"parseInt(bytes, endian=LE)"#,
+        r#"parseUri(field=url, defaultBase="https://example.org")"#,
+        r#"groupBy(ip, limit=max) | reverseDns(ip, server="resolver.example")"#,
+        "communityId(sourceip=src, destinationip=dst, proto=proto, sourceport=port)",
+        "communityId(sourceip=src, destinationip=dst, proto=proto, icmpcode=code)",
+        "transpose(pivot=x, header=y)",
+        "transpose(pivot=x, column=y)",
+        "worldMap()",
+        "worldMap(lat=lat)",
+        "worldMap(lat=lat, lon=lon, ip=ip)",
+        "readFile([])",
+        "top([])",
+        "series([])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        "geohash(lat=lat, lon=lon, precision=0)",
+        "geohash(lat=lat, lon=lon, precision=13)",
+        "worldMap(ip=ip, precision=13)",
+        "subnet(ip, bits=33)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_RANGE");
+    }
+    for query in [
+        r#"array:sort("tags[]", order=asc)"#,
+        r#"array:sort("tags[]", order=descending)"#,
+        r#"unit:convert(x,to="MB/min")"#,
+        r#"unit:convert(x,to="custom_unit")"#,
+        r#"hashRewrite(field=user, salt="sample-salt_2.0")"#,
+        "parseInt(bytes, endian=little)",
+        r#"parseUri(field=url, defaultBase="https://")"#,
+        r#"parseUri(field=url, defaultBase="//")"#,
+        "communityId(sourceip=src, destinationip=dst, proto=proto, sourceport=srcport, destinationport=dstport)",
+        "transpose(header=x, column=y)",
+        "worldMap(lat=lat, lon=lon)",
+        "worldMap(ip=ip)",
+        "geohash(lat=lat, lon=lon, precision=12)",
+        "subnet(ip, bits=0)",
+        "subnet(ip, bits=32)",
+        "top([ip])",
+        "series([user])",
+    ] {
+        ready(query);
+    }
+    unsupported(
+        "parseUri(field=url, defaultBase=?base)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+}
+
+#[test]
+fn replace_reports_references_to_missing_regex_groups() {
+    for query in [
+        r#"replace("(a)", with="$2", field=x)"#,
+        r#"replace("(a)", with="$10", field=x)"#,
+        r#"replace("(a)", replacement="$2", field=x)"#,
+        r#"replace("(a)", with="$", field=x)"#,
+        r#"replace("(?<tag>a)", with="${tag}", field=x)"#,
+        r#"replace("(?:a)(b)", with="$2", field=x)"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"replace("(a)", with="$0", field=x)"#,
+        r#"replace("[(](?<named>a)(?:b)(c)", with="$1/$2", field=x)"#,
+        r#"replace("(a)", with="\\$2", field=x)"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn generation_checks_argument_values_after_lowering() {
+    for (stage, code) in [
+        (
+            json!({
+                "op": "call", "function": "array:contains",
+                "args": [
+                    {"value": {"kind": "literal", "value": "tags"}},
+                    {"name": "value", "value": {"kind": "literal", "value": "x"}}
+                ]
+            }),
+            "CQL_ARGUMENT_TYPE",
+        ),
+        (
+            json!({
+                "op": "correlate",
+                "queries": [
+                    {"name": "A", "plan": {"source": {}}},
+                    {"name": "B", "plan": {"source": {}}},
+                    {"name": "C", "plan": {"source": {}}}
+                ],
+                "links": [{"from": "B", "field": "host", "to": "A", "key": "host"}],
+                "within": "1m"
+            }),
+            "CQL_CORRELATION_UNLINKED",
+        ),
+    ] {
+        let request = serde_json::from_value(json!({
+            "schema_version": 1,
+            "input": {"mode": "plan", "plan": {"source": {}, "steps": [stage]}}
+        }))
+        .unwrap();
+        let result = app::generate(request, None);
+        assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+        assert!(result.query.is_none(), "{result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_epoch_aliases_are_case_insensitive() {
+    for format in [
+        "nanoseconds",
+        "NanoSeconds",
+        "unixtimemilliseconds",
+        "UnixTimeMilliseconds",
+    ] {
+        ready(&format!(r#"parseTimestamp("{format}", field=ts)"#));
+    }
+}
+
+#[test]
+fn conversion_accepts_subsecond_rate_units() {
+    for rate in ["ms", "us", "ns"] {
+        ready(&format!(r#"unit:convert(rate, to="MB/{rate}")"#));
+    }
+}
+
+#[test]
+fn unknown_functions_leave_table_usage_unresolved() {
+    unsupported(
+        r#"defineTable(name="t", query={a=1}, include=[b]) | lookup(t, on=b)"#,
+        "CQL_UNSUPPORTED_FUNCTION",
+    );
+    ready(r#"remoteTable(connection=c, name=t, query="select user from events") | count()"#);
+}
+
+#[test]
+fn table_names_cannot_contain_periods() {
+    for table in ["x.csv", "x.y", ".x"] {
+        invalid(
+            &format!(
+                r#"defineTable(name="{table}", query={{a=1}}, include=[b]) | readFile("{table}")"#
+            ),
+            "CQL_ARGUMENT_VALUE",
+        );
+    }
+    ready(r#"defineTable(name="x-y", query={a=1}, include=[b]) | readFile("x-y")"#);
+}
+
+#[test]
+fn collect_and_rename_reject_empty_lists() {
+    for query in [
+        "collect([])",
+        "collect(fields=[], limit=2)",
+        "rename([])",
+        "rename(field=[])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    ready("collect([a], limit=2)");
+    ready("rename([[a,b]])");
+}
+
+#[test]
+fn format_rejects_widths_above_the_field_width_limit() {
+    ready(r#"format("%1048576s", field=a)"#);
+    for query in [
+        r#"format("%1048577s", field=a)"#,
+        r#"format("%1$01048577s", field=a)"#,
+        r#"format("%2147483648s", field=a)"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
     }
 }

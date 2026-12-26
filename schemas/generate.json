@@ -1382,7 +1382,7 @@
                 "limit": {
                   "type": "integer",
                   "format": "uint32",
-                  "default": 200,
+                  "default": 200000,
                   "minimum": 0
                 },
                 "max_matches": {
@@ -1683,7 +1683,6 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
               "minimum": 0
             },
             "op": {
@@ -1810,7 +1809,7 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
+              "default": 200000,
               "minimum": 0
             },
             "max_matches": {

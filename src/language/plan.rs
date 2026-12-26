@@ -53,15 +53,40 @@ pub fn checked_field(s: &str) -> Result<()> {
         Ok(())
     }
 }
-fn scalar(v: &Scalar) -> Value {
-    match v {
-        Scalar::Text(s) => text(s),
-        Scalar::Number(n) => Value::Number(n.to_string()),
-        Scalar::Boolean(b) => Value::Bool(*b),
+fn number_text(
+    number: &serde_json::Number,
+    field: Option<&str>,
+    accepts_text: bool,
+) -> Result<String> {
+    if number.is_f64()
+        && number
+            .as_f64()
+            .is_some_and(|n| n <= i64::MIN as f64 || n >= u64::MAX as f64)
+    {
+        let subject =
+            field.map_or_else(|| "This number".into(), |f| format!("The number for {f:?}"));
+        let advice = if accepts_text {
+            "Send it as text in quotes."
+        } else {
+            "Use a number from -9223372036854775808 through 18446744073709551615."
+        };
+        return Err(Diagnostic::unsupported(
+            "CQL_NUMBER_PRECISION",
+            format!("{subject} is outside the range generation can preserve. {advice}"),
+        ));
     }
+    Ok(number.to_string())
 }
 
-fn regex_literal(s: &str) -> String {
+fn scalar(v: &Scalar) -> Result<Value> {
+    Ok(match v {
+        Scalar::Text(s) => text(s),
+        Scalar::Number(n) => Value::Number(number_text(n, None, false)?),
+        Scalar::Boolean(b) => Value::Bool(*b),
+    })
+}
+
+pub(super) fn regex_literal(s: &str) -> String {
     let mut out = String::from("\\A");
     for c in s.chars() {
         match c {
@@ -70,17 +95,14 @@ fn regex_literal(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
+            _ => ast::push_text(&mut out, c),
         }
     }
     out.push_str("\\z");
     out
 }
 
-fn equality(f: &str, v: &Scalar) -> Result<Filter> {
+pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
     checked_field(f)?;
     match v {
         Scalar::Text(s) => {
@@ -106,7 +128,7 @@ fn equality(f: &str, v: &Scalar) -> Result<Filter> {
         Scalar::Number(n) => Ok(Filter::Compare {
             field: f.into(),
             op: "=".into(),
-            value: Pattern::Text(n.to_string()),
+            value: Pattern::Text(number_text(n, Some(f), true)?),
         }),
         Scalar::Boolean(b) => Ok(Filter::Compare {
             field: f.into(),
@@ -263,7 +285,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
             Ok(Filter::Compare {
                 field: field.clone(),
                 op: comparison(*operator, false).into(),
-                value: Pattern::Text(value.to_string()),
+                value: Pattern::Text(number_text(value, Some(field), false)?),
             })
         }
         Predicate::Fields {
@@ -285,6 +307,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
                     left: Box::new(word(left)),
                     op: comparison(*operator, true).into(),
                     right: Box::new(word(right)),
+                    range: None,
                 })],
             )))
         }
@@ -323,16 +346,38 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             left: Box::new(expression(left, depth + 1)?),
             op: comparison(*operator, true).into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
-        Expression::Unary { operator, value } => Ok(Value::Unary {
-            op: match operator {
+        Expression::Unary { operator, value } => {
+            let operand = expression(value, depth + 1)?;
+            let op = match operator {
                 Unary::Negative => "-",
-                Unary::Positive => "+",
+                Unary::Positive => {
+                    if matches!(operand, Value::Number(_)) {
+                        return Ok(operand);
+                    }
+                    if !matches!(operand, Value::String(_))
+                        && super::validate::numeric_expression(&operand)
+                    {
+                        return Ok(Value::Binary {
+                            left: Box::new(operand),
+                            op: "+".into(),
+                            right: Box::new(Value::Number("0".into())),
+                            range: None,
+                        });
+                    }
+                    return Err(Diagnostic::unsupported(
+                        "CQL_UNSUPPORTED_UNARY_POSITIVE",
+                        "Supply a numeric literal, a field or an expression that supports addition.",
+                    ));
+                }
                 Unary::Not => "!",
-            }
-            .into(),
-            value: Box::new(expression(value, depth + 1)?),
-        }),
+            };
+            Ok(Value::Unary {
+                op: op.into(),
+                value: Box::new(operand),
+            })
+        }
         Expression::Field { name } => {
             checked_field(name)?;
             if !ast::bare_field(name) {
@@ -347,7 +392,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             if let Scalar::Text(s) = value {
                 checked_text(s)?;
             }
-            Ok(scalar(value))
+            scalar(value)
         }
         Expression::Array { items } => Ok(Value::Array(
             items
@@ -373,6 +418,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             }
             .into(),
             right: Box::new(expression(right, depth + 1)?),
+            range: None,
         }),
         Expression::NamedQuery {
             name,
@@ -469,7 +515,7 @@ fn count(field: &Option<String>, distinct: bool, alias: &str) -> Call {
     }
     Call::new("count", args)
 }
-fn match_pattern(pattern: &MatchPattern) -> Result<Pattern> {
+fn match_pattern(pattern: &MatchPattern, field: &str) -> Result<Pattern> {
     Ok(match pattern {
         MatchPattern::Any => Pattern::Any,
         MatchPattern::Literal {
@@ -484,7 +530,7 @@ fn match_pattern(pattern: &MatchPattern) -> Result<Pattern> {
         MatchPattern::Literal { value } => {
             let text = match value {
                 Scalar::Text(s) => s.clone(),
-                Scalar::Number(n) => n.to_string(),
+                Scalar::Number(n) => number_text(n, Some(field), true)?,
                 Scalar::Boolean(b) => b.to_string(),
             };
             checked_text(&text)?;
@@ -496,19 +542,14 @@ fn match_pattern(pattern: &MatchPattern) -> Result<Pattern> {
         }
         MatchPattern::Regex { pattern, flags } => {
             checked_text(pattern)?;
-            if pattern.contains(['\r', '\n']) {
-                return Err(Diagnostic::unsupported(
-                    "CQL_UNSUPPORTED_MULTILINE_REGEX_LITERAL",
-                    "Regex literals cannot contain raw line breaks; use escaped characters.",
-                ));
-            }
-            if flags.chars().any(|ch| !"gmidF".contains(ch)) {
+            if flags.contains('g') || !super::parser::valid_literal_regex_flags(flags) {
                 return Err(Diagnostic::error(
                     "CQL_REGEX_FLAGS",
-                    "Regex literal flags must be g, m, i, d or F.",
+                    "Use m, i, d or F for regex flags in a match arm.",
                 ));
             }
-            if let Err((unknown, message)) = super::validate::regex_syntax(pattern) {
+            let pattern = ast::escape_regex_delimiter(pattern);
+            if let Err((unknown, message)) = super::validate::regex_syntax(&pattern) {
                 return Err(if unknown {
                     Diagnostic::unsupported("CQL_UNSUPPORTED_REGEX", message)
                 } else {
@@ -516,7 +557,7 @@ fn match_pattern(pattern: &MatchPattern) -> Result<Pattern> {
                 });
             }
             Pattern::Regex {
-                pattern: ast::escape_regex_delimiter(pattern),
+                pattern,
                 flags: flags.clone(),
             }
         }
@@ -653,7 +694,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                             .iter()
                             .map(|arm| {
                                 Ok((
-                                    match_pattern(&arm.pattern)?,
+                                    match_pattern(&arm.pattern, field)?,
                                     lower_at(&arm.plan, depth + 1)?,
                                 ))
                             })
@@ -754,7 +795,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                     type_,
                     limit,
                 } => {
-                    if fields.is_empty() || *limit == 0 {
+                    if fields.is_empty() || *limit == Some(0) {
                         return Err(Diagnostic::error(
                             "CQL_SORT",
                             "Sort requires fields and a positive limit.",
@@ -764,14 +805,14 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                         checked_field(f)?;
                     }
                     let mut limit = *limit;
-                    if row_limit_in_range("sort", limit) {
+                    if limit.is_none_or(|limit| row_limit_in_range("sort", limit)) {
                         // Taking the first rows commutes with stages that keep every row.
                         for (later, stage) in plan.steps.iter().enumerate().skip(i + 1) {
                             match stage {
                                 Stage::Head { limit: head }
                                     if row_limit_in_range("head", *head) =>
                                 {
-                                    limit = limit.min(*head);
+                                    limit = Some(limit.map_or(*head, |limit| limit.min(*head)));
                                     folded_heads.insert(later);
                                 }
                                 Stage::Select { .. } => {}
@@ -797,7 +838,10 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                                     "number"
                                 }),
                             ),
-                            named("limit", Value::Number(limit.to_string())),
+                            named(
+                                "limit",
+                                limit.map_or_else(|| word("max"), |n| Value::Number(n.to_string())),
+                            ),
                         ],
                     ));
                 }
@@ -942,7 +986,8 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                         }
                     }
                     args.push(named("sequence", Value::Bool(*sequence)));
-                    args.push(named("within", word(within)));
+                    let within: String = within.split_whitespace().collect();
+                    args.push(named("within", word(&within)));
                     q.steps.push(call("correlate", args));
                 }
             }
@@ -1098,7 +1143,7 @@ pub fn recipe(r: &Recipe) -> Plan {
                     fields: vec![count_alias()],
                     order: Order::Desc,
                     type_: SortType::Number,
-                    limit: *limit,
+                    limit: Some(*limit),
                 },
             ],
         ),
