@@ -86,6 +86,21 @@ fn replace_snapshot(
     rename()
 }
 
+/// Activates a fully written candidate, retrying transient Windows sharing failures.
+pub fn replace_file(candidate: &Path, destination: &Path) -> std::io::Result<()> {
+    replace_snapshot(
+        cfg!(windows),
+        || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The writer replaces its destination with the complete candidate file."
+            )]
+            fs::rename(candidate, destination)
+        },
+        std::thread::sleep,
+    )
+}
+
 /// An access failure that names the location, so that a sandbox or device policy
 /// blocking it can be adjusted.
 pub fn access_error(code: &str, problem: &str, path: &Path, error: &std::io::Error) -> Diagnostic {
@@ -603,18 +618,8 @@ impl Writer {
             drop(file);
             stage("before-rename")?;
             snapshot_fault(&self.path, "before-rename")?;
-            replace_snapshot(
-                cfg!(windows),
-                || {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
-                    )]
-                    fs::rename(&temp, &self.path)
-                },
-                std::thread::sleep,
-            )
-            .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
+            replace_file(&temp, &self.path)
+                .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
             sync_parent(&self.parent)

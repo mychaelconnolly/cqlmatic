@@ -26,6 +26,8 @@ Run `cqlmatic env inventory`. The first two checks show saved [MCP search and AP
 
 Choose a number, `?` for help, `b` to go back in a menu, or `q` to quit. The command exits after one action. Run it again to continue from saved progress.
 
+Press Ctrl+C to leave a question. For scouting, correct an invalid cloud, CID, view, window or time limit at the same question. File prompts accept a path in quotes, including Windows **Copy as path**. If the path does not point to a file, correct the path and keep going.
+
 - **1** shows the next step: **Prepare first search**, **Import search results**, **Choose sources**, **Add a source** or **View progress**.
 - **2 Change mode** offers **1 Quick** or **2 Full**.
   - **1 Sources only** — See which sources have data.

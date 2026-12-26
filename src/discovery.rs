@@ -498,13 +498,9 @@ pub(crate) fn stamp(t: time::OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp formats")
 }
-pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
-    if r.schema_version != 1 {
-        return Err(fail("Unsupported discovery request version."));
-    }
-    environment::validate_identity(&r.environment)?;
-    let start = environment::exact_time_key(&r.start)?;
-    let end = environment::exact_time_key(&r.end)?;
+pub fn validate_window(start: &str, end: &str) -> Result<(), Diagnostic> {
+    let start = environment::exact_time_key(start)?;
+    let end = environment::exact_time_key(end)?;
     let limit = (
         start.0 + time::Duration::days(7).whole_seconds(),
         start.1,
@@ -515,6 +511,15 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
             "Use increasing absolute UTC windows of at most seven days.",
         ));
     }
+    Ok(())
+}
+
+pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
+    if r.schema_version != 1 {
+        return Err(fail("Unsupported discovery request version."));
+    }
+    environment::validate_identity(&r.environment)?;
+    validate_window(&r.start, &r.end)?;
     if r.max_queries == 0
         || r.max_queries > MAX_QUERIES
         || r.max_seconds == 0

@@ -25,7 +25,7 @@ If the user shares the GitHub, website or npm link and says “install this,” 
 
 Show ✅ on each completed connection for this client, cloud and inventory. Keep it visible as status and skip its setup prompt. Once MCP is ready, offer **Map my environment** with [Quick or Full](#saved-host-tool-discovery-report). Skip API prompts during Quick. Either connection can come first. Ask before changing accounts, installing hooks or making live requests.
 
-The checks use saved evidence. MCP needs a host report with the search tool available. The API needs a successful parser read. Saving a key or importing files alone earns no API check. If the latest read failed or was incomplete, the check clears. The command never opens a key file, signs in or tests a connection. For separate files, use `status --connections --setup-state SETUP_FILE --state INVENTORY_FILE`.
+The checks use saved evidence. MCP needs a host report with the search tool available. The API needs a successful parser read. Saving a key or importing files alone earns no API check. If the latest read failed or was incomplete, the check clears. The command never opens a key file, signs in or tests a connection. When setup uses `--state FILE`, the handoff includes that file in `status --connections --setup-state FILE`. The status command reports a missing file when you give it an explicit setup path. Add `--state INVENTORY_FILE` if your inventory is also separate. On Windows, use PowerShell if the path in the handoff command contains a dollar sign or backtick.
 
 `setup --json` only reads saved MCP setup. Exit code `1` means setup is incomplete. You can still work offline.
 
@@ -105,9 +105,11 @@ Select a named host with `cimd` for Claude Code or `manual` for a host requiring
 | [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) | The detected Codex CLI adds the server to its shared `config.toml` (or `CODEX_HOME`), used by desktop, CLI and IDE in the same environment. Setup binds a fresh add to its reviewed registration because `codex mcp list` hides some OAuth fields. Confirm the selected client ID and callback behavior in Codex before sign-in. |
 | [VS Code Local harness](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) | The detected `code --add-mcp` command targets the default user profile's `mcp.json` with top-level `servers` and `oauth.clientId`. Portable/custom profiles and remote extension hosts need host review. Select the **Local** harness and check its effective entry. |
 | [Claude Code](https://code.claude.com/docs/en/mcp) | The detected `claude mcp add --scope user --transport http` command writes the selected endpoint to `~/.claude.json`, or `CLAUDE_CONFIG_DIR/.claude.json`, without a client ID. Claude discovers its allowlisted CIMD identity. Local scope outranks project, then user; managed servers can outrank all three, and per-session `--mcp-config`/strict flags can change the result. Setup refuses known local/project and on-disk managed shadows, but server-managed policy can still change the session. Check `/mcp` before sign-in. Claude Code v2.1.229 used a `127.0.0.1` callback; v2.1.231 restored `localhost`. Inspect the installed version and actual callback if registration or consent fails. |
-| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | When the user file is absent, setup atomically creates a private HTTP entry with `oauthClientId` and only `falcon_search_ngsiem` enabled at `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json`. If the file exists, setup refuses to replace it: add that entry through Copilot's configuration flow, then preview again to verify it. `copilot mcp add` has no client-ID flag. Copilot precedence is session override, plugin, workspace/repository, then user file. Inspect the effective entry in the actual session before connecting. `copilot` on Windows and other supported systems and [`gh copilot`](https://cli.github.com/manual/gh_copilot) launch the **same CLI**; `gh copilot` may download it if absent. |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | When the user file is absent, setup atomically creates a private HTTP entry with `oauthClientId` at `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json`, with these three tools enabled (`falcon_search_ngsiem`, `search_tools`, `execute_tool`). `execute_tool` can run any tool that your Falcon role permits. Prefer a read-only role. If the file exists, setup does not change it and shows the entry to add. Add it through Copilot's configuration flow, then preview again. Setup checks the type, address, client ID and headers, and that the `tools` list, if there is one, allows search. A wider list such as `["*"]` is accepted. `copilot mcp add` has no client-ID flag. Copilot precedence is session override, plugin, workspace/repository, then user file. Inspect the effective entry in the actual session before connecting. `copilot` on Windows and other supported systems and [`gh copilot`](https://cli.github.com/manual/gh_copilot) launch the **same CLI**. `gh copilot` may download it if absent. |
 | [GitHub Copilot app](https://docs.github.com/en/copilot/how-tos/github-copilot-app/customize-github-copilot-app) | Uses the same Copilot user file when the app runs in that environment; repository and CLI servers are also available. Select the configured server in Customize > MCP and check its effective `oauthClientId` before connecting. A separate app/session source may override the file. |
 | [VS Code Copilot harness](https://code.visualstudio.com/docs/agent-customization/mcp-servers) | Uses the same Copilot Global file when VS Code runs in that environment. Select the **Copilot** harness and check the effective entry. Portable workspace `.mcp.json` uses top-level `mcpServers` and can take precedence. This differs from the VS Code **Local** adapter above. |
+
+Setup uses the default configuration location if `CLAUDE_CONFIG_DIR` or `COPILOT_HOME` is empty.
 
 For another capable agent choose `external` with `registration: {"mode":"host-managed"}` and a short `host_id`. CQLmatic tracks the host and binds its report, but cannot safely write an unknown configuration format. The execution host must run CQLmatic, access protected local files, connect to the authorized MCP endpoint, and save exact MCP results. Remote sessions qualify only when those capabilities exist there. Confirm supported host-managed authentication before importing a report. External reports may omit `effective_oauth_client_id` and `effective_config_source`; include those operator-supplied fields only when known. The next actions include the selected host ID for exact report binding. Keep configuration, tokens and reports private.
 
@@ -143,7 +145,7 @@ Sign in through the client if needed. Save the host report with the same `CLIENT
 }
 ```
 
-Import the report through setup. The binding uses the selected client, server name and endpoint. The host report may omit `effective_oauth_client_id` and `effective_config_source`.
+Import the report through setup. The binding uses the selected client, server name and endpoint. If the client shows `execute_tool` and not `falcon_search_ngsiem`, see [how to check for search](#check-for-search-behind-execute_tool). The host report may omit `effective_oauth_client_id` and `effective_config_source`.
 
 The `select` notice lists matching entries from files it can read. It identifies skipped files and names that need inspection because they are disabled, invalid or could be overridden. Check the effective server in the client when the notice gives a reason to inspect it.
 
@@ -166,7 +168,9 @@ Setup distinguishes:
 - **Authenticated:** a bound saved report states that the chosen host authenticated. Native Claude/Copilot registrations require the selected session’s effective OAuth client ID and configuration source. Both fields are optional for host-managed reports. User confirmation alone leaves verification pending.
 - **Tool discovery verified:** a bound authenticated report includes exact available `falcon_search_ngsiem`. This is caller-supplied evidence with a recorded hash, not an independent transport, OAuth, permission or telemetry check.
 
-After consent, ask the chosen host to refresh its MCP tools and save its tool-discovery report in the shape of the `host_tool_discovery` property of `cqlmatic --schema setup`; the examples below are synthetic instances. Import that report through setup. A configured server may still need authentication or a client restart. A host-managed report, for `external` or a named client, is accepted without local configuration inspection. For native registration, setup checks that the selected entry remains present; Claude and Copilot checks fingerprint that entry rather than unrelated settings in the same file.
+After consent, ask the chosen host to refresh its MCP tools and save its tool-discovery report in the shape of the `host_tool_discovery` property of `cqlmatic --schema setup`; the examples below are synthetic instances. Import that report through setup. A configured server may still need authentication or a client restart. A host-managed report, for `external` or a named client, is accepted without local configuration inspection. For native registration, setup checks that the selected server is still in the client's settings, with the selected address and OAuth client ID. Other settings in the same file can change, and so can the client's version.
+
+If the client executable moved, run the `detect` setup action or choose **1** in the terminal wizard before importing the report again.
 
 Native commands may open a browser. Some Codex versions start OAuth during server registration; review that side effect in the preview. Applying a plan containing an interactive command requires a terminal and non-JSON mode. Applying that plan with `--json`, or without a terminal, returns the global `SETUP_INTERACTIVE_REQUIRED` error and exit 2 before running the command; it does not produce a successful pending setup result. Noninteractive commands can be applied through JSON requests when the adapter emits them.
 
@@ -199,7 +203,7 @@ Registration input is one of:
 
 `server_name` and external `host_id` are 1–64 character ASCII identifiers using letters, digits, underscores or hyphens, starting with a letter or digit. With Claude Code and `host-managed` registration, `server_name` can also start with an underscore. `external`, the Copilot surfaces and any `host-managed` selection move to `selected` without executable detection, and `detect` does not move a `host-managed` selection to `installation-required`. Otherwise Codex, VS Code Local and Claude Code can enter `installation-required` when their executable is missing. Service mode remains `advanced-pending`. Missing capabilities and unsafe reuse require guided action; they never trigger a setup-managed DCR fallback.
 
-A normal native path is `new` → `selected` → `review-required` → `command-pending` → `authentication-required`, followed by importing a matching report into `authenticated` or `tool-discovery-verified`. Missing installation, service mode, cancellation, and incomplete native work have separate phases. `authenticated` is reached by a matching saved authenticated report lacking the required available search tool; user confirmation alone does not reach it. Setup returns exit 0 only in `tool-discovery-verified`, exit 1 for other ordinary phases, and exit 2 for global input/I/O/action errors. A successful detect, selection, or preview therefore normally exits 1.
+A normal native path is `new` → `selected` → `review-required` → `command-pending` → `authentication-required`, followed by importing a matching report into `authenticated` or `tool-discovery-verified`. Missing installation, service mode, cancellation, and incomplete native work have separate phases. `authenticated` is reached by a matching saved authenticated report that does not show an available search tool. `search_tool_available` is then `false`, or absent when the report does not tell; user confirmation alone does not reach it. Setup returns exit 0 only in `tool-discovery-verified`, exit 1 for other ordinary phases, and exit 2 for global input/I/O/action errors. A successful detect, selection, or preview therefore normally exits 1.
 
 The `host-managed` path, for `external` or a named client, is `new` → `selected` → `authenticated` or `tool-discovery-verified` after importing a report. If the host cannot complete supported registration and sign-in, it stays `selected`. A valid report without the search tool remains `authenticated` with exit 1; a malformed or mismatched report is rejected without changing saved state. Existing v1 Codex/VS Code native state remains readable; older binaries may reject new selections, so use a separate `--state` path per host workflow.
 
@@ -207,11 +211,13 @@ The `host-managed` path, for `external` or a named client, is `new` → `selecte
 
 Review the preview's executable/argv when present, Copilot config write hash when present, `interactive` flags, config target and original fingerprint, protected backup path, changes, state revision, and `confirmation_sha256`. The Copilot write hash covers the exact new file bytes, including its trailing newline. The confirmation hash binds the plan, selection, and observed executable capabilities where applicable. Apply reconstructs commands or Copilot file bytes from trusted selection data; editing stored plan fields is not an action interface. A changed executable, capability, revision, or config baseline requires a new preview. Name collisions are refused and unrelated configuration is preserved.
 
+After selecting a client that needs an executable, run `detect` to look for it before installing anything. Once setup finds it, preview the configuration. The preview gives the next action and the confirmation hash to apply, or explains that there is no action to apply. A preview that finds the selected server still matches keeps its verification. If the client lost or replaced the server, setup returns to review. After restoring the server or running another native sign-in, import a fresh report. A preview saved by an earlier release may still show `review-required` when there is nothing to apply. Preview again to return to the saved result.
+
 Executable fingerprints stream SHA-256 through a fixed buffer with a 1 GiB byte cap checked before and during reading. Setup requires a regular file with stable metadata and file identity across capability detection and hashing. Preview and apply recheck only the selected executable; a failure identifies that host and blocks its native action.
 
 Configure backs up an existing configuration before a native change. Before a command or file write, setup durably records `command-pending`. A failure, timeout, interruption, or failed postcondition can leave partial changes. Inspect the host and protected backup, then submit `acknowledge-pending` with that pending plan's hash. Preview the inspected current baseline before another apply. Setup does not retry, force an overwrite, restore a backup, or claim rollback. Cancellation does not clear this inspection requirement.
 
-A successful native command or Copilot file write is followed by a configuration postcondition check. It establishes local configured state only; even an authentication command's exit status does not attest authentication. An already matching server can skip an add/write, subject to Codex's registration-provenance check. Its receipt binds a reviewed addition to unchanged local configuration; it does not inspect hidden OAuth identity.
+A successful native command or Copilot file write is followed by a configuration postcondition check. It establishes local configured state only; even an authentication command's exit status does not attest authentication. An already matching server can skip an add/write, subject to Codex's registration-provenance check. Its receipt binds a reviewed addition to the selection and to that configuration file. A client ID that Codex saved for the server must still be the selected one. The receipt does not inspect hidden OAuth identity.
 
 ## Recover a partially completed Codex CIMD setup
 
@@ -226,6 +232,19 @@ Successful recovery records completed native CIMD login provenance, rather than 
 ## Saved host tool-discovery report
 
 After host sign-in/consent, ask the selected agent to discover available tools and save a report matching the [Codex/VS Code](../examples/setup/tool-discovery.json), [Claude](../examples/setup/tool-discovery-claude.json), [Copilot](../examples/setup/tool-discovery-copilot.json), or [external](../examples/setup/tool-discovery-host.json) synthetic shape. Its schema is the `host_tool_discovery` property of `cqlmatic --schema setup`. It contains `schema_version`, `client`, `server_name`, canonical `endpoint`, `authenticated`, and `tools` with exact `name` and `available` values. New Claude/Copilot reports for native registration also require `effective_oauth_client_id` matching the selected identity and a nonempty `effective_config_source` observed in the selected host session; `host-managed` reports may omit both. Codex/VS Code legacy reports may omit those fields, but a supplied effective client ID must not contradict the selection. `external` requires the selected `host_id`; named hosts omit it. The report must match the selected client/host ID/server/cloud endpoint and contain no duplicate tool names. Exact available `falcon_search_ngsiem` reaches `tool-discovery-verified`.
+
+### Check for search behind `execute_tool`
+
+A hosted server can list `search_tools` and `execute_tool` and not `falcon_search_ngsiem`. A report with only those names does not tell whether you can search. Setup then says that search was not checked.
+
+1. Ask the agent to call the server's `search_tools` for `falcon_search_ngsiem`. This lists tools and runs no query.
+2. When the listing returns `falcon_search_ngsiem`, add `{"name": "falcon_search_ngsiem", "available": true}` to the report.
+3. When it does not, add the same entry with `"available": false`. Then check your Falcon roles, the enabled tools and consent.
+4. Import the report again.
+
+Write tool names without the prefix that the client adds, such as `mcp__SERVER__`.
+
+`execute_tool` can run every tool that your Falcon role permits. Prefer a read-only role.
 
 Import records the saved bytes' SHA-256 and `saved-host-tool-discovery` authentication evidence. A valid authenticated report without the exact available tool reaches `authenticated` and exits 1. For a `host-managed` selection, import also marks `configured: true` with no local configuration fingerprint; this means only that the report asserts a connected server. All reports, including their effective-identity fields, are caller-supplied evidence rather than independent proof of transport, OAuth, permission, telemetry or completeness. Keep actual reports private; never import bundled synthetic reports as real evidence. Use the handoff to continue into [inventory](INVENTORY.md).
 
@@ -260,15 +279,17 @@ cqlmatic skill install --client CLIENT
 
 | `--client` | Skill directory |
 | --- | --- |
-| `claude-code` | `$CLAUDE_CONFIG_DIR/skills` when that variable is set, otherwise `~/.claude/skills` |
+| `claude-code` | `$CLAUDE_CONFIG_DIR/skills` when that variable has a value, otherwise `~/.claude/skills` |
 | `codex`, `vs-code` | `~/.agents/skills` |
-| `copilot-cli`, `copilot-app`, `copilot-vscode` | `$COPILOT_HOME/skills` when that variable is set, otherwise `~/.agents/skills` |
+| `copilot-cli`, `copilot-app`, `copilot-vscode` | `$COPILOT_HOME/skills` when that variable has a value, otherwise `~/.agents/skills` |
 
-For another host, pass its user-level skill directory with `cqlmatic skill install --dir DIR`. A verified setup names the command for the selected client in its next actions.
+For another host, pass its user-level skill directory with `cqlmatic skill install --dir DIR`. To update, you can also pass the `cqlmatic-companion` folder printed by the previous install. A verified setup names the command for the selected client in its next actions.
 
 The command writes `cqlmatic-companion/SKILL.md` and eight guides in `cqlmatic-companion/references/`, including setup and inventory. If local guidance is incomplete, the skill directs the agent to [public documentation](https://docs.cqlmatic.dev/) when available. Check online guidance against the installed version and keep private details out of documentation requests. Links to other documentation point at this release in the public repository. After an upgrade, run the command again: it replaces those files with the current release's copies and leaves other files in the folder alone. It refuses to write over a link or anything that is not a regular file.
 
 Installing the skill makes no network call, changes no client configuration and grants no search authorization. Start a new agent session, or use the client's skill reload command, so the client reads it.
+
+On Windows, installation retries briefly when a file is in use. If an update still stops, close the program holding the file or restore write access, then run the same command again. The message tells you which file failed and whether any files already changed.
 
 ## Check each search before it runs
 
@@ -416,7 +437,7 @@ Use the same `--state FILE` as your inventory when you use a custom location. Ru
 - **Use once** — Enter the key for one approved parser read in this terminal, after confirming the target and limits. Only the parser results and run details are saved.
 - **Later** — Leave parser setup pending.
 
-Enter the client ID, client secret and API base URL only at the hidden terminal prompts. You can type `us1`, `us2` or `eu1` for the URL. If your client requires a member CID, skip these prompts. Choose **Parser setup → Use an existing key file** with the matching `member_cid` instead. Ctrl+C cancels. Never put the ID or secret in chat, a command or a request.
+Enter the client ID, client secret and API base URL only at the hidden terminal prompts. You can type `us1`, `us2` or `eu1` for the URL. If your client requires a member CID, skip these prompts. Choose **Parser setup → Use an existing key file** with the matching `member_cid` instead. Press Ctrl+C at the menu or any question to cancel. Never put the ID or secret in chat, a command or a request.
 
 Use the same inventory path each time. The key is tied to the selected account when saved, or on its first approved read if you saved it before choosing an account. Check that the client belongs to that account. A matching cloud alone cannot verify ownership. Saving creates no credential file and changes no persistent environment variables. Existing key files stay in place. If the OS vault is unavailable or locked, setup reports the problem with no silent fallback. Choose **Use once**, unlock the vault or return later.
 

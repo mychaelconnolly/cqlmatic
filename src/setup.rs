@@ -11,6 +11,8 @@ pub const MAX_STATE_BYTES: u64 = 256 * 1024;
 pub const MAX_DISCOVERY_BYTES: u64 = 1024 * 1024;
 pub const MAX_COMMAND_BYTES: usize = 256 * 1024;
 pub const SEARCH_TOOL: &str = "falcon_search_ngsiem";
+/// A server offers search directly, or lists it with `search_tools` and runs it with `execute_tool`.
+pub const SEARCH_TOOLS: [&str; 3] = [SEARCH_TOOL, "search_tools", "execute_tool"];
 pub const SOURCE_REVIEWED: &str = "2026-11-06";
 const HOST_SOURCES_REVIEWED: &str = "2026-11-08";
 const VSCODE_CIMD_MINIMUM: (u32, u32, u32) = (1, 106, 0);
@@ -213,6 +215,10 @@ pub struct SetupPlan {
     pub confirmation_sha256: String,
 }
 impl SetupPlan {
+    /// A plan without a command or a file to write only describes the current state.
+    pub fn runs_something(&self) -> bool {
+        !self.commands.is_empty() || self.config_write_sha256.is_some()
+    }
     pub fn digest(&self) -> Result<String, Diagnostic> {
         let mut payload = self.clone();
         payload.confirmation_sha256.clear();
@@ -293,7 +299,7 @@ pub struct SetupState {
     pub authentication_evidence: AuthenticationEvidence,
     pub configured_sha256: Option<String>,
     pub discovery_sha256: Option<String>,
-    /// Whether the saved host report listed the available search tool.
+    /// Whether the saved host report listed the available search tool. Absent when it does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_tool_available: Option<bool>,
     pub last_notice: Option<String>,
@@ -398,41 +404,17 @@ impl SetupState {
                 "A prior native command may have changed configuration. Review it before changing selection.",
             ));
         }
-        let fresh_phase = if matches!(selection.registration, RegistrationMode::ApiClient { .. }) {
-            SetupPhase::AdvancedPending
-        } else if selection.host_managed()
-            || !selection.client.needs_executable()
-            || self.clients.iter().any(|c| c.client == selection.client)
-        {
-            SetupPhase::Selected
-        } else {
-            SetupPhase::InstallationRequired
-        };
         // Replaying a selection keeps evidence, including when it resumes interrupted setup.
         if self.selection.as_ref() == Some(&selection)
             && (self.configured || self.authentication_evidence != AuthenticationEvidence::None)
         {
             if matches!(
                 self.phase,
-                SetupPhase::Cancelled | SetupPhase::InstallationRequired
+                SetupPhase::Cancelled
+                    | SetupPhase::InstallationRequired
+                    | SetupPhase::ReviewRequired
             ) {
-                self.phase = if fresh_phase == SetupPhase::InstallationRequired {
-                    fresh_phase
-                } else {
-                    match self.authentication_evidence {
-                        AuthenticationEvidence::SavedHostToolDiscovery
-                            if self.search_tool_available == Some(true) =>
-                        {
-                            SetupPhase::ToolDiscoveryVerified
-                        }
-                        AuthenticationEvidence::SavedHostToolDiscovery => SetupPhase::Authenticated,
-                        AuthenticationEvidence::UserConfirmed => SetupPhase::AuthenticationRequired,
-                        AuthenticationEvidence::None if self.configured => {
-                            SetupPhase::AuthenticationRequired
-                        }
-                        AuthenticationEvidence::None => fresh_phase,
-                    }
-                };
+                self.resume();
                 self.last_notice = None;
             }
             return Ok(());
@@ -443,27 +425,66 @@ impl SetupState {
         self.recovery_origin = None;
         self.configured = false;
         self.configured_sha256 = None;
-        self.discovery_sha256 = None;
-        self.search_tool_available = None;
-        self.authentication_evidence = AuthenticationEvidence::None;
+        self.clear_authentication_evidence();
         self.last_notice = None;
-        self.phase = fresh_phase;
+        self.resume();
         Ok(())
+    }
+    /// Returns to the phase that the selection and its saved evidence stand for.
+    pub fn resume(&mut self) {
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        self.phase = if matches!(selection.registration, RegistrationMode::ApiClient { .. }) {
+            SetupPhase::AdvancedPending
+        } else if !selection.host_managed()
+            && selection.client.needs_executable()
+            && !self.clients.iter().any(|c| c.client == selection.client)
+        {
+            SetupPhase::InstallationRequired
+        } else {
+            match self.authentication_evidence {
+                AuthenticationEvidence::SavedHostToolDiscovery
+                    if self.search_tool_available == Some(true) =>
+                {
+                    SetupPhase::ToolDiscoveryVerified
+                }
+                AuthenticationEvidence::SavedHostToolDiscovery => SetupPhase::Authenticated,
+                AuthenticationEvidence::UserConfirmed => SetupPhase::AuthenticationRequired,
+                AuthenticationEvidence::None if self.configured => {
+                    SetupPhase::AuthenticationRequired
+                }
+                AuthenticationEvidence::None => SetupPhase::Selected,
+            }
+        };
     }
     pub fn invalidate_plan(&mut self) {
         self.revision += 1;
         self.plan = None;
     }
-    pub fn record_tool_availability_before_suspending(&mut self) {
-        match self.phase {
-            SetupPhase::ToolDiscoveryVerified => self.search_tool_available = Some(true),
-            SetupPhase::Authenticated => self.search_tool_available = Some(false),
-            _ => {}
-        }
+    pub fn plan_needs_apply(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|plan| !self.configured || plan.runs_something())
+    }
+    pub fn preview_can_resume(&self) -> bool {
+        self.phase == SetupPhase::ReviewRequired
+            && self.configured
+            && self.plan.is_some()
+            && !self.plan_needs_apply()
+    }
+    pub fn clear_authentication_evidence(&mut self) {
+        self.authentication_evidence = AuthenticationEvidence::None;
+        self.discovery_sha256 = None;
+        self.search_tool_available = None;
     }
     pub fn cancel(&mut self) {
+        if self.phase == SetupPhase::ToolDiscoveryVerified {
+            self.invalidate_plan();
+            self.last_notice = Some("Cancelled. The finished setup stays as it is.".into());
+            return;
+        }
         if self.phase != SetupPhase::CommandPending {
-            self.record_tool_availability_before_suspending();
             self.invalidate_plan();
             self.phase = SetupPhase::Cancelled;
         }
@@ -483,7 +504,7 @@ impl Selection {
             ));
         }
         if self.client == ClientKind::External {
-            if !self.host_id.as_deref().is_some_and(identifier) {
+            if !self.host_id.as_deref().is_some_and(accepts_host_id) {
                 return Err(error(
                     "SETUP_HOST_ID",
                     "Other agents need a 1-64 character ASCII host_id using letters, digits, underscores or hyphens.",
@@ -781,10 +802,21 @@ pub fn verify_discovery(
             ));
         }
     }
-    let has_search_tool = report
-        .tools
-        .iter()
-        .any(|tool| tool.name == SEARCH_TOOL && tool.available);
+    let search_tool = report.tools.iter().find(|tool| tool.name == SEARCH_TOOL);
+    let has_search_tool = search_tool.is_some_and(|tool| tool.available);
+    let matches_name = |tool: &DiscoveryTool, name: &str| {
+        tool.name
+            .strip_suffix(name)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['_', '-']))
+    };
+    // A general tool can run the search tool, and a client can show either under its own prefix.
+    let not_checked = search_tool.is_none()
+        && report.tools.iter().any(|tool| {
+            tool.available
+                && ["execute_tool", SEARCH_TOOL]
+                    .iter()
+                    .any(|name| matches_name(tool, name))
+        });
     state.invalidate_plan();
     if host_managed {
         state.configured = true;
@@ -792,17 +824,17 @@ pub fn verify_discovery(
     }
     state.authentication_evidence = AuthenticationEvidence::SavedHostToolDiscovery;
     state.discovery_sha256 = Some(raw_sha256);
-    state.search_tool_available = Some(has_search_tool);
+    state.search_tool_available = (!not_checked).then_some(has_search_tool);
     state.phase = if has_search_tool {
         SetupPhase::ToolDiscoveryVerified
     } else {
         SetupPhase::Authenticated
     };
-    let mut notice = if has_search_tool { "Saved host tool-discovery report matches this client and endpoint; no live query was run. Saved reports are caller-supplied evidence, not independent transport or configuration attestation." } else { "Saved host report states authentication, but falcon_search_ngsiem is not available. Tool discovery remains unverified. Check the host's selected tools, Falcon roles, and consent; no live query was run." }.to_owned();
+    let mut notice = if not_checked { "The report states that sign-in is complete. It does not list falcon_search_ngsiem by that name, so search was not checked. No live query was run." } else if has_search_tool { "Saved host tool-discovery report matches this client and endpoint; no live query was run. Saved reports are caller-supplied evidence, not independent transport or configuration attestation." } else { "Saved host report states authentication, but falcon_search_ngsiem is not available. Tool discovery remains unverified. Check the host's selected tools, Falcon roles, and consent; no live query was run." }.to_owned();
     let additional = report
         .tools
         .iter()
-        .filter(|tool| tool.available && tool.name != SEARCH_TOOL)
+        .filter(|tool| tool.available && !SEARCH_TOOLS.iter().any(|name| matches_name(tool, name)))
         .count();
     if additional > 0 {
         notice.push_str(&format!(" The report lists {additional} additional available tools. Tool names do not establish read or write behavior; review their permissions in the host and restrict unneeded tools before use."));
@@ -941,7 +973,7 @@ pub fn build_plan(
                         changes.push("Codex add can immediately open browser login/consent and update native credential storage. Complete those steps in Codex; configuration success still does not attest authentication.".into());
                     }
                 } else {
-                    changes.push(format!("Create a private Copilot user configuration with one HTTP MCP server, the reviewed oauthClientId, and only {SEARCH_TOOL} enabled before connecting."));
+                    changes.push(format!("Create a private Copilot user configuration with one HTTP MCP server and the reviewed oauthClientId, with these three tools enabled: {}. execute_tool can run any tool that your Falcon role permits. Prefer a read-only role.", SEARCH_TOOLS.join(", ")));
                 }
                 if let Some(path) = &backup_path {
                     changes.push(format!("Protected original-config backup: {path}"));
@@ -1090,10 +1122,39 @@ pub struct SetupResult {
     pub diagnostics: Vec<Diagnostic>,
 }
 pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
+    result_with_connections(state, id, "cqlmatic status --connections")
+}
+
+pub fn result_with_connections(
+    state: SetupState,
+    id: Option<String>,
+    connections_command: &str,
+) -> SetupResult {
     let mut next_actions = Vec::new();
     let mut handoff = None;
     let selected = state.selection.as_ref();
     let version = env!("CARGO_PKG_VERSION");
+    let plan = state
+        .plan
+        .as_ref()
+        .filter(|_| state.phase != SetupPhase::CommandPending);
+    if let Some(plan) = plan {
+        next_actions.push(if state.preview_can_resume() {
+            "Preview again to return to the saved result.".into()
+        } else if !state.plan_needs_apply() {
+            "This plan runs nothing and changes nothing, so there is nothing to apply.".into()
+        } else {
+            format!(
+                "Show this plan to the user. When they agree, apply it with confirmation_sha256 {}.{}",
+                plan.confirmation_sha256,
+                if plan.commands.iter().any(|command| command.interactive) {
+                    " It opens a sign-in, so the user applies it in their own terminal: send the apply request without --json, or run cqlmatic setup and choose 5."
+                } else {
+                    ""
+                }
+            )
+        });
+    }
     match state.phase {
         SetupPhase::New => {
             next_actions.push("Installing for a user? Install the skill first. See https://docs.cqlmatic.dev/setup/#install-with-an-agent".into());
@@ -1101,7 +1162,7 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
             next_actions.push("Optional CrowdStrike API for Full discovery. Use cqlmatic env inventory --setup-key in your own terminal or use saved parser files.".into());
         }
         SetupPhase::InstallationRequired => {
-            if let Some(s) = selected && let Some(url) = s.client.install_url() { next_actions.push(format!("Install {} from {}; then run cqlmatic setup again. No installer is run automatically.", s.client.label(), url)); }
+            if let Some(s) = selected && let Some(url) = s.client.install_url() { next_actions.push(format!("Setup has not found {}. If it is installed, run detect to look for it. If detect does not find it, install it from {url} and run detect again. No installer is run automatically.", s.client.label())); }
         }
         SetupPhase::Selected | SetupPhase::ReviewRequired | SetupPhase::Cancelled => {
             if let Some(s) = selected.filter(|s| s.host_managed() && s.client.is_native()) {
@@ -1111,10 +1172,12 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
                 next_actions.push(format!("Configure '{}' as an HTTP MCP server at {} in {}. Confirm the effective server and supported OAuth identity before connecting; do not fall back to DCR.", s.server_name, s.cloud.endpoint(), s.host_id.as_deref().unwrap_or(s.client.label())));
                 next_actions.push(host_setup_hint(s.client).into());
                 next_actions.push("Save a caller-supplied v1 HostToolDiscovery report for this host/server/endpoint and import it with cqlmatic setup; setup does not inspect host configuration or run a query.".into());
-            } else if state.recovery_origin.is_some() {
+            } else if state.recovery_origin.is_some() && plan.is_none() {
                 next_actions.push("Preview recovery (operation recover) to review a fresh explicit Codex CIMD login and the current configuration fingerprint; apply only with its new confirmation_sha256. Acknowledgement did not retry the pending command or establish that it ran.".into());
             } else {
-                next_actions.push("Preview the exact host configuration action and local changes; apply only with that preview's confirmation_sha256.".into());
+                if plan.is_none() {
+                    next_actions.push("Preview the exact host configuration action and local changes; apply only with that preview's confirmation_sha256.".into());
+                }
                 if let Some(s) = selected && matches!(s.client, ClientKind::ClaudeCode | ClientKind::CopilotCli | ClientKind::CopilotApp | ClientKind::CopilotVscode) {
                     next_actions.push(host_setup_hint(s.client).into());
                 }
@@ -1125,7 +1188,8 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
             next_actions.push("Complete Falcon sign-in and consent in the selected native client. Its successful configuration command does not prove authentication.".into());
             next_actions.push("Ask the selected host session to report its effective OAuth client ID and configuration source, then save tool discovery for this exact client/server/endpoint; import it to confirm falcon_search_ngsiem is available.".into());
         }
-        SetupPhase::Authenticated => next_actions.push("Authentication was reported, but falcon_search_ngsiem is not available. Check the selected host's effective server, Falcon roles, enabled tools and consent, then import a fresh bound report.".into()),
+        SetupPhase::Authenticated if state.search_tool_available.is_none() => next_actions.push("Sign-in was reported. Search was not checked, because the report does not list falcon_search_ngsiem by that name. If the server lists execute_tool, ask the agent to call the server's search_tools for falcon_search_ngsiem. This runs no query. When that listing returns it, add {\"name\":\"falcon_search_ngsiem\",\"available\":true} to the report and import it again. Write tool names without the client's prefix, such as mcp__SERVER__.".into()),
+        SetupPhase::Authenticated => next_actions.push("Authentication was reported, but falcon_search_ngsiem is not available. If the server lists execute_tool, first ask the agent to call the server's search_tools for falcon_search_ngsiem. Otherwise check the selected host's effective server, Falcon roles, enabled tools and consent. Then import a fresh bound report.".into()),
         SetupPhase::ToolDiscoveryVerified => {
             if let Some(s) = selected {
                 next_actions.push(format!("Commands below use cqlmatic as shorthand: with npm/npx run npx cqlmatic@{version} followed by the same arguments; with a standalone download use its full executable path unless it is on PATH."));
@@ -1158,7 +1222,9 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
         } else {
             "Inspect the effective server and OAuth client ID in this host session. Claude/Copilot reports require effective_oauth_client_id and effective_config_source matching the selected session; those fields remain optional for legacy Codex/VS Code reports."
         };
-        let connections = "Use cqlmatic status --connections for this setup and inventory. Show ✅ separately for the CrowdStrike MCP server (verified search tool for this client) and CrowdStrike API (last parser read succeeded) only when shown for the right cloud. Key saved or imported files alone do not verify API access. Skip completed setup steps. Never require the API for Quick or connect just to check status.";
+        let connections = format!(
+            "Use {connections_command} for this setup and inventory. Add --state INVENTORY_FILE if using a separate inventory. Show ✅ separately for the CrowdStrike MCP server (verified search tool for this client) and CrowdStrike API (last parser read succeeded) only when shown for the right cloud. Key saved or imported files alone do not verify API access. Skip completed setup steps. Never require the API for Quick or connect just to check status."
+        );
         handoff = Some(if state.phase == SetupPhase::ToolDiscoveryVerified {
             format!(
                 "Continue CQLmatic inventory in {host_name} using MCP server '{}' at {}. Saved host discovery was imported; recheck host session freshness before use. {identity_guidance} {connections} Read the installed CQLmatic skill and bundled guide. Commands use cqlmatic as shorthand: run npx cqlmatic@{version} with the same arguments, or the standalone executable path. For a new map, unless the user already chose, ask 'What should I check?' Offer Quick (selected sources, no API key) or Full (all sources and parsers, takes longer). Use the host's choice picker or a numbered list in chat. Wait for the user to choose. Save their choice with set-discovery-mode after initialization. Keep it when resuming. For Full, offer a saved API key, an existing key file or saved parser files. Without a key, offer Help me set up a key, Use saved files, Switch to Quick, or Decide later. Wait for their choice. For setup help, follow the parser guide. Give the user cqlmatic env inventory --setup-key with their installed command and selected --state if needed. Have them run it in their own terminal. Offer Save on this device, Use once for an approved terminal read after confirming the target, or Later. Input is hidden. Wait for Done. After saving, ask approval for fetch-parsers-with-saved-key with page, parser and time limits. No path is needed. After Use once, recheck status before doing anything else. Never open a key file, ask for key values or enter keys on their behalf. At the beginning of each relevant MCP assistant session, read `cqlmatic status --json --brief` for bounded pending attempts, refresh_reminder and work-notice flags; obtain focused details only when needed. Use brief inventory action responses for routine bookkeeping. Automatic startup refresh is unavailable; do not prepare, dispatch or scout at session entry. Manual Refresh in `cqlmatic env inventory` or Settings prepares an action without executing MCP calls. When refresh_reminder.show_startup_notice is true, present the 30-day due hint with Run or Remind me in 30 days, then submit acknowledge-refresh-reminder with its exact cycle_sha256 and defer:false. Use defer:true only after the user chooses the 30-day deferral. Acknowledgement records delivery, not completed refresh. For user-requested manual refresh, require protected evidence that this exact host session enforces a finite search lifetime of 1–600 seconds; a client timeout or advertised default is insufficient. Do not repeatedly request automatic-startup capability evidence at each launch. Present separate concise new-work or actionable failure notices at a safe foreground point, then acknowledge the exact displayed notification snapshot or individual revisions. Status, brief reads and background imports do not acknowledge delivery. Preserve the confirmed view and unresolved attempts, and follow the installed CQLmatic guide or https://docs.cqlmatic.dev/mcp-companion/ for dispatch, settlement, import and notifications. Quick limits coverage to selected sources, window and depth; Full adds broader field and parser review and can consume substantial time and model tokens. Full-map completion requires parser review and reconciliation. Before measuring fields, import approved saved catalog pages and exact-ID definitions or use a separate protected Falcon API client with NGSIEM Parsers: READ for the same environment. Never ask for the secret in chat. See https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection. MCP search access does not retrieve that catalog, and parser write scopes are unnecessary. If parser access or search-all authorization is missing, leave Full completion pending. Never switch modes without the user’s choice. For Quick, offer the chosen view (keeps its visibility boundary) or explicit search-all (widens the visible-source census), then show both options with their descriptions: 'Sources only — See which sources have data.' and 'Sources and fields — Also see a sample of fields from each source.' Wait for their choice. Other fields and parser reviews stay pending. Confirm cloud/CID, source IDs, exact target/view, absolute UTC window, finite query/time budgets and authorization before any search. Search-all requires separate explicit authorization for that target and window; never select or relay it automatically. Full scouting emits search-all regardless of the saved view; without that authorization offer Quick or wait. Change mode can switch to Full later without discarding saved evidence; Quick evidence alone does not establish Full completion. Use protected local output paths. You perform model reasoning and authorized read-only MCP calls; relay saved MCP results into CQLmatic's offline flow. Where a capture hook or pass-through is registered for this client, discovery results reach CQLmatic without your saving them: after each search, follow next-probe's next_action and save and submit a result only when it asks for one. A list-valued result means completed; result.error means it did not complete, regardless of isError. For refresh and capability settlement, use not-started for a recognized start rejection and timed-out for a hosted cutoff. Lost responses, client waits without an answer, transport errors and unrecognized errors stay unresolved. For a recognized poll failure from the hosted search tool, set search_started_at to the answer's arrival time and use lifetime-expired once recorded_at is at least the retained provider lifetime later. Name the saved answer's SHA-256 and trace ID in evidence. For capability also submit the answer as result_file and keep the case unknown. A recognized final answer ends a format-3 MCP discovery attempt and pauses the run if it has active time left. A narrowed query is a different probe and cannot answer an outstanding attempt. Keep the checkpoint and assert cancellation only if true. After zero results, rerun without the selective filter or field and confirm a non-zero count before concluding no matches. Keep the original source, window and authorized limits; a non-zero control shows data exists there, so check the original field name and value next. After a hosted timeout, narrow the query or window and run again; the job cannot be checked later. Later query execution must retain the confirmed target and view. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
@@ -1167,7 +1233,7 @@ pub fn result(state: SetupState, id: Option<String>) -> SetupResult {
             )
         } else {
             format!(
-                "Continue CQLmatic setup verification in {host_name} using MCP server '{}' at {}. {identity_guidance} {connections} Confirm appropriate CrowdStrike MCP and underlying Falcon read roles, tenant/member scope, enabled tools and consent. Discover tools without running a search and save a v1 HostToolDiscovery report with client{host_id_field}/server_name/endpoint/authenticated/tools for `cqlmatic setup` import (its schema is the host_tool_discovery property of `cqlmatic --schema setup`); exact available falcon_search_ngsiem is required for verified discovery. Additional reported tools are advisory and their names do not establish read or write behavior. Reports are caller-supplied evidence, not independent transport or identity attestation. Use protected local output paths. Commands use cqlmatic as shorthand: run npx cqlmatic@{version} with the same arguments, or the standalone executable path. Follow the installed CQLmatic guide or https://docs.cqlmatic.dev/setup/. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
+                "Continue CQLmatic setup verification in {host_name} using MCP server '{}' at {}. {identity_guidance} {connections} Confirm appropriate CrowdStrike MCP and underlying Falcon read roles, tenant/member scope, enabled tools and consent. Discover tools without running a search and save a v1 HostToolDiscovery report with client{host_id_field}/server_name/endpoint/authenticated/tools for `cqlmatic setup` import (its schema is the host_tool_discovery property of `cqlmatic --schema setup`); exact available falcon_search_ngsiem is required for verified discovery. Write tool names without the client's prefix. If the server lists execute_tool but not falcon_search_ngsiem, call its search_tools for falcon_search_ngsiem, which runs no query. Add falcon_search_ngsiem to the report as available only when that listing returned it. Additional reported tools are advisory and their names do not establish read or write behavior. Reports are caller-supplied evidence, not independent transport or identity attestation. Use protected local output paths. Commands use cqlmatic as shorthand: run npx cqlmatic@{version} with the same arguments, or the standalone executable path. Follow the installed CQLmatic guide or https://docs.cqlmatic.dev/setup/. Registration and browser consent remain my steps. Do not run a live query merely to mark setup complete.",
                 s.server_name,
                 s.cloud.endpoint()
             )
@@ -1268,6 +1334,10 @@ pub fn accepts_server_name(client: ClientKind, name: &str, host_managed: bool) -
             && client == ClientKind::ClaudeCode
             && name.starts_with('_')
             && identifier_bytes(name)
+}
+
+pub fn accepts_host_id(host_id: &str) -> bool {
+    identifier(host_id)
 }
 
 fn identifier(s: &str) -> bool {
