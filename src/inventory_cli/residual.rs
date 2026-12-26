@@ -272,6 +272,9 @@ pub(super) fn prepare(
             .iter()
             .any(|field| field.needs_measurement_proof);
     let pending = !names.is_empty() && !enough || source.measurements != Progress::Done || partial;
+    let values = inventory::pending_values(&source.fields);
+    let values_step = (state.measures_values() && !values.is_empty())
+        .then(|| inventory::pending_values_step(&values));
     let detail = json!({
         "pending":pending,"blocked_total":blockers.len(),
         "blocked_fields":blockers.iter().take(100).map(|(field, reason)| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
@@ -285,6 +288,8 @@ pub(super) fn prepare(
             "This source needs no more measurements. It stays pending because its field listing is partial. Authorize the prepared request only when a query needs the population rate of these names."
         } else if request.is_some() {
             "Review the dispositions and authorize the prepared request. Missing or stale local retry history cannot establish completion and may omit an earlier unsuccessful attempt."
+        } else if let Some(step) = &values_step {
+            step.as_str()
         } else {
             "No automatic request was prepared. Remaining gaps stay pending; inspect proof and listing coverage, choose a qualifying interval, or deliberately set retry:true for blocked fields after reviewing the reasons. Preparing never runs searches."
         },

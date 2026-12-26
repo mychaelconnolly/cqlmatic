@@ -4223,7 +4223,7 @@ fn hosted_result_errors_are_inconclusive_without_rows() {
         (
             include_str!("fixtures/mcp/hosted-rejected.json"),
             "RESULT_ERROR",
-            "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting.",
+            "The hosted search was rejected at start and did not run. Check the CQL, the sign-in, the permission and the selected search target before resubmitting.",
         ),
         (
             include_str!("fixtures/mcp/hosted-poll-failed.json"),

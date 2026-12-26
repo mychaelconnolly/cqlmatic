@@ -884,6 +884,36 @@ fn unmeasured_breakdown(counts: &FieldCoverageCounts) -> String {
     parts.join(", ")
 }
 
+/// The fields whose requested values are all that a source still waits for.
+pub fn pending_values(fields: &[FieldStatus]) -> Vec<&str> {
+    if fields
+        .iter()
+        .any(|f| !f.measured && !f.listed_only || f.needs_measurement_proof)
+    {
+        return vec![];
+    }
+    fields
+        .iter()
+        .filter(|f| f.values_requested && f.values != Progress::Done)
+        .map(|f| f.field.as_str())
+        .collect()
+}
+
+pub fn pending_values_step(names: &[&str]) -> String {
+    let mut listed = names
+        .iter()
+        .take(10)
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 10 {
+        listed.push_str(&format!(" and {} more", names.len() - 10));
+    }
+    format!(
+        "An earlier run asked for values of {listed} and got none. Submit prepare-discovery with these names in value_fields and a window with events, then relay with next-probe."
+    )
+}
+
 fn proof_gap(
     counts: &FieldCoverageCounts,
     unproven: usize,
@@ -920,7 +950,7 @@ fn proof_action(
 ) -> String {
     let gap = proof_gap(counts, unproven, partial, per_source);
     format!(
-        "{gap} Import matching native proof or use prepare-native-residual to measure the remaining fields with bounded population_fields."
+        "{gap} Full status marks them with needs_measurement_proof. Import matching native proof, or measure them again. {MEASURE_REMAINING}."
     )
 }
 
@@ -1018,6 +1048,7 @@ const MEASURE_REMAINING: &str = "For native discovery, prepare-native-residual b
 pub(super) fn global_measurement_step(
     sources: &[SourceStatus],
     open_measurements: usize,
+    values: bool,
 ) -> String {
     let totals = expected_residual_totals(sources, true);
     let u = totals.counts.unmeasured;
@@ -1059,6 +1090,18 @@ pub(super) fn global_measurement_step(
             "Expected sources need measurements ({p} also {verb} a partial field listing). Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe."
         )
     } else {
+        let open: Vec<_> = sources
+            .iter()
+            .filter(|s| s.expected && s.measurements != Progress::Done)
+            .map(|s| pending_values(&s.fields).len())
+            .collect();
+        if values && !open.is_empty() && open.iter().all(|&names| names > 0) {
+            let count: usize = open.iter().sum();
+            return format!(
+                "An earlier run asked for values of {count} {} and got none. Submit prepare-discovery with their names in value_fields and a window with events, then relay with next-probe. The next_actions of each source name them.",
+                plural(count, "field", "fields")
+            );
+        }
         "Expected sources need measurements. Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into()
     }
 }
@@ -1121,7 +1164,7 @@ fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Opti
             || totals.unproven_fields > 0
             || totals.partial_sources > 0)
     {
-        Some(global_measurement_step(sources, open_measurements))
+        Some(global_measurement_step(sources, open_measurements, true))
     } else if mode == DiscoveryMode::Quick || open_measurements == 0 {
         residual_coverage_note(sources)
     } else {

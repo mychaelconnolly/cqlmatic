@@ -98,6 +98,7 @@ pub(crate) const HOST_METADATA: [&str; 7] = [
     "#repo",
     "#type",
 ];
+pub const BUDGET_RANGE: &str = "Budgets are 1..1000 queries and 1..3600 seconds.";
 /// Every selected source answered its volume search with zero events.
 pub const ALL_QUIET_SOURCES: &str =
     "Every selected source had zero events in the measurement window; no pack was activated.";
@@ -367,7 +368,7 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
         || r.max_seconds == 0
         || r.max_seconds > 3600
     {
-        return Err(fail("Budgets are 1..1000 queries and 1..3600 seconds."));
+        return Err(fail(BUDGET_RANGE));
     }
     if r.scout_only {
         if !r.census

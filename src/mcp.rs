@@ -680,7 +680,8 @@ fn hosted_body_ending(object: &Map<String, Value>) -> Option<&'static str> {
     if result.len() != 2 || details.len() != 2 || !details.get("body")?.is_object() {
         return None;
     }
-    match details.get("status_code")?.as_i64()? {
+    let status = details.get("status_code")?.as_i64()?;
+    match status {
         0 if text
             .starts_with("Failed to start NGSIEM search: Request failed with status code 0 ")
             && text.contains("MsaspecResponseFields")
@@ -691,17 +692,34 @@ fn hosted_body_ending(object: &Map<String, Value>) -> Option<&'static str> {
         400 if text.starts_with("Failed to poll NGSIEM search status:") => {
             Some("failed-after-start")
         }
+        _ if text.starts_with("Failed to start NGSIEM search:")
+            && u16::try_from(status).is_ok_and(crate::network::refuses_start)
+            && !text.contains(" status code 0 ")
+            // Whole words only: the text can end with a hexadecimal trace ID.
+            && text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| word.len() == 3 && word.bytes().all(|b| b.is_ascii_digit()))
+                .all(|number| number == status.to_string()) =>
+        {
+            Some("not-started")
+        }
         _ => None,
     }
 }
+
+/// Begins the diagnostic of a refused start that every release recognizes.
+const REJECTED_AT_START: &str = "The hosted search was rejected at start and did not run";
 
 fn hosted_result_error(object: &Map<String, Value>) -> Option<Diagnostic> {
     let text = object.get("result")?.as_object()?.get("error")?.as_str()?;
     if text.trim().is_empty() {
         return None;
     }
-    let prefix = if hosted_body_ending(object) == Some("not-started") {
-        "The hosted search was rejected at start and did not run"
+    // Failed runs of earlier releases hold the general text for a status other than 0.
+    let prefix = if hosted_body_ending(object) == Some("not-started")
+        && text.contains(" status code 0 ")
+    {
+        REJECTED_AT_START
     } else if hosted_body_ending(object) == Some("timed-out") {
         return Some(Diagnostic::error(
             "MCP_DEADLINE",
@@ -912,9 +930,10 @@ mod native_recovery;
 mod session;
 pub(crate) use native_proof::verify_retained_native_census_identity;
 pub use native_proof::{
-    NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
-    retained_native_snapshot_identity, verify_native_census, verify_native_census_identity,
-    verify_native_proof, verify_native_quiet_run, verify_native_snapshot,
+    NativeProof, QUIET_RUN_REFUSALS, bind_native_one_shot, execute_native_one_shot,
+    native_proof_run_id, retained_native_snapshot_identity, verify_native_census,
+    verify_native_census_identity, verify_native_proof, verify_native_quiet_run,
+    verify_native_snapshot,
 };
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
@@ -924,13 +943,14 @@ pub use native_recovery::{
 };
 pub use session::has_search_allowance;
 pub use session::{
-    DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
-    dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
-    init_inventory_resumable, init_resumable, inspect_inventory_owner,
-    inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
-    native_resume_sign_in_error, outstanding_probe_id, outstanding_refusal, pause,
-    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
-    run_native, settle_cancelled, step_resumable, time_limit_passed,
+    DelegatedCancellation, EndedSearch, SearchEnding, Transport, bind_inventory_owner,
+    cancellation_report_fields, dispatch, dispatch_inventory, earlier_release_ended,
+    ended_on_unlimited_listing, has_in_flight, init_inventory_resumable, init_resumable,
+    inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe, is_resumable,
+    last_ended_search, native_checkpoint_error, native_resume_sign_in_error, outstanding_probe,
+    outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup, resumable_info,
+    resumable_request, resume, resume_inventory, run_native, settle_cancelled, step_resumable,
+    time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1076,6 +1096,16 @@ pub struct Searches {
     pub below_expected_high: Option<bool>,
 }
 
+/// Who can reserve and resume the searches of a run.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RelayOwner {
+    Standalone,
+    /// Its state file, and the pack by which it knows the run.
+    Inventory(PathBuf, PathBuf),
+    /// Checkpoints of format 2 reserve nothing and cannot be paused.
+    Legacy,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StepOutput {
     pub mode: &'static str,
@@ -1086,9 +1116,25 @@ pub struct StepOutput {
     pub probes: Vec<Value>,
     pub active_pack_updated: bool,
     pub diagnostics: Vec<Diagnostic>,
-    /// Set when a native run ended with zero events for every selected source.
+    /// The reserved search that still needs its answer, exactly as it was reserved.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_action: Option<&'static str>,
+    pub outstanding_probe: Option<Value>,
+    /// In a standalone run, what a report on that search has to repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellation_report: Option<Value>,
+    /// Set when a native run ended with zero events for every selected source, and by `for_relay`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(skip)]
+    pub(crate) last_ended: Option<EndedSearch>,
+    #[serde(skip)]
+    pub(crate) owner: RelayOwner,
+    /// The time limit of the run has passed.
+    #[serde(skip)]
+    pub(crate) expired: bool,
+    /// A paused run has time and a search left, or needs none.
+    #[serde(skip)]
+    pub(crate) can_resume: bool,
     #[serde(skip)]
     pub completion: Option<VerifiedCompletion>,
     #[serde(skip)]
@@ -1109,7 +1155,110 @@ impl StepOutput {
             _ => 2,
         }
     }
+
+    /// The reply of `env discover --mcp`: the first ready searches, and what to do next.
+    pub fn for_relay(mut self) -> Self {
+        let more = self.probes.len().saturating_sub(PRINTED_PROBES);
+        self.probes.truncate(PRINTED_PROBES);
+        self.next_action = self.relay_step(more);
+        self
+    }
+
+    fn relay_step(&self, more: usize) -> Option<String> {
+        const NEW_RUN: &str = "with new --state and --receipt paths";
+        const NOT_STARTED: &str = "--settle-cancelled PROBE_ID=FILE. FILE holds cancellation_report with outcome \"not-started\", recorded_at and evidence";
+        if let RelayOwner::Inventory(inventory, pack) = &self.owner
+            && self.status != "complete"
+        {
+            let index = inventory_run_index(inventory, pack)
+                .map_or_else(|| "N from its status".to_owned(), |index| index.to_string());
+            return Some(format!(
+                "This run belongs to an inventory. Continue it with env inventory --json --state FILE --next-probe --run-index {index}. FILE is {}",
+                inventory.display()
+            ));
+        }
+        if let Some(last) = &self.last_ended {
+            let again = if self.can_resume && !last.repeated {
+                " To try the same search once more first, use --resume."
+            } else {
+                ""
+            };
+            return Some(match last.ending {
+                SearchEnding::TimedOut if last.sample => format!(
+                    "The last search timed out, although it covers only the last 15 minutes of the window. Start a new run over a window that ends at a quieter time or is shorter than 15 minutes, {NEW_RUN}.{again}"
+                ),
+                SearchEnding::TimedOut => format!(
+                    "The last search timed out. Start a new run over a shorter window {NEW_RUN}.{again}"
+                ),
+                SearchEnding::NotStarted => format!(
+                    "The search tool refused to start the last search, so nothing ran. Read its message in the saved result and correct the cause. Then {}.",
+                    if self.can_resume {
+                        "use --resume".to_owned()
+                    } else {
+                        format!("start a new run {NEW_RUN}")
+                    }
+                ),
+                SearchEnding::FailedAfterStart => format!(
+                    "The last search started and then failed. Start a new run over another window {NEW_RUN}.{again}"
+                ),
+            });
+        }
+        Some(match self.status {
+            "needs-probes" | "cancel-requested" | "cleanup-pending"
+                if self.expired && self.outstanding_probe.is_some() =>
+            {
+                format!(
+                    "The time limit of this run has passed, so do not run outstanding_probe now. If it ran, submit its result with --answer PROBE_ID=FILE. If it never started, use {NOT_STARTED}. Then start a new run {NEW_RUN}."
+                )
+            }
+            "needs-probes" if self.outstanding_probe.is_some() => "outstanding_probe is reserved. Run it with these exact arguments only if it never ran, save the whole result and submit it with --answer PROBE_ID=FILE.".into(),
+            "needs-probes" => {
+                let mut step = String::from(if self.owner == RelayOwner::Legacy {
+                    "Run one of these searches with its exact arguments and submit the whole result with --answer PROBE_ID=FILE."
+                } else {
+                    "Reserve one of these searches with --dispatch PROBE_ID, run it with its exact arguments and submit the whole result with --answer PROBE_ID=FILE."
+                });
+                if more > 0 {
+                    step.push_str(&format!(" {more} more are ready and follow when these are answered."));
+                }
+                step
+            }
+            "cleanup-pending" => format!(
+                "The answer did not settle outstanding_probe. Submit its original result with --answer PROBE_ID=FILE if it can still be had. Do not run the search again for this reservation. If the error shows that it never started, for example an expired sign-in, a rate limit or no connection, correct the cause and use {NOT_STARTED}. Then --resume makes the same search ready again, which counts as another search. If it may have started, the outcome is \"lifetime-expired\" or \"cancelled\"."
+            ),
+            "cancel-requested" => "The run stops when outstanding_probe is settled. Submit its result with --answer PROBE_ID=FILE, or use --settle-cancelled PROBE_ID=FILE. Then continue with --resume.".into(),
+            "paused" if self.can_resume => "Continue this run with --resume.".into(),
+            "paused" => format!(
+                "This run has no {} left. Start a new run with a larger {} and {NEW_RUN}.",
+                if self.expired { "time" } else { "searches" },
+                if self.expired { "max_seconds" } else { "max_queries" },
+            ),
+            "failed"
+                if self
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message == discovery::ALL_QUIET_SOURCES) =>
+            {
+                format!("Start a new run over a window with events, which can be an earlier one, {NEW_RUN}.")
+            }
+            _ => return self.next_action.clone(),
+        })
+    }
 }
+
+/// The index of the run with this pack in an inventory's state file.
+fn inventory_run_index(inventory: &Path, pack: &Path) -> Option<usize> {
+    let raw = storage::read_bytes(inventory, crate::inventory::MAX_STATE_BYTES).ok()?;
+    let saved: Value = serde_json::from_slice(&raw).ok()?;
+    saved["discovery_runs"].as_array()?.iter().position(|run| {
+        run["pack_path"]
+            .as_str()
+            .is_some_and(|path| storage::path_identity(Path::new(path)).is_ok_and(|p| p == pack))
+    })
+}
+
+/// How many ready searches one reply of the standalone relay prints.
+const PRINTED_PROBES: usize = 5;
 
 pub struct ReplayBackend<'a> {
     answers: &'a BTreeMap<String, Answer>,
@@ -2047,6 +2196,16 @@ fn progress(
     active_pack_updated: bool,
     diagnostics: Vec<Diagnostic>,
 ) -> StepOutput {
+    let expired = time_limit_passed(state, &discovery::timestamp());
+    let owner = match &state.session {
+        None => RelayOwner::Legacy,
+        Some(session) => session
+            .inventory_owner
+            .clone()
+            .map_or(RelayOwner::Standalone, |inventory| {
+                RelayOwner::Inventory(inventory, state.pack.clone())
+            }),
+    };
     StepOutput {
         mode: if state
             .session
@@ -2057,7 +2216,15 @@ fn progress(
         } else {
             "mcp"
         },
-        next_action: ended_all_quiet(state).then_some(native_proof::ALL_QUIET_IMPORT),
+        outstanding_probe: outstanding_probe(state),
+        cancellation_report: (owner == RelayOwner::Standalone)
+            .then(|| cancellation_report_fields(state))
+            .flatten(),
+        expired,
+        can_resume: status == "paused" && !expired && has_discovery_work_after_resume(state),
+        next_action: ended_all_quiet(state).then(|| native_proof::ALL_QUIET_IMPORT.to_owned()),
+        last_ended: last_ended_search(state),
+        owner,
         status,
         answered: state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len()),
         max_queries: state.request.max_queries,

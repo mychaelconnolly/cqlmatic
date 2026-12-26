@@ -252,9 +252,18 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
 const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
 const INVENTORY_EXISTS: &str = "Inventory already exists; ";
+const UNRESOLVED_DISCOVERY: &str = "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search.";
+const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restore the file at this run's state_path in full status before preparing another run.";
 const STALE_SOURCE_PREFIX: &str = "Selected sources require a window after the retained pack date.";
 
 fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
+    if code == "DISCOVERY_EVIDENCE"
+        && let Some(reason) = mcp::QUIET_RUN_REFUSALS
+            .iter()
+            .find(|text| **text == message)
+    {
+        return Some(reason);
+    }
     Some(match (code, message) {
         ("INVENTORY_INPUT", msg) if msg.starts_with(INCOMPATIBLE_SELECTOR_PREFIX) => {
             INCOMPATIBLE_SELECTOR_PREFIX
@@ -306,8 +315,11 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "An evidence file is missing or unreadable.",
         (
             "INVENTORY_INPUT",
-            "A retained discovery search has unresolved termination or cleanup. Reconcile that exact attempt before another discovery search.",
-        ) => "A retained discovery search needs settlement.",
+            UNRESOLVED_DISCOVERY,
+        ) => UNRESOLVED_DISCOVERY,
+        ("INVENTORY_INPUT" | "INVENTORY_EVIDENCE", inventory::UNRESOLVED_REFRESH) => {
+            inventory::UNRESOLVED_REFRESH
+        }
         ("INVENTORY_INPUT", STALE_DISCOVERY_PREDECESSOR) => {
             "Discovery was prepared against older inventory."
         }
@@ -380,13 +392,16 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "The reported search start does not fit the attempt.",
         ("INVENTORY_EVIDENCE", message)
             if message.starts_with(
-                "Lifetime reconciliation requires host-attested search_started_at.",
+                "A lifetime settlement requires host-attested search_started_at.",
             ) =>
         {
             "A lifetime settlement needs the host-attested search start."
         }
         ("INVENTORY_EVIDENCE", "No dispatched refresh lifetime exists.") => {
             "There is no recorded dispatch for the lifetime settlement. Check the attempt before submitting its actual outcome."
+        }
+        ("INVENTORY_EVIDENCE", message) if message.starts_with(inventory::CONFIRM_SOURCE) => {
+            inventory::CONFIRM_SOURCE
         }
         (
             "INVENTORY_EVIDENCE",
@@ -439,6 +454,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ) => "The discovery time limit passed.",
         ("INVENTORY_REFRESH_UNAVAILABLE", _) => "Automatic inventory refresh is unavailable.",
         ("INVENTORY_REFRESH_REMINDER_STALE", _) => "The refresh reminder changed or is not due.",
+        ("DISCOVERY_EVIDENCE", discovery::BUDGET_RANGE) => discovery::BUDGET_RANGE,
+        ("INVENTORY_EVIDENCE", inventory::NO_ZERO) => inventory::NO_ZERO,
         ("DISCOVERY_EVIDENCE", "Use increasing absolute UTC windows of at most seven days.") => {
             "The discovery window is invalid."
         }
@@ -465,6 +482,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         {
             "The query limit is below the searches needed when every selected source has events."
         }
+        // A refused action has no answer, so the sentence about answers does not fit here.
+        ("DISCOVERY_EVIDENCE", _) => "Discovery did not accept this input.",
         ("PACK_TIME", _) => "A timestamp is invalid.",
         ("PACK_BUSY", _) => "Another writer holds the selected file.",
         ("LOCAL_IO", msg) if msg.starts_with("Cannot inspect input: ") => {
@@ -1993,6 +2012,43 @@ fn retained_search_blocker(
     )
 }
 
+/// The way on for a paused run that nothing else blocks.
+fn paused_run_action(index: usize, relay: &mcp::State) -> String {
+    if mcp::has_discovery_work_after_resume(relay) {
+        DiscoveryStepAdvice::Resume.message(index)
+    } else {
+        query_budget_action(false, relay.request.max_queries).to_owned()
+    }
+}
+
+/// The step that `next-probe` names for a run whose search was just settled by a report.
+fn settled_run_action(
+    state: &InventoryState,
+    path: &Path,
+    index: usize,
+    relay: &mcp::State,
+    now: &str,
+) -> String {
+    if mcp::time_limit_passed(relay, now) {
+        return LOCAL_DEADLINE_ACTION.to_owned();
+    }
+    if let Err(error) = check_discovery_predecessor_for(state, index, relay) {
+        return stale_predecessor_action(index, &error).to_owned();
+    }
+    retained_search_blocker(state, path, index, now)
+        .unwrap_or_else(|| paused_run_action(index, relay))
+}
+
+fn stale_predecessor_action(index: usize, error: &Diagnostic) -> &'static str {
+    if error.code == "INVENTORY_INPUT"
+        && error.message == format!("Discovery run_index {index}: {STALE_DISCOVERY_PREDECESSOR}")
+    {
+        CURRENT_INVENTORY_ACTION
+    } else {
+        FULL_STEP
+    }
+}
+
 fn inspect_next_probe_run(
     path: &Path,
     run_index: Option<usize>,
@@ -2026,13 +2082,7 @@ fn inspect_next_probe_run(
     let search_blocker = (phase == "paused")
         .then(|| retained_search_blocker(&state, path, index, &discovery::timestamp()))
         .flatten();
-    let paused_action = (phase == "paused").then(|| {
-        if !mcp::has_discovery_work_after_resume(&relay) {
-            query_budget_action(false, relay.request.max_queries).to_owned()
-        } else {
-            DiscoveryStepAdvice::Resume.message(index)
-        }
-    });
+    let paused_action = (phase == "paused").then(|| paused_run_action(index, &relay));
     Ok(NextProbeRun {
         index,
         phase,
@@ -2055,8 +2105,12 @@ const ROW_LIMIT_DEADLINE_ACTION: &str =
 /// An earlier release listed a source's fields without a limit, so the same window can work now.
 const EARLIER_LISTING_ACTION: &str = "Prepare a new discovery run with enough time for the selected sources. The same window can work now, because a field listing holds up to 20,000 names.";
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
+const LARGER_BUDGET_ACTION: &str =
+    "Prepare a new run with a larger max_queries for the full selected scope.";
+const FEWER_MEASUREMENTS_ACTION: &str = "Prepare a new run with fewer measurements per run.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
+const ALL_QUIET_ACTION: &str = "Measure a window with events, which can be an earlier one. If a source is known to be quiet, submit confirm-quiet-source with its source_id, reason and reviewed_at.";
 const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
 const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
 const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
@@ -2078,14 +2132,38 @@ fn retained_row_limit_action(relay: &mcp::State) -> &'static str {
     if mcp::ended_on_unlimited_listing(relay) {
         return EARLIER_LISTING_ACTION;
     }
-    row_limit_action(
-        !mcp::is_resumable(relay),
-        relay
-            .failure
-            .as_ref()
-            .is_some_and(|d| d.code == "MCP_DEADLINE")
-            || mcp::time_limit_passed(relay, &discovery::timestamp()),
-    )
+    row_limit_action(!mcp::is_resumable(relay), out_of_time(relay))
+}
+
+fn out_of_time(relay: &mcp::State) -> bool {
+    relay
+        .failure
+        .as_ref()
+        .is_some_and(|d| d.code == "MCP_DEADLINE")
+        || mcp::time_limit_passed(relay, &discovery::timestamp())
+}
+
+/// The way on when the last search returned no answer. A larger budget would repeat that search.
+fn ended_search_action(index: usize, relay: &mcp::State) -> Option<String> {
+    use DiscoveryStepAdvice as Advice;
+    let last = mcp::last_ended_search(relay)?;
+    if out_of_time(relay) {
+        return (last.ending == mcp::SearchEnding::TimedOut)
+            .then(|| ROW_LIMIT_DEADLINE_ACTION.to_owned());
+    }
+    let searches_left = relay.status == "paused" && mcp::has_discovery_work_after_resume(relay);
+    let retry = searches_left && !last.repeated;
+    let advice = match last.ending {
+        mcp::SearchEnding::TimedOut if last.sample && retry => Advice::RecentTimedOut,
+        mcp::SearchEnding::TimedOut if last.sample => Advice::RecentTimedOutAgain,
+        mcp::SearchEnding::TimedOut if retry => Advice::TimedOut,
+        mcp::SearchEnding::TimedOut => Advice::TimedOutAgain,
+        mcp::SearchEnding::NotStarted if searches_left => Advice::NotStarted,
+        mcp::SearchEnding::NotStarted => Advice::NotStartedLast,
+        mcp::SearchEnding::FailedAfterStart if retry => Advice::FailedAfterStart,
+        mcp::SearchEnding::FailedAfterStart => Advice::FailedAfterStartAgain,
+    };
+    Some(advice.message(index))
 }
 
 fn next_probe(
@@ -2105,7 +2183,7 @@ fn next_probe(
             answers,
         })
     };
-    let supplied_answer = answer.is_some();
+    let submitted = answer.is_some();
     let answered_before = run
         .relay
         .answers
@@ -2120,6 +2198,8 @@ fn next_probe(
     // An answer for a probe that is already answered changes nothing; the run carries on.
     let answer =
         answer.filter(|answer| run.phase == "failed" || !complete(&run.relay, &answer.probe_id));
+    let ignored = submitted && answer.is_none();
+    let supplied_answer = answer.is_some();
     let (settled, mut diagnostics) = if let Some(answer) = answer {
         let probe_id = answer.probe_id.clone();
         let already_answered = run.relay.answers.contains_key(&probe_id);
@@ -2180,6 +2260,7 @@ fn next_probe(
     let mut source_id = terminal_failure
         .as_ref()
         .and_then(|d| conflicted_source_id(&run.relay, d));
+    let mut ended_action = ended_search_action(index, &run.relay);
     let row_limited = diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT")
         || retained_row_limit(&run.relay);
     let legacy = !mcp::is_resumable(&run.relay);
@@ -2188,6 +2269,10 @@ fn next_probe(
     let paused_action = run.paused_action.take();
     let search_blocker = run.search_blocker.take();
     let recover_cleanup = phase == "cleanup-pending" && run.refusal.is_some();
+    // Its arguments let the person look the search up on the host.
+    let reserved = (phase == "cleanup-pending")
+        .then(|| mcp::outstanding_probe(&run.relay))
+        .flatten();
     if phase == "cleanup-pending" {
         if diagnostics.is_empty()
             && let Some(refusal) = &run.refusal
@@ -2254,6 +2339,7 @@ fn next_probe(
         source_id = terminal_failure
             .as_ref()
             .and_then(|d| conflicted_source_id(&saved.relay, d));
+        ended_action = ended_search_action(index, &saved.relay);
         outstanding = mcp::outstanding_probe_id(&saved.relay);
         cost = json!(mcp::cost(&saved.relay, 0));
         probe = None;
@@ -2292,7 +2378,7 @@ fn next_probe(
             }
             row_limit_action(legacy, true).to_owned()
         } else {
-            guidance.to_owned()
+            ended_action.unwrap_or_else(|| guidance.to_owned())
         }
     } else if row_limited {
         if !diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT") {
@@ -2303,22 +2389,15 @@ fn next_probe(
         diagnostics.push(
             json!({"code":"MCP_DEADLINE","severity":"error","message":LOCAL_DEADLINE_REASON}),
         );
-        LOCAL_DEADLINE_ACTION.to_owned()
+        ended_action.unwrap_or_else(|| LOCAL_DEADLINE_ACTION.to_owned())
     } else if let Some(error) = predecessor_error {
-        let stale = error.code == "INVENTORY_INPUT"
-            && error.message
-                == format!("Discovery run_index {index}: {STALE_DISCOVERY_PREDECESSOR}");
+        let action = stale_predecessor_action(index, &error);
         diagnostics.push(reservation_diagnostic(error, false));
-        if stale {
-            CURRENT_INVENTORY_ACTION
-        } else {
-            FULL_STEP
-        }
-        .to_owned()
+        action.to_owned()
     } else if stale_predecessor {
         "Pause this run, then prepare discovery again from the current inventory.".to_owned()
     } else if phase == "paused"
-        && let Some(action) = search_blocker.or(paused_action)
+        && let Some(action) = search_blocker.or(ended_action).or(paused_action)
     {
         action
     } else if recover_cleanup {
@@ -2337,12 +2416,23 @@ fn next_probe(
         }
         next_action
     };
+    let next_action = if ignored && !delivered_elsewhere {
+        format!("This probe already has an answer; the submitted file was ignored. {next_action}")
+    } else {
+        next_action
+    };
     let mut action = json!({"kind":"next-probe","run_index":index,"state":phase,
         "dispatched":dispatched,"settled":settled,"cost":cost,"next_action":next_action});
-    if let Some(mut probe) = probe {
+    let search = |mut probe: Value| {
+        json!({"probe_id":probe["probe_id"].take(),
+            "tool":probe["mcp"]["tool"].take(),"arguments":probe["mcp"]["arguments"].take()})
+    };
+    if let Some(probe) = probe {
         action["cost"]["searches"]["ready"] = json!(1);
-        action["probe"] = json!({"probe_id":probe["probe_id"].take(),
-            "tool":probe["mcp"]["tool"].take(),"arguments":probe["mcp"]["arguments"].take()});
+        action["probe"] = search(probe);
+    }
+    if let Some(probe) = reserved {
+        action["outstanding_probe"] = search(probe);
     }
     if let Some(id) = outstanding {
         action["outstanding_probe_id"] = json!(id);
@@ -2475,7 +2565,7 @@ fn next_probe_guidance(
         ),
         "complete" => format!("run_index={index} is complete."),
         "needs-probes" if expired && outstanding => format!(
-            "The time limit of run_index={index} has passed, so its reserved probe is not handed out again. If the search ran, submit its saved original result as answer with run_index={index}. If it never started, run the exact reserved search once and submit its result. Once settlement is confirmed, prepare a new run."
+            "The time limit of run_index={index} has passed, so its reserved probe is not handed out again. If the search ran, submit its saved original result as answer with run_index={index}. If it never started, do not run it now. Save cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. Once settlement is confirmed, prepare a new run."
         ),
         "needs-probes" if reservation_failed => FULL_STEP.to_owned(),
         "needs-probes" if refused => {
@@ -2528,9 +2618,9 @@ fn query_budget_action(legacy: bool, query_limit: u32) -> &'static str {
     if legacy {
         FULL_STEP
     } else if query_limit < 1000 {
-        "Prepare a new run with a larger max_queries for the full selected scope."
+        LARGER_BUDGET_ACTION
     } else {
-        "Prepare a new run with fewer measurements per run."
+        FEWER_MEASUREMENTS_ACTION
     }
 }
 
@@ -2554,7 +2644,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
         ("DISCOVERY_EVIDENCE", discovery::ALL_QUIET_SOURCES) => (
             "DISCOVERY_EVIDENCE",
             "Every selected source had zero events in the window.",
-            FULL_STEP,
+            ALL_QUIET_ACTION,
         ),
         ("DISCOVERY_EVIDENCE", discovery::EMPTY_FIELD_LISTING) => (
             "DISCOVERY_EVIDENCE",
@@ -4485,10 +4575,7 @@ fn apply_locked_with_capture(
                     if !crate::setup_cli::private_input_exists(relay_path)
                         .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                     {
-                        return Err(discovery_run_failure(
-                            index,
-                            "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-                        ));
+                        return Err(discovery_run_failure(index, RUN_FILE_MISSING));
                     }
                     storage::Writer::acquire(relay_path)
                         .map(Some)
@@ -4558,7 +4645,8 @@ fn apply_locked_with_capture(
                         !mcp::is_resumable(&relay),
                         relay.request.max_queries,
                     );
-                    next_action = Some(if retained_row_limit(&relay) {
+                    next_action = ended_search_action(index, &relay);
+                    let guidance = if retained_row_limit(&relay) {
                         if failure.code != "SEARCH_ROW_LIMIT" {
                             diagnostics
                                 .push(Diagnostic::error("SEARCH_ROW_LIMIT", ROW_LIMIT_REASON));
@@ -4566,7 +4654,8 @@ fn apply_locked_with_capture(
                         retained_row_limit_action(&relay)
                     } else {
                         guidance
-                    });
+                    };
+                    next_action.get_or_insert_with(|| guidance.to_owned());
                     diagnostics.push(failure);
                 }
                 let relay_quiet = mcp::quiet_source_ids(&relay)
@@ -4669,10 +4758,7 @@ fn apply_locked_with_capture(
                 if !crate::setup_cli::private_input_exists(path)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 {
-                    return Err(discovery_run_failure(
-                        index,
-                        "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-                    ));
+                    return Err(discovery_run_failure(index, RUN_FILE_MISSING));
                 }
                 let relay = mcp::inspect_state(path)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
@@ -4688,9 +4774,7 @@ fn apply_locked_with_capture(
                 && matches!(&action, InventoryAction::ResumeDiscovery { .. })
                 && state.refresh_blocked()
             {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before resuming discovery.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
         }
         let prepared = preflight_prepare_discovery(&state, &action, &now, prior)?;
@@ -5523,15 +5607,37 @@ enum DiscoveryStepAdvice {
     LegacyFrontier,
     Reserve,
     Resume,
+    TimedOut,
+    TimedOutAgain,
+    RecentTimedOut,
+    RecentTimedOutAgain,
+    NotStarted,
+    NotStartedLast,
+    FailedAfterStart,
+    FailedAfterStartAgain,
+    Poll,
 }
 
+/// What `prepare-discovery` needs to measure the same sources again.
+const NEW_RUN_FIELDS: &str =
+    "start, end, max_queries and max_seconds, plus the source_ids and field options of this run";
+
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 14] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
         Self::Reserve,
         Self::Resume,
+        Self::TimedOut,
+        Self::TimedOutAgain,
+        Self::RecentTimedOut,
+        Self::RecentTimedOutAgain,
+        Self::NotStarted,
+        Self::NotStartedLast,
+        Self::FailedAfterStart,
+        Self::FailedAfterStartAgain,
+        Self::Poll,
     ];
 
     fn message(self, index: usize) -> String {
@@ -5541,8 +5647,7 @@ impl DiscoveryStepAdvice {
                 cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search.{}",
-                cancellation_advice(index)
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error that shows that the search never started, for example an expired sign-in, a rate limit or no connection, correct the cause, save next-probe's cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. After resume-discovery the run hands the search out again and counts it. If the search may have started, the outcome is \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence, or \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\"."
             ),
             Self::LegacyFrontier => format!(
                 "Read the full discovery-step output for run_index={index} for the exact arguments of the listed probes. Submit their saved results as discovery-step answers."
@@ -5553,13 +5658,40 @@ impl DiscoveryStepAdvice {
             Self::Resume => {
                 format!("Submit resume-discovery with run_index={index} to continue this run.")
             }
+            Self::TimedOut => format!(
+                "The last search of run_index={index} timed out. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+            ),
+            Self::TimedOutAgain => format!(
+                "The last search of run_index={index} timed out, and more searches do not change that. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}."
+            ),
+            Self::RecentTimedOut => format!(
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+            ),
+            Self::RecentTimedOutAgain => format!(
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window, and more searches do not change that. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}."
+            ),
+            Self::NotStarted => format!(
+                "The search tool refused to start the last search of run_index={index}, so nothing ran. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit resume-discovery with run_index={index}."
+            ),
+            Self::NotStartedLast => format!(
+                "The search tool refused to start the last search of run_index={index}, so nothing ran, and this run has no searches left. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit prepare-discovery: {NEW_RUN_FIELDS}."
+            ),
+            Self::FailedAfterStart => format!(
+                "The last search of run_index={index} started and then failed. Submit resume-discovery with run_index={index} to try it once more. If it fails again, submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+            ),
+            Self::FailedAfterStartAgain => format!(
+                "The last search of run_index={index} started and then failed. Submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+            ),
+            Self::Poll => format!(
+                "Submit next-probe with run_index={index} and no answer, and follow its next_action."
+            ),
         }
     }
 }
 
 fn cancellation_advice(index: usize) -> String {
     format!(
-        " If the host confirms this exact attempt was cancelled and cleaned up, save next-probe's cancellation_report with outcome \"cancelled\", cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", then submit settle-cancelled-discovery with run_index={index}."
+        " If no answer can be had, save next-probe's cancellation_report with what the host confirms for this exact attempt: outcome \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", outcome \"not-started\" with recorded_at and evidence, or outcome \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence. Then submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}."
     )
 }
 
@@ -5605,6 +5737,7 @@ fn action_summary(action: &Value) -> Value {
         compact["not_applied_count"] = json!(count);
     }
     if let Some(relay) = compact.get_mut("relay").and_then(Value::as_object_mut) {
+        relay.remove("outstanding_probe");
         if let Some(probes) = relay.remove("probes") {
             relay.insert(
                 "pending_probe_count".into(),
@@ -5746,6 +5879,17 @@ fn action_brief(action: &Value) -> Value {
     if !diagnostics.is_empty() {
         compact["diagnostics"] = json!(diagnostics);
     }
+    // Fixed instructions, parameterized only by the selected run's numeric index.
+    let fixed_advice = |next: &str| {
+        action["run_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .is_some_and(|index| {
+                DiscoveryStepAdvice::ALL
+                    .into_iter()
+                    .any(|advice| advice.message(index) == next)
+            })
+    };
     if let Some((_, _, guidance)) = terminal {
         compact["next_action"] = json!(match action["next_action"].as_str() {
             Some(next)
@@ -5762,11 +5906,17 @@ fn action_brief(action: &Value) -> Value {
                 | ROW_LIMIT_DEADLINE_ACTION
                 | EARLIER_LISTING_ACTION
                 | LEGACY_SEARCH_ACTION
-        ) || next
-            .strip_prefix("Inspect discovery run_index=")
-            .and_then(|rest| rest.split_once(' '))
-            .and_then(|(index, _)| index.parse::<usize>().ok())
-            .is_some_and(|index| sibling_blocker_action(index) == next))
+                | ALL_QUIET_ACTION
+                | LOCAL_DEADLINE_ACTION
+                | LARGER_BUDGET_ACTION
+                | FEWER_MEASUREMENTS_ACTION
+                | CURRENT_INVENTORY_ACTION
+        ) || fixed_advice(next)
+            || next
+                .strip_prefix("Inspect discovery run_index=")
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(index, _)| index.parse::<usize>().ok())
+                .is_some_and(|index| sibling_blocker_action(index) == next))
     {
         compact["next_action"] = json!(next);
     }
@@ -5787,8 +5937,9 @@ fn action_brief(action: &Value) -> Value {
         compact["captured"] = json!({"retrieved_at":captured["retrieved_at"],
             "rows":captured["rows"],"at_row_ceiling":captured["at_row_ceiling"]});
     }
-    if let Some(next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT)) =
-        action["next_action"].as_str()
+    if let Some(
+        next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT | inventory::IMPORT_REFRESH),
+    ) = action["next_action"].as_str()
     {
         compact["next_action"] = json!(next);
     }
@@ -5861,31 +6012,20 @@ fn action_brief(action: &Value) -> Value {
         compact["pending_probe_count"] = json!(probes.len());
     }
     let paused = action["relay"]["status"] == "paused";
-    if paused
+    if (paused
         || matches!(
             action["relay"]["status"].as_str(),
             Some("needs-probes" | "cleanup-pending" | "cancel-requested")
         )
-        || (action.get("relay").is_none() && action["run_index"].is_u64())
+        || (action.get("relay").is_none() && action["run_index"].is_u64()))
+        && let Some(next) = action["next_action"].as_str()
+        && action["run_status"] != "failed"
     {
-        // Only project fixed instructions parameterized by the selected run's numeric index.
-        if let Some(next) = action["next_action"].as_str()
-            && action["run_status"] != "failed"
-        {
-            let approved = action["run_index"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .is_some_and(|index| {
-                    DiscoveryStepAdvice::ALL
-                        .into_iter()
-                        .any(|advice| advice.message(index) == next)
-                });
-            // A paused run keeps any fixed step projected above.
-            if approved {
-                compact["next_action"] = json!(next);
-            } else if !paused {
-                compact["next_action"] = json!(FULL_STEP);
-            }
+        // A paused run keeps any fixed step projected above.
+        if fixed_advice(next) {
+            compact["next_action"] = json!(next);
+        } else if !paused {
+            compact["next_action"] = json!(FULL_STEP);
         }
     }
     // The cost figures are counts, so they fit the brief budget whatever else the action holds.
@@ -6613,15 +6753,13 @@ fn check_retained_run(relay: &mcp::State, earlier_ended: bool) -> Result<(), Dia
             "cancel-requested" | "cleanup-pending"
         )
     {
-        return Err(fail(
-            "A retained discovery search has unresolved termination or cleanup. Reconcile that exact attempt before another discovery search.",
-        ));
+        return Err(fail(UNRESOLVED_DISCOVERY));
     }
     match relay.status.as_str() {
         "activated" => Ok(()),
         "failed" | "paused" if mcp::is_resumable(relay) => Ok(()),
         _ => Err(fail(
-            "A retained discovery run is unfinished or its legacy termination is uncertain. Explicitly pause or reconcile it before another discovery search.",
+            "A retained discovery run is unfinished or its legacy termination is uncertain. Submit next-probe with this run_index to continue it, or pause-discovery to set it aside, before another discovery search.",
         )),
     }
 }
@@ -6804,9 +6942,7 @@ fn preflight_prepare_discovery(
         return Ok(None);
     };
     if state.refresh_blocked() {
-        return Err(fail(
-            "Reconcile the unresolved refresh before preparing a new discovery run.",
-        ));
+        return Err(fail(inventory::UNRESOLVED_REFRESH));
     }
     let request = state.discovery_request(
         start.clone(),
@@ -7031,10 +7167,7 @@ fn check_retained_searches_with_prior(
         if !crate::setup_cli::private_input_exists(path)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
         {
-            return Err(discovery_run_failure(
-                index,
-                "Retained discovery checkpoint is missing; reconcile it before preparing another run.",
-            ));
+            return Err(discovery_run_failure(index, RUN_FILE_MISSING));
         }
         let relay = mcp::inspect_state(path)
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
@@ -7140,9 +7273,7 @@ fn apply(
                 ));
             }
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before optional capability checks.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7214,9 +7345,7 @@ fn apply(
             session_id,
         } => {
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before a capability search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7336,9 +7465,7 @@ fn apply(
             execution_context_id,
         } => {
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the outstanding refresh before resuming capability checks.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             check_capability_attempts_settled(state)?;
             check_retained_searches(state, None, None, now)?;
@@ -7430,7 +7557,7 @@ fn apply(
             Ok(
                 json!({"attempt_id":attempt_id,"phase":"dispatched","tool":"falcon_search_ngsiem","arguments":arguments,
                 "search_budget":{"max_queries":1,"max_seconds":max_seconds,"enforced_by":"verified-provider-search-lifetime"},
-                "executes_searches":false,"next_action":"The dispatch is durably reserved. Execute exactly once through the verified host session. Save the entire result and exact settlement evidence; do not retry after a lost response. Reconcile termination before another attempt."}),
+                "executes_searches":false,"next_action":"The dispatch is durably reserved. Execute exactly once through the verified host session. Save the entire result and exact settlement evidence; do not retry after a lost response. Submit settle-refresh with this attempt_id and evidence_file, and after a completed search import-refresh with this attempt_id, result_file and retrieved_at."}),
             )
         }
         InventoryAction::SettleRefresh {
@@ -7440,10 +7567,16 @@ fn apply(
             distinct_from_state(path, Path::new(&evidence_file))?;
             let raw = observation_input(Path::new(&evidence_file), 64 * 1024)?;
             state.settle_refresh(&attempt_id, &raw, now)?;
-            Ok(
-                json!({"attempt_id":attempt_id,"refresh_blocked":state.refresh_blocked(),"executes_searches":false,
-                "evidence_basis":"caller-attested exact-attempt host termination evidence"}),
-            )
+            let mut reply = json!({"attempt_id":attempt_id,"refresh_blocked":state.refresh_blocked(),"executes_searches":false,
+                "evidence_basis":"caller-attested exact-attempt host termination evidence"});
+            if state
+                .refresh_attempts
+                .iter()
+                .any(|attempt| attempt.id == attempt_id && attempt.awaits_import())
+            {
+                reply["next_action"] = json!(inventory::IMPORT_REFRESH);
+            }
+            Ok(reply)
         }
         InventoryAction::ImportRefresh {
             attempt_id,
@@ -7531,9 +7664,7 @@ fn apply(
         } => {
             check_retained_searches(state, None, None, now)?;
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before preparing a new search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             Ok(
                 match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
@@ -7980,12 +8111,29 @@ fn apply(
                                         .to_owned(),
                                 )
                             } else {
-                                discovery_step_advice(
-                                    run_index,
-                                    !mcp::is_resumable(&relay),
-                                    mcp::has_in_flight(&relay),
-                                    &output,
-                                )
+                                (relay_failure_cause(&relay)
+                                    .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES))
+                                .then(|| ALL_QUIET_ACTION.to_owned())
+                                .or_else(|| {
+                                    let action = ended_search_action(run_index, &relay)?;
+                                    let resumable = relay.status != "paused"
+                                        || run_index + 1 == state.discovery_runs.len()
+                                            && retained_search_blocker(state, path, run_index, now)
+                                                .is_none();
+                                    Some(if resumable {
+                                        action
+                                    } else {
+                                        DiscoveryStepAdvice::Poll.message(run_index)
+                                    })
+                                })
+                                .or_else(|| {
+                                    discovery_step_advice(
+                                        run_index,
+                                        !mcp::is_resumable(&relay),
+                                        mcp::has_in_flight(&relay),
+                                        &output,
+                                    )
+                                })
                             };
                             let mut reply = json!({"relay":output});
                             if let Some(advice) = advice {
@@ -8031,9 +8179,7 @@ fn apply(
         } => {
             let run_index = discovery_run_index(state, run_index)?;
             if state.refresh_blocked() {
-                return Err(fail(
-                    "Reconcile the unresolved refresh before dispatching a discovery search.",
-                ));
+                return Err(fail(inventory::UNRESOLVED_REFRESH));
             }
             let selected = state
                 .discovery_runs
@@ -8108,14 +8254,16 @@ fn apply(
             sync_quiet_sources(run, &output);
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+            let settled = mcp::inspect_state(Path::new(&run.state_path))
+                .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             Ok(json!({"relay":output,
-                "next_action":DiscoveryStepAdvice::Resume.message(run_index),"executes_searches":false}))
+                "next_action":settled_run_action(state, path, run_index, &settled, now),"executes_searches":false}))
         }
         InventoryAction::ResumeDiscovery { run_index } => {
             let run_index = discovery_run_index(state, run_index)?;
             if state.capability_blocked() {
                 return Err(fail(
-                    "Reconcile outstanding capability termination before resuming discovery.",
+                    "A capability search has unresolved termination. Submit its terminal settlement with submit-capability before resuming discovery.",
                 ));
             }
             check_retained_searches(state, None, Some(run_index), now)?;
@@ -8141,7 +8289,13 @@ fn apply(
                 }
                 None => {
                     let mut reply = json!({"relay":output,"executes_searches":false});
-                    if let Some(advice) = discovery_step_advice(run_index, false, false, &output) {
+                    let advice = if output.status == "failed" {
+                        let relay_path = &state.discovery_runs[run_index].state_path;
+                        ended_search_action(run_index, &mcp::inspect_state(Path::new(relay_path))?)
+                    } else {
+                        discovery_step_advice(run_index, false, false, &output)
+                    };
+                    if let Some(advice) = advice {
                         reply["next_action"] = json!(advice);
                     }
                     reply
