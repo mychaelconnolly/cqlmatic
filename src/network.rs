@@ -3179,6 +3179,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refused_sign_in_sends_the_user_to_the_credentials() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        for (status, refused) in [
+            (400, true),
+            (401, true),
+            (403, true),
+            (404, true),
+            (429, false),
+            (500, false),
+            (502, false),
+            (503, false),
+            (504, false),
+        ] {
+            let reply = || MockReply::Json(status, json!({}));
+            let (base, _, server) = run_loopback_mock(vec![reply(), reply()]);
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5));
+            let sign_in = client.sign_in().unwrap_err().diagnostic;
+            let cleanup = client
+                .try_stop("synthetic_view", "example-job", deadline())
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(sign_in.code, "AUTH_REJECTED");
+            assert_eq!(cleanup.code, "AUTH_REJECTED");
+            for text in [sign_in.message.clone(), cleanup.reason()] {
+                assert!(text.contains(&format!("HTTP {status}")), "{text}");
+                assert_eq!(text.contains("region, credentials, and scopes"), refused);
+                assert_eq!(text.contains("did not refuse the credentials"), !refused);
+            }
+            assert_eq!(sign_in.message.contains("later"), !refused, "{sign_in:?}");
+        }
+    }
+
+    #[test]
     fn oauth_transport_and_decode_failures_before_post_confirm_non_start_with_zero_job_posts() {
         let cases: Vec<(&str, MockReply, &str)> = vec![
             ("oauth-drop", MockReply::DropConnection, "AUTH_TRANSPORT"),
