@@ -1349,6 +1349,17 @@ fn bounded_fieldset_query(
     checked_query(query)
 }
 
+/// The source that a field listing was asked for.
+pub fn listed_source_id(r: &DiscoverRequest, query: &str) -> Option<String> {
+    const LISTING: &str = " | fieldset()";
+    let (asked, _) = query.split_once(LISTING)?;
+    let is_asked = |s: &&Scope| {
+        bounded_fieldset_query(s, vec![], 1)
+            .is_ok_and(|own| own.split_once(LISTING).is_some_and(|(own, _)| own == asked))
+    };
+    r.sources.iter().find(is_asked).map(source_id)
+}
+
 fn fieldset_listing(query: &str, rows: &[Value]) -> Result<FieldListing, Diagnostic> {
     let limit = listing_limit(query);
     if let Some(limit) = limit.filter(|limit| rows.len() > *limit) {

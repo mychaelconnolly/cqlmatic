@@ -1298,6 +1298,27 @@ fn a_bound_parser_outweighs_a_form_without_a_current_observation() {
 }
 
 #[test]
+fn a_bound_parser_names_the_other_form_as_a_query_takes_it() {
+    let temp = Temp::new();
+    let proof = &["prov:observed"];
+    let field = documented_field(&alpha_id(), "#user\u{a0}id", proof);
+    let pack = tag_form_pack(false, vec![field]);
+    let state = inventory_with_parser(&temp, &pack, r#""user\u00A0id" := 1"#, &[]);
+    let checked = check_query(
+        &format!(r#"{ALPHA_LABEL} | "user\u00A0id"=*"#),
+        Some(&pack),
+        Some(evidence_for(&pack, Some(&state))),
+        false,
+    );
+    let notice = warnings(&checked, "CQL_PARSER_UNREVIEWED");
+    assert_eq!(notice.len(), 1, "{checked:?}");
+    assert!(
+        notice[0].contains(r##"declares "user\u00A0id", but the map lists `"#user\u00A0id"` as"##),
+        "{notice:?}"
+    );
+}
+
+#[test]
 fn tag_form_advice_prefers_observed_tag_to_a_bound_parser_declaration() {
     let temp = Temp::new();
     for partial in [false, true] {

@@ -739,6 +739,80 @@ fn accepted_field_form_advice_records_the_requested_fields() {
 }
 
 #[test]
+fn status_shows_the_names_of_a_sample_as_a_query_takes_them() {
+    let dir = Temp::new();
+    dir.confirm_with_pack();
+    let query = r#"// cqlmatic accept CQL_UNMAPPED_FIELD: inspect them
+#type=synthetic #repo="synthetic\u00A0repo" | table(["user\u00A0name", "zero\u200Bwidth", "two words", plain])"#;
+    let rows = json!([{"user\u{a0}name": "example", "plain": "example"}]);
+    dir.capture_silent(post_search(query, rows_body(rows)));
+    let text = dir.status_text();
+    let sample = text.lines().find(|line| line.contains("field sample"));
+    let sample = sample.unwrap_or_else(|| panic!("{text}"));
+    for name in [
+        r#"#repo="synthetic\u00A0repo""#,
+        r#" "user\u00A0name"="#,
+        r#" "zero\u200Bwidth"="#,
+        r#" "two words"="#,
+        " plain=",
+    ] {
+        assert!(sample.contains(name), "{name}: {sample}");
+    }
+}
+
+#[test]
+fn a_saved_check_keeps_the_names_that_need_quotes() {
+    let dir = Temp::new();
+    dir.confirm_with_pack();
+    let query = r#"// cqlmatic accept CQL_UNMAPPED_FIELD: inspect them
+#type=synthetic | table(["one, two", "say \"hi\"", "a\", b", "user\u00A0name", "two words", plain])"#;
+    let (code, checked) = dir.check_json(query);
+    assert_eq!(code, 0, "{checked}");
+    let rows = json!([{"one, two": "example", "two words": "example", "plain": "example"}]);
+    dir.capture_silent(post_search(query, rows_body(rows)));
+
+    let status = dir.status_json(&[]);
+    let outcome = &status["capture"]["accepted_field_outcomes"][0];
+    assert_eq!(outcome["field_source"], "check-record", "{outcome}");
+    let fields: Vec<_> = outcome["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| {
+            (
+                field["field"].as_str().unwrap(),
+                field["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("a\", b", "empty-in-sample"),
+            ("one, two", "populated"),
+            ("plain", "populated"),
+            ("say \"hi\"", "empty-in-sample"),
+            ("two words", "populated"),
+            ("user\u{a0}name", "empty-in-sample"),
+        ],
+        "{outcome}"
+    );
+
+    let (_, rechecked) = dir.check_json(query);
+    let rechecked = rechecked["diagnostics"].as_array().unwrap();
+    for name in [r#""one, two""#, r#""user\u00A0name""#, "plain"] {
+        let start = format!("Accepted field {name} (scope ");
+        assert!(
+            rechecked.iter().any(|diagnostic| {
+                diagnostic["code"] == "CQL_CAPTURE_FIELD_SAMPLE"
+                    && diagnostic["message"].as_str().unwrap().starts_with(&start)
+            }),
+            "{name}: {rechecked:?}"
+        );
+    }
+}
+
+#[test]
 fn matched_check_record_reports_each_accepted_field_separately_and_keeps_raw_values_out() {
     let dir = Temp::new();
     dir.confirm_with_pack();

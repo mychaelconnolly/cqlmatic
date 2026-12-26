@@ -5526,14 +5526,15 @@ fn ground(
         .into_iter()
         .map(|(source, fields)| {
             let location = unexported_locations.get(&source).copied().flatten();
-            let listed = fields.iter().cloned().collect::<Vec<_>>().join(", ");
+            let name = crate::language::ast::field;
+            let listed = fields.iter().map(|f| name(f)).collect::<Vec<_>>().join(", ");
             let verb = if fields.len() == 1 { "is" } else { "are" };
             let message = match source {
                 Exporter::QueryExport(label) => {
                     let prefix = format!("{label}.");
                     let example = fields
                         .iter()
-                        .map(|f| f.strip_prefix(&prefix).unwrap_or(f.as_str()))
+                        .map(|f| name(f.strip_prefix(&prefix).unwrap_or(f.as_str())))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!(
@@ -5630,7 +5631,7 @@ fn ground(
                     if environment::plain_event_name(name) {
                         name.clone()
                     } else {
-                        format!("{name:?}")
+                        quote(name)
                     }
                 }),
                 5,
@@ -5948,7 +5949,10 @@ fn ground(
             Some(basis) => {
                 let others = fields
                     .iter()
-                    .map(|field| format!("`{}`", other_form_name(field).1))
+                    .map(|field| {
+                        let name = other_form_name(field).1;
+                        format!("`{}`", crate::language::ast::field(&name))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
@@ -6206,7 +6210,8 @@ fn ground(
         let diagnostic = warning_at(
             "CQL_DROPPED_FIELD",
             format!(
-                "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+                "{} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it.",
+                crate::language::ast::named_field(&field)
             ),
             location,
         );

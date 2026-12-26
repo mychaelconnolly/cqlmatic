@@ -124,8 +124,13 @@ impl Temp {
         diagnostic["message"].as_str().unwrap().to_owned()
     }
     fn status(&self) -> Value {
+        self.status_with(&["--json"])
+    }
+    fn status_with(&self, form: &[&str]) -> Value {
         let output = cli_support::command_in(&self.0)
-            .args(["status", "--json", "--state"])
+            .arg("status")
+            .args(form)
+            .arg("--state")
             .arg(self.state())
             .output()
             .unwrap();
@@ -464,6 +469,111 @@ fn a_reserved_search_is_not_offered_after_the_time_limit() {
     assert_names(step, "resume-discovery", &["run_index=0", "max_seconds"]);
     dir.call(json!({"kind":"resume-discovery","run_index":0,"max_seconds":600}));
     assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+/// A run that was paused while its search was out.
+fn cancelling_run(dir: &Temp) -> Value {
+    dir.quick("sources-only", &["synthetic"]);
+    let prepared = dir.call(prepare(DAY, 10));
+    dir.poll();
+    dir.call(json!({"kind":"pause-discovery","run_index":0}));
+    prepared["status"]["discovery_runs"][0]["state_path"].clone()
+}
+
+#[test]
+fn a_run_that_waits_for_its_last_search_names_both_ways_to_settle_it() {
+    for never_ran in [false, true] {
+        let dir = Temp::new();
+        cancelling_run(&dir);
+        let waiting = dir.poll();
+        assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+        let step = next(&waiting);
+        assert_names(step, "answer", &["run_index=0", "saved original result"]);
+        assert_names(step, "settle-cancelled-discovery", &REPORT);
+        assert!(step.contains("not-started"), "{step}");
+        assert_names(step, "resume-discovery", &["run_index=0"]);
+        assert!(!step.contains("max_seconds"), "{step}");
+        // A brief reply has no report, so the step says where it is.
+        let brief = dir.brief(json!({"kind":"next-probe","run_index":0}))["action"].clone();
+        assert_eq!(next(&brief), step);
+        assert!(brief.get("cancellation_report").is_none(), "{brief}");
+        assert!(step.contains("without --brief"), "{step}");
+
+        let settled = if never_ran {
+            let report = dir.file("report.json", &never_started(&waiting));
+            dir.call(settle(&waiting, &report))["action"].clone()
+        } else {
+            dir.answer(&waiting, &json!({"result":[{"events":10}]}))
+        };
+        assert_names(next(&settled), "resume-discovery", &["run_index=0"]);
+        assert_eq!(dir.poll()["state"], "paused");
+        dir.call(json!({"kind":"resume-discovery","run_index":0}));
+        assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    }
+}
+
+#[test]
+fn a_pause_with_a_search_out_names_the_step_that_next_probe_names() {
+    let dir = Temp::new();
+    let run = cancelling_run(&dir);
+    let pause = json!({"kind":"pause-discovery","run_index":0});
+    for expired in [false, true] {
+        if expired {
+            let_the_time_run_out(std::path::Path::new(run.as_str().unwrap()));
+        }
+        let waiting = dir.poll();
+        assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+        let step = next(&waiting);
+        assert_names(step, "next-probe", &["answer", "run_index=0"]);
+        assert_eq!(step.contains("max_seconds"), expired, "{step}");
+        for brief in [false, true] {
+            let paused = dir.reply(pause.clone(), brief)["action"].clone();
+            assert_eq!(next(&paused), step, "{paused}");
+        }
+    }
+}
+
+#[test]
+fn a_run_that_waits_for_its_last_search_after_the_time_limit_asks_for_more_time() {
+    let dir = Temp::new();
+    let run = cancelling_run(&dir);
+    let_the_time_run_out(std::path::Path::new(run.as_str().unwrap()));
+    let waiting = dir.poll();
+    assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+    let step = next(&waiting);
+    assert_names(step, "settle-cancelled-discovery", &REPORT);
+    assert_names(step, "resume-discovery", &["run_index=0", "max_seconds"]);
+    let report = dir.file("report.json", &never_started(&waiting));
+    dir.call(settle(&waiting, &report));
+    dir.call(json!({"kind":"resume-discovery","run_index":0,"max_seconds":600}));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
+
+#[test]
+fn a_paused_run_behind_an_open_capability_check_names_that_check() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["synthetic"]);
+    assert_eq!(full_map(&dir, DAY, &[], rows)["state"], "complete");
+    dir.call(prepare(HOUR, 60));
+    dir.call(json!({"kind":"pause-discovery","run_index":1}));
+    let session = json!({"execution_context_id":"synthetic-auth","session_id":"synthetic-session"});
+    let host = dir.file("host.json", &host_evidence(1));
+    let prepared = dir.call(with(
+        &session,
+        json!({"kind":"prepare-capabilities","case_ids":["array-union"],
+            "host_evidence_file":host,"max_queries":2,"max_seconds":60}),
+    ));
+    dir.call(with(
+        &session,
+        json!({"kind":"dispatch-capability","case_id":"array-union",
+            "run_id":prepared["action"]["capability"]["run_id"]}),
+    ));
+    for brief in [false, true] {
+        let polled = dir.reply(json!({"kind":"next-probe","run_index":1}), brief);
+        assert_eq!(polled["action"]["state"], "paused", "{polled}");
+        let step = next(&polled["action"]);
+        assert_names(step, "submit-capability", &["capability attempt"]);
+    }
 }
 
 #[test]
@@ -1153,6 +1263,32 @@ fn a_pending_value_sample_names_the_field_and_how_to_get_it() {
 }
 
 #[test]
+fn a_pending_value_sample_names_an_invisible_character_as_a_request_takes_it() {
+    const NAME: &str = "user\u{a0}name";
+    let answer = |query: &str| {
+        let rows = rows(&query.replace(r"user\u00A0name", "user")).to_string();
+        serde_json::from_str(&rows.replace("\"user\"", &json!(NAME).to_string())).unwrap()
+    };
+    let dir = Temp::new();
+    dir.confirm(&["synthetic"]);
+    full_map(&dir, HOUR, &[NAME], |_| json!([{"total":0}]));
+    let done = full_map(&dir, DAY, &[], answer);
+    assert_eq!(done["state"], "complete", "{done}");
+    let status = dir.status();
+    let steps = status["sources"][0]["next_actions"].as_array().unwrap();
+    let step = steps.iter().filter_map(Value::as_str);
+    let step = step.clone().find(|step| step.contains("value_fields"));
+    let step = step.unwrap_or_else(|| panic!("{steps:?}"));
+    let shown = step.split_once("values of ").unwrap().1;
+    let shown = shown.split_once(" and got none").unwrap().0;
+    let name: String = serde_json::from_str(shown).unwrap_or_else(|e| panic!("{shown}: {e}"));
+    assert_eq!(name, NAME);
+    assert!(shown.is_ascii(), "{shown}");
+    assert_eq!(full_map(&dir, DAY, &[&name], answer)["state"], "complete");
+    assert_eq!(dir.status()["sources"][0]["measurements"], "done");
+}
+
+#[test]
 fn values_are_not_asked_for_in_a_mode_that_measures_none() {
     let dir = Temp::new();
     dir.confirm(&["synthetic"]);
@@ -1224,6 +1360,108 @@ fn a_run_with_only_quiet_sources_names_the_quiet_step() {
     let id = quiet["quiet_sources"][0]["source_id"].clone();
     dir.call(json!({"kind":"confirm-quiet-source","source_id":id,
         "reason":"The synthetic device is off","reviewed_at":"2026-01-02T00:00:00Z"}));
+}
+
+#[test]
+fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["silent", "synthetic"]);
+    let answer = |query: &str| {
+        if query.contains("silent") && query.contains("| fieldset()") {
+            json!([])
+        } else {
+            rows(query)
+        }
+    };
+    let failed = full_map(&dir, DAY, &[], answer);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    let step = next(&failed);
+    let fields = ["source_ids", "another window with events"];
+    assert_names(step, "discovery run", &fields);
+    assert_names(step, "next-probe", &["without --brief", "source_id"]);
+    assert_same_step_everywhere(&dir, step);
+
+    let silent = dir.poll()["source_id"].clone();
+    let status = dir.status();
+    // Another run over the same sources would fail in the same way.
+    let points_to = |index: usize| first_step_names_failure(&dir, index);
+    assert!(points_to(0));
+    // Without its checkpoint next-probe cannot answer for the run.
+    let checkpoint = PathBuf::from(status["discovery_runs"][0]["state_path"].as_str().unwrap());
+    let aside = checkpoint.with_extension("aside");
+    fs::rename(&checkpoint, &aside).unwrap();
+    assert!(!points_to(0));
+    fs::rename(&aside, &checkpoint).unwrap();
+    let sources = status["sources"].as_array().unwrap();
+    let (named, others): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .partition(|source| source["source_id"] == silent);
+    assert_eq!(named[0]["selectors"]["type"], "silent", "{silent}");
+    let mut run = prepare(DAY, 60);
+    run["source_ids"] = json!([others[0]["source_id"]]);
+    assert_eq!(answer_all(&dir, run, answer)["state"], "complete");
+    // One of its sources is still open.
+    assert!(points_to(0));
+    let run_silent = |end: &str, answer: &dyn Fn(&str) -> Value| {
+        let mut run = prepare(end, 60);
+        run["source_ids"] = json!([silent]);
+        answer_all(&dir, run, answer)["state"].clone()
+    };
+    assert_eq!(run_silent(DAY, &answer), "failed");
+    assert!(points_to(2));
+    assert_eq!(run_silent(HOUR, &rows), "complete");
+    assert!(!points_to(2));
+    for source in dir.status()["sources"].as_array().unwrap() {
+        assert_eq!(source["measurements"], "done", "{source}");
+    }
+    assert_eq!(run_silent(DAY, &answer), "failed");
+    assert!(points_to(4));
+    dir.call(json!({"kind":"prune","dry_run":false,"include_failed":true}));
+    assert!(!points_to(4));
+}
+
+/// Whether the first step of every status form asks for the reason of this failed run.
+fn first_step_names_failure(dir: &Temp, index: usize) -> bool {
+    let status = dir.status();
+    let first = status["next_actions"][0].as_str().unwrap();
+    let named = first.starts_with(&format!(
+        "Discovery run_index {index} failed. Before another run, send next-probe"
+    ));
+    let steps = status["next_actions"].to_string();
+    assert_eq!(
+        steps.contains("failed. Before another run"),
+        named,
+        "{steps}"
+    );
+    for status in [&status, &dir.status_with(&["--json", "--brief"])] {
+        assert_eq!(
+            status["completion_detail"]["next_action"], first,
+            "{status}"
+        );
+    }
+    named
+}
+
+#[test]
+fn a_failed_run_is_no_next_step_when_nothing_is_left_to_measure() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["synthetic"]);
+    let empty = |query: &str| {
+        if query.contains("| fieldset()") {
+            json!([])
+        } else {
+            rows(query)
+        }
+    };
+    let failed = answer_all(&dir, prepare(DAY, 60), empty);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(first_step_names_failure(&dir, 0));
+    dir.call(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
+    assert_eq!(
+        answer_all(&dir, prepare(DAY, 60), rows)["state"],
+        "complete"
+    );
+    assert!(!first_step_names_failure(&dir, 0));
 }
 
 #[test]

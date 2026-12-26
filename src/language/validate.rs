@@ -644,26 +644,27 @@ impl Checker<'_> {
                 continue;
             }
             let mut code = "CQL_DROPPED_FIELD";
+            let shown = named_field(field);
             let message = if removed.contains(field) {
                 format!(
-                    "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+                    "{shown} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
                 )
             } else {
                 match origin {
                     ProjectionOrigin::CreateEvents => {
                         code = "CQL_SYNTHETIC_FIELD_BEFORE_PARSE";
                         format!(
-                            "createEvents emits raw strings, so '{field}' does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
+                            "createEvents emits raw strings, so {shown} does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
                         )
                     }
                     ProjectionOrigin::Correlate => format!(
-                        "'{field}' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
+                        "{shown} is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
                     ),
                     ProjectionOrigin::ReadFile => format!(
-                        "'{field}' is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
+                        "{shown} is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
                     ),
                     ProjectionOrigin::Projected => format!(
-                        "'{field}' is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
+                        "{shown} is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
                     ),
                 }
             };

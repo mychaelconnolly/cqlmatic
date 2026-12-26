@@ -10,6 +10,7 @@ use cqlmatic::{
     discovery,
     environment::{self, Pack},
     inventory::{self, *},
+    language::ast::quote,
     mcp, network, storage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -273,6 +274,7 @@ const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
 const INVENTORY_EXISTS: &str = "Inventory already exists; ";
 const UNRESOLVED_DISCOVERY: &str = "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search.";
+const UNRESOLVED_CAPABILITY: &str = "A capability attempt is unresolved. Submit its terminal settlement with submit-capability before another inventory search; status marks its checkpoint termination_pending.";
 const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restore the file at this run's state_path in full status before preparing another run.";
 const INVENTORY_STATE_LIMIT: &str = "The inventory state would exceed 256 MiB. For a parser import, supply fewer parser definitions.";
 const SNAPSHOT_PROBLEM: &str = "Cannot use retained inventory snapshot";
@@ -1502,12 +1504,12 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
                 .selectors
                 .repo
                 .as_ref()
-                .map(|repo| format!("#repo={repo:?}")),
+                .map(|repo| format!("#repo={}", quote(repo))),
             source
                 .selectors
                 .type_
                 .as_ref()
-                .map(|type_| format!("#type={type_:?}")),
+                .map(|type_| format!("#type={}", quote(type_))),
         ]
         .into_iter()
         .flatten()
@@ -1517,10 +1519,10 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
         if let Some(retained) = &source.retained_restrictions {
             restrictions.push_str("; retained");
             if let Some(sourcetype) = &retained.sourcetype {
-                restrictions.push_str(&format!(" sourcetype={sourcetype:?}"));
+                restrictions.push_str(&format!(" sourcetype={}", quote(sourcetype)));
             }
             if let Some(event_family) = &retained.event_family {
-                restrictions.push_str(&format!(" event_family={event_family:?}"));
+                restrictions.push_str(&format!(" event_family={}", quote(event_family)));
             }
             restrictions.push_str(if retained.discovery_compatible {
                 " (discovery-compatible)"
@@ -1589,8 +1591,13 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
             for seen in &quiet.other_types {
                 writeln!(
                     out,
-                    "    #type={:?}: {} events in {}/{} on view {:?}, retrieved {}",
-                    seen.type_, seen.events, seen.start, seen.end, seen.view, seen.retrieved_at
+                    "    #type={}: {} events in {}/{} on view {:?}, retrieved {}",
+                    quote(&seen.type_),
+                    seen.events,
+                    seen.start,
+                    seen.end,
+                    seen.view,
+                    seen.retrieved_at
                 )
                 .map_err(|_| fail(OUTPUT_FAILED))?;
             }
@@ -2139,14 +2146,16 @@ fn retained_search_blocker(
 ) -> Option<String> {
     let blocker =
         check_retained_searches_for_owner(state, Some(path), None, Some(index), now).err()?;
-    Some(
-        blocker
-            .pointer
-            .as_deref()
-            .and_then(|pointer| pointer.strip_prefix("/discovery_runs/"))
-            .and_then(|index| index.parse::<usize>().ok())
-            .map_or_else(|| FULL_STEP.to_owned(), sibling_blocker_action),
-    )
+    let index = blocker
+        .pointer
+        .as_deref()
+        .and_then(|pointer| pointer.strip_prefix("/discovery_runs/"))
+        .and_then(|index| index.parse::<usize>().ok());
+    Some(match index {
+        Some(index) => sibling_blocker_action(index),
+        None if blocker.message == UNRESOLVED_CAPABILITY => blocker.message,
+        None => FULL_STEP.to_owned(),
+    })
 }
 
 /// The way on for a paused run that nothing else blocks.
@@ -2245,6 +2254,7 @@ const FEWER_MEASUREMENTS_ACTION: &str = "Prepare a new run with fewer measuremen
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
 const ALL_QUIET_ACTION: &str = "Measure a window with events, which can be an earlier one. If a source is known to be quiet, submit confirm-quiet-source with its source_id, reason and reviewed_at.";
+const EMPTY_LISTING_ACTION: &str = "A source with events listed no fields, so this run cannot go on. next-probe without --brief returns its source_id. To map the other sources, prepare a new discovery run without it in source_ids. Measure this source in a run of its own over another window with events.";
 const SCOUT_BRIEF_POINTER: &str = "This brief omits the census arguments and search budget. Send the same prepare-scout request with --json and without --brief to read them; preparing again runs no search.";
 const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
 const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
@@ -2401,7 +2411,7 @@ fn next_probe(
     let mut terminal_failure = relay_failure_cause(&run.relay);
     let mut source_id = terminal_failure
         .as_ref()
-        .and_then(|d| conflicted_source_id(&run.relay, d));
+        .and_then(|d| failed_source_id(&run.relay, d));
     let mut ended_action = ended_search_action(index, &run.relay);
     let row_limited = diagnostics.iter().any(|d| d["code"] == "SEARCH_ROW_LIMIT")
         || retained_row_limit(&run.relay);
@@ -2481,7 +2491,7 @@ fn next_probe(
         terminal_failure = relay_failure_cause(&saved.relay);
         source_id = terminal_failure
             .as_ref()
-            .and_then(|d| conflicted_source_id(&saved.relay, d));
+            .and_then(|d| failed_source_id(&saved.relay, d));
         ended_action = ended_search_action(index, &saved.relay);
         outstanding = mcp::outstanding_probe_id(&saved.relay);
         cost = json!(mcp::cost(&saved.relay, 0));
@@ -2732,8 +2742,22 @@ fn next_probe_guidance(
         }
         "activation-blocked" | "activating" | "activated" =>
             "Pack activation is pending. Submit discovery-step with the same run_index and answers: [] to retry activation without another search.".to_owned(),
+        "cancel-requested" => cancel_requested_action(index, expired),
+        "superseded" => CURRENT_INVENTORY_ACTION.to_owned(),
         _ => FULL_STEP.to_owned(),
     }
+}
+
+fn cancel_requested_action(index: usize, expired: bool) -> String {
+    format!(
+        "The run pauses when its outstanding search is settled. Submit next-probe with run_index={index} and the saved original result as answer.{} Only next-probe without --brief returns the report. Then submit resume-discovery with run_index={index}{} to continue this run.",
+        cancellation_advice(index),
+        if expired {
+            " and max_seconds, 1 to 3600,"
+        } else {
+            ""
+        }
+    )
 }
 
 fn relay_failure_cause(relay: &mcp::State) -> Option<Diagnostic> {
@@ -2751,7 +2775,14 @@ fn selector_conflict(error: &Diagnostic) -> Option<&str> {
         .strip_suffix("; a broad measurement cannot replace narrower source evidence.")
 }
 
-fn conflicted_source_id(relay: &mcp::State, error: &Diagnostic) -> Option<String> {
+/// The source that a failure is about, where only one can be meant.
+fn failed_source_id(relay: &mcp::State, error: &Diagnostic) -> Option<String> {
+    if error.message == discovery::EMPTY_FIELD_LISTING {
+        // An empty listing ends the run at once, so its answer is the last one.
+        let answers = relay.answers.values();
+        let last = answers.max_by_key(|a| environment::parse_time(&a.ingested_at).ok())?;
+        return discovery::listed_source_id(&relay.request, &last.query);
+    }
     let id = selector_conflict(error)?;
     if let Some(session) = &relay.session {
         session.verified_predecessor(&relay.pack).ok()?;
@@ -2801,7 +2832,7 @@ fn relay_failure(error: &Diagnostic, legacy: bool, query_limit: u32) -> (Value, 
         ("DISCOVERY_EVIDENCE", discovery::EMPTY_FIELD_LISTING) => (
             "DISCOVERY_EVIDENCE",
             "A source with events listed no fields in the window.",
-            FULL_STEP,
+            EMPTY_LISTING_ACTION,
         ),
         (
             "DISCOVERY_EVIDENCE",
@@ -6294,7 +6325,9 @@ fn action_brief(action: &Value) -> Value {
             .is_some_and(|index| {
                 DiscoveryStepAdvice::ALL.into_iter().any(|advice| {
                     advice.message(index) == next || advice.message_with_time(index) == next
-                })
+                }) || [false, true]
+                    .into_iter()
+                    .any(|expired| cancel_requested_action(index, expired) == next)
             })
     };
     if let Some((_, _, guidance)) = terminal {
@@ -6314,6 +6347,7 @@ fn action_brief(action: &Value) -> Value {
                 | EARLIER_LISTING_ACTION
                 | LEGACY_SEARCH_ACTION
                 | ALL_QUIET_ACTION
+                | EMPTY_LISTING_ACTION
                 | LOCAL_DEADLINE_ACTION
                 | LARGER_BUDGET_ACTION
                 | FEWER_MEASUREMENTS_ACTION
@@ -7320,9 +7354,7 @@ fn capability_behind_active(
 /// Names the capability action that settles an outstanding attempt; inventory reconcile does not.
 fn check_capability_attempts_settled(state: &InventoryState) -> Result<(), Diagnostic> {
     if state.capability_blocked() {
-        return Err(fail(
-            "A capability attempt is unresolved. Submit its terminal settlement with submit-capability before another inventory search; status marks its checkpoint termination_pending.",
-        ));
+        return Err(fail(UNRESOLVED_CAPABILITY));
     }
     Ok(())
 }
@@ -8521,7 +8553,7 @@ fn apply(
                             let source_id = output
                                 .diagnostics
                                 .iter()
-                                .find_map(|d| conflicted_source_id(&relay, d));
+                                .find_map(|d| failed_source_id(&relay, d));
                             let limited = retained_row_limit(&relay);
                             if limited
                                 && !output
@@ -8554,9 +8586,17 @@ fn apply(
                                         .to_owned(),
                                 )
                             } else {
-                                (relay_failure_cause(&relay)
-                                    .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES))
-                                .then(|| ALL_QUIET_ACTION.to_owned())
+                                match relay_failure_cause(&relay)
+                                    .as_ref()
+                                    .map(|d| d.message.as_str())
+                                {
+                                    Some(discovery::ALL_QUIET_SOURCES) => Some(ALL_QUIET_ACTION),
+                                    Some(discovery::EMPTY_FIELD_LISTING) => {
+                                        Some(EMPTY_LISTING_ACTION)
+                                    }
+                                    _ => None,
+                                }
+                                .map(str::to_owned)
                                 .or_else(|| {
                                     let action = ended_search_action(run_index, &relay)?;
                                     let resumable = relay.status != "paused"
@@ -8669,7 +8709,12 @@ fn apply(
             run.elapsed_seconds = resumable_elapsed(&run.state_path)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
             let mut reply = json!({"relay":output,"executes_searches":false});
-            if output.needs_more_time {
+            if output.status == "cancel-requested" {
+                let relay = mcp::inspect_state(Path::new(&run.state_path))
+                    .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+                let expired = mcp::time_limit_passed(&relay, now);
+                reply["next_action"] = json!(cancel_requested_action(run_index, expired));
+            } else if output.needs_more_time {
                 reply["next_action"] = json!(DiscoveryStepAdvice::MoreTime.message(run_index));
             }
             Ok(reply)
