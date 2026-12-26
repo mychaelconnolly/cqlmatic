@@ -572,3 +572,39 @@ fn a_run_that_can_still_go_on_blocks_a_refresh() {
         "{brief}"
     );
 }
+
+#[test]
+fn a_source_with_earlier_events_is_told_which_window_had_them() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
+    let week = (day(1), day(8));
+    let week = (week.0.as_str(), week.1.as_str());
+    map.census(week, &[("alpha", 100), ("beta", 9)]);
+    let quiet_day: World = &[("alpha", 100, &["user"]), ("beta", 0, &[])];
+    assert_eq!(map.run(7, &["alpha", "beta"], quiet_day), "complete");
+    let step = map.source("beta")["next_actions"].to_string();
+    assert!(!step.contains("events again"), "{step}");
+    for part in [
+        "a saved census over 2026-01-01T00:00:00Z/2026-01-08T00:00:00Z",
+        "2026-01-07T00:00:00Z/2026-01-08T00:00:00Z",
+        "prepare-discovery",
+        "start 2026-01-01T00:00:00Z and end 2026-01-08T00:00:00Z",
+    ] {
+        assert!(step.contains(part), "{part}: {step}");
+    }
+
+    // The named window leads out.
+    let busy_week: World = &[("beta", 9, &["user"])];
+    assert_eq!(map.run_over(week, &["beta"], busy_week, 300), "complete");
+    map.reconcile();
+    assert!(complete(&map.brief()), "{}", map.brief());
+
+    // Events after the zero are events again, with their evidence and window.
+    assert_eq!(map.run(10, &["beta"], &[("beta", 0, &[])]), "failed");
+    map.census((&day(11), &day(12)), &[("beta", 4)]);
+    let step = map.source("beta")["next_actions"].to_string();
+    assert!(step.contains("has events again"), "{step}");
+    assert!(
+        step.contains("a saved census over 2026-01-11T00:00:00Z/2026-01-12T00:00:00Z"),
+        "{step}"
+    );
+}
