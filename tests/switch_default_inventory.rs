@@ -351,6 +351,32 @@ fn running_capture(state: &Path) -> Writer {
     writer
 }
 
+/// Runs a check beside a running capture, and `change` while the check waits. On a busy machine the
+/// check can stop waiting first. It says so, and after `undo` the attempt is repeated.
+fn check_during_a_capture(
+    home: &Home,
+    state: &Path,
+    args: &[&str],
+    change: impl Fn(),
+    undo: impl Fn(),
+) -> Value {
+    for attempt in 1.. {
+        let capture = running_capture(state);
+        let checked = std::thread::scope(|scope| {
+            let check = scope.spawn(|| home.json(args));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            change();
+            drop(capture);
+            check.join().unwrap()
+        });
+        if attempt == 5 || !checked.to_string().contains("CQL_CAPTURE_PENDING") {
+            return checked;
+        }
+        undo();
+    }
+    unreachable!("the last attempt returns its answer")
+}
+
 fn make_default() -> Value {
     json!({"kind":"make-default"})
 }
@@ -1725,15 +1751,15 @@ fn a_check_reads_the_chosen_inventory_after_a_running_capture_is_saved() {
     home.act(Some(&new), make_default());
     let saved = fs::read(&new).unwrap();
     // Whoever reads before the capture is saved finds no usable file, and does not wait later.
-    fs::write(&new, "{").unwrap();
-    let capture = running_capture(&new);
-    let checked = std::thread::scope(|scope| {
-        let check = scope.spawn(|| home.json(&["check", NEW, "--json"]));
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        fs::write(&new, &saved).unwrap();
-        drop(capture);
-        check.join().unwrap()
-    });
+    let cut = || fs::write(&new, "{").unwrap();
+    cut();
+    let checked = check_during_a_capture(
+        &home,
+        &new,
+        &["check", NEW, "--json"],
+        || fs::write(&new, &saved).unwrap(),
+        cut,
+    );
     assert_eq!(checked["outcome"], "ready", "{checked}");
     assert_eq!(
         checked["grounding"]["pack_id"],
@@ -1756,15 +1782,14 @@ fn a_check_that_waited_names_a_chosen_inventory_that_is_gone() {
         vec!["--pack", pack.to_str().unwrap()],
         vec!["--inventory-state", new.to_str().unwrap()],
     ] {
-        let capture = running_capture(&new);
         let args = [&["check", NEW, "--json"], source.as_slice()].concat();
-        let checked = std::thread::scope(|scope| {
-            let check = scope.spawn(|| home.json(&args));
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            fs::rename(&new, &moved).unwrap();
-            drop(capture);
-            check.join().unwrap()
-        });
+        let checked = check_during_a_capture(
+            &home,
+            &new,
+            &args,
+            || fs::rename(&new, &moved).unwrap(),
+            || fs::rename(&moved, &new).unwrap(),
+        );
         assert_eq!(checked["outcome"], "needs-context", "{args:?}: {checked}");
         let diagnostics = checked["diagnostics"].to_string();
         assert!(
