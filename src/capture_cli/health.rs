@@ -5,6 +5,7 @@
 //! with canonical search-argument SHA-256 consistency checks, and emits aggregate counts only.
 //! Raw queries, arguments, transcripts, session IDs, and call IDs are never retained or emitted.
 use super::{CaptureArgs, Client, MAX_TALLY_BYTES, captures_directory};
+use crate::inventory_cli::default_inventory::Selected;
 use clap::ValueEnum;
 use cqlmatic::{contracts::Diagnostic, setup::SEARCH_TOOL, sha256_hex, storage};
 use serde::Serialize;
@@ -243,7 +244,7 @@ pub(crate) struct GuardHealthOptions<'a> {
     pub events_path: &'a Path,
     pub client_filter: Option<GuardEventClient>,
     pub server_filter: Option<&'a str>,
-    pub state_path: Option<&'a Path>,
+    pub inventory: Option<&'a Selected>,
 }
 
 impl GuardHealthReport {
@@ -276,11 +277,16 @@ pub(super) fn run_cli(args: &CaptureArgs, events_path: &Path) -> Result<i32, Dia
             "Only claude-code and codex have the guard hook.",
         ));
     };
+    let inventory = args
+        .state
+        .clone()
+        .map(crate::inventory_cli::default_inventory::follow)
+        .transpose()?;
     let report = reconcile(&GuardHealthOptions {
         events_path,
         client_filter: Some(client),
         server_filter: Some(&args.server),
-        state_path: args.state.as_deref(),
+        inventory: inventory.as_ref(),
     })?;
     if args.json {
         let encoded = serde_json::to_string(&report).map_err(|_| {
@@ -303,7 +309,7 @@ pub(crate) fn inspect_for_status(
     events_path: &Path,
     client_filter: Option<GuardEventClient>,
     server_filter: Option<&str>,
-    state_path: Option<&Path>,
+    inventory: Option<&Selected>,
 ) -> Result<GuardHealthReport, Diagnostic> {
     if let Some(server) = server_filter
         && server.is_empty()
@@ -314,7 +320,7 @@ pub(crate) fn inspect_for_status(
         events_path,
         client_filter,
         server_filter,
-        state_path,
+        inventory,
     })
 }
 
@@ -1361,7 +1367,7 @@ impl Reconciler<'_> {
         self.unknowns.unverified_executed_calls = counts.unverified_executed_calls;
 
         let (state_tally, state_hooks, state_warning) =
-            read_state_capture_info(self.options.state_path);
+            read_state_capture_info(self.options.inventory);
         if let Some(warning) = state_warning {
             self.extra_warnings.push(warning);
         }
@@ -1727,16 +1733,16 @@ fn canonical_object_sha256(map: &Map<String, Value>) -> String {
 }
 
 fn read_state_capture_info(
-    state_path: Option<&Path>,
+    inventory: Option<&Selected>,
 ) -> (
     Option<BTreeMap<String, u64>>,
     Option<StateHookNote>,
     Option<String>,
 ) {
-    let Some(state) = state_path else {
+    let Some(inventory) = inventory else {
         return (None, None, None);
     };
-    let Some(dir) = captures_directory(state) else {
+    let Some(dir) = captures_directory(&inventory.path) else {
         return (None, None, None);
     };
     let mut warning = None;
@@ -1754,9 +1760,8 @@ fn read_state_capture_info(
         },
         _ => None,
     };
-    let marker_path = dir.join("hooks.json");
-    let state_hooks = match fs::metadata(&marker_path) {
-        Ok(meta) if meta.is_file() => storage::read_bytes(&marker_path, MAX_HOOK_MARKER_BYTES)
+    let state_hooks = super::hook_note(inventory).and_then(|note| {
+        storage::read_bytes(&note, MAX_HOOK_MARKER_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|note| {
@@ -1772,9 +1777,8 @@ fn read_state_capture_info(
                     server,
                     hooks,
                 })
-            }),
-        _ => None,
-    };
+            })
+    });
     (state_tally, state_hooks, warning)
 }
 
@@ -1903,7 +1907,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
 
@@ -1939,7 +1943,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "GUARD_HEALTH_INPUT");
@@ -2003,7 +2007,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
 
@@ -2046,7 +2050,7 @@ mod tests {
             events_path: &file.0,
             client_filter: Some(GuardEventClient::ClaudeCode),
             server_filter: Some("cs-mcp"),
-            state_path: None,
+            inventory: None,
         })
         .unwrap();
         assert_eq!(report.unknowns.malformed_records, 1);
