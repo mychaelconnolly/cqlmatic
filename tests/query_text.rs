@@ -78,3 +78,58 @@ fn english_no_break_space_separates_words() {
     assert_eq!(pasted.query, plain.query);
     assert!(!pasted.query.unwrap().contains('\u{a0}'));
 }
+
+#[test]
+fn square_brackets_in_text_filters_need_quotes() {
+    for query in [
+        "port=[80 TO 90]",
+        "port=[80,443]",
+        r#"user=["admin"]"#,
+        "CommandLine=*[Convert]::FromBase64String*",
+        "p=x[0]",
+        "x[y",
+        "x]",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert!(diagnostic.message.contains("double quotes"));
+        assert!(diagnostic.message.contains("in(port, values=[80, 443])"));
+        assert!(diagnostic.message.contains("range"));
+        assert_eq!(
+            diagnostic.span.as_ref().unwrap().start,
+            query.find(['[', ']']).unwrap()
+        );
+    }
+    for query in [
+        r#"CommandLine="*[Convert]::FromBase64String*""#,
+        r#"items[0]="x""#,
+        r#"array:length("items[]")"#,
+        "in(port, values=[80, 443])",
+        "port>=80 port<=90",
+        "p=/[a-z]/",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+}
+
+#[test]
+fn like_requires_a_text_pattern() {
+    for query in ["FileName like /cmd/i", "FileName like ?{value=/cmd/i}"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert!(diagnostic.message.contains("field=/pattern/"));
+        assert_eq!(
+            diagnostic.span.as_ref().unwrap().start,
+            query.find('/').unwrap()
+        );
+    }
+    for query in [
+        r#"FileName like "*cmd*""#,
+        "FileName like cmd",
+        r#"FileName like ?{value="cmd"}"#,
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+}
