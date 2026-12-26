@@ -65,25 +65,118 @@ fn field_like_identifier(text: &str) -> bool {
                 .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase()))
 }
 
+fn only_whitespace(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(char::is_whitespace)
+}
+
+/// What follows `target` in `source`, which starts with it, or with `not` and it when `negated`.
+fn after_bare_text<'a>(source: &'a str, target: &str, negated: bool) -> Option<&'a str> {
+    let source = if negated {
+        let (_, tail) = source.split_at_checked(3).filter(|(head, tail)| {
+            head.eq_ignore_ascii_case("not") && tail.starts_with(char::is_whitespace)
+        })?;
+        tail.trim_start()
+    } else {
+        source
+    };
+    source.strip_prefix(target)
+}
+
+/// Windows variables that are usually not written in capitals.
+const WINDOWS_VARIABLES: [&str; 25] = [
+    "AllUsersProfile",
+    "AppData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "ComputerName",
+    "ComSpec",
+    "HomeDrive",
+    "HomePath",
+    "LocalAppData",
+    "LogonServer",
+    "Path",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PSModulePath",
+    "Public",
+    "SystemDrive",
+    "SystemRoot",
+    "Temp",
+    "Tmp",
+    "UserName",
+    "UserProfile",
+    "WinDir",
+];
+
+/// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
+/// such as `%APPDATA%`.
+fn literal_percent(text: &str) -> bool {
+    text.match_indices('%').any(|(at, _)| {
+        let rest = &text[at + 1..];
+        if let [a, b, tail @ ..] = rest.as_bytes()
+            && a.is_ascii_hexdigit()
+            && b.is_ascii_hexdigit()
+        {
+            // In `%admin%` the two letters start a word.
+            let word = a.is_ascii_alphabetic()
+                && b.is_ascii_alphabetic()
+                && tail.first().is_some_and(u8::is_ascii_alphabetic);
+            if !word {
+                return true;
+            }
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "_()".contains(c)))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        (after.starts_with('%') || after.starts_with(":~"))
+            && (name.contains(|c: char| c.is_ascii_uppercase())
+                && !name.contains(|c: char| c.is_ascii_lowercase())
+                || WINDOWS_VARIABLES
+                    .iter()
+                    .any(|variable| variable.eq_ignore_ascii_case(name)))
+    })
+}
+
 fn bare_pattern_delimiter(c: char) -> bool {
-    c.is_whitespace() || "|(){},;<>!=\"".contains(c)
+    query_space(c) || "|(){},;<>!=\"".contains(c)
+}
+
+fn query_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
 pub(super) fn valid_literal_regex_flags(flags: &str) -> bool {
     flags.bytes().all(|flag| b"gmidF".contains(&flag))
 }
 
-fn regex_class_tail(token: &str) -> bool {
-    let mut closed = false;
+/// Find the delimiter after an opening slash. On failure, return the offset
+/// of the line break or the end of the input.
+pub(crate) fn regex_delimiter(body: &str) -> std::result::Result<usize, usize> {
+    let mut in_class = false;
     let mut escaped = false;
-    for (offset, c) in token.char_indices() {
-        if c == '/' && closed && !escaped {
-            return valid_literal_regex_flags(&token[offset + 1..]);
+    for (offset, byte) in body.bytes().enumerate() {
+        if matches!(byte, b'\n' | b'\r') {
+            return Err(offset);
         }
-        closed |= c == ']' && !escaped;
-        escaped = c == '\\' && !escaped;
+        if !escaped {
+            match byte {
+                b'/' if !in_class => return Ok(offset),
+                b'[' => in_class = true,
+                b']' => in_class = false,
+                _ => {}
+            }
+        }
+        escaped = byte == b'\\' && !escaped;
     }
-    false
+    Err(body.len())
+}
+
+fn regex_class_tail(token: &str) -> bool {
+    regex_delimiter(token).is_ok_and(|end| valid_literal_regex_flags(&token[end + 1..]))
 }
 
 /// An `=` or `!=` filter comparison whose value is an unquoted identifier-shaped word.
@@ -102,7 +195,7 @@ pub fn bare_comparisons<'a>(
     pipeline: &'a Pipeline,
     input: &str,
 ) -> Vec<(&'a Filter, BareComparison)> {
-    let Ok((_, _, comparisons)) = parse_all(input) else {
+    let Ok((_, _, comparisons, _)) = parse_all(input) else {
         return Vec::new();
     };
     let mut nodes = Vec::new();
@@ -160,7 +253,17 @@ fn comparison_nodes<'a>(pipeline: &'a Pipeline, nodes: &mut Vec<&'a Filter>) {
             Step::Call(c) => call(c, nodes),
             Step::Assign { value: v, .. } => value(v, nodes),
             Step::Case(branches) => branches.iter().for_each(|p| comparison_nodes(p, nodes)),
-            Step::Match { arms, .. } => arms.iter().for_each(|(_, p)| comparison_nodes(p, nodes)),
+            Step::Match { arms, .. } => {
+                for (pattern, branch) in arms {
+                    if let Pattern::Predicate {
+                        call: predicate, ..
+                    } = pattern
+                    {
+                        call(predicate, nodes);
+                    }
+                    comparison_nodes(branch, nodes);
+                }
+            }
             Step::Link { .. } => {}
         }
     }
@@ -173,24 +276,34 @@ pub fn parse(input: &str) -> Result<Pipeline> {
 /// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
 /// trivia, in order. Text inside a string or regex literal is never one of them.
 pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
-    parse_all(input).map(|(pipeline, comments, _)| (pipeline, comments))
+    parse_all(input).map(|(pipeline, comments, _, _)| (pipeline, comments))
+}
+
+pub(crate) fn parse_with_parameters(input: &str) -> Result<(Pipeline, bool)> {
+    parse_all(input).map(|(pipeline, _, _, parameters)| (pipeline, parameters))
 }
 
 type Parsed = (
     Pipeline,
     Vec<std::ops::Range<usize>>,
     Vec<Option<BareComparison>>,
+    bool,
 );
 
 fn parse_all(input: &str) -> Result<Parsed> {
-    if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
+    if input.len() > MAX_QUERY_UTF16
+        && input.encode_utf16().take(MAX_QUERY_UTF16 + 1).count() > MAX_QUERY_UTF16
+    {
         return Err(Failure {
             diagnostic: Diagnostic::error(
                 "CQL_INPUT_LIMIT",
-                "CQL must contain no NUL and at most 66,000 UTF-16 units.",
+                "CQL must contain at most 66,000 UTF-16 units.",
             ),
             unsupported: false,
         });
+    }
+    if let Some(failure) = unreadable_query_text(input) {
+        return Err(failure);
     }
     // Recognize function composition only when the complete query can be parsed.
     parse_pipeline(input, false).or_else(|failure| {
@@ -211,6 +324,25 @@ fn parse_all(input: &str) -> Result<Parsed> {
     })
 }
 
+fn unreadable_query_text(input: &str) -> Option<Failure> {
+    let start = input
+        .bytes()
+        .position(|b| !b.is_ascii_graphic() && !query_space(char::from(b)))?;
+    let (offset, c, name) = input[start..]
+        .char_indices()
+        .find_map(|(offset, c)| unreadable_character(c).map(|name| (start + offset, c, name)))?;
+    let code = c as u32;
+    let message = format!(
+        r"A query cannot contain U+{code:04X} ({name}) anywhere, including in quotes or comments. Replace it with a space or remove it. If a quoted value or a regex needs it, write \u{code:04X}."
+    );
+    let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+    diagnostic.span = Some(Box::new(span(input, offset, offset + c.len_utf8())));
+    Some(Failure {
+        diagnostic,
+        unsupported: false,
+    })
+}
+
 fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
     let mut p = Parser {
         input,
@@ -220,12 +352,13 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         function_composition,
         advisories: vec![],
         bare_text_terms: vec![],
-        last_or: false,
+        or_starts: vec![],
         line_comments: Vec::new(),
         comparisons: Vec::new(),
         strings: Vec::new(),
+        first_parameter: None,
     };
-    let result = p.pipeline()?;
+    let result = p.pipeline(PipelineKind::TopLevel)?;
     if pipeline_depth(&result) > MAX_DEPTH {
         return p.fail("CQL nesting or node budget exceeded.", true);
     }
@@ -237,6 +370,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         result,
         p.line_comments,
         p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
+        p.first_parameter.is_some(),
     ))
 }
 
@@ -248,26 +382,51 @@ struct Parser<'a> {
     function_composition: bool,
     advisories: Vec<Advisory>,
     bare_text_terms: Vec<Range<usize>>,
-    last_or: bool,
+    /// Where the alternatives after the first start in the last `or`; empty when it had one term.
+    or_starts: Vec<usize>,
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
+    first_parameter: Option<usize>,
 }
 
-/// A double-quoted token: its byte range including the quotes, and whether it is the
-/// regular expression argument of a function.
 struct QuotedString {
     range: Range<usize>,
-    regex: bool,
+    usage: StringUse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringUse {
+    Text,
+    Compared,
+    Regex,
 }
 
 #[derive(Clone, Copy)]
 enum ExpressionContext {
     Field,
     Value,
+    Compared,
     Aggregate,
+    Text,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    TopLevel,
+    Subquery,
+    Arm,
+}
+
+fn empty_stage_advice(pipe: usize) -> Advisory {
+    Advisory {
+        code: "CQL_EMPTY_STAGE",
+        message: "Remove this extra pipe. The empty stage has no effect.".into(),
+        informational: false,
+        range: Some(pipe..pipe + 1),
+    }
 }
 
 impl Parser<'_> {
@@ -285,11 +444,13 @@ impl Parser<'_> {
                             .next_back()
                             .is_some_and(|p| p.is_whitespace() || "=([{,;|<>!+".contains(p))))
         }) {
+            let mut diagnostic = Diagnostic::error(
+                "CQL_QUOTE",
+                format!("'{c}' is not a string delimiter; use straight double quotes."),
+            );
+            diagnostic.span = Some(Box::new(span(self.input, self.pos, end)));
             return Err(Failure {
-                diagnostic: Diagnostic::error(
-                    "CQL_QUOTE",
-                    format!("'{c}' is not a string delimiter; use straight double quotes."),
-                ),
+                diagnostic,
                 unsupported: false,
             });
         }
@@ -329,24 +490,27 @@ impl Parser<'_> {
         self.line_comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
+        self.first_parameter = self.first_parameter.filter(|start| *start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.line_comments.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
+        let saved_parameter = self.first_parameter;
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.line_comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
+        self.first_parameter = saved_parameter;
         out
     }
     fn space(&mut self) {
         loop {
-            while let Some(c) = self.rest().chars().next().filter(|c| c.is_whitespace()) {
-                self.pos += c.len_utf8();
+            while self.rest().starts_with(query_space) {
+                self.pos += 1;
             }
             if self.rest().starts_with("//") {
                 let start = self.pos;
@@ -401,36 +565,89 @@ impl Parser<'_> {
         self.rest().is_empty() || self.rest().starts_with(FILTER_END)
     }
     fn string(&mut self) -> Result<String> {
+        self.string_used_as(StringUse::Text)
+    }
+    fn string_used_as(&mut self, usage: StringUse) -> Result<String> {
         self.space();
         let start = self.pos;
         self.expect("\"")?;
-        let mut escaped = false;
+        let mut text = String::new();
         while let Some(c) = self.rest().chars().next() {
             self.pos += c.len_utf8();
-            if c == '"' && !escaped {
-                let text = decode_string(&self.input[start..self.pos]).map_err(|_| Failure {
-                    diagnostic: Diagnostic::error(
-                        "CQL_STRING_ESCAPE",
-                        "Invalid hexadecimal string escape; use four or eight hexadecimal digits.",
-                    ),
-                    unsupported: false,
-                })?;
+            if c == '"' {
                 self.strings.push(QuotedString {
                     range: start..self.pos,
-                    regex: false,
+                    usage,
                 });
                 return Ok(text);
             }
-            if c == '\n' || c == '\r' {
-                return self.fail("A quoted CQL string cannot span lines.", false);
-            }
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
+            if c == '\\' {
+                let escaped = self.string_escape(&mut text)?;
+                text.push(escaped);
+            } else {
+                text.push(c);
             }
         }
         self.fail("Unterminated string.", false)
+    }
+    fn string_escape(&mut self, text: &mut String) -> Result<char> {
+        let start = self.pos - 1;
+        let Some(c) = self.rest().chars().next() else {
+            return self.fail("Unterminated string.", false);
+        };
+        if c == '\n' || c == '\r' {
+            return self.fail(
+                "A backslash cannot escape a line break in a quoted string.",
+                false,
+            );
+        }
+        self.pos += c.len_utf8();
+        Ok(match c {
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            'b' => '\x08',
+            'f' => '\x0c',
+            '\\' | '"' => c,
+            'x' | 'u' => self.hex_escape(start, c)?,
+            _ => {
+                text.push('\\');
+                c
+            }
+        })
+    }
+    fn hex_escape(&mut self, start: usize, escape: char) -> Result<char> {
+        let width = if escape == 'x' { 2 } else { 4 };
+        let Some(code) = hex_prefix(self.rest(), width) else {
+            let mut diagnostic = Diagnostic::error(
+                "CQL_STRING_ESCAPE",
+                format!(
+                    r"Write {width} hexadecimal digits after \{escape}, or \\ for a literal backslash."
+                ),
+            );
+            diagnostic.span = Some(Box::new(span(self.input, start, self.pos)));
+            return Err(Failure {
+                diagnostic,
+                unsupported: false,
+            });
+        };
+        self.pos += width;
+        if let Some(c) = char::from_u32(u32::from(code)) {
+            return Ok(c);
+        }
+        if (0xd800..=0xdbff).contains(&code)
+            && let Some(tail) = self.rest().strip_prefix(r"\u")
+            && let Some(low) = hex_prefix(tail, 4)
+            && let Some(Ok(c)) = char::decode_utf16([code, low]).next()
+        {
+            self.pos += 6;
+            return Ok(c);
+        }
+        self.rewind(start);
+        self.fail(
+            "A lone UTF-16 surrogate is outside the supported string syntax.",
+            true,
+        )
     }
     fn identifier(&mut self) -> Result<String> {
         self.space();
@@ -502,25 +719,55 @@ impl Parser<'_> {
         }
         Ok(())
     }
-    fn pipeline(&mut self) -> Result<Pipeline> {
+    fn pipeline(&mut self, kind: PipelineKind) -> Result<Pipeline> {
         self.nested(|p| {
             let mut steps = Vec::new();
             let mut advisories = Vec::new();
+            let mut step_ranges = Vec::new();
             p.space();
-            if p.pos == p.input.len() || p.rest().starts_with(['}', ';']) {
-                return Ok(Pipeline { steps, advisories });
+            if p.ending() && !p.rest().starts_with('|') {
+                return if kind == PipelineKind::TopLevel && p.rest().is_empty() {
+                    Ok(Pipeline::default())
+                } else {
+                    p.fail("Write a stage in this pipeline, such as '*'.", false)
+                };
             }
-            if p.eat("|") && p.ending() {
-                return p.fail("Expected a stage after the leading pipe.", false);
+            if p.eat("|") {
+                let pipe = p.pos - 1;
+                if kind == PipelineKind::Arm {
+                    p.rewind(pipe);
+                    return p.fail("Remove the leading pipe from this branch.", false);
+                }
+                advisories.push((0, empty_stage_advice(pipe)));
+                if p.ending() {
+                    if kind == PipelineKind::TopLevel && p.rest().is_empty() {
+                        steps.push(Step::Filter(Filter::Text(Pattern::Any)));
+                        return Ok(Pipeline {
+                            steps,
+                            advisories,
+                            step_ranges,
+                        });
+                    }
+                    p.rewind(pipe);
+                    return p.fail("Expected a stage after the leading pipe.", false);
+                }
             }
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
                 let earlier_strings = p.strings.len();
-                let step = p.step()?;
+                let start = p.pos;
+                let step = p.step().map_err(|mut failure| {
+                    if failure.diagnostic.span.is_none() && start < p.pos {
+                        failure.diagnostic.span = Some(Box::new(span(p.input, start, p.pos)));
+                    }
+                    failure
+                })?;
+                let end = start + p.input[start..p.pos].trim_end().len();
+                step_ranges.push(start..end);
                 for string in p.strings.split_off(earlier_strings) {
                     let raw = &p.input[string.range.start + 1..string.range.end - 1];
-                    if let Some(message) = control_escape_advice(raw, string.regex) {
+                    if let Some(message) = control_escape_advice(raw, string.usage) {
                         p.advisories.push(Advisory {
                             code: "CQL_STRING_ESCAPE_CONTROL",
                             message,
@@ -540,14 +787,24 @@ impl Parser<'_> {
                 if !p.eat("|") {
                     break;
                 }
+                let pipe = p.pos - 1;
                 if p.ending() {
                     if p.rest().starts_with('|') {
                         return p.fail("An interior pipeline stage cannot be empty.", false);
                     }
+                    if kind != PipelineKind::TopLevel || !p.rest().is_empty() {
+                        p.rewind(pipe);
+                        return p.fail("Remove the trailing pipe from this pipeline.", false);
+                    }
+                    advisories.push((steps.len() - 1, empty_stage_advice(pipe)));
                     break;
                 }
             }
-            Ok(Pipeline { steps, advisories })
+            Ok(Pipeline {
+                steps,
+                advisories,
+                step_ranges,
+            })
         })
     }
     fn step(&mut self) -> Result<Step> {
@@ -556,7 +813,7 @@ impl Parser<'_> {
         if self.keyword("case") && self.eat("{") {
             let mut cases = Vec::new();
             loop {
-                cases.push(self.pipeline()?);
+                cases.push(self.pipeline(PipelineKind::Arm)?);
                 if self.eat("}") {
                     break;
                 }
@@ -569,6 +826,7 @@ impl Parser<'_> {
         }
         self.rewind(start);
         if let Ok(name) = self.identifier() {
+            let adjacent_call = self.rest().starts_with('(');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
                 return Ok(Step::Assign {
@@ -580,6 +838,23 @@ impl Parser<'_> {
                 self.check_field_name(start, &name)?;
                 let negated = self.eat("!");
                 self.space();
+                if self.rest().starts_with('/') {
+                    if negated {
+                        return self.fail(
+                            "A bound regex literal does not take ! before the opening slash.",
+                            false,
+                        );
+                    }
+                    let value = self.comparison_pattern(&name, "=")?;
+                    if !self.ending() {
+                        return self.fail("Use a pipe after a bound regex literal.", false);
+                    }
+                    return Ok(Step::Filter(Filter::Compare {
+                        field: name,
+                        op: "=".into(),
+                        value,
+                    }));
+                }
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
@@ -613,15 +888,16 @@ impl Parser<'_> {
             if self.keyword("match") && self.eat("{") {
                 self.check_field_name(start, &name)?;
                 let mut arms = Vec::new();
+                let mut unquoted_true = None;
                 loop {
                     self.space();
-                    let unquoted = self.rest().starts_with('*');
-                    let mut pat = self.pattern()?;
-                    if unquoted && pat == Pattern::Text("*".into()) {
-                        pat = Pattern::Any;
+                    let spelling = self.pos;
+                    let pat = self.match_pattern(&name)?;
+                    if self.input[spelling..self.pos] == *"true" {
+                        unquoted_true.get_or_insert((arms.len(), spelling..self.pos));
                     }
                     self.expect("=>")?;
-                    arms.push((pat, self.pipeline()?));
+                    arms.push((pat, self.pipeline(PipelineKind::Arm)?));
                     if self.eat("}") {
                         break;
                     }
@@ -630,11 +906,17 @@ impl Parser<'_> {
                         break;
                     }
                 }
+                if let Some((index, spelling)) = unquoted_true
+                    && index + 1 < arms.len()
+                    && arms.iter().position(super::validate::catch_all_arm) == Some(index)
+                {
+                    self.advise("CQL_UNREACHABLE_BRANCH", "In match, an unquoted true keeps every event, like *, so the branches after it never run. To match the text, write \"true\".", false, Some(spelling));
+                }
                 return Ok(Step::Match { field: name, arms });
             }
             if !name.eq_ignore_ascii_case("not")
                 && !self.input[start..].starts_with('"')
-                && self.eat("(")
+                && adjacent_call
             {
                 self.rewind(start);
                 let name = self.unquoted_identifier()?;
@@ -646,7 +928,7 @@ impl Parser<'_> {
                 if composition {
                     return self.nested(|p| {
                         let first = p.or_tail(Filter::Call(call), p.bare_text_terms.len())?;
-                        let filter = p.and_tail(first)?;
+                        let filter = p.and_tail(first, start)?;
                         p.advise_field_exists_text(&filter);
                         Ok(Step::Filter(filter))
                     });
@@ -666,13 +948,16 @@ impl Parser<'_> {
                     self.expect(",")?;
                 }
             }
-            return Ok(Step::Call(Call::new(
-                "stats",
-                vec![Arg {
+            return Ok(Step::Call(Call {
+                name: "stats".into(),
+                args: vec![Arg {
                     name: None,
                     value: Value::Array(args),
                 }],
-            )));
+                start,
+                end: self.pos,
+                field_binding: None,
+            }));
         }
         self.rewind(start);
         self.space();
@@ -683,6 +968,7 @@ impl Parser<'_> {
                 "CQL_SQL_STATEMENT",
                 "This stage looks like SQL SELECT ... FROM. CQL searches those words as text. Choose the source in the search target or with a CQL source filter, write field comparisons directly, and use select(...) to project fields.",
                 false,
+                None,
             );
         } else if !self.advise_field_exists_text(&filter)
             && matches!(&filter, Filter::Text(_) | Filter::And(_) | Filter::Or(_))
@@ -699,7 +985,7 @@ impl Parser<'_> {
                     .iter()
                     .find(|f| f.name.eq_ignore_ascii_case(word))
                 {
-                    self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false);
+                    self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false, Some(first..first + word.len()));
                 } else if let Some(hint) = bare_command_word_hint(word) {
                     self.advise(
                         "CQL_BARE_COMMAND_WORD",
@@ -707,6 +993,7 @@ impl Parser<'_> {
                             "{word} is not a query-language command here and is searched as text.{hint}"
                         ),
                         false,
+                        Some(first..first + word.len()),
                     );
                 }
             }
@@ -739,6 +1026,46 @@ impl Parser<'_> {
             range: Some(field.start..exists.end),
         });
         true
+    }
+    fn match_pattern(&mut self, field: &str) -> Result<Pattern> {
+        self.space();
+        let guard = self.pos;
+        let negated = self.eat("!") || self.keyword("not");
+        self.space();
+        let start = self.pos;
+        if let Ok(name) = self.unquoted_identifier()
+            && self.rest().starts_with('(')
+        {
+            let mut call = self.call(name, start)?;
+            if !crate::catalog::function(&call.name)
+                .is_some_and(|spec| matches!(spec.name, "in" | "cidr" | "hashMatch"))
+            {
+                self.rewind(start);
+                return self.fail(
+                    "Use a single-field filter such as in() or cidr() as the match guard.",
+                    false,
+                );
+            }
+            if !call
+                .args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some("field"))
+            {
+                call.field_binding = Some(call.args.len());
+                call.args.push(Arg {
+                    name: Some("field".into()),
+                    value: Value::String(field.into()),
+                });
+            }
+            return Ok(Pattern::Predicate { call, negated });
+        }
+        self.rewind(guard);
+        let pattern = self.pattern(true)?;
+        Ok(if matches!(&self.input[guard..self.pos], "*" | "true") {
+            Pattern::Any
+        } else {
+            pattern
+        })
     }
     fn looks_like_sql(&mut self, start: usize, filter: &Filter) -> bool {
         let Filter::And(terms) = filter else {
@@ -811,33 +1138,55 @@ impl Parser<'_> {
             p.pos
         }) == end
     }
-    fn advise(&mut self, code: &'static str, message: impl Into<String>, informational: bool) {
+    fn advise(
+        &mut self,
+        code: &'static str,
+        message: impl Into<String>,
+        informational: bool,
+        range: Option<Range<usize>>,
+    ) {
         self.advisories.push(Advisory {
             code,
             message: message.into(),
             informational,
-            range: None,
+            range,
         });
     }
     fn and(&mut self) -> Result<Filter> {
         self.nested(|p| {
+            p.space();
+            let start = p.pos;
             let first = p.or()?;
-            p.and_tail(first)
+            p.and_tail(first, start)
         })
     }
-    fn and_tail(&mut self, first: Filter) -> Result<Filter> {
-        let mut direct_or = self.last_or;
+    fn and_tail(&mut self, first: Filter, start: usize) -> Result<Filter> {
         let mut xs = vec![first];
+        let mut starts = vec![(start, std::mem::take(&mut self.or_starts))];
         loop {
-            if self.keyword("AND") {
-                xs.push(self.or()?);
-                direct_or |= self.last_or;
-            } else if self.ending() {
+            if !self.keyword("AND") && self.ending() {
                 break;
-            } else {
-                xs.push(self.or()?);
-                direct_or |= self.last_or;
             }
+            self.space();
+            let start = self.pos;
+            xs.push(self.or()?);
+            starts.push((start, std::mem::take(&mut self.or_starts)));
+        }
+        let direct_or = starts.iter().any(|(_, others)| !others.is_empty());
+        if xs.len() > 1 {
+            // `or` binds tighter, so it takes the first or last word of a phrase beside it.
+            let mut words = Vec::with_capacity(xs.len());
+            let mut word_starts = Vec::with_capacity(xs.len());
+            for (term, (start, others)) in xs.iter().zip(&starts) {
+                match term {
+                    Filter::Or(alternatives) if !others.is_empty() => words.extend(alternatives),
+                    _ => words.push(term),
+                }
+                word_starts.push(*start);
+                word_starts.extend(others);
+            }
+            self.advise_foreign_filters(&words, &word_starts);
+            self.advise_filter_arithmetic(&words, &word_starts);
         }
         let filter = if xs.len() == 1 {
             xs.remove(0)
@@ -845,9 +1194,252 @@ impl Parser<'_> {
             Filter::And(xs)
         };
         if direct_or && matches!(filter, Filter::And(_)) {
-            self.advise("CQL_OR_PRECEDENCE", format!("or binds tighter than and: this is read as {}. Add parentheses to make the intent explicit.", filter.render()), true);
+            self.advise("CQL_OR_PRECEDENCE", format!("or binds tighter than and: this is read as {}. Add parentheses to make the intent explicit.", filter.render()), true, None);
         }
         Ok(filter)
+    }
+    fn advise_filter_arithmetic(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (index, triple) in terms.windows(3).enumerate() {
+            let [
+                Filter::Compare {
+                    field: name,
+                    op,
+                    value: Pattern::Text(left),
+                },
+                Filter::Text(Pattern::Text(arithmetic)),
+                Filter::Text(Pattern::Text(right)),
+            ] = triple
+            else {
+                continue;
+            };
+            let (start, sign, rhs) = (starts[index], starts[index + 1], starts[index + 2]);
+            if op == "="
+                && matches!(arithmetic.as_str(), "+" | "-")
+                && simple_identifier(name)
+                && [left, right].into_iter().all(|value| {
+                    simple_identifier(value.strip_prefix('@').unwrap_or(value))
+                        || value.parse::<serde_json::Number>().is_ok()
+                })
+                && self.input[start..sign]
+                    .strip_prefix(name)
+                    .and_then(|raw| raw.trim_start().strip_prefix('='))
+                    .and_then(|raw| raw.trim_start().strip_prefix(left))
+                    .is_some_and(only_whitespace)
+                && self.input[sign..rhs]
+                    .strip_prefix(arithmetic)
+                    .is_some_and(only_whitespace)
+                && self.input[rhs..].starts_with(right.as_str())
+            {
+                self.advisories.push(Advisory {
+                    code: "CQL_FILTER_GLUED_TEXT",
+                    message: format!("This compares {name} and searches the arithmetic as text. To calculate a field, write {name} := {left} {arithmetic} {right}."),
+                    informational: false,
+                    range: Some(start..rhs + right.len()),
+                });
+            }
+        }
+    }
+    fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (index, pair) in terms.windows(2).enumerate() {
+            let (name, negated_name) = match pair[0] {
+                Filter::Text(Pattern::Text(name)) => (name, false),
+                Filter::Not(inner) => match inner.as_ref() {
+                    Filter::Text(Pattern::Text(name)) => (name, true),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let start = starts[index];
+            let op_start = starts[index + 1];
+            if !simple_identifier(name.strip_prefix('#').unwrap_or(name))
+                || !after_bare_text(&self.input[start..op_start], name, negated_name)
+                    .is_some_and(only_whitespace)
+            {
+                continue;
+            }
+            let next = terms.get(index + 2);
+            let op_end = starts.get(index + 2).copied().unwrap_or(self.pos);
+            let spelling = &self.input[op_start..op_end];
+            let tested = name.as_str();
+            let field_name = field_like_identifier(tested);
+            let (code, reason, hint) = match pair[1] {
+                Filter::Not(inner)
+                    if field_name
+                        && matches!(inner.as_ref(), Filter::Text(Pattern::Text(w))
+                        if w.eq_ignore_ascii_case("exists") && after_bare_text(spelling, w, true).is_some()) =>
+                {
+                    (
+                        "CQL_NULL_TEXT",
+                        "This searches event text. To require an absent field, write",
+                        format!("not {tested}=*"),
+                    )
+                }
+                Filter::Text(Pattern::Text(word))
+                    if field_name && word.eq_ignore_ascii_case("is") =>
+                {
+                    let (target, negated) = match next {
+                        Some(Filter::Text(Pattern::Text(target))) => (target, false),
+                        Some(Filter::Not(inner)) => match inner.as_ref() {
+                            Filter::Text(Pattern::Text(target)) => (target, true),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let source = &self.input[op_end..];
+                    if !spelling.strip_prefix(word).is_some_and(only_whitespace)
+                        || after_bare_text(source, target, negated).is_none()
+                    {
+                        continue;
+                    }
+                    let hint = if target.eq_ignore_ascii_case("null") {
+                        if negated {
+                            format!("{tested}=*")
+                        } else {
+                            format!("not {tested}=*")
+                        }
+                    } else if target.eq_ignore_ascii_case("empty") {
+                        if negated {
+                            format!("({tested}=* {tested}!=\"\")")
+                        } else {
+                            format!("{tested}=\"\"")
+                        }
+                    } else {
+                        continue;
+                    };
+                    ("CQL_NULL_TEXT", "This searches event text. Write", hint)
+                }
+                _ => {
+                    let Some(hint) = self.foreign_operator_hint(
+                        &terms[index + 1..],
+                        &starts[index + 1..],
+                        tested,
+                    ) else {
+                        continue;
+                    };
+                    (
+                        "CQL_OPERATOR_TEXT",
+                        "This operator is searched as event text. Write",
+                        hint,
+                    )
+                }
+            };
+            let hint = match hint.strip_prefix("not ") {
+                Some(positive) if negated_name => positive.into(),
+                None if negated_name => format!("not {hint}"),
+                _ => hint,
+            };
+            self.advisories.push(Advisory {
+                code,
+                message: format!(
+                    "{reason} {hint}. To search for the phrase, put it in double quotes."
+                ),
+                informational: false,
+                range: Some(start..op_start + spelling.trim_end().len()),
+            });
+        }
+        if let [
+            Filter::Text(Pattern::Text(command)),
+            Filter::Compare {
+                field: option,
+                op,
+                value: Pattern::Text(value),
+            },
+            Filter::Text(Pattern::Text(target)),
+        ] = terms
+            && command.eq_ignore_ascii_case("fillnull")
+            && self.input[starts[0]..starts[1]]
+                .strip_prefix(command)
+                .is_some_and(only_whitespace)
+            && option.eq_ignore_ascii_case("value")
+            && op == "="
+            && simple_identifier(target)
+            && self.input[starts[2]..].starts_with(target)
+        {
+            self.advise("CQL_BARE_COMMAND_WORD", format!(
+                "{command} is searched as text. To fill a missing field, write default(field={}, value={}).",
+                field(target), quote(value)
+            ), false, Some(starts[0]..starts[2] + target.len()));
+        }
+    }
+    fn foreign_operator_hint(
+        &self,
+        terms: &[&Filter],
+        starts: &[usize],
+        tested: &str,
+    ) -> Option<String> {
+        let [operator, Filter::Text(value), ..] = terms else {
+            return None;
+        };
+        let value_start = starts[1];
+        let spelling = &self.input[starts[0]..value_start];
+        let source = &self.input[value_start..];
+        let (op, negated) = match operator {
+            Filter::Text(Pattern::Text(op)) => (op.as_str(), false),
+            Filter::Not(inner) if matches!(inner.as_ref(), Filter::Text(Pattern::Text(w)) if w == "~") => {
+                ("!~", true)
+            }
+            _ => return None,
+        };
+        if !spelling.strip_prefix(op).is_some_and(only_whitespace) {
+            return None;
+        }
+        match op.to_ascii_lowercase().as_str() {
+            "~" | "!~" | "matches"
+                if source.starts_with('/') && matches!(value, Pattern::Regex { .. }) =>
+            {
+                let cql = if negated { "!=" } else { "=" };
+                Some(format!("{tested}{cql}{}", value.render()))
+            }
+            "!~" if source.starts_with('"')
+                && let Pattern::Text(text) = value
+                && !text.contains('*') =>
+            {
+                Some(format!("{tested}!=/{}/i", super::plan::regex_literal(text)))
+            }
+            "between" => {
+                let Pattern::Text(low) = value else {
+                    return None;
+                };
+                let Filter::Text(Pattern::Text(high)) = terms.get(2)? else {
+                    return None;
+                };
+                let high_start = starts[2];
+                let gap = self.input[value_start..high_start]
+                    .strip_prefix(low)?
+                    .trim();
+                if gap.eq_ignore_ascii_case("and")
+                    && self.input[high_start..].starts_with(high.as_str())
+                    && [low, high]
+                        .into_iter()
+                        .all(|n| n.parse::<serde_json::Number>().is_ok())
+                {
+                    Some(format!("({tested}>={low} {tested}<={high})"))
+                } else {
+                    None
+                }
+            }
+            op @ ("contains" | "startswith" | "endswith" | "equals") => {
+                let Pattern::Text(text) = value else {
+                    return None;
+                };
+                if text.is_empty()
+                    || (!source.starts_with('"')
+                        && !(field_like_identifier(tested)
+                            && !spelling.contains(['\n', '\r'])
+                            && source.starts_with(text.as_str())))
+                {
+                    return None;
+                }
+                let glob = match op {
+                    "contains" => format!("*{text}*"),
+                    "startswith" => format!("{text}*"),
+                    "endswith" => format!("*{text}"),
+                    _ => text.clone(),
+                };
+                Some(format!("{tested}={}", quote(&glob)))
+            }
+            _ => None,
+        }
     }
     fn or(&mut self) -> Result<Filter> {
         let bare_terms_before = self.bare_text_terms.len();
@@ -856,13 +1448,16 @@ impl Parser<'_> {
     }
     fn or_tail(&mut self, first: Filter, bare_terms_before: usize) -> Result<Filter> {
         let mut xs = vec![first];
+        let mut starts = Vec::new();
         while self.keyword("OR") {
+            self.space();
+            starts.push(self.pos);
             xs.push(self.primary_filter()?);
         }
-        self.last_or = xs.len() > 1;
-        if self.last_or {
+        if !starts.is_empty() {
             self.bare_text_terms.truncate(bare_terms_before);
         }
+        self.or_starts = starts;
         Ok(if xs.len() == 1 {
             xs.remove(0)
         } else {
@@ -892,7 +1487,6 @@ impl Parser<'_> {
             }
             let start = p.pos;
             if let Ok(name) = p.identifier() {
-                p.space();
                 if !p.input[start..].starts_with('"') && p.rest().starts_with('(') {
                     return Ok(Filter::Call(p.call(name, start)?));
                 }
@@ -901,7 +1495,7 @@ impl Parser<'_> {
                         p.check_field_name(start, &name)?;
                         p.space();
                         let value_start = p.pos;
-                        let value = p.comparison_pattern(&name)?;
+                        let value = p.comparison_pattern(&name, op)?;
                         let bare = match &value {
                             Pattern::Text(word)
                                 if matches!(op, "=" | "!=")
@@ -931,7 +1525,25 @@ impl Parser<'_> {
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
-                    let value = p.comparison_pattern(&name)?;
+                    let value = p.comparison_pattern(&name, "like")?;
+                    if let Pattern::Text(text) = &value
+                        && (text.starts_with('%')
+                            || text.strip_suffix('%').is_some_and(|prefix| {
+                                !prefix.ends_with(|c: char| c.is_ascii_digit())
+                            }))
+                        && text.chars().any(|c| c.is_alphanumeric())
+                        && !text.contains('*')
+                        && !literal_percent(text)
+                    {
+                        let tested = field(&name);
+                        let inner = text.trim_matches('%');
+                        let hint = if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
+                            format!("like already finds the text anywhere in the field: write {tested} like {}.", quote(inner))
+                        } else {
+                            format!("For a wildcard, write {tested}={}.", quote(&text.replace('%', "*")))
+                        };
+                        p.advise("CQL_OPERATOR_TEXT", format!("In a like filter, % is an ordinary character. {hint}"), false, Some(start..p.pos));
+                    }
                     p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
                         field: name.clone(),
@@ -948,14 +1560,14 @@ impl Parser<'_> {
                 return Ok(Filter::Bool(false));
             }
             let quoted = p.rest().starts_with('"');
-            let pattern = p.pattern()?;
+            let pattern = p.pattern(true)?;
             if !quoted && let Pattern::Text(word) = &pattern
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())
             {
                 return Err(Failure { diagnostic: Diagnostic::error("CQL_RESERVED_WORD", format!("'{word}' is reserved; use the lower-case or upper-case operator spelling where supported, or quote it to search for text.")), unsupported: false });
             }
             if !quoted && pattern == Pattern::Text("&&".into()) {
-                p.advise("CQL_OPERATOR_TEXT", "&& is searched as text; use and or a space between the terms.", false);
+                p.advise("CQL_OPERATOR_TEXT", "&& is searched as text; use and or a space between the terms.", false, Some(start..p.pos));
             }
             if !quoted && let Pattern::Text(word) = &pattern
                 && word != "*" && p.input[start..p.pos] == *word
@@ -969,17 +1581,27 @@ impl Parser<'_> {
             }))
         })
     }
-    fn comparison_pattern(&mut self, field: &str) -> Result<Pattern> {
+    fn comparison_pattern(&mut self, field: &str, op: &str) -> Result<Pattern> {
         self.space();
+        let start = self.pos;
         let quoted = self.rest().starts_with('"');
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
-        let pattern = self.pattern()?;
+        let pattern = self.pattern(op != "like")?;
+        if self.rest().starts_with(']')
+            && let Pattern::Regex { pattern, .. } = &pattern
+            && pattern.rfind('[') > pattern.rfind(']')
+        {
+            return self.fail(
+                r"Escape a slash inside the regex character class as \/.",
+                true,
+            );
+        }
         if quoted
             || (regex
                 && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
         {
-            self.advise_literal_tail(regex);
+            self.advise_literal_tail(regex)?;
         }
         if !quoted && !regex && matches!(&pattern, Pattern::Text(_)) && self.rest().starts_with('(')
         {
@@ -989,31 +1611,35 @@ impl Parser<'_> {
                     "Unquoted '(' ends the filter value on {field}; what follows is parsed as a separate parenthesized filter or free-text search. Put the value in double quotes to match it literally."
                 ),
                 false,
+                Some(self.pos..self.pos + 1),
             );
         }
         if bare_start
+            && matches!(op, "=" | "!=")
             && matches!(&pattern, Pattern::Text(word) if word.eq_ignore_ascii_case("null"))
         {
-            self.advise("CQL_NULL_TEXT", format!("The value is the text \"null\"; use {}=* for has the field and not {}=* for does not have the field.", field, field), false);
+            let tested = super::ast::field(field);
+            let literal = pattern.render();
+            self.advise("CQL_NULL_TEXT", format!("This compares the text {literal}. For a literal comparison, write {tested}{op}{literal}. For presence, write {tested}=*. For absence, write not {tested}=*."), false, Some(start..self.pos));
         }
         Ok(pattern)
     }
-    fn advise_literal_tail(&mut self, regex: bool) {
-        let (token, code, message) = if regex && self.rest().starts_with('[') {
+    fn advise_literal_tail(&mut self, regex: bool) -> Result<()> {
+        if regex && self.rest().starts_with('[') {
             let token = self
                 .rest()
                 .split(bare_pattern_delimiter)
                 .next()
                 .unwrap_or_default();
-            if !regex_class_tail(token) {
-                return;
+            if regex_class_tail(token) {
+                return self.fail(
+                    r"An unescaped slash ended the regex before this bracket. Escape a slash inside the pattern as \/.",
+                    false,
+                );
             }
-            (
-                token,
-                "CQL_REGEX_TAIL",
-                r"An unescaped slash ended this regex. The following text is a separate filter. Escape a slash inside the pattern as `\/`.",
-            )
-        } else {
+            return Ok(());
+        }
+        let token = {
             let token = self
                 .rest()
                 .split(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c))
@@ -1029,97 +1655,102 @@ impl Parser<'_> {
                     .iter()
                     .any(|keyword| head.eq_ignore_ascii_case(keyword))
             {
-                return;
+                return Ok(());
             }
-            (
-                token,
-                "CQL_FILTER_GLUED_TEXT",
-                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
-            )
+            token
         };
-        let end = self.pos;
-        self.pos += token.len();
+        let start = self.pos;
+        let end = start + token.len();
+        self.pos = end;
         self.space();
         let operator_or_call = self.rest().starts_with(['=', '<', '>', '('])
             || self.rest().starts_with("!=")
             || self.keyword("like");
-        self.rewind(end);
+        self.rewind(start);
         if !operator_or_call {
-            self.advise(code, message, false);
+            self.advise(
+                "CQL_FILTER_GLUED_TEXT",
+                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
+                false,
+                Some(start..end),
+            );
         }
+        Ok(())
     }
-    fn pattern(&mut self) -> Result<Pattern> {
+    fn pattern(&mut self, allow_regex: bool) -> Result<Pattern> {
         self.space();
         self.saved_call()?;
         if self.rest().starts_with('"') {
-            return Ok(Pattern::Text(self.string()?));
+            return Ok(Pattern::Text(self.string_used_as(StringUse::Compared)?));
         }
         if self.rest().starts_with('/') {
+            if !allow_regex {
+                return self.fail(
+                    "Use field=/pattern/ to match a regex. For a text pattern with like, use double quotes.",
+                    false,
+                );
+            }
             self.pos += 1;
             let start = self.pos;
-            let mut escaped = false;
-            while let Some(c) = self.rest().chars().next() {
-                if c == '/' && !escaped {
-                    let pattern = self.input[start..self.pos].to_string();
-                    self.pos += 1;
-                    let fs = self.pos;
-                    while self.rest().starts_with(|x: char| x.is_ascii_alphabetic()) {
-                        self.pos += 1;
-                    }
-                    return Ok(Pattern::Regex {
-                        pattern,
-                        flags: self.input[fs..self.pos].into(),
-                    });
+            let end = match regex_delimiter(self.rest()) {
+                Ok(end) => start + end,
+                Err(end) => {
+                    self.pos += end;
+                    return self.fail(
+                        if self.rest().is_empty() {
+                            "Unterminated regular expression."
+                        } else {
+                            "A regex literal cannot span lines."
+                        },
+                        false,
+                    );
                 }
-                if c == '\n' || c == '\r' {
-                    return self.fail("A regex literal cannot span lines.", false);
-                }
-                self.pos += c.len_utf8();
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                }
+            };
+            self.pos = end + 1;
+            let flags = self.pos;
+            while self.rest().starts_with(|x: char| x.is_ascii_alphabetic()) {
+                self.pos += 1;
             }
-            return self.fail("Unterminated regular expression.", false);
+            return Ok(Pattern::Regex {
+                pattern: self.input[start..end].into(),
+                flags: self.input[flags..self.pos].into(),
+            });
         }
+        let bare_start = self.pos;
         let mut text = String::new();
+        let mut has_default = false;
         while let Some(c) = self.rest().chars().next() {
             if c == '$' {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
             if c == '?' {
+                self.first_parameter.get_or_insert(self.pos);
                 self.pos += 1;
                 if self.rest().starts_with('{') {
                     self.pos += 1;
-                    self.identifier()?;
-                    self.expect("=")?;
-                    let value = self.nested(|p| p.pattern())?;
+                    self.parameter_default_start()?;
+                    let value = self.nested(|p| p.pattern(allow_regex))?;
                     self.expect("}")?;
                     match value {
                         Pattern::Text(default) => text.push_str(&default),
                         Pattern::Parameter(name) => return Ok(Pattern::Parameter(name)),
-                        other if text.is_empty() => return Ok(other),
                         _ => {
                             return self.fail("Put the parameter default in double quotes.", false);
                         }
                     }
+                    has_default = true;
                     continue;
                 }
-                let start = self.pos;
-                while self
-                    .rest()
-                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    self.pos += 1;
-                }
-                if self.pos == start {
-                    return self.fail("Put values containing ? in double quotes.", false);
-                }
-                return Ok(Pattern::Parameter(self.input[start..self.pos].into()));
+                return self.parameter_name().map(Pattern::Parameter);
             }
             if bare_pattern_delimiter(c) {
                 break;
+            }
+            if matches!(c, '[' | ']') {
+                return self.fail(
+                    "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.",
+                    false,
+                );
             }
             if "'`".contains(c) || (text.is_empty() && "‘’“”".contains(c)) {
                 return self.fail(
@@ -1130,16 +1761,50 @@ impl Parser<'_> {
             self.pos += c.len_utf8();
             text.push(c);
         }
-        if text.is_empty() {
+        if text.is_empty() && !has_default {
             return self.fail("Expected a filter value.", false);
         }
-        if text.ends_with("//") {
+        if self.input[bare_start..self.pos].ends_with("//") {
             return self.fail(
                 "Ambiguous slash syntax is outside this profile; quote the pattern.",
                 true,
             );
         }
         Ok(Pattern::Text(text))
+    }
+    fn parameter_name(&mut self) -> Result<String> {
+        if self.rest().starts_with('"') {
+            return self.string();
+        }
+        let start = self.pos;
+        while let Some(c) = self
+            .rest()
+            .chars()
+            .next()
+            .filter(|c| parameter_name_char(*c))
+        {
+            self.pos += c.len_utf8();
+        }
+        if self.pos == start {
+            return self.fail(
+                "Put values containing ? in double quotes, or supply a parameter name.",
+                false,
+            );
+        }
+        Ok(self.input[start..self.pos].into())
+    }
+    fn parameter_default_start(&mut self) -> Result<()> {
+        self.space();
+        self.parameter_name()?;
+        self.expect("=")?;
+        self.space();
+        if self.rest().starts_with('/') {
+            return self.fail(
+                "Put a parameter default that starts with '/' in double quotes.",
+                false,
+            );
+        }
+        Ok(())
     }
     fn saved_call(&mut self) -> Result<()> {
         self.space();
@@ -1173,7 +1838,14 @@ impl Parser<'_> {
     }
     fn call(&mut self, name: String, start: usize) -> Result<Call> {
         self.nested(|p| {
-            p.expect("(")?;
+            if !p.rest().starts_with('(') {
+                p.space();
+                return p.fail(
+                    "A function name must be followed immediately by '('.",
+                    false,
+                );
+            }
+            p.pos += 1;
             let mut args = Vec::new();
             let mut positional = 0;
             if !p.eat(")") {
@@ -1204,28 +1876,21 @@ impl Parser<'_> {
                         })
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
+                        Some("values") if spec.name == "in" => ExpressionContext::Compared,
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
                         Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
                             ExpressionContext::Field
                         }
-                        _ => ExpressionContext::Value,
+                        Some(_) => ExpressionContext::Text,
+                        None => ExpressionContext::Value,
                     });
                     let value_start = p.pos;
-                    let mut value = if name.eq_ignore_ascii_case("defineTable")
-                        && argname.as_deref() == Some("include")
-                        && p.eat("*")
+                    let mut value = if parameter == Some("format")
+                        && let Some(format) = p.bare_format()
                     {
-                        Value::String("*".into())
-                    } else if name.eq_ignore_ascii_case("wildcard")
-                        && matches!(argname.as_deref(), None | Some("pattern"))
-                    {
-                        if let Some(pattern) = p.bare_glob() {
-                            Value::String(pattern)
-                        } else {
-                            p.expression_in_context(0, context)?
-                        }
+                        Value::Word(format)
                     } else {
                         p.expression_in_context(0, context)?
                     };
@@ -1234,11 +1899,13 @@ impl Parser<'_> {
                     {
                         coerce_quoted_number(&mut value);
                     } else if name.eq_ignore_ascii_case("percentile")
-                        && argname.as_deref() == Some("percentiles")
-                        && let Value::Array(values) = &mut value
+                        && parameter == Some("percentiles")
                     {
-                        for value in values {
-                            coerce_quoted_number(value);
+                        match &mut value {
+                            Value::Array(values) => {
+                                values.iter_mut().for_each(coerce_quoted_number)
+                            }
+                            value => coerce_quoted_number(value),
                         }
                     }
                     // Only a string that is itself the argument denotes the regular expression.
@@ -1251,7 +1918,21 @@ impl Parser<'_> {
                             .last_mut()
                             .filter(|string| string.range.start >= value_start)
                     {
-                        string.regex = true;
+                        string.usage = StringUse::Regex;
+                    } else if matches!(
+                        spec.zip(parameter)
+                            .map(|(spec, parameter)| (spec.name, parameter)),
+                        Some(
+                            ("wildcard", "pattern")
+                                | ("array:contains", "value")
+                                | (
+                                    "text:contains" | "text:endsWith" | "text:startsWith",
+                                    "substring"
+                                )
+                                | ("text:positionOf", "character")
+                        )
+                    ) {
+                        p.mark_compared_string(&value, value_start);
                     }
                     positional += usize::from(argname.is_none());
                     args.push(Arg {
@@ -1279,21 +1960,22 @@ impl Parser<'_> {
             })
         })
     }
-    fn bare_glob(&mut self) -> Option<String> {
+    fn bare_format(&mut self) -> Option<String> {
         self.space();
         let start = self.pos;
-        while let Some(c) = self
-            .rest()
-            .chars()
-            .next()
-            .filter(|c| c.is_alphanumeric() || "_@#.:$*-".contains(*c))
-        {
-            self.pos += c.len_utf8();
+        let rest = self.rest();
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || "_%.".contains(c)))
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        if !token.contains('%') {
+            return None;
         }
-        let end = self.pos;
+        let token = token.to_owned();
+        self.pos += end;
         self.space();
-        if self.input[start..end].contains('*') && self.rest().starts_with([',', ')']) {
-            Some(self.input[start..end].into())
+        if self.rest().starts_with([',', ')']) {
+            Some(token)
         } else {
             self.rewind(start);
             None
@@ -1342,6 +2024,49 @@ impl Parser<'_> {
             return None;
         }
         Some(Value::Number(self.input[start..self.pos].into()))
+    }
+    fn positive_atom(&mut self, context: ExpressionContext) -> Result<Value> {
+        let start = self.pos;
+        self.pos += 1;
+        if self
+            .rest()
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+            && let Some(Value::Number(mut number)) = self.number_atom()
+        {
+            number.insert(0, '+');
+            return Ok(Value::Number(number));
+        }
+        while self.rest().starts_with(['+', '-']) {
+            self.pos += 1;
+        }
+        if let Ok(name) = self.unquoted_identifier()
+            && !name.contains('[')
+        {
+            let end = self.pos;
+            self.space();
+            if !self.rest().starts_with('(') {
+                let field = &self.input[start..end];
+                if !matches!(
+                    context,
+                    ExpressionContext::Text | ExpressionContext::Compared
+                ) {
+                    self.advisories.push(Advisory {
+                        code: "CQL_UNARY_PLUS",
+                        message: format!(
+                            "The platform reads {field} as a field name. Leave out the plus sign, or add 0 to the intended field to use its numeric value."
+                        ),
+                        informational: false,
+                        range: Some(start..end),
+                    });
+                }
+                return Ok(Value::Word(field.into()));
+            }
+        }
+        self.rewind(start);
+        self.fail(
+            "Put '+' between two expressions or directly before a number.",
+            false,
+        )
     }
     fn query_attributes(&mut self) -> Result<Vec<Arg>> {
         let mut attributes: Vec<Arg> = Vec::new();
@@ -1401,9 +2126,7 @@ impl Parser<'_> {
         {
             self.check_assignment_target(start, &alias)?;
             self.saved_call()?;
-            let name = self.unquoted_identifier();
-            self.space();
-            if let Ok(name) = name
+            if let Ok(name) = self.unquoted_identifier()
                 && self.rest().starts_with('(')
             {
                 let mut call = self.call(name, start)?;
@@ -1413,6 +2136,7 @@ impl Parser<'_> {
                 });
                 return Ok(Value::Call(call));
             }
+            self.space();
             return self.fail(
                 "Expected a function call after ':=' in the aggregate list.",
                 false,
@@ -1420,6 +2144,13 @@ impl Parser<'_> {
         }
         self.rewind(start);
         self.expression(0)
+    }
+    fn mark_compared_string(&mut self, value: &Value, start: usize) {
+        if matches!(value, Value::String(_))
+            && let Some(string) = self.strings.last_mut().filter(|s| s.range.start >= start)
+        {
+            string.usage = StringUse::Compared;
+        }
     }
     fn expression(&mut self, min: u8) -> Result<Value> {
         self.expression_in_context(min, ExpressionContext::Field)
@@ -1434,6 +2165,7 @@ impl Parser<'_> {
             if p.pos == p.input.len() || p.rest().starts_with([',', ')', ']', '}', ';', '|']) {
                 return p.fail("Expected an expression.", false);
             }
+            let start = p.pos;
             let mut left = if p.eat("!") {
                 Value::Unary {
                     op: "!".into(),
@@ -1444,11 +2176,8 @@ impl Parser<'_> {
                     op: "-".into(),
                     value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
-            } else if p.eat("+") {
-                Value::Unary {
-                    op: "+".into(),
-                    value: Box::new(p.expression_in_context(9, inner_context)?),
-                }
+            } else if p.rest().starts_with('+') {
+                p.positive_atom(context)?
             } else if p.eat("(") {
                 let v = p.expression_in_context(0, inner_context)?;
                 p.expect(")")?;
@@ -1470,7 +2199,7 @@ impl Parser<'_> {
                 }
                 Value::Array(xs)
             } else if p.eat("{") {
-                let q = p.pipeline()?;
+                let q = p.pipeline(PipelineKind::Subquery)?;
                 p.expect("}")?;
                 Value::Query {
                     label: None,
@@ -1478,16 +2207,58 @@ impl Parser<'_> {
                     attributes: p.query_attributes()?,
                 }
             } else if p.rest().starts_with('"') {
-                Value::String(p.string()?)
+                let usage = if matches!(context, ExpressionContext::Compared) {
+                    StringUse::Compared
+                } else {
+                    StringUse::Text
+                };
+                Value::String(p.string_used_as(usage)?)
+            } else if p.rest().starts_with('*') {
+                let pattern = p
+                    .rest()
+                    .split(|c: char| bare_pattern_delimiter(c) || "[]?$".contains(c))
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(quote) = pattern.find(['\'', '`', '“', '”']) {
+                    p.pos += quote;
+                    return p.fail("Use double quotes around this pattern.", false);
+                }
+                if pattern.ends_with("//") {
+                    return p.fail(
+                        "Put a space before a comment or put the pattern in double quotes.",
+                        false,
+                    );
+                }
+                p.pos += pattern.len();
+                Value::String(pattern)
             } else if p.eat("?") {
+                p.first_parameter.get_or_insert(p.pos - 1);
                 if p.eat("{") {
-                    p.identifier()?;
-                    p.expect("=")?;
-                    let value = p.expression_in_context(0, inner_context)?;
+                    p.parameter_default_start()?;
+                    let bare = p
+                        .rest()
+                        .split(bare_pattern_delimiter)
+                        .next()
+                        .unwrap_or_default();
+                    let value = if bare.contains(['*', '-', '/', '+', '%'])
+                        && !bare.parse::<f64>().is_ok_and(f64::is_finite)
+                    {
+                        match p.nested(|p| p.pattern(true))? {
+                            Pattern::Text(text) => Value::String(text),
+                            Pattern::Parameter(name) => Value::Parameter(name),
+                            _ => {
+                                return p
+                                    .fail("Put the parameter default in double quotes.", false);
+                            }
+                        }
+                    } else {
+                        p.expression_in_context(0, inner_context)?
+                    };
                     p.expect("}")?;
                     value
                 } else {
-                    Value::Parameter(p.identifier()?)
+                    Value::Parameter(p.parameter_name()?)
                 }
             } else if let Some(number) = p.number_atom() {
                 number
@@ -1495,19 +2266,25 @@ impl Parser<'_> {
                 p.space();
                 let before = p.pos;
                 let word = p.unquoted_identifier()?;
+                let adjacent_call = p.rest().starts_with('(');
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
                     p.expect("{")?;
-                    let q = p.pipeline()?;
+                    let q = p.pipeline(PipelineKind::Subquery)?;
                     p.expect("}")?;
                     Value::Query {
                         label: Some(word),
                         pipeline: q,
                         attributes: p.query_attributes()?,
                     }
-                } else if p.rest().trim_start().starts_with('(') {
+                } else if adjacent_call {
                     Value::Call(p.call(word, before)?)
+                } else if p.rest().starts_with('(') {
+                    return p.fail(
+                        "A function name must be followed immediately by '('.",
+                        false,
+                    );
                 } else if word == "true" || word == "false" {
                     Value::Bool(word == "true")
                 } else if word.parse::<serde_json::Number>().is_ok() {
@@ -1524,9 +2301,14 @@ impl Parser<'_> {
             }
             loop {
                 p.space();
+                if p.rest().starts_with("<=>") {
+                    return p.fail(
+                        "Use '==' for equality. '<=>' links correlation queries.",
+                        false,
+                    );
+                }
                 let mut found = None;
                 for (op, prec) in [
-                    ("<=>", 1),
                     ("==", 2),
                     ("!=", 2),
                     ("<=", 2),
@@ -1547,8 +2329,16 @@ impl Parser<'_> {
                 let Some((op, prec)) = found else {
                     break;
                 };
+                let comparison = matches!(op, "==" | "!=" | "<=" | ">=" | "<" | ">");
+                if comparison {
+                    p.mark_compared_string(&left, start);
+                }
                 p.pos += op.len();
+                let right_start = p.pos;
                 let right = p.expression_in_context(prec + 1, inner_context)?;
+                if comparison {
+                    p.mark_compared_string(&right, right_start);
+                }
                 if p.depth + 1 + value_depth(&left).max(value_depth(&right)) > MAX_DEPTH {
                     return p.fail("CQL nesting or node budget exceeded.", true);
                 }
@@ -1556,6 +2346,7 @@ impl Parser<'_> {
                     left: Box::new(left),
                     op: op.into(),
                     right: Box::new(right),
+                    range: Some(start..p.input[..p.pos].trim_end().len()),
                 };
             }
             Ok(left)
@@ -1626,7 +2417,13 @@ fn pipeline_depth(pipeline: &Pipeline) -> usize {
             Step::Match { arms, .. } => {
                 1 + arms
                     .iter()
-                    .map(|(_, pipeline)| pipeline_depth(pipeline))
+                    .map(|(pattern, pipeline)| {
+                        let depth = pipeline_depth(pipeline);
+                        match pattern {
+                            Pattern::Predicate { call, .. } => depth.max(call_depth(call)),
+                            _ => depth,
+                        }
+                    })
                     .max()
                     .unwrap_or(0)
             }
@@ -1636,56 +2433,60 @@ fn pipeline_depth(pipeline: &Pipeline) -> usize {
         .unwrap_or(0)
 }
 
-fn decode_string(raw: &str) -> std::result::Result<String, ()> {
-    let mut json = String::from("\"");
-    let mut chars = raw[1..raw.len() - 1].chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            json.push(c);
-            continue;
-        }
-        let next = chars.next().ok_or(())?;
-        if next == 'U' {
-            let digits: String = chars.by_ref().take(8).collect();
-            if digits.len() != 8 {
-                return Err(());
-            }
-            let ch = u32::from_str_radix(&digits, 16)
-                .ok()
-                .and_then(char::from_u32)
-                .ok_or(())?;
-            let encoded = serde_json::to_string(&ch.to_string()).map_err(|_| ())?;
-            json.push_str(&encoded[1..encoded.len() - 1]);
-        } else if "tnrbf\\\"u".contains(next) {
-            json.push('\\');
-            json.push(next);
-        } else {
-            json.push_str("\\\\");
-            json.push(next);
-        }
+fn hex_prefix(text: &str, width: usize) -> Option<u16> {
+    let digits = text.get(..width)?;
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
     }
-    json.push('"');
-    serde_json::from_str(&json).map_err(|_| ())
+    u16::from_str_radix(digits, 16).ok()
 }
 
-/// The warning for the first control escape in the quoted text `raw` that probably stands for
-/// something else. A regular expression matches a decoded tab, newline, carriage return or
-/// form feed as it matches the escape, so a regex argument reports those only in a Windows
-/// path. A decoded `\b` is a backspace and never a word boundary.
-fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
+fn control_escape_advice(raw: &str, usage: StringUse) -> Option<String> {
+    let regex = usage == StringUse::Regex;
+    if !raw.contains(['\\', '\n', '\r']) {
+        return None;
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i + 1 < chars.len() {
+        if usage == StringUse::Compared && matches!(chars[i], '\n' | '\r') {
+            let after = i + if chars[i] == '\r' && chars[i + 1] == '\n' {
+                2
+            } else {
+                1
+            };
+            if chars.get(after).is_some_and(char::is_ascii_alphanumeric) {
+                return Some(
+                    "This line break is part of the comparison value. To continue the query on a new line, put the line break after the closing quote."
+                        .into(),
+                );
+            }
+        }
         if chars[i] != '\\' {
             i += 1;
             continue;
         }
         let escape = chars[i + 1];
+        let path_prefix = || {
+            super::validate::is_drive_prefix(&chars, i)
+                || super::validate::is_path_segment_prefix(&chars, i)
+        };
+        let backslash = if regex { r"\\\\" } else { r"\\" };
+        if escape == 'x'
+            && let (Some(high), Some(low)) = (chars.get(i + 2), chars.get(i + 3))
+            && let (Some(high), Some(low)) = (high.to_digit(16), low.to_digit(16))
+            && (path_prefix()
+                || (chars.get(i + 4) == Some(&'\\')
+                    && matches!(chars.get(i + 5), Some('*' | '\\'))))
+        {
+            return Some(format!(
+                "The escape writes U+{:04X} in this Windows path. Write {backslash} for a backslash.",
+                high * 16 + low
+            ));
+        }
         if "tnrbf".contains(escape) {
             let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
-                && (!regex
-                    || super::validate::is_drive_prefix(&chars, i)
-                    || super::validate::is_path_segment_prefix(&chars, i));
+                && (usage == StringUse::Compared || path_prefix());
             if path {
                 let name = match escape {
                     't' => "tab",
@@ -1694,9 +2495,8 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
                     'b' => "backspace",
                     _ => "form feed",
                 };
-                let backslash = if regex { r"\\\\" } else { r"\\" };
                 return Some(format!(
-                    "The escape is a {name} control character and will not match a literal backslash; write {backslash} for a backslash."
+                    "The escape writes a {name} control character. If you meant a path separator, write {backslash} for a backslash."
                 ));
             }
             if regex && escape == 'b' {
@@ -1709,58 +2509,6 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
         i += 2;
     }
     None
-}
-
-pub(super) fn lexical_diagnostics(input: &str) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    let mut previous = None;
-    while i < chars.len() {
-        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
-        } else if chars[i] == '"' || chars[i] == '/' {
-            let delimiter = chars[i];
-            i += 1;
-            while i < chars.len() && chars[i] != delimiter {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            previous = Some('v');
-        } else {
-            let c = chars[i];
-            if !c.is_whitespace() {
-                if (c == '|' && matches!(previous, None | Some('{' | ';')))
-                    || (matches!(c, '}' | ';') && previous == Some('|'))
-                {
-                    out.push(Diagnostic::warning(
-                        "CQL_EMPTY_STAGE",
-                        "The empty stage has no effect and is usually a typing slip.",
-                    ));
-                }
-                previous = Some(c);
-            }
-            i += 1;
-        }
-    }
-    if previous == Some('|') {
-        out.push(Diagnostic::warning(
-            "CQL_EMPTY_STAGE",
-            "The empty stage has no effect and is usually a typing slip.",
-        ));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1793,11 +2541,11 @@ mod tests {
         };
         // An unnamed argument is first read as a possible argument name, then as a value.
         assert_eq!(advice(r#"regex("a\tb")"#), 0);
-        assert_eq!(advice(r#"format("a\tb")"#), 1);
+        assert_eq!(advice(r#"format("a\tb")"#), 0);
         assert_eq!(advice(r#"in(p, values=["C:\temp"])"#), 1);
         assert_eq!(advice(r#"regex(?{re="a\tb"})"#), 0);
         // A string inside another expression is not itself the regular expression.
-        assert_eq!(advice(r#"regex(lower("a\tb"))"#), 1);
+        assert_eq!(advice(r#"regex(lower("a\bb"))"#), 0);
     }
     #[test]
     fn nested_queries_and_links() {

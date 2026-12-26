@@ -502,6 +502,13 @@
             "type": "string"
           }
         },
+        "mapped_sources": {
+          "description": "Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MappedSource"
+          }
+        },
         "missing": {
           "type": "array",
           "items": {
@@ -523,6 +530,13 @@
           }
         },
         "stale": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "values_not_compared": {
+          "description": "Mapped fields whose case-sensitive text comparisons had no sampled string values.",
           "type": "array",
           "items": {
             "type": "string"
@@ -606,6 +620,24 @@
         "field",
         "to",
         "key"
+      ]
+    },
+    "MappedSource": {
+      "type": "object",
+      "properties": {
+        "last_observed": {
+          "description": "When the map last observed the source, or null without a dated observation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selector": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector"
       ]
     },
     "MatchArm": {
@@ -1348,7 +1380,6 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
               "minimum": 0
             },
             "op": {
@@ -1475,7 +1506,7 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
+              "default": 200000,
               "minimum": 0
             },
             "max_matches": {

@@ -70,6 +70,18 @@ fn check(query: &str, require_observed: bool) -> Analysis {
     )
 }
 
+fn check_without_pack(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
 fn codes(result: &Analysis) -> Vec<&str> {
     result.diagnostics.iter().map(|d| d.code.as_str()).collect()
 }
@@ -201,8 +213,8 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
 }
 
 #[test]
-fn broken_syntax_reversed_bounds_escapes_classes_duplicates_and_other_unsupported_do_not_manufacture_captures()
- {
+fn broken_syntax_reversed_bounds_escapes_classes_and_other_unsupported_do_not_manufacture_captures()
+{
     for (pattern, expected_code, expected_outcome) in [
         ("(?<ctx>a.{0,1001}", "CQL_REGEX_SYNTAX", Outcome::Invalid),
         ("(?<ctx>a.{0,1001}))", "CQL_REGEX_SYNTAX", Outcome::Invalid),
@@ -223,11 +235,6 @@ fn broken_syntax_reversed_bounds_escapes_classes_duplicates_and_other_unsupporte
         ),
         (
             "(?<ctx>a.{0,99999999999})",
-            "CQL_REGEX_SYNTAX",
-            Outcome::Invalid,
-        ),
-        (
-            "(?<ctx>a.{0,1001})(?<ctx>b)",
             "CQL_REGEX_SYNTAX",
             Outcome::Invalid,
         ),
@@ -324,6 +331,10 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
 
     // `array:eval` requires every surviving branch to write the output array element field.
     for (query, should_fail_inline_output) in [
+        (
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a)", field=v, repeat=true, strict=true)})"#,
+            false,
+        ),
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1000})", field=v)})"#,
             false,
@@ -520,4 +531,561 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
             plan_result.diagnostics
         );
     }
+}
+
+#[test]
+fn regex_literal_escapes_and_caseless_characters_are_accepted() {
+    for c in ('!'..='~')
+        .filter(char::is_ascii_punctuation)
+        .chain([' ', '—'])
+    {
+        let query = format!(r"user=/a\{c}/");
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+
+    for query in [
+        r"user=/\x41\u0042[\x30-\u0039]/",
+        r#"regex("\\x41\\u0042", field=user, strict=true)"#,
+        r"user=/[-–—―]日本/i",
+        r"user=/(?i:日本)é/",
+        r"user=/(?-i:é)/i",
+        r"user=/(?i)–(?-i)é/",
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn rejected_regex_escapes_and_case_folding_name_the_offending_character() {
+    for (query, outcome, code, character) in [
+        (
+            r"user=/\j/",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX",
+            r"\j",
+        ),
+        (
+            r"user=/C:\apps/",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX",
+            r"\a",
+        ),
+        (
+            r"user=/C:\Zoom/",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX",
+            r"\Z",
+        ),
+        (r"user=/\x4/", Outcome::Invalid, "CQL_REGEX_SYNTAX", r"\x"),
+        (
+            r"user=/\uXX00/",
+            Outcome::Invalid,
+            "CQL_REGEX_SYNTAX",
+            r"\u",
+        ),
+        (
+            r"user=/[\x7a-\x41]/",
+            Outcome::Invalid,
+            "CQL_REGEX_SYNTAX",
+            "range",
+        ),
+        (
+            "user=/é/i",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
+            "é",
+        ),
+        (
+            r"user=/\u00e9/i",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
+            "é",
+        ),
+        (
+            "user=/(?i:[é])/",
+            Outcome::Unsupported,
+            "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
+            "é",
+        ),
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, outcome, "{query}: {:?}", result.diagnostics);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains(character)),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn regex_case_folding_checks_inline_flags_uppercase_and_function_flags() {
+    let failures: Vec<_> = [
+        ("a=/(?i)é/ | count()", "é"),
+        ("a=/É/i | count()", "É"),
+        (r#"regex("é", field=a, flags="i") | count()"#, "é"),
+    ]
+    .into_iter()
+    .filter_map(|(query, character)| {
+        let result = check_without_pack(query);
+        let named = result.diagnostics.iter().any(|d| {
+            d.code == "CQL_UNSUPPORTED_REGEX_UNICODE_CASE" && d.message.contains(character)
+        });
+        (result.outcome != Outcome::Unsupported || !named).then_some(query)
+    })
+    .collect();
+    assert!(
+        failures.is_empty(),
+        "Missing case folding diagnostics: {failures:?}"
+    );
+}
+
+#[test]
+fn regex_ranges_with_supplementary_endpoints_suggest_alternatives() {
+    for query in [
+        "a=/[😀-😎]/",
+        "a=/[😀-😎]/i",
+        "a=/[a-😎]/",
+        r#"regex("[😀-😎]", field=a, flags="i")"#,
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "CQL_UNSUPPORTED_REGEX"
+                    && d.message.contains("U+FFFF")
+                    && d.message.contains("alternative")
+            }),
+            "{query}: {result:?}"
+        );
+    }
+    for query in ["a=/(?:😀|😎)/", "a=/(?:😀|😎)/i", "a=/[😀😎]/", "a=/[a-z]/"] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn repeated_capture_names_are_accepted_and_conditional() {
+    for pattern in [
+        r"(?<hit>\d+)|(?<hit>x)",
+        "(?<hit>a)(?<hit>b)",
+        "(?<hit>(?<hit>a))",
+        "(?:(?<hit>a)|(?<hit>b))+",
+    ] {
+        let query = format!("#repo=example_repo | user=/{pattern}/ | table([hit], limit=5)");
+        let result = check(&query, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result
+                .grounding
+                .basis
+                .get("example_repo:*:hit")
+                .map(String::as_str),
+            Some("query-produced; conditional; incoming field unverified"),
+            "{query}: {:?}",
+            result.grounding
+        );
+    }
+    let result = check(
+        r#"#repo=example_repo | regex("(?<hit>a.{0,1001})(?<hit>b)", field=user) | table([hit], limit=5)"#,
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+    assert!(unmapped_messages(&result).is_empty(), "{result:?}");
+}
+
+#[test]
+fn capture_names_preserve_the_output_field_spelling() {
+    for name in [
+        "source.ip",
+        "@timestamp",
+        "vendor-name",
+        "items[0]",
+        "9code",
+        "résultat",
+        "значение",
+        "اسم",
+        "code٩",
+        "日本",
+        "#category",
+    ] {
+        let check_query = format!(
+            r#"#repo=example_repo | regex("(?<{name}>a)", field=user, strict=true) | table(["{name}"], limit=5)"#
+        );
+        let checked = check(&check_query, true);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Ready,
+            "{check_query}: {checked:?}"
+        );
+        assert_eq!(
+            checked
+                .grounding
+                .basis
+                .get(&format!("example_repo:*:{name}"))
+                .map(String::as_str),
+            Some("query-produced"),
+            "{check_query}: {:?}",
+            checked.grounding
+        );
+
+        let query = format!(r#"regex("(?<{name}>a)", field=user, strict=true)"#);
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query,
+                result: json!({"result": [{"user": "a", (name): "a"}]}),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert_eq!(
+            result.columns.get(name).map(|column| column.present),
+            Some(1),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_capture_names_are_distinct_from_lookbehind() {
+    for query in [
+        r#"regex("(?<>a)", field=user)"#,
+        r#"regex("(?<a@b>a)", field=user)"#,
+        r#"regex("(?<@>a)", field=user)"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_REGEX_SYNTAX" && d.message.contains("capture name")),
+            "{query}: {result:?}"
+        );
+    }
+    let lookbehind = check(r"user=/(?<=a)b/", false);
+    assert_eq!(lookbehind.outcome, Outcome::Unsupported);
+    assert!(
+        lookbehind
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_REGEX" && d.message.contains("lookbehind"))
+    );
+}
+
+#[test]
+fn capture_names_outside_the_profile_are_unsupported() {
+    for name in [".field", "-field", "[item]", "name+part"] {
+        let query = format!(r#"regex("(?<{name}>a)", field=user)"#);
+        let result = check_without_pack(&query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert!(codes(&result).contains(&"CQL_UNSUPPORTED_REGEX"));
+    }
+}
+
+#[test]
+fn global_regex_requires_a_positive_field_comparison_outside_or() {
+    for query in [
+        "/a/g",
+        "user!=/a/g",
+        "NOT user=/a/g",
+        "NOT NOT user=/a/g",
+        "user match { /a/g => * }",
+        "user=/a/g OR kind=b",
+        "kind=a (user=/b/g OR kind=b)",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            codes(&result).contains(&"CQL_REGEX_FLAGS"),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "user=/a/g",
+        "kind=a AND (user=/a/g host=b)",
+        "(kind=a OR kind=b) AND user=/a/g",
+        "case { user=/a/g | note:=1; * }",
+        "kind match { a => user=/a/g; * => * }",
+        r#"regex("a", field=user, repeat=true)"#,
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    let function_flag = check_without_pack(r#"regex("a", field=user, flags="g")"#);
+    assert!(codes(&function_flag).contains(&"CQL_UNSUPPORTED_REGEX_FLAGS"));
+}
+
+#[test]
+fn typed_match_arm_rejects_global_regex() {
+    let result = app::generate(
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "input": {
+                "mode": "plan",
+                "plan": {
+                    "source": {"repo": "example_repo"},
+                    "steps": [{
+                        "op": "match",
+                        "field": "user",
+                        "arms": [
+                            {
+                                "pattern": {"kind": "regex", "pattern": "a", "flags": "g"},
+                                "plan": {"source": {}, "steps": []}
+                            },
+                            {
+                                "pattern": {"kind": "any"},
+                                "plan": {"source": {}, "steps": []}
+                            }
+                        ]
+                    }]
+                }
+            }
+        }))
+        .unwrap(),
+        None,
+    );
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert_eq!(result.query, None);
+    assert!(codes(&result).contains(&"CQL_REGEX_FLAGS"), "{result:?}");
+}
+
+#[test]
+fn repeating_regex_ends_the_bound_before_sort_and_count() {
+    for (extract, enlarges) in [
+        ("user=/(?<hit>[a-z])/g", true),
+        ("(user=/(?<hit>[a-z])/g kind=a)", true),
+        ("case { user=/(?<hit>[a-z])/g; * }", true),
+        ("kind match { a => user=/(?<hit>[a-z])/g; * => * }", true),
+        (
+            r#"regex("(?<hit>[a-z])", field=user, repeat=true, strict=true)"#,
+            true,
+        ),
+        (
+            r#"case { regex("(?<hit>[a-z])", field=user, repeat=true, strict=true); * }"#,
+            true,
+        ),
+        (
+            r#"kind match { a => regex("(?<hit>[a-z])", field=user, repeat=true, strict=true); * => * }"#,
+            true,
+        ),
+        ("user=/(?<hit>[a-z])/", false),
+        ("(user=/(?<hit>[a-z])/ kind=a)", false),
+        ("case { user=/(?<hit>[a-z])/; * }", false),
+        ("kind match { a => user=/(?<hit>[a-z])/; * => * }", false),
+        (
+            r#"regex("(?<hit>[a-z])", field=user, repeat=false, strict=true)"#,
+            false,
+        ),
+    ] {
+        let query = format!("head(50) | {extract} | sort(hit) | count()");
+        let result = check_without_pack(&query);
+        assert_eq!(
+            codes(&result).contains(&"CQL_DEFAULT_ROW_LIMIT"),
+            enlarges,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn repeating_regex_ends_the_one_row_join_proof() {
+    for (extract, enlarges) in [
+        ("user=/a/g", true),
+        ("case { kind=a AND user=/a/g; * }", true),
+        ("kind match { a => user=/a/g; * => * }", true),
+        (r#"regex("a", field=user, repeat=true, strict=true)"#, true),
+        ("user=/a/", false),
+        ("case { kind=a AND user=/a/; * }", false),
+        ("kind match { a => user=/a/; * => * }", false),
+    ] {
+        let query = format!(
+            "join({{seen:=@timestamp | head(1) | {extract}}},field=user,include=[seen]) | test(seen > @timestamp)"
+        );
+        let result = check_without_pack(&query);
+        assert_eq!(
+            codes(&result).contains(&"CQL_JOIN_MAX"),
+            enlarges,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn repeating_regex_ends_the_lookup_table_row_bound() {
+    for (flags, enlarges) in [("g", true), ("", false)] {
+        let query = format!(
+            r#"defineTable(query={{ seen:=@timestamp | head(2) | user=/a/{flags} }}, name="seen_users", include=[user, seen]) | match(table="seen_users",field=user,include=[seen],nrows=2) | test(seen > @timestamp)"#
+        );
+        let result = check_without_pack(&query);
+        assert_eq!(
+            codes(&result).contains(&"CQL_MATCH_NROWS"),
+            enlarges,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn strict_repeated_capture_has_grounded_scalar_output() {
+    for extraction in [
+        r#"regex("(?<hit>a)", field=user, repeat=true, strict=true)"#,
+        r"user=/(?<hit>a)/g",
+    ] {
+        let query = format!("#repo=example_repo | {extraction} | table([hit], limit=5)");
+        let result = check(&query, true);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            result
+                .grounding
+                .basis
+                .get("example_repo:*:hit")
+                .map(String::as_str),
+            Some("query-produced"),
+            "{query}: {:?}",
+            result.grounding
+        );
+    }
+}
+
+#[test]
+fn assessment_expires_row_caps_upstream_of_repeating_regex() {
+    for (extract, enlarges) in [
+        ("@rawstring=/(?<hit>[a-z])/g", true),
+        ("(@rawstring=/(?<hit>[a-z])/g AND @rawstring=*)", true),
+        ("case { @rawstring=/(?<hit>[a-z])/g; * }", true),
+        (
+            "@rawstring match { * => @rawstring=/(?<hit>[a-z])/g }",
+            true,
+        ),
+        (r#"regex("(?<hit>[a-z])", repeat=true, strict=true)"#, true),
+        ("@rawstring=/(?<hit>[a-z])/", false),
+        ("(@rawstring=/[a-z]/ OR @rawstring=*)", false),
+    ] {
+        let query = format!(r#"createEvents(["abc"]) | head(1) | {extract}"#);
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: query.clone(),
+                result: json!({"result": [
+                    {"@rawstring": "abc", "hit": "a"},
+                    {"@rawstring": "abc", "hit": "b"},
+                    {"@rawstring": "abc", "hit": "c"}
+                ]}),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .any(|d| d.code == "RESULT_CAP_EXCEEDED"),
+            !enlarges,
+            "{query}: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn assessment_cannot_use_a_repeating_case_condition_to_verify_an_upstream_cap() {
+    for (flags, enlarges) in [("g", true), ("", false)] {
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query: format!("groupBy(h, limit=max) | case {{ h=/a/{flags} | t:=1; * | t:=2 }}"),
+                result: json!({"result": [{"h": "aaa", "_count": 1, "t": 1}]}),
+                context: Context::default(),
+            },
+            None,
+        );
+        let case_hides_rows = result.findings.iter().any(|d| {
+            d.code == "RESULT_UPSTREAM_CAP_UNVERIFIED" && d.message.contains("later case stage")
+        });
+        assert_eq!(case_hides_rows, enlarges, "{flags}: {:?}", result.findings);
+    }
+}
+
+#[test]
+fn repeated_captures_are_scalar_comparison_outputs_and_conditional_columns() {
+    for repeat in [false, true] {
+        let query = format!(
+            r#"createEvents(["A,B"]) | expected:="A" | regex("(?<hit>[A-Z])", repeat={repeat}, strict=true)"#
+        );
+        let literal = check_without_pack(&format!("{query} | expected=hit"));
+        assert!(
+            codes(&literal).contains(&"CQL_FIELD_COMPARE_LITERAL"),
+            "{literal:?}"
+        );
+        let comparison = check_without_pack(&format!("{query} | test(expected==hit)"));
+        assert_eq!(comparison.outcome, Outcome::Ready, "{comparison:?}");
+
+        let rows = if repeat {
+            json!([{"@rawstring":"A,B", "expected":"A", "hit":"A"}, {"@rawstring":"A,B", "expected":"A", "hit":"B"}])
+        } else {
+            json!([{"@rawstring":"A,B", "expected":"A", "hit":"A"}])
+        };
+        let result = assess::assess(
+            AssessRequest {
+                schema_version: 1,
+                id: None,
+                query,
+                result: json!({"result": rows}),
+                context: Context::default(),
+            },
+            None,
+        );
+        let present = if repeat { 2 } else { 1 };
+        assert_eq!(
+            result.columns.get("hit").map(|column| column.present),
+            Some(present),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_capture_displaces_a_count_alias() {
+    let result = assess::assess(
+        AssessRequest {
+            schema_version: 1,
+            id: None,
+            query: r#"count(as=n) | payload:="0" | regex("(?<n>[0-9])", field=payload, repeat=true, strict=true)"#.into(),
+            result: json!({"result": [{"n": "0", "payload":"0"}]}),
+            context: Context::default(),
+        },
+        None,
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|finding| finding.code != "RESULT_ZERO_COUNT"),
+        "{:?}",
+        result.findings
+    );
 }
