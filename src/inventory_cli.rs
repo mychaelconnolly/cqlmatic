@@ -273,6 +273,7 @@ const INCOMPATIBLE_SELECTOR_PREFIX: &str =
     "Retained selectors are incompatible with repo/type discovery.";
 const INVENTORY_EXISTS: &str = "Inventory already exists; ";
 const UNRESOLVED_DISCOVERY: &str = "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search.";
+const UNRESOLVED_CAPABILITY: &str = "A capability attempt is unresolved. Submit its terminal settlement with submit-capability before another inventory search; status marks its checkpoint termination_pending.";
 const RUN_FILE_MISSING: &str = "Retained discovery checkpoint is missing. Restore the file at this run's state_path in full status before preparing another run.";
 const INVENTORY_STATE_LIMIT: &str = "The inventory state would exceed 256 MiB. For a parser import, supply fewer parser definitions.";
 const SNAPSHOT_PROBLEM: &str = "Cannot use retained inventory snapshot";
@@ -2139,14 +2140,16 @@ fn retained_search_blocker(
 ) -> Option<String> {
     let blocker =
         check_retained_searches_for_owner(state, Some(path), None, Some(index), now).err()?;
-    Some(
-        blocker
-            .pointer
-            .as_deref()
-            .and_then(|pointer| pointer.strip_prefix("/discovery_runs/"))
-            .and_then(|index| index.parse::<usize>().ok())
-            .map_or_else(|| FULL_STEP.to_owned(), sibling_blocker_action),
-    )
+    let index = blocker
+        .pointer
+        .as_deref()
+        .and_then(|pointer| pointer.strip_prefix("/discovery_runs/"))
+        .and_then(|index| index.parse::<usize>().ok());
+    Some(match index {
+        Some(index) => sibling_blocker_action(index),
+        None if blocker.message == UNRESOLVED_CAPABILITY => blocker.message,
+        None => FULL_STEP.to_owned(),
+    })
 }
 
 /// The way on for a paused run that nothing else blocks.
@@ -2732,6 +2735,12 @@ fn next_probe_guidance(
         }
         "activation-blocked" | "activating" | "activated" =>
             "Pack activation is pending. Submit discovery-step with the same run_index and answers: [] to retry activation without another search.".to_owned(),
+        "cancel-requested" => format!(
+            "The run pauses when its outstanding search is settled. Submit the saved original result as answer with run_index={index}.{} Only next-probe without --brief returns the report. Then submit resume-discovery with run_index={index}{} to continue this run.",
+            cancellation_advice(index),
+            if expired { " and max_seconds, 1 to 3600," } else { "" }
+        ),
+        "superseded" => CURRENT_INVENTORY_ACTION.to_owned(),
         _ => FULL_STEP.to_owned(),
     }
 }
@@ -6318,6 +6327,7 @@ fn action_brief(action: &Value) -> Value {
                 | LARGER_BUDGET_ACTION
                 | FEWER_MEASUREMENTS_ACTION
                 | CURRENT_INVENTORY_ACTION
+                | UNRESOLVED_CAPABILITY
         ) || fixed_advice(next)
             || next
                 .strip_prefix("Inspect discovery run_index=")
@@ -7320,9 +7330,7 @@ fn capability_behind_active(
 /// Names the capability action that settles an outstanding attempt; inventory reconcile does not.
 fn check_capability_attempts_settled(state: &InventoryState) -> Result<(), Diagnostic> {
     if state.capability_blocked() {
-        return Err(fail(
-            "A capability attempt is unresolved. Submit its terminal settlement with submit-capability before another inventory search; status marks its checkpoint termination_pending.",
-        ));
+        return Err(fail(UNRESOLVED_CAPABILITY));
     }
     Ok(())
 }
