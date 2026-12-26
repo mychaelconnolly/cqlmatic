@@ -112,7 +112,7 @@ Every stage uses `op`. Defaults below apply only where fields are omitted, not a
 | `match` | `field`, nonempty `arms` | Each arm has `pattern` and `plan`; ordered field-match branches |
 | `join` | `query: PLAN`, `field`, `key`, `include`, `max_matches` | `left: false`, positive `limit: 200000`; lowers to inner/left join with explicit row limit and `max` |
 | `link` | `field`, `to`, `key` | `field <=> to.key`; correlation named-query placement only |
-| `correlate` | nonempty `queries`, `links`, `within` | `sequence: false`; must be sole top-level semantic stage, with empty outer scope/filters |
+| `correlate` | at least two `queries`, connecting `links`, `within` | `sequence: false`; must be sole top-level semantic stage, with empty outer scope/filters |
 
 For `case`, use an explicit unfiltered empty-source branch when a catch-all is intended. Match patterns use `kind`: `literal` requires `value: SCALAR`; `glob` requires `pattern`; `regex` requires `pattern` and defaults `flags: ""`; `any` has no other fields. Regex flags in typed field-match patterns are `i`, `m`, `d` and `F`. The repeat flag `g` is invalid in a match arm. A `regex` pattern cannot contain a named capture group (`CQL_MATCH_ARM_CAPTURE`); a `case` branch with a regex predicate extracts instead. Literal-star arms get the same anchored escaping as literal equality.
 
