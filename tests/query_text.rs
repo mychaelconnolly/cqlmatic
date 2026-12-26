@@ -441,3 +441,33 @@ fn lowercase_regex_path_segments_need_literal_separators() {
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
     }
 }
+
+#[test]
+fn generated_quoted_values_escape_unreadable_characters() {
+    use cqlmatic::language::{ast::quote, parser::parse};
+
+    let text = "John\u{a0}Smith\u{200b}\u{e000}\u{feff}\x08😀";
+    let quoted = r#""John\u00A0Smith\u200B\uE000\uFEFF\u0008😀""#;
+    assert_eq!(quote(text), quoted);
+    assert_eq!(
+        parse(&format!("UserName={quoted}")).unwrap().render(),
+        format!("UserName = {quoted}")
+    );
+    assert_eq!(quote("quote \" and slash \\"), r#""quote \" and slash \\""#);
+    let generated = app::generate(
+        GenerateRequest {
+            schema_version: 1,
+            id: None,
+            input: GenerateInput::English {
+                text: "count events where UserName equals \"John\u{a0}Smith\"".into(),
+                source: Scope::default(),
+            },
+            context: Context::default(),
+        },
+        None,
+    );
+    assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
+    let query = generated.query.unwrap();
+    assert!(query.contains(r#""John\u00A0Smith""#), "{query}");
+    assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
+}
