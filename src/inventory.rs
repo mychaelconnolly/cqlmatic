@@ -2827,7 +2827,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         let message = if discovery_blocks {
             "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
         } else {
-            "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, record a quiet source with confirm-quiet-source, or send confirm-target without a source that does not exist; then this notice ends."
+            "A discovery run failed before it measured all its sources. It does not block a refresh. Send next-probe for it first: the reply names the reason and the next step. This notice ends when a new run measures those sources, confirm-quiet-source records a quiet one, or confirm-target leaves out one that does not exist."
         };
         notices.push(
             json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info","message":message}),
@@ -8088,27 +8088,54 @@ pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
 /// counted events and asked for at least as much, or the source is recorded as known quiet or no
 /// longer selected.
 fn settled_failures(state: &InventoryState, sources: &[SourceStatus]) -> BTreeSet<usize> {
-    let settled = |index: usize, run: &DiscoveryRun, id: &String| {
-        let mut statuses = sources.iter().filter(|source| source.source_id == *id);
-        let mut later = state.discovery_runs[index + 1..].iter();
-        let mut imports = state.native_runs.iter().filter(|n| index < n.after_relay);
-        statuses.any(|source| !source.expected || source.is_known_quiet())
-            || later.any(|later| {
-                later.status == "complete"
-                    && later.depth() >= run.depth()
-                    && later.with_events().any(|counted| counted == id)
-            })
-            || imports.any(|import| {
-                import.sources.get(id).is_some_and(|counted| {
-                    counted.depth == discovery::DiscoveryDepth::Full || run.depth() == 0
-                })
-            })
-    };
     let runs = state.discovery_runs.iter().enumerate();
     runs.filter(|(_, run)| run.status == "failed")
-        .filter(|(index, run)| run.source_ids.iter().all(|id| settled(*index, run, id)))
+        .filter(|(index, run)| {
+            let mut ids = run.source_ids.iter();
+            ids.all(|id| failure_is_settled_for(state, sources, *index, id))
+        })
         .map(|(index, _)| index)
         .collect()
+}
+
+fn failure_is_settled_for(
+    state: &InventoryState,
+    sources: &[SourceStatus],
+    index: usize,
+    id: &String,
+) -> bool {
+    let run = &state.discovery_runs[index];
+    let mut statuses = sources.iter().filter(|source| source.source_id == *id);
+    let mut later = state.discovery_runs[index + 1..].iter();
+    let mut imports = state.native_runs.iter().filter(|n| index < n.after_relay);
+    statuses.any(|source| !source.expected || source.is_known_quiet())
+        || later.any(|later| {
+            later.status == "complete"
+                && later.depth() >= run.depth()
+                && later.with_events().any(|counted| counted == id)
+        })
+        || imports.any(|import| {
+            import.sources.get(id).is_some_and(|counted| {
+                counted.depth == discovery::DiscoveryDepth::Full || run.depth() == 0
+            })
+        })
+}
+
+/// The last failed run with a source that is neither settled nor asked for again in a run that
+/// completed since.
+fn unexplained_failure(state: &InventoryState, sources: &[SourceStatus]) -> Option<usize> {
+    let runs = &state.discovery_runs;
+    let asked_again = |index: usize, id: &String| {
+        let mut later = runs[index + 1..].iter();
+        later.any(|later| later.status == "complete" && later.source_ids.contains(id))
+    };
+    runs.iter().enumerate().rposition(|(index, run)| {
+        run.status == "failed"
+            && run.pruned_at.is_none()
+            && run.source_ids.iter().any(|id| {
+                !asked_again(index, id) && !failure_is_settled_for(state, sources, index, id)
+            })
+    })
 }
 
 /// The saved search-all censuses, oldest first, and whether any of them qualifies.
@@ -8235,6 +8262,10 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
     let blocked = !steps.is_empty();
     if !blocked {
+        // The advice to measure starts another run, which can fail for the same reason.
+        if let Some(index) = unexplained_failure(state, &status.sources) {
+            steps.push(format!("Discovery run_index {index} failed. Before another run, send next-probe for it: the reply names the reason and the next step."));
+        }
         // A partial pack can already have a precise recovery step, including a warning
         // against repeating a capped listing. Keep that ahead of general review advice.
         let residual = status
@@ -8365,15 +8396,6 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
     if !state.suspended_parser_reviews.is_empty() {
         notes.push(SUSPENDED_PARSER_REVIEWS.into());
-    }
-    let mut runs = state.discovery_runs.iter().enumerate();
-    let failure = runs.rfind(|(index, run)| {
-        run.status == "failed"
-            && run.pruned_at.is_none()
-            && !status.settled_failures.contains(index)
-    });
-    if !blocked && let Some((index, _)) = failure {
-        notes.push(format!("Discovery run_index {index} failed. Before another run, send next-probe for it: the reply names the reason and the next step."));
     }
     if unresolved {
         notes.push("Lost responses, client waits without an answer, transport errors and unrecognized errors stay unresolved. Use timed-out for a hosted cutoff and not-started for a recognized start rejection. For a recognized poll failure from the hosted search tool, set search_started_at to the answer's arrival time and use lifetime-expired with recorded_at at least the retained provider lifetime later.".into());

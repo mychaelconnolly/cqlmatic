@@ -124,8 +124,13 @@ impl Temp {
         diagnostic["message"].as_str().unwrap().to_owned()
     }
     fn status(&self) -> Value {
+        self.status_with(&["--json"])
+    }
+    fn status_with(&self, form: &[&str]) -> Value {
         let output = cli_support::command_in(&self.0)
-            .args(["status", "--json", "--state"])
+            .arg("status")
+            .args(form)
+            .arg("--state")
             .arg(self.state())
             .output()
             .unwrap();
@@ -1379,18 +1384,7 @@ fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
     let silent = dir.poll()["source_id"].clone();
     let status = dir.status();
     // Another run over the same sources would fail in the same way.
-    let points_to = |index: usize| {
-        let steps = dir.status()["next_actions"].to_string();
-        let named = steps.contains(&format!(
-            "Discovery run_index {index} failed. Before another"
-        ));
-        assert_eq!(
-            steps.contains(" failed. Before another run"),
-            named,
-            "{steps}"
-        );
-        named
-    };
+    let points_to = |index: usize| first_step_names_failure(&dir, index);
     assert!(points_to(0));
     // Without its checkpoint next-probe cannot answer for the run.
     let checkpoint = PathBuf::from(status["discovery_runs"][0]["state_path"].as_str().unwrap());
@@ -1424,6 +1418,50 @@ fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
     assert!(points_to(4));
     dir.call(json!({"kind":"prune","dry_run":false,"include_failed":true}));
     assert!(!points_to(4));
+}
+
+/// Whether the first step of every status form asks for the reason of this failed run.
+fn first_step_names_failure(dir: &Temp, index: usize) -> bool {
+    let status = dir.status();
+    let first = status["next_actions"][0].as_str().unwrap();
+    let named = first.starts_with(&format!(
+        "Discovery run_index {index} failed. Before another run, send next-probe"
+    ));
+    let steps = status["next_actions"].to_string();
+    assert_eq!(
+        steps.contains("failed. Before another run"),
+        named,
+        "{steps}"
+    );
+    for status in [&status, &dir.status_with(&["--json", "--brief"])] {
+        assert_eq!(
+            status["completion_detail"]["next_action"], first,
+            "{status}"
+        );
+    }
+    named
+}
+
+#[test]
+fn a_failed_run_is_no_next_step_when_nothing_is_left_to_measure() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["synthetic"]);
+    let empty = |query: &str| {
+        if query.contains("| fieldset()") {
+            json!([])
+        } else {
+            rows(query)
+        }
+    };
+    let failed = answer_all(&dir, prepare(DAY, 60), empty);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(first_step_names_failure(&dir, 0));
+    dir.call(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
+    assert_eq!(
+        answer_all(&dir, prepare(DAY, 60), rows)["state"],
+        "complete"
+    );
+    assert!(!first_step_names_failure(&dir, 0));
 }
 
 #[test]
