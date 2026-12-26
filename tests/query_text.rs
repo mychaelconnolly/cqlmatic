@@ -297,3 +297,10 @@ fn line_breaks_and_tabs_are_valid_output_text() {
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
     }
 }
+
+#[test]
+fn slash_in_a_regex_class_is_not_a_bare_bracket() {
+    let query = r#"p=/dev[\\/]shm/ | count()"#;
+    let result = check(query);
+    assert_ne!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+}
