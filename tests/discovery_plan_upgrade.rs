@@ -33,13 +33,17 @@ const PREVIOUS_PRODUCER: &str = "0.1.16";
 const SHORT_LISTING_PLAN: &str = "bounded-discovery-v6";
 /// The last release that wrote the short-listing plan.
 const SHORT_LISTING_PRODUCER: &str = "0.1.20";
-const PLAN: &str = "bounded-discovery-v7";
-const EARLIER_PLANS: [&str; 5] = [
+/// The plan before the current one, in no release: every source was listed over the last 15 minutes
+/// first.
+const WIDE_LISTING_PLAN: &str = "bounded-discovery-v7";
+const PLAN: &str = "bounded-discovery-v8";
+const EARLIER_PLANS: [&str; 6] = [
     EARLIER_PLAN,
     SAMPLELESS_PLAN,
     SEPARATE_VOLUME_PLAN,
     PREVIOUS_PLAN,
     SHORT_LISTING_PLAN,
+    WIDE_LISTING_PLAN,
 ];
 const EARLIER_PLAN_REFUSAL: &str = "Discovery checkpoint was prepared under an earlier discovery plan; this build can inspect it but not continue it. Preserve the inventory and checkpoint files.";
 
@@ -164,6 +168,7 @@ fn producer(plan: &str) -> Option<&'static str> {
         SEPARATE_VOLUME_PLAN => Some(SEPARATE_VOLUME_PRODUCER),
         PREVIOUS_PLAN => Some(PREVIOUS_PRODUCER),
         SHORT_LISTING_PLAN => Some(SHORT_LISTING_PRODUCER),
+        WIDE_LISTING_PLAN => Some(env!("CARGO_PKG_VERSION")),
         _ => None,
     }
 }
@@ -200,6 +205,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     if checkpoint["discovery_algorithm"] == PLAN {
+        bytes.extend_from_slice(b"\0bounded-discovery-v8");
+    }
+    if checkpoint["discovery_algorithm"] == WIDE_LISTING_PLAN {
         bytes.extend_from_slice(b"\0bounded-discovery-v7");
     }
     if checkpoint["discovery_algorithm"] == SHORT_LISTING_PLAN {
@@ -456,6 +464,7 @@ fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
         SEPARATE_VOLUME_PLAN,
         PREVIOUS_PLAN,
         SHORT_LISTING_PLAN,
+        WIDE_LISTING_PLAN,
         PLAN,
     ];
     for (from, to) in plans
@@ -486,7 +495,7 @@ fn relabelling_a_checkpoint_as_another_plan_fails_its_binding() {
     let dir = Temp::new();
     let path = run_in_phase(&dir.0, "paused");
     let mut saved = read(&path);
-    saved["discovery_algorithm"] = json!("bounded-discovery-v8");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v9");
     write(&path, &saved);
     assert_eq!(
         mcp::inspect_state(&path).unwrap_err().code,
@@ -523,9 +532,11 @@ fn an_earlier_producer_cannot_claim_the_new_plan() {
         (PREVIOUS_PRODUCER, SHORT_LISTING_PLAN),
         (PREVIOUS_PRODUCER, PLAN),
         ("0.1.17", PREVIOUS_PLAN),
+        ("0.1.17", WIDE_LISTING_PLAN),
         ("0.1.17", PLAN),
         ("0.1.19", EARLIER_PLAN),
         ("0.1.19", PREVIOUS_PLAN),
+        ("0.1.19", WIDE_LISTING_PLAN),
         ("0.1.19", PLAN),
         (env!("CARGO_PKG_VERSION"), SAMPLELESS_PLAN),
         (env!("CARGO_PKG_VERSION"), SEPARATE_VOLUME_PLAN),

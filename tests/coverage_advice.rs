@@ -1579,7 +1579,7 @@ fn partial_fieldset_advises_before_measurement_then_distinguishes_real_from_typo
     assert_eq!(still_unmeasured.outcome, Outcome::Ready);
     assert_eq!(warnings(&still_unmeasured, "CQL_INCOMPLETE_MAP").len(), 1);
 
-    // Once a strictly newer complete main fieldset supersedes the earlier partial fieldset,
+    // Once a strictly newer fieldset of the whole window supersedes the earlier partial one,
     // unlisted fields block again.
     let newer_fs_pid = format!("prov:api:20260106T000501Z:{src_key}:fieldset:1");
     let complete_pack = make_pack(
@@ -1618,7 +1618,7 @@ fn partial_fieldset_advises_before_measurement_then_distinguishes_real_from_typo
                     "ngsiem-api",
                     "complete",
                     "2026-01-06T00:05:01Z",
-                    Some(W2_FIELD),
+                    Some(W2_SOURCE),
                 ),
                 prov(
                     &pop_pid,

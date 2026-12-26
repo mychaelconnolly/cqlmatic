@@ -652,6 +652,9 @@ pub struct SourceEvidence {
     pub measured_fields: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_depth: Option<String>,
+    /// The time of the newest event in the observation window, from the census of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1163,7 +1166,8 @@ fn sync_source_boundaries(
 }
 
 /// The proofs that discovery wrote and that nothing uses any more: no record names them, and they
-/// are not the latest field listing of their source, which a check reads by its ID.
+/// are not the latest field listing of their source or the count of its run, which a check reads by
+/// their IDs.
 fn unused_discovery_proofs(data: &PackData) -> BTreeSet<String> {
     let named: BTreeSet<_> = [&data.sources, &data.fields, &data.values]
         .into_iter()
@@ -1197,6 +1201,9 @@ fn unused_discovery_proofs(data: &PackData) -> BTreeSet<String> {
     }
     for (_, latest) in listings.into_values() {
         unused.remove(latest);
+    }
+    for read in crate::discovery::Listings::of(&data.provenance).all_proofs() {
+        unused.remove(read);
     }
     unused
 }
@@ -1541,6 +1548,9 @@ impl<F> PackData<F> {
                 return Err(invalid(
                     "Sources-only depth cannot assert a measured field batch.",
                 ));
+            }
+            if let Some(last) = s.evidence.as_ref().and_then(|e| e.last_event.as_deref()) {
+                parse_time(last)?;
             }
             if let Some(evidence) = s.evidence.as_ref()
                 && let Some(fields) = &evidence.measured_fields
@@ -3241,12 +3251,24 @@ pub fn import_update(
     data.sources.retain(|v| !date_blocked.contains(id(v)));
     data.fields
         .retain(|v| !folded.contains_key(id(v)) && !date_blocked.contains(id(v)));
-    let referenced: BTreeSet<_> = [&data.sources, &data.fields, &data.values]
+    let mut referenced: BTreeSet<_> = [&data.sources, &data.fields, &data.values]
         .into_iter()
         .flatten()
         .flat_map(|v| v["provenance_ids"].as_array().unwrap())
         .map(|p| p.as_str().unwrap())
         .collect();
+    // No record names the listing that says which names an updated source has.
+    let listings = crate::discovery::Listings::of(&candidate.data.provenance);
+    for record in &incoming.sources {
+        let target = ids.sources[id(record)].as_str();
+        if applied.contains_key(target)
+            || added_source_origins.contains_key(target) && !date_blocked.contains(target)
+        {
+            let proofs = listings.proofs(&source(record)?).into_iter();
+            let proofs = proofs.filter(|proof| !post_clock_incoming.contains(proof));
+            referenced.extend(proofs.map(|proof| ids.provenance[proof].as_str()));
+        }
+    }
     let old_proofs = record_indices(&retained.provenance);
     for record in &incoming.provenance {
         if is_source_boundary_record(record) {

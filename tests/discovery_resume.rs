@@ -238,8 +238,8 @@ fn binding(saved: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
-    if saved["discovery_algorithm"] == "bounded-discovery-v7" {
-        bytes.extend_from_slice(b"\0bounded-discovery-v7");
+    if saved["discovery_algorithm"] == "bounded-discovery-v8" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v8");
     }
     if saved["discovery_algorithm"] == "bounded-discovery-v6" {
         bytes.extend_from_slice(b"\0bounded-discovery-v6");

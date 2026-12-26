@@ -67,7 +67,9 @@ const POPULATION_CHUNK: usize = 20;
 const KIND_FACET_LIMIT: usize = 50;
 /// A value sample keeps at most this many values of one field.
 const VALUE_FACET_LIMIT: usize = 25;
-const RARE_KIND_EVENTS: u64 = 50_000;
+/// The most events that a field listing over the whole request window reads: every event of a
+/// small source, or one rare kind of a larger one. A larger listing can outlast a search tool.
+const WHOLE_LISTING_EVENTS: u64 = 50_000;
 const RARE_KIND_LIMIT: usize = 10;
 /// A value sample reads at most this many recent events of one source.
 const SAMPLE_ROWS: u32 = 10;
@@ -174,6 +176,149 @@ pub fn source_listing_coverage(pack: &Pack, provenance_ids: &[String]) -> Listin
     } else {
         ListingCoverage::Complete
     }
+}
+
+/// The newest field listing of each source in a pack, by the source key in its provenance ID.
+pub(crate) struct Listings<'a>(BTreeMap<&'a str, Listing<'a>>);
+
+struct Listing<'a> {
+    end: time::OffsetDateTime,
+    retrieved: time::OffsetDateTime,
+    id: &'a str,
+    window: &'a str,
+    span: time::Duration,
+    /// The listing stopped at its limit.
+    partial: bool,
+    /// The event count of the same run: its provenance ID and the length of its window.
+    counted: Option<(&'a str, time::Duration)>,
+}
+
+impl<'a> Listing<'a> {
+    /// The provenance IDs of this listing and of the count of the same run.
+    fn proofs(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let counted = self.counted.map(|(id, _)| id);
+        [Some(self.id), counted].into_iter().flatten()
+    }
+}
+
+impl<'a> Listings<'a> {
+    pub(crate) fn of(provenance: &'a [Value]) -> Self {
+        let mut newest = BTreeMap::<&str, Listing>::new();
+        let mut counts = Vec::new();
+        for proof in provenance {
+            let id = proof["id"].as_str().unwrap_or_default();
+            let ["prov", "api" | "mcp", _, source, kind, ..] =
+                id.split(':').collect::<Vec<_>>()[..]
+            else {
+                continue;
+            };
+            let window = proof["observation_window"].as_str().unwrap_or_default();
+            let retrieved = proof["retrieved_at"].as_str().unwrap_or_default();
+            let (Some((start, end)), Ok(retrieved)) =
+                (parsed_window(window), environment::parse_time(retrieved))
+            else {
+                continue;
+            };
+            let span = end - start;
+            match (kind, proof["coverage_status"].as_str()) {
+                ("volume" | "volume-dataset", _) => counts.push((source, end, retrieved, id, span)),
+                (
+                    "fieldset",
+                    Some(status @ ("complete" | "observed-only" | "reconciled" | "partial")),
+                ) if newest
+                    .get(source)
+                    .is_none_or(|l| (l.end, l.retrieved) <= (end, retrieved)) =>
+                {
+                    let listing = Listing {
+                        end,
+                        retrieved,
+                        id,
+                        window,
+                        span,
+                        partial: status == "partial",
+                        counted: None,
+                    };
+                    newest.insert(source, listing);
+                }
+                _ => {}
+            }
+        }
+        // A run counts a source before it lists its fields, in windows that end together.
+        counts.sort_by_key(|(_, _, retrieved, ..)| *retrieved);
+        for (source, end, retrieved, id, span) in counts {
+            if let Some(listing) = newest.get_mut(source)
+                && listing.end == end
+                && retrieved <= listing.retrieved
+            {
+                listing.counted = Some((id, span));
+            }
+        }
+        Self(newest)
+    }
+
+    fn newest(&self, source: &environment::LegacySource) -> Option<&Listing<'a>> {
+        let canonical = source.selectors.as_ref().map(|selectors| {
+            source_id(&Scope {
+                repo: selectors.repo.clone(),
+                type_: selectors.type_.clone(),
+                event: None,
+            })
+        });
+        [Some(source.id.as_str()), canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.0.get(id.rsplit(':').next()?))
+            .max_by_key(|listing| (listing.end, listing.retrieved))
+    }
+
+    /// The provenance IDs of a source's newest listing and of the count of the same run.
+    pub(crate) fn proofs(&self, source: &environment::LegacySource) -> Vec<&'a str> {
+        let listing = self.newest(source).into_iter();
+        listing.flat_map(Listing::proofs).collect()
+    }
+
+    /// The same for all sources.
+    pub(crate) fn all_proofs(&self) -> impl Iterator<Item = &'a str> {
+        self.0.values().flat_map(Listing::proofs)
+    }
+
+    /// The window of a source's newest listing when its run counted the source over more time, and
+    /// whether the listing also stopped at its limit. Such a listing can lack names of the source.
+    pub(crate) fn short(&self, source: &environment::LegacySource) -> Option<(&'a str, bool)> {
+        let listing = self.newest(source)?;
+        let counted = listing.counted.map(|(_, span)| span).or_else(|| {
+            let window = source.evidence.as_ref()?.observation_window.as_deref()?;
+            parsed_window(window).map(|(start, end)| end - start)
+        })?;
+        (listing.span < counted).then_some((listing.window, listing.partial))
+    }
+
+    /// The window of a listing that is a sample in time and did not stop at its limit.
+    pub(crate) fn sampled(&self, source: &environment::LegacySource) -> Option<&'a str> {
+        let (window, partial) = self.short(source)?;
+        (!partial).then_some(window)
+    }
+}
+
+/// The listing windows that `Listings::sampled` gives, by the source's ID in the pack.
+pub fn sampled_listings(pack: &Pack) -> BTreeMap<String, String> {
+    let listings = Listings::of(&pack.data.provenance);
+    let sources = pack.data.sources.iter();
+    sources
+        .filter_map(|source| environment::source(source).ok())
+        .filter_map(|source| {
+            let window = listings.sampled(&source)?.to_owned();
+            Some((source.id, window))
+        })
+        .collect()
+}
+
+fn parsed_window(window: &str) -> Option<(time::OffsetDateTime, time::OffsetDateTime)> {
+    let (start, end) = window.split_once('/')?;
+    Some((
+        environment::parse_time(start).ok()?,
+        environment::parse_time(end).ok()?,
+    ))
 }
 
 /// Whether a source's partial listing has the limit of 0.1.17 to 0.1.20.
@@ -632,19 +777,57 @@ fn sample_fields(r: &DiscoverRequest, s: &Scope, fields: &[String]) -> Vec<Strin
     eligible.truncate(SAMPLE_FIELDS);
     eligible
 }
+/// The value samples of a measured source. Fields that occur only before the sample window take one
+/// of their own over the request window, from events that have one of them.
+fn value_sample_probes(
+    r: &DiscoverRequest,
+    s: &Scope,
+    measured: &SourceMeasurements,
+    full_window: bool,
+) -> Result<Vec<Probe>, Diagnostic> {
+    let earlier = |field: &&String| measured.earlier_fields.contains(*field);
+    let recent = |field: &&String| !measured.full_fields.contains(*field);
+    let fields = measured.fields.iter();
+    let mut probes = Vec::new();
+    if !measured.earlier_fields.is_empty() {
+        let recent = Vec::from_iter(fields.clone().filter(recent).cloned());
+        probes.extend(value_sample_probe(r, s, &recent, false, false)?);
+        let earlier = Vec::from_iter(fields.filter(earlier).cloned());
+        probes.extend(value_sample_probe(r, s, &earlier, true, true)?);
+    }
+    if probes.is_empty() {
+        probes.extend(value_sample_probe(
+            r,
+            s,
+            &measured.fields,
+            full_window,
+            false,
+        )?);
+    }
+    Ok(probes)
+}
 /// One search for at most ten recent events of a measured source, projected onto its
-/// prioritized eligible fields. A source without an eligible field takes none.
+/// prioritized eligible fields. A source without an eligible field takes none. With `present`
+/// each event has at least one of the fields.
 fn value_sample_probe(
     r: &DiscoverRequest,
     s: &Scope,
     fields: &[String],
     full_window: bool,
+    present: bool,
 ) -> Result<Option<Probe>, Diagnostic> {
     let mut projected = sample_fields(r, s, fields);
     while !projected.is_empty() {
+        let has = |field: &String| Predicate::Exists {
+            field: field.clone(),
+            present: true,
+        };
+        let any = present.then(|| Predicate::Any {
+            items: projected.iter().map(has).collect(),
+        });
         let query = render_probe_plan(&Plan {
             source: s.clone(),
-            filters: vec![],
+            filters: Vec::from_iter(any),
             steps: vec![
                 Stage::Head { limit: SAMPLE_ROWS },
                 Stage::Select {
@@ -877,7 +1060,7 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     check_source_count(r)?;
     // The census answers first, then every source's volume, matching execution.
     let probes = if r.census {
-        vec![census_probe(r)?]
+        vec![census_probe(r, Graph::Current)?]
     } else {
         r.sources
             .iter()
@@ -891,15 +1074,14 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     let listings = if all_targeted {
         "field listing omitted for targeted population_fields sources; listing coverage is reported as unknown"
     } else if r.partial_listing {
-        "fieldset (at most 20000 names) for every source without targeted population_fields, after every source's combined volume and dataset search"
+        "fieldset (at most 20000 names) for every source without targeted population_fields, after every source's combined volume and dataset search: over the full window for a source with at most 50000 events, otherwise over the sample window"
     } else {
-        "fieldset (at most 20000 names) for every source with events, after every source's combined volume and dataset search"
+        "fieldset (at most 20000 names) for every source with events, after every source's combined volume and dataset search: over the full window for a source with at most 50000 events, otherwise over the sample window"
     };
-    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":["base measurements for sources found by explicit census",listings,TAG_STAGE,"population chunks of at most 20 fields from fieldset, reusing tag batch counts over the same window","record-kind facets over the full request window",VALUE_SAMPLE_STAGE,VALUE_STAGE],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
+    let mut result = json!({"schema_version":1,"environment":r.environment,"initial_probes":probes,"deferred_stages":[],"max_queries":r.max_queries,"max_seconds":r.max_seconds,"is_live":false,"executes_searches":false});
     if r.scout_only {
         result["scout_only"] = json!(true);
         result["repository"] = json!(r.repository());
-        result["deferred_stages"] = json!([]);
         result["depth"] = json!(r.depth);
         result["searches"] = json!({"expected_low":1,"minimum_all_live":1,"expected_high":1,"limit":1,"below_expected_high":false});
         return Ok(result);
@@ -917,6 +1099,8 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
     }
     if let Some(limit) = r.max_population_fields_per_source {
         result["max_population_fields_per_source"] = json!(limit);
+    }
+    if r.depth.is_full() {
         let rare_stage = if all_targeted {
             "rare-kind fieldsets skipped when targeted population_fields omit the field listing"
         } else {
@@ -928,19 +1112,18 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
             TAG_STAGE,
             "record-kind facets over the full request window",
             rare_stage,
-            "capped population fields: requested, newly discovered, then sampled",
+            if r.max_population_fields_per_source.is_some() {
+                "capped population fields: requested, newly discovered, then sampled"
+            } else {
+                "population chunks of at most 20 fields from the field listings, reusing tag batch counts over the same window"
+            },
             VALUE_SAMPLE_STAGE,
             VALUE_STAGE
         ]);
     }
     if !r.population_fields.is_empty() {
         result["population_fields"] = json!(r.population_fields);
-        let stage = if r.max_population_fields_per_source.is_some() {
-            5
-        } else {
-            3
-        };
-        result["deferred_stages"][stage] = json!(if r.partial_listing {
+        result["deferred_stages"][5] = json!(if r.partial_listing {
             "source-bound explicit population batches over the full request window without a field listing"
         } else {
             "source-bound explicit population batches; sampled fields use the sample window and unsampled fields use the full request window"
@@ -963,39 +1146,51 @@ pub fn initial_plan(r: &DiscoverRequest) -> Result<Value, Diagnostic> {
         result["deferred_stages"]
             .as_array_mut()
             .expect("stages are an array")
-            .push(json!("one source-bound full-window fieldset fallback when positive source volume has an empty recent sample; affected population, tag and value probes use that full window"));
+            .push(json!("one source-bound full-window fieldset fallback when a source with more than 50000 events has an empty recent sample; affected population, tag and value probes use that full window"));
     }
     Ok(result)
 }
-const TAG_STAGE: &str = "tag batches of at most 20 tag namespace counts over the sample window, or the full window after a fieldset fallback";
-const VALUE_STAGE: &str = "bounded value samples requested by value_fields; a field with complete kind evidence over the same window takes no search";
-const VALUE_SAMPLE_STAGE: &str = "one value-shape sample per source with an eligible measured data field: up to 10 events over the sample window, or the full window after a fieldset fallback, projected onto up to 20 measured fields; only structural hints are kept";
-fn census_probe(r: &DiscoverRequest) -> Result<Probe, Diagnostic> {
-    probe(
-        r,
-        &Scope::default(),
-        "census",
-        "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)",
-        false,
-        vec![],
-        None,
-    )
+const TAG_STAGE: &str = "tag batches of at most 20 tag namespace counts over the sample window, or the full window when the fieldset covers it";
+const VALUE_STAGE: &str = "bounded value samples requested by value_fields; a field with complete kind evidence takes no search";
+const VALUE_SAMPLE_STAGE: &str = "value-shape samples of up to 10 events, projected onto up to 20 measured fields: one per source with an eligible measured data field, over the sample window or the full window when the fieldset covers it, and one over the full window for fields that only a full-window search found; only structural hints are kept";
+fn census_probe(r: &DiscoverRequest, graph: Graph) -> Result<Probe, Diagnostic> {
+    let census = match graph {
+        Graph::Current => crate::inventory::SCOUT_QUERY,
+        _ => crate::inventory::COUNT_SCOUT_QUERY,
+    };
+    probe(r, &Scope::default(), "census", census, false, vec![], None)
+}
+fn census_scope(row: &Value) -> Scope {
+    let tag = |name: &str| {
+        let value = row.get(name).and_then(Value::as_str);
+        value.filter(|s| !s.is_empty()).map(str::to_owned)
+    };
+    Scope {
+        repo: tag("#repo"),
+        type_: tag("#type"),
+        event: None,
+    }
+}
+/// The time in the `last_event` column of a census row, in milliseconds since 1970. A time outside
+/// the window of the census is not one of its events.
+pub(crate) fn last_event(column: &Value, start: &str, end: &str) -> Option<String> {
+    let seconds = match column {
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        number => number.as_f64()?,
+    } / 1000.0;
+    let bound = |time| {
+        let time = environment::parse_time(time).ok()?;
+        Some(time.unix_timestamp_nanos() as f64 / 1e9)
+    };
+    if !(bound(start)?..=bound(end)?).contains(&seconds) {
+        return None;
+    }
+    let time = time::OffsetDateTime::from_unix_timestamp(seconds as i64).ok()?;
+    Some(stamp(time))
 }
 fn census_sources(rows: &[Value], sources: &mut Vec<Scope>) -> Result<(), Diagnostic> {
     for row in rows {
-        let s = Scope {
-            repo: row
-                .get("#repo")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            type_: row
-                .get("#type")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            event: None,
-        };
+        let s = census_scope(row);
         validate_scope(&s)?;
         if !sources.contains(&s) {
             sources.push(s);
@@ -1013,7 +1208,7 @@ pub(crate) fn check_census(
     let answer = |p: &Probe| answers.get(&probe_id(r.repository(), p));
     let (mut found, mut sources) = (Vec::new(), r.sources.clone());
     if r.census
-        && let Some(rows) = answer(&census_probe(r)?)
+        && let Some(rows) = answer(&census_probe(r, Graph::Current)?)
     {
         census_sources(rows, &mut found)?;
         census_sources(rows, &mut sources)?;
@@ -1243,9 +1438,14 @@ fn population_probes_in(
         })
         .collect()
 }
-fn record_kind_candidates(r: &DiscoverRequest) -> Vec<&str> {
+/// Whether a run lists the fields of rare kinds beside a sample listing, before it chooses the
+/// fields to measure. Earlier plans did so only for a request with a field limit.
+fn stratified(r: &DiscoverRequest, graph: Graph) -> bool {
+    r.max_population_fields_per_source.is_some() || graph == Graph::Current
+}
+fn record_kind_candidates(r: &DiscoverRequest, graph: Graph) -> Vec<&str> {
     let mut seen = BTreeSet::new();
-    if r.max_population_fields_per_source.is_some() {
+    if stratified(r, graph) {
         return r
             .kind_fields
             .iter()
@@ -1261,12 +1461,13 @@ fn record_kind_candidates(r: &DiscoverRequest) -> Vec<&str> {
         .collect()
 }
 /// The tag batch: every tag candidate, then each further tagged kind candidate, counted over the
-/// sample window, or over the full window after a fieldset fallback.
+/// sample window, or over the full window when the field listing covers it.
 fn tag_probes(r: &DiscoverRequest, s: &Scope, full_window: bool) -> Result<Vec<Probe>, Diagnostic> {
     let mut fields = TAG_CANDIDATES.map(String::from).to_vec();
-    for field in record_kind_candidates(r) {
-        if field.starts_with('#') && !fields.iter().any(|name| name == field) {
-            fields.push(field.into());
+    // The tag candidates hold every tagged kind candidate that a request does not name.
+    for field in &r.kind_fields {
+        if field.starts_with('#') && !fields.contains(field) {
+            fields.push(field.clone());
         }
     }
     population_probes_in(r, s, "tag-batch", &fields, sample_window(full_window))
@@ -1295,17 +1496,18 @@ fn tag_counts(
 }
 /// Record-kind candidates the run measures: listed by the source, positive in its tag batch,
 /// or explicitly requested in `kind_fields` when listing coverage is partial or omitted. A
-/// capped run takes its dataset facet from the base measurement.
+/// stratified run takes its dataset facet from the base measurement.
 fn eligible_kinds<'a>(
     r: &'a DiscoverRequest,
+    graph: Graph,
     fields: &[String],
     tags: &Counts,
     listing_incomplete: bool,
     full_window: bool,
 ) -> Vec<&'a str> {
-    record_kind_candidates(r)
+    record_kind_candidates(r, graph)
         .into_iter()
-        .filter(|field| r.max_population_fields_per_source.is_none() || *field != "#event.dataset")
+        .filter(|field| !stratified(r, graph) || *field != "#event.dataset")
         .filter(|field| {
             fields.iter().any(|name| name == field)
                 || tags.get(*field).is_some_and(|(count, _)| *count > 0)
@@ -1328,11 +1530,12 @@ fn kind_probe(r: &DiscoverRequest, s: &Scope, field: &str) -> Result<Probe, Diag
 }
 /// A record-kind facet that the base measurement over the request window already answers
 /// exactly, with no search of its own: the single type of a literal type selector, counted by
-/// the source volume, and a Full `#event.dataset` facet whose complete dataset listing has fewer
-/// rows than the facet limit, ordered as the facet search orders it.
+/// the source volume, and an unstratified `#event.dataset` facet whose complete dataset listing
+/// has fewer rows than the facet limit, ordered as the facet search orders it.
 fn base_facet(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     field: &str,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Option<KindFacet>, Diagnostic> {
@@ -1341,7 +1544,7 @@ fn base_facet(
     } else {
         None
     };
-    let dataset = field == "#event.dataset" && r.max_population_fields_per_source.is_none();
+    let dataset = field == "#event.dataset" && !stratified(r, graph);
     if literal.is_none() && !dataset {
         return Ok(None);
     }
@@ -1352,7 +1555,7 @@ fn base_facet(
     let values = match literal {
         Some(value) => vec![(value.into(), events)],
         None if datasets.len() < KIND_FACET_LIMIT => {
-            datasets.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+            by_count(&mut datasets);
             datasets
         }
         None => return Ok(None),
@@ -1363,9 +1566,15 @@ fn base_facet(
         truncated: false,
     }))
 }
+/// The most frequent value first.
+fn by_count(values: &mut [(String, u64)]) {
+    values.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+}
+#[allow(clippy::too_many_arguments)]
 fn record_kind_probes(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     fields: &[String],
     tags: &Counts,
     answered: &BTreeMap<String, Vec<Value>>,
@@ -1373,8 +1582,8 @@ fn record_kind_probes(
     full_window: bool,
 ) -> Result<Vec<Probe>, Diagnostic> {
     let mut probes = Vec::new();
-    for field in eligible_kinds(r, fields, tags, listing_incomplete, full_window) {
-        if base_facet(r, s, field, answered)?.is_none() {
+    for field in eligible_kinds(r, graph, fields, tags, listing_incomplete, full_window) {
+        if base_facet(r, s, graph, field, answered)?.is_none() {
             probes.push(kind_probe(r, s, field)?);
         }
     }
@@ -1382,18 +1591,20 @@ fn record_kind_probes(
 }
 /// Every measured record-kind facet in candidate order, from the base measurements or from the
 /// answer to its own search.
+#[allow(clippy::too_many_arguments)]
 fn kind_facets(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     fields: &[String],
     tags: &Counts,
     answered: &BTreeMap<String, Vec<Value>>,
     listing_incomplete: bool,
     full_window: bool,
 ) -> Result<Vec<KindFacet>, Diagnostic> {
-    eligible_kinds(r, fields, tags, listing_incomplete, full_window)
+    eligible_kinds(r, graph, fields, tags, listing_incomplete, full_window)
         .into_iter()
-        .map(|field| match base_facet(r, s, field, answered)? {
+        .map(|field| match base_facet(r, s, graph, field, answered)? {
             Some(facet) => Ok(facet),
             None => kind_facet(
                 &answered[&probe_id(r.repository(), &kind_probe(r, s, field)?)],
@@ -1407,34 +1618,38 @@ fn kind_facets(
 enum ValueSource {
     /// A `value-facet` search of its own.
     Search(Probe),
-    /// Complete kind evidence over the same window, trimmed to its 25 most frequent positive
-    /// values: the rows, and the probe whose answer proves them.
+    /// Complete kind evidence, trimmed to its 25 most frequent positive values: the rows, and
+    /// the probe whose answer proves them.
     Kind {
         field: String,
         values: Vec<(String, u64)>,
         proof: Probe,
     },
 }
-/// Where each requested value field of a source gets its sample. Kind evidence covers the
-/// request window, so it stands in only when the value sample covers that window too: after a
-/// fieldset fallback, or when the request is no longer than the sample window. A field whose
-/// own kind facet has not answered yet is left out until it does.
+/// Where each requested value field of a source gets its sample. Complete kind evidence covers the
+/// request window and stands in for the value search. Earlier plans used it only when the value
+/// sample covered that window too: after a fieldset fallback, or when the request was no longer
+/// than the sample window. A field whose own kind facet has not answered yet is left out until it
+/// does.
+#[allow(clippy::too_many_arguments)]
 fn value_sources(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     listing: &[String],
-    tags: &Counts,
+    measured: &SourceMeasurements,
     full_window: bool,
     listing_incomplete: bool,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Vec<ValueSource>, Diagnostic> {
     let id = |p: &Probe| probe_id(r.repository(), p);
-    let same_window = full_window || window(r, true)? == window(r, false)?;
-    let kinds = eligible_kinds(r, listing, tags, listing_incomplete, full_window);
+    let reusable = graph == Graph::Current || full_window || window(r, true)? == window(r, false)?;
+    let tags = &measured.tags;
+    let kinds = eligible_kinds(r, graph, listing, tags, listing_incomplete, full_window);
     let mut sources = Vec::new();
     for field in &r.value_fields {
         // The base listing is complete at any size, and a searched facet below its row limit.
-        let complete = if !same_window {
+        let complete = if !reusable {
             None
         } else if field == "#event.dataset" {
             let base = volume_probe(r, s)?;
@@ -1442,7 +1657,7 @@ fn value_sources(
             Some((datasets, base))
         } else if !kinds.contains(&field.as_str()) {
             None
-        } else if let Some(facet) = base_facet(r, s, field, answered)? {
+        } else if let Some(facet) = base_facet(r, s, graph, field, answered)? {
             Some((facet.values, volume_probe(r, s)?))
         } else {
             let proof = kind_probe(r, s, field)?;
@@ -1455,7 +1670,7 @@ fn value_sources(
         sources.push(match complete {
             Some((mut values, proof)) => {
                 values.retain(|(_, count)| *count > 0);
-                values.sort_by(|(a, n), (b, m)| m.cmp(n).then_with(|| a.cmp(b)));
+                by_count(&mut values);
                 values.truncate(VALUE_FACET_LIMIT);
                 ValueSource::Kind {
                     field: field.clone(),
@@ -1468,7 +1683,7 @@ fn value_sources(
                 s,
                 "value-facet",
                 &facet_suffix(field, VALUE_FACET_LIMIT),
-                !full_window,
+                !full_window && !measured.earlier_fields.contains(field),
                 vec![],
                 Some(field.clone()),
             )?),
@@ -1477,11 +1692,13 @@ fn value_sources(
     Ok(sources)
 }
 /// The value searches a source still takes once its kind facets have answered.
+#[allow(clippy::too_many_arguments)]
 fn value_probes(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     listing: &[String],
-    tags: &Counts,
+    measured: &SourceMeasurements,
     full_window: bool,
     listing_incomplete: bool,
     answered: &BTreeMap<String, Vec<Value>>,
@@ -1489,8 +1706,9 @@ fn value_probes(
     Ok(value_sources(
         r,
         s,
+        graph,
         listing,
-        tags,
+        measured,
         full_window,
         listing_incomplete,
         answered,
@@ -1647,6 +1865,9 @@ struct SourceMeasurements {
     tag_window: Option<Window>,
     record_kinds: Vec<Value>,
     full_fields: BTreeSet<String>,
+    /// The fields that occur in the request window and not in the listing of its sample window.
+    /// Plans before `bounded-discovery-v8` do not tell them apart.
+    earlier_fields: BTreeSet<String>,
     kind_fields: BTreeSet<String>,
     listing_partial: bool,
 }
@@ -2074,8 +2295,12 @@ fn stratified_source(
 ) -> Result<SourceProgress, Diagnostic> {
     let limit = r
         .max_population_fields_per_source
-        .expect("stratified discovery has a population cap");
+        .unwrap_or(MAX_FIELDS_PER_SOURCE);
     let initial_incomplete = listing_partial || listing_skipped;
+    let mut datasets = datasets.to_vec();
+    if graph == Graph::Current {
+        by_count(&mut datasets);
+    }
     let tags = tag_probes(r, s, full_window)?;
     let Some(tag_counts) = tag_counts(r, &tags, answered)? else {
         return Ok(SourceProgress::Pending(unanswered(r, &tags, answered)));
@@ -2087,7 +2312,7 @@ fn stratified_source(
         ..SourceMeasurements::default()
     };
     let mut early_observed: BTreeSet<String> = sampled.iter().cloned().collect();
-    if record_kind_candidates(r).contains(&"#event.dataset")
+    if record_kind_candidates(r, graph).contains(&"#event.dataset")
         && datasets.iter().any(|(_, count)| *count > 0)
     {
         early_observed.insert("#event.dataset".into());
@@ -2103,6 +2328,7 @@ fn stratified_source(
     let kinds = record_kind_probes(
         r,
         s,
+        graph,
         sampled,
         &measured.tags,
         answered,
@@ -2116,6 +2342,7 @@ fn stratified_source(
     let mut facets = kind_facets(
         r,
         s,
+        graph,
         sampled,
         &measured.tags,
         answered,
@@ -2129,7 +2356,7 @@ fn stratified_source(
         "#event.dataset".into(),
         KindFacet {
             field: "#event.dataset".into(),
-            values: datasets.to_vec(),
+            values: datasets.clone(),
             truncated: false,
         },
     );
@@ -2150,7 +2377,7 @@ fn stratified_source(
         };
         let positive_values =
             |facet: &KindFacet| facet.values.iter().filter(|(_, count)| *count > 0).count();
-        let candidates = record_kind_candidates(r);
+        let candidates = record_kind_candidates(r, graph);
         let chosen = candidates
             .iter()
             .filter_map(|field| facets.get(*field))
@@ -2164,14 +2391,14 @@ fn stratified_source(
                     })
             });
         if let Some(facet) = chosen {
-            let include_missing = (1..=RARE_KIND_EVENTS).contains(&missing_of(facet));
+            let include_missing = (1..=WHOLE_LISTING_EVENTS).contains(&missing_of(facet));
             if include_missing {
                 rare_probes.push(kind_fieldset_probe(r, s, graph, &facet.field, None)?);
             }
             let mut values = facet
                 .values
                 .iter()
-                .filter(|(_, count)| (1..=RARE_KIND_EVENTS).contains(count))
+                .filter(|(_, count)| (1..=WHOLE_LISTING_EVENTS).contains(count))
                 .collect::<Vec<_>>();
             values.sort_by(|(a, n), (b, m)| n.cmp(m).then_with(|| a.cmp(b)));
             for (value, _) in values
@@ -2199,32 +2426,53 @@ fn stratified_source(
     // If a rare-kind listing turned partial after a non-partial sample listing, run any
     // newly eligible explicitly requested kind facets before computing mandatory population.
     if any_partial && !initial_incomplete {
-        let extra_kinds =
-            record_kind_probes(r, s, sampled, &measured.tags, answered, true, full_window)?;
+        let extra_kinds = record_kind_probes(
+            r,
+            s,
+            graph,
+            sampled,
+            &measured.tags,
+            answered,
+            true,
+            full_window,
+        )?;
         let pending = unanswered(r, &extra_kinds, answered);
         if !pending.is_empty() {
             return Ok(SourceProgress::Pending(pending));
         }
-        facets = kind_facets(r, s, sampled, &measured.tags, answered, true, full_window)?
-            .into_iter()
-            .map(|facet| (facet.field.clone(), facet))
-            .collect::<BTreeMap<_, _>>();
+        facets = kind_facets(
+            r,
+            s,
+            graph,
+            sampled,
+            &measured.tags,
+            answered,
+            true,
+            full_window,
+        )?
+        .into_iter()
+        .map(|facet| (facet.field.clone(), facet))
+        .collect::<BTreeMap<_, _>>();
         facets.insert(
             "#event.dataset".into(),
             KindFacet {
                 field: "#event.dataset".into(),
-                values: datasets.to_vec(),
+                values: datasets.clone(),
                 truncated: false,
             },
         );
     }
     measured.listing_partial = any_partial;
-    for field in record_kind_candidates(r) {
+    for field in record_kind_candidates(r, graph) {
         if let Some(facet) = facets.get(field) {
             if facet.values.iter().any(|(_, count)| *count > 0) {
                 measured.kind_fields.insert(field.into());
             }
-            if !facet.values.is_empty() {
+            // Without a field limit, a dataset is a kind of record only when the request says so.
+            let kind = field != "#event.dataset"
+                || r.max_population_fields_per_source.is_some()
+                || r.kind_fields.iter().any(|name| name == field);
+            if kind && !facet.values.is_empty() {
                 measured.record_kinds.push(facet.metadata());
             }
         }
@@ -2246,7 +2494,12 @@ fn stratified_source(
             .filter(|(_, (count, _))| *count > 0)
             .map(|(field, _)| field.clone()),
     );
-    let mandatory = validate_mandatory_population(r, s, &observed, any_partial)?;
+    let mut mandatory = validate_mandatory_population(r, s, &observed, any_partial)?;
+    if r.max_population_fields_per_source.is_none() && mandatory.is_empty() {
+        // Without a field limit nothing is refused, but requested fields still come first.
+        mandatory = requested_kind_and_value_fields(r);
+        mandatory.retain(|field| observed.contains(field));
+    }
     measured.fields = match field_selection(r, s) {
         Some(fields) => fields.to_vec(),
         None => {
@@ -2258,17 +2511,24 @@ fn stratified_source(
             let mut listed = sampled.difference(&mandatory).cloned().collect::<Vec<_>>();
             // When all candidates fit, keep the original query bytes for checkpoint replay.
             if mandatory.len() + newly_seen.len() + listed.len() > limit {
-                let priority = |field: &str, concrete: &Window| match field.as_bytes().first() {
-                    Some(b'#') if reused_count(&measured, field, concrete).is_some() => 3,
-                    Some(b'#' | b'@') => 2,
-                    _ if field == "Cps.version" => 2,
-                    Some(b'a'..=b'z' | b'_') => 0,
-                    _ => 1,
-                };
-                let (sample, full) = (window(r, true)?, window(r, false)?);
-                // Stable sorts keep lexical order within each priority.
-                newly_seen.sort_by_key(|field| priority(field, &full));
-                listed.sort_by_key(|field| priority(field, &sample));
+                if r.max_population_fields_per_source.is_none() {
+                    // Measured by name, whichever listing named the field.
+                    let declared = declared_names(r, s);
+                    newly_seen.append(&mut listed);
+                    newly_seen.sort_by_key(|field| (!declared.contains(field), wide_order(field)));
+                } else {
+                    let priority = |field: &str, concrete: &Window| match field.as_bytes().first() {
+                        Some(b'#') if reused_count(&measured, field, concrete).is_some() => 3,
+                        Some(b'#' | b'@') => 2,
+                        _ if field == "Cps.version" => 2,
+                        Some(b'a'..=b'z' | b'_') => 0,
+                        _ => 1,
+                    };
+                    let (sample, full) = (window(r, true)?, window(r, false)?);
+                    // Stable sorts keep lexical order within each priority.
+                    newly_seen.sort_by_key(|field| priority(field, &full));
+                    listed.sort_by_key(|field| priority(field, &sample));
+                }
             }
             mandatory
                 .into_iter()
@@ -2299,6 +2559,14 @@ fn stratified_source(
         )?;
     }
     reuse_tag_counts(r, &mut measured)?;
+    if graph == Graph::Current && !listed {
+        let counted = measured.full_fields.iter().filter(|field| {
+            let count = measured.population.get(*field);
+            count.is_some_and(|(count, _)| *count > 0)
+        });
+        let earlier = measured.full_fieldset_seen.iter().chain(counted);
+        measured.earlier_fields = earlier.cloned().collect();
+    }
     Ok(SourceProgress::Complete(Box::new(measured)))
 }
 /// Search counts stated before the first answer, counted with the builders execution uses. A
@@ -2317,6 +2585,11 @@ pub struct ExpectedSearches {
 /// A census names its own sources, so it has no figures.
 pub fn expected_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
     try_expected_searches(r).ok().flatten()
+}
+
+/// The figures of a checkpoint of the plan before this one (`bounded-discovery-v7`).
+pub(crate) fn wide_listing_plan_searches(r: &DiscoverRequest) -> Option<ExpectedSearches> {
+    searches_with(r, Graph::WideListing).ok().flatten()
 }
 
 /// The figures of a checkpoint of the plan of 0.1.17 through 0.1.20 (`bounded-discovery-v6`).
@@ -2347,8 +2620,8 @@ fn try_expected_searches(r: &DiscoverRequest) -> Result<Option<ExpectedSearches>
 }
 
 /// The measurement graph of a plan. New runs use the current one. A retained checkpoint keeps the
-/// figures of the plan it was prepared under, and a completed native run of `Previous` or
-/// `ShortListing` is replayed with that graph.
+/// figures of the plan it was prepared under, and a completed native run of `Previous`,
+/// `ShortListing` or `WideListing` is replayed with that graph.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Graph {
     /// `bounded-discovery-v3`: three base searches, rare-kind listings on every capped path, no
@@ -2362,15 +2635,18 @@ pub(crate) enum Graph {
     /// `bounded-discovery-v6`: field listings without a limit of their own, or with one that kept
     /// 4,000 names when the request set `partial_listing`.
     ShortListing,
-    /// `bounded-discovery-v7`: the current measurement graph. Every field listing keeps up to
-    /// 20,000 names.
+    /// `bounded-discovery-v7`: every field listing keeps up to 20,000 names, and starts with the
+    /// sample window.
+    WideListing,
+    /// `bounded-discovery-v8`: the current measurement graph. A source of at most 50,000 events is
+    /// listed over the whole request window.
     Current,
 }
 
 /// The rows that a field listing of this plan asks for, if it has a limit.
 fn listing_rows(r: &DiscoverRequest, graph: Graph) -> Option<usize> {
     match graph {
-        Graph::Current => Some(MAX_LISTED_FIELDS),
+        Graph::WideListing | Graph::Current => Some(MAX_LISTED_FIELDS),
         Graph::ShortListing if r.partial_listing => Some(SHORT_LISTING_ROWS),
         _ => None,
     }
@@ -2409,10 +2685,10 @@ fn searches_with(
 /// counted only when a successful run can issue it, and rare-kind listings only when a
 /// discriminator can legally hold several strata and, in the current graph, the sample listing
 /// is shorter than the request window. A path whose selected fields include an eligible data
-/// field also takes its value sample, except in the sampleless graph. In the current graph, a
-/// same-window path never searches `#event.dataset` as a value field because the base dataset
-/// listing always answers it; the cheapest current path also skips a literal `#type` value
-/// search over the same window.
+/// field also takes its value sample, except in the sampleless graph; in the current graph a path
+/// with fields of both windows takes two. The base dataset listing answers `#event.dataset` as a
+/// value field on every path of the current graph, and on same-window paths of earlier graphs that
+/// have one; the cheapest path also skips the value search of a literal `#type`.
 fn live_source_searches(
     r: &DiscoverRequest,
     s: &Scope,
@@ -2422,11 +2698,12 @@ fn live_source_searches(
         return Ok((1, 1));
     }
     let combined_volume = !matches!(graph, Graph::Sampleless | Graph::SeparateVolume);
-    let partial_listing =
-        matches!(graph, Graph::ShortListing | Graph::Current) && r.partial_listing;
-    // Any listing of the current plan can stop at its limit. Requested fields are then measured
-    // although the listing does not name them.
-    let may_be_partial = partial_listing || graph == Graph::Current;
+    let current = graph == Graph::Current;
+    let wide_listing = matches!(graph, Graph::WideListing | Graph::Current);
+    let partial_listing = (graph == Graph::ShortListing || wide_listing) && r.partial_listing;
+    // Any listing since `bounded-discovery-v7` can stop at its limit. Requested fields are then
+    // measured although the listing does not name them.
+    let may_be_partial = partial_listing || wide_listing;
     let value_sample = graph != Graph::Sampleless;
     let tags = tag_probes(r, s, false)?;
     // The volume, the dataset listing unless the volume search carries it, and the field listing.
@@ -2442,11 +2719,12 @@ fn live_source_searches(
     let chunks = |fields: usize| fields.div_ceil(POPULATION_CHUNK);
     let singleton = literal_type(s)?.is_some();
     let capped = r.max_population_fields_per_source;
+    let stratified = stratified(r, graph);
     let selection = field_selection(r, s);
     // Candidates whose facet is a search of its own whenever it is measured.
-    let facets: Vec<&str> = record_kind_candidates(r)
+    let facets: Vec<&str> = record_kind_candidates(r, graph)
         .into_iter()
-        .filter(|field| capped.is_none() || *field != "#event.dataset")
+        .filter(|field| !stratified || *field != "#event.dataset")
         .filter(|field| !(singleton && *field == "#type"))
         .collect();
     // A capped run fails when an observed requested kind or value field is left out.
@@ -2488,6 +2766,8 @@ fn live_source_searches(
     // The fixed searches of a same-window path: at its cheapest, and with `#event.dataset` reused.
     let reused = fixed - reusable;
     let same_window_fixed = fixed - dataset_values;
+    // Since the current plan the dataset listing answers `#event.dataset` beside a sample too.
+    let split_fixed = if current { same_window_fixed } else { fixed };
     if partial_listing
         && selection.is_none()
         && mandatory.len() > capped.unwrap_or(MAX_FIELDS_PER_SOURCE)
@@ -2499,8 +2779,9 @@ fn live_source_searches(
     let (fewest, most) = match selection {
         // The listing decides the fields: one non-kind tag listed alone costs nothing more.
         None => {
-            let most = if let Some(cap) = capped {
-                let rare = if record_kind_candidates(r)
+            let most = if stratified {
+                let cap = capped.unwrap_or(MAX_FIELDS_PER_SOURCE);
+                let rare = if record_kind_candidates(r, graph)
                     .into_iter()
                     .any(|field| !(singleton && field == "#type"))
                 {
@@ -2521,7 +2802,8 @@ fn live_source_searches(
                 let eligible_facet = facets.iter().any(|field| {
                     mandatory.contains(*field) && !tagged.contains(*field) && sample_eligible(field)
                 });
-                let mandatory_eligible = mandatory.iter().any(|field| sample_eligible(field));
+                let mandatory_eligible = mandatory.iter().filter(|field| sample_eligible(field));
+                let mandatory_eligible = mandatory_eligible.count();
                 // With `reserve`, one slot holds an eligible data field: an eligible requested
                 // plain kind when there is one, otherwise an ordinary field. The chunk count
                 // still covers the whole cap.
@@ -2543,54 +2825,47 @@ fn live_source_searches(
                 // On a split window without fallback, listed plain fields use the sample window
                 // and unlisted fields (including unlisted mandatory tags) use the full window.
                 // Only rare-kind listings name an unlisted data field, unless partial listing
-                // reserves unlisted mandatory slots directly.
-                let split_direct = |reserve: bool| {
+                // reserves unlisted mandatory slots directly. `recent` and `earlier` reserve a slot
+                // for an eligible data field that is listed, or unlisted and positive.
+                let split_direct = |recent: bool, earlier: bool| {
                     let strict = (0..=cap)
-                        .filter(|_| split)
-                        .flat_map(|listed| {
-                            let unlisted = cap - listed;
-                            let slots = if reserve {
-                                vec![
-                                    (listed >= 1)
-                                        .then(|| (listed - usize::from(!eligible_facet), unlisted)),
-                                    (unlisted >= 1 && rare > 0).then(|| (listed, unlisted - 1)),
-                                ]
-                            } else {
-                                vec![Some((listed, unlisted))]
-                            };
-                            slots
-                                .into_iter()
-                                .flatten()
-                                .map(move |(plain_slots, tag_slots)| {
-                                    fixed
-                                        + optional_facets
-                                        + mandatory_plain.min(plain_slots)
-                                        + mandatory_tagged.min(tag_slots)
-                                        + rare
-                                        + chunks(listed)
-                                        + chunks(unlisted)
-                                })
+                        .filter(|_| split && (!earlier || rare > 0))
+                        .filter_map(|listed| {
+                            let plain = usize::from(recent && !eligible_facet);
+                            let plain_slots =
+                                (listed >= usize::from(recent)).then(|| listed - plain)?;
+                            let tag_slots = (cap - listed).checked_sub(usize::from(earlier))?;
+                            Some(
+                                split_fixed
+                                    + optional_facets
+                                    + mandatory_plain.min(plain_slots)
+                                    + mandatory_tagged.min(tag_slots)
+                                    + rare
+                                    + chunks(listed)
+                                    + chunks(cap - listed),
+                            )
                         })
                         .max();
+                    let reserved = usize::from(recent) + usize::from(earlier);
                     let partial_split = if may_be_partial
                         && split
                         && mandatory.len() <= cap
-                        && (!reserve || mandatory_eligible || mandatory.len() < cap)
+                        && reserved <= mandatory_eligible + cap - mandatory.len()
+                        && (!earlier || rare > 0 || mandatory_eligible > 0)
                     {
                         let max_unlisted = if rare > 0 {
                             cap
                         } else {
                             mandatory.len().min(cap)
                         };
-                        (0..=max_unlisted)
+                        (usize::from(earlier)..=max_unlisted.min(cap - usize::from(recent)))
                             .map(|unlisted| {
-                                let listed = cap - unlisted;
-                                fixed
+                                split_fixed
                                     + optional_facets
                                     + mandatory_plain
                                     + mandatory_tagged
                                     + rare
-                                    + chunks(listed)
+                                    + chunks(cap - unlisted)
                                     + chunks(unlisted)
                             })
                             .max()
@@ -2599,12 +2874,19 @@ fn live_source_searches(
                     };
                     strict.max(partial_split)
                 };
-                let most = |reserve: bool| same_window(reserve).max(split_direct(reserve));
-                let without = most(false).unwrap_or(same_window_fixed);
-                match most(true).filter(|_| value_sample) {
-                    Some(with) => without.max(with + 1),
-                    None => without,
+                let without = same_window(false).max(split_direct(false, false));
+                let mut most = without.unwrap_or(same_window_fixed);
+                if value_sample {
+                    let one = same_window(true)
+                        .max(split_direct(true, false))
+                        .max(split_direct(false, true));
+                    // Since the current plan each window with an eligible field takes its sample.
+                    let two = split_direct(true, true).filter(|_| current);
+                    most = most
+                        .max(one.map_or(0, |one| one + 1))
+                        .max(two.map_or(0, |two| two + 2));
                 }
+                most
             } else if may_be_partial && split && !mandatory.is_empty() {
                 let max_unlisted = mandatory.len().min(MAX_FIELDS_PER_SOURCE);
                 let split_chunks = (0..=max_unlisted)
@@ -2627,9 +2909,13 @@ fn live_source_searches(
                     + chunks(MAX_FIELDS_PER_SOURCE)
                     + usize::from(value_sample)
             };
-            // Over a split window only a fallback, at the cost of its listing, covers the
-            // request window.
-            let fewest = if split { fixed.min(reused + 1) } else { reused };
+            // Over a split window only the listing of a small source covers the request window, or,
+            // before the current plan, a fallback at the cost of its listing.
+            let fewest = if split && !current {
+                fixed.min(reused + 1)
+            } else {
+                reused
+            };
             (fewest, most)
         }
         Some(selected) if partial_listing => {
@@ -2711,20 +2997,20 @@ fn live_source_searches(
                         && !sel_plain.iter().any(|name| name.as_str() == **field)
                 })
                 .count();
-            let has_other_rare = capped.is_some()
-                && record_kind_candidates(r).into_iter().any(|field| {
+            let has_other_rare = stratified
+                && record_kind_candidates(r, graph).into_iter().any(|field| {
                     !(singleton && field == "#type")
                         && legal(field)
                         && !sel_plain.iter().any(|name| name.as_str() == field)
                 });
             let rare_for = |listed_pf: usize| {
-                if capped.is_some() && (has_other_rare || listed_pf > 0) {
+                if stratified && (has_other_rare || listed_pf > 0) {
                     RARE_KIND_LIMIT
                 } else {
                     0
                 }
             };
-            let same_window_low = usize::from(split) + chunks(sel_plain.len());
+            let same_window_low = usize::from(split && !current) + chunks(sel_plain.len());
             // A fallback counts every tag over the request window, so no unlisted one is left.
             let same_window_high = same_window_fixed
                 + usize::from(split)
@@ -2735,8 +3021,11 @@ fn live_source_searches(
                 + chunks(sel_plain.len());
             // The selected names are fixed, so a selection with an eligible data field always
             // takes its value sample.
-            let sample =
-                usize::from(value_sample && selected.iter().any(|field| sample_eligible(field)));
+            let sampled = selected
+                .iter()
+                .filter(|field| sample_eligible(field))
+                .count();
+            let sample = usize::from(value_sample && sampled > 0);
             let (fewest, most) = if split {
                 // Other plain kind facets require their fields to appear in the sample listing, so
                 // facet count and split-window population chunks share one assignment.
@@ -2744,7 +3033,12 @@ fn live_source_searches(
                     .map(|listed| {
                         let listed_pf = sel_unlisted_facets
                             + listed.min(sel_plain_facets - sel_unlisted_facets);
-                        fixed
+                        // Since the current plan each window with an eligible field takes its sample.
+                        let samples = usize::from(
+                            current && sampled > 1 && (1..sel_plain.len()).contains(&listed),
+                        );
+                        split_fixed
+                            + samples
                             + tagged_facets(true)
                             + unsel_plain_facets
                             + listed_pf
@@ -2755,8 +3049,8 @@ fn live_source_searches(
                     .max()
                     .unwrap_or(fixed);
                 // A listed kind candidate takes its facet; left unlisted it is counted over the
-                // full window instead. A capped run's dataset facet and a Full one with a short
-                // dataset listing come from the base measurement.
+                // full window instead. A stratified run's dataset facet and another one with a
+                // short dataset listing come from the base measurement.
                 let sel_tag_facets = sel_tags
                     .iter()
                     .filter(|field| {
@@ -2814,7 +3108,7 @@ pub(crate) fn earlier_plan_searches(r: &DiscoverRequest) -> Option<(u32, Option<
         high = match (high, selected.or(r.max_population_fields_per_source)) {
             (Some(high), Some(fields)) => {
                 // A capped run takes its dataset facet from the base measurement.
-                let kinds = record_kind_candidates(r)
+                let kinds = record_kind_candidates(r, Graph::Sampleless)
                     .into_iter()
                     .filter(|field| {
                         r.max_population_fields_per_source.is_none() || *field != "#event.dataset"
@@ -2852,7 +3146,15 @@ pub fn quiet_sources(
     r: &DiscoverRequest,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Vec<Scope>, Diagnostic> {
-    quiet_sources_by(r, answered, volume_probe)
+    quiet_sources_by(r, answered, Graph::Current, volume_probe)
+}
+/// The quiet sources of a checkpoint of `bounded-discovery-v5` through `bounded-discovery-v7`,
+/// whose census asked for no time.
+pub(crate) fn earlier_quiet_sources(
+    r: &DiscoverRequest,
+    answered: &BTreeMap<String, Vec<Value>>,
+) -> Result<Vec<Scope>, Diagnostic> {
+    quiet_sources_by(r, answered, Graph::WideListing, volume_probe)
 }
 /// The quiet sources of a checkpoint of a plan before `bounded-discovery-v5`, which counted
 /// every source's volume in a search of its own.
@@ -2860,16 +3162,17 @@ pub(crate) fn counted_quiet_sources(
     r: &DiscoverRequest,
     answered: &BTreeMap<String, Vec<Value>>,
 ) -> Result<Vec<Scope>, Diagnostic> {
-    quiet_sources_by(r, answered, count_probe)
+    quiet_sources_by(r, answered, Graph::SeparateVolume, count_probe)
 }
 fn quiet_sources_by(
     r: &DiscoverRequest,
     answered: &BTreeMap<String, Vec<Value>>,
+    graph: Graph,
     first_search: fn(&DiscoverRequest, &Scope) -> Result<Probe, Diagnostic>,
 ) -> Result<Vec<Scope>, Diagnostic> {
     let mut sources = r.sources.clone();
     if r.census {
-        let Some(rows) = answered.get(&probe_id(r.repository(), &census_probe(r)?)) else {
+        let Some(rows) = answered.get(&probe_id(r.repository(), &census_probe(r, graph)?)) else {
             return Ok(vec![]);
         };
         census_sources(rows, &mut sources)?;
@@ -2895,7 +3198,7 @@ pub(crate) fn frontier_with_policy(
     let id = |p: &Probe| probe_id(r.repository(), p);
     let mut sources = r.sources.clone();
     if r.census {
-        let p = census_probe(r)?;
+        let p = census_probe(r, Graph::Current)?;
         let Some(rows) = answered.get(&id(&p)) else {
             return Ok(vec![p]);
         };
@@ -2920,7 +3223,7 @@ pub(crate) fn frontier_with_policy(
             Some(rows) => {
                 let (volume, datasets) = base_measurement(&p.kind, rows)?;
                 if volume > 0 {
-                    live.push((s, datasets));
+                    live.push((s, volume, datasets));
                 }
             }
             None => pending.push(p),
@@ -2937,12 +3240,12 @@ pub(crate) fn frontier_with_policy(
     }
     // Then every live source's listing, so an empty one fails before dependent searches.
     let mut listed = Vec::new();
-    for (s, datasets) in live {
+    for (s, volume, datasets) in live {
         let (fields, full_window, listing_partial, listing_skipped) =
             if targeted_listing_skipped(r, s) {
                 (Vec::new(), true, false, true)
             } else {
-                let listing = fieldset_probe(r, s, Graph::Current)?;
+                let (listing, mut full_window) = first_listing(r, s, Graph::Current, volume)?;
                 let Some(mut parsed) = answered
                     .get(&id(&listing))
                     .map(|rows| fieldset_listing(&listing.query, rows))
@@ -2951,8 +3254,7 @@ pub(crate) fn frontier_with_policy(
                     pending.push(listing);
                     continue;
                 };
-                let mut full_window = false;
-                if sparse_fieldset_fallback && parsed.fields.is_empty() {
+                if sparse_fieldset_fallback && !full_window && parsed.fields.is_empty() {
                     let fallback = sparse_fieldset_probe(r, s, Graph::Current)?;
                     let Some(rows) = answered.get(&id(&fallback)) else {
                         pending.push(fallback);
@@ -2967,7 +3269,7 @@ pub(crate) fn frontier_with_policy(
                 (parsed.fields, full_window, parsed.partial, false)
             };
         let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
-        if record_kind_candidates(r).contains(&"#event.dataset")
+        if record_kind_candidates(r, Graph::Current).contains(&"#event.dataset")
             && datasets.iter().any(|(_, count)| *count > 0)
         {
             known_observed.insert("#event.dataset".into());
@@ -2986,71 +3288,33 @@ pub(crate) fn frontier_with_policy(
         return Ok(pending);
     }
     for (s, datasets, fields, full_window, listing_partial, listing_skipped) in listed {
-        if r.max_population_fields_per_source.is_some() {
-            match stratified_source(
-                r,
-                s,
-                Graph::Current,
-                &fields,
-                full_window,
-                listing_partial,
-                listing_skipped,
-                &datasets,
-                answered,
-            )? {
-                SourceProgress::Pending(probes) => pending.extend(probes),
-                SourceProgress::Complete(measured) => {
-                    let mut values =
-                        Vec::from_iter(value_sample_probe(r, s, &measured.fields, full_window)?);
-                    values.extend(value_probes(
-                        r,
-                        s,
-                        &fields,
-                        &measured.tags,
-                        full_window,
-                        measured.listing_partial || listing_skipped,
-                        answered,
-                    )?);
-                    pending.extend(unanswered(r, &values, answered));
-                }
-            }
-            continue;
-        }
-        let listing_incomplete = listing_partial || listing_skipped;
-        // The tag batch answers before population, so no tag column is counted twice.
-        let tags = tag_probes(r, s, full_window)?;
-        let Some(tag_counts) = tag_counts(r, &tags, answered)? else {
-            pending.extend(unanswered(r, &tags, answered));
-            continue;
-        };
-        let mut measured =
-            sampled_measurements(r, s, fields.clone(), full_window, listing_partial)?;
-        measured.tags = tag_counts;
-        measured.tag_window = Some(window(r, !full_window)?);
-        let pop_probes = selected_population_probes(r, s, &measured)?;
-        let mut dependent = pop_probes.clone();
-        dependent.extend(record_kind_probes(
+        match stratified_source(
             r,
             s,
+            Graph::Current,
             &fields,
-            &measured.tags,
-            answered,
-            listing_incomplete,
             full_window,
-        )?);
-        if unanswered(r, &pop_probes, answered).is_empty() {
-            dependent.extend(value_sample_probe(r, s, &measured.fields, full_window)?);
-            dependent.extend(value_probes(
-                r,
-                s,
-                &fields,
-                &measured.tags,
-                full_window,
-                listing_incomplete,
-                answered,
-            )?);
+            listing_partial,
+            listing_skipped,
+            &datasets,
+            answered,
+        )? {
+            SourceProgress::Pending(probes) => pending.extend(probes),
+            SourceProgress::Complete(measured) => {
+                let mut values = value_sample_probes(r, s, &measured, full_window)?;
+                values.extend(value_probes(
+                    r,
+                    s,
+                    Graph::Current,
+                    &fields,
+                    &measured,
+                    full_window,
+                    measured.listing_partial || listing_skipped,
+                    answered,
+                )?);
+                pending.extend(unanswered(r, &values, answered));
+            }
         }
-        pending.extend(unanswered(r, &dependent, answered));
     }
     Ok(pending)
 }
@@ -3114,6 +3378,7 @@ fn validate_mandatory_population(
     Ok(mandatory)
 }
 
+/// The field listing of a source over a request window longer than the sample window.
 fn sparse_fieldset_probe(
     r: &DiscoverRequest,
     s: &Scope,
@@ -3157,6 +3422,24 @@ fn volume_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
 /// `bounded-discovery-v5`.
 fn count_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     probe(r, s, "volume", "count(as=events)", false, vec![], None)
+}
+/// The first field listing of a source with `volume` events, and whether it covers a request
+/// window longer than the sample window.
+fn first_listing(
+    r: &DiscoverRequest,
+    s: &Scope,
+    graph: Graph,
+    volume: u64,
+) -> Result<(Probe, bool), Diagnostic> {
+    let whole = graph == Graph::Current
+        && volume <= WHOLE_LISTING_EVENTS
+        && window(r, true)? != window(r, false)?;
+    let listing = if whole {
+        sparse_fieldset_probe(r, s, graph)?
+    } else {
+        fieldset_probe(r, s, graph)?
+    };
+    Ok((listing, whole))
 }
 /// The field listing of a source over the sample window.
 fn fieldset_probe(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Probe, Diagnostic> {
@@ -3230,10 +3513,19 @@ struct Run<'a, B> {
     report: DiscoverReport,
 }
 impl<B: SearchBackend> Run<'_, B> {
+    /// Whether a capture lists the fields of the sample window only, for a longer request window.
+    fn is_sampled_listing(&self, capture: &Capture) -> bool {
+        self.graph == Graph::Current
+            && capture.probe.kind == "fieldset"
+            && !capture.receipt.events.is_empty()
+            && window(self.request, false).is_ok_and(|(start, _)| capture.probe.start != start)
+    }
+
     fn provenance(&self, index: usize) -> Value {
         let capture = &self.report.captures[index];
         let source = source_id(&capture.probe.source);
         let partial = is_partial_fieldset_capture(capture);
+        let sampled = self.is_sampled_listing(capture);
         let short = listing_limit(&capture.probe.query) == Some(SHORT_LISTING_ROWS);
         let mut record = json!({
             "id":format!("{}{}:{}:{}:{index}", self.origin.id_prefix(), compact(&capture.retrieved_at), source.trim_start_matches("env:repo:"), capture.probe.kind),
@@ -3249,6 +3541,11 @@ impl<B: SearchBackend> Run<'_, B> {
                 };
                 format!(
                     "{} Bounded field listing {limit}; omitted fields are not proven absent.",
+                    self.origin.notes()
+                )
+            } else if sampled {
+                format!(
+                    "{} This field list covers only the last 15 minutes of the window. Fields that occur only earlier are missing from it.",
                     self.origin.notes()
                 )
             } else {
@@ -3352,7 +3649,7 @@ impl<B: SearchBackend> Run<'_, B> {
         datasets: &[(String, u64)],
         answered: &mut BTreeMap<String, Vec<Value>>,
     ) -> Result<SourceMeasurements, Diagnostic> {
-        if self.request.max_population_fields_per_source.is_some() {
+        if stratified(self.request, self.graph) {
             loop {
                 match stratified_source(
                     self.request,
@@ -3393,6 +3690,7 @@ impl<B: SearchBackend> Run<'_, B> {
         for p in record_kind_probes(
             self.request,
             source,
+            self.graph,
             &sampled,
             &measured.tags,
             answered,
@@ -3406,6 +3704,7 @@ impl<B: SearchBackend> Run<'_, B> {
         for facet in kind_facets(
             self.request,
             source,
+            self.graph,
             &sampled,
             &measured.tags,
             answered,
@@ -3421,11 +3720,20 @@ impl<B: SearchBackend> Run<'_, B> {
     fn measure(&mut self) -> Result<Pack, Diagnostic> {
         let mut sources = self.request.sources.clone();
         let mut census = BTreeMap::new();
+        // The time of the newest event of each source that the census found.
+        let mut newest = BTreeMap::<String, Option<String>>::new();
         if self.request.census {
-            let p = census_probe(self.request)?;
+            let p = census_probe(self.request, self.graph)?;
             let id = probe_id(self.request.repository(), &p);
             let rows = self.execute(p)?;
             census_sources(&rows, &mut sources)?;
+            for row in &rows {
+                let last = newest.entry(source_id(&census_scope(row))).or_default();
+                let (start, end) = (&self.request.start, &self.request.end);
+                let time = row.get("last_event");
+                let time = time.and_then(|time| last_event(time, start, end));
+                *last = last.take().max(time);
+            }
             census.insert(id, rows);
         }
         if sources.is_empty() {
@@ -3453,7 +3761,7 @@ impl<B: SearchBackend> Run<'_, B> {
             let (volume, datasets) = base_measurement(&kind, &rows)?;
             if volume > 0 {
                 live.push(s.clone());
-                bases.push((id, rows, datasets));
+                bases.push((id, rows, volume, datasets));
             }
         }
         if live.is_empty() {
@@ -3462,7 +3770,7 @@ impl<B: SearchBackend> Run<'_, B> {
         let sources = live;
         // Every live source is listed before any source's dependent measurements.
         let mut listings = Vec::new();
-        for (s, (base, rows, datasets)) in sources.iter().zip(bases) {
+        for (s, (base, rows, volume, datasets)) in sources.iter().zip(bases) {
             let mut fields = Vec::new();
             let mut answered = BTreeMap::from([(base, rows)]);
             let mut full_window = false;
@@ -3473,12 +3781,13 @@ impl<B: SearchBackend> Run<'_, B> {
                     full_window = true;
                     listing_skipped = true;
                 } else {
-                    let p = fieldset_probe(self.request, s, self.graph)?;
+                    let (p, whole) = first_listing(self.request, s, self.graph, volume)?;
+                    full_window = whole;
                     let id = probe_id(self.request.repository(), &p);
                     let rows = self.execute(p.clone())?;
                     let mut parsed = fieldset_listing(&p.query, &rows)?;
                     answered.insert(id, rows);
-                    if self.sparse_fieldset_fallback && parsed.fields.is_empty() {
+                    if self.sparse_fieldset_fallback && !full_window && parsed.fields.is_empty() {
                         let p = sparse_fieldset_probe(self.request, s, self.graph)?;
                         let id = probe_id(self.request.repository(), &p);
                         let rows = self.execute(p.clone())?;
@@ -3494,7 +3803,7 @@ impl<B: SearchBackend> Run<'_, B> {
                 }
                 let mut known_observed: BTreeSet<String> = fields.iter().cloned().collect();
                 if datasets.iter().any(|(_, count)| *count > 0)
-                    && record_kind_candidates(self.request).contains(&"#event.dataset")
+                    && record_kind_candidates(self.request, self.graph).contains(&"#event.dataset")
                 {
                     known_observed.insert("#event.dataset".into());
                 }
@@ -3513,15 +3822,7 @@ impl<B: SearchBackend> Run<'_, B> {
         for (s, (datasets, listing, full_window, listing_partial, listing_skipped, mut answered)) in
             sources.into_iter().zip(listings)
         {
-            let SourceMeasurements {
-                fields,
-                fieldset_seen,
-                population,
-                record_kinds,
-                tags,
-                listing_partial: measured_partial,
-                ..
-            } = if self.request.depth == DiscoveryDepth::SourcesOnly {
+            let measured = if self.request.depth == DiscoveryDepth::SourcesOnly {
                 sampled_measurements(self.request, &s, vec![], false, false)?
             } else {
                 self.measure_source(
@@ -3534,14 +3835,22 @@ impl<B: SearchBackend> Run<'_, B> {
                     &mut answered,
                 )?
             };
-            let listing_incomplete = measured_partial || listing_skipped;
+            let SourceMeasurements {
+                fields,
+                fieldset_seen,
+                population,
+                record_kinds,
+                listing_partial: measured_partial,
+                ..
+            } = &measured;
+            let listing_incomplete = *measured_partial || listing_skipped;
             let datasets = datasets
                 .into_iter()
                 .map(|(value, _)| value)
                 .collect::<Vec<_>>();
-            // Value shapes by namespaced field, from the sample and positive value facet rows.
+            // Value shapes by namespaced field, from the samples and positive value facet rows.
             let mut shapes = BTreeMap::new();
-            if let Some(p) = value_sample_probe(self.request, &s, &fields, full_window)? {
+            for p in value_sample_probes(self.request, &s, &measured, full_window)? {
                 let rows = self.execute(p.clone())?;
                 sample_shapes(&p, &rows, &mut shapes);
             }
@@ -3626,6 +3935,9 @@ impl<B: SearchBackend> Run<'_, B> {
                     .unwrap()
                     .push(json!(omitted_pid));
             }
+            if let Some(Some(last)) = newest.get(&sid) {
+                source["evidence"]["last_event"] = json!(last);
+            }
             if self.request.depth == DiscoveryDepth::SourcesOnly {
                 source["evidence"]["discovery_depth"] = json!("sources-only");
             }
@@ -3670,7 +3982,7 @@ impl<B: SearchBackend> Run<'_, B> {
             }
             let mut namespace_fields: BTreeSet<(String, bool)> = fields
                 .iter()
-                .chain(&fieldset_seen)
+                .chain(fieldset_seen)
                 .chain(measurements.keys())
                 .map(|f| {
                     (
@@ -3740,8 +4052,9 @@ impl<B: SearchBackend> Run<'_, B> {
             for sample in value_sources(
                 self.request,
                 &s,
+                self.graph,
                 &listing,
-                &tags,
+                &measured,
                 full_window,
                 listing_incomplete,
                 &answered,
@@ -4026,7 +4339,7 @@ fn execute_graph_with_captures<'a>(
     }
     if request.scout_only {
         let result = validate_request(request)
-            .and_then(|_| run.execute(census_probe(request)?))
+            .and_then(|_| run.execute(census_probe(request, graph)?))
             .and_then(|rows| validate_scout_rows(&rows));
         match result {
             Ok(()) => run.report.status = "complete".into(),
@@ -4338,7 +4651,7 @@ mod tests {
         // Long names drop from the tail until the query fits the parser's length limit.
         let long = |c: char| format!("{c}{}", "x".repeat(30_000));
         let fields = vec!["user".to_string(), long('a'), long('b'), long('c')];
-        let probe = value_sample_probe(&r, &source, &fields, false)
+        let probe = value_sample_probe(&r, &source, &fields, false, false)
             .unwrap()
             .unwrap();
         assert_eq!(probe.fields, fields[..3]);
@@ -4346,7 +4659,7 @@ mod tests {
         // Tags, raw messages and patterns are never projected; without a data field, no probe.
         let ineligible = ["#type", "@rawstring", "a.*", "items[].id"].map(String::from);
         assert!(
-            value_sample_probe(&r, &source, &ineligible, false)
+            value_sample_probe(&r, &source, &ineligible, false, false)
                 .unwrap()
                 .is_none()
         );
