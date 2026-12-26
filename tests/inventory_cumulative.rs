@@ -1625,23 +1625,89 @@ fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
         after_plain["action"]["not_applied"][0]["reason"],
         "older-observation"
     );
-    let source = &after_plain["status"]["sources"][0];
-    let fields = source["fields"].as_array().unwrap();
-    let user = fields.iter().find(|f| f["field"] == "user").unwrap();
-    assert!(user.get("needs_measurement_proof").is_none(), "{user}");
-    let unproven_field = fields
-        .iter()
-        .find(|f| f["field"] == "z_unproven")
-        .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
-    assert_eq!(unproven_field["measured"], true, "{unproven_field}");
-    assert_eq!(
-        unproven_field["needs_measurement_proof"], true,
-        "plain pack field after relay Full must require measurement proof: {unproven_field}"
+    // A presence check after the import proves no field either.
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    ws.finish_relay_full(2, 3, &[]);
+    let after_presence = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+
+    for reply in [after_plain, after_presence] {
+        let source = &reply["status"]["sources"][0];
+        let fields = source["fields"].as_array().unwrap();
+        let user = fields.iter().find(|f| f["field"] == "user").unwrap();
+        assert!(user.get("needs_measurement_proof").is_none(), "{user}");
+        let unproven_field = fields
+            .iter()
+            .find(|f| f["field"] == "z_unproven")
+            .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
+        assert_eq!(unproven_field["measured"], true, "{unproven_field}");
+        assert_eq!(
+            unproven_field["needs_measurement_proof"], true,
+            "plain pack field after relay Full must require measurement proof: {unproven_field}"
+        );
+        assert_eq!(
+            source["measurements"], "pending",
+            "plain pack adding unproven measured field after relay Full must stay pending: {source}"
+        );
+    }
+}
+
+#[test]
+fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
+    let ws = Workspace::new("failed-native-presence");
+    ws.confirm_full_selected();
+    let prepared = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(1), "end": day(2),
+        "max_queries": 40, "max_seconds": 600}),
     );
-    assert_eq!(
-        source["measurements"], "pending",
-        "plain pack adding unproven measured field after relay Full must stay pending: {source}"
+    let index = &prepared["action"]["run_index"];
+    let probe = &prepared["action"]["relay"]["probes"][0];
+    assert_eq!(probe["kind"], "volume-dataset", "{probe}");
+    let answer = ws.root.join("no-events.json");
+    write_json(&answer, &json!({"result": [{"total": 0}]}));
+    ws.call(json!({"kind": "dispatch-discovery", "run_index": index,
+        "probe_id": probe["probe_id"]}));
+    let ended = ws.call(json!({"kind": "discovery-step", "run_index": index,
+        "answers": [{"probe_id": probe["probe_id"], "result_file": answer}]}));
+    assert_eq!(ended["action"]["relay"]["status"], "failed", "{ended}");
+    let unfinished = || {
+        let output = ws
+            .command()
+            .args(["status", "--json", "--brief", "--state"])
+            .arg(ws.state())
+            .output()
+            .unwrap();
+        let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+        brief["counts"]["discovery_unfinished"].clone()
+    };
+    assert_eq!(unfinished(), 1);
+
+    // Counting events is not the measurement that failed.
+    ws.import_native(&ws.run_native(native_sources_only_census_request(2, 3), &[], None));
+    assert_eq!(unfinished(), 1);
+    let imported =
+        ws.import_native(&ws.run_native(native_full_request(3, 4, None), &["user"], None));
+    let source = &imported["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert_eq!(unfinished(), 0);
+
+    // An import from before a failed run does not finish it.
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    let late = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(4), "end": day(5),
+        "max_queries": 40, "max_seconds": 1}),
     );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let index = &late["action"]["run_index"];
+    let ended = ws.call(json!({"kind": "next-probe", "run_index": index}));
+    assert_eq!(ended["action"]["state"], "failed", "{ended}");
+    assert_eq!(unfinished(), 1);
+    ws.import_native(&ws.run_native(native_sources_only_census_request(5, 6), &[], None));
+    assert_eq!(unfinished(), 0);
+    ws.finish_relay_full(6, 7, &[]);
+    let after = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    let source = &after["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert!(source["native_measurement"].is_object(), "{source}");
 }
 
 #[test]

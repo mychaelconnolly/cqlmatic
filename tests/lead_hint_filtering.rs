@@ -835,7 +835,7 @@ fn filters_do_not_create_sources_while_new_types_and_disjunctions_remain_actiona
         cap_dir.capture(query, json!([{"known_field": "v"}]));
         assert_eq!(cap_dir.tally()["nothing-new"], 1, "{query}");
 
-        // Check path also recognizes supported disjunctions cleanly.
+        // The check path recognizes the same types, but queues them only without a map.
         let chk_dir = Temp::new();
         let (chk_state, _) = setup_reconciled(
             &chk_dir,
@@ -843,16 +843,25 @@ fn filters_do_not_create_sources_while_new_types_and_disjunctions_remain_actiona
             vec![scope(Some("synth_repo"), Some("alpha_type"))],
             &pack,
         );
-        let (code, checked) = chk_dir.run_json(&[
-            "check",
-            query,
-            "--inventory-state",
-            chk_state.to_str().unwrap(),
-            "--json",
-        ]);
-        assert!(code == 0 || code == 1, "{query}: {checked}");
-        let chk_saved = read_state(&chk_state);
-        let mut chk_types: Vec<String> = chk_saved
+        let check = || {
+            let (code, checked) = chk_dir.run_json(&[
+                "check",
+                query,
+                "--inventory-state",
+                chk_state.to_str().unwrap(),
+                "--json",
+            ]);
+            assert!(code == 0 || code == 1, "{query}: {checked}");
+            read_state(&chk_state)
+        };
+        assert!(check().pending_inventory.is_empty(), "check {query}");
+        let mut without_map = read_state(&chk_state);
+        without_map.packs.clear();
+        without_map.active_pack = None;
+        without_map.reconciled_at = None;
+        without_map.reconciled_evidence_sha256 = None;
+        save_state(&chk_state, &without_map);
+        let mut chk_types: Vec<String> = check()
             .pending_inventory
             .iter()
             .map(|w| w.source.type_.clone().unwrap())

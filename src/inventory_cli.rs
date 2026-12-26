@@ -1311,6 +1311,10 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
             "blank canvas"
         } else if status.full_map_complete {
             "full scoped map complete"
+        } else if status.quick_scope_complete {
+            "selected sources complete for Quick"
+        } else if status.selected_scope_complete {
+            "selected sources complete"
         } else {
             known_quiet.as_deref().unwrap_or("work remains")
         }
@@ -1533,14 +1537,7 @@ fn status_brief(
     if let Some(index) = runs.iter().enumerate().rev().find_map(|(index, run)| {
         (run.pruned_at.is_none()
             && run.status == "failed"
-            && !runs[index + 1..].iter().any(|later| {
-                later.status == "complete"
-                    && later.source_ids.len() == run.source_ids.len()
-                    && later
-                        .source_ids
-                        .iter()
-                        .all(|id| run.source_ids.contains(id))
-            }))
+            && !inventory::failed_run_is_settled(report, index))
         .then_some(index)
     }) && let Ok(relay) = inspect_selected_run_readonly(state, index)
         && let Some(failure) = relay_failure_cause(&relay)
@@ -2954,11 +2951,11 @@ pub(crate) fn record_capture_hints(
     } else {
         (None, None)
     };
-    let before_leads = state.unverified_leads.len();
-    if !field_leads.is_empty() {
-        state.add_unverified_leads_with_pack(field_leads, active_pack.as_ref())?;
-    }
-    let leads_added = state.unverified_leads.len() - before_leads;
+    let leads_added = if field_leads.is_empty() {
+        0
+    } else {
+        state.add_unverified_leads_with_pack(field_leads, active_pack.as_ref())?
+    };
     let new_work_revisions = if !source_hints.is_empty() {
         state.record_inventory_hints_with_boundary_and_pack(
             environment,

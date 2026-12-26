@@ -1029,11 +1029,11 @@ fn save_inventory_hints(
         .expect("confirmed inventory")
         .environment
         .clone();
-    let before = current.unverified_leads.len();
-    if current.discovery_mode == DiscoveryMode::Quick {
-        current.add_unverified_leads_with_pack(leads, active.as_ref())?;
-    }
-    let added = current.unverified_leads.len() - before;
+    let added = if current.discovery_mode == DiscoveryMode::Quick {
+        current.add_unverified_leads_with_pack(leads, active.as_ref())?
+    } else {
+        0
+    };
     // Query-only field names are filtered against covered evidence and recorded as unverified
     // hints rather than actionable pending work.
     let mut query_field_leads = Vec::new();
@@ -1047,11 +1047,16 @@ fn save_inventory_hints(
             }
         }
     }
-    let before_hint_leads = current.unverified_leads.len();
-    if !query_field_leads.is_empty() {
-        current.add_unverified_leads_with_pack(query_field_leads, active.as_ref())?;
+    let hint_leads_added = if query_field_leads.is_empty() {
+        0
+    } else {
+        current.add_unverified_leads_with_pack(query_field_leads, active.as_ref())?
+    };
+    // A query does not show that a source exists. Beside a map or a recorded review, a source
+    // that is missing there can only be a misspelling or wait for a search that returns rows.
+    if current.active_pack.is_some() || current.reconciled_at.is_some() {
+        hints.clear();
     }
-    let hint_leads_added = current.unverified_leads.len() - before_hint_leads;
     let (boundary, _checkpoint_guard) = inventory_cli::inventory_capture_boundary(&current);
     let changed = current.record_inventory_hints_with_boundary_and_pack(
         &target,
