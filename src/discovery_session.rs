@@ -1849,6 +1849,43 @@ pub fn ended_on_unlimited_listing(state: &State) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchEnding {
+    TimedOut,
+    NotStarted,
+    FailedAfterStart,
+}
+
+/// How the last search of a paused or failed run ended when it returned no answer.
+pub struct EndedSearch {
+    pub ending: SearchEnding,
+    /// The search before it was the same one and ended the same way.
+    pub repeated: bool,
+    /// It covered only the last minutes of the run's window.
+    pub sample: bool,
+}
+
+pub fn last_ended_search(state: &State) -> Option<EndedSearch> {
+    if !matches!(state.status.as_str(), "paused" | "failed") {
+        return None;
+    }
+    let (last, earlier) = state.session.as_ref()?.attempts.split_last()?;
+    let ending = match last.outcome.as_str() {
+        "timed-out" => SearchEnding::TimedOut,
+        "not-started" => SearchEnding::NotStarted,
+        "failed-after-start" => SearchEnding::FailedAfterStart,
+        _ => return None,
+    };
+    let start = |value: &str| environment::parse_time(value).ok();
+    Some(EndedSearch {
+        ending,
+        repeated: earlier
+            .last()
+            .is_some_and(|a| a.outcome == last.outcome && a.probe == last.probe),
+        sample: start(&last.probe.start) != start(&state.request.start),
+    })
+}
+
 /// The query and the row count of the last ended attempt in a paused or time-expired run, if its
 /// answer was complete but unusable.
 fn last_unusable_answer(state: &State) -> Option<(&str, usize)> {

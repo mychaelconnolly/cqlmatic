@@ -924,13 +924,13 @@ pub use native_recovery::{
 };
 pub use session::has_search_allowance;
 pub use session::{
-    DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
-    dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
-    init_inventory_resumable, init_resumable, inspect_inventory_owner,
-    inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
-    native_resume_sign_in_error, outstanding_probe_id, outstanding_refusal, pause,
-    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
-    run_native, settle_cancelled, step_resumable, time_limit_passed,
+    DelegatedCancellation, SearchEnding, Transport, bind_inventory_owner,
+    cancellation_report_fields, dispatch, dispatch_inventory, earlier_release_ended,
+    ended_on_unlimited_listing, has_in_flight, init_inventory_resumable, init_resumable,
+    inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe, is_resumable,
+    last_ended_search, native_checkpoint_error, native_resume_sign_in_error, outstanding_probe_id,
+    outstanding_refusal, pause, recover_native_cleanup, resumable_info, resumable_request, resume,
+    resume_inventory, run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
