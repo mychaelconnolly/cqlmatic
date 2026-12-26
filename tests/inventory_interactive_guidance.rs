@@ -2,6 +2,10 @@
 
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/relay_clock.rs"]
+mod relay_clock;
+#[path = "support/terminal.rs"]
+mod terminal_input;
 
 use serde_json::{Value, json};
 use std::{
@@ -23,10 +27,13 @@ impl Terminal {
         Self(root)
     }
     fn run(&self, input: &str) -> (i32, String) {
+        self.run_with(&[], input)
+    }
+    fn run_with(&self, flags: &[&str], input: &str) -> (i32, String) {
         let script = r#"
 import os, pty, select, subprocess, sys, time
 master, slave = pty.openpty()
-proc = subprocess.Popen([sys.argv[1], 'env', 'inventory', '--state', sys.argv[2]], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+proc = subprocess.Popen([sys.argv[1], 'env', 'inventory', '--state', sys.argv[2], *sys.argv[4:]], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 buf = b''
 os.write(master, sys.argv[3].encode())
@@ -50,6 +57,7 @@ sys.exit(rc)
             .arg(env!("CARGO_BIN_EXE_cqlmatic"))
             .arg(self.0.join("state.json"))
             .arg(input)
+            .args(flags)
             .output()
             .unwrap();
         (
@@ -211,6 +219,28 @@ else:
 }
 
 #[test]
+fn key_setup_uses_the_inventory_chosen_in_place_of_the_named_one() {
+    let terminal = Terminal::new();
+    terminal.confirm();
+    let (state, chosen) = (
+        terminal.0.join("state.json"),
+        terminal.0.join("chosen.json"),
+    );
+    fs::rename(&state, &chosen).unwrap();
+    fs::write(
+        terminal.0.join("state.json.replaced-by"),
+        json!({"format":"cqlmatic-default-inventory","schema_version":1,
+            "replaces":state,"state":chosen})
+        .to_string(),
+    )
+    .unwrap();
+    // Only the chosen inventory has a target, so only that one can read parsers.
+    let (code, text) = terminal.run_with(&["--setup-key"], "2\nno\n");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Read now?"), "{text}");
+}
+
+#[test]
 fn saved_key_requests_are_explicit_and_one_time_input_is_terminal_only() {
     let action = json!({"kind":"fetch-parsers-with-saved-key","max_pages":1,"max_parsers":2,"max_seconds":3});
     let parse = |value| serde_json::from_value::<cqlmatic::inventory::InventoryAction>(value);
@@ -336,11 +366,76 @@ fn help_and_full_status_are_explicit_choices() {
 }
 
 #[test]
+fn ctrl_c_leaves_public_inventory_questions_without_writing() {
+    let terminal = Terminal::new();
+    for (args, steps) in [
+        (
+            &["env", "inventory"][..],
+            &[("Choose:", "scout\n"), ("Falcon cloud", "\x03")][..],
+        ),
+        (
+            &["env", "inventory", "--setup-key"][..],
+            &[("Choose:", "\x03")][..],
+        ),
+        (&["setup"][..], &[("> ", "k\n"), ("Choose:", "\x03")][..]),
+    ] {
+        let mut command = cli_support::command_in(&terminal.0);
+        command
+            .args(args)
+            .arg("--state")
+            .arg(terminal.0.join("state.json"));
+        let (code, text) = terminal_input::play(&command, steps);
+        assert_eq!(code, if args[0] == "setup" { 1 } else { 2 }, "{text}");
+        assert!(text.contains("Cancelled"), "{text}");
+        assert!(!terminal.0.join("state.json").exists());
+    }
+}
+
+#[test]
+fn scout_retries_individual_answers_before_asking_permission() {
+    let terminal = Terminal::new();
+    let cid = "0".repeat(32);
+    let (code, text) = terminal.run(&format!(
+        "scout\n4\nUS-1\nbad-cid\n{cid}\nteam\nyesterday\n2026-01-01T00:00:00Z\n2025-12-31T00:00:00Z\n2026-01-01T01:00:00Z\n601\n60\nyes\n"
+    ));
+    assert_eq!(code, 0, "{text}");
+    for label in [
+        "Falcon cloud [",
+        "Falcon CID (",
+        "Start (UTC",
+        "End (UTC",
+        "Host time limit",
+    ] {
+        assert_eq!(text.matches(label).count(), 2, "{text}");
+    }
+    assert_eq!(text.matches("Do you have permission").count(), 1, "{text}");
+    let arguments = &terminal.state()["scout_plan"]["arguments"];
+    assert_eq!(arguments["start"], "2026-01-01T00:00:00Z");
+    assert_eq!(arguments["end"], "2026-01-01T01:00:00Z");
+}
+
+#[test]
+fn inventory_request_retries_a_missing_path_and_accepts_copy_as_path() {
+    let terminal = Terminal::new();
+    let request = terminal.0.join("saved inventory request.json");
+    fs::copy("examples/inventory/init.request.json", &request).unwrap();
+    let (code, text) = terminal.run(&format!(
+        "request\nmissing.json\n\"{}\"\n",
+        request.display()
+    ));
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.matches("Inventory request file:").count(), 2, "{text}");
+    assert!(text.contains("missing.json"), "{text}");
+    assert!(terminal.0.join("state.json").exists());
+}
+
+#[test]
 fn invalid_cid_fails_before_view_and_window_prompts() {
     let terminal = Terminal::new();
-    let (code, text) = terminal.run("scout\nus1\nnot-a-cid\n");
+    let (code, text) = terminal.run("scout\nus1\nnot-a-cid\n\x04");
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("32 hexadecimal"), "{text}");
+    assert_eq!(text.matches("Falcon CID (").count(), 2, "{text}");
     assert!(!text.contains(r#""severity":"error""#), "{text}");
     assert!(!text.contains("Start (UTC"), "{text}");
     assert!(!text.contains("View for later searches"), "{text}");
@@ -456,8 +551,8 @@ fn saved_scout_and_parser_inventory_are_reachable_without_network() {
     ));
     assert_eq!(code, 0, "{text}");
     assert_eq!(terminal.state()["scouting"].as_array().unwrap().len(), 1);
-    let page = terminal.0.join("page.json");
-    let detail = terminal.0.join("parser.json");
+    let page = terminal.0.join("catalog page.json");
+    let detail = terminal.0.join("parser detail.json");
     fs::write(
         &page,
         r#"{"resources":["unused"],"meta":{"pagination":{"offset":0,"total":1}}}"#,
@@ -469,11 +564,19 @@ fn saved_scout_and_parser_inventory_are_reachable_without_network() {
     )
     .unwrap();
     let (code, text) = terminal.run(&format!(
-        "parsers\nimport\n{}\n0\n100\n\nunused\n{}\n\n2026-01-02T00:00:00Z\n",
+        "parsers\nimport\n\"{}\"\n10000\n0\n0\n100\n\nunused\n~/{name}\n\nbad-time\n2026-01-02T00:00:00Z\n",
         page.display(),
-        detail.display()
+        name = detail
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace(' ', "\\ ")
     ));
     assert_eq!(code, 0, "{text}");
+    assert_eq!(text.matches("Time received").count(), 2, "{text}");
+    assert_eq!(text.matches("Page offset").count(), 2, "{text}");
+    assert_eq!(text.matches("Page limit").count(), 2, "{text}");
     let (code, menu) = terminal.run("q\n");
     assert_eq!(code, 0, "{menu}");
     assert!(
@@ -490,9 +593,11 @@ fn saved_scout_and_parser_inventory_are_reachable_without_network() {
         "{text}"
     );
     let before = fs::read(terminal.0.join("state.json")).unwrap();
+    let unused_key = terminal.0.join("unused-credential-path");
+    fs::write(&unused_key, "not a credential").unwrap();
     for input in [
         "parsers\nimport\n\n".to_owned(),
-        "parsers\nfetch\nunused-credential-path\nno\n".to_owned(),
+        format!("parsers\nfetch\n{}\nno\n", unused_key.display()),
         format!(
             "parsers\nimport\n{}\n0\n100\n\nunused\n{}\n\nno\n",
             page.display(),
@@ -550,6 +655,39 @@ fn below_minimum_budget_reprompts_then_prepares_and_reserves_probe() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("\"settled\":true"), "{text}");
     assert!(text.contains("query_string"), "{text}");
+}
+
+#[test]
+fn the_permission_question_shows_the_time_limit_that_holds_now() {
+    let terminal = Terminal::new();
+    terminal.confirm();
+    let prepared = terminal.action(json!({"kind":"prepare-discovery",
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
+        "max_queries":100,"max_seconds":300}));
+    let checkpoint = prepared["status"]["discovery_runs"][0]["state_path"]
+        .as_str()
+        .unwrap();
+    let limit = || {
+        let (_, text) = terminal.run("probe\nreserve\n\nno\n");
+        let line = text.lines().find(|line| line.starts_with("Limit: "));
+        line.unwrap_or_else(|| panic!("{text}")).trim().to_owned()
+    };
+    relay_clock::let_time_pass(checkpoint.as_ref(), 400);
+    assert_eq!(
+        limit(),
+        "Limit: 100 searches and 300 seconds, 0 seconds left"
+    );
+    terminal.action(json!({"kind":"next-probe"}));
+    terminal.action(json!({"kind":"resume-discovery","max_seconds":3600}));
+    relay_clock::let_time_pass(checkpoint.as_ref(), 1000);
+    let renewed = limit();
+    let left = renewed
+        .strip_prefix("Limit: 100 searches and 3600 seconds, ")
+        .and_then(|rest| rest.strip_suffix(" seconds left"))
+        .unwrap_or_else(|| panic!("{renewed}"));
+    // The commands of this test take some seconds too.
+    let left: u64 = left.parse().unwrap();
+    assert!((2570..=2600).contains(&left), "{renewed}");
 }
 
 #[test]

@@ -2,7 +2,10 @@
 //! finished search on the way. For clients whose hooks cannot hand over a tool's result.
 //!
 //! Standard output is the client's MCP connection, so nothing else is ever written to it.
-use crate::capture_cli::{self, Call};
+use crate::{
+    capture_cli::{self, Call},
+    inventory_cli,
+};
 use clap::Args;
 use cqlmatic::{contracts::Diagnostic, mcp};
 use serde_json::{Value, value::RawValue};
@@ -46,9 +49,6 @@ struct Pending(BTreeMap<String, (String, Value)>);
 impl Pending {
     /// Notes a `tools/call` request on its way to the server.
     fn sent(&mut self, line: &[u8]) {
-        if !line.windows(10).any(|bytes| bytes == b"tools/call") {
-            return;
-        }
         let Ok(message) = serde_json::from_slice::<Value>(line) else {
             return;
         };
@@ -171,7 +171,9 @@ pub fn run(args: PassThroughArgs) -> Result<i32, Diagnostic> {
     let state = args.state;
     let recorder = thread::spawn(move || {
         for call in searches {
-            let _ = capture_cli::record(state.clone(), call);
+            // Looked up for each search: the server can outlive a change of the default inventory.
+            let _ = inventory_cli::state_path(state.clone())
+                .and_then(|path| capture_cli::record(&path, call));
         }
     });
     // The client has its answer before the search is queued.

@@ -502,6 +502,13 @@
             "type": "string"
           }
         },
+        "mapped_sources": {
+          "description": "Mapped sources that the query selects by `#repo` or `#type`, oldest date first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MappedSource"
+          }
+        },
         "missing": {
           "type": "array",
           "items": {
@@ -523,6 +530,13 @@
           }
         },
         "stale": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "values_not_compared": {
+          "description": "Mapped fields whose case-sensitive text comparisons had no sampled string values.",
           "type": "array",
           "items": {
             "type": "string"
@@ -584,6 +598,28 @@
         "assumptions"
       ]
     },
+    "LastEventStatus": {
+      "description": "The newest event of a source, as status and `env inspect` show it.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "before_window_end": {
+          "description": "How long before the end of the window the event was, in whole units.",
+          "type": "string"
+        },
+        "window_end": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "window_end",
+        "before_window_end"
+      ]
+    },
     "Link": {
       "type": "object",
       "properties": {
@@ -606,6 +642,35 @@
         "field",
         "to",
         "key"
+      ]
+    },
+    "MappedSource": {
+      "type": "object",
+      "properties": {
+        "last_event": {
+          "description": "The newest event of the source, when a census of the map or its inventory gave the time.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastEventStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "searched_until": {
+          "description": "Until when the map searched the source, or null without a dated observation. The source may\nhave sent its last event long before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selector": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector"
       ]
     },
     "MatchArm": {
@@ -1348,7 +1413,6 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
               "minimum": 0
             },
             "op": {
@@ -1475,7 +1539,7 @@
             "limit": {
               "type": "integer",
               "format": "uint32",
-              "default": 200,
+              "default": 200000,
               "minimum": 0
             },
             "max_matches": {
