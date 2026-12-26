@@ -680,7 +680,8 @@ fn hosted_body_ending(object: &Map<String, Value>) -> Option<&'static str> {
     if result.len() != 2 || details.len() != 2 || !details.get("body")?.is_object() {
         return None;
     }
-    match details.get("status_code")?.as_i64()? {
+    let status = details.get("status_code")?.as_i64()?;
+    match status {
         0 if text
             .starts_with("Failed to start NGSIEM search: Request failed with status code 0 ")
             && text.contains("MsaspecResponseFields")
@@ -691,6 +692,14 @@ fn hosted_body_ending(object: &Map<String, Value>) -> Option<&'static str> {
         400 if text.starts_with("Failed to poll NGSIEM search status:") => {
             Some("failed-after-start")
         }
+        _ if text.starts_with("Failed to start NGSIEM search:")
+            && u16::try_from(status).is_ok_and(crate::network::refuses_start)
+            && text.split_once("status code ").is_none_or(|(_, named)| {
+                named.split(|c: char| !c.is_ascii_digit()).next() == Some(&status.to_string())
+            }) =>
+        {
+            Some("not-started")
+        }
         _ => None,
     }
 }
@@ -700,7 +709,10 @@ fn hosted_result_error(object: &Map<String, Value>) -> Option<Diagnostic> {
     if text.trim().is_empty() {
         return None;
     }
-    let prefix = if hosted_body_ending(object) == Some("not-started") {
+    // Failed runs of earlier releases hold the general text for a status other than 0.
+    let prefix = if hosted_body_ending(object) == Some("not-started")
+        && text.contains(" status code 0 ")
+    {
         "The hosted search was rejected at start and did not run"
     } else if hosted_body_ending(object) == Some("timed-out") {
         return Some(Diagnostic::error(
@@ -928,9 +940,10 @@ pub use session::{
     cancellation_report_fields, dispatch, dispatch_inventory, earlier_release_ended,
     ended_on_unlimited_listing, has_in_flight, init_inventory_resumable, init_resumable,
     inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe, is_resumable,
-    last_ended_search, native_checkpoint_error, native_resume_sign_in_error, outstanding_probe_id,
-    outstanding_refusal, pause, recover_native_cleanup, resumable_info, resumable_request, resume,
-    resume_inventory, run_native, settle_cancelled, step_resumable, time_limit_passed,
+    last_ended_search, native_checkpoint_error, native_resume_sign_in_error, outstanding_probe,
+    outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup, resumable_info,
+    resumable_request, resume, resume_inventory, run_native, settle_cancelled, step_resumable,
+    time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2213,6 +2213,10 @@ fn next_probe(
     let paused_action = run.paused_action.take();
     let search_blocker = run.search_blocker.take();
     let recover_cleanup = phase == "cleanup-pending" && run.refusal.is_some();
+    // The same search once more is a way out of this state, so its arguments stay on show.
+    let reserved = (phase == "cleanup-pending")
+        .then(|| mcp::outstanding_probe(&run.relay))
+        .flatten();
     if phase == "cleanup-pending" {
         if diagnostics.is_empty()
             && let Some(refusal) = &run.refusal
@@ -2365,10 +2369,16 @@ fn next_probe(
     };
     let mut action = json!({"kind":"next-probe","run_index":index,"state":phase,
         "dispatched":dispatched,"settled":settled,"cost":cost,"next_action":next_action});
-    if let Some(mut probe) = probe {
+    let search = |mut probe: Value| {
+        json!({"probe_id":probe["probe_id"].take(),
+            "tool":probe["mcp"]["tool"].take(),"arguments":probe["mcp"]["arguments"].take()})
+    };
+    if let Some(probe) = probe {
         action["cost"]["searches"]["ready"] = json!(1);
-        action["probe"] = json!({"probe_id":probe["probe_id"].take(),
-            "tool":probe["mcp"]["tool"].take(),"arguments":probe["mcp"]["arguments"].take()});
+        action["probe"] = search(probe);
+    }
+    if let Some(probe) = reserved {
+        action["outstanding_probe"] = search(probe);
     }
     if let Some(id) = outstanding {
         action["outstanding_probe_id"] = json!(id);
@@ -5589,7 +5599,7 @@ impl DiscoveryStepAdvice {
                 cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search.{}",
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error and there is no other, correct its cause, for example an expired sign-in or a rate limit, run the exact reserved search once more and submit that result. next-probe without an answer shows it as outstanding_probe.{}",
                 cancellation_advice(index)
             ),
             Self::LegacyFrontier => format!(
@@ -5631,7 +5641,7 @@ impl DiscoveryStepAdvice {
 
 fn cancellation_advice(index: usize) -> String {
     format!(
-        " If the host confirms this exact attempt was cancelled and cleaned up, save next-probe's cancellation_report with outcome \"cancelled\", cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", then submit settle-cancelled-discovery with run_index={index}."
+        " If no answer can be had, save next-probe's cancellation_report with what the host confirms for this exact attempt: outcome \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\", outcome \"not-started\" with recorded_at and evidence, or outcome \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence. Then submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}."
     )
 }
 
