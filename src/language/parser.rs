@@ -1813,10 +1813,7 @@ fn hex_prefix(text: &str, width: usize) -> Option<u16> {
     u16::from_str_radix(digits, 16).ok()
 }
 
-/// The warning for the first control escape in the quoted text `raw` that probably stands for
-/// something else. A regular expression matches a decoded tab, newline, carriage return or
-/// form feed as it matches the escape, so a regex argument reports those only in a Windows
-/// path. A decoded `\b` is a backspace and never a word boundary.
+/// Report escapes that look like Windows path separators and quoted regex word boundaries.
 fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -1846,8 +1843,7 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
             ));
         }
         if "tnrbf".contains(escape) {
-            let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
-                && (!regex || path_prefix());
+            let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric) && path_prefix();
             if path {
                 let name = match escape {
                     't' => "tab",
@@ -1857,7 +1853,7 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
                     _ => "form feed",
                 };
                 return Some(format!(
-                    "The escape is a {name} control character and will not match a literal backslash; write {backslash} for a backslash."
+                    "The escape is a {name} control character in this Windows path. If you meant a path separator, write {backslash} for a backslash."
                 ));
             }
             if regex && escape == 'b' {
@@ -1954,11 +1950,11 @@ mod tests {
         };
         // An unnamed argument is first read as a possible argument name, then as a value.
         assert_eq!(advice(r#"regex("a\tb")"#), 0);
-        assert_eq!(advice(r#"format("a\tb")"#), 1);
+        assert_eq!(advice(r#"format("a\tb")"#), 0);
         assert_eq!(advice(r#"in(p, values=["C:\temp"])"#), 1);
         assert_eq!(advice(r#"regex(?{re="a\tb"})"#), 0);
         // A string inside another expression is not itself the regular expression.
-        assert_eq!(advice(r#"regex(lower("a\tb"))"#), 1);
+        assert_eq!(advice(r#"regex(lower("a\bb"))"#), 0);
     }
     #[test]
     fn nested_queries_and_links() {

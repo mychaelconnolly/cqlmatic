@@ -278,6 +278,7 @@ fn line_breaks_and_tabs_are_valid_output_text() {
         r#"c := "Line 1\nLine 2""#,
         r#"default(field=msg, value="\nmissing")"#,
         r#"eval(c="\nnext")"#,
+        r#"p="a\tb""#,
         r#"CommandLine=/C:\\Program\sFiles/i"#,
         r#"regex("C:\\\\Program\\sFiles")"#,
     ] {

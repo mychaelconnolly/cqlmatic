@@ -5937,7 +5937,7 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
                 let drive = !path_segment
                     && is_drive_prefix(&chars, i)
                     && (next != 's' || has_other_backslash(&chars, i));
-                if path_segment || drive {
+                if (path_segment && next != 's') || drive {
                     return Some(next);
                 }
             }

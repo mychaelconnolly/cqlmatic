@@ -699,7 +699,6 @@ fn string_escapes() {
     let boundary = r"write \\b for a word boundary.";
     for (q, advice) in [
         (r#"p="C:\temp\new.exe""#, path),
-        (r#"p="a\tb""#, path),
         // A division earlier in the query is not the start of a regex literal.
         (r#"x := a / 2 | p="C:\temp\new.exe""#, path),
         (
@@ -733,6 +732,7 @@ fn string_escapes() {
         assert!(token.contains('\\'), "{q}: {token}");
     }
     for q in [
+        r#"p="a\tb""#,
         r#"p="a\t b""#,
         r#"p="a\n""#,
         // The decoded character matches what the regex escape matches.
