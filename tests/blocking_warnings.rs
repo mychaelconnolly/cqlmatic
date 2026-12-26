@@ -121,6 +121,7 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"path="C:\temp""#,
         r#"path="C:\\temp""#,
     ),
+    ("CQL_UNARY_PLUS", "x := +score", "x := score"),
     ("CQL_NEGATION_NO_EFFECT", "!lower(user)", "lower(user)"),
     (
         "CQL_SOURCE_DISCARDS_INPUT",
@@ -227,6 +228,65 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
             "{accepted}: {result:?}"
         );
         assert_eq!(result.exit_code(true), 0, "{accepted}");
+    }
+}
+
+#[test]
+fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
+    for (query, field) in [
+        ("score := 3 | x := +score", "+score"),
+        ("x := a ++b", "+b"),
+        ("x := a * +b", "+b"),
+        ("x := a *\n +#type", "+#type"),
+        ("test(a == +b)", "+b"),
+        ("x := +5m", "+5m"),
+        ("x := lower(+b)", "+b"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_UNARY_PLUS")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{query}: {result:?}");
+        let span = warnings[0].span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], field);
+        assert!(warnings[0].message.contains(field), "{result:?}");
+    }
+    for query in [
+        "x := +(score)",
+        "x := + score",
+        r#"x := +"score""#,
+        "x := +now()",
+        "x := +a[0]",
+        "x := a + + 1",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SYNTAX"));
+    }
+    for query in [
+        "x := +1.25",
+        "x := +.5",
+        "x := +1.25e-4",
+        "x := a+b",
+        "x := a +b",
+        "x := a + b",
+        "x := a + 1",
+        "x := a ++1",
+        r#"score = "+score" | x := a+b // +score"#,
+        "in(a, values=[+b, +1])",
+        "default(field=a, value=+b)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNARY_PLUS")
+        );
     }
 }
 

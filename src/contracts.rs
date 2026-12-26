@@ -306,6 +306,16 @@ pub fn default_limit() -> u32 {
     200
 }
 
+fn default_join_limit() -> u32 {
+    200_000
+}
+
+fn deserialize_sort_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
@@ -348,8 +358,13 @@ pub enum Stage {
         order: Order,
         #[serde(default, rename = "type")]
         type_: SortType,
-        #[serde(default = "default_limit")]
-        limit: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_sort_limit"
+        )]
+        #[cfg_attr(test, schemars(with = "u32"))]
+        limit: Option<u32>,
     },
     Head {
         limit: u32,
@@ -373,7 +388,7 @@ pub enum Stage {
         include: Vec<String>,
         #[serde(default)]
         left: bool,
-        #[serde(default = "default_limit")]
+        #[serde(default = "default_join_limit")]
         limit: u32,
         max_matches: u32,
     },
@@ -485,7 +500,7 @@ pub enum Recipe {
         include: Vec<String>,
         #[serde(default)]
         left: bool,
-        #[serde(default = "default_limit")]
+        #[serde(default = "default_join_limit")]
         limit: u32,
         max_matches: u32,
     },

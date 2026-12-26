@@ -482,13 +482,58 @@ fn validate_scope(s: &Scope) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+// Discovery binds probe IDs to exact query text. Keep the original control escapes
+// in text emitted by the renderer, where literal backslashes already occur in pairs.
+fn probe_spelling(query: String) -> String {
+    if !query.contains(r"\u00") {
+        return query;
+    }
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query.as_str();
+    while let Some((prefix, tail)) = rest.split_once('\\') {
+        out.push_str(prefix);
+        out.push('\\');
+        if let Some(next) = tail.strip_prefix('\\') {
+            out.push('\\');
+            rest = next;
+        } else if let Some(hex) = tail.strip_prefix("u00").and_then(|s| s.get(..2))
+            && let Ok(code) = u8::from_str_radix(hex, 16)
+            && code < 0x20
+        {
+            match code {
+                0x08 => out.push('b'),
+                0x09 => out.push('t'),
+                0x0a => out.push('n'),
+                0x0c => out.push('f'),
+                0x0d => out.push('r'),
+                _ => {
+                    out.push_str("u00");
+                    out.extend(hex.chars().map(|c| c.to_ascii_lowercase()));
+                }
+            }
+            rest = &tail[5..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn render_probe_plan(plan: &Plan) -> Result<String, Diagnostic> {
+    Ok(probe_spelling(plan::lower(plan)?.render()))
+}
+
+fn quote_probe_text(text: &str) -> String {
+    probe_spelling(quote(text))
+}
+
 fn scope(s: &Scope) -> Result<String, Diagnostic> {
-    Ok(plan::lower(&Plan {
+    render_probe_plan(&Plan {
         source: s.clone(),
         filters: vec![],
         steps: vec![],
-    })?
-    .render())
+    })
 }
 /// The type of a source whose selector lowers `#type` to literal text equality, so that every
 /// event the source holds has that type. A type lowered to an anchored regular expression keeps
@@ -501,7 +546,7 @@ fn literal_type(s: &Scope) -> Result<Option<&str>, Diagnostic> {
         type_: Some(value.into()),
         ..Scope::default()
     })?;
-    Ok((lowered == format!("#type = {}", quote(value))).then_some(value))
+    Ok((lowered == format!("#type = {}", quote_probe_text(value))).then_some(value))
 }
 fn probe(
     r: &DiscoverRequest,
@@ -585,7 +630,7 @@ fn value_sample_probe(
 ) -> Result<Option<Probe>, Diagnostic> {
     let mut projected = sample_fields(r, s, fields);
     while !projected.is_empty() {
-        let query = plan::lower(&Plan {
+        let query = render_probe_plan(&Plan {
             source: s.clone(),
             filters: vec![],
             steps: vec![
@@ -594,8 +639,7 @@ fn value_sample_probe(
                     fields: projected.clone(),
                 },
             ],
-        })?
-        .render();
+        })?;
         // Very long names can overflow the query length limit; drop names from the tail.
         if query.encode_utf16().count() > MAX_QUERY_UTF16 && projected.len() > 1 {
             projected.pop();
@@ -700,7 +744,7 @@ fn facet_suffix(field: &str, limit: usize) -> String {
     let count = facet_count_field(field);
     format!(
         "groupBy([{}], function=count(as={count}), limit=max) | sort({count}, order=desc, limit={limit})",
-        quote(field)
+        quote_probe_text(field)
     )
 }
 /// The query an agent may run itself to see which types in a quiet source's repository have
@@ -946,7 +990,7 @@ fn bounded_fieldset_query(
     filters: Vec<Predicate>,
     rows: usize,
 ) -> Result<String, Diagnostic> {
-    let query = plan::lower(&Plan {
+    let query = render_probe_plan(&Plan {
         source: s.clone(),
         filters,
         steps: vec![
@@ -956,8 +1000,7 @@ fn bounded_fieldset_query(
             },
             Stage::Head { limit: rows as u32 },
         ],
-    })?
-    .render();
+    })?;
     checked_query(query)
 }
 
@@ -1026,7 +1069,7 @@ fn population_probes_in(
             let args = chunk
                 .iter()
                 .enumerate()
-                .map(|(i, f)| format!("count(field={}, as=c{i})", quote(f)))
+                .map(|(i, f)| format!("count(field={}, as=c{i})", quote_probe_text(f)))
                 .collect::<Vec<_>>()
                 .join(", ");
             probe(
@@ -1312,12 +1355,11 @@ impl KindFacet {
     }
 }
 fn lower_filter(predicate: Predicate, error: &str) -> Result<String, Diagnostic> {
-    let query = plan::lower(&Plan {
+    let query = render_probe_plan(&Plan {
         source: Scope::default(),
         filters: vec![predicate],
         steps: vec![],
-    })?
-    .render();
+    })?;
     let parsed = crate::language::parser::parse(&query).map_err(|e| e.diagnostic)?;
     if crate::language::validate::validate(&parsed, &query).status != Acceptance::Accepted {
         return Err(fail(error));
