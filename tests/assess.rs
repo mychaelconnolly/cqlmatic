@@ -2471,7 +2471,7 @@ fn array_drop_and_rename_keep_elements_they_may_not_remove() {
             vec!["a[0][0]"],
         ),
         (
-            r#""a[0]":=1 | array:rename("a[]", asArray="b") | marker:=1"#,
+            r#""a[0]":=1 | array:rename("a[]", asArray="b[]") | marker:=1"#,
             json!({"b[0]":1,"marker":1}),
             vec!["a[0]"],
         ),
