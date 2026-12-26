@@ -508,6 +508,27 @@ fn a_run_that_waits_for_its_last_search_names_both_ways_to_settle_it() {
 }
 
 #[test]
+fn a_pause_with_a_search_out_names_the_step_that_next_probe_names() {
+    let dir = Temp::new();
+    let run = cancelling_run(&dir);
+    let pause = json!({"kind":"pause-discovery","run_index":0});
+    for expired in [false, true] {
+        if expired {
+            let_the_time_run_out(std::path::Path::new(run.as_str().unwrap()));
+        }
+        let waiting = dir.poll();
+        assert_eq!(waiting["state"], "cancel-requested", "{waiting}");
+        let step = next(&waiting);
+        assert_names(step, "next-probe", &["answer", "run_index=0"]);
+        assert_eq!(step.contains("max_seconds"), expired, "{step}");
+        for brief in [false, true] {
+            let paused = dir.reply(pause.clone(), brief)["action"].clone();
+            assert_eq!(next(&paused), step, "{paused}");
+        }
+    }
+}
+
+#[test]
 fn a_run_that_waits_for_its_last_search_after_the_time_limit_asks_for_more_time() {
     let dir = Temp::new();
     let run = cancelling_run(&dir);
