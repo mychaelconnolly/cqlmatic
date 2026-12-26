@@ -1311,6 +1311,10 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
             "blank canvas"
         } else if status.full_map_complete {
             "full scoped map complete"
+        } else if status.quick_scope_complete {
+            "selected sources complete for Quick"
+        } else if status.selected_scope_complete {
+            "selected sources complete"
         } else {
             known_quiet.as_deref().unwrap_or("work remains")
         }

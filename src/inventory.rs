@@ -7908,9 +7908,17 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             work.new_source && !state.sources.iter().any(|source| source.id == work.id)
         });
         let unlisted = unlisted.then(|| UNLISTED_SOURCE.to_owned());
-        let reconcile =
-            "Reconcile after completing the applicable source measurements and parser reviews.";
-        let reconciled = status.reconciliation == Progress::Done;
+        // Broader work that the mode does not require comes later in the list.
+        let reconcile = |steps: &mut Vec<String>| {
+            if status.reconciliation != Progress::Done {
+                steps.push(match (steps.is_empty(), quick) {
+                    (true, true) => "Reconcile with reviewed_at to finish the Quick scope. It needs no parser review.",
+                    (true, false) => "Reconcile with reviewed_at. No other step is left before it.",
+                    (false, true) => "Then reconcile with reviewed_at. The Quick scope needs no parser review.",
+                    (false, false) => "Reconcile after completing the applicable source measurements and parser reviews.",
+                }.into());
+            }
+        };
         if quick || selected_full {
             // The confirmed mode and scope require these; reconcile follows them.
             if !quick && open.interpretation_review > 0 {
@@ -7921,9 +7929,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             }
             steps.extend(measure_after_review());
             steps.extend(unlisted);
-            if !reconciled {
-                steps.push(reconcile.into());
-            }
+            reconcile(&mut steps);
             // Broader work that the confirmed mode and scope do not require.
             if quick && open.interpretation_review > 0 {
                 steps.push(review);
@@ -7973,9 +7979,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             }
             steps.extend(measure_after_review());
             steps.extend(unlisted);
-            if !reconciled {
-                steps.push(reconcile.into());
-            }
+            reconcile(&mut steps);
         }
     }
 
