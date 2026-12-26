@@ -487,17 +487,10 @@ impl Parser<'_> {
         self.space();
         let start = self.pos;
         self.expect("\"")?;
-        let mut escaped = false;
+        let mut text = String::new();
         while let Some(c) = self.rest().chars().next() {
             self.pos += c.len_utf8();
-            if c == '"' && !escaped {
-                let text = decode_string(&self.input[start..self.pos]).map_err(|_| Failure {
-                    diagnostic: Diagnostic::error(
-                        "CQL_STRING_ESCAPE",
-                        "Invalid hexadecimal string escape; use four or eight hexadecimal digits.",
-                    ),
-                    unsupported: false,
-                })?;
+            if c == '"' {
                 self.strings.push(QuotedString {
                     range: start..self.pos,
                     regex: false,
@@ -507,13 +500,76 @@ impl Parser<'_> {
             if c == '\n' || c == '\r' {
                 return self.fail("A quoted CQL string cannot span lines.", false);
             }
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
+            if c == '\\' {
+                let escaped = self.string_escape(&mut text)?;
+                text.push(escaped);
+            } else if c < ' ' && !matches!(c, '\t' | '\x0c') {
+                self.pos -= 1;
+                return self.fail(
+                    "Use an escape for a control character in a quoted string.",
+                    false,
+                );
+            } else {
+                text.push(c);
             }
         }
         self.fail("Unterminated string.", false)
+    }
+    fn string_escape(&mut self, text: &mut String) -> Result<char> {
+        let start = self.pos - 1;
+        let Some(c) = self.rest().chars().next() else {
+            return self.fail("Unterminated string.", false);
+        };
+        if c == '\n' || c == '\r' {
+            return self.fail("A quoted CQL string cannot span lines.", false);
+        }
+        self.pos += c.len_utf8();
+        Ok(match c {
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            'b' => '\x08',
+            'f' => '\x0c',
+            '\\' | '"' => c,
+            'x' | 'u' => self.hex_escape(start, c)?,
+            _ => {
+                text.push('\\');
+                c
+            }
+        })
+    }
+    fn hex_escape(&mut self, start: usize, escape: char) -> Result<char> {
+        let width = if escape == 'x' { 2 } else { 4 };
+        let Some(code) = hex_prefix(self.rest(), width) else {
+            let mut diagnostic = Diagnostic::error(
+                "CQL_STRING_ESCAPE",
+                format!(
+                    r"Write {width} hexadecimal digits after \{escape}, or \\ for a literal backslash."
+                ),
+            );
+            diagnostic.span = Some(Box::new(span(self.input, start, self.pos)));
+            return Err(Failure {
+                diagnostic,
+                unsupported: false,
+            });
+        };
+        self.pos += width;
+        if let Some(c) = char::from_u32(u32::from(code)) {
+            return Ok(c);
+        }
+        if (0xd800..=0xdbff).contains(&code)
+            && let Some(tail) = self.rest().strip_prefix(r"\u")
+            && let Some(low) = hex_prefix(tail, 4)
+            && let Some(Ok(c)) = char::decode_utf16([code, low]).next()
+        {
+            self.pos += 6;
+            return Ok(c);
+        }
+        self.rewind(start);
+        self.fail(
+            "A lone UTF-16 surrogate is outside the supported string syntax.",
+            true,
+        )
     }
     fn identifier(&mut self) -> Result<String> {
         self.space();
@@ -1749,36 +1805,12 @@ fn pipeline_depth(pipeline: &Pipeline) -> usize {
         .unwrap_or(0)
 }
 
-fn decode_string(raw: &str) -> std::result::Result<String, ()> {
-    let mut json = String::from("\"");
-    let mut chars = raw[1..raw.len() - 1].chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            json.push(c);
-            continue;
-        }
-        let next = chars.next().ok_or(())?;
-        if next == 'U' {
-            let digits: String = chars.by_ref().take(8).collect();
-            if digits.len() != 8 {
-                return Err(());
-            }
-            let ch = u32::from_str_radix(&digits, 16)
-                .ok()
-                .and_then(char::from_u32)
-                .ok_or(())?;
-            let encoded = serde_json::to_string(&ch.to_string()).map_err(|_| ())?;
-            json.push_str(&encoded[1..encoded.len() - 1]);
-        } else if "tnrbf\\\"u".contains(next) {
-            json.push('\\');
-            json.push(next);
-        } else {
-            json.push_str("\\\\");
-            json.push(next);
-        }
+fn hex_prefix(text: &str, width: usize) -> Option<u16> {
+    let digits = text.get(..width)?;
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
     }
-    json.push('"');
-    serde_json::from_str(&json).map_err(|_| ())
+    u16::from_str_radix(digits, 16).ok()
 }
 
 /// The warning for the first control escape in the quoted text `raw` that probably stands for
@@ -1794,11 +1826,28 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
             continue;
         }
         let escape = chars[i + 1];
+        let path_prefix = || {
+            super::validate::is_drive_prefix(&chars, i)
+                || super::validate::is_path_segment_prefix(&chars, i)
+        };
+        let backslash = if regex { r"\\\\" } else { r"\\" };
+        if escape == 'x'
+            && let (Some(high), Some(low)) = (chars.get(i + 2), chars.get(i + 3))
+            && let (Some(high), Some(low)) = (high.to_digit(16), low.to_digit(16))
+            && (path_prefix()
+                || (chars.get(i + 4) == Some(&'\\')
+                    && chars
+                        .get(i + 5)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '\\'))))
+        {
+            return Some(format!(
+                "The escape writes U+{:04X} in this Windows path. Write {backslash} for a backslash.",
+                high * 16 + low
+            ));
+        }
         if "tnrbf".contains(escape) {
             let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
-                && (!regex
-                    || super::validate::is_drive_prefix(&chars, i)
-                    || super::validate::is_path_segment_prefix(&chars, i));
+                && (!regex || path_prefix());
             if path {
                 let name = match escape {
                     't' => "tab",
@@ -1807,7 +1856,6 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
                     'b' => "backspace",
                     _ => "form feed",
                 };
-                let backslash = if regex { r"\\\\" } else { r"\\" };
                 return Some(format!(
                     "The escape is a {name} control character and will not match a literal backslash; write {backslash} for a backslash."
                 ));
