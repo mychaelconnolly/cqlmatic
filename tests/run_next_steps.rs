@@ -625,3 +625,45 @@ fn a_refresh_without_a_result_names_no_import() {
     let settled = dir.call(json!({"kind":"settle-refresh","attempt_id":id,"evidence_file":report}));
     assert!(settled["action"].get("next_action").is_none(), "{settled}");
 }
+
+#[test]
+fn refusals_name_the_action_that_settles_the_search() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    let scout = json!({"kind":"prepare-scout","environment":environment(),
+        "start":"2026-01-01T00:00:00Z","end":DAY,"max_seconds":60});
+    let id = prepare_refresh(&dir);
+    dir.call(json!({"kind":"dispatch-refresh","attempt_id":id,"session_id":"synthetic-session"}));
+    let host = dir.file("host.json", &host_evidence(60));
+    let refresh = json!({"kind":"prepare-refresh","session_id":"synthetic-session",
+        "host_evidence_file":host});
+    let again = json!({"kind":"dispatch-refresh","attempt_id":id,"session_id":"synthetic-session"});
+    for action in [scout.clone(), refresh.clone(), again, prepare(DAY, 10)] {
+        let message = dir.refused(action.clone(), false);
+        assert_names(&message, "settle-refresh", &["attempt_id", "evidence_file"]);
+        assert!(!message.contains("econcile"), "{message}");
+    }
+
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(DAY, 10));
+    let waiting = dir.poll();
+    for action in [scout, prepare(HOUR, 10)] {
+        for brief in [false, true] {
+            let message = dir.refused(action.clone(), brief);
+            assert!(message.contains("next-probe"), "{message}");
+            assert!(!message.contains("econcile"), "{message}");
+        }
+    }
+    dir.answer(&waiting, &json!({"result":[{"events":10}]}));
+    dir.call(prepare(HOUR, 10));
+    let run = dir.status()["discovery_runs"][1]["state_path"].clone();
+    let checkpoint = PathBuf::from(run.as_str().unwrap());
+    let kept = checkpoint.with_extension("kept");
+    fs::rename(&checkpoint, &kept).unwrap();
+    let message = dir.refused(prepare(DAY, 10), false);
+    assert!(message.contains("Restore"), "{message}");
+    assert!(!message.contains("econcile"), "{message}");
+    fs::rename(&kept, &checkpoint).unwrap();
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+}
