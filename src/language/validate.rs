@@ -3459,6 +3459,9 @@ impl Checker<'_> {
             "transpose" if present("pivot") && (present("header") || present("column")) => {
                 "Use pivot by itself, or use header and column."
             }
+            "defineTable" if text("name").is_some_and(|name| name.contains('.')) => {
+                "Choose a table name without periods."
+            }
             "worldMap"
                 if ["ip", "lat", "lon"]
                     .iter()
@@ -3487,6 +3490,12 @@ impl Checker<'_> {
             }
             "top" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
                 "Give top at least one grouping field."
+            }
+            "collect" if matches!(args.get("fields"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give collect at least one field."
+            }
+            "rename" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give rename at least one field mapping."
             }
             "series" if matches!(args.get("collect"), Some(Value::Array(fields)) if fields.is_empty()) => {
                 "Give series at least one collection field, or omit collect."
@@ -5836,7 +5845,15 @@ fn format_field_count(mut format: &str) -> Option<usize> {
             return None;
         }
         let suffix = suffix.trim_start_matches(['-', '+', ' ', '#', '0', ',']);
-        let suffix = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let after_width = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+        let width = &suffix[..suffix.len() - after_width.len()];
+        if !width.is_empty() {
+            width
+                .parse::<u32>()
+                .ok()
+                .filter(|width| *width <= 1_048_576)?;
+        }
+        let suffix = after_width;
         let suffix = suffix.strip_prefix('.').map_or(suffix, |s| {
             s.trim_start_matches(|c: char| c.is_ascii_digit())
         });
