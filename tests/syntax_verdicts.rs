@@ -446,7 +446,7 @@ fn colon_field_names_require_double_quotes() {
             "eval( /* target */ a:b=1)",
             r#"eval( /* target */ "a:b"=1)"#,
             r#"["a:b" := count()]"#,
-            r#"text:contains (string=a, substring="b")"#,
+            r#"text:contains(string=a, substring="b")"#,
             "x := math:mod(value, divisor=3)",
             "correlate(q:{x=1}, r:{x=2 | x <=> q.x}, within=5m)",
             "x := 1",

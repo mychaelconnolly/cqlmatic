@@ -202,3 +202,67 @@ fn function_calls_require_adjacent_parentheses() {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
     }
 }
+
+#[test]
+fn quoted_hex_escapes_decode_to_the_platform_text() {
+    use cqlmatic::language::{
+        ast::{Filter, Pattern, Step},
+        parser::parse,
+    };
+
+    for (query, expected) in [
+        (r#"p="a\x41b\x64\u0041\tz""#, "aAbdA\tz"),
+        (r#"p="\uD83D\uDE00""#, "😀"),
+        (r#"p="a\U00000041b""#, r"a\U00000041b"),
+        (r#"p="C:\Users\Public\app.exe""#, r"C:\Users\Public\app.exe"),
+    ] {
+        let parsed = parse(query).unwrap();
+        let [
+            Step::Filter(Filter::Compare {
+                value: Pattern::Text(text),
+                ..
+            }),
+        ] = parsed.steps.as_slice()
+        else {
+            panic!("{query}: {parsed:?}");
+        };
+        assert_eq!(text, expected, "{query}");
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+    for (query, escape) in [
+        (r#"p="C:\Windows\xcopy.exe""#, r"\x"),
+        (r#"p="é\x4""#, r"\x"),
+        (r#"p="\x８8""#, r"\x"),
+        (r#"p="\u{1234}""#, r"\u"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "CQL_STRING_ESCAPE");
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], escape);
+        assert!(diagnostic.message.contains(r"\\ for a literal backslash"));
+    }
+}
+
+#[test]
+fn a_hex_escape_that_looks_like_a_path_segment_warns() {
+    for query in [
+        r#"path="*\x64\*""#,
+        r#"path="C:\x86\app.exe""#,
+        r#"path="C:\\Windows\x64""#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "CQL_STRING_ESCAPE_CONTROL");
+        assert!(diagnostic.message.contains(if query.contains("64") {
+            "U+0064"
+        } else {
+            "U+0086"
+        }));
+    }
+    for query in [r#"path="C:\\x64\\app.exe""#, r#"message="a\x64b""#] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+}
