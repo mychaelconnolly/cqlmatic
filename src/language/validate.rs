@@ -1900,6 +1900,9 @@ impl Checker<'_> {
             .map(|(name, value)| (name.clone(), *value))
             .collect();
         self.array_name_values(c, spec.name, &known_args);
+        if spec.name == "cidr" {
+            self.cidr_values(c, &args);
+        }
         if matches!(
             spec.name,
             "eventSize" | "eventFieldCount" | "eventInternals"
@@ -3172,6 +3175,36 @@ impl Checker<'_> {
             self.emit(
                 "CQL_ARGUMENT_TYPE",
                 format!("Argument '{name}' requires a quoted array name ending in [], such as \"tags[]\"."),
+                Some(call),
+                false,
+            );
+        }
+    }
+
+    fn cidr_values(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let Some(subnet) = args.get("subnet") else {
+            if !args.contains_key("file") || !args.contains_key("column") {
+                self.emit(
+                    "CQL_ARGUMENT_REQUIRED",
+                    "cidr() requires subnet or both file and column.",
+                    Some(call),
+                    false,
+                );
+            }
+            return;
+        };
+        let subnets = match subnet {
+            Value::Array(items) => items.as_slice(),
+            value => std::slice::from_ref(*value),
+        };
+        if let Some(subnet) = subnets
+            .iter()
+            .filter_map(catalog::static_field_name)
+            .find(|subnet| !valid_cidr_subnet(subnet))
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                format!("Invalid subnet {subnet:?}. Use an IPv4 or IPv6 address with an optional prefix length from 0 to 32 or 128, respectively."),
                 Some(call),
                 false,
             );
@@ -5330,6 +5363,38 @@ fn call_sets_fields(call: &Call) -> bool {
 
 fn imports_columns(args: &BTreeMap<String, &Value>) -> bool {
     !matches!(args.get("include"), Some(Value::Array(xs)) if xs.is_empty())
+}
+
+fn valid_cidr_subnet(subnet: &str) -> bool {
+    let subnet = subnet.trim();
+    let (address, prefix) = subnet
+        .split_once('/')
+        .map_or((subnet, None), |(address, prefix)| (address, Some(prefix)));
+    let maximum = if address.contains(':') {
+        if address.contains('.') || address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        128
+    } else {
+        // The decimal IPv4 form permits leading zeroes.
+        let mut octets = address.split('.');
+        if !(0..4).all(|_| {
+            octets.next().is_some_and(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && part.parse::<u8>().is_ok()
+            })
+        }) || octets.next().is_some()
+        {
+            return false;
+        }
+        32
+    };
+    prefix.is_none_or(|prefix| {
+        prefix
+            .parse::<i32>()
+            .is_ok_and(|bits| (0..=maximum).contains(&bits))
+    })
 }
 
 fn argument_type(v: &Value, kind: &str) -> bool {
