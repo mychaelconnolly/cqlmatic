@@ -640,6 +640,9 @@ pub struct Grounding {
     pub missing: Vec<String>,
     pub conflicting: Vec<String>,
     pub stale: Vec<String>,
+    /// Mapped fields whose case-sensitive text comparisons had no sampled string values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values_not_compared: Vec<String>,
     /// Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mapped_sources: Vec<MappedSource>,

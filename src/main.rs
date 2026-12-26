@@ -605,6 +605,24 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             writeln!(io::stderr().lock(), "map last observed: {}", human(&dates))
                 .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
+        let unchecked = &a.grounding.values_not_compared;
+        if !unchecked.is_empty() {
+            let mut fields = unchecked
+                .iter()
+                .take(5)
+                .map(|field| cqlmatic::language::ast::field(field))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if unchecked.len() > 5 {
+                fields.push_str(&format!(" and {} more", unchecked.len() - 5));
+            }
+            writeln!(
+                io::stderr().lock(),
+                "No sampled values to compare for {}.",
+                human(&fields)
+            )
+            .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
+        }
         for (label, fields) in [
             ("missing context", &a.grounding.missing),
             ("historical evidence", &a.grounding.stale),
