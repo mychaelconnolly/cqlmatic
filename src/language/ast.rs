@@ -101,7 +101,7 @@ pub struct Advisory {
 
 /// Name a character that must be escaped or removed before it appears in query text.
 /// All of them are at or below U+FFFF; the language accepts everything above.
-pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
+pub fn unreadable_character(c: char) -> Option<&'static str> {
     Some(match c {
         '\0' => "null character",
         '\x0b' => "vertical tab",
@@ -181,6 +181,14 @@ pub fn quote(s: &str) -> String {
         push_text(&mut out, c);
     }
     out.push('"');
+    out
+}
+/// `text` with those escapes and without quotes, for a name inside a longer message.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        push_text(&mut out, c);
+    }
     out
 }
 pub(super) fn parameter_name_char(c: char) -> bool {
