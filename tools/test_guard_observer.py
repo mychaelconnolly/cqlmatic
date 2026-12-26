@@ -18,6 +18,13 @@ SPEC.loader.exec_module(observer)
 FAILURE_NOTICE = (
     "CQLmatic pre-search check failed and did not verify this search. "
     "The search was not blocked; do not treat this as a clean check. "
+    "Run `cqlmatic check` on the query. To inspect the guard, run "
+    "`cqlmatic env capture --client CLIENT --server SERVER --check` with the --client, --server "
+    "and, if set, --state values of this hook's command in the client's hook settings."
+)
+EARLIER_NOTICE = (
+    "CQLmatic pre-search check failed and did not verify this search. "
+    "The search was not blocked; do not treat this as a clean check. "
     "Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard."
 )
 
@@ -366,9 +373,17 @@ class ObserverRealChildren(unittest.TestCase):
         )
         self.assert_failure_notice(out5)
 
+        # 6. A guard of another release words its advice differently -> still a failure.
+        out6 = observer.forward(
+            self.path,
+            self.child_command("guard_failure_notice", EARLIER_NOTICE),
+            json.dumps(self.make_hook(call="private-call-earlier")).encode("utf-8"),
+        )
+        self.assertIn(EARLIER_NOTICE, out6.decode("ascii"))
+
         self.assertEqual(
             [e["outcome"] for e in self.events()],
-            ["launch_failed", "unknown", "unknown", "advisory", "hook_failed"],
+            ["launch_failed", "unknown", "unknown", "advisory", "hook_failed", "hook_failed"],
         )
 
     def test_valid_denial_forwarded_even_with_unusable_or_missing_log(self):

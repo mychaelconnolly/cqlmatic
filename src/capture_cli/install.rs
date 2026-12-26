@@ -3765,6 +3765,10 @@ mod tests {
         let notice = crate::capture_cli::guard_failure_answer();
         let health = judge(notice.as_bytes());
         assert_eq!(health, Health::CheckFailed);
+        // The installed guard can be of a release with other advice after the first sentence.
+        let other = notice.replace("do not treat this as a clean check", "synthetic advice");
+        assert_ne!(other, notice);
+        assert_eq!(judge(other.as_bytes()), Health::CheckFailed);
         assert!(!health.needs_upgrade(None));
     }
 

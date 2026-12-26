@@ -624,6 +624,38 @@ mod guard_tests {
     }
 
     #[test]
+    fn the_failure_notice_names_a_command_that_the_program_takes() {
+        let (_, command) = GUARD_FAILURE_NOTICE.split_once("`cqlmatic env ").unwrap();
+        let (command, advice) = command.split_once('`').unwrap();
+        for option in ["--client", "--server", "--state"] {
+            assert!(advice.contains(option), "{advice}");
+        }
+        // The notice serves every client, so the reader fills in the values.
+        assert!(!GUARD_FAILURE_NOTICE.to_lowercase().contains("claude"));
+        assert!(!GUARD_FAILURE_NOTICE.to_lowercase().contains("codex"));
+        for client in ["claude-code", "codex"] {
+            let words = command.split(' ').map(|word| match word {
+                "CLIENT" => client,
+                "SERVER" => "synthetic-server",
+                word => word,
+            });
+            #[derive(clap::Parser)]
+            struct Capture {
+                #[command(flatten)]
+                args: CaptureArgs,
+            }
+            let parsed = <Capture as clap::Parser>::try_parse_from(words).unwrap();
+            assert!(parsed.args.check);
+        }
+        // The observer has its own copy of the text.
+        let observer = include_str!("../integrations/guard_observer.py").replace("\"\n    \"", "");
+        let (start, rest) = GUARD_FAILURE_NOTICE.split_once(". ").unwrap();
+        for part in [start, rest] {
+            assert!(observer.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn note_returns_fixed_failure_notice_on_outcome_error() {
         let failed = Analysis::failed(None, Diagnostic::error("INTERNAL", "secret details"));
         assert_eq!(note(&failed, None).as_deref(), Some(GUARD_FAILURE_NOTICE));
