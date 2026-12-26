@@ -394,7 +394,7 @@ fn free_text_must_precede_the_first_aggregate() {
         r#"wildcard("a*") | count()"#,
         r#"createEvents(["a=1"]) | a=1"#,
         "case { a=1 | v:=1; foo } | count()",
-        "defineTable(name=t, query={foo | count()}, include=[_count]) | foo",
+        "defineTable(name=t, query={foo | select(x)}, include=[x]) | foo | match(table=t, field=x, strict=true)",
         "groupBy(k) | join({foo}, field=k) | _count=*",
         "head(1) | series(user, startmatch={user=*})",
     ] {
@@ -514,9 +514,9 @@ fn unresolved_parameters_are_coverage_gaps_in_typed_and_nested_arguments() {
         "bitfield:extractFlags(field=flags,output=[?pair])",
         "rename([?pair])",
         "correlate(query=?query)",
-        "correlate(A: {type=login}, root=?root)",
-        "correlate(A: {type=login}, sequence=?sequence, sequenceBy=[@timestamp])",
-        "correlate(A: {type=login} include:?fields)",
+        "correlate(A: {type=login}, B:{@timestamp <=> A.@timestamp}, root=?root)",
+        "correlate(A: {type=login}, B:{@ingesttimestamp <=> A.@ingesttimestamp}, sequence=?sequence, sequenceBy=[@timestamp])",
+        "correlate(A: {type=login} include:?fields, B:{@timestamp <=> A.@timestamp})",
         "correlate(A: {type=login}, aggregation=[B: {count()} after:?anchor])",
     ] {
         let result = check(query);

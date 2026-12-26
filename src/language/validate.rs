@@ -3355,10 +3355,16 @@ impl Checker<'_> {
                 }
             })
             .collect::<BTreeSet<_>>();
-        if names.is_empty() && args.get("query").is_none_or(|value| !has_parameter(value)) {
+        if (names.is_empty()
+            || names.len() + aggregations.len() < 2
+                && args
+                    .get("aggregation")
+                    .is_none_or(|value| !has_parameter(value)))
+            && args.get("query").is_none_or(|value| !has_parameter(value))
+        {
             self.emit(
                 "CQL_CORRELATION_BINDINGS",
-                "Correlation requires at least one mandatory named query.",
+                "Correlation requires a mandatory named query and at least two queries in total.",
                 Some(call),
                 false,
             );
@@ -3370,7 +3376,17 @@ impl Checker<'_> {
         if let Some(globals) = args.get("globalConstraints").filter(|v| !has_parameter(v)) {
             equated.extend(catalog::fields(globals));
         }
-        let mut has_link = false;
+        let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut has_conditional_link = false;
+        if matches!(args.get("globalConstraints"), Some(Value::Array(fields)) if fields.is_empty())
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "globalConstraints requires at least one field.",
+                Some(call),
+                false,
+            );
+        }
         let sequence = args.get("sequence").and_then(|v| v.boolean()) == Some(true);
         let unresolved_sequence = args
             .get("sequence")
@@ -3380,6 +3396,14 @@ impl Checker<'_> {
             .filter(|value| !has_parameter(value))
             .and_then(|v| v.text())
             .and_then(super::plan::duration_millis);
+        if within.is_some_and(|span| span < 1_000) {
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                "Correlation within must be at least one second.",
+                Some(call),
+                false,
+            );
+        }
         if args.contains_key("sequenceBy") && !sequence && !unresolved_sequence {
             self.emit(
                 "CQL_SEQUENCE_REQUIRED",
@@ -3467,6 +3491,9 @@ impl Checker<'_> {
                 }
                 match attr.name.as_deref() {
                     Some("include") if !aggregation => {
+                        if matches!(&attr.value, Value::Array(fields) if fields.is_empty()) {
+                            self.emit("CQL_ARGUMENT_VALUE", "Query include requires at least one field. Omit include to use the default.", Some(call), false);
+                        }
                         if !catalog::query_all_fields(&attr.value) && !argument_type(&attr.value,"A") { self.emit("CQL_QUERY_INCLUDE","Query include requires a field list or explicit *.",Some(call),false); }
                         if !catalog::query_all_fields(&attr.value) && catalog::fields(&attr.value).contains("*") { self.unsupported("CQL_UNSUPPORTED_INCLUDE_STAR","A quoted literal star include is not qualified; use explicit all-fields syntax.",Some(call),false); }
                     }
@@ -3559,16 +3586,20 @@ impl Checker<'_> {
                 }
             }
             let links = catalog::correlation_links(pipeline);
-            has_link |= !links.is_empty();
             for (field, target, nested) in links {
                 if nested {
+                    has_conditional_link |= !aggregation;
                     self.unsupported("CQL_UNSUPPORTED_LINK_CONTEXT","Place links directly in the named query pipeline; conditional link graphs are unsupported.",Some(call),false);
                 }
                 if let Some((other, key)) = target.split_once('.') {
                     if !names.contains(other) || other == name || !super::ast::bare_field(key) {
                         self.emit("CQL_LINK_TARGET","Links need a different mandatory query and a qualified bare field reference.",Some(call),false);
-                    } else if !aggregation && !nested && field == key {
-                        equated.insert(field.to_owned());
+                    } else if !aggregation && !nested {
+                        graph.entry(name).or_default().push(other);
+                        graph.entry(other).or_default().push(name);
+                        if field == key {
+                            equated.insert(field.to_owned());
+                        }
                     }
                     if !super::ast::bare_field(field) {
                         self.unsupported(
@@ -3638,13 +3669,14 @@ impl Checker<'_> {
                 );
             }
         }
-        if mandatory.len() > 1
-            && !has_link
+        if names.len() > 1
+            && !has_conditional_link
             && args
                 .get("globalConstraints")
-                .is_none_or(|v| catalog::fields(v).is_empty())
+                .is_none_or(|value| !has_parameter(value) && catalog::fields(value).is_empty())
+            && !connected_correlation(&names, &graph)
         {
-            self.emit("CQL_CORRELATION_UNLINKED","No equality links were supplied; review the intended Cartesian constellation pattern.",Some(call),true);
+            self.emit("CQL_CORRELATION_UNLINKED", "Connect all mandatory queries with equality links (<=>) or shared globalConstraints.", Some(call), false);
         }
         self.info("CQL_CORRELATION_CAPABILITY","Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.",Some(call));
     }
@@ -5476,6 +5508,22 @@ fn call_sets_fields(call: &Call) -> bool {
 
 fn imports_columns(args: &BTreeMap<String, &Value>) -> bool {
     !matches!(args.get("include"), Some(Value::Array(xs)) if xs.is_empty())
+}
+
+fn connected_correlation<'a>(
+    names: &BTreeSet<&'a str>,
+    graph: &BTreeMap<&str, Vec<&'a str>>,
+) -> bool {
+    let mut pending: Vec<_> = names.first().copied().into_iter().collect();
+    let mut reached = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if reached.insert(name)
+            && let Some(neighbors) = graph.get(name)
+        {
+            pending.extend(neighbors);
+        }
+    }
+    reached.len() == names.len()
 }
 
 fn valid_cidr_subnet(subnet: &str) -> bool {

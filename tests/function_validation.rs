@@ -1979,10 +1979,10 @@ fn cidr_checks_literal_subnets_and_lookup_pairs() {
         r#"cidr(ip, subnet=" 192.000.2.1/+24 ")"#,
         r#"cidr(ip, subnet=[])"#,
         r#"cidr(ip, file="network.csv", column=network)"#,
-        "cidr(ip, subnet=?network)",
     ] {
         ready(query);
     }
+    unsupported("cidr(ip, subnet=?network)", "CQL_UNSUPPORTED_PARAMETER");
 }
 
 #[test]
@@ -2026,7 +2026,10 @@ fn sort_options_follow_sort_keys() {
         "CQL_ARGUMENT_VALUE",
     );
     ready("table([host,user], sortby=user, order=[asc], limit=20)");
-    ready("sort(?keys, order=[asc,desc], limit=20)");
+    unsupported(
+        "sort(?keys, order=[asc,desc], limit=20)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
 }
 
 #[test]
@@ -2086,22 +2089,25 @@ fn lookup_names_and_table_usage_are_checked() {
         r#"readFile(["others.CSV", hosts])"#,
         r#"readFile("others.CSV", hosts)"#,
         "defineTable({readFile(hosts)}, name=derived, include=host) | readFile(derived)",
-        "match(file=?lookup, field=host, strict=true)",
     ] {
         ready(&format!("{definition} | {query}"));
     }
-    ready("defineTable({host=*}, name=?lookup, include=host) | readFile(hosts)");
+    unsupported(
+        &format!("{definition} | match(file=?lookup, field=host, strict=true)"),
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
+    unsupported(
+        "defineTable({host=*}, name=?lookup, include=host) | readFile(hosts)",
+        "CQL_UNSUPPORTED_PARAMETER",
+    );
     ready(r#"match(file="hosts.JSON", field=host, strict=true)"#);
     ready(r#"readFile("hosts.CSV")"#);
 }
 
 #[test]
-fn correlation_needs_two_connected_mandatory_queries() {
+fn correlation_needs_two_queries_and_connected_mandatory_queries() {
     invalid("correlate(A:{kind=a})", "CQL_CORRELATION_BINDINGS");
-    invalid(
-        "correlate(A:{kind=a}, aggregation=[N:{count()}])",
-        "CQL_CORRELATION_BINDINGS",
-    );
+    ready(r#"correlate(A:{kind=a}, aggregation=[N:{count()} after:"A"])"#);
     for query in [
         "correlate(A:{kind=a}, B:{kind=b})",
         "correlate(A:{kind=a}, B:{kind=b | user != A.user})",
