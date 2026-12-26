@@ -898,3 +898,67 @@ fn a_field_without_run_proof_names_the_way_that_needs_no_key() {
     let steps = dir.status()["sources"][0]["next_actions"].to_string();
     assert!(!steps.contains("lacks matching run proof"), "{steps}");
 }
+
+#[test]
+fn a_run_with_only_quiet_sources_names_the_quiet_step() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    dir.call(prepare(HOUR, 10));
+    let quiet = dir.answer(&dir.poll(), &json!({"result":[{"events":0}]}));
+    assert_eq!(quiet["state"], "failed", "{quiet}");
+    let step = next(&quiet);
+    assert_names(
+        step,
+        "confirm-quiet-source",
+        &["source_id", "reason", "reviewed_at", "window with events"],
+    );
+    assert_same_step_everywhere(&dir, step);
+    let id = quiet["quiet_sources"][0]["source_id"].clone();
+    dir.call(json!({"kind":"confirm-quiet-source","source_id":id,
+        "reason":"The synthetic device is off","reviewed_at":"2026-01-02T00:00:00Z"}));
+}
+
+#[test]
+fn brief_refusals_keep_the_reason_of_an_action_that_takes_no_answer() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    for (max_queries, max_seconds) in [(5000, 60), (10, 0), (10, 7200)] {
+        let mut run = prepare(DAY, max_queries);
+        run["max_seconds"] = json!(max_seconds);
+        let message = dir.refused(run, true);
+        for range in ["1..1000 queries", "1..3600 seconds"] {
+            assert!(message.contains(range), "{message}");
+        }
+    }
+    dir.call(prepare(HOUR, 10));
+    assert_eq!(dir.finish(dir.poll())["state"], "complete");
+    let status = dir.status();
+    let quiet = json!({"kind":"confirm-quiet-source","source_id":status["sources"][0]["source_id"],
+        "reason":"Synthetic","reviewed_at":"2026-01-02T00:00:00Z"});
+    let import = json!({"kind":"import-quiet-run",
+        "proof_file":status["discovery_runs"][0]["state_path"]});
+    for (action, word) in [(quiet, "import-quiet-run"), (import, "import-pack")] {
+        let message = dir.refused(action, true);
+        assert!(message.contains(word), "{message}");
+        assert!(!message.contains("probe"), "{message}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_already_saved_is_not_called_refused() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic-a", "synthetic-b"]);
+    dir.call(prepare(HOUR, 10));
+    let first = dir.poll();
+    let second = dir.answer(&first, &json!({"result":[{"events":10}]}));
+    // The reply above is lost, so the same command is sent again.
+    let repeated = dir.answer(&first, &json!({"result":[{"events":10}]}));
+    let step = next(&repeated);
+    assert!(step.contains("already saved"), "{step}");
+    assert!(!step.contains("not accepted"), "{step}");
+    assert_eq!(repeated["state"], "probe", "{repeated}");
+    assert_eq!(repeated["probe"], second["probe"]);
+    assert_eq!(repeated["dispatched"], false);
+    assert_eq!(repeated["settled"], false);
+    assert_eq!(dir.finish(repeated)["state"], "complete");
+}
