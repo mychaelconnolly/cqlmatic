@@ -1247,7 +1247,9 @@ fn judge(answer: &[u8]) -> Health {
     };
     let output = &answer["hookSpecificOutput"];
     if output["hookEventName"] == GUARD_EVENT
-        && output["additionalContext"] == super::GUARD_FAILURE_NOTICE
+        && output["additionalContext"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(super::GUARD_FAILURE_START))
         && output.get("permissionDecision").is_none()
     {
         return Health::CheckFailed;

@@ -28,10 +28,14 @@ SEARCH = "falcon_search_ngsiem"
 GUARD_EVENT = "PreToolUse"
 POST_EVENTS = ("PostToolUse", "PostToolUseFailure")
 PROBE_ID = "cqlmatic-guard-health-check"
+# The first sentence is the same in every release. The guard can be of another one.
+GUARD_FAILURE_START = "CQLmatic pre-search check failed and did not verify this search."
 GUARD_FAILURE_NOTICE = (
-    "CQLmatic pre-search check failed and did not verify this search. "
+    f"{GUARD_FAILURE_START} "
     "The search was not blocked; do not treat this as a clean check. "
-    "Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard."
+    "Run `cqlmatic check` on the query. To inspect the guard, run "
+    "`cqlmatic env capture --client CLIENT --server SERVER --check` with the --client, --server "
+    "and, if set, --state values of this hook's command in the client's hook settings."
 )
 FAILURE_ENVELOPE = (
     json.dumps(
@@ -314,7 +318,7 @@ def validate_guard_output(returncode, stdout, oversized=False):
     if keys == {"hookEventName", "additionalContext"}:
         context = reply.get("additionalContext")
         if isinstance(context, str) and context.strip():
-            if context == GUARD_FAILURE_NOTICE:
+            if context.startswith(GUARD_FAILURE_START):
                 return "hook_failed", stdout
             return "advisory", stdout
         return "hook_failed", FAILURE_ENVELOPE

@@ -241,7 +241,10 @@ fn search_on_other_server(hook: &Value, client: Client) -> bool {
 }
 
 const GUARD_EVENT: &str = "PreToolUse";
-const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard.";
+const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run `cqlmatic check` on the query. To inspect the guard, run `cqlmatic env capture --client CLIENT --server SERVER --check` with the --client, --server and, if set, --state values of this hook's command in the client's hook settings.";
+/// The first sentence is the same in every release. An installed guard can be of another one.
+const GUARD_FAILURE_START: &str =
+    "CQLmatic pre-search check failed and did not verify this search.";
 
 thread_local! {
     static SUPPRESS_GUARD_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
