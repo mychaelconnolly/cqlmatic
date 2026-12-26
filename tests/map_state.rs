@@ -348,6 +348,18 @@ fn a_check_does_not_change_what_a_finished_map_says() {
 }
 
 #[test]
+fn a_check_between_the_last_search_and_reconcile_adds_no_work() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    for query in MISSPELLED {
+        map.check(query, &[]);
+    }
+    assert_eq!(map.saved()["pending_inventory"], json!([]));
+    map.reconcile();
+    assert_eq!(map.brief()["quick_scope_complete"], true);
+}
+
+#[test]
 fn a_check_keeps_a_map_whose_only_source_is_known_quiet() {
     let map = Map::new(quick("sources-and-fields"), &["alpha"]);
     assert_eq!(map.run(1, &["alpha"], NO_ALPHA), "failed");
@@ -668,9 +680,8 @@ fn a_presence_check_alone_does_not_count_as_field_work() {
 
 #[test]
 fn a_presence_check_does_not_complete_a_listing_that_stopped_early() {
-    let names: Vec<_> = (0..20_001).map(|n| format!("field_{n:05}")).collect();
-    let names: Vec<_> = names.iter().map(String::as_str).collect();
-    let wide: World = &[("alpha", 100, &names)];
+    // Rows count, not names: an answer with as many rows as the limit stopped early.
+    let wide: World = &[("alpha", 100, &["user"; 20_000])];
     let map = Map::new(quick("sources-and-fields"), &["alpha"]);
     assert_eq!(map.run(1, &["alpha"], wide), "complete");
     let before = map.source("alpha")["field_coverage"].clone();
