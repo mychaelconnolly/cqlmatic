@@ -24,6 +24,8 @@ Inspect the complete source, comments, reference data, workflows, metadata and h
 6. Review the pull request that carries the final source, and check the website and outbound manifests against it. Resolve blocking findings and rerun affected checks. A failing required check leaves the gate pending.
 7. Create the annotated `v0.1.20` tag after these gates pass. Verify its annotation and peeled target against the reviewed commit. Record full commit/tag IDs and manifest hashes for approval. Never move the existing `v0.1.0` tag.
 
+A saved discovery run is checked against the plan of the release that wrote it. Add the outgoing release only to the plan it wrote: `bounded-discovery-v6` stays bound to `0.1.17` through `0.1.20`. The release lists are in `known_historical_producer` and `checkpoint_plan_accepts_producer` in `src/mcp.rs`, and for one-shot and scout receipts in `native_receipt_header_supported` in `src/native_proof.rs`. An import relies on them to accept the runs that an inventory already holds without replaying them, so with `CQLMATIC_V0119_BINARY` set as in step 2, also run `./dev test --offline --locked --bin cqlmatic genuine_version_0119_ -- --ignored`.
+
 ## Native packages
 
 Build with Rust **1.99.1** and the lockfile. Remap source, dependency-cache and build paths to neutral prefixes, then inspect raw binaries and metadata before upload. Removing debug symbols alone does not prove private paths are absent.

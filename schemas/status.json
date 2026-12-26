@@ -262,6 +262,23 @@
         "scout_awaiting_capture"
       ]
     },
+    "DefaultInventory": {
+      "description": "The state file chosen as the default inventory and the default location it stands in for.",
+      "type": "object",
+      "properties": {
+        "replaces": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "replaces"
+      ]
+    },
     "Diagnostic": {
       "type": "object",
       "properties": {
@@ -334,6 +351,13 @@
         },
         "end": {
           "type": "string"
+        },
+        "events_source_ids": {
+          "description": "Selected sources whose accepted volume answer showed events, while the run is incomplete.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "max_queries": {
           "type": "integer",
@@ -439,6 +463,50 @@
         "cloud",
         "tenant",
         "view"
+      ]
+    },
+    "EventsEvidence": {
+      "type": "string",
+      "enum": [
+        "census",
+        "refresh",
+        "discovery-run",
+        "native-run",
+        "query-result",
+        "pack"
+      ]
+    },
+    "EventsSeen": {
+      "description": "Saved evidence that a source had events.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "description": "The count, when the evidence is a census or a refresh.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "evidence": {
+          "$ref": "#/$defs/EventsEvidence"
+        },
+        "start": {
+          "description": "Absent when an imported pack gives a retrieval time but no window.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "end"
       ]
     },
     "FieldCoverageCounts": {
@@ -802,6 +870,10 @@
         "capability_blocked": {
           "type": "boolean"
         },
+        "capture": {
+          "description": "What the capture hook recorded for this inventory. Action replies leave it out.",
+          "type": "object"
+        },
         "captured_observation_count": {
           "type": "integer",
           "format": "uint",
@@ -818,6 +890,11 @@
           "items": {
             "$ref": "#/$defs/CarriedParserReview"
           }
+        },
+        "complete_except_known_quiet": {
+          "description": "Everything the confirmed scope and mode need is done, except that one or more expected\nsources are known quiet. The completion flags above stay false.",
+          "type": "boolean",
+          "default": false
         },
         "completion_detail": {
           "anyOf": [
@@ -837,6 +914,17 @@
         },
         "covered_queries_usable": {
           "type": "boolean"
+        },
+        "default_inventory": {
+          "description": "Present only for an inventory that was chosen as the default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DefaultInventory"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "discovery_mode": {
           "$ref": "#/$defs/DiscoveryMode"
@@ -891,9 +979,20 @@
         "full_map_complete": {
           "type": "boolean"
         },
+        "guard_health": {
+          "description": "Added by `status --guard-events FILE`.",
+          "type": "object"
+        },
         "inventory_notification_count": {
           "type": "integer",
           "format": "uint",
+          "minimum": 0
+        },
+        "known_quiet_source_count": {
+          "description": "Expected sources recorded as known quiet whose measurement is not done.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
           "minimum": 0
         },
         "message": {
@@ -1120,6 +1219,73 @@
         "fields"
       ]
     },
+    "KnownQuietStatus": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "False once later evidence shows events; `events_since` then holds that evidence.",
+          "type": "boolean"
+        },
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "events_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventsSeen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reviewed_at": {
+          "type": "string"
+        },
+        "run_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "start": {
+          "type": "string"
+        },
+        "view": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "reason",
+        "reviewed_at",
+        "events",
+        "start",
+        "end",
+        "view",
+        "note"
+      ]
+    },
     "NativeMeasurementStatus": {
       "type": "object",
       "properties": {
@@ -1186,7 +1352,7 @@
       ]
     },
     "OpenSourceCounts": {
-      "description": "Expected sources whose work in each category is not done.",
+      "description": "Expected sources whose work in each category is not done. `measurements` leaves out a known\nquiet source, unless a run for it is open or the run with its zero failed for another reason.",
       "type": "object",
       "properties": {
         "interpretation_review": {
@@ -1641,6 +1807,12 @@
           "format": "uint64",
           "minimum": 0
         },
+        "native_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "note": {
           "type": "string"
         },
@@ -1664,7 +1836,11 @@
           ]
         },
         "run_index": {
-          "type": "integer",
+          "description": "The inventory's own run; absent for a zero from an imported native run.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
           "minimum": 0
         },
@@ -1677,7 +1853,6 @@
       },
       "additionalProperties": false,
       "required": [
-        "run_index",
         "events",
         "start",
         "end",
@@ -2127,6 +2302,17 @@
         },
         "interpretation": {
           "$ref": "#/$defs/Progress"
+        },
+        "known_quiet": {
+          "description": "The user's record that this source is known to be quiet, with the zero it rests on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownQuietStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "measurements": {
           "$ref": "#/$defs/Progress"

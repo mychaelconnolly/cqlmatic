@@ -27,7 +27,7 @@ The native framing and exit rules below describe the executable itself. npm can 
 - JSON and CQL inputs are UTF-8. Supply exactly one input mode for `generate`, `check`, or `assess`.
 - `-` means stdin for JSON request files, generation plan/params files, raw check input (`check -` or `--file -`), and assessment query/result files. Environment JSON options `--environment` and discovery `--request` also use this convention. State, pack, credentials, import source/output, and MCP answer paths are filesystem paths. Do not select stdin for two file arguments in one invocation.
 - `generate`, `check`, and `assess` support `--jsonl` on stdin. It implies structured output; no `--json` is needed. Setup, inventory, and status take one request, not JSONL.
-- `--json` is available only where listed below. Catalog, environment inspection/import/discovery/identity/parser commands already emit JSON without it.
+- Every command that can print JSON accepts `--json`. The catalog and the environment inspection/import/discovery/identity/parser commands always print JSON, and the flag changes nothing there. `skill install` and `env pass-through` have no JSON output and refuse it.
 - Generation/checking JSON is an `Analysis`; assessment JSON is an `AssessResult`. Setup, inventory/status, and discovery have different contracts. Human output is for people, not a stable parser interface.
 - Application-level global failures emit a standalone JSON diagnostic on stderr and exit `2`, including with `--json`. Argument-parser failures can be plain text. Read stdout, stderr, and the exit code. A late output failure can occur after useful rows or file writes.
 
@@ -133,7 +133,7 @@ cqlmatic generate --jsonl < examples/requests.jsonl
 
 The three policy flags `--require-observed`, `--accept-partial-coverage` and `--accept-mixed-record-kinds` are ORed with the corresponding request context values. Omitting a flag cannot disable a request's true value. No CLI flag supplies `confirmed_fields` or `context.environment`; use a full request for explicit values. A confirmed Full or Quick inventory can fill otherwise unspecified environment context, reported as `CQL_QUICK_TARGET`; it never replaces an explicit request or pack identity. Inventory selection is checked separately for each JSONL row. Saved-query evidence depends on the caller's assertion that the query, response, target and window belong together.
 
-A missing default state creates nothing and leaves basic commands available. An explicitly selected missing state, or a matching active snapshot that is missing, corrupt or unsafe, blocks the result even without `--require-observed` and even with an older explicit pack. An invalid default inventory can be ignored with `CQL_QUICK_INVENTORY_IGNORED` when a valid explicit pack is supplied; unsafe protected paths still fail closed. Foreign inventory produces `CQL_QUICK_TARGET_MISMATCH` without opening its active snapshot or capturing leads. Retained snapshots without an active selection require repair rather than an inferred choice.
+A missing default state creates nothing and leaves basic commands available. If another inventory was [chosen as the default](docs/INVENTORY.md#rebuild-a-map-beside-the-default-inventory) and its file is missing, the result is blocked with `INVENTORY_DEFAULT`. An explicitly selected missing state, or a matching active snapshot that is missing, corrupt or unsafe, blocks the result even without `--require-observed` and even with an older explicit pack. An invalid default inventory can be ignored with `CQL_QUICK_INVENTORY_IGNORED` when a valid explicit pack is supplied; unsafe protected paths still fail closed. Foreign inventory produces `CQL_QUICK_TARGET_MISMATCH` without opening its active snapshot or capturing leads. Retained snapshots without an active selection require repair rather than an inferred choice.
 
 Human generation prints the query only when ready; on other outcomes stdout can be empty. Diagnostics and grounding problems go to stderr. JSON includes the interpretation and evidence; generation withholds `query` on every nonready outcome. Inspect the returned plan before executing the exact query through an authorized client.
 
@@ -251,7 +251,7 @@ Supply `--from FILE_OR_DIRECTORY` with exactly one of `--out FILE` for normal im
 | --- | --- | --- |
 | Plan only | `--request FILE` | No credentials or search; prints initial probes, deferred stages, budgets. This is the default. Pack/receipt/credential flags do not make it execute. |
 | Native API execution | `--request FILE --execute --pack FILE --receipt NEW_FILE` | Add a new `--state FILE` for durable checkpoints; optional protected credentials file, otherwise Falcon environment variables. |
-| Native audit correlation | `--execute --state FILE --audit-correlation` | Prefixes new starts with one per-attempt comment line for audit lookup. Repeat on resume. The logical query digest stays unchanged. |
+| Native audit correlation | `--execute --state FILE` | Tags each new start for audit lookup, including on resume. Use `--no-audit-correlation` to send plain queries for that invocation. `--audit-correlation` explicitly selects the default. |
 | Native cleanup status | `--execute --state FILE --cleanup-status` | Redacted offline status for pending native attempts. |
 | Native lookup export | `--execute --state FILE --write-lookup NEW_FILE` | Protected offline lookup for an unknown job. Keeps the logical query and digest, with separate tagged dispatch text when present. |
 | Native settlement | `--execute --state FILE --settle-native FILE` | Imports strict exact-attempt evidence offline. Requires unique correlation and separate terminal proof. |
@@ -285,7 +285,7 @@ Without `--id`, offset defaults to `0` (maximum `9999`) and limit to `50` (range
 | `setup` | Tool discovery verified | Setup remains pending | Input/native/storage/global error | — |
 | `status`, `env inventory` | Command succeeded, possibly incomplete | — | Global error | — |
 | `env discover` API | Complete and pack activated | — | Failure, including late activation/report failures | — |
-| `env discover --mcp`, native saved run | Complete activation | — | Failed/error | Needs probes, paused, cancel/cleanup pending or activation blocked |
+| `env discover --mcp`, native saved run | Complete activation | — | Failed/error | Needs probes, paused, cancel/cleanup pending, activation blocked or native checkpoint write blocked |
 | `env capture --check` | The guard blocked the synthetic search | The guard is missing, printed nothing or an unexpected answer, timed out, or did not block | Input error | — |
 | Other commands | Successful operation | — | Application error | — |
 

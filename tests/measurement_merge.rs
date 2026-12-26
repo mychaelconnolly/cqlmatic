@@ -49,7 +49,7 @@ fn source_pack(end: &str, retrieved: &str, created: &str, observed: bool) -> Pac
 }
 
 #[test]
-fn older_or_tied_opposite_source_measurements_fail_in_both_directions() {
+fn older_or_tied_opposite_source_measurements_keep_the_map_in_both_directions() {
     for (previous, incoming) in [(true, false), (false, true)] {
         let old = source_pack(
             "2026-01-03T00:00:00Z",
@@ -63,7 +63,13 @@ fn older_or_tied_opposite_source_measurements_fail_in_both_directions() {
             ("2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z"),
         ] {
             let candidate = source_pack(end, retrieved, "2026-01-06T00:00:00Z", incoming);
-            let error = environment::merge(&old, &candidate).unwrap_err();
+            let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+            assert_eq!(merged.data.sources[0], old.data.sources[0]);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+            assert!(notices[0].message.contains(end));
+            assert!(notices[0].message.contains("2026-01-03T00:00:00Z"));
+            let error = environment::merge_historical(&old, &candidate).unwrap_err();
             assert!(
                 error
                     .message
@@ -223,7 +229,7 @@ fn newer_opposite_source_measurements_replace_current_proof_in_both_directions()
 }
 
 #[test]
-fn opposite_unorderable_source_decisions_fail_in_both_directions() {
+fn opposite_source_decisions_keep_undated_map_evidence_and_refuse_undated_input() {
     for (previous, incoming) in [(true, false), (false, true)] {
         for missing_window in ["retained", "incoming", "both"] {
             let mut old = source_pack(
@@ -248,10 +254,7 @@ fn opposite_unorderable_source_decisions_fail_in_both_directions() {
             }
             old.validate().unwrap();
             candidate.validate().unwrap();
-            if !previous && incoming && missing_window == "retained" {
-                // Qualified positive before/straddling an undated negative keeps the retained source
-                // with a structured non-application notice in canonical merge, while historical replay
-                // stays strict.
+            if missing_window == "retained" {
                 let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
                 assert_eq!(merged.data.sources[0], old.data.sources[0]);
                 assert_eq!(notices.len(), 1);
@@ -375,7 +378,12 @@ fn a_backdated_opposite_measurement_cannot_replace_a_newer_negative() {
         Some(0.5),
     );
     let before = old.content_digest.clone();
-    let error = environment::merge(&old, &candidate).unwrap_err();
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(field(&merged), field(&old));
+    assert!(notices.iter().any(|notice| {
+        notice.code == "FIELD_MEASUREMENT_NOT_APPLIED" && notice.message.contains("key")
+    }));
+    let error = environment::merge_historical(&old, &candidate).unwrap_err();
     assert!(error.message.contains("ordering conflict"));
     assert_eq!(old.content_digest, before);
 }
@@ -414,8 +422,100 @@ fn an_older_consistent_measurement_is_history_without_refreshing_the_field() {
     );
 }
 
+fn check_declaration_on_retained_tags(observed: bool) {
+    let mut old = pack(
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T01:00:00Z",
+        "2026-01-05T02:00:00Z",
+        false,
+        Some(0.0),
+    );
+    let mut candidate = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-06T01:00:00Z",
+        "2026-01-06T02:00:00Z",
+        observed,
+        Some(if observed { 0.5 } else { 0.0 }),
+    );
+    for pack in [&mut old, &mut candidate] {
+        pack.data.fields[0]["is_tag"] = json!(true);
+        pack.data.sources[0]["evidence"]["measured_fields"] = json!(["#key"]);
+    }
+    let mut hash_tag = field(&old).clone();
+    hash_tag["id"] = json!("env:field:#key");
+    hash_tag["path"] = json!("#key");
+    hash_tag["coverage"]["declared"] = json!(false);
+    old.data.fields.push(hash_tag);
+    candidate.data.sources[0]["parser_contract"] = json!({
+        "source":"Synthetic parser declaration", "parser":"synthetic",
+        "retrieved_at":"2026-01-01T00:00:00Z", "declared_fields":["key"], "fields_to_tag":["key"]
+    });
+    let proof = json!("prov:contract:key");
+    candidate.data.provenance.push(json!({
+        "id":proof, "source_type":"manual-curation", "canonical_source":"Synthetic parser declaration",
+        "retrieved_at":"2026-01-01T00:00:00Z", "redaction_status":"none", "coverage_status":"declared-only"
+    }));
+    candidate.data.fields[0]["coverage"]["declared"] = json!(true);
+    candidate.data.fields[0]["is_array"] = json!(true);
+    candidate.data.fields[0]["provenance_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(proof.clone());
+    for pack in [&mut old, &mut candidate] {
+        pack.content_digest = pack.digest().unwrap();
+        pack.validate().unwrap();
+    }
+
+    if !observed {
+        let historical = environment::merge_historical(&old, &candidate).unwrap();
+        assert_eq!(historical.data.fields, old.data.fields);
+    }
+    let imported = environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
+    assert_eq!(imported.pack.data.fields, old.data.fields);
+
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .any(|d| d.code == "FIELD_MEASUREMENT_NOT_APPLIED"),
+        observed
+    );
+    let expected: Vec<_> = old
+        .data
+        .fields
+        .iter()
+        .cloned()
+        .map(|mut field| {
+            field["coverage"]["declared"] = json!(true);
+            field["provenance_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(proof.clone());
+            field
+        })
+        .collect();
+    assert_eq!(merged.data.fields, expected);
+    for key in ["evidence", "provenance_ids", "inventory_status"] {
+        assert_eq!(merged.data.sources[0][key], old.data.sources[0][key]);
+    }
+    assert_eq!(
+        merged.data.sources[0]["parser_contract"],
+        candidate.data.sources[0]["parser_contract"]
+    );
+}
+
 #[test]
-fn tied_presence_and_nonnull_rate_conflicts_reject_without_treating_missing_rate_as_conflict() {
+fn an_older_conflicting_measurement_still_declares_both_spellings_of_a_tag() {
+    check_declaration_on_retained_tags(true);
+}
+
+#[test]
+fn an_older_agreeing_measurement_still_declares_both_spellings_of_a_tag() {
+    check_declaration_on_retained_tags(false);
+}
+
+#[test]
+fn tied_presence_and_fill_rate_conflicts_keep_the_field_and_warn() {
     let old = pack(
         "2026-01-02T00:00:00Z",
         "2026-01-03T00:00:00Z",
@@ -431,7 +531,12 @@ fn tied_presence_and_nonnull_rate_conflicts_reject_without_treating_missing_rate
             observed,
             rate,
         );
-        assert!(environment::merge(&old, &candidate).is_err());
+        let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+        assert_eq!(field(&merged), field(&old));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].code, "FIELD_MEASUREMENT_NOT_APPLIED");
+        assert_eq!(notices[0].message.contains("key"), !observed);
+        assert!(environment::merge_historical(&old, &candidate).is_err());
     }
     let candidate = pack(
         "2026-01-02T00:00:00Z",
@@ -440,10 +545,97 @@ fn tied_presence_and_nonnull_rate_conflicts_reject_without_treating_missing_rate
         true,
         None,
     );
-    assert_eq!(
-        field(&environment::merge(&old, &candidate).unwrap()),
-        field(&old)
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(field(&merged), field(&old));
+    assert!(notices.is_empty());
+}
+
+#[test]
+fn older_presence_and_fill_rate_disagreements_share_one_notice_per_source() {
+    let mut old = pack(
+        "2026-01-04T00:00:00Z",
+        "2026-01-04T00:00:00Z",
+        "2026-01-05T00:00:00Z",
+        true,
+        Some(0.5),
     );
+    let mut candidate = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-06T00:00:00Z",
+        "2026-01-06T00:00:00Z",
+        true,
+        Some(0.7),
+    );
+    for (pack, observed) in [(&mut old, true), (&mut candidate, false)] {
+        for (path, is_tag) in [("category", true), ("duration", false)] {
+            let mut extra = field(pack).clone();
+            extra["id"] = json!(format!("env:field:{path}"));
+            extra["path"] = json!(path);
+            extra["is_tag"] = json!(is_tag);
+            if is_tag {
+                extra["coverage"] = json!({"observed": observed, "rate": null});
+            }
+            pack.data.fields.push(extra);
+        }
+        pack.content_digest = pack.digest().unwrap();
+    }
+    let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+    assert_eq!(merged.data.fields, old.data.fields);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = &notices[0];
+    assert_eq!(notice.code, "FIELD_MEASUREMENT_NOT_APPLIED");
+    for expected in [
+        "#category",
+        "2026-01-04T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+        "2 fields",
+    ] {
+        assert!(notice.message.contains(expected), "{}", notice.message);
+    }
+    for hidden in ["key", "duration"] {
+        assert!(!notice.message.contains(hidden), "{}", notice.message);
+    }
+    let updated = environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
+    assert_eq!(merged.data.fields, updated.pack.data.fields);
+}
+
+#[test]
+fn dated_field_and_tag_observations_follow_update_import_against_undated_positive() {
+    for is_tag in [false, true] {
+        let mut old = pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            true,
+            Some(0.5),
+        );
+        old.data.fields[0]["observation_window"] = Value::Null;
+        old.data.fields[0]["is_tag"] = json!(is_tag);
+        old.content_digest = old.digest().unwrap();
+        for (seen, rate) in [(true, 0.9), (false, 0.0)] {
+            let mut candidate = pack(
+                "2026-01-04T00:00:00Z",
+                "2026-01-04T00:00:00Z",
+                "2026-01-05T00:00:00Z",
+                seen,
+                Some(rate),
+            );
+            candidate.data.fields[0]["is_tag"] = json!(is_tag);
+            candidate.content_digest = candidate.digest().unwrap();
+            let (merged, notices) = environment::merge_with_notices(&old, &candidate).unwrap();
+            let updated = environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
+            assert_eq!(field(&merged), field(&updated.pack));
+            assert_eq!(field(&merged), field(if seen { &candidate } else { &old }));
+            assert_eq!(notices.len(), usize::from(!seen), "{notices:?}");
+            if !seen {
+                let notice = &notices[0];
+                assert_eq!(notice.code, "FIELD_MEASUREMENT_NOT_APPLIED");
+                assert!(notice.message.contains("undated"), "{}", notice.message);
+                assert!(notice.message.contains(if is_tag { "#key" } else { "key" }));
+            }
+            assert!(environment::merge_historical(&old, &candidate).is_err());
+        }
+    }
 }
 
 #[test]
@@ -1685,18 +1877,14 @@ fn source_precedence_matrix_matches_between_direct_merge_and_empty_pack_update()
                     environment::import_update(&old, &candidate, &BTreeSet::new()).unwrap();
                 assert_eq!(updated.pack.data.sources[0], old.data.sources[0]);
                 assert_eq!(updated.not_applied[0].reason, expected_reason);
-                if old_obs == new_obs {
-                    let merged = environment::merge(&old, &candidate).unwrap();
-                    assert_eq!(merged.data.sources[0], old.data.sources[0]);
-                } else {
-                    assert!(environment::merge(&old, &candidate).is_err());
-                }
+                let merged = environment::merge(&old, &candidate).unwrap();
+                assert_eq!(merged.data.sources[0], old.data.sources[0]);
             }
         }
     }
 
     // Undated positive (including free-text observation_window) is replaced identically by a
-    // qualified positive on both direct merge and update, and rejects a negative contradiction.
+    // qualified positive on both direct merge and update, and stays against a dated negative.
     let mut undated_pos = dated_source_pack(
         "env:repo:events",
         "events",
@@ -1745,7 +1933,11 @@ fn source_precedence_matrix_matches_between_direct_merge_and_empty_pack_update()
         false,
         false,
     );
-    assert!(environment::merge(&undated_pos, &fresh_neg).is_err());
+    let (merged, notices) = environment::merge_with_notices(&undated_pos, &fresh_neg).unwrap();
+    assert_eq!(merged.data.sources[0], undated_pos.data.sources[0]);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, "SOURCE_MEASUREMENT_NOT_APPLIED");
+    assert!(environment::merge_historical(&undated_pos, &fresh_neg).is_err());
     let neg_update =
         environment::import_update(&undated_pos, &fresh_neg, &BTreeSet::new()).unwrap();
     assert_eq!(

@@ -462,9 +462,75 @@ fn command_with_flag(binary: &Path, dir: &Path, action: Value, flag: Option<&str
     if let Some(flag) = flag {
         command.arg(flag);
     }
-    command.output().unwrap()
+    as_writer_ran(
+        binary,
+        || retained_checkpoints(dir),
+        || command.output().unwrap(),
+    )
 }
 
+/// The relabelled writer runs this checkout, which writes the current discovery plan, but the
+/// release it stands for wrote bounded-discovery-v6. Its checkpoints are kept on disk as that
+/// release wrote them and carry the current plan only while the relabelled writer runs.
+fn as_writer_ran<T>(
+    binary: &Path,
+    checkpoints: impl Fn() -> Vec<PathBuf>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let relabelled = env!("CARGO_PKG_VERSION") != PREVIOUS_PRODUCER
+        && binary.starts_with(build_directory(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            PREVIOUS_PRODUCER,
+            "writer",
+        ));
+    if relabelled {
+        relabel_plan(
+            &checkpoints(),
+            "bounded-discovery-v6",
+            "bounded-discovery-v7",
+        );
+    }
+    let result = run();
+    if relabelled {
+        relabel_plan(
+            &checkpoints(),
+            "bounded-discovery-v7",
+            "bounded-discovery-v6",
+        );
+    }
+    result
+}
+fn relabel_plan(checkpoints: &[PathBuf], from: &str, to: &str) {
+    for path in checkpoints {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let mut checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
+        if checkpoint["producer_version"] != PREVIOUS_PRODUCER
+            || checkpoint["discovery_algorithm"] != from
+        {
+            continue;
+        }
+        checkpoint["discovery_algorithm"] = json!(to);
+        if checkpoint.get("session").is_some() {
+            save_checkpoint(path, &mut checkpoint);
+        } else {
+            write(path, &checkpoint);
+        }
+    }
+}
+fn retained_checkpoints(dir: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = fs::read(state(dir)) else {
+        return vec![];
+    };
+    let inventory: Value = serde_json::from_slice(&bytes).unwrap();
+    inventory["discovery_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run["state_path"].as_str().map(PathBuf::from))
+        .collect()
+}
 fn call(binary: &Path, dir: &Path, action: Value) -> Value {
     let output = command(binary, dir, action);
     assert!(output.status.success(), "{output:?}");
@@ -577,6 +643,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
     if let Some(owner) = checkpoint["session"].get("inventory_owner") {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
+    }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
+        binding.extend_from_slice(b"\0bounded-discovery-v7");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");
@@ -901,6 +970,73 @@ fn assert_v6_timeout_allows_unrelated_scout(variable: &str, version: &str) {
         json!({"kind":"resume-discovery","run_index":0}),
         "MCP_STATE_PRODUCER",
     );
+}
+
+/// Prepare the same discovery each time and run it to its end over a source with 5,000 field names.
+fn discover_wide(binary: &Path, dir: &Path) -> Value {
+    let mut progress = prepare(binary, dir, 40);
+    while progress["action"]["relay"]["status"] == "needs-probes" {
+        let probe = &progress["action"]["relay"]["probes"][0];
+        let rows = match probe["kind"].as_str().unwrap() {
+            "volume-dataset" => json!([{"total":10}]),
+            "fieldset" => (0..5_000)
+                .map(|i| json!({"field":format!("f_{i:04}")}))
+                .collect(),
+            "value-sample" => json!([]),
+            kind => {
+                let mut row = json!({"total":10});
+                for i in 0..probe["fields"].as_array().unwrap().len() {
+                    row[format!("c{i}")] = json!(if kind == "population" { 10 } else { 0 });
+                }
+                json!([row])
+            }
+        };
+        progress = answer(binary, dir, &progress, json!({"result":rows}));
+    }
+    progress
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0120_BINARY to the unmodified release executable"]
+fn genuine_version_0120_run_that_hit_the_listing_limit_can_be_repeated() {
+    let writer = release_binary("CQLMATIC_V0120_BINARY", "0.1.20");
+    let reader = current_binary();
+    let dir = Temp::new();
+    setup_with(&writer, &dir.0);
+    call(
+        &writer,
+        &dir.0,
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-and-fields"}),
+    );
+    let stopped = discover_wide(&writer, &dir.0);
+    let relay = &stopped["action"]["relay"];
+    assert_eq!(relay["status"], "paused", "{stopped}");
+    assert_eq!(relay["diagnostics"][0]["code"], "DISCOVERY_EVIDENCE");
+    let path = checkpoint(&dir.0, 0);
+    let retained = fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(saved["producer_version"], "0.1.20");
+    assert_eq!(saved["discovery_algorithm"], "bounded-discovery-v6");
+
+    reject(
+        reader,
+        &dir.0,
+        json!({"kind":"resume-discovery","run_index":0}),
+        "MCP_STATE_PRODUCER",
+    );
+    let completed = discover_wide(reader, &dir.0);
+    assert_eq!(
+        completed["action"]["relay"]["status"], "complete",
+        "{completed}"
+    );
+    let inventory = read(&state(&dir.0));
+    let map = read(Path::new(
+        inventory["active_pack"]["path"].as_str().unwrap(),
+    ));
+    let fields = map["data"]["fields"].as_array().unwrap();
+    let listed = |field: &&Value| field["path"].as_str().unwrap().starts_with("f_");
+    assert_eq!(fields.iter().filter(listed).count(), 5_000);
+    assert_eq!(fs::read(path).unwrap(), retained);
 }
 
 #[test]
@@ -1615,12 +1751,18 @@ fn release_binary(variable: &str, version: &str) -> PathBuf {
 
 fn standalone_command(binary: &Path, path: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Output {
     let profile = path.parent().unwrap_or_else(|| Path::new("."));
-    cli_support::binary_in(binary, profile)
-        .args(["env", "discover", "--mcp", "--state"])
-        .arg(path)
-        .args(args)
-        .output()
-        .unwrap()
+    as_writer_ran(
+        binary,
+        || vec![path.to_path_buf()],
+        || {
+            cli_support::binary_in(binary, profile)
+                .args(["env", "discover", "--mcp", "--state"])
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap()
+        },
+    )
 }
 
 #[test]
@@ -1881,6 +2023,45 @@ fn identical_paused_request_preserves_allowance_across_producers() {
 }
 
 #[test]
+fn a_run_stopped_by_an_earlier_listing_limit_does_not_block_its_request() {
+    // The earlier release listed fields without a limit in the query and accepted 4,000 rows.
+    for (without_limit, rows, repeats) in [
+        (false, 4_001, false),
+        (true, 4_000, false),
+        (true, 4_001, true),
+    ] {
+        let dir = Temp::new();
+        setup(&dir.0);
+        call(
+            old(),
+            &dir.0,
+            json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-and-fields"}),
+        );
+        let volume = prepare(old(), &dir.0, 40);
+        let listing = answer(old(), &dir.0, &volume, json!({"result":[{"total":10}]}));
+        // A row of another shape makes the listing unusable whatever its limit.
+        let mut rows = vec![json!({"field":"user"}); rows];
+        rows[0] = json!({"events":1});
+        let paused = answer(old(), &dir.0, &listing, json!({"result":rows}));
+        assert_eq!(paused["action"]["relay"]["status"], "paused", "{paused}");
+        if without_limit {
+            let path = checkpoint(&dir.0, 0);
+            let mut saved = read(&path);
+            let query = &mut saved["session"]["attempts"][1]["probe"]["query"];
+            *query = json!(query.as_str().unwrap().strip_suffix(" | head(20000)"));
+            save_checkpoint(&path, &mut saved);
+        }
+        let request = json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z","max_queries":40,"max_seconds":120});
+        if repeats {
+            let prepared = call(upgraded(), &dir.0, request);
+            assert_eq!(prepared["action"]["run_index"], 1, "{prepared}");
+        } else {
+            reject(upgraded(), &dir.0, request, "INVENTORY_INPUT");
+        }
+    }
+}
+
+#[test]
 fn brief_selected_producer_refusals_keep_recovery_guidance_and_index() {
     let dir = Temp::new();
     retained_phase(&dir.0, "activated");
@@ -1979,6 +2160,9 @@ fn foreign_owner_must_still_match_locked_inventory() {
     binding.extend_from_slice(b"\0inventory-owner-v1\0");
     binding
         .extend_from_slice(&serde_json::to_vec(&checkpoint["session"]["inventory_owner"]).unwrap());
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
+        binding.extend_from_slice(b"\0bounded-discovery-v7");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");
     }

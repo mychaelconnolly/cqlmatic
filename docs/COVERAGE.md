@@ -114,7 +114,7 @@ Attempts and active time use a separate finite allowance that survives pause/res
 - 1 MiB per CLI request or JSONL line; oversized lines are drained before the next record.
 - 66,000 UTF-16 code units per query, depth 64 and 16,384 AST nodes.
 - English input up to 16 KiB with Boolean nesting up to 32.
-- Environment snapshots up to 64 MiB and 200,000 records.
+- Environment snapshots up to 256 MiB and 200,000 records.
 - HTTP responses up to 8 MiB; results at the 10,000-row cap cannot establish completeness.
 - Search defaults: 180 seconds, 360 polls, 500 ms poll interval and a separate five-second cleanup attempt.
 

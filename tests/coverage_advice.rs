@@ -814,6 +814,7 @@ fn legacy_pending_inventory_vs_complete_listing_with_unrelated_work_or_open_pars
         quick_depth: QuickDepth::SourcesAndFields,
         measured_fields: Default::default(),
         quiet_source_ids: vec![],
+        events_source_ids: vec![],
         pruned_at: None,
         cleanup_pending: false,
     });
