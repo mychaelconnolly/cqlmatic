@@ -425,7 +425,18 @@ fn import_record(dir: &Temp, name: &str, window: (u32, u32), observed: bool) {
 fn span(window: (u32, u32)) -> String {
     format!("{}/{}", day(window.0), day(window.1))
 }
-fn import_pack(dir: &Temp, name: &str, mode: &str, evidence: Value, mut proofs: Vec<Value>) {
+fn import_pack(dir: &Temp, name: &str, mode: &str, evidence: Value, proofs: Vec<Value>) {
+    import_fields(dir, name, mode, evidence, proofs, vec![]);
+}
+/// The same with fields of that source. Each field names its proofs.
+fn import_fields(
+    dir: &Temp,
+    name: &str,
+    mode: &str,
+    evidence: Value,
+    mut proofs: Vec<Value>,
+    fields: Vec<Value>,
+) {
     let retrieved = proofs[0]["retrieved_at"].as_str().unwrap();
     let created = format!("{}T23:59:59Z", &retrieved[..10]);
     for proof in &mut proofs {
@@ -453,7 +464,7 @@ fn import_pack(dir: &Temp, name: &str, mode: &str, evidence: Value, mut proofs: 
             "selectors":{"repo":format!("{name}_repo"),
             "type":format!("{name}_type")},"provenance_ids":proof_ids,"evidence":evidence}),
         ],
-        fields: vec![],
+        fields,
         values: vec![],
         provenance: proofs,
         annotations: vec![],
@@ -1160,6 +1171,72 @@ fn events_count_when_their_window_ends_at_or_after_the_zero() {
     dir.call(json!({"kind":"import-pack","mode":"update",
         "pack_file":earlier.with_file_name("pack.json")}));
     assert_eq!(known_quiet(&dir, "idle")["active"], true);
+}
+
+#[test]
+fn a_later_observation_of_one_field_counts_as_events_of_its_source() {
+    let observed = json!({"observed":true,"rate":0.5});
+    for (label, field, window, coverage, contradicts) in [
+        ("later", "observed", (3, 4), observed.clone(), true),
+        ("same end", "observed", (1, 3), observed.clone(), true),
+        ("earlier", "observed", (1, 2), observed.clone(), false),
+        (
+            "zero count",
+            "observed",
+            (3, 4),
+            json!({"observed":false,"rate":0.0}),
+            false,
+        ),
+        (
+            "declared",
+            "declared",
+            (3, 4),
+            json!({"declared":true}),
+            false,
+        ),
+        ("listed", "documented", (3, 4), json!({}), false),
+    ] {
+        let import = |dir: &Temp| {
+            let proof = |id: &str, window: (u32, u32)| {
+                json!({"id":format!("prov:mcp:{id}"),"source_type":"mcp-observation",
+                    "retrieved_at":day(window.1),"observation_window":span(window)})
+            };
+            let user = json!({"id":format!("env:field:{}:user", id("idle")),"source_id":id("idle"),
+                "path":"user","data_type":"string","is_tag":false,"evidence_kind":field,
+                "coverage":coverage,"observation_window":span(window),
+                "provenance_ids":["prov:mcp:field"]});
+            // The source record itself is older than the zero.
+            let evidence = json!({"observed":true,"observation_window":span((1, 2))});
+            // The latest proof comes first, because it dates the pack.
+            let proofs = vec![proof("field", window), proof("source", (1, 2))];
+            import_fields(dir, "idle", "update", evidence, proofs, vec![user]);
+        };
+        let dir = Temp::new();
+        confirm(&dir, "selected-sources", &["idle"]);
+        dir.call(import_quiet(&zero_in(&dir)));
+        dir.call(mark("idle"));
+        import(&dir);
+        dir.call(reconcile());
+        let status = dir.status(&[]);
+        let known = &source(&status, "idle")["known_quiet"];
+        assert_eq!(known["active"], !contradicts, "{label}: {known}");
+        assert_eq!(status["known_quiet_source_count"], u32::from(!contradicts));
+        if contradicts {
+            assert_eq!(known["events_since"]["end"], day(window.1), "{label}");
+        }
+
+        // The order of arrival makes no difference.
+        let dir = Temp::new();
+        confirm(&dir, "selected-sources", &["idle"]);
+        import(&dir);
+        if contradicts {
+            let message = dir.refused(import_quiet(&zero_in(&dir)));
+            assert!(message.contains(&day(window.1)), "{label}: {message}");
+        } else {
+            dir.call(import_quiet(&zero_in(&dir)));
+            dir.call(mark("idle"));
+        }
+    }
 }
 fn zero_in(dir: &Temp) -> PathBuf {
     quiet_run(dir, "zero", (2, 3), &["idle"])

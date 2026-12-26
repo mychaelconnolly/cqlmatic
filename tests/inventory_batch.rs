@@ -195,6 +195,48 @@ fn fixture(sources: usize, parsers: usize) -> Fixture {
     }
 }
 
+#[test]
+fn a_parser_digest_in_capital_letters_names_the_same_parser() {
+    let mut fixture = fixture(2, 3);
+    for (_, digest) in &mut fixture.parsers {
+        digest.make_ascii_uppercase();
+    }
+    let Fixture {
+        dir,
+        state,
+        sources,
+        parsers,
+        import,
+    } = &fixture;
+    call(&dir.0, state, import.clone());
+    let flagged = &parsers[2];
+    call(&dir.0, state, bind(&sources[0], flagged));
+    let lines = json!({"kind":"inspect-parser-lines","parser_id":flagged.0,
+        "parser_sha256":flagged.1,"source_id":sources[0]});
+    let page = call(&dir.0, state, lines);
+    let line = &page["action"]["items"][0]["line"];
+    let reviewed = call(
+        &dir.0,
+        state,
+        json!({"kind":"review-parser-lines","source_id":sources[0],"parser_id":flagged.0,
+            "parser_sha256":flagged.1,"reviewed_at":AT,"groups":[{"lines":[line],
+            "interpretation":"Splits the raw text","evidence":"Synthetic review"}]}),
+    );
+    assert_eq!(reviewed["action"]["parser_status"], "done", "{reviewed}");
+    call(&dir.0, state, exclude(&parsers[1]));
+    let saved = call(
+        &dir.0,
+        state,
+        batch(vec![bind(&sources[1], &parsers[0]), exclude(&parsers[1])]),
+    );
+    assert_ne!(saved["action"]["commit"], "failed", "{saved}");
+    let saved = read(state);
+    for source in saved["sources"].as_array().unwrap() {
+        let digest = source["binding"]["parser_sha256"].as_str().unwrap();
+        assert_eq!(digest, digest.to_ascii_lowercase(), "{source}");
+    }
+}
+
 /// A Full inventory whose one source has a completed measurement run and pending field work
 /// that only source review and a parser decision can complete.
 fn measured_fixture() -> Fixture {

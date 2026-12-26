@@ -2710,7 +2710,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             let request =
                 request.ok_or_else(|| input_error("Discovery requires --request FILE."))?;
             let r: discovery::DiscoverRequest = json_file(&request)?;
-            discovery::validate_request(&r)?;
+            discovery::validate_new_request(&r)?;
             let r = r.normalize_inputs()?;
             if !execute {
                 output(&discovery::initial_plan(&r)?, true)?;

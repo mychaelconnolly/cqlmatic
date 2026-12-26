@@ -670,8 +670,16 @@
           "format": "uint64",
           "minimum": 0
         },
+        "measured_at": {
+          "description": "When the measurements of `measured_fields` were retrieved. Later measurements of the same\nfields have other times. Earlier releases saved none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
         "measured_fields": {
-          "description": "Exact field names covered by this Full relay, retained across pack replacement and pruning.",
+          "description": "Exact field names this relay measured, retained across pack replacement and pruning.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -3689,6 +3697,14 @@
             "boolean",
             "null"
           ]
+        },
+        "measured_at": {
+          "description": "When the measurements of `fields` were retrieved. Earlier releases saved none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
         },
         "retrieved_at": {
           "type": [

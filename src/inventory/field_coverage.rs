@@ -2,6 +2,7 @@
 //! field discovery helpers, and status rendering formatters.
 use super::*;
 use crate::language::plan;
+use std::borrow::Cow;
 
 pub const FIELD_COVERAGE_OVERLAP_NOTE: &str = "observed and measured_zero are disjoint subsets of measured; declared can overlap measured, observed, and listed_only; field listing completeness is tracked separately from population measurement coverage.";
 
@@ -561,11 +562,79 @@ struct FoldedPackField {
     declared: bool,
     observed: bool,
     measured: bool,
+    measurement: Option<environment::FieldMeasurement>,
     measured_zero: bool,
     listed_only: bool,
     not_reobserved: bool,
     values_saved: bool,
     evidence_dates: Vec<String>,
+}
+
+/// What one finished run measured for one source. The map can hold another measurement of the same
+/// field, which this run says nothing about.
+pub(super) struct RunProof<'a> {
+    /// None for a run whose names are gone: an earlier release pruned it without saving them.
+    fields: Option<&'a BTreeSet<String>>,
+    start: Option<time::OffsetDateTime>,
+    end: time::OffsetDateTime,
+    /// Empty for a run saved by an earlier release: then its window alone decides.
+    answered_at: Cow<'a, BTreeSet<time::OffsetDateTime>>,
+}
+
+impl RunProof<'_> {
+    pub(super) fn covers(&self, field: &FieldStatus) -> bool {
+        field.measurement.is_some_and(|active| {
+            self.start.is_none_or(|start| start <= active.start)
+                && active.end <= self.end
+                && (self.answered_at.is_empty() || self.answered_at.contains(&active.retrieved_at))
+        }) && self
+            .fields
+            .is_none_or(|fields| fields.contains(&field.field))
+    }
+}
+
+pub(super) fn answer_times(saved: &BTreeSet<String>) -> BTreeSet<time::OffsetDateTime> {
+    saved
+        .iter()
+        .filter_map(|text| environment::parse_time(text).ok())
+        .collect()
+}
+
+pub(super) fn run_proofs<'a>(
+    source_id: &str,
+    relays: &[&'a super::DiscoveryRun],
+    receipts: &[(&'a super::NativeRun, &'a super::NativeCoverage)],
+    packs: &'a IndexedPacks,
+) -> Vec<RunProof<'a>> {
+    let time = |text: &str| environment::parse_time(text).ok();
+    let relays = relays.iter().filter_map(|run| {
+        let saved = run.measured_fields.get(source_id);
+        let fields = saved.or_else(|| packs.relay_fields.get(&run.state_path)?.get(source_id));
+        let nameless = run.pruned_at.is_some()
+            && run.lacks_field_names()
+            && !run.quiet_source_ids.iter().any(|id| id == source_id);
+        if fields.is_none() && !nameless {
+            return None;
+        }
+        Some(RunProof {
+            fields,
+            start: time(&run.start),
+            end: time(&run.end)?,
+            answered_at: packs
+                .relay_answers
+                .get(&run.state_path)
+                .map_or_else(Cow::default, Cow::Borrowed),
+        })
+    });
+    let natives = receipts.iter().filter_map(|(_, coverage)| {
+        Some(RunProof {
+            fields: Some(&coverage.fields),
+            start: coverage.start.as_deref().and_then(time),
+            end: time(&coverage.end)?,
+            answered_at: Cow::Owned(answer_times(&coverage.measured_at)),
+        })
+    });
+    relays.chain(natives).collect()
 }
 
 fn is_deployment_source_type(source_type: Option<&str>) -> bool {
@@ -716,6 +785,7 @@ pub(super) fn apply_pack_source_fields(
                         declared,
                         observed,
                         measured,
+                        measurement,
                         measured_zero,
                         listed_only,
                         not_reobserved,
@@ -734,6 +804,7 @@ pub(super) fn apply_pack_source_fields(
                     existing.winner_id = field.id.clone();
                     existing.observed = observed;
                     existing.measured = measured;
+                    existing.measurement = measurement;
                     existing.measured_zero = measured_zero;
                     existing.listed_only = listed_only;
                     existing.not_reobserved = not_reobserved;
@@ -746,6 +817,7 @@ pub(super) fn apply_pack_source_fields(
         if combined.conflicting {
             combined.observed = false;
             combined.measured = false;
+            combined.measurement = None;
             combined.measured_zero = false;
             combined.listed_only = false;
         }
@@ -753,6 +825,7 @@ pub(super) fn apply_pack_source_fields(
         entry.not_reobserved = combined.not_reobserved;
         entry.observed = combined.observed;
         entry.measured = combined.measured;
+        entry.measurement = combined.measurement;
         entry.measured_zero = combined.measured_zero;
         entry.listed_only = combined.listed_only && !combined.measured;
         entry.declared |= combined.declared;
