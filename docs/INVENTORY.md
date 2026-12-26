@@ -498,6 +498,8 @@ Local retry history records fields that failed to gain matching proof for a part
 
 An import reads the current map and the incoming pack, verifies any new native proof, and writes a complete cumulative snapshot when the map changes. Import and status report missing or changed retained snapshots. A snapshot needed to reconstruct an older map or its measurements is read in full.
 
+Import time grows with the map, which is read and written in full, and with the retained snapshots, which are checked for changes. As a guide, importing 80 synthetic sources with 28,665 field names in all, one after another, took under two minutes on one Mac: about one second for import 40 and under five seconds for import 80.
+
 Send `{"schema_version":1,"action":{"kind":"prune","dry_run":true}}` with the inventory command and the state you want to inspect. Preview lists eligible snapshots, reclaimed-space estimates and reasons for keeping other snapshots. Use `keep_last` to preserve the newest eligible units. Active evidence and completed runs still needed to resolve pending work are preserved. Settled failed checkpoints remain available for diagnostics unless you opt in with `include_failed: true`.
 
 Set `dry_run: false` to apply. The action marks up to 64 units at a time and reports `remaining_eligible`. Repeat to drain a larger history. An interrupted cleanup can be retried. Once cleanup finishes, restoring a backup at the old path does not authorize a later prune to remove it. Full output gives the disposition of each selected unit and includes any cleanup warnings. Summary and brief replies report counts and bytes. A busy writer temporarily blocks removal.
