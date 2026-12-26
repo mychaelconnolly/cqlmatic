@@ -144,3 +144,26 @@ fn a_name_in_a_message_can_be_pasted_into_a_query() {
         "{text}"
     );
 }
+
+#[test]
+fn a_field_to_export_is_named_as_an_include_list_takes_it() {
+    let profile = IsolatedProfile::new("invisible-export");
+    let correlate = |include: &str, field: &str| {
+        let query = format!(
+            r#"correlate(first: {{ #type=example-parser }} include: [{include}], second: {{ #type=other-parser | b <=> first.b }} include: [b], within=1h) | groupBy(["first.{field}"], limit=max)"#
+        );
+        run(&profile, &["check", &query]).1
+    };
+    for name in [r"user\u00A0name", "user name"] {
+        let text = correlate("b", name);
+        assert!(
+            text.contains(&format!(r#""first.{name}" is not exported"#)),
+            "{text}"
+        );
+        let include = format!(r#"include: ["{name}"]"#);
+        assert!(text.contains(&include), "{text}");
+        assert!(!text.contains('\u{a0}'), "{text}");
+        let text = correlate(&format!(r#"b, "{name}""#), name);
+        assert!(!text.contains("not exported"), "{text}");
+    }
+}
