@@ -477,7 +477,9 @@ fn writing_a_query_does_not_change_completion() {
     );
 }
 
-/// A failed run followed by a completed run for the same selection leaves the same progress as the completed run alone.
+/// A failed run followed by a completed run for the same selection leaves the same progress as the
+/// completed run alone, when the completed run asks for at least as much. A retry without the
+/// values that the failed run asked for leaves that request open.
 #[test]
 fn a_retried_failure_leaves_only_history() {
     let cache = Runs::default();
@@ -508,7 +510,7 @@ fn a_retried_failure_leaves_only_history() {
                 day: 5,
                 count,
                 quiet,
-                values: retry_values,
+                values: values || retry_values,
                 ..Window::default()
             };
             for map in [&mut retried, &mut alone] {
@@ -528,7 +530,9 @@ fn a_retried_failure_leaves_only_history() {
     );
 }
 
-/// Counting events cannot reopen finished field work or finish open field work.
+/// Counting events cannot finish open field work, and it cannot reopen the finished field work of
+/// a source that still has events. A zero asks for a confirmation first: the source is open until
+/// it is confirmed as quiet, or until its fields are measured after the zero.
 #[test]
 fn counting_events_preserves_field_progress() {
     let cache = Runs::default();
@@ -571,12 +575,19 @@ fn counting_events_preserves_field_progress() {
         if !before {
             count_events(&mut experiment);
         }
-        let expected = control.done();
+        let mut expected = control.done();
         prop_assert_eq!(
             expected.iter().filter(|&&done| done).count(),
             measured,
             "control field work incomplete"
         );
+        if quiet && !before {
+            let status = control.status();
+            let mut selected = status.sources.iter().filter(|s| s.expected);
+            let name = kind(count - 1);
+            let zero = selected.position(|s| s.selectors.type_.as_ref() == Some(&name));
+            expected[zero.unwrap()] = false;
+        }
         prop_assert_eq!(
             experiment.done(),
             expected,
