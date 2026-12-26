@@ -508,20 +508,23 @@ fn json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Diagnosti
 pub(crate) fn escapes_json(output: &impl IsTerminal) -> bool {
     cfg!(windows) && !output.is_terminal()
 }
-/// Passes JSON text on, with `\u` escapes for the characters outside ASCII when `escape` is set.
+/// Passes JSON text on, with `\u` escapes for the characters that nobody can see and, when `escape`
+/// is set, for all characters outside ASCII.
 pub(crate) struct JsonText<W> {
     pub out: W,
     pub escape: bool,
 }
 impl<W: Write> Write for JsonText<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.escape {
+        if bytes.iter().all(|b| b.is_ascii() && *b != 0x7f) {
+            self.out.write_all(bytes)?;
+        } else {
             // serde_json hands over whole characters.
             let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-            self.out
-                .write_all(capture_cli::ascii_text(text).as_bytes())?;
-        } else {
-            self.out.write_all(bytes)?;
+            let hidden = |c| cqlmatic::language::ast::unreadable_character(c).is_some();
+            let text =
+                capture_cli::escaped_text(text, |c| self.escape && !c.is_ascii() || hidden(c));
+            self.out.write_all(text.as_bytes())?;
         }
         Ok(bytes.len())
     }
@@ -677,7 +680,7 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
                 writeln!(
                     io::stderr().lock(),
                     "{label}: {}{}",
-                    human(f),
+                    cqlmatic::language::ast::visible(f),
                     a.grounding
                         .basis
                         .get(f)
@@ -688,7 +691,8 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
             }
         }
         for f in &a.grounding.conflicting {
-            writeln!(io::stderr().lock(), "conflicting context: {}", human(f))
+            let f = cqlmatic::language::ast::visible(f);
+            writeln!(io::stderr().lock(), "conflicting context: {f}")
                 .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
     }

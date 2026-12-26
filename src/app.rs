@@ -5637,7 +5637,7 @@ fn ground(
                     if environment::plain_event_name(name) {
                         name.clone()
                     } else {
-                        format!("{name:?}")
+                        quote(name)
                     }
                 }),
                 5,
@@ -5955,7 +5955,10 @@ fn ground(
             Some(basis) => {
                 let others = fields
                     .iter()
-                    .map(|field| format!("`{}`", other_form_name(field).1))
+                    .map(|field| {
+                        let name = other_form_name(field).1;
+                        format!("`{}`", crate::language::ast::field(&name))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(

@@ -457,9 +457,14 @@ fn ascii_json(value: Value) -> String {
 }
 
 pub(crate) fn ascii_text(json: &str) -> String {
+    escaped_text(json, |c| !c.is_ascii())
+}
+
+/// JSON text with a `\u` escape for each character that `escape` selects.
+pub(crate) fn escaped_text(json: &str, escape: impl Fn(char) -> bool) -> String {
     let mut text = String::new();
     for c in json.chars() {
-        if c.is_ascii() {
+        if !escape(c) {
             text.push(c);
         } else {
             for unit in c.encode_utf16(&mut [0; 2]) {
