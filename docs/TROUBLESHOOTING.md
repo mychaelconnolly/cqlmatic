@@ -43,7 +43,6 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `CQL_REGEX_PATH_ESCAPE` | A single backslash in a Windows-path regex (such as `/[A-Z]:\Windows\System32/`) is read as a regex escape. Write `\\` in a regex literal (or `\\\\` inside a quoted regex string). |
 | `CQL_FILTER_PAREN_SPLIT` | An unquoted `(` ends a filter comparison value and parses the rest as a separate filter or free text. Quote the value in double quotes. |
 | `CQL_SQL_STATEMENT` | CQL searches the SQL keywords as text. Choose the source in the search target or with a CQL source filter. Write field comparisons directly and use `select()` to project fields. |
-| `CQL_REGEX_TAIL` | An unescaped slash ends a regex and leaves a separate text filter. Write `\/` for a slash inside the pattern. |
 | `CQL_FILTER_GLUED_TEXT` | A comparison value ends before an attached word. Put the word inside the literal to include it in the value, or add a space to keep it as a separate filter. |
 | `CQL_FIELD_EXISTS_TEXT` | `#repo=alpha_repo UserName exists` searches for two text terms within the selected repository. Write `#repo=alpha_repo UserName=*` to require the field. Quote either term to keep the text search. |
 | `CQL_FIELD_NAME_COLON` | Double-quote a field name containing a colon. Write `"field:name"=*`, `"field:name" := 1`, or `groupBy("field:name")`. |

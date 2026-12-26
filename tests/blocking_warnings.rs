@@ -153,11 +153,6 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"UserName="admin" i"#,
     ),
     (
-        "CQL_REGEX_TAIL",
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#,
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded\/[a-z]+/i"#,
-    ),
-    (
         "CQL_BARE_FUNCTION_NAME",
         "kind=a | count",
         "kind=a | count()",

@@ -83,19 +83,11 @@ fn sql_statement_warning() {
 #[test]
 fn attached_filter_text_warnings() {
     let glued = &["CQL_FILTER_GLUED_TEXT"];
-    let tail = &["CQL_REGEX_TAIL"];
     assert_check_warnings(
         "attached-filter-text",
         &[
             (r#"UserName="admin"i"#, glued),
-            (r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#, tail),
             ("file=/alpha/i9", glued),
-            (r#"x=/a/[b\/c]\/i"#, &[]),
-            (r#"x=/a/[b\\/c]\\\\/i"#, tail),
-            (r#"x=/a/[b\]/i"#, &[]),
-            ("x=/a/[b]/z", &[]),
-            ("x=/a/[b]/z/i", &[]),
-            ("x=/a/[b]/i (id=*)", &[]),
             (r#"UserName="admin" i"#, &[]),
             (r#"x="a"AND id=*"#, &[]),
             (r#"x="a"AND-ready"#, &[]),
@@ -112,7 +104,7 @@ fn attached_filter_text_warnings() {
             ),
         ],
     );
-    for query in ["x=/a/z", "x=/a/z9", "x=/a/z[b]/i"] {
+    for query in ["x=/a/z", "x=/a/z9"] {
         let result = check(query);
         assert!(
             result
@@ -125,7 +117,7 @@ fn attached_filter_text_warnings() {
             !result
                 .diagnostics
                 .iter()
-                .any(|d| matches!(d.code.as_str(), "CQL_FILTER_GLUED_TEXT" | "CQL_REGEX_TAIL")),
+                .any(|d| d.code == "CQL_FILTER_GLUED_TEXT"),
             "{query}: {result:?}"
         );
     }

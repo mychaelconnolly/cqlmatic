@@ -699,7 +699,7 @@ impl Parser<'_> {
                 loop {
                     self.space();
                     let unquoted = self.rest().starts_with('*');
-                    let mut pat = self.pattern()?;
+                    let mut pat = self.pattern(true)?;
                     if unquoted && pat == Pattern::Text("*".into()) {
                         pat = Pattern::Any;
                     }
@@ -984,7 +984,7 @@ impl Parser<'_> {
                         p.check_field_name(start, &name)?;
                         p.space();
                         let value_start = p.pos;
-                        let value = p.comparison_pattern(&name)?;
+                        let value = p.comparison_pattern(&name, true)?;
                         let bare = match &value {
                             Pattern::Text(word)
                                 if matches!(op, "=" | "!=")
@@ -1014,7 +1014,7 @@ impl Parser<'_> {
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
-                    let value = p.comparison_pattern(&name)?;
+                    let value = p.comparison_pattern(&name, false)?;
                     p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
                         field: name.clone(),
@@ -1031,7 +1031,7 @@ impl Parser<'_> {
                 return Ok(Filter::Bool(false));
             }
             let quoted = p.rest().starts_with('"');
-            let pattern = p.pattern()?;
+            let pattern = p.pattern(true)?;
             if !quoted && let Pattern::Text(word) = &pattern
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())
             {
@@ -1052,17 +1052,17 @@ impl Parser<'_> {
             }))
         })
     }
-    fn comparison_pattern(&mut self, field: &str) -> Result<Pattern> {
+    fn comparison_pattern(&mut self, field: &str, allow_regex: bool) -> Result<Pattern> {
         self.space();
         let quoted = self.rest().starts_with('"');
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
-        let pattern = self.pattern()?;
+        let pattern = self.pattern(allow_regex)?;
         if quoted
             || (regex
                 && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
         {
-            self.advise_literal_tail(regex);
+            self.advise_literal_tail(regex)?;
         }
         if !quoted && !regex && matches!(&pattern, Pattern::Text(_)) && self.rest().starts_with('(')
         {
@@ -1081,22 +1081,22 @@ impl Parser<'_> {
         }
         Ok(pattern)
     }
-    fn advise_literal_tail(&mut self, regex: bool) {
-        let (token, code, message) = if regex && self.rest().starts_with('[') {
+    fn advise_literal_tail(&mut self, regex: bool) -> Result<()> {
+        if regex && self.rest().starts_with('[') {
             let token = self
                 .rest()
                 .split(bare_pattern_delimiter)
                 .next()
                 .unwrap_or_default();
-            if !regex_class_tail(token) {
-                return;
+            if regex_class_tail(token) {
+                return self.fail(
+                    r"An unescaped slash ended the regex before this bracket. Escape a slash inside the pattern as \/.",
+                    false,
+                );
             }
-            (
-                token,
-                "CQL_REGEX_TAIL",
-                r"An unescaped slash ended this regex. The following text is a separate filter. Escape a slash inside the pattern as `\/`.",
-            )
-        } else {
+            return Ok(());
+        }
+        let token = {
             let token = self
                 .rest()
                 .split(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c))
@@ -1112,13 +1112,9 @@ impl Parser<'_> {
                     .iter()
                     .any(|keyword| head.eq_ignore_ascii_case(keyword))
             {
-                return;
+                return Ok(());
             }
-            (
-                token,
-                "CQL_FILTER_GLUED_TEXT",
-                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
-            )
+            token
         };
         let end = self.pos;
         self.pos += token.len();
@@ -1128,16 +1124,27 @@ impl Parser<'_> {
             || self.keyword("like");
         self.rewind(end);
         if !operator_or_call {
-            self.advise(code, message, false);
+            self.advise(
+                "CQL_FILTER_GLUED_TEXT",
+                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
+                false,
+            );
         }
+        Ok(())
     }
-    fn pattern(&mut self) -> Result<Pattern> {
+    fn pattern(&mut self, allow_regex: bool) -> Result<Pattern> {
         self.space();
         self.saved_call()?;
         if self.rest().starts_with('"') {
             return Ok(Pattern::Text(self.string()?));
         }
         if self.rest().starts_with('/') {
+            if !allow_regex {
+                return self.fail(
+                    "Use field=/pattern/ to match a regex. For a text pattern with like, use double quotes.",
+                    false,
+                );
+            }
             self.pos += 1;
             let start = self.pos;
             let mut escaped = false;
@@ -1182,7 +1189,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     self.identifier()?;
                     self.expect("=")?;
-                    let value = self.nested(|p| p.pattern())?;
+                    let value = self.nested(|p| p.pattern(allow_regex))?;
                     self.expect("}")?;
                     match value {
                         Pattern::Text(default) => text.push_str(&default),
@@ -1208,6 +1215,12 @@ impl Parser<'_> {
             }
             if bare_pattern_delimiter(c) {
                 break;
+            }
+            if matches!(c, '[' | ']') {
+                return self.fail(
+                    "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.",
+                    false,
+                );
             }
             if "'`".contains(c) || (text.is_empty() && "‘’“”".contains(c)) {
                 return self.fail(

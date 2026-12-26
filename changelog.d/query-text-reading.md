@@ -1,1 +1,2 @@
 - `check` names and locates invisible characters in unquoted query text, such as no-break spaces pasted between stages. Earlier versions could accept the query or report an unrelated syntax error.
+- `check` rejects loose brackets in text filters and regex literals after `like`. Quote bracket text and use `field=/pattern/` for a regex comparison.

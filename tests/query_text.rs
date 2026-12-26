@@ -133,3 +133,24 @@ fn like_requires_a_text_pattern() {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
     }
 }
+
+#[test]
+fn bracket_after_a_regex_is_a_syntax_error() {
+    for query in [
+        r#"CommandLine=/^[a-z]+-encoded/[^]+/i"#,
+        r#"x=/a/[b\/c]\/i"#,
+        r#"x=/a/[b\\/c]\\\\/i"#,
+        r#"x=/a/[b\]/i"#,
+        "x=/a/[b]/z",
+        "x=/a/[b]/z/i",
+        "x=/a/[b]/i (id=*)",
+        "x=/a/z[b]/i",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+    }
+    let query = "x=/a/[b]/i\n// cqlmatic accept CQL_REGEX_TAIL: intended as written";
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert!(result.diagnostics[0].message.contains(r"\/"));
+}
