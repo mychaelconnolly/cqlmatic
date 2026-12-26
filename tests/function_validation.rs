@@ -1940,6 +1940,8 @@ fn array_arguments_require_empty_index_suffixes() {
         r#"array:sort("tags[]", asArray="out")"#,
         r#"array:dedup("tags[]", asArray="out[0]")"#,
         r#"array:rename("tags[]", asArray="out")"#,
+        r#"matchAsArray(file="users.csv", field=user, nrows=2, asArray="found")"#,
+        r#"bitfield:extractFlagsAsArray(field=flags, flagNames=[[0, first]], asArray="names[0]")"#,
     ] {
         invalid(query, "CQL_ARGUMENT_TYPE");
     }
@@ -1950,6 +1952,8 @@ fn array_arguments_require_empty_index_suffixes() {
         r#"array:sort("tags[]", asArray="out[]")"#,
         r#"array:dedup("tags[]", asArray="out[]")"#,
         r#"array:rename("tags[]", asArray="out[]")"#,
+        r#"matchAsArray(file="users.csv", field=user, nrows=2, asArray="found[]")"#,
+        r#"bitfield:extractFlagsAsArray(field=flags, flagNames=[[0, first]], asArray="names[]")"#,
         r#"concatArray("tags")"#,
         r#"split("tags")"#,
     ] {
