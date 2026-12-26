@@ -50,7 +50,8 @@ struct Scenario {
 }
 impl Scenario {
     fn rows(&self, r: &DiscoverRequest, p: &Probe) -> Vec<Value> {
-        let total = if self.zero_volume { 0 } else { 3 };
+        // Too many events for one listing of the whole window.
+        let total = if self.zero_volume { 0 } else { 60_000 };
         match p.kind.as_str() {
             "volume-dataset" if self.zero_volume => vec![json!({"total":0})],
             "volume-dataset" => {
@@ -66,11 +67,12 @@ impl Scenario {
                 .map(|f| json!({"field":f}))
                 .to_vec(),
             "tag-batch" => {
-                let mut row = json!({"total":if p.start == r.start {total} else {20}});
+                let counted = if p.start == r.start { total } else { 20 };
+                let mut row = json!({"total":counted});
                 for (i, f) in p.fields.iter().enumerate() {
                     row[format!("c{i}")] =
                         json!(if matches!(f.as_str(), "#type" | "#event.dataset") {
-                            total
+                            counted
                         } else {
                             0
                         });
@@ -90,7 +92,7 @@ impl Scenario {
                 let mut row = json!({"total":if full {total}else{20}});
                 for (i, f) in p.fields.iter().enumerate() {
                     row[format!("c{i}")] = json!(if f == "field.real" {
-                        if full { 1 } else { 10 }
+                        if full { 20_000 } else { 10 }
                     } else {
                         0
                     });
@@ -227,6 +229,9 @@ impl Saved {
             v["session"]["predecessor_sha256"]
         ]))
         .unwrap();
+        if v["discovery_algorithm"] == "bounded-discovery-v8" {
+            binding.extend_from_slice(b"\0bounded-discovery-v8");
+        }
         if v["discovery_algorithm"] == "bounded-discovery-v6" {
             binding.extend_from_slice(b"\0bounded-discovery-v6");
         }
@@ -572,7 +577,7 @@ fn old_session_policy_fails_an_empty_listing_without_a_fallback_search() {
         assert_eq!(initial.probes.len(), 1);
         let volume = wire(&initial.probes[0]);
         assert_eq!(volume.kind, "volume-dataset");
-        let output = saved.answer(&volume, vec![json!({"total":3})]);
+        let output = saved.answer(&volume, vec![json!({"total":60_000})]);
         let recent = wire(
             output
                 .probes
@@ -748,9 +753,9 @@ fn a_shorter_sample_listing_still_takes_rare_kind_listings() {
     for (listing, kind) in listings.iter().zip(["alpha", "beta"]) {
         assert_eq!(listing.field.as_deref(), Some("event.kind"));
         assert!(
-            listing
-                .query
-                .ends_with(&format!("event.kind = \"{kind}\" | fieldset()")),
+            listing.query.ends_with(&format!(
+                "event.kind = \"{kind}\" | fieldset() | head(20000)"
+            )),
             "{}",
             listing.query
         );

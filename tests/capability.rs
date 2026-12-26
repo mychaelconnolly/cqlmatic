@@ -618,6 +618,26 @@ fn dispatch_and_settlement_cannot_cross_authorization_contexts_or_attempts() {
 }
 
 #[test]
+fn a_result_digest_in_capital_letters_completes_the_check() {
+    let mut run = run(CaseId::MathSqrt, 1, 10);
+    let id = dispatch(&mut run, CaseId::MathSqrt, START);
+    let raw = result(CaseId::MathSqrt);
+    let report = settlement(&run, RefreshTermination::Completed, Some(&raw), ONE);
+    let mut report: Value = serde_json::from_slice(&report).unwrap();
+    let digest = report["result_sha256"].as_str().unwrap();
+    report["result_sha256"] = json!(digest.to_ascii_uppercase());
+    let report = serde_json::to_vec(&report).unwrap();
+    let mut refused = run.clone();
+    let other = result(CaseId::ArrayUnion);
+    let submit = |run: &mut CapabilityRun, raw: &[u8]| {
+        run.submit(&id, "synthetic-auth", Some(raw), &report, ONE, ONE)
+    };
+    assert!(submit(&mut refused, &other).is_err());
+    submit(&mut run, &raw).unwrap();
+    run.validate(0).unwrap();
+}
+
+#[test]
 fn reread_revalidates_rehashed_raw_output_and_case_binding() {
     let mut run = run(CaseId::ArrayUnion, 1, 10);
     dispatch(&mut run, CaseId::ArrayUnion, START);
@@ -852,7 +872,7 @@ fn check_and_generate_change_only_a_matching_prerequisite_to_a_dated_notice() {
     for query in [
         "array:union(items,as=out)|array:union(out)",
         "array:union(out)|array:union(items,as=out)",
-        "defineTable(name=local,query={array:union(items,as=out)},include=[out])|remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)",
+        "defineTable(name=local,query={array:union(items,as=out)},include=[out])|remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile([local,t])",
         "remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)|array:union(items,as=out)",
         "array:union(items,as=out)|join(query={array:union(items,as=out)},field=host,view=other)",
     ] {
@@ -1109,7 +1129,7 @@ fn prerequisite_advice_offers_automated_checks_only_for_covered_call_forms() {
         ("array:union(items,as=out)", true),
         ("array:union(items)", false),
         (
-            "remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)",
+            r#"remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=["out[0]"])|readFile(t)"#,
             false,
         ),
         ("beta:repeating()", false),
@@ -1246,9 +1266,15 @@ fn optional_cli_phase_preserves_the_active_field_pack_and_blocks_other_dispatch(
     let active = original.active_pack.as_ref().unwrap();
     let pack_bytes = std::fs::read(&active.path).unwrap();
     let digest = original.evidence_digest().unwrap();
-    let prepared = inventory_call(directory, preparation);
+    // The brief reply names the run that the next step, dispatch-capability, asks for.
+    let prepared = inventory_command(directory, preparation)
+        .arg("--brief")
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{prepared:?}");
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
     assert_eq!(prepared["action"]["executes_searches"], false);
-    let run_id = prepared["action"]["capability"]["run_id"].as_str().unwrap();
+    let run_id = prepared["action"]["run_id"].as_str().unwrap();
     let dispatched = inventory_call(
         directory,
         json!({"kind":"dispatch-capability","run_id":run_id,"case_id":"array-union",

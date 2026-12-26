@@ -28,15 +28,17 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     $code = $LASTEXITCODE
     $text = ($lines | Out-String)
     foreach ($prefix in $privatePrefixes) {
-        foreach ($variant in @($prefix, $prefix.Replace('\', '/'))) {
-            $text = [regex]::Replace($text, [regex]::Escape($variant), '/build', 'IgnoreCase')
-        }
+        # A failed test can print a path with escaped separators, such as C:\\Users.
+        $parts = $prefix -split '[\\/]+' | ForEach-Object { [regex]::Escape($_) }
+        $text = [regex]::Replace($text, ($parts -join '[\\/]+'), '/build', 'IgnoreCase')
     }
     $scanText = $text
     foreach ($prefix in @('git+https://', 'https://', 'http://', 'ftp://', 'file://')) {
         $scanText = $scanText.Replace($prefix, ' ')
     }
     if ($scanText -match '(?i)[a-z]:[\\/][^\s"<>|]{3,}|/(Users|home|private|Volumes)/') {
+        # The names of failed tests hold no path. Without them nobody can tell what to look at.
+        Write-Output ($text -split '\r?\n' -match '^test \S+ \.\.\. FAILED$')
         throw 'Private path remains in command output; output withheld.'
     }
     [IO.File]::AppendAllText($buildLog, $text)

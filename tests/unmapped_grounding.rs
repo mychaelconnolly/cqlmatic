@@ -122,6 +122,61 @@ fn warnings<'a>(result: &'a Analysis, code: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[test]
+fn a_grounding_warning_at_one_stage_has_a_position() {
+    let pack = pack();
+    for (query, code, line, text) in [
+        (
+            "#repo=alpha_repo\n| dest.made_up=x",
+            "CQL_UNMAPPED_FIELD",
+            2,
+            "dest.made_up=x",
+        ),
+        (
+            "// source selection\n#repo=unknown_repo\n| count()",
+            "CQL_UNMAPPED_SOURCE",
+            2,
+            "#repo=unknown_repo",
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let diagnostic = result.diagnostics.iter().find(|d| d.code == code).unwrap();
+        let span = diagnostic
+            .span
+            .as_ref()
+            .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+        assert_eq!((span.line, &query[span.start..span.end]), (line, text));
+    }
+}
+
+#[test]
+fn a_grounding_warning_across_stages_has_no_single_position() {
+    let result = check(
+        "#repo=alpha_repo | made.up=a | made.up=b",
+        Some(&pack()),
+        false,
+    );
+    let warnings: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_UNMAPPED_FIELD")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{result:?}");
+    assert!(warnings[0].span.is_none(), "{warnings:?}");
+}
+
+#[test]
+fn match_guard_reads_require_field_grounding() {
+    let query = "#repo=alpha_repo | made.up match { in(values=[a]) => y:=1; * => y:=2 }";
+    let mapped = pack();
+    let ordinary = check(query, Some(&mapped), false);
+    assert_eq!(ordinary.outcome, Outcome::NeedsFix, "{ordinary:?}");
+    assert!(one_warning(&ordinary, "CQL_UNMAPPED_FIELD").contains("made.up"));
+    let strict = check(query, Some(&mapped), true);
+    assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+    assert_eq!(strict.grounding.missing, ["alpha_repo:*:made.up"]);
+}
+
 fn assert_no_warning(query: &str, pack: &Pack) {
     let result = check(query, Some(pack), false);
     assert_eq!(
@@ -408,6 +463,53 @@ fn no_warning(result: &Analysis, code: &str) {
 }
 
 #[test]
+fn a_drop_pattern_and_the_name_it_matches_use_the_map_alike() {
+    let mapped = pack();
+    let named = "drop(src.ip)";
+    for query in [
+        "#repo=alpha_repo | drop(src.ip) | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | user.name=* | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | src.ip := 1 | src.ip=1",
+        "#repo=alpha_repo | src.ip := 1 | drop(src.ip) | src.ip=1",
+        "#repo=alpha_repo | groupBy([src.ip, user.name]) | drop(src.ip) | sort(src.ip)",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip); * } | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | user.name=*",
+        "#repo=alpha_repo | drop(src.ip) | not_mapped=*",
+    ] {
+        for require_observed in [false, true] {
+            let by_name = check(query, Some(&mapped), require_observed);
+            let pattern = query.replace(named, r#"drop(["src.*"], mode=glob)"#);
+            let by_pattern = check(&pattern, Some(&mapped), require_observed);
+            assert_eq!(by_pattern.outcome, by_name.outcome, "{pattern}");
+            let codes = |result: &Analysis| {
+                result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| !d.message.contains("documented from version"))
+                    .map(|d| (d.code.clone(), d.message.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(codes(&by_pattern), codes(&by_name), "{pattern}");
+            assert_eq!(by_pattern.grounding.basis, by_name.grounding.basis);
+        }
+    }
+    // The pattern itself is not looked up as a field.
+    let result = check(
+        r#"#repo=alpha_repo | drop(["src.*"], mode=glob) | user.name=*"#,
+        Some(&mapped),
+        false,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("src.*"))
+    );
+}
+
+#[test]
 fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
     let mapped = pack();
     for query in [
@@ -419,6 +521,16 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
             assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
             let message = one_warning(&result, "CQL_DROPPED_FIELD");
             assert!(message.starts_with("'src.ip' "), "{message}");
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "CQL_DROPPED_FIELD")
+                .unwrap();
+            let span = diagnostic
+                .span
+                .as_ref()
+                .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+            assert_eq!(&query[span.start..span.end], "src.ip=*");
             assert_eq!(result.exit_code(true), 1, "{query}");
         }
     }
@@ -426,13 +538,25 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         "#repo=alpha_repo | rename(field=src.ip, as=source_ip) | source_ip=*",
         &mapped,
     );
-    // Filters and other removals between the removal and the read create no field.
+    // Filters, other removals and steps that write other named fields do not bring the field back.
     for query in [
         "#repo=alpha_repo | drop(src.ip) | user.name=* | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | drop(user.name) | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | x := src.ip",
         r#"#repo=alpha_repo | drop(src.ip) | "login" | src.ip=*"#,
         "#repo=alpha_repo | drop(src.ip) | /login/ | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | text:contains(string=user.name, substring="a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | test(user.name != "a") | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | !test(user.name == "a") | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | rename(field=user.name, as=person) | src.ip=*",
+        "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | x := old_ip | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | sort(user.name, limit=5) | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=y) | src.ip=*"#,
+        r#"#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name, prefix="dst.") | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | user.name=/(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | /(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip); * | select([user.name]) } | x := 1 | src.ip=*",
         // A removal after a parser counts even when an earlier step removed the same name.
         "#repo=alpha_repo | rename(field=src.ip, as=old_ip) | parseJson(field=user.name) | drop(src.ip) | src.ip=*",
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | rename(field=src.ip, as=new_ip) | src.ip=*",
@@ -440,14 +564,18 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         let message = one_warning(&check(query, Some(&mapped), false), "CQL_DROPPED_FIELD");
         assert!(message.starts_with("'src.ip' "), "{query}: {message}");
     }
-    // A parser, an assignment or a function that writes fields in between may recreate it.
+    // A parser in between may write the field again, also in one branch, and so does a step that names it.
     for query in [
         r#"#repo=alpha_repo | payload := "{\"ip\":\"192.0.2.1\"}" | drop(src.ip) | parseJson(field=payload,prefix="src.") | src.ip=*"#,
         "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | src.ip=*",
-        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
-        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=y) | src.ip=*"#,
-        "#repo=alpha_repo | drop(src.ip) | user.name=/(?<k>x)/ | src.ip=*",
-        "#repo=alpha_repo | drop(src.ip) | /(?<k>x)/ | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | kvParse(user.name) | y := 1 | src.ip=*",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip) | kvParse(user.name); * | drop(src.ip) } | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | src.ip := user.name | src.ip=*",
+        r#"#repo=alpha_repo | drop(src.ip) | format("%s", field=user.name, as=src.ip) | src.ip=*"#,
+        "#repo=alpha_repo | drop(src.ip) | rename(field=user.name, as=src.ip) | src.ip=*",
+        // So may a function whose result has columns that nobody can know from the query.
+        "#repo=alpha_repo | drop(src.ip) | transpose() | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | worldMap(ip=user.name) | src.ip=*",
     ] {
         let result = check(query, Some(&mapped), false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}");
@@ -465,19 +593,79 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
         true,
     );
     let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert_eq!(codes, ["CQL_CONTEXT_REQUIRED"]);
+    assert_eq!(codes, ["CQL_IMPLICIT_TAIL", "CQL_CONTEXT_REQUIRED"]);
 }
 
 #[test]
-fn in_selectors_are_not_compared() {
+fn a_field_that_one_branch_still_has_is_not_called_removed() {
+    let array = r#"#repo=alpha_repo | splitString(user.name, by="-", as=x)"#;
+    for steps in [
+        r#"select([a, user.name]) | splitString(user.name, by="-", as=x) | case { a=v0; * | drop([x[1]]) } | x[1]=x"#,
+        r#"table([user.name, x[0]], limit=max) | splitString(user.name, by="-", as=x) | case { user.name=v0 | select([x[0], "a*"]); * } | x[2]=x"#,
+        "drop(src.ip) | case { user.name=a | src.ip := user.name; * } | src.ip=*",
+        "case { user.name=a | drop(src.ip); * } | src.ip=*",
+        "rename(field=src.ip, as=a) | case { user.name=v0 | rename(field=a, as=ab); * } | a=x",
+        r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | x[0]=x"#,
+        r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | array:contains("x[]", value=x)"#,
+        r#"table([user.name], limit=max) | kvParse(user.name) | select(["a*"]) | ab=x"#,
+    ] {
+        let result = check(&format!("#repo=alpha_repo | {steps}"), None, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{steps}: {result:?}");
+        no_warning(&result, "CQL_DROPPED_FIELD");
+    }
+    for (steps, field) in [
+        (
+            "case { a=v0 | drop([x[1]]); * | drop([x[1]]) } | x[1]=x",
+            "x[1]",
+        ),
+        (
+            r#"case { a=v0 | array:drop("x[]"); * | array:drop("x[]") } | x[2]=x"#,
+            "x[2]",
+        ),
+        (
+            r#"case { a=v0 | array:drop("x[]"); * | select([a]) } | y := 1 | x[2]=x"#,
+            "x[2]",
+        ),
+        (
+            "rename(field=src.ip, as=a) | case { a=v0 | rename(field=a, as=ab) } | a=x",
+            "a",
+        ),
+    ] {
+        let result = check(&format!("{array} | {steps}"), None, false);
+        let message = one_warning(&result, "CQL_DROPPED_FIELD");
+        assert!(
+            message.starts_with(&format!("'{field}' ")),
+            "{steps}: {message}"
+        );
+    }
+    // What a projection with a pattern leaves out is gone, also after a parser that may have written it.
+    for (query, field) in [
+        (
+            r#"table([user.name], limit=max) | kvParse(user.name) | case { a=v0 | select(["a*"]); * | drop([c]) } | c=x"#,
+            "c",
+        ),
+        (
+            "correlate(first: { kind=a | drop(user) } include: *, second: { kind=b | host <=> first.host }, within=5m) | first.user=x",
+            "first.user",
+        ),
+    ] {
+        let message = one_warning(&check(query, None, false), "CQL_DROPPED_FIELD");
+        assert!(
+            message.starts_with(&format!("'{field}' ")),
+            "{query}: {message}"
+        );
+    }
+}
+
+#[test]
+fn membership_filters_skip_field_comparison() {
     for query in [
         r##"in(field="#repo", values=["alpha_repo"]) | host.name=*"##,
-        r##"in(field="#repo", values=["synthetic-view"]) | count()"##,
-        r#"#repo=~in(values=["synthetic-view"]) | count()"#,
-        r##"in(field="#repo", values=["gamma_repo"]) | made.up=*"##,
+        r#"#repo=~in(values=["alpha_repo"]) | count()"#,
+        r##"in(field="#repo", values=["alpha_repo"]) | made.up=*"##,
         r##"made.up=* | in(field="#type", values=["alpha-json"])"##,
         r##"in(field="#repo", values=["gamma_repo"], ignoreCase=true) | count()"##,
-        r##"in(field="#repo", values=["gamma_repo", "delta_repo"]) | count()"##,
+        r##"in(field="#repo", values=["alpha_repo", "beta_repo"]) | made.up=*"##,
         r##"#repo=alpha_repo | in(field="#type", values=["alpha-json", "gamma-json"]) | made.up=*"##,
     ] {
         assert_no_warning(query, &pack());
@@ -499,7 +687,7 @@ fn membership_selectors_only_skip_fields_in_their_own_query() {
             "inner.missing",
         ),
         (
-            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=*"##,
+            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=* | match(file=local_table, field=src.ip, strict=true)"##,
             "outer.missing",
             "inner.missing",
         ),
@@ -525,18 +713,25 @@ fn membership_selectors_only_skip_fields_in_their_own_query() {
 }
 
 #[test]
-fn strict_mode_ignores_in_selectors_as_before() {
-    for query in [
-        r##"src.ip=* | in(field="#repo",values=["beta_repo"]) | count()"##,
-        r##"in(field="#repo",values=["beta_repo"]) | src.ip=* | count()"##,
-    ] {
-        let result = check(query, Some(&pack()), true);
-        assert_eq!(result.outcome, Outcome::Ready, "{query}");
-        assert!(result.diagnostics.is_empty(), "{query}");
-        assert_eq!(
-            result.grounding.basis["*:*:src.ip"],
-            "observed in a bounded sample"
-        );
+fn strict_mode_applies_in_selectors_through_the_filter_block() {
+    for repo in ["alpha_repo", "beta_repo"] {
+        let membership = format!(r##"in(field="#repo",values=["{repo}"])"##);
+        for query in [
+            format!("src.ip=* | {membership} | count()"),
+            format!("{membership} | src.ip=* | count()"),
+        ] {
+            let result = check(&query, Some(&pack()), true);
+            if repo == "alpha_repo" {
+                assert_eq!(result.outcome, Outcome::Ready, "{query}");
+                assert_eq!(
+                    result.grounding.basis["*:*:src.ip"],
+                    "observed in a bounded sample"
+                );
+            } else {
+                assert_eq!(result.outcome, Outcome::NeedsContext, "{query}");
+                assert_eq!(result.grounding.missing, ["*:*:src.ip"]);
+            }
+        }
     }
     let result = check(
         r##"in(field="#repo", values=["alpha_repo"]) | host.name=*"##,
@@ -581,20 +776,34 @@ fn a_literal_selector_is_checked_when_the_other_selector_is_not_literal() {
 
 #[test]
 fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
-    for (query, field) in [
-        ("#repo=alpha_repo | Vendor=* | count()", "Vendor"),
-        ("#repo=alpha_repo | #src.ip=* | count()", "#src.ip"),
+    for (query, field, other_form) in [
+        (
+            "#repo=alpha_repo | Vendor=* | count()",
+            "Vendor",
+            Some("#Vendor"),
+        ),
+        (
+            "#repo=alpha_repo | #src.ip=* | count()",
+            "#src.ip",
+            Some("src.ip"),
+        ),
         (
             "#repo=alpha_repo | src.ip.octet=* | count()",
             "src.ip.octet",
+            None,
         ),
         // The map lists event.category[0]; this reads element 0 of an `event` array.
         (
             "#repo=alpha_repo | event[0].category=* | count()",
             "event[0].category",
+            None,
         ),
         // Only a documented object or array parent covers an unlisted member.
-        ("#repo=alpha_repo | seen.inner=* | count()", "seen.inner"),
+        (
+            "#repo=alpha_repo | seen.inner=* | count()",
+            "seen.inner",
+            None,
+        ),
     ] {
         let mut fields = fields();
         fields.push(json!({
@@ -610,6 +819,12 @@ fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
         let pack = pack_from(sources(), fields, "synthetic-view");
         let message = one_warning(&check(query, Some(&pack), false), "CQL_UNMAPPED_FIELD");
         assert!(message.starts_with(&format!("{field} ")), "{message}");
+        if let Some(other_form) = other_form {
+            assert!(
+                message.contains(&format!("form `{other_form}`")),
+                "{message}"
+            );
+        }
     }
     let mut fields = fields();
     fields.push(json!({
@@ -655,7 +870,9 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         "datasets": ["audit", "auth"],
         "record_kinds": [{"field": "#event.kind", "values": ["login", "logout"], "truncated": false}]
     });
-    let pack = pack_from(sources, fields(), "synthetic-view");
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.kind", true));
+    let pack = pack_from(sources, fields, "synthetic-view");
     for query in [
         "#repo=alpha_repo | #event.dataset=auth | count()",
         "#repo=alpha_repo | #event.kind=login | count()",
@@ -682,7 +899,7 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
 #[test]
 fn arrays_the_query_creates_are_not_reported() {
     for query in [
-        r#"#repo=alpha_repo | splitString(by=".", field=src.ip, as=picked) | concatArray("picked[]")"#,
+        r#"#repo=alpha_repo | splitString(by="[.]", field=src.ip, as=picked) | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | "picked[0]" := "network" | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | eval("picked[0]"="network") | concatArray("picked[]")"#,
         r#"#repo=alpha_repo | "picked[0]" := "network" | array:contains(array="picked[]", value="network")"#,
@@ -709,7 +926,7 @@ fn arrays_the_query_creates_are_not_reported() {
         false,
     );
     let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
-    assert!(message.starts_with("picked[] "), "{message}");
+    assert!(message.starts_with("\"picked[]\" "), "{message}");
 }
 
 #[test]
@@ -1145,7 +1362,7 @@ fn case_advisory_checks_literal_filters_against_scoped_samples() {
         r#"#repo=alpha_repo | in(field=FileName, values=["sample.exe"], ignoreCase=true)"#,
         r#"#repo=alpha_repo | in(field=FileName, values=["Sample.exe"])"#,
         r#"#repo=alpha_repo | FileName := "sample.exe" | FileName=sample.exe"#,
-        r#"#repo=alpha_repo | case { FileName := "sample.exe"; * } | FileName=sample.exe"#,
+        r#"#repo=alpha_repo | case { FileName=* | FileName := "sample.exe"; * } | FileName=sample.exe"#,
         "(#repo=alpha_repo OR #repo=beta_repo) | FileName=sample.exe",
     ] {
         let result = check(query, Some(&pack), false);
@@ -1156,6 +1373,77 @@ fn case_advisory_checks_literal_filters_against_scoped_samples() {
         &check("#repo=alpha_repo | FileName=sample.exe", Some(&pack), true),
         "CQL_VALUE_CASE",
     );
+}
+
+#[test]
+fn the_second_comparison_on_the_same_field_can_trigger_a_case_warning() {
+    let mut data = pack().data;
+    let field_id = "env:field:env:repo:alpha:user.name";
+    for value in ["ok", "failure"] {
+        data.values.push(json!({
+            "id": format!("env:value:alpha:{value}"), "field_id": field_id,
+            "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+            "value": value, "provenance_ids": ["prov:synthetic"]
+        }));
+    }
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    let result = check(
+        &format!("{ALPHA} | user.name=ok or user.name=Failure"),
+        Some(&pack),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert!(one_warning(&result, "CQL_VALUE_CASE").contains("user.name"));
+    let result = check(
+        &format!("{ALPHA} | user.name=ok or user.name=failure"),
+        Some(&pack),
+        false,
+    );
+    no_warning(&result, "CQL_VALUE_CASE");
+}
+
+#[test]
+fn a_value_that_the_map_cannot_check_is_named_in_the_grounding() {
+    let mut data = pack().data;
+    for name in ["event.action", "event.outcome", "source.address"] {
+        data.fields.push(field("env:repo:alpha", name, true));
+    }
+    data.values.push(json!({
+        "id": "env:value:alpha:outcome", "field_id": "env:field:env:repo:alpha:event.outcome",
+        "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+        "value": "failure", "provenance_ids": ["prov:synthetic"]
+    }));
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    for (filter, expected) in [
+        ("event.action=Deny", vec!["event.action"]),
+        (
+            "event.action!=Deny event.outcome=failure",
+            vec!["event.action"],
+        ),
+        (
+            "in(event.action, values=[Deny, Allow])",
+            vec!["event.action"],
+        ),
+        // The map has values of this one, whether they match or not.
+        ("event.outcome=other", vec![]),
+        // Letter case makes no difference to these.
+        ("source.address=192.0.2.1", vec![]),
+        ("event.action=*", vec![]),
+        ("event.action=/deny/i", vec![]),
+        // The warning about the field says more.
+        ("event.actoin=Deny", vec![]),
+        ("event.action := \"Deny\" | event.action=Deny", vec![]),
+    ] {
+        for strict in [false, true] {
+            let result = check(&format!("{ALPHA} | {filter}"), Some(&pack), strict);
+            let grounding = serde_json::to_value(&result.grounding).unwrap();
+            let fields = grounding["values_not_compared"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            assert_eq!(fields, expected, "{filter}, {strict}");
+            no_warning(&result, "CQL_VALUE_CASE");
+        }
+    }
 }
 
 #[test]
@@ -2178,4 +2466,635 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
         "{}",
         if_reqs[0].message
     );
+}
+
+#[test]
+fn omitted_sort_key_is_grounded_only_when_the_query_touches_it() {
+    let pack = pack();
+    for strict in [false, true] {
+        for stages in [
+            "sort(limit=100)",
+            "head(10) | sort(limit=10)",
+            "time:hour(as=hour)",
+            r#"regex("text")"#,
+        ] {
+            let query = format!("{ALPHA} | src.ip=* | {stages}");
+            let result = check(&query, Some(&pack), strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(
+                !result
+                    .grounding
+                    .basis
+                    .keys()
+                    .any(|key| key.ends_with(":_count")),
+                "{query}: {result:?}"
+            );
+        }
+        let result = check(
+            &format!("{ALPHA} | count() | sort(limit=10)"),
+            Some(&pack),
+            strict,
+        );
+        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+        assert!(result.grounding.basis.iter().any(|(key, basis)| key.ends_with(":_count") && basis.starts_with("query-produced")), "{result:?}");
+        let result = check(
+            &format!("{ALPHA} | drop(_count) | sort(limit=10)"),
+            Some(&pack),
+            strict,
+        );
+        assert_ne!(result.outcome, Outcome::Ready, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD"),
+            "{result:?}"
+        );
+    }
+    for (call, input) in [
+        ("asn()", "ip"),
+        ("ipLocation()", "ip"),
+        ("parseUrl()", "url"),
+    ] {
+        let query = format!("{ALPHA} | src.ip=* | {call}");
+        let result = check(&query, Some(&pack), true);
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{query}: {result:?}");
+        assert_eq!(
+            result.grounding.missing,
+            [format!("alpha_repo:alpha-json:{input}")],
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn check_names_columns_missing_from_the_other_side() {
+    for (query, column, side) in [
+        (
+            "kind=login | join({kind=directory | select(dept)}, field=user, include=dept)",
+            "user",
+            "join",
+        ),
+        (
+            "kind=login | !join({kind=directory | groupBy(dept)}, field=user)",
+            "user",
+            "join",
+        ),
+        (
+            "join({kind=directory | table(dept)}, field=dept, include=owner)",
+            "owner",
+            "join",
+        ),
+        (
+            r#"defineTable(name="approved", query={kind=approval}, include=[user]) | match(table="approved", field=user, column=userid)"#,
+            "userid",
+            "approved",
+        ),
+        (
+            r#"defineTable(name="approved", query={kind=approval}, include=[user]) | matchAsArray(table="approved", field=user, nrows=10, include=[owner])"#,
+            "owner",
+            "approved",
+        ),
+        (
+            r#"defineTable(name="approved", query={kind=approval}, include=[user]) | readFile(table="approved", include=[owner])"#,
+            "owner",
+            "approved",
+        ),
+        (
+            r#"defineTable(name="approved", query={kind=approval | select(user)}, include=[owner]) | match(table="approved", field=owner)"#,
+            "owner",
+            "defineTable",
+        ),
+    ] {
+        let result = check(query, None, false);
+        assert!(
+            warnings(&result, "CQL_UNEXPORTED_FIELD")
+                .iter()
+                .any(|message| message.contains(column) && message.contains(side)),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+    }
+    for query in [
+        "join({kind=directory | select(dept)}, field=user, key=dept, include=dept)",
+        "join({kind=directory | select(dept) | owner := user}, field=dept, include=owner)",
+        "!join({kind=directory | groupBy(dept)}, field=dept, include=owner)",
+        r#"match(file="external.csv", field=user, column=userid, include=[owner])"#,
+        r#"readFile(file="external.csv", include=[owner])"#,
+        r#"defineTable(name="approved", query={kind=approval}, include=[user]) | match(table="approved", field=user)"#,
+    ] {
+        let result = check(query, None, false);
+        assert!(
+            warnings(&result, "CQL_UNEXPORTED_FIELD").is_empty(),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn literal_source_lists_report_when_every_name_is_unmapped() {
+    let legacy: Pack =
+        serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    for query in [
+        "in(#repo, values=[nosuch]) | user=*",
+        "in(#repo, values=[nosuch, nosuch2])",
+        "(#repo=nosuch or #repo=nosuch2) | user=*",
+        r#"in(#repo, values=["nosuch region", nosuch2])"#,
+    ] {
+        let result = check(query, Some(&legacy), false);
+        let message = one_warning(&result, "CQL_UNMAPPED_SOURCE");
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(message.contains("nosuch"), "{query}: {message}");
+        assert_eq!(
+            message.contains("nosuch2"),
+            query.contains("nosuch2"),
+            "{query}: {message}"
+        );
+    }
+
+    let typed = pack();
+    for query in [
+        "in(#type, values=[nosuch]) | count()",
+        "in(#type, values=[nosuch, nosuch2])",
+        "(#type=nosuch or #type=nosuch2) | count()",
+        r#"#repo=alpha_repo | in(#type, values=["beta-syslog"]) | count()"#,
+    ] {
+        let result = check(query, Some(&typed), false);
+        one_warning(&result, "CQL_UNMAPPED_SOURCE");
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn literal_source_lists_name_unmapped_alternatives_without_blocking() {
+    let legacy: Pack =
+        serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    let typed = pack();
+    for (pack, query) in [
+        (
+            &legacy,
+            "in(#repo, values=[example, nosuch, nosuch2]) | user=*",
+        ),
+        (
+            &legacy,
+            "(#repo=example or #repo=nosuch or #repo=nosuch2) | user=*",
+        ),
+        (
+            &typed,
+            "(#type=alpha-json or #type=nosuch or #type=nosuch2) | count()",
+        ),
+    ] {
+        let result = check(query, Some(pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let notices: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH")
+            .collect();
+        assert_eq!(notices.len(), 1, "{query}: {result:?}");
+        assert_eq!(notices[0].severity, Severity::Info, "{query}: {result:?}");
+        let mentioned: std::collections::BTreeSet<_> = notices[0]
+            .message
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect();
+        assert!(
+            mentioned.contains("nosuch") && mentioned.contains("nosuch2"),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn source_lists_respect_unrecorded_selectors_and_runtime_values() {
+    let legacy: Pack =
+        serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    for query in [
+        "in(#type, values=[nosuch, nosuch2]) | user=*",
+        r#"in(#repo, values=["nosuch*"]) | user=*"#,
+        "(#repo=nosuch or #repo=/nosuch2/) | user=*",
+        "in(#repo, values=[?{repo=nosuch}]) | user=*",
+        "!in(#repo, values=[nosuch, nosuch2]) | user=*",
+    ] {
+        let result = check(query, Some(&legacy), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().all(|d| !matches!(
+                d.code.as_str(),
+                "CQL_UNMAPPED_SOURCE" | "CQL_PARTIAL_SOURCE_MATCH"
+            )),
+            "{query}: {result:?}"
+        );
+    }
+
+    let result = check(r#"in(#repo, values=["search-all"])"#, Some(&legacy), false);
+    let message = one_warning(&result, "CQL_UNMAPPED_SOURCE");
+    assert!(
+        message.contains("search-all is the target view's name"),
+        "{message}"
+    );
+
+    let mut type_only = source("env:source:type-only", "unused", "example-parser");
+    type_only["selectors"] = json!({"type": "example-parser"});
+    let open_repo = pack_from(vec![type_only], vec![], "example-view");
+    let result = check(
+        "in(#repo, values=[nosuch, nosuch2])",
+        Some(&open_repo),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    let result = check(
+        r#"in(#repo, values=["example-view"])"#,
+        Some(&open_repo),
+        false,
+    );
+    one_warning(&result, "CQL_UNMAPPED_SOURCE");
+}
+
+#[test]
+fn strict_checks_only_credit_sources_admitted_by_literal_membership() {
+    let mut known_sources = sources();
+    known_sources.push(source("env:source:other", "alpha_repo", "other"));
+    let pack = pack_from(known_sources, fields(), "synthetic-view");
+    for (restrict, admitted) in [
+        (r#"in(#repo, values=["beta_repo"])"#, false),
+        (r#"!in(#repo, values=["alpha_repo"])"#, false),
+        (r#"in(#repo, values=["alpha_repo"])"#, true),
+        (r#"in(#repo, values=["alpha_repo", "beta_repo"])"#, true),
+        (r#"#repo=alpha_repo | in(#type, values=["other"])"#, false),
+        (
+            r#"#repo=alpha_repo | !in(#type, values=["alpha-json"])"#,
+            false,
+        ),
+        (
+            r#"#repo=alpha_repo | in(#type, values=["alpha-json"])"#,
+            true,
+        ),
+    ] {
+        let query = format!("{restrict} | src.ip=*");
+        let result = check(&query, Some(&pack), true);
+        assert_eq!(
+            result.outcome,
+            if admitted {
+                Outcome::Ready
+            } else {
+                Outcome::NeedsContext
+            },
+            "{query}: {:?}",
+            result.grounding
+        );
+    }
+}
+
+#[test]
+fn strict_source_membership_requires_actual_literals() {
+    let pack = pack_from(
+        sources(),
+        vec![
+            field("env:repo:alpha", "common.field", true),
+            field("env:repo:beta", "common.field", true),
+        ],
+        "synthetic-view",
+    );
+    let result = check(
+        "in(#repo, values=[?{repo=alpha_repo}]) | common.field=*",
+        Some(&pack),
+        true,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+}
+
+#[test]
+fn prefix_array_reads_and_append_destinations_are_grounded() {
+    let mut mapped = field("env:repo:alpha", "observed.array[0]", true);
+    mapped["is_array"] = json!(true);
+    let pack = pack_from(sources(), vec![mapped], "synthetic-view");
+    for (steps, read, basis) in [
+        (
+            r#"concatArray("observed.array")"#,
+            "observed.array[]",
+            "observed",
+        ),
+        (
+            r#"concatArray("observed.array[]")"#,
+            "observed.array[]",
+            "observed",
+        ),
+        (
+            r#""made[0]" := "x" | concatArray("made")"#,
+            "made[]",
+            "query-produced",
+        ),
+        (
+            r#"array:append(array="new[]", values=["x"]) | concatArray("new")"#,
+            "new[]",
+            "query-produced",
+        ),
+    ] {
+        for strict in [false, true] {
+            let result = check(&format!("{ALPHA} | {steps}"), Some(&pack), strict);
+            assert_eq!(result.outcome, Outcome::Ready, "{steps}: {result:?}");
+            if strict || basis == "query-produced" {
+                assert!(
+                    result.grounding.basis[&format!("alpha_repo:alpha-json:{read}")]
+                        .starts_with(basis),
+                    "{steps}: {:?}",
+                    result.grounding.basis
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn case_and_match_keep_the_repository_their_arms_share() {
+    let mut sources = sources();
+    sources[1]["selectors"]["repo"] = json!("alpha_repo");
+    let pack = pack_from(sources, fields(), "synthetic-view");
+    for branch in [
+        "case { #type=alpha-json | common := 1; #type=beta-syslog | common := 2 }",
+        r#"#type match { "alpha-json" => common := 1; "beta-syslog" => common := 2 }"#,
+        "case { #type=alpha-json | common := 1; * | common := 2 }",
+    ] {
+        let query = format!("#repo=alpha_repo | {branch} | groupBy([common,made.up])");
+        let result = check(&query, Some(&pack), false);
+        let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
+        assert!(
+            message.contains("made.up") && message.contains("alpha_repo"),
+            "{message}"
+        );
+        assert_eq!(
+            result.grounding.basis["alpha_repo:*:common"],
+            "query-produced"
+        );
+    }
+}
+
+#[test]
+fn untyped_sources_overlap_only_when_their_type_evidence_allows_it() {
+    let mut untyped = source("env:repo:sensor", "sensor_repo", "unused");
+    untyped["selectors"].as_object_mut().unwrap().remove("type");
+    untyped["evidence"]["observation_window"] = json!(WINDOW);
+    let mut absent = field("env:repo:sensor", "#type", true);
+    absent["coverage"]["observed"] = json!(false);
+    absent["observation_window"] = json!(WINDOW);
+    let mut with_sensor = sources();
+    with_sensor.push(untyped.clone());
+    let sensor = pack_from(with_sensor, vec![absent], "synthetic-view");
+    assert_eq!(
+        check("#type=alpha-jsno | count()", Some(&sensor), false).outcome,
+        Outcome::NeedsFix
+    );
+
+    for (truncated, selected, unmapped, partial) in [
+        (false, "alpha-json", false, false),
+        (false, "alpha-jsno", true, false),
+        (true, "alpha-jsno", false, true),
+    ] {
+        untyped["relationship"] = json!({"record_kinds": [
+            {"field":"#type", "values":["alpha-json", "beta-syslog"], "truncated":truncated}
+        ]});
+        let pack = pack_from(vec![untyped.clone()], vec![], "synthetic-view");
+        let result = check(&format!("#type={selected} | count()"), Some(&pack), false);
+        if !unmapped && !partial {
+            assert_eq!(result.grounding.mapped_sources.len(), 1, "{result:?}");
+        }
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNMAPPED_SOURCE"),
+            unmapped,
+            "{result:?}"
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH"),
+            partial,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cut_off_type_facet_still_allows_repository_field_checks() {
+    let mut wide = source("env:repo:example", "example_repo", "unused");
+    wide["selectors"] = json!({"repo": "example_repo"});
+    wide["relationship"]["record_kinds"] = json!([
+        {"field": "#type", "values": ["one", "two"], "truncated": true}
+    ]);
+    let pack = pack_from(
+        vec![wide],
+        vec![field("env:repo:example", "actor", true)],
+        "synthetic-view",
+    );
+    let result = check(
+        "#repo=example_repo #type=three | missing=*",
+        Some(&pack),
+        false,
+    );
+    let warning = one_warning(&result, "CQL_UNMAPPED_FIELD");
+    assert!(warning.contains("#repo=example_repo"), "{warning}");
+    assert!(
+        warnings(&result, "CQL_UNMAPPED_SOURCE").is_empty(),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_type_missing_from_a_complete_facet_lists_the_nearest_values() {
+    let mut wide = source("env:repo:example", "example_repo", "unused");
+    wide["selectors"] = json!({"repo": "example_repo"});
+    wide["relationship"]["record_kinds"] = json!([{
+        "field": "#type",
+        "values": ["z01", "z02", "z03", "z04", "z05", "z06", "z07", "z08", "z09", "orange-json", "beta"],
+        "truncated": false
+    }]);
+    let pack = pack_from(vec![wide], vec![], "synthetic-view");
+    let result = check(
+        "#repo=example_repo #type=orange-jsno | count()",
+        Some(&pack),
+        false,
+    );
+    let warning = one_warning(&result, "CQL_UNMAPPED_SOURCE");
+    assert!(
+        warning.find("orange-json").unwrap() < warning.find("beta").unwrap(),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("Check the spelling against these."),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("1 more") && !warning.contains("z09"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn only_a_full_window_zero_count_rules_out_a_missing_type_tag() {
+    let mut wide = source("env:repo:example", "example_repo", "unused");
+    wide["selectors"] = json!({"repo": "example_repo"});
+    wide["evidence"]["observation_window"] = json!(WINDOW);
+    for (window, complete) in [
+        (WINDOW, true),
+        ("2026-01-01T00:05:00Z/2026-01-01T00:15:00Z", false),
+    ] {
+        let mut absent = field("env:repo:example", "#type", true);
+        absent["coverage"]["observed"] = json!(false);
+        absent["observation_window"] = json!(window);
+        let pack = pack_from(vec![wide.clone()], vec![absent], "synthetic-view");
+        let result = check(
+            "#repo=example_repo #type=example-parser | count()",
+            Some(&pack),
+            false,
+        );
+        let found = warnings(&result, "CQL_UNMAPPED_SOURCE");
+        if complete {
+            assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+            let warning = one_warning(&result, "CQL_UNMAPPED_SOURCE");
+            assert!(
+                warning.contains("The map found no #type in #repo=example_repo."),
+                "{warning}"
+            );
+            assert!(!warning.contains("Check the spelling"), "{warning}");
+        } else {
+            assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+            assert!(found.is_empty(), "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn explicit_type_alternatives_keep_their_field_observations() {
+    let mut sources = sources();
+    sources[1]["selectors"]["repo"] = json!("alpha_repo");
+    let pack = pack_from(
+        sources,
+        vec![
+            field("env:repo:alpha", "common.field", true),
+            field("env:repo:beta", "common.field", true),
+            field("env:repo:alpha", "alpha.field", true),
+        ],
+        "synthetic-view",
+    );
+    for field in ["common.field", "alpha.field"] {
+        let query = format!(
+            "#repo=alpha_repo (#type=alpha-json or #type=beta-syslog) | groupBy([#type,{field}])"
+        );
+        let ordinary = check(&query, Some(&pack), false);
+        if field == "common.field" {
+            assert!(
+                ordinary.grounding.basis["alpha_repo:*:common.field"].starts_with("observed"),
+                "{ordinary:?}"
+            );
+        }
+        let strict = check(&query, Some(&pack), true);
+        assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+        assert!(
+            strict.grounding.basis[&format!("alpha_repo:*:{field}")].contains("source-specific"),
+            "{strict:?}"
+        );
+    }
+}
+
+#[test]
+fn fields_in_or_branches_are_checked_against_that_branch_type() {
+    let mut sources = sources();
+    sources[1]["selectors"]["repo"] = json!("alpha_repo");
+    let mut fields = fields();
+    fields.push(measured_absent("missing.field", false));
+    let base = pack_from(sources, fields, "synthetic-view");
+    let mut data = base.data.clone();
+    let mut partial = data.provenance[0].clone();
+    partial["id"] = json!("prov:mcp:20260101T000100Z:beta:fieldset:1");
+    partial["coverage_status"] = json!("partial");
+    data.provenance.push(partial);
+    let pack = Pack::new(base.environment.clone(), base.created_at.clone(), data).unwrap();
+    for query in [
+        "#repo=alpha_repo ((#type=alpha-json src.ip=*) or (#type=beta-syslog missing.field=*))",
+        "(#repo=alpha_repo #type=alpha-json src.ip=*) or (#repo=alpha_repo #type=beta-syslog missing.field=*)",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let notice = one_warning(&result, "CQL_INCOMPLETE_MAP");
+        assert!(
+            notice.contains("beta-syslog") && !notice.contains("alpha-json"),
+            "{notice}"
+        );
+    }
+    let result = check(
+        "#repo=alpha_repo ((#type=alpha-json host.name=*) or (#type=beta-syslog host.name=*))",
+        Some(&pack),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(one_warning(&result, "CQL_UNMAPPED_FIELD").contains("alpha-json"));
+}
+
+#[test]
+fn strict_grounding_treats_legacy_unprefixed_fields_as_plain() {
+    for tag in [None, Some(false)] {
+        let mut row = field("env:repo:alpha", "legacy.user", true);
+        if tag.is_none() {
+            row.as_object_mut().unwrap().remove("is_tag");
+        }
+        let pack = pack_from(sources(), vec![row], "synthetic-view");
+        let plain = check(&format!("{ALPHA} | legacy.user=*"), Some(&pack), true);
+        let tagged = check(&format!("{ALPHA} | #legacy.user=*"), Some(&pack), true);
+        assert_eq!(plain.outcome, Outcome::Ready, "{plain:?}");
+        assert_eq!(tagged.outcome, Outcome::NeedsContext, "{tagged:?}");
+    }
+}
+
+#[test]
+fn events_after_a_self_join_still_belong_to_the_source_of_the_query() {
+    let mut login = sources();
+    login[0]["selectors"]["event_family"] = json!("Login");
+    let login = pack_from(login, fields(), "synthetic-view");
+    let login_source = format!("{ALPHA} #event_simpleName=Login");
+    for (pack, source) in [
+        (pack(), ALPHA),
+        (pack(), "#repo=alpha_repo"),
+        (login, login_source.as_str()),
+    ] {
+        let grounding = |clause: &str| {
+            let query = format!(
+                "{source} | selfJoinFilter(src.ip, where=[{{{clause}}}, {{src.ip=a}}], prefilter=true) | src.ip=* | host.name=* | count()"
+            );
+            let result = check(&query, Some(&pack), true).grounding;
+            let mut missing = result.missing;
+            missing.retain(|field| !field.contains(":#"));
+            (
+                result
+                    .basis
+                    .into_keys()
+                    .filter(|key| !key.contains(":#"))
+                    .collect::<Vec<_>>(),
+                missing,
+            )
+        };
+        let expected = grounding("src.ip=b");
+        assert!(
+            !expected.1.iter().any(|field| field.ends_with("src.ip")),
+            "{source}: {expected:?}"
+        );
+        for clause in [
+            "#repo=other",
+            "#type=other",
+            "#type=/x/",
+            "#event_simpleName=/x/",
+            "#event_simpleName=*",
+        ] {
+            assert_eq!(grounding(clause), expected, "{source}: {clause}");
+        }
+    }
 }

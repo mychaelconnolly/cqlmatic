@@ -1,0 +1,56 @@
+name: Windows session
+
+on:
+  push:
+    branches: [check/windows-session]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  session:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Retain LF checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: windows-session-${{ github.sha }}
+          restore-keys: windows-session-
+      - name: Build
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 build --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.99.1 test --locked --no-run --test inventory_interactive_guidance --test setup_cli
+          exit $LASTEXITCODE
+      - name: PowerShell 5.1
+        if: always()
+        shell: powershell
+        run: ./.github/windows-session/session.ps1 -Cqlmatic "$PWD\target\debug\cqlmatic.exe"
+      - name: PowerShell 7
+        if: always()
+        run: ./.github/windows-session/session.ps1 -Cqlmatic "$PWD\target\debug\cqlmatic.exe"
+      - name: Questions, keys and hooks
+        if: always()
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python .github/windows-session/session.py target\debug\cqlmatic.exe
+      - name: Constrained Language Mode
+        if: always()
+        run: ./.github/windows-session/constrained.ps1 -Cqlmatic "$PWD\target\debug\cqlmatic.exe"
+      - name: Interactive tests
+        if: always()
+        run: cargo +1.99.1 test --locked --no-fail-fast --test inventory_interactive_guidance

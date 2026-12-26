@@ -40,7 +40,7 @@ fn every_math_function_has_lookup_and_checks_named_positional_scalar_and_output_
     assert_eq!(
         catalog::FUNCTIONS
             .iter()
-            .filter(|f| f.name.starts_with("math:"))
+            .filter(|f| f.name.starts_with("math:") && f.effect != catalog::Effect::Filter)
             .count(),
         24
     );
@@ -58,6 +58,7 @@ fn every_math_function_has_lookup_and_checks_named_positional_scalar_and_output_
             for query in [
                 format!("#repo=example | select([user]) | {function}({args}) | _{name}=*"),
                 format!("#repo=example | select([user]) | {function}({args},as=result) | result=*"),
+                format!("{function}({args},as=\"#tag\")"),
                 format!("#repo=example | select([user]) | result:={function}({args}) | result=*"),
                 format!("#repo=example | select([user]) | result:={function}({args})+1 | result=*"),
             ] {
@@ -72,7 +73,6 @@ fn every_math_function_has_lookup_and_checks_named_positional_scalar_and_output_
             }
             for query in [
                 format!("{function}({args},unknown=true)"),
-                format!("{function}({args},as=\"#tag\")"),
                 format!("stats({function}({args}))"),
                 format!("{function}()"),
             ] {

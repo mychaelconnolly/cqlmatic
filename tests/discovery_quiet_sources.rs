@@ -220,7 +220,7 @@ impl World {
     fn rows(&self, query: &str) -> (String, Value) {
         let source = self.source(query);
         let empty = self.empty_listing.contains(&source);
-        let (kind, rows) = if query.ends_with("fieldset()") {
+        let (kind, rows) = if query.contains("| fieldset()") {
             let rows = if empty {
                 json!([])
             } else {
@@ -489,12 +489,13 @@ fn mixed_and_empty() {
         }
     }
 
-    // A positive source with an empty final listing fails the whole field run in the base pass.
+    // A positive source with an empty final listing fails the whole field run in the base pass,
+    // here after the 15-minute listing and the one of the whole window.
     for depth in [Depth::QuickFields, Depth::Full] {
         let dir = Temp::new();
         confirm(&dir, depth, &["alpha", "bravo"]);
         prepare(&dir, 200, &[], &[]);
-        let mut world = World::new(&[("alpha", 5), ("bravo", 4)]);
+        let mut world = World::new(&[("alpha", 60_000), ("bravo", 60_000)]);
         world.empty_listing = vec!["bravo".into()];
         let run = drive(&dir, &world, None);
         assert_eq!(
@@ -513,6 +514,7 @@ fn mixed_and_empty() {
         assert!(saved.get("quiet_source_ids").is_none());
         assert!(dir.saved()["active_pack"].is_null());
         assert_eq!(run.last["diagnostics"][0]["message"], EMPTY_LISTING_REASON);
+        assert_eq!(run.last["source_id"], id("bravo"));
         let brief = call_brief(&dir, json!({"kind":"discovery-step","answers":[]}));
         assert_eq!(
             brief["action"]["diagnostics"][0]["message"],
@@ -568,6 +570,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v8" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v8");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
@@ -609,10 +614,12 @@ fn quiet_reopen() {
     let after_first = hashes(&dir);
     let second = call(&dir, json!({"kind":"discovery-step","answers":[]}));
     assert!(hashes(&dir) == after_first);
-    assert_eq!(
-        first["action"]["relay"]["cost"],
-        second["action"]["relay"]["cost"]
-    );
+    for figure in ["searches", "answer_bytes"] {
+        assert_eq!(
+            first["action"]["relay"]["cost"][figure],
+            second["action"]["relay"]["cost"][figure]
+        );
+    }
     assert_eq!(
         first["action"]["quiet_sources"],
         second["action"]["quiet_sources"]
@@ -867,12 +874,13 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
         json!(quiet)
     );
 
-    // Both 0.1.16 (v5) and the current plan (v6) list datasets in a field run's first search,
-    // so separate volume-only answers under either label name no quiet source: each plan is
-    // read by its own volume search.
+    // 0.1.16 (v5), 0.1.17 to 0.1.20 (v6) and the current plan (v8) list datasets in a field run's
+    // first search, so separate volume-only answers under these labels name no quiet source: each
+    // plan is read by its own volume search.
     for (plan, producer) in [
         ("bounded-discovery-v5", "0.1.16"),
-        ("bounded-discovery-v6", env!("CARGO_PKG_VERSION")),
+        ("bounded-discovery-v6", "0.1.20"),
+        ("bounded-discovery-v8", env!("CARGO_PKG_VERSION")),
     ] {
         let inspected = as_plan(plan, producer);
         assert_eq!(
@@ -1373,7 +1381,7 @@ fn quiet_census_detail() {
     let mut state = census_state(&source);
     scout(
         &mut state,
-        &census_rows(&[("alpha_repo", "big", 100), ("alpha_repo", "small", 7)]),
+        &census_rows(&[("alpha_repo", "big", 100), ("alpha_repo", "od\u{a0}d", 7)]),
         "2025-12-01T00:00:00Z",
         "2025-12-02T00:00:00Z",
     );
@@ -1408,6 +1416,7 @@ fn quiet_census_detail() {
     assert!(text.contains("Zero events for [#repo=\"alpha_repo\" #type=\"alpha_type\"] in 2026-01-01T00:00:00Z/2026-01-02T00:00:00Z"), "{text}");
     assert!(text.contains(inventory::OTHER_CENSUS_TYPES), "{text}");
     assert!(text.contains("#type=\"big\": 100 events"), "{text}");
+    assert!(text.contains(r#"#type="od\u00A0d": 7 events"#), "{text}");
     assert!(
         text.contains(&format!("Optional query over {START}/{END}")),
         "{text}"
@@ -1914,7 +1923,9 @@ fn many_quiet_sources_with_ceiling_scout_stay_fast() {
         value_fields: vec![],
         source_ids: source_ids.clone(),
         measured_fields: Default::default(),
+        measured_at: Default::default(),
         quiet_source_ids: source_ids[..49].to_vec(),
+        events_source_ids: vec![],
         status: "failed".into(),
         answered: 49,
     });

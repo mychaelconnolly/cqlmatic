@@ -25,6 +25,7 @@ fn native_join_table_file_and_enrichment_contracts_are_public() {
         r#"defineTable({user=*},name="t",include=*) | readFile(table="t",include=[user],limit=1)"#,
         r#"defineTable({user=*},name="t",include=[user,role]) | match(table="t",field=[user],column=[user],strict=false,nrows=max,mode=string)"#,
         r#"readFile(["one.csv","two.csv"],include=[user],limit=2)"#,
+        r##"asn(field="#repo")"##,
         r#"asn() | ipLocation(field=ip,as=geo) | ioc:lookup([domain,url],type=url,confidenceThreshold=low,include=[labels,type],prefix=hits)"#,
         r#"!ioc:lookup(domain,type=domain,strict=true)"#,
     ] {
@@ -47,6 +48,70 @@ fn native_join_table_file_and_enrichment_contracts_are_public() {
     assert!(r.query.unwrap().contains("field=[\"user\", \"host\"]"));
 }
 #[test]
+fn table_alias_uses_the_same_lookup_as_file() {
+    let definition = r#"defineTable(query={net:="203.0.113.0/24" | select(net)}, name=t, include=[net]) | ip := "203.0.113.9""#;
+    let using_file = check(
+        &format!(r#"{definition} | cidr(file="t", field=ip, column=net)"#),
+        false,
+    );
+    let using_table = check(
+        &format!(r#"{definition} | cidr(table="t", field=ip, column=net)"#),
+        false,
+    );
+    assert_eq!(
+        using_table.outcome,
+        Outcome::Ready,
+        "{:?}",
+        using_table.diagnostics
+    );
+    assert_eq!(using_table.grounding.basis, using_file.grounding.basis);
+    for result in [using_file, using_table] {
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_TARGET_REQUIREMENT"
+                && diagnostic.message.contains("lookup_file_or_table")
+        }));
+    }
+
+    for (query, code) in [
+        (
+            r#"cidr(table="missing", field=ip, column=net)"#,
+            "CQL_TABLE_NOT_DEFINED",
+        ),
+        (
+            r#"cidr(file="nets.csv", table="t", field=ip, column=net)"#,
+            "CQL_DUPLICATE_ARGUMENT",
+        ),
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        r#"cidr(table="nets.csv", field=ip, column=net)"#,
+        r#"match(table="nets.csv", field=ip)"#,
+        r#"matchAsArray(table="nets.json", field=ip, nrows=2)"#,
+        r#"readFile(table="file://example_view:nets.csv")"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn alias_key_and_definition_errors_cannot_hide_in_nested_calls() {
     for q in [
         r#"join({user=*},field=[a,b],key=[c])"#,
@@ -56,7 +121,7 @@ fn alias_key_and_definition_errors_cannot_hide_in_nested_calls() {
         r#"join({user=*},field=a,limit=200001)"#,
         r#"match(file="a.csv",table="a",field=x)"#,
         r#"match(file="a.csv",field=[a,b],column=a)"#,
-        r#"match(file="a.csv",field=[a],mode=glob)"#,
+        r#"match(file="a.csv",field=[a,b],mode=glob)"#,
         r#"match(file="a.csv",field=a,nrows=501)"#,
         r#"!match(table="missing",field=x)"#,
         r#"readFile(table="missing")"#,
@@ -69,7 +134,6 @@ fn alias_key_and_definition_errors_cannot_hide_in_nested_calls() {
         r#"defineTable(name="t",query={true},include=[user]) | selfJoinFilter(user,where=[{user=a},{user=b}])"#,
         r#"!ioc:lookup(domain,type=domain)"#,
         r#"ioc:lookup(domain,type=domain,include=[unknown])"#,
-        r##"asn(field="#repo")"##,
     ] {
         assert_ne!(check(q, false).outcome, Outcome::Ready, "{q}");
     }
@@ -161,11 +225,13 @@ fn imports_keep_owned_values_and_negation_ignores_only_exports() {
     }
     for q in [
         r##"match(file="unknown.csv",field=user,include=["#repo"])"##,
-        r#"objectArray:exists("items[]",var=x,condition={match(file="unknown.csv",field=x.k,include=[x.k])})"#,
         r##"defineTable({#repo=example},name="t",include=[user,"#repo"]) | match(table="t",field=user)"##,
     ] {
-        assert_ne!(check(q, false).outcome, Outcome::Ready, "{q}");
+        let r = check(q, false);
+        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
     }
+    let q = r#"objectArray:exists("items[]",var=x,condition={match(file="unknown.csv",field=x.k,include=[x.k])})"#;
+    assert_ne!(check(q, false).outcome, Outcome::Ready, "{q}");
     let q = r#"defineTable({#repo=example | select(user)},name="t",include=[user]) | #repo=example | !match(table="t",field=unknown)"#;
     assert_eq!(check(q, true).outcome, Outcome::NeedsContext);
 }
@@ -265,15 +331,17 @@ fn table_exports_include_requested_physical_array_members_without_inventing_arit
 #[test]
 fn known_all_column_exports_keep_possible_branch_destinations() {
     for q in [
-        r##"defineTable({#repo=example | select([user,"#repo"])},name="t",include="*") | #repo=example | match(table="t",field=user)"##,
-        r##"defineTable({#repo=example | case {user=a | select([user,"#repo"]); * | select(user)}},name="t",include="*") | #repo=example | match(table="t",field=user)"##,
+        r##"defineTable({#repo=example | select([user,x.payload])},name="t",include="*") | objectArray:exists("items[]",var=x,condition={match(table="t",field=x.k,column=user)})"##,
+        r##"defineTable({#repo=example | case {user=a | select([user,x.payload]); * | select(user)}},name="t",include="*") | objectArray:exists("items[]",var=x,condition={match(table="t",field=x.k,column=user)})"##,
         r#"defineTable({#repo=example | x.k:=1 | select([user,x.k])},name="t",include="*") | objectArray:exists("items[]",var=x,condition={match(table="t",field=x.k,column=user)})"#,
     ] {
-        assert_ne!(
-            check(q, false).outcome,
-            Outcome::Ready,
+        let r = check(q, false);
+        assert!(
+            r.diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNSUPPORTED_PSEUDO_WRITE"),
             "{q}: {:?}",
-            check(q, false).diagnostics
+            r.diagnostics
         );
     }
     let q = r#"defineTable({#repo=example | select(user) | splitString(user,by=",",as=parts)},name="t",include="*") | #repo=example | match(table="t",field=user)"#;
@@ -325,11 +393,11 @@ fn default_scalar_outputs_preserve_bounded_table_export_schemas() {
         "lower(user,as=_lower)",
     ] {
         let q = format!(
-            "defineTable({{#repo=example | select([user,\"#repo\"]) | {operation}}},name=\"t\",include=\"*\") | #repo=example | match(table=\"t\",field=user)"
+            "defineTable({{#repo=example | select([user,x.payload]) | {operation}}},name=\"t\",include=\"*\") | objectArray:exists(\"items[]\",var=x,condition={{match(table=\"t\",field=x.k,column=user)}})"
         );
         assert_eq!(
             check(&q, false).outcome,
-            Outcome::Invalid,
+            Outcome::Unsupported,
             "{q}: {:?}",
             check(&q, false).diagnostics
         );
@@ -351,25 +419,25 @@ fn bounded_writes_and_local_file_reads_preserve_known_export_destinations() {
         "default(field=[user,k],value=\"fallback\")",
     ] {
         let q = format!(
-            "defineTable({{#repo=example | select([user,\"#repo\"]) | {operation}}},name=\"t\",include=\"*\") | #repo=example | match(table=\"t\",field=user)"
+            "defineTable({{#repo=example | select([user,x.payload]) | {operation}}},name=\"t\",include=\"*\") | objectArray:exists(\"items[]\",var=x,condition={{match(table=\"t\",field=x.k,column=user)}})"
         );
         assert_eq!(
             check(&q, false).outcome,
-            Outcome::Invalid,
+            Outcome::Unsupported,
             "{q}: {:?}",
             check(&q, false).diagnostics
         );
     }
     for source in [
         "readFile(table=\"a\")",
-        "readFile(table=\"a\",include=[user,\"#repo\"])",
+        "readFile(table=\"a\",include=[user,x.payload])",
     ] {
         let q = format!(
-            "defineTable({{#repo=example | select([user,\"#repo\"])}},name=\"a\",include=\"*\") | defineTable({{{source}}},name=\"b\",include=\"*\") | #repo=example | match(table=\"b\",field=user)"
+            "defineTable({{#repo=example | select([user,x.payload])}},name=\"a\",include=\"*\") | defineTable({{{source}}},name=\"b\",include=\"*\") | objectArray:exists(\"items[]\",var=x,condition={{match(table=\"b\",field=x.k,column=user)}})"
         );
         assert_eq!(
             check(&q, false).outcome,
-            Outcome::Invalid,
+            Outcome::Unsupported,
             "{q}: {:?}",
             check(&q, false).diagnostics
         );
@@ -380,7 +448,7 @@ fn bounded_writes_and_local_file_reads_preserve_known_export_destinations() {
             false
         )
         .outcome,
-        Outcome::Invalid
+        Outcome::Ready
     );
 }
 
@@ -388,13 +456,13 @@ fn bounded_writes_and_local_file_reads_preserve_known_export_destinations() {
 fn known_default_lookup_imports_have_the_same_schema_as_explicit_imports() {
     for includes in ["", ",include=[role]"] {
         let q = format!(
-            "defineTable({{#repo=example | role:=1 | select([user,role])}},name=\"a\",include=\"*\") | defineTable({{#repo=example | select([user,\"#repo\"]) | match(table=\"a\",field=user{includes})}},name=\"b\",include=\"*\") | #repo=example | match(table=\"b\",field=user)"
+            "defineTable({{#repo=example | role:=1 | select([user,role])}},name=\"a\",include=\"*\") | defineTable({{#repo=example | select([user,x.payload]) | match(table=\"a\",field=user{includes})}},name=\"b\",include=\"*\") | objectArray:exists(\"items[]\",var=x,condition={{match(table=\"b\",field=x.k,column=user)}})"
         );
         assert_eq!(
-            check(&q, true).outcome,
-            Outcome::Invalid,
+            check(&q, false).outcome,
+            Outcome::Unsupported,
             "{q}: {:?}",
-            check(&q, true).diagnostics
+            check(&q, false).diagnostics
         );
     }
     let q = r#"defineTable({user:=1 | role:=2 | select([user,role])},name="a",include="*") | #repo=example | select(user) | match(table="a",field=user) | role=*"#;

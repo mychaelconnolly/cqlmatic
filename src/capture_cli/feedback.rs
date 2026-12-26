@@ -7,7 +7,10 @@
 //! written atomically through `storage::Writer`, and stores only field names,
 //! scopes, digests, counts and timestamps (never raw rows, values, or queries).
 
-use crate::{inventory_cli, setup_cli};
+use crate::{
+    inventory_cli::{self, default_inventory::Selected},
+    setup_cli,
+};
 use cqlmatic::{
     app, catalog,
     contracts::{Analysis, Diagnostic, EnvironmentId, Scope, Severity},
@@ -549,40 +552,29 @@ impl SnapshotFingerprint {
     }
 }
 
-/// Resolves the existing inventory state file for an ordinary check without failing.
-pub(crate) fn resolve_check_state_path(selected: Option<&Path>) -> Option<PathBuf> {
-    let path = if let Some(path) = selected {
-        std::path::absolute(path).ok()?
-    } else {
-        inventory_cli::default_state_path().ok()?
-    };
-    path.is_file().then_some(path)
-}
-
 /// Waits briefly within the default budget if a matching capture is already in flight.
 pub(crate) fn wait_before_check(
-    selected: Option<&Path>,
+    state_path: Option<&Path>,
     query: &str,
     view_filter: Option<&str>,
 ) -> CaptureWaitState {
-    wait_before_check_with_budget(selected, query, view_filter, DEFAULT_CHECK_WAIT)
+    wait_before_check_with_budget(state_path, query, view_filter, DEFAULT_CHECK_WAIT)
 }
 
 pub(crate) fn wait_before_check_with_budget(
-    selected: Option<&Path>,
+    state_path: Option<&Path>,
     query: &str,
     view_filter: Option<&str>,
     budget: Duration,
 ) -> CaptureWaitState {
     let deadline = Instant::now() + budget;
-    let state_path = resolve_check_state_path(selected);
     let mut state = CaptureWaitState {
         deadline,
         waited: false,
         timed_out: false,
         pending_count: 0,
     };
-    if let Some(path) = state_path.as_deref() {
+    if let Some(path) = state_path.filter(|path| path.is_file()) {
         wait_for_matching_in_flight(path, query, view_filter, &mut state);
     }
     state
@@ -838,11 +830,22 @@ fn extract_fields_from_unmapped_diagnostic(
         .iter()
         .find_map(|marker| body.split_once(marker).map(|(left, _)| left))
         .unwrap_or("");
+    // The message writes each name as a query takes it, and a quoted name can hold a comma.
+    let (mut quoted, mut escaped) = (false, false);
+    let names = head.split(|c| {
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        c == ',' && !quoted
+    });
     let mut fields = Vec::new();
-    for token in head.split(',') {
-        let field = token.trim();
-        if !field.is_empty() && !field.contains('*') && plan::checked_field(field).is_ok() {
-            fields.push(field.to_owned());
+    for name in names.map(str::trim) {
+        let field = if name.starts_with('"') {
+            serde_json::from_str(name).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
+        if !field.contains('*') && plan::checked_field(&field).is_ok() {
+            fields.push(field);
         }
     }
     fields
@@ -1073,6 +1076,9 @@ fn is_safe_filter_call(name: &str) -> bool {
             | "text:contains"
             | "text:startsWith"
             | "text:endsWith"
+            | "math:iqrOutliers"
+            | "math:rangeOutliers"
+            | "math:stdDevOutliers"
             | "array:contains"
             | "array:regex"
             | "objectArray:exists"
@@ -1634,8 +1640,14 @@ fn format_scope_list(scopes: &[Scope]) -> String {
         .iter()
         .map(|scope| {
             let parts: Vec<String> = [
-                scope.repo.as_ref().map(|r| format!("#repo={r:?}")),
-                scope.type_.as_ref().map(|t| format!("#type={t:?}")),
+                scope
+                    .repo
+                    .as_ref()
+                    .map(|r| format!("#repo={}", ast::quote(r))),
+                scope
+                    .type_
+                    .as_ref()
+                    .map(|t| format!("#type={}", ast::quote(t))),
             ]
             .into_iter()
             .flatten()
@@ -1668,12 +1680,13 @@ fn human_indeterminate_reason(reason: Option<&str>) -> &'static str {
 /// Appends capture wait/snapshot notices and per-field accepted sample
 /// summaries to an ordinary `cqlmatic check` result.
 pub(crate) fn append_check_feedback(
-    state_path: &Path,
+    selected: &Selected,
     state: &InventoryState,
     query: &str,
     wait: &CaptureWaitState,
     analysis: &mut Analysis,
 ) {
+    let state_path = selected.path.as_path();
     let snapshot_desc = format!(
         "updated {}, {} captured observation(s)",
         state.updated_at,
@@ -1696,9 +1709,7 @@ pub(crate) fn append_check_feedback(
         ));
     } else {
         let captures_dir = super::captures_directory(state_path);
-        let hooks_configured = captures_dir
-            .as_ref()
-            .is_some_and(|dir| dir.join("hooks.json").is_file());
+        let hooks_configured = super::hook_note(selected).is_some();
         let tally_exists = captures_dir
             .as_ref()
             .is_some_and(|dir| dir.join("tally.json").is_file());
@@ -1830,18 +1841,19 @@ pub(crate) fn append_check_feedback(
 
     let scope_label = format_scope_list(&outcome.scopes);
     for sample in relevant_fields {
+        let field = ast::field(&sample.field);
         let prefix = match outcome.field_source {
             FieldSource::CheckRecord => format!(
-                "Accepted field {} (scope {scope_label}, observed {})",
-                sample.field, outcome.observed_at
+                "Accepted field {field} (scope {scope_label}, observed {})",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates if outcome.evidence_changed => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
+                outcome.observed_at
             ),
         };
         let detail = match sample.status {
@@ -1930,12 +1942,11 @@ pub(crate) struct CommittedSnapshotView {
 
 /// Reads capture telemetry, in-flight markers, and accepted-field outcomes
 /// strictly read-only (creates or modifies no files or directories).
-pub(crate) fn read_status(state_path: &Path, state: &InventoryState) -> CaptureStatus {
+pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> CaptureStatus {
+    let state_path = selected.path.as_path();
     let captures_dir = super::captures_directory(state_path);
     let tally_file = captures_dir.as_ref().map(|dir| dir.join("tally.json"));
-    let hooks_configured = captures_dir
-        .as_ref()
-        .is_some_and(|dir| dir.join("hooks.json").is_file());
+    let hooks_configured = super::hook_note(selected).is_some();
 
     let feedback_dir = feedback_directory(state_path);
     let meta = feedback_dir
@@ -2187,18 +2198,18 @@ pub(crate) fn render_text(out: &mut impl Write, status: &CaptureStatus) -> io::R
             .map(|sample| match sample.status {
                 FieldSampleStatus::Populated => format!(
                     "{}=populated({}/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.populated_rows.unwrap_or(0),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::EmptyInSample => format!(
                     "{}=empty-in-sample(0/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::Indeterminate => format!(
                     "{}=indeterminate({})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.reason.as_deref().unwrap_or("unknown")
                 ),
             })
@@ -2696,6 +2707,7 @@ mod tests {
             end: Some("2026-01-01T01:00:00Z".into()),
             body,
             arguments: None,
+            answered_at: discovery::timestamp(),
         }
     }
 
@@ -2706,7 +2718,7 @@ mod tests {
         let guard = begin_capture(&path, &state, &synthetic_search(query, None)).unwrap();
 
         // Read-only status reports active in-flight capture and unavailable tally.
-        let status = read_status(&path, &state);
+        let status = read_status(&Selected::given(path.clone()), &state);
         assert_eq!(status.telemetry_status, "unavailable");
         assert_eq!(status.unavailable_reason, Some("no-tally-recorded"));
         assert!(status.counts.is_none());
@@ -2817,7 +2829,7 @@ mod tests {
         assert!(crashed_path.is_file());
 
         // Read-only status detects stale marker without deleting it.
-        let status = read_status(&path, &state);
+        let status = read_status(&Selected::given(path.clone()), &state);
         assert_eq!(status.in_flight.active, 0);
         assert_eq!(status.in_flight.stale, 1);
         assert!(crashed_path.is_file());
@@ -2833,7 +2845,7 @@ mod tests {
         assert!(!wait.timed_out);
         assert!(!crashed_path.exists());
 
-        let after = read_status(&path, &state);
+        let after = read_status(&Selected::given(path.clone()), &state);
         assert_eq!(after.in_flight.active, 0);
         assert_eq!(after.in_flight.stale, 0);
         assert_eq!(after.in_flight.stale_recovered, 1);

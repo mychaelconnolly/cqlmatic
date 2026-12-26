@@ -84,12 +84,6 @@ fn text_filters_keep_expression_inputs_and_filter_only_contexts() {
                     .iter()
                     .any(|d| d.code == "CQL_ASSIGN_ALIAS")
             );
-            assert!(
-                result
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.code == "CQL_UNSUPPORTED_SCALAR_FUNCTION")
-            );
         }
         for query in [
             format!("{function}(user)"),
@@ -200,7 +194,10 @@ fn object_array_distances_have_bounded_expression_lists_and_no_scalar_result() {
             .iter()
             .any(|d| d.code == "CQL_ASSIGN_ALIAS")
     );
-    for references in ["[]", "[{}]", "[[\"alice\"]]", "\"alice\""] {
+    ready(check(
+        r#"text:editDistanceAsArray(target=user,references="alice",maxDistance=5)"#,
+    ));
+    for references in ["[]", "[{}]", "[[\"alice\"]]"] {
         assert_ne!(
             check(&format!(
                 "text:editDistanceAsArray(target=user,references={references},maxDistance=5)"
@@ -295,7 +292,11 @@ fn default_dependencies_timezone_precedence_and_output_members_keep_grounding() 
     for query in [
         r#"#repo=example | select([user]) | text:length(user) | _length=*"#,
         r#"#repo=example | select([user]) | text:editDistanceAsArray(target=user,references=["alice"],maxDistance=5) | _distance[0].distance=* | _distance[0].reference=*"#,
+        r#"#repo=example | select([@timestamp]) | time:hour() | _hour=*"#,
+        r#"#repo=example | drop(@timezone) | time:hour()"#,
         r#"#repo=example | select([@timestamp]) | time:hour(timezone="UTC",timezoneField=unobserved) | _hour=*"#,
+        r#"createEvents(["2026-01-01T00:00:00Z"]) | select(@rawstring) | parseTimestamp(field=@rawstring)"#,
+        r#"createEvents(["2026-01-01T00:00:00Z"]) | select(@rawstring) | findTimestamp()"#,
     ] {
         ready(strict(query));
     }
@@ -315,8 +316,7 @@ fn default_dependencies_timezone_precedence_and_output_members_keep_grounding() 
     for name in TIME {
         let function = catalog::function(&format!("time:{name}")).unwrap();
         let fields = function.default_read_fields(&Default::default());
-        assert!(fields.contains(&"@timestamp"));
-        assert_eq!(fields.contains(&"@timezone"), *name != "dayOfMonth");
+        assert_eq!(fields, &["@timestamp"]);
     }
 }
 
@@ -354,15 +354,18 @@ fn filters_and_computations_preserve_nested_query_effect_boundaries() {
     ready(check(
         r#"text:editDistance(target=user,reference="x",maxDistance=5,ignoreCase="true")"#,
     ));
-    ready(check(
+    for query in [
         r#"selfJoinFilter(user,where=[{text:contains(user,substring="a")}])"#,
-    ));
+        "selfJoinFilter(user,where=[{time:hour(@timestamp) | _hour>20}])",
+    ] {
+        ready(check(query));
+    }
     let request = serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"filters":[{"op":"call","function":"text:startsWith","negate":true,"args":[arg(None,field("user")),arg(Some("substring"),literal(json!("admin")))]}]}}})).unwrap();
     let generated = app::generate(request, None);
     assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
     ready(check(generated.query.as_deref().unwrap()));
     for query in [
-        "selfJoinFilter(user,where=[{time:hour(@timestamp)}])",
+        "selfJoinFilter(user,where=[{count(text:length(user))}])",
         r#"groupBy(user,function=text:length(user))"#,
     ] {
         assert_ne!(check(query).outcome, Outcome::Ready, "{query}");

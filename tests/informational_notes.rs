@@ -53,6 +53,23 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
+fn distinct_count_notes_explain_case_sensitive_values() {
+    let result = check("count(field=user, distinct=true)");
+    assert_eq!(result.outcome, Outcome::Ready);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_APPROXIMATE_DISTINCT"
+                && d.severity == Severity::Info
+                && d.message.contains("letter case")
+                && d.message.contains("lower()")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn notes_about_how_a_function_behaves_are_informational() {
     for (query, codes) in NOTES {
         let result = check(query);

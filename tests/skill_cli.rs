@@ -127,6 +127,15 @@ fn completed_setup_names_an_install_command_that_works() {
         for guide in ["MCP-COMPANION.md", "SETUP.md", "INVENTORY.md"] {
             assert!(skill.join("references").join(guide).is_file(), "{guide}");
         }
+        let guide = fs::read_to_string(skill.join("references/SETUP.md")).unwrap();
+        assert!(
+            guide.contains("with these three tools enabled"),
+            "{client:?}"
+        );
+        let role_scope = "execute_tool` can run any tool that your Falcon role permits";
+        for text in [guide.as_str(), &instructions] {
+            assert!(text.contains(role_scope), "{client:?}");
+        }
         assert!(
             String::from_utf8(output.stdout)
                 .unwrap()
@@ -168,6 +177,122 @@ fn install_honours_relocated_client_homes_and_an_explicit_directory() {
         .unwrap();
     assert!(output.status.success());
     assert!(explicit.join("cqlmatic-companion/SKILL.md").is_file());
+}
+
+#[test]
+fn install_accepts_the_installed_folder_as_the_destination() {
+    let home = Temp::new();
+    let skill = home.0.join("cqlmatic-companion");
+    for (dir, expected) in [
+        (&home.0, "9 created, 0 updated, 0 unchanged."),
+        (&skill, "0 created, 0 updated, 9 unchanged."),
+    ] {
+        let output = cqlmatic(&home.0)
+            .args(["skill", "install", "--dir"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(expected),
+            "{output:?}"
+        );
+    }
+    assert!(!skill.join("cqlmatic-companion").exists());
+}
+
+#[test]
+fn empty_client_home_uses_the_client_default() {
+    let home = Temp::new();
+    for (variable, client, expected) in [
+        ("CLAUDE_CONFIG_DIR", "claude-code", ".claude"),
+        ("COPILOT_HOME", "copilot-cli", ".agents"),
+    ] {
+        let output = cqlmatic(&home.0)
+            .current_dir(&home.0)
+            .env(variable, "")
+            .args(["skill", "install", "--client", client])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            home.0
+                .join(expected)
+                .join("skills/cqlmatic-companion/SKILL.md")
+                .is_file()
+        );
+    }
+    assert!(!home.0.join("skills").exists());
+}
+
+#[test]
+fn an_interrupted_skill_update_names_the_blocker_and_how_to_finish() {
+    let home = Temp::new();
+    let skill = home.0.join("cqlmatic-companion");
+    let guide = skill.join("references/CONTRACTS.md");
+    fs::create_dir_all(&guide).unwrap();
+    fs::write(skill.join("SKILL.md"), "older skill").unwrap();
+    let install = || {
+        cqlmatic(&home.0)
+            .args(["skill", "install", "--dir"])
+            .arg(&home.0)
+            .output()
+            .unwrap()
+    };
+    let output = install();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(
+        message.contains("CONTRACTS.md") && message.contains("not a regular file"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Some files already changed")
+            && message.contains("run the same install command again"),
+        "{message}"
+    );
+    fs::remove_dir(guide).unwrap();
+    let output = install();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("8 created, 0 updated, 1 unchanged."));
+}
+
+#[cfg(windows)]
+#[test]
+fn install_retries_when_a_guide_is_temporarily_open() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let home = Temp::new();
+    let guide = home.0.join("cqlmatic-companion/references/CONTRACTS.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(&guide, "older instructions").unwrap();
+    // Permit reads and writes while denying replacement of this path.
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&guide)
+        .unwrap();
+    let mut child = cqlmatic(&home.0)
+        .args(["skill", "install", "--dir"])
+        .arg(&home.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let marker = guide.parent().unwrap().parent().unwrap().join("SKILL.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.is_file() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started_while_locked = marker.is_file();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(handle);
+    let output = child.wait_with_output().unwrap();
+    assert!(started_while_locked, "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+    assert_ne!(fs::read_to_string(guide).unwrap(), "older instructions");
 }
 
 #[test]
