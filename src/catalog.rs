@@ -624,6 +624,14 @@ impl Function {
                     | "time:year"
             )
     }
+
+    pub fn field_pattern_argument(&self, name: &str) -> bool {
+        matches!(
+            (self.name, name),
+            ("select" | "table" | "selectLast", "fields")
+                | ("selectFromMax" | "selectFromMin", "include")
+        )
+    }
     pub fn default_read_fields(&self, args: &BTreeMap<String, &Value>) -> &'static [&'static str] {
         if self.name == "parseTimestamp" {
             return if args.contains_key("timezone") || args.contains_key("timezoneField") {
@@ -1402,7 +1410,13 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
             Step::Case(branches) => branches.iter().for_each(|p| projection_names(p, names)),
             Step::Match { field, arms } => {
                 names.insert(field.clone());
-                for (_, p) in arms {
+                for (pattern, p) in arms {
+                    if let crate::language::ast::Pattern::Predicate {
+                        call: predicate, ..
+                    } = pattern
+                    {
+                        call(predicate, names);
+                    }
                     projection_names(p, names);
                 }
             }
@@ -1518,6 +1532,15 @@ pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
 pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     let resolved = resolve(call)?;
     let args = &resolved.arguments;
+    if matches!(
+        resolved.function.name,
+        "selectLast" | "selectFromMax" | "selectFromMin"
+    ) && args.iter().any(|(name, value)| {
+        resolved.function.field_pattern_argument(name)
+            && fields(value).iter().any(|field| field.contains(['*', '?']))
+    }) {
+        return None;
+    }
     let argument_fields = |name: &str| args.get(name).map(|v| fields(v)).unwrap_or_default();
     let mut outputs = BTreeSet::new();
     let mut retains = false;

@@ -942,14 +942,9 @@ fn finish(
             Diagnostic::error("CQL_RECORD_KIND_AMBIGUOUS", message)
         });
     }
-    for field in dropped {
+    for (field, diagnostic) in dropped {
         if !report.dropped.contains(&field) {
-            result.diagnostics.push(Diagnostic::warning(
-                "CQL_DROPPED_FIELD",
-                format!(
-                    "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
-                ),
-            ));
+            result.diagnostics.push(diagnostic);
         }
     }
     let compared: BTreeSet<_> = result
@@ -1007,6 +1002,7 @@ impl FamilyConstraint {
 
 #[derive(Clone)]
 struct Requirement {
+    stage_range: Option<(usize, usize)>,
     target: Option<String>,
     array: bool,
     scope: Scope,
@@ -1047,6 +1043,7 @@ impl Requirement {
     }
 }
 struct GroundingScan<'a> {
+    stage_range: Option<(usize, usize)>,
     projection_names: crate::catalog::ProjectionNames<'a>,
     strict_query: Option<&'a str>,
     literal_equalities: bool,
@@ -1637,6 +1634,7 @@ fn requirements<'a>(
     grounding: &'a mut Grounding,
 ) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
     let mut out = GroundingScan {
+        stage_range: None,
         projection_names: crate::catalog::ProjectionNames::new(p),
         strict_query: context.require_observed.then_some(query),
         literal_equalities: context.require_observed && !takes_parameters(query),
@@ -1710,6 +1708,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             && !state.uncertain_source
             && !state.unverified(array);
         out.requirements.push(Requirement {
+            stage_range: out.stage_range,
             target: state.field_target.clone(),
             array: suffix.is_empty(),
             scope: state.scope.clone(),
@@ -1754,6 +1753,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
     let array = field.ends_with("[]");
     let unavailable = state.absent(field);
     out.requirements.push(Requirement {
+        stage_range: out.stage_range,
         target: state.field_target.clone(),
         array: false,
         scope: state.scope.clone(),
@@ -1786,6 +1786,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
     let field = local_field(state, array);
     let unavailable = state.array_absent(&field);
     out.requirements.push(Requirement {
+        stage_range: out.stage_range,
         target: state.field_target.clone(),
         array: true,
         scope: state.scope.clone(),
@@ -1809,6 +1810,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
 
 fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
     out.requirements.push(Requirement {
+        stage_range: out.stage_range,
         target: state.field_target.clone(),
         array: false,
         scope: state.scope.clone(),
@@ -1888,6 +1890,7 @@ fn correlation_inputs(
 ) -> Option<Flow> {
     // Trace only paths that have not aggregated. The ordinary scan records all query reads.
     let mut trace = GroundingScan {
+        stage_range: None,
         projection_names: crate::catalog::ProjectionNames::new(pipeline),
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
@@ -1909,6 +1912,7 @@ fn correlation_inputs(
         state = scan_pipeline(
             &Pipeline {
                 advisories: vec![],
+                step_ranges: vec![],
                 steps: pipeline.steps[start..index].to_vec(),
             },
             state,
@@ -1931,6 +1935,7 @@ fn correlation_inputs(
                     let incoming = scan_pipeline(
                         &Pipeline {
                             advisories: vec![],
+                            step_ranges: vec![],
                             steps: vec![Step::Match {
                                 field: field.clone(),
                                 arms: vec![(pattern.clone(), Pipeline::default())],
@@ -1954,6 +1959,7 @@ fn correlation_inputs(
     Some(scan_pipeline(
         &Pipeline {
             advisories: vec![],
+            step_ranges: vec![],
             steps: pipeline.steps[start..].to_vec(),
         },
         state,
@@ -2285,10 +2291,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             }
         } else if role == crate::catalog::ArgumentRole::InputField {
             for field in fields_of(value) {
-                if matches!(resolved.function.name, "select" | "table")
-                    && name == "fields"
-                    && field.contains(['*', '?'])
-                {
+                if resolved.function.field_pattern_argument(name) && field.contains(['*', '?']) {
                     if state.available.is_none() || state.unverified(&field) {
                         add_unknown(state, &field, out);
                     }
@@ -2369,6 +2372,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                         Value::Call(call) => Some(scan_pipeline(
                             &Pipeline {
                                 advisories: vec![],
+                                step_ranges: vec![],
                                 steps: vec![Step::Call(call.clone())],
                             },
                             local,
@@ -2915,11 +2919,22 @@ fn event_filters(
 
 // What a `match` arm says about its field. The arm `*` says nothing.
 fn arm_filter(field: &str, pattern: &Pattern) -> Option<Filter> {
-    (!matches!(pattern, Pattern::Any)).then(|| Filter::Compare {
-        field: field.into(),
-        op: "=".into(),
-        value: pattern.clone(),
-    })
+    match pattern {
+        Pattern::Any => None,
+        Pattern::Predicate { call, negated } => {
+            let filter = Filter::Call(call.clone());
+            Some(if *negated {
+                Filter::Not(Box::new(filter))
+            } else {
+                filter
+            })
+        }
+        _ => Some(Filter::Compare {
+            field: field.into(),
+            op: "=".into(),
+            value: pattern.clone(),
+        }),
+    }
 }
 
 fn collect_event_filter(
@@ -3026,7 +3041,14 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     }
     let semantic_steps: Vec<_> = p.steps.iter().map(Step::semantic).collect();
     let mut next_event_block = 0;
+    let enclosing_range = out.stage_range;
     for (index, step) in semantic_steps.iter().enumerate() {
+        out.stage_range = p
+            .step_ranges
+            .get(index)
+            .filter(|range| !range.is_empty())
+            .map(|range| (range.start, range.end))
+            .or(enclosing_range);
         let step = step.as_ref();
         if let Some(query) = out.strict_query
             && index == next_event_block
@@ -3064,6 +3086,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     state = scan_pipeline(
                         &Pipeline {
                             advisories: vec![],
+                            step_ranges: vec![],
                             steps: vec![Step::Call(call)],
                         },
                         state,
@@ -3092,13 +3115,20 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 state = merge_branches(&state, results, out.ignore_event);
             }
             Step::Match { field, arms } => {
-                add(&state, field, out);
+                if arms.iter().any(|(pattern, _)| {
+                    !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                }) {
+                    add(&state, field, out);
+                }
                 let results = arms
                     .iter()
                     .map(|(pattern, p)| {
                         let mut branch = state.clone();
                         if let Some(filter) = arm_filter(field, pattern) {
                             constrain(&mut branch, &[Step::Filter(filter)], out.ignore_event);
+                        }
+                        if let Pattern::Predicate { call, negated } = pattern {
+                            scan_call(call, &branch, out, *negated);
                         }
                         scan_pipeline(p, branch, out)
                     })
@@ -3436,6 +3466,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
             .unwritten_removals
             .extend(state.removed.difference(&removed).cloned().chain(removing));
     }
+    out.stage_range = enclosing_range;
     state
 }
 
@@ -3881,6 +3912,30 @@ fn record_kind_gaps(
     }
 }
 
+fn record_stage<K: Ord>(
+    locations: &mut BTreeMap<K, Option<(usize, usize)>>,
+    key: K,
+    location: Option<(usize, usize)>,
+) {
+    locations
+        .entry(key)
+        .and_modify(|existing| {
+            if *existing != location {
+                *existing = None;
+            }
+        })
+        .or_insert(location);
+}
+
+fn common_stage(
+    mut locations: impl Iterator<Item = Option<(usize, usize)>>,
+) -> Option<(usize, usize)> {
+    let first = locations.next()??;
+    locations
+        .all(|location| location == Some(first))
+        .then_some(first)
+}
+
 fn ground(
     pipeline: &Pipeline,
     query: &str,
@@ -3888,7 +3943,7 @@ fn ground(
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
     prevalidated: Option<&[Vec<environment::LegacyField>]>,
-) -> (Grounding, BTreeSet<String>, Vec<Diagnostic>) {
+) -> (Grounding, BTreeMap<String, Diagnostic>, Vec<Diagnostic>) {
     let mut g = Grounding {
         policy: context.into(),
         ..Grounding::default()
@@ -3903,7 +3958,7 @@ fn ground(
         if prevalidated.is_none() && p.validate().is_err() {
             g.conflicting
                 .push("Pack integrity or version validation failed.".into());
-            return (g, BTreeSet::new(), Vec::new());
+            return (g, BTreeMap::new(), Vec::new());
         }
         if context
             .environment
@@ -3912,7 +3967,7 @@ fn ground(
         {
             g.conflicting
                 .push("Cloud, tenant or searchable target conflicts with selected pack.".into());
-            return (g, BTreeSet::new(), Vec::new());
+            return (g, BTreeMap::new(), Vec::new());
         }
     }
     let mut kind_packs = pack.into_iter().collect::<Vec<_>>();
@@ -3926,7 +3981,7 @@ fn ground(
         {
             g.conflicting
                 .push("Query evidence conflicts with the selected environment identity.".into());
-            return (g, BTreeSet::new(), Vec::new());
+            return (g, BTreeMap::new(), Vec::new());
         }
         if evidence.query_observations.len() > 1000
             || evidence.captured_observations.len() > 1000
@@ -3941,7 +3996,7 @@ fn ground(
         {
             g.conflicting
                 .push("Query observation integrity, identity or budget validation failed.".into());
-            return (g, BTreeSet::new(), Vec::new());
+            return (g, BTreeMap::new(), Vec::new());
         }
         if let Some(active) = evidence.active_pack {
             let same_pack = pack.is_some_and(|p| std::ptr::eq(p, active));
@@ -3950,7 +4005,7 @@ fn ground(
             {
                 g.conflicting
                     .push("Active pack integrity or environment validation failed.".into());
-                return (g, BTreeSet::new(), Vec::new());
+                return (g, BTreeMap::new(), Vec::new());
             }
             if !kind_packs
                 .iter()
@@ -3967,7 +4022,7 @@ fn ground(
         {
             g.conflicting
                 .push("Inventory state conflicts with the selected environment identity.".into());
-            return (g, BTreeSet::new(), Vec::new());
+            return (g, BTreeMap::new(), Vec::new());
         }
     }
     let primary_target = pack
@@ -4190,8 +4245,17 @@ fn ground(
         })
     });
     let mut listing_cache = BTreeMap::<&str, SourceListing>::new();
-    let mut dropped = BTreeSet::new();
+    let mut dropped = BTreeMap::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
+    let mut unexported_locations = BTreeMap::new();
+    let mut field_locations = BTreeMap::new();
+    let mut source_locations = BTreeMap::new();
+    let warning_at = |code, message, location: Option<(usize, usize)>| {
+        let mut diagnostic = Diagnostic::warning(code, message);
+        diagnostic.span =
+            location.map(|(start, end)| Box::new(language::ast::span(query, start, end)));
+        diagnostic
+    };
     let mut unmapped_selections = BTreeSet::new();
     let mut selected_sources = BTreeMap::new();
     let kind_reads: Vec<_> = reads
@@ -4219,6 +4283,23 @@ fn ground(
         .map(|(_, source)| format!("{:?}", source.id.chars().take(100).collect::<String>()))
         .collect();
     for r in reads {
+        if pack.is_some() {
+            record_stage(&mut field_locations, r.field.clone(), r.stage_range);
+            let selector = match r.field.as_str() {
+                "#repo" => r.scope.repo.as_ref().map(|repo| (true, repo)),
+                "#type" => r.scope.type_.as_ref().map(|type_| (false, type_)),
+                _ => None,
+            };
+            if let Some((is_repo, value)) = selector
+                && r.case_literals.contains(value)
+            {
+                record_stage(
+                    &mut source_locations,
+                    (is_repo, value.clone()),
+                    r.stage_range,
+                );
+            }
+        }
         let key = format!(
             "{}{}:{}:{}",
             r.target
@@ -4240,9 +4321,10 @@ fn ground(
                 g.missing
                     .push(format!("{key}: not exported by preceding query."));
             } else if r.removed {
-                dropped.insert(r.field.clone());
+                record_stage(&mut dropped, r.field.clone(), r.stage_range);
             }
             if lenient && let Some(source) = r.unexported_by {
+                record_stage(&mut unexported_locations, source.clone(), r.stage_range);
                 unexported.entry(source).or_default().insert(r.field);
             }
             continue;
@@ -4794,6 +4876,7 @@ fn ground(
     let mut warnings = unexported
         .into_iter()
         .map(|(source, fields)| {
+            let location = unexported_locations.get(&source).copied().flatten();
             let listed = fields.iter().cloned().collect::<Vec<_>>().join(", ");
             let verb = if fields.len() == 1 { "is" } else { "are" };
             let message = match source {
@@ -4817,7 +4900,7 @@ fn ground(
                     if fields.len() == 1 { "it" } else { "each field" },
                 ),
             };
-            Diagnostic::warning("CQL_UNEXPORTED_FIELD", message)
+            warning_at("CQL_UNEXPORTED_FIELD", message, location)
         })
         .collect::<Vec<_>>();
     let observations: HashMap<_, _> = pack
@@ -4860,6 +4943,27 @@ fn ground(
                     .then_some((value, is_repo))
             })
             .collect();
+        let relevant_locations = |value: &str, is_repo| {
+            source_locations
+                .get(&(is_repo, value.to_owned()))
+                .copied()
+                .flatten()
+        };
+        let location = if lacking.is_empty() {
+            common_stage(
+                [(repo.as_deref(), true), (type_.as_deref(), false)]
+                    .into_iter()
+                    .filter_map(|(value, is_repo)| {
+                        value.map(|value| relevant_locations(value, is_repo))
+                    }),
+            )
+        } else {
+            common_stage(
+                lacking
+                    .iter()
+                    .map(|&(value, is_repo)| relevant_locations(value, is_repo)),
+            )
+        };
         let named = |is_repo: bool| if is_repo { "repo" } else { "type" };
         let head = if lacking.is_empty() {
             format!(
@@ -4922,9 +5026,10 @@ fn ground(
                 .collect();
             let advice =
                 unmapped_type_advice(&observations, &mapped, repo, type_, &conditions, accepted);
-            unmapped.push(Diagnostic::warning(
+            unmapped.push(warning_at(
                 "CQL_UNMAPPED_SOURCE",
                 format!("{head}{views}{advice}"),
+                location,
             ));
             continue;
         }
@@ -4949,9 +5054,10 @@ fn ground(
         } else {
             String::new()
         };
-        unmapped.push(Diagnostic::warning(
+        unmapped.push(warning_at(
             "CQL_UNMAPPED_SOURCE",
             format!("{head}{views}{listed}"),
+            location,
         ));
     }
     for ((repo, type_), overlap) in partial_overlaps {
@@ -5000,6 +5106,13 @@ fn ground(
         unmapped.push(diagnostic);
     }
     let names = |fields: &BTreeSet<String>| fields.iter().cloned().collect::<Vec<_>>().join(", ");
+    let field_location = |fields: &BTreeSet<String>| {
+        common_stage(
+            fields
+                .iter()
+                .map(|field| field_locations.get(field).copied().flatten()),
+        )
+    };
     for ((reviewed, other_form), fields) in parser_fields {
         let (code, description) = if reviewed {
             ("CQL_PARSER_DECLARATION", "The reviewed parser declares")
@@ -5029,13 +5142,14 @@ fn ground(
         ));
     }
     for (sources, fields) in unmapped_fields {
-        unmapped.push(Diagnostic::warning(
+        unmapped.push(warning_at(
             "CQL_UNMAPPED_FIELD",
             format!(
                 "{} {} not observed, documented or declared in the map for {sources}.",
                 names(&fields),
                 if fields.len() == 1 { "is" } else { "are" },
             ),
+            field_location(&fields),
         ));
     }
     if !tag_form_groups.is_empty() {
@@ -5044,7 +5158,10 @@ fn ground(
             .map(|source| (source.id.as_str(), source))
             .collect();
         for (group, fields) in tag_form_groups {
-            unmapped.push(tag_form_advice(&fields, &group, &sources_by_id));
+            let mut diagnostic = tag_form_advice(&fields, &group, &sources_by_id);
+            diagnostic.span = field_location(&fields)
+                .map(|(start, end)| Box::new(language::ast::span(query, start, end)));
+            unmapped.push(diagnostic);
         }
     }
     for ((sources, kind), group) in incomplete_fields {
@@ -5168,7 +5285,11 @@ fn ground(
                 )
             }
         };
-        unmapped.push(Diagnostic::warning("CQL_UNMAPPED_FIELD", message));
+        unmapped.push(warning_at(
+            "CQL_UNMAPPED_FIELD",
+            message,
+            field_location(&group.fields),
+        ));
     }
     if pack.is_none() && context.require_observed && !query_observed {
         g.missing.push(
@@ -5207,6 +5328,16 @@ fn ground(
         warnings.push(Diagnostic::warning("CQL_SELECTOR_REVIEW",
             format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
     }
+    let dropped = dropped.into_iter().map(|(field, location)| {
+        let diagnostic = warning_at(
+            "CQL_DROPPED_FIELD",
+            format!(
+                "'{field}' is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+            ),
+            location,
+        );
+        (field, diagnostic)
+    }).collect();
     (g, dropped, warnings)
 }
 

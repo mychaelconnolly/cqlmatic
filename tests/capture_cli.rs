@@ -3076,7 +3076,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
             assert_eq!(
                 denial(dir.ask(client, gateway, "third-party", "#type=synthetic | limit 20")),
                 format!(
-                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
+                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD at line 1, column 19: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
                 )
             );
             assert_eq!(
@@ -3315,7 +3315,10 @@ fn guard_uses_the_map_only_for_its_own_view_and_writes_nothing() {
     let before = snapshot(&dir.0);
     let unmapped = "#type=unmapped_type | count()";
     let reason = denial(dir.ask("claude-code", false, "third-party", unmapped));
-    assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
+    assert!(
+        reason.contains("\n- CQL_UNMAPPED_SOURCE at line 1, column 1: "),
+        "{reason}"
+    );
     // The map belongs to the view third-party; a search of another view, or of search-all when
     // the call names no repository, is checked without it.
     assert_eq!(dir.ask("codex", false, "other-view", unmapped), None);
@@ -3410,7 +3413,10 @@ fn guard_never_denies_an_outstanding_discovery_probe() {
         assert_eq!(home.guard(client, payload.to_string().as_bytes()), None);
         // The same query outside the probe's exact arguments is an ordinary search.
         let reason = denial(home.guard(client, pre_probe(client, &moved).to_string().as_bytes()));
-        assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
+        assert!(
+            reason.contains("\n- CQL_UNMAPPED_SOURCE at line 1, column 1: "),
+            "{reason}"
+        );
     }
 }
 
