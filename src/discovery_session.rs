@@ -1205,6 +1205,7 @@ fn init_resumable_with_owner(
 ) -> Result<StepOutput, Diagnostic> {
     // Hold the state lock throughout initialization; a partially initialized run is never exposed.
     discovery::validate_request(&request)?;
+    discovery::refuse_unusable_names(&request)?;
     if request.scout_only && transport != Transport::Native {
         return Err(error(
             "DISCOVERY_TRANSPORT",
