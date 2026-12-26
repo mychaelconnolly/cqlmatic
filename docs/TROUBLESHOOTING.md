@@ -20,6 +20,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | --- | --- |
 | `CLI_INPUT` | Select one compatible input mode; pair recipe/params or assessment query/result; check mode-specific flags. Bare invocation is an error. |
 | `REQUEST_JSON`, `RECIPE_JSON`, `SETUP_REQUEST_JSON`, `INVENTORY_INPUT` | Check required fields, discriminators (`mode`, recipe tag, setup `type`, inventory `kind`), unknown fields, UTF-8 and input budgets. Use the right schema **subschema**, not an exported wrapper. |
+| Unexpected verdict, `Unterminated string` or `unexpected argument` for a query typed in PowerShell | Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside an inline query, so `check` judges other text. Save the query in a UTF-8 file and use `check --file FILE`. |
 | `REQUEST_VERSION`, `SETUP_VERSION` | Send supported version `1`; changing the number does not migrate old state or evidence. |
 | `OUTPUT_IO`, `SETUP_OUTPUT` | Output pipe/file failed. Preserve prior stream rows and inspect persisted workflow state before retrying side effects. Inventory output failures may use `INVENTORY_INPUT`. |
 | `CQL_INTENT_UNRESOLVED`, `CQL_UNSUPPORTED_INTENT` | Supply explicit names, quote text with JSON escaping, state missing policy, parenthesize mixed Boolean operators, or use a typed plan for grammar limits. |
