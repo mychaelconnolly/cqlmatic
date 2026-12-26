@@ -1838,18 +1838,19 @@ pub(crate) fn append_check_feedback(
 
     let scope_label = format_scope_list(&outcome.scopes);
     for sample in relevant_fields {
+        let field = ast::field(&sample.field);
         let prefix = match outcome.field_source {
             FieldSource::CheckRecord => format!(
-                "Accepted field {} (scope {scope_label}, observed {})",
-                sample.field, outcome.observed_at
+                "Accepted field {field} (scope {scope_label}, observed {})",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates if outcome.evidence_changed => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
+                outcome.observed_at
             ),
         };
         let detail = match sample.status {
