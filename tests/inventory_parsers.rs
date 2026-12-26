@@ -504,9 +504,9 @@ fn observed_pack() -> Pack {
             "evidence":{"observed":true,"observation_window":format!("{START}/{NOW}")},
             "provenance_ids":["prov:complete"]})],
         fields:vec![json!({"id":"env:field:complete","source_id":sid,"path":"user",
-            "data_type":"unknown","evidence_kind":"observed","coverage":{"observed":true},"provenance_ids":["prov:complete"]})],
+            "data_type":"unknown","is_tag":false,"observation_window":format!("{START}/{NOW}"),"evidence_kind":"observed","coverage":{"observed":true},"provenance_ids":["prov:complete"]})],
         provenance: vec![json!({"id":"prov:complete","source_type":"mcp-observation","canonical_source":"Synthetic saved response",
-            "retrieved_at":NOW,"redaction_status":"none","coverage_status":"observed-only"})],
+            "retrieved_at":NOW,"observation_window":format!("{START}/{NOW}"),"redaction_status":"none","coverage_status":"observed-only"})],
         ..PackData::default()
     }).unwrap()
 }
@@ -541,7 +541,7 @@ fn full_with_parser(p1: &ParserSnapshot) -> (InventoryState, Pack) {
     };
     state.packs.push(reference.clone());
     state.active_pack = Some(reference);
-    state.discovery_runs.push(serde_json::from_value(json!({"state_path":"synthetic-run.json","pack_path":"synthetic-pack.json","receipt_path":"synthetic-receipt.json","start":START,"end":NOW,"source_ids":[state.sources[0].id],"value_fields":[],"max_queries":20,"max_seconds":300,"answered":5,"elapsed_seconds":1.0,"status":"complete"})).unwrap());
+    state.discovery_runs.push(serde_json::from_value(json!({"state_path":"synthetic-run.json","pack_path":"synthetic-pack.json","receipt_path":"synthetic-receipt.json","start":START,"end":NOW,"source_ids":[state.sources[0].id],"value_fields":[],"max_queries":20,"max_seconds":300,"answered":5,"elapsed_seconds":1.0,"status":"complete","measured_fields":{(state.sources[0].id.clone()):["user"]}})).unwrap());
     state.reconciled_evidence_sha256 = Some(state.evidence_digest().unwrap());
     (state, pack)
 }

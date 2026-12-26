@@ -418,6 +418,7 @@ fn attach_synthetic_native_run(
             listing,
             fields: measured_fields,
             value_fields: BTreeSet::new(),
+            measured_at: BTreeSet::new(),
         },
     );
     let run_id =

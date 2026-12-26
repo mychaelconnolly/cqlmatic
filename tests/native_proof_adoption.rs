@@ -1686,6 +1686,7 @@ fn native_coverage_measurement_key_orders_end_start_retrieved_and_legacy_records
         listing: Some(true),
         fields: BTreeSet::new(),
         value_fields: BTreeSet::new(),
+        measured_at: BTreeSet::new(),
     };
 
     let earlier_end = make(

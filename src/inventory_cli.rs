@@ -978,14 +978,17 @@ fn packs_with_history(
 
 fn needed_snapshot_digests(state: &InventoryState) -> Option<BTreeSet<&str>> {
     let active = state.active_pack.as_ref()?;
+    // A map of Quick runs alone asks for no measurement proof.
+    let quick_only = state.discovery_mode == DiscoveryMode::Quick
+        && state.native_runs.is_empty()
+        && state
+            .discovery_runs
+            .iter()
+            .all(|run| run.mode == DiscoveryMode::Quick);
     let legacy_relays: BTreeSet<_> = state
         .discovery_runs
         .iter()
-        .filter(|run| {
-            run.status == "complete"
-                && run.mode == DiscoveryMode::Full
-                && run.measured_fields.is_empty()
-        })
+        .filter(|run| !quick_only && run.lacks_field_names())
         .map(|run| run.state_path.as_str())
         .collect();
     let mut needed = BTreeSet::from([active.content_digest.as_str()]);
@@ -1351,7 +1354,7 @@ fn promote_discovery(
     )? {
         review.save()?;
     }
-    let measurements = if run.mode == DiscoveryMode::Full {
+    let measurements = if run.lists_fields() {
         let (relay, report) = mcp::inspect_completed_report(Path::new(&run.state_path))?;
         verify_run_reference(state, run, &relay)?;
         Some(report)
@@ -4685,9 +4688,7 @@ fn prune_inventory(
                 if let PruneEntry::Run(index) = unit.entry
                     && unit.reference.is_some()
                     && let run = &state.discovery_runs[index]
-                    && run.mode == DiscoveryMode::Full
-                    && run.status == "complete"
-                    && run.measured_fields.is_empty()
+                    && run.lacks_field_names()
                 {
                     let (relay, report) =
                         mcp::inspect_completed_report(Path::new(&run.state_path))?;
@@ -7517,6 +7518,7 @@ fn prepare_discovery(
         mode: state.discovery_mode,
         quick_depth: state.quick_depth,
         measured_fields: Default::default(),
+        measured_at: Default::default(),
         quiet_source_ids: output.quiet_source_ids.clone().unwrap_or_default(),
         events_source_ids: vec![],
     });
@@ -11792,12 +11794,7 @@ mod tests {
         }
     }
 
-    fn source_work_run(
-        path: &Path,
-        source: &str,
-        padding: usize,
-        budget: u64,
-    ) -> (InventoryStatus, Value) {
+    fn source_work_run(path: &Path, source: &str, budget: u64) -> (InventoryStatus, Value) {
         let (_, prepared) = work_action(
             path,
             json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z",
@@ -11817,10 +11814,7 @@ mod tests {
         storage::Writer::acquire(&answer)
             .unwrap()
             .commit_bytes(
-                &serde_json::to_vec(
-                    &json!({"result":[{"events":10,"padding":"s".repeat(padding)}]}),
-                )
-                .unwrap(),
+                &serde_json::to_vec(&json!({"result":[{"events":10}]})).unwrap(),
                 MAX_STATE_BYTES,
             )
             .unwrap();
@@ -11829,6 +11823,20 @@ mod tests {
             json!({"kind":"discovery-step","answers":[{"probe_id":probe_id,"result_file":answer}]}),
             budget,
         )
+    }
+
+    /// The size of each run's evidence, as an evidence allowance counts it.
+    fn evidence_sizes(path: &Path) -> Vec<u64> {
+        load(path)
+            .unwrap()
+            .discovery_runs
+            .iter()
+            .map(|run| {
+                let (_, report) =
+                    mcp::inspect_completed_report(Path::new(&run.state_path)).unwrap();
+                serde_json::to_vec(&report.captures).unwrap().len() as u64
+            })
+            .collect()
     }
 
     #[test]
@@ -11854,7 +11862,7 @@ mod tests {
             );
             for (source, day) in [("first", 1), ("second", 2)] {
                 if kind == "run" {
-                    source_work_run(&path, source, 0, MAX_STATE_BYTES);
+                    source_work_run(&path, source, MAX_STATE_BYTES);
                     continue;
                 }
                 let data = environment::PackData {
@@ -11924,7 +11932,7 @@ mod tests {
                 "context":"Synthetic proof budget fixture","expected_sources":[{"type":"first"},{"type":"second"}]}),
             MAX_STATE_BYTES,
         );
-        let (first, action) = source_work_run(&path, "first", 8192, 0);
+        let (first, action) = source_work_run(&path, "first", 0);
         assert_eq!(action["relay"]["status"], "complete");
         assert_eq!(action["inventory_work_evidence_limited"], true);
         assert!(
@@ -11990,7 +11998,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::write(receipt, bytes).unwrap();
 
-        let (second, action) = source_work_run(&path, "second", 0, 4096);
+        // The allowance fits the evidence of one run, not of two.
+        let allowance = evidence_sizes(&path)[0] * 3 / 2;
+        let (second, action) = source_work_run(&path, "second", allowance);
         assert_eq!(action["relay"]["status"], "complete");
         assert_eq!(action["inventory_work_evidence_limited"], true);
         let stored = load(&path).unwrap();
@@ -12035,7 +12045,7 @@ mod tests {
         );
         assert!(brief["action"]["notices"][0].get("message").is_none());
 
-        let (finished, action) = source_work_run(&path, "first", 0, 4096);
+        let (finished, action) = source_work_run(&path, "first", allowance);
         assert_eq!(action["relay"]["status"], "complete");
         assert_eq!(action["inventory_work_evidence_limited"], true);
         assert!(!finished.settings_attention);
@@ -12069,19 +12079,10 @@ mod tests {
         }
         // Both runs complete without an evidence allowance, so their work stays pending.
         for source in ["first", "second"] {
-            let (_, action) = source_work_run(&path, source, 0, 0);
+            let (_, action) = source_work_run(&path, source, 0);
             assert_eq!(action["relay"]["status"], "complete");
         }
-        let sizes: Vec<u64> = load(&path)
-            .unwrap()
-            .discovery_runs
-            .iter()
-            .map(|run| {
-                let (_, report) =
-                    mcp::inspect_completed_report(Path::new(&run.state_path)).unwrap();
-                serde_json::to_vec(&report.captures).unwrap().len() as u64
-            })
-            .collect();
+        let sizes = evidence_sizes(&path);
         // The allowance fits the evidence of either run, not of both.
         let budget = *sizes.iter().max().unwrap();
         assert!(sizes.iter().sum::<u64>() > budget);
@@ -12196,7 +12197,7 @@ mod tests {
         assert_eq!(step["relay"]["status"], "failed");
         // A completed run whose pending work no evidence allowance has reached.
         action(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
-        source_work_run(&path, "second", 0, 0);
+        source_work_run(&path, "second", 0);
         let host = file(
             "host.json",
             json!({"schema_version":1,"environment":environment,"session_id":"synthetic-session",

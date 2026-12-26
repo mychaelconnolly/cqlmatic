@@ -504,6 +504,86 @@ fn refresh_lifetime_settlement_rejects_invalid_starts_and_unknown_termination() 
 }
 
 #[test]
+fn a_result_digest_in_capital_letters_settles_and_imports_the_same_result() {
+    let raw = br##"{"result":[{"#repo":"synthetic","#type":"known","events":"4"}]}"##;
+    let mut state = self::state();
+    let id = prepared(&mut state);
+    state
+        .dispatch_refresh(&id, "synthetic-session", NOW)
+        .unwrap();
+    let mut report: Value =
+        serde_json::from_slice(&settlement(&state, &id, "completed", LATER)).unwrap();
+    report["result_sha256"] = json!(cqlmatic::sha256_hex(raw).to_ascii_uppercase());
+    let report = serde_json::to_vec(&report).unwrap();
+    state.settle_refresh(&id, &report, LATER).unwrap();
+
+    // The digest still belongs to one result only.
+    let mut other = raw.to_vec();
+    other[2] = b'R';
+    assert!(state.import_refresh(&id, &other, LATER).is_err());
+    let other = br##"{"result":[{"#repo":"synthetic","#type":"known","events":"5"}]}"##;
+    assert!(state.import_refresh(&id, other, LATER).is_err());
+
+    // An inventory that an earlier release left settled this way can import the result too.
+    let mut reopened: InventoryState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    reopened.import_refresh(&id, raw, LATER).unwrap();
+    reopened.validate().unwrap();
+    let attempt = &reopened.refresh_attempts[0];
+    assert_eq!(attempt.phase, RefreshPhase::Imported);
+    let saved = attempt.settlement.as_ref().unwrap();
+    assert_eq!(
+        saved.bytes().unwrap(),
+        report,
+        "the evidence stays as it was"
+    );
+}
+
+#[test]
+fn the_final_report_of_a_refresh_is_accepted_after_any_number_of_uncertain_ones() {
+    let mut state = self::state();
+    let id = prepared(&mut state);
+    state
+        .dispatch_refresh(&id, "synthetic-session", NOW)
+        .unwrap();
+    let report = |state: &InventoryState, termination: &str, number: usize| {
+        let mut report: Value =
+            serde_json::from_slice(&settlement(state, &id, termination, LATER)).unwrap();
+        report["evidence"] = json!(format!("Synthetic host report {number}"));
+        serde_json::to_vec(&report).unwrap()
+    };
+    for number in 1..=21 {
+        let uncertain = report(&state, "unresolved", number);
+        state.settle_refresh(&id, &uncertain, LATER).unwrap();
+        assert!(state.refresh_blocked());
+    }
+    let before = serde_json::to_value(&state).unwrap();
+    let refused = state
+        .settle_refresh(&id, &report(&state, "unresolved", 22), LATER)
+        .unwrap_err();
+    assert!(refused.message.contains("settle-refresh"), "{refused:?}");
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+
+    let last = report(&state, "cancelled", 23);
+    state.settle_refresh(&id, &last, LATER).unwrap();
+    state.validate().unwrap();
+    let attempt = &state.refresh_attempts[0];
+    assert_eq!(attempt.phase, RefreshPhase::Settled);
+    assert_eq!(attempt.settlement.as_ref().unwrap().bytes().unwrap(), last);
+    let kept: Vec<_> = attempt
+        .settlement_history
+        .iter()
+        .map(|saved| saved.bytes().unwrap())
+        .collect();
+    let newest: Vec<_> = (2..=21)
+        .map(|number| report(&state, "unresolved", number))
+        .collect();
+    assert_eq!(kept, newest);
+    assert!(!state.refresh_blocked());
+    prepared(&mut state);
+}
+
+#[test]
 fn settle_before_dispatch_requires_exact_not_started_evidence() {
     let mut state = self::state();
     let id = prepared(&mut state);

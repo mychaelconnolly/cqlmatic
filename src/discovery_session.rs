@@ -613,7 +613,7 @@ pub fn earlier_release_ended(state: &State, now: &str) -> bool {
 fn attempt_ending(raw: &[u8], probe: &Probe, framing: ResultFraming) -> Option<&'static str> {
     hosted_attempt_ending_with_framing(raw, framing).or_else(|| {
         (normalize_classified(raw, true, framing).is_ok()
-            && complete_result(raw, probe, framing).is_err())
+            && complete_result(raw, probe, framing, discovery::check_answer).is_err())
         .then_some("completed-unusable")
     })
 }
@@ -1127,7 +1127,13 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 // Releases through 0.1.20 refused a listing for one name that a map cannot hold.
                 let refused_for_a_name = || {
                     historical_ended_attempts
-                        && complete_result(&raw, &attempt.probe, framing).is_ok_and(|result| {
+                        && complete_result(
+                            &raw,
+                            &attempt.probe,
+                            framing,
+                            discovery::check_measurement,
+                        )
+                        .is_ok_and(|result| {
                             let rows: Vec<_> = result.rows.into_iter().map(Value::Object).collect();
                             discovery::lists_unusable_names(&attempt.probe, &rows)
                         })
@@ -1150,7 +1156,8 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 }
             }
             if terminal && attempt.outcome == "completed" {
-                complete_result(&raw, &attempt.probe, framing).map_err(|_| tampered())?;
+                complete_result(&raw, &attempt.probe, framing, discovery::check_measurement)
+                    .map_err(|_| tampered())?;
             }
             if terminal && session.transport == Transport::Mcp && attempt.outcome == "cancelled" {
                 validate_cancellation(state, attempt, &id, &raw, None).map_err(|_| tampered())?;
@@ -1339,7 +1346,7 @@ fn init_resumable_with_owner(
     inventory_owner: Option<PathBuf>,
 ) -> Result<StepOutput, Diagnostic> {
     // Hold the state lock throughout initialization; a partially initialized run is never exposed.
-    discovery::validate_request(&request)?;
+    discovery::validate_new_request(&request)?;
     discovery::refuse_unusable_names(&request)?;
     if request.scout_only && transport != Transport::Native {
         return Err(error(
@@ -2136,6 +2143,7 @@ fn complete_result(
     raw: &[u8],
     probe: &Probe,
     framing: ResultFraming,
+    check: fn(&Probe, &[Value]) -> Result<(), Diagnostic>,
 ) -> Result<Normalized, Diagnostic> {
     let normalized = normalize_classified(raw, true, framing)?;
     if normalized.rows.len() > discovery::row_limit(&probe.query) {
@@ -2150,7 +2158,7 @@ fn complete_result(
         .cloned()
         .map(Value::Object)
         .collect::<Vec<_>>();
-    discovery::check_measurement(probe, &rows)?;
+    check(probe, &rows)?;
     Ok(normalized)
 }
 
@@ -2332,7 +2340,12 @@ fn step_resumable_locked(
         verify_fresh_result(&raw, |hash, body| {
             reused_evidence(state, earlier, hash, body)
         })?;
-        let normalized = complete_result(&raw, &attempt.probe, ResultFraming::Exact);
+        let normalized = complete_result(
+            &raw,
+            &attempt.probe,
+            ResultFraming::Exact,
+            discovery::check_answer,
+        );
         let result = match normalized {
             Ok(result) => result,
             Err(d) => {
@@ -2554,7 +2567,9 @@ fn validate_cancellation(
     for (valid, field) in [
         (evidence.schema_version == 1, "schema_version"),
         (
-            evidence.request_sha256 == state.request_sha256,
+            evidence
+                .request_sha256
+                .eq_ignore_ascii_case(&state.request_sha256),
             "request_sha256",
         ),
         (
@@ -2567,7 +2582,9 @@ fn validate_cancellation(
             "repository",
         ),
         (
-            evidence.query_sha256 == sha256_hex(attempt.probe.query.as_bytes()),
+            evidence
+                .query_sha256
+                .eq_ignore_ascii_case(&sha256_hex(attempt.probe.query.as_bytes())),
             "query_sha256",
         ),
         (evidence.start == attempt.probe.start, "start"),
@@ -3473,7 +3490,7 @@ fn accept_native_answer(
     let repository = state.request.repository();
     let session = state.session.as_mut().expect("native session");
     let attempt = &mut session.attempts[index];
-    discovery::check_measurement(&attempt.probe, &receipt.events)?;
+    discovery::check_answer(&attempt.probe, &receipt.events)?;
     if environment::parse_time(retrieved_at)? < environment::parse_time(&attempt.probe.end)? {
         return Err(error(
             "DISCOVERY_EVIDENCE",

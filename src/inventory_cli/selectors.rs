@@ -90,7 +90,7 @@ pub(super) fn review(
     supplied: Option<&str>,
     replay: bool,
 ) -> Result<BTreeSet<String>, Diagnostic> {
-    if supplied.is_some_and(|digest| digest != pack.content_digest) {
+    if supplied.is_some_and(|digest| !digest.eq_ignore_ascii_case(&pack.content_digest)) {
         return Err(Diagnostic::error(
             "PACK_SELECTOR_MISMATCH",
             "Confirmation must match the input pack. Inspect that file and verify its literal selectors.",

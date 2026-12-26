@@ -349,7 +349,7 @@ impl CapabilityAttempt {
                 report
                     .as_ref()
                     .and_then(|report| report.result_sha256.as_ref())
-                    != Some(&capture.sha256)
+                    .is_none_or(|sha256| !sha256.eq_ignore_ascii_case(&capture.sha256))
             })
         {
             return Err(fail(

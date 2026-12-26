@@ -289,6 +289,7 @@ impl Inventory {
             value_fields: Vec::new(),
             source_ids: vec![id.clone()],
             measured_fields: Default::default(),
+            measured_at: Default::default(),
             quiet_source_ids: if events { Vec::new() } else { vec![id] },
             events_source_ids: Vec::new(),
             status: if events { "complete" } else { "failed" }.into(),
@@ -599,6 +600,7 @@ fn events_of_one_type_count_for_its_repository_in_every_import_order() {
                         listing: Some(true),
                         fields: BTreeSet::new(),
                         value_fields: BTreeSet::new(),
+                        measured_at: BTreeSet::new(),
                     };
                     run.sources.insert(id, coverage);
                 } else {

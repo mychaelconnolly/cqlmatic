@@ -95,6 +95,13 @@ fn deserialize_keep_last<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
+/// Some tools write SHA-256 digests in capital letters.
+fn deserialize_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(String::deserialize(deserializer)?.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -156,11 +163,13 @@ pub enum InventoryAction {
         defer: bool,
     },
     AcknowledgeInventoryNotice {
+        #[serde(deserialize_with = "deserialize_digest")]
         snapshot_sha256: String,
         #[serde(default)]
         defer: bool,
     },
     AcknowledgeRefreshReminder {
+        #[serde(deserialize_with = "deserialize_digest")]
         cycle_sha256: String,
         #[serde(default)]
         defer: bool,
@@ -290,6 +299,7 @@ pub enum InventoryAction {
     },
     InspectParserLines {
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_id: Option<String>,
@@ -307,6 +317,7 @@ pub enum InventoryAction {
     BindParser {
         source_id: String,
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         reviewed_at: String,
         evidence: String,
@@ -318,6 +329,7 @@ pub enum InventoryAction {
     ReviewParserLines {
         source_id: String,
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         reviewed_at: String,
         groups: Vec<SemanticReviewGroup>,
@@ -332,6 +344,7 @@ pub enum InventoryAction {
     },
     ExcludeParser {
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         reviewed_at: String,
         reason: String,
@@ -491,6 +504,7 @@ pub enum BatchAction {
     BindParser {
         source_id: String,
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         reviewed_at: String,
         evidence: String,
@@ -501,6 +515,7 @@ pub enum BatchAction {
     },
     ExcludeParser {
         parser_id: String,
+        #[serde(deserialize_with = "deserialize_digest")]
         parser_sha256: String,
         reviewed_at: String,
         reason: String,
@@ -1487,9 +1502,13 @@ pub struct DiscoveryRun {
     /// Selected sources whose accepted volume answer showed events, while the run is incomplete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events_source_ids: Vec<String>,
-    /// Exact field names covered by this Full relay, retained across pack replacement and pruning.
+    /// Exact field names this relay measured, retained across pack replacement and pruning.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub measured_fields: BTreeMap<String, BTreeSet<String>>,
+    /// When the measurements of `measured_fields` were retrieved. Later measurements of the same
+    /// fields have other times. Earlier releases saved none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub measured_at: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pruned_at: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1615,6 +1634,8 @@ pub struct FieldStatus {
     pub values_saved: bool,
     pub evidence_dates: Vec<String>,
     pub not_reobserved: bool,
+    #[serde(skip)]
+    pub(crate) measurement: Option<environment::FieldMeasurement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3886,8 +3907,10 @@ impl InventoryState {
                         .as_ref()
                         .is_none_or(|s| s.termination != RefreshTermination::Completed)
                     || environment::parse_time(&result.retrieved_at)? < end
-                    || settlement.as_ref().and_then(|s| s.result_sha256.as_ref())
-                        != Some(&result.sha256)
+                    || settlement
+                        .as_ref()
+                        .and_then(|s| s.result_sha256.as_ref())
+                        .is_none_or(|sha256| !sha256.eq_ignore_ascii_case(&result.sha256))
                 {
                     return Err(fail(
                         "Refresh result requires an exact completed settlement.",
@@ -5131,12 +5154,17 @@ impl InventoryState {
             return Err(fail("Refresh already has different settlement evidence."));
         }
         if let Some(previous) = attempt.settlement.take() {
-            if attempt.settlement_history.len() >= 20 {
-                return Err(fail(
-                    "Refresh reconciliation history reached its finite limit; retain the unresolved attempt for inspection.",
-                ));
+            let history = &mut attempt.settlement_history;
+            if history.len() >= 20 {
+                if report.termination == RefreshTermination::Unresolved {
+                    return Err(fail(
+                        "Refresh reconciliation history reached its finite limit. Submit the attempt's terminal settlement with settle-refresh.",
+                    ));
+                }
+                // A terminal settlement is always recorded, in place of the oldest unresolved report.
+                history.remove(0);
             }
-            attempt.settlement_history.push(previous);
+            history.push(previous);
         }
         attempt.phase = if report.termination == RefreshTermination::Unresolved {
             RefreshPhase::Unresolved
@@ -5186,7 +5214,10 @@ impl InventoryState {
             .map_err(|_| fail("Invalid refresh settlement."))?;
         if attempt.phase != RefreshPhase::Settled
             || report.termination != RefreshTermination::Completed
-            || report.result_sha256.as_deref() != Some(sha256_hex(raw).as_str())
+            || report
+                .result_sha256
+                .as_ref()
+                .is_none_or(|sha256| !sha256.eq_ignore_ascii_case(&sha256_hex(raw)))
             || environment::parse_time(retrieved_at)?
                 < environment::parse_time(&attempt.arguments.end)?
         {
@@ -5375,6 +5406,7 @@ impl InventoryState {
         for run in &mut copy.discovery_runs {
             // Derived from the committed snapshot, including when backfilled at pruning.
             run.measured_fields.clear();
+            run.measured_at.clear();
             run.events_source_ids.clear();
             run.pruned_at = None;
             run.cleanup_pending = false;
@@ -5648,7 +5680,7 @@ impl InventoryState {
         }
         for run in &self.discovery_runs {
             if run.measured_fields.iter().any(|(id, fields)| {
-                run.mode != DiscoveryMode::Full
+                !run.lists_fields()
                     || run.status != "complete"
                     || !run.source_ids.contains(id)
                     || run.quiet_source_ids.contains(id)
@@ -5656,8 +5688,11 @@ impl InventoryState {
                     || fields.iter().any(String::is_empty)
             }) {
                 return Err(fail(
-                    "Measured relay fields require a completed Full run for a selected source with events.",
+                    "Measured relay fields require a completed run that lists fields, for a selected source with events.",
                 ));
+            }
+            for time in &run.measured_at {
+                environment::parse_time(time)?;
             }
             let mut remaining = run.source_ids.iter();
             let mut seen_quiet = BTreeSet::new();
@@ -8444,6 +8479,16 @@ impl DiscoveryRun {
         !matches!(self.status.as_str(), "complete" | "failed" | "superseded")
     }
 
+    pub fn lists_fields(&self) -> bool {
+        self.mode == DiscoveryMode::Full || self.quick_depth == QuickDepth::SourcesAndFields
+    }
+
+    /// Earlier releases saved the field names of some runs only. Those of the others are just in
+    /// the snapshot of the run.
+    pub fn lacks_field_names(&self) -> bool {
+        self.status == "complete" && self.lists_fields() && self.measured_fields.is_empty()
+    }
+
     /// Save which sources the accepted volume answers found quiet, and which with events. In a
     /// complete run every other selected source had events.
     pub fn record_volumes(&mut self, quiet: Vec<String>, events: Vec<String>) {
@@ -8481,7 +8526,7 @@ impl DiscoveryRun {
         &mut self,
         report: &discovery::DiscoverReport,
     ) -> Result<(), Diagnostic> {
-        if self.mode == DiscoveryMode::Full {
+        if self.lists_fields() {
             for capture in &report.captures {
                 if !matches!(capture.probe.kind.as_str(), "volume" | "volume-dataset") {
                     continue;
@@ -8497,6 +8542,9 @@ impl DiscoveryRun {
                     discovery::source_uses_tag_batch_policy(&report.captures, scope),
                 )?;
                 if !fields.is_empty() {
+                    let answers = fields.values().map(|(index, ..)| &report.captures[*index]);
+                    self.measured_at
+                        .extend(answers.map(|capture| capture.retrieved_at.clone()));
                     self.measured_fields
                         .insert(id, fields.into_keys().collect());
                 }
@@ -8786,26 +8834,12 @@ fn assess_source(
     if listing == FieldListingStatus::Unknown && (full_relay || listed_before) {
         listing = FieldListingStatus::Complete;
     }
-    // A later import can add fields outside the relay's verified output.
-    let imported = |p: &PackReference| p.discovery_run.is_none();
-    let imported_after_relay = full_relay
-        && (state.active_pack.as_ref().is_some_and(imported)
-            || presence_since
-                && measuring.is_some_and(|(_, r)| {
-                    let mut packs = state.packs.iter();
-                    packs.any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
-                        && packs.any(imported)
-                }));
-    if !quick && (native_measurement.is_some() || imported_after_relay) {
-        let mut credited = BTreeSet::new();
-        for (_, coverage) in &receipts {
-            credited.extend(coverage.fields.iter().cloned());
-        }
-        if full_relay && let Some(measured) = packs.relay_fields.get(&source.id) {
-            credited.extend(measured.iter().cloned());
-        }
+    // An import can bring measurements that no run of this inventory made.
+    if !quick && (native_measurement.is_some() || full_relay) {
+        let proofs = field_coverage::run_proofs(&source.id, &runs, &receipts, packs);
         for field in fields.values_mut() {
-            field.needs_measurement_proof = field.measured && !credited.contains(&field.field);
+            field.needs_measurement_proof =
+                field.measured && !proofs.iter().any(|proof| proof.covers(field));
         }
     }
     // One run measures at most 4,000 fields of a source. That many finish it, and its other listed
@@ -9177,5 +9211,6 @@ fn field_entry<'a>(
         values_saved: false,
         evidence_dates: vec![],
         not_reobserved: false,
+        measurement: None,
     })
 }

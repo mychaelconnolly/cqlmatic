@@ -182,9 +182,10 @@ fn refresh_reminder_acknowledgement_is_exact_bounded_and_preserves_due_until_lat
             .unwrap(),
     );
     let cycle = status["refresh_reminder"]["cycle_sha256"].clone();
+    let capitals = cycle.as_str().unwrap().to_ascii_uppercase();
     let acknowledged = brief_call(
         &dir.0,
-        json!({"kind":"acknowledge-refresh-reminder","cycle_sha256":cycle}),
+        json!({"kind":"acknowledge-refresh-reminder","cycle_sha256":capitals}),
     );
     assert_eq!(
         acknowledged["action"]["kind"],
@@ -544,7 +545,8 @@ fn brief_reports_and_acknowledges_the_exact_large_notice_without_evidence_text()
     let acknowledged = brief_call(
         &dir.0,
         json!({"kind":"acknowledge-inventory-notice",
-        "snapshot_sha256":current["snapshot_sha256"],"defer":true}),
+        "snapshot_sha256":current["snapshot_sha256"].as_str().unwrap().to_ascii_uppercase(),
+        "defer":true}),
     );
     assert_eq!(acknowledged["action"]["acknowledged_snapshot"], current);
     assert_eq!(acknowledged["status"]["notification_snapshot"], Value::Null);
