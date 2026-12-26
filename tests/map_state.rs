@@ -1,0 +1,404 @@
+//! What status says about a map stays true: a check, a presence check, a failed run that was
+//! repeated and a change of mode do not reopen finished work.
+#[path = "support/cli.rs"]
+mod cli_support;
+
+use cqlmatic::{contracts::Scope, discovery};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const SERVER: &str = "synthetic-server";
+const VIEW: &str = "search-all";
+
+/// Events and field names per `#type` of `synthetic_repo`.
+type World<'a> = &'a [(&'a str, u64, &'a [&'a str])];
+const ALPHA: World = &[("alpha", 100, &["user", "action"])];
+const NO_ALPHA: World = &[("alpha", 0, &[])];
+
+struct Map(PathBuf);
+
+impl Map {
+    /// An inventory of `types` in the given mode, without a census.
+    fn new(mode: Value, types: &[&str]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cqlmatic-map-state-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let map = Self(path);
+        map.act(mode);
+        map.confirm(types);
+        map
+    }
+
+    /// A finished map of `alpha`: one run and its reconciliation.
+    fn finished(mode: Value) -> Self {
+        let map = Self::new(mode, &["alpha"]);
+        assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+        map.review("alpha");
+        map.reconcile();
+        assert!(complete(&map.brief()), "{}", map.brief());
+        map
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("inventory").join("state.json")
+    }
+
+    fn saved(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.state()).unwrap()).unwrap()
+    }
+
+    fn file(&self, name: &str, value: &Value) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+
+    fn act(&self, action: Value) -> Value {
+        let request = self.file("request.json", &json!({"schema_version":1,"action":action}));
+        let output = cli_support::command_in(&self.0)
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(self.state())
+            .arg("--request")
+            .arg(request)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{action}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn status_output(&self, flags: &[&str]) -> String {
+        let output = cli_support::command_in(&self.0)
+            .arg("status")
+            .args(flags)
+            .arg("--state")
+            .arg(self.state())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn status(&self) -> Value {
+        serde_json::from_str(&self.status_output(&["--json"])).unwrap()
+    }
+
+    fn brief(&self) -> Value {
+        serde_json::from_str(&self.status_output(&["--json", "--brief"])).unwrap()
+    }
+
+    fn source(&self, type_: &str) -> Value {
+        let status = self.status();
+        let mut sources = status["sources"].as_array().unwrap().iter();
+        sources
+            .find(|source| source["source_id"] == id(type_))
+            .unwrap()
+            .clone()
+    }
+
+    fn check(&self, query: &str, flags: &[&str]) -> Value {
+        let output = cli_support::command_in(&self.0)
+            .args(["check", query, "--json", "--inventory-state"])
+            .arg(self.state())
+            .args(flags)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+    }
+
+    fn confirm(&self, types: &[&str]) {
+        self.act(
+            json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+            "context":"Synthetic map","expected_sources":types.iter()
+                .map(|type_| scope(type_)).collect::<Vec<_>>()}),
+        );
+    }
+
+    fn review(&self, type_: &str) {
+        self.act(
+            json!({"kind":"review-source","source_id":id(type_),"purpose":"Synthetic events",
+            "data_model":"Synthetic model","reviewed_at":day(20),"evidence":"Synthetic review"}),
+        );
+        self.act(
+            json!({"kind":"parser-not-applicable","source_id":id(type_),"reviewed_at":day(20),
+            "reason":"falcon-sensor-native","evidence":"Synthetic native source"}),
+        );
+    }
+
+    fn reconcile(&self) {
+        self.act(json!({"kind":"reconcile","reviewed_at":day(20)}));
+    }
+
+    fn census(&self, window: (&str, &str), rows: &[(&str, u64)]) {
+        let plan = self.act(
+            json!({"kind":"prepare-scout","environment":environment(),"start":window.0,
+            "end":window.1,"max_seconds":60}),
+        );
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(type_, events)| json!({"#repo":"synthetic_repo","#type":type_,"events":events}))
+            .collect();
+        let file = self.file("census.json", &json!({"result":rows}));
+        self.act(
+            json!({"kind":"import-scout","result_file":file,"retrieved_at":window.1,
+            "arguments":plan["action"]["arguments"]}),
+        );
+    }
+
+    /// One relayed run over the given day, answered to its end.
+    fn run(&self, start: u32, types: &[&str], world: World) -> String {
+        self.run_over((&day(start), &day(start + 1)), types, world, 300)
+    }
+
+    fn run_over(
+        &self,
+        window: (&str, &str),
+        types: &[&str],
+        world: World,
+        max_queries: u32,
+    ) -> String {
+        self.act(
+            json!({"kind":"prepare-discovery","start":window.0,"end":window.1,
+            "max_queries":max_queries,"max_seconds":3600,
+            "source_ids":types.iter().map(|type_| id(type_)).collect::<Vec<_>>()}),
+        );
+        let mut reply = self.act(json!({"kind":"next-probe"}));
+        loop {
+            let action = &reply["action"];
+            if action["state"] != "probe" {
+                return action["state"].as_str().unwrap().to_owned();
+            }
+            let probe = &action["probe"];
+            let query = probe["arguments"]["query_string"].as_str().unwrap();
+            let file = self.file("answer.json", &json!({"result":rows(query, world)}));
+            reply = self.act(json!({"kind":"next-probe","run_index":action["run_index"],
+                "answer":{"probe_id":probe["probe_id"],"result_file":file}}));
+        }
+    }
+
+    /// A search that the agent made itself, as the capture hook receives it.
+    fn capture(&self, query: &str, rows: Value) {
+        let payload = json!({"hook_event_name":"PostToolUse",
+            "tool_name":format!("mcp__{SERVER}__falcon_search_ngsiem"),
+            "tool_input":{"repository":VIEW,"query_string":query,"start":day(1),"end":day(2)},
+            "tool_response":json!({"result":rows}).to_string()});
+        let mut child = cli_support::command_in(&self.0)
+            .args(["env", "capture", "--client", "claude-code", "--server"])
+            .args([SERVER, "--state"])
+            .arg(self.state())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn day(day: u32) -> String {
+    format!("2026-01-{day:02}T00:00:00Z")
+}
+
+fn environment() -> Value {
+    json!({"cloud":"us1","tenant":"0".repeat(32),"view":VIEW})
+}
+
+fn scope(type_: &str) -> Scope {
+    Scope {
+        repo: Some("synthetic_repo".into()),
+        type_: Some(type_.into()),
+        event: None,
+    }
+}
+
+fn id(type_: &str) -> String {
+    discovery::source_id(&scope(type_))
+}
+
+fn quick(depth: &str) -> Value {
+    json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":depth})
+}
+
+fn full() -> Value {
+    json!({"kind":"set-discovery-mode","mode":"full"})
+}
+
+/// The answer of a tenant that holds `world`.
+fn rows(query: &str, world: World) -> Value {
+    let (_, events, fields) = world
+        .iter()
+        .find(|(type_, _, _)| query.contains(&format!("#type = \"{type_}\"")))
+        .unwrap_or_else(|| panic!("no source for {query}"));
+    if let Some((_, rest)) = query.split_once("| fieldset()") {
+        let limit = rest
+            .trim()
+            .strip_prefix("| head(")
+            .map_or(usize::MAX, |n| n.trim_end_matches(')').parse().unwrap());
+        let listed = fields.iter().take(limit);
+        json!(
+            listed
+                .map(|field| json!({"field":field}))
+                .collect::<Vec<_>>()
+        )
+    } else if query.contains("groupBy([#event.dataset]") {
+        json!([{"total":events}])
+    } else if query.contains("stats([count(as=total)") {
+        let mut row = json!({"total":events});
+        for (index, part) in query.split("count(field=").skip(1).enumerate() {
+            let known = fields
+                .iter()
+                .any(|field| part.starts_with(field) || part.starts_with(&format!("\"{field}\"")));
+            row[format!("c{index}")] = json!(if known { *events } else { 0 });
+        }
+        json!([row])
+    } else if query.contains("| select([") {
+        json!([])
+    } else if query.ends_with("count(as=events)") {
+        json!([{"events":events}])
+    } else {
+        panic!("unexpected search {query}")
+    }
+}
+
+fn complete(brief: &Value) -> bool {
+    brief["quick_scope_complete"] == true || brief["selected_scope_complete"] == true
+}
+
+fn has(result: &Value, code: &str) -> bool {
+    let mut diagnostics = result["diagnostics"].as_array().unwrap().iter();
+    diagnostics.any(|d| d["code"] == code)
+}
+
+fn next_action(brief: &Value) -> &str {
+    brief["completion_detail"]["next_action"].as_str().unwrap()
+}
+
+fn notices(brief: &Value) -> Vec<&str> {
+    let notices = brief["notices"].as_array().unwrap().iter();
+    notices.map(|n| n["code"].as_str().unwrap()).collect()
+}
+
+/// What a check may not change. Only the number of suggestions can grow.
+fn state_of(map: &Map) -> Value {
+    let mut brief = map.brief();
+    brief["counts"]["unverified_leads"] = json!(0);
+    brief
+}
+
+const MISSPELLED: &[&str] = &[
+    "#repo=synthetic_repo #type=alpah | usr=* | count()",
+    "#type=alpah | count()",
+    "#repo=synthetic_repo (#type=alpah or #type=beta) | count()",
+    "// cqlmatic accept CQL_UNMAPPED_SOURCE: a new source\n#repo=other_repo #type=other | count()",
+];
+
+#[test]
+fn a_check_does_not_change_what_a_finished_map_says() {
+    for mode in [quick("sources-and-fields"), full()] {
+        let map = Map::finished(mode);
+        let before = state_of(&map);
+        for query in MISSPELLED {
+            for flags in [&[][..], &["--require-observed"]] {
+                let result = map.check(query, flags);
+                assert!(has(&result, "CQL_UNMAPPED_SOURCE"), "{result}");
+                assert!(!has(&result, "CQL_INVENTORY_PENDING"), "{result}");
+                assert_eq!(state_of(&map), before, "{query} {flags:?}");
+            }
+        }
+        assert_eq!(map.saved()["pending_inventory"], json!([]));
+
+        let request = map.file(
+            "generate.json",
+            &json!({"schema_version":1,"input":{"mode":"plan",
+                "plan":{"source":{"repo":"synthetic_repo","type":"alpah"},"filters":[]}}}),
+        );
+        let output = cli_support::command_in(&map.0)
+            .args(["generate", "--json", "--request"])
+            .arg(request)
+            .arg("--inventory-state")
+            .arg(map.state())
+            .output()
+            .unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!has(&result, "CQL_INVENTORY_PENDING"), "{result}");
+        assert_eq!(state_of(&map), before);
+    }
+}
+
+#[test]
+fn a_check_keeps_a_map_whose_only_source_is_known_quiet() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], NO_ALPHA), "failed");
+    map.act(
+        json!({"kind":"confirm-quiet-source","source_id":id("alpha"),
+        "reason":"Switched off","reviewed_at":day(20)}),
+    );
+    map.reconcile();
+    let before = state_of(&map);
+    assert_eq!(before["complete_except_known_quiet"], true, "{before}");
+    map.check("#repo=other_repo | count()", &[]);
+    assert_eq!(state_of(&map), before);
+}
+
+#[test]
+fn a_search_with_rows_adds_its_source_and_status_names_both_ways_on() {
+    let query = "#repo=synthetic_repo #type=beta | select([user])";
+    let open = |map: &Map| {
+        map.check(query, &[]);
+        map.capture(query, json!([{"user":"example"}]));
+        let brief = map.brief();
+        assert_eq!(brief["counts"]["pending_inventory"], 1, "{brief}");
+        assert!(!complete(&brief), "{brief}");
+        let step = next_action(&brief).to_owned();
+        for word in ["confirm-target", "exclude-inventory-work", "spelling"] {
+            assert!(step.contains(word), "{word}: {step}");
+        }
+        assert!(!step.contains("parser"), "{step}");
+        let work = map.saved()["pending_inventory"][0].clone();
+        assert_eq!(work["source"]["type"], "beta");
+        work
+    };
+
+    // The source does not exist: its entry goes, and the map is complete as before.
+    let map = Map::finished(quick("sources-and-fields"));
+    let work = open(&map);
+    map.act(
+        json!({"kind":"exclude-inventory-work","reason":"A misspelled type",
+        "reviewed_at":day(20),"work":[{"id":work["id"],"revision":work["revision"]}]}),
+    );
+    map.reconcile();
+    let brief = map.brief();
+    assert!(complete(&brief), "{brief}");
+    assert_eq!(brief["settings_attention"], false, "{brief}");
+
+    // The source exists: it is confirmed and measured like any other.
+    let map = Map::finished(quick("sources-and-fields"));
+    open(&map);
+    map.confirm(&["alpha", "beta"]);
+    assert_eq!(map.run(2, &["beta"], &[("beta", 5, &["user"])]), "complete");
+    map.reconcile();
+    let brief = map.brief();
+    assert!(complete(&brief), "{brief}");
+    assert_eq!(brief["settings_attention"], false, "{brief}");
+}

@@ -556,8 +556,8 @@ fn repo_only_checks_and_typos_stay_out_of_pending_and_keep_reconciliation_digest
         assert_eq!(code, 0, "{repeat}");
         assert_eq!(fs::read(&state_path).unwrap(), bytes_before);
 
-        // A real new #type on an already represented repo DOES create new-source work,
-        // without putting query-only field typos into pending_inventory.fields.
+        // A type that the map does not have is no evidence that the type exists. The check says so
+        // and queues nothing.
         let (code, new_type) = dir.run_json(&[
             "check",
             "#repo=rep #type=beta | beta_typo=* | count()",
@@ -567,8 +567,23 @@ fn repo_only_checks_and_typos_stay_out_of_pending_and_keep_reconciliation_digest
         ]);
         assert_eq!(code, 1, "{new_type}");
         assert!(diagnostic(&new_type, "CQL_UNMAPPED_SOURCE"));
-        assert!(diagnostic(&new_type, "CQL_INVENTORY_PENDING"), "{new_type}");
+        assert!(
+            !diagnostic(&new_type, "CQL_INVENTORY_PENDING"),
+            "{new_type}"
+        );
         let mut with_beta = read_state(&state_path);
+        assert!(with_beta.pending_inventory.is_empty());
+
+        // A search that returned rows for it creates new-source work.
+        with_beta
+            .record_inventory_hints(
+                &environment(),
+                vec![InventoryHint {
+                    source: scope(Some("rep"), Some("beta")),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
         assert_eq!(with_beta.pending_inventory.len(), 1);
         let beta_work = &with_beta.pending_inventory[0];
         assert_eq!(beta_work.source, scope(Some("rep"), Some("beta")));
