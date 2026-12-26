@@ -1,5 +1,5 @@
 {
-  "knowledge_revision": "7b539e4d1a9e535c1dfa4cd1a6d9996696761647a97607f978d0011c1586ee14",
+  "knowledge_revision": "1ba47de8d7f10d0007f07a0b274cd1752080892bd89ddfbf90462f1f9a5e0e51",
   "additional_references": [
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-drop.html",
@@ -801,10 +801,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-array-length.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:array.length",
       "kind": "official public reference; independent factual summary",
-      "sha256": "c3536d6bd3de298bb7663fe8f1807ae99d06cd8cceeddb7d4c7a6db722fdb511"
+      "sha256": "c77ea7a343af9f02233ab87ffe355f90f073170392fa00a6534b3b163e037293"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-array-reduceall.html",
@@ -1004,10 +1004,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-correlate.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:correlate",
       "kind": "official public reference; independent factual summary",
-      "sha256": "38d7f9fcf1a0cb7ca999dafc9e8a1c85be42ce179b8bfc92dd1000903f342c6d"
+      "sha256": "09ac3db9a1feb8f9d7700eee5cd519a18c99bc54b1e96452e456871e52301410"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-count.html",
@@ -1081,10 +1081,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-drop.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:drop",
       "kind": "official public reference; independent factual summary",
-      "sha256": "b38c8aba390001c8112aa987c340ec7b31b6e502606ef175112602cb132ce5eb"
+      "sha256": "af23765153568e0c6ddf05efb0c687d3c6a5bae4a6883241f8230978ec1d79b0"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-dropevent.html",
@@ -1109,10 +1109,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-eval.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:eval",
       "kind": "official public reference; independent factual summary",
-      "sha256": "f79ec071f3306c255d68e89c9c749bb4540d2ca710422ad06de014f8560f5849"
+      "sha256": "673911d2deb074f8be674ac68a2b698f48a55d6c9c3d943adf91b29c8d1bf581"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-event.html",
@@ -1235,10 +1235,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:groupBy",
       "kind": "official public reference; independent factual summary",
-      "sha256": "dd219449904e945257b07fd9f80d8a4817262e632b75a3428ef1214e4d7e233e"
+      "sha256": "1073df280f2797a16f8b02e2964cc52ef5cb9d4d936ea4d12c389a24cc4ef8fe"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-hash-functions.html",
@@ -1445,10 +1445,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-parsecsv.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:parseCsv",
       "kind": "official public reference; independent factual summary",
-      "sha256": "c44b4c01bf00682773293fe62f6b3766a8e569d3ce0c3c0ac3b30f6e565c05df"
+      "sha256": "7f2d004718f0a4fa2353a5bca52a687aa966ef74a7fa6f7679bd006d4cef16e2"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-parsefixedwidth.html",
@@ -1508,10 +1508,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-parsexml.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:parseXml",
       "kind": "official public reference; independent factual summary",
-      "sha256": "346484839a37e24d53e8d9bd16322e1b778dde89f9fb20c83885d575e0d0f85f"
+      "sha256": "07e9f1a0e83b928607b084917e524473b23718dbd4074f3d2feabb9f242dec96"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-parsing.html",
@@ -1564,10 +1564,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:readPersistedAggregation",
       "kind": "official public reference; independent factual summary",
-      "sha256": "f67813c8f42082dba10b7a8d7a9e874e463981e5c7640cc47ab530698b47b355"
+      "sha256": "5e2456aedbe4fc41b72c76c318e062c55f288170c9aa9d357bd0cf4ec037711d"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
@@ -1802,10 +1802,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-stripansicodes.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:stripAnsiCodes",
       "kind": "official public reference; independent factual summary",
-      "sha256": "a04f37107e7a8e05e221f24537196452693706ee712a39a369d9ad3d1757c9bf"
+      "sha256": "1dd310d984905f90ce19f67a1027af666033dc3c7ca725bd2982a8e1d65031eb"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-subnet.html",
@@ -1865,10 +1865,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-top.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:function:top",
       "kind": "official public reference; independent factual summary",
-      "sha256": "6d4e5936ac10b23ca9148b906a41e67436c8ccac3ac989ff0eef8bbbd90d4029"
+      "sha256": "afb9e29ea17bda4b2911a0d7fd5a2afbd8cc07c366f8a87291b5a919c8afa046"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-transformation.html",
@@ -1956,10 +1956,10 @@
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "record_id": "cql:qualification:core-v3",
       "kind": "official public reference; independent factual summary",
-      "sha256": "17f69016c08d5ef152fb85db84ad2e7ef73176c66b62b17f89cff597befece9d"
+      "sha256": "8bfa5726c29b64049f2b9d428e93caa474b8377a580b7ad705699e392e2c4d32"
     },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/query-howto-arrays.html",
@@ -2760,24 +2760,52 @@
       "sha256": "876cbcaac4c63b27566512f4929e65bb07480adacbe8be7501c1e7e5db4994c2"
     },
     {
-      "url": "https://library.humio.com/data-analysis-1.266.0/query-joins-methods-adhoc-tables.html",
-      "record_id": "cql:qualification:core-v3",
-      "reviewed_at": "2026-11-14",
-      "kind": "official public prerequisite reference; independent factual summary",
-      "sha256": "15d940bb2826dd3cae1513d8b5bf789b90a11f3b7dcd388875541d0363fe0844"
+      "url": "https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html",
+      "reviewed_at": "2026-12-25",
+      "record_id": "cql:function:math:iqrOutliers",
+      "kind": "official public reference; independent factual summary",
+      "sha256": "e9d6979e3755b9abb2e892cebf4ad4b58e2e2262faa39b7372f4bb208f76d762"
+    },
+    {
+      "url": "https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html",
+      "reviewed_at": "2026-12-25",
+      "record_id": "cql:function:math:rangeOutliers",
+      "kind": "official public reference; independent factual summary",
+      "sha256": "00c0c3f12c1b985a3fc04befa3157319aa859581995aa3d67277418a59c894bd"
+    },
+    {
+      "url": "https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html",
+      "reviewed_at": "2026-12-25",
+      "record_id": "cql:function:math:stdDevOutliers",
+      "kind": "official public reference; independent factual summary",
+      "sha256": "fe8e0695f1867c3157b5697289b7e9c6714dc228b6fdacdf6f2abe65b5b75da6"
+    },
+    {
+      "url": "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html",
+      "reviewed_at": "2026-12-25",
+      "record_id": "cql:function:statistics:holtWinters",
+      "kind": "official public reference; independent factual summary",
+      "sha256": "41daba0574a987fa9f03a9443d19bc53c9849b62924f12e7c9796ba21dc5a355"
+    },
+    {
+      "url": "https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html",
+      "reviewed_at": "2026-12-25",
+      "record_id": "cql:function:persistedAggregationTable",
+      "kind": "official public reference; independent factual summary",
+      "sha256": "b4dfeb3e6fc5d205788ccf39cb5b4a5d9ad0528eee8808f536e785da648e78bf"
     }
   ],
   "edits": "Reference text adapted for CQLmatic with source identifiers and attribution retained. Independent function and language summaries supplement the pinned corpus; official public page hashes identify the reviewed reference material. The series.memlimit default follows the attributed cql:function:series description in references/cql/correlation.md from the pinned knowledge ancestry, which states 1KiB; it does not establish a deployment memory ceiling.",
   "primary_reference_scope": {
     "publisher": "CrowdStrike",
-    "reviewed_at": "2026-11-14",
+    "reviewed_at": "2026-12-25",
     "index_url": "https://library.humio.com/crowdstrike-query-language/functions.html",
-    "function_pages": 196,
-    "query_candidates": 194,
-    "current_query_candidates": 193,
+    "function_pages": 201,
+    "query_candidates": 199,
+    "current_query_candidates": 198,
     "deprecated_query_candidates": 1,
     "excluded": 2,
-    "cql_pages": 343,
+    "cql_pages": 348,
     "grammar_pages": 6,
     "scope_file": "data/function-scope.json",
     "parameter_file": "data/function-parameters.json",

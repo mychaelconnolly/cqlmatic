@@ -1036,6 +1036,14 @@ fn additional_available_tools_are_advisory_without_name_based_capability_claims(
                 name: "synthetic_unavailable".into(),
                 available: false,
             },
+            DiscoveryTool {
+                name: "execute_tool".into(),
+                available: true,
+            },
+            DiscoveryTool {
+                name: "mcp__cs-mcp__search_tools".into(),
+                available: true,
+            },
         ],
     };
     verify_discovery(&mut state, &report, sha256_hex(b"synthetic tools report")).unwrap();
@@ -1492,4 +1500,124 @@ fn setup_advanced_pending_requires_host_managed_reselection() {
         verify_discovery(&mut state, &report(), sha256_hex(b"synthetic report")).unwrap_err();
     assert_eq!(error.code, "SETUP_ADVANCED_PENDING");
     assert!(error.message.contains("host-managed"));
+}
+
+#[test]
+fn a_report_that_does_not_list_the_search_tool_by_name_says_not_checked_and_how_to_check() {
+    let tool = |name: &str| DiscoveryTool {
+        name: name.into(),
+        available: true,
+    };
+    for tools in [
+        vec![tool("search_tools"), tool("execute_tool")],
+        vec![
+            tool("mcp__cs-mcp__search_tools"),
+            tool("mcp__cs-mcp__execute_tool"),
+        ],
+        vec![tool("mcp__cs-mcp__falcon_search_ngsiem")],
+        vec![tool("cs-mcp-execute_tool")],
+    ] {
+        let mut state = selected(ClientKind::VsCode);
+        state.configured = true;
+        let selection = state.selection.clone().unwrap();
+        let mut found = HostToolDiscovery { tools, ..report() };
+        verify_discovery(&mut state, &found, sha256_hex(b"report")).unwrap();
+        for resumed in [false, true] {
+            if resumed {
+                state.cancel();
+                state.select(selection.clone()).unwrap();
+            }
+            assert_eq!(state.phase, SetupPhase::Authenticated);
+            assert_eq!(state.search_tool_available, None);
+            let actions = result(state.clone(), None).next_actions;
+            let action = &actions[0];
+            assert!(action.contains("was not checked"), "{action}");
+            for word in ["search_tools", "execute_tool", "client's prefix"] {
+                assert!(action.contains(word), "{action}");
+            }
+            for text in [action, state.last_notice.as_ref().unwrap_or(action)] {
+                assert!(!text.contains("not available"), "{text}");
+                assert!(!text.contains("roles"), "{text}");
+            }
+        }
+        // The listing returned the search tool, so the next report names it.
+        found.tools.push(tool(SEARCH_TOOL));
+        verify_discovery(&mut state, &found, sha256_hex(b"next report")).unwrap();
+        assert_eq!(state.phase, SetupPhase::ToolDiscoveryVerified);
+        assert_eq!(state.search_tool_available, Some(true));
+    }
+}
+#[test]
+fn a_report_that_says_the_search_tool_is_unavailable_keeps_that_answer() {
+    let gateway = DiscoveryTool {
+        name: "execute_tool".into(),
+        available: true,
+    };
+    for tools in [
+        vec![],
+        vec![DiscoveryTool {
+            name: "execute_tool".into(),
+            available: false,
+        }],
+        vec![
+            gateway,
+            DiscoveryTool {
+                name: SEARCH_TOOL.into(),
+                available: false,
+            },
+        ],
+    ] {
+        let mut state = selected(ClientKind::VsCode);
+        state.configured = true;
+        let found = HostToolDiscovery { tools, ..report() };
+        verify_discovery(&mut state, &found, sha256_hex(b"report")).unwrap();
+        assert_eq!(state.search_tool_available, Some(false));
+        assert!(
+            state
+                .last_notice
+                .as_ref()
+                .unwrap()
+                .contains("not available")
+        );
+        assert!(result(state, None).next_actions[0].contains("not available"));
+    }
+}
+
+#[test]
+fn a_first_adoption_still_requires_applying_a_plan_without_a_command() {
+    let mut state = selected(ClientKind::VsCode);
+    state.plan = Some(
+        build_plan(
+            &state,
+            PlanOperation::Configure,
+            ConfigBaseline {
+                path: "/synthetic/mcp.json".into(),
+                sha256: Some(sha256_hex(b"settings")),
+                server: ExistingServer::Same,
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(state.plan.as_ref().unwrap().commands.is_empty());
+    let guidance = result(state, None);
+    let hash = &guidance.state.plan.as_ref().unwrap().confirmation_sha256;
+    assert!(guidance.next_actions[0].contains(hash));
+}
+#[test]
+fn the_verification_handoff_tells_the_agent_how_to_find_search_behind_a_general_tool() {
+    let mut state = selected(ClientKind::VsCode);
+    state.configured = true;
+    let handoff = result(state, None).handoff.unwrap();
+    assert!(handoff.contains("search_tools for falcon_search_ngsiem"));
+    assert!(handoff.contains("only when that listing returned it"));
+}
+#[test]
+fn the_same_selection_restores_a_finished_setup_that_an_older_version_left_in_review() {
+    let mut state = selected(ClientKind::VsCode);
+    state.configured = true;
+    verify_discovery(&mut state, &report(), sha256_hex(b"report")).unwrap();
+    state.phase = SetupPhase::ReviewRequired;
+    state.select(state.selection.clone().unwrap()).unwrap();
+    assert_eq!(state.phase, SetupPhase::ToolDiscoveryVerified);
 }

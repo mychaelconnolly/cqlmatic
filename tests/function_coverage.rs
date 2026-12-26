@@ -213,7 +213,9 @@ fn typed_value(value: &ast::Value, role: catalog::ArgumentRole) -> Result<Expres
                 before: None,
             }
         }
-        ast::Value::Binary { left, op, right } => {
+        ast::Value::Binary {
+            left, op, right, ..
+        } => {
             let left = Box::new(typed_value(left, catalog::ArgumentRole::Expression)?);
             let right = Box::new(typed_value(right, catalog::ArgumentRole::Expression)?);
             if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
@@ -426,7 +428,7 @@ fn fixture_inventory_covers_every_query_candidate_and_links_to_qualified_forms()
     assert_eq!(primary, expected);
     assert_eq!(
         fixture.cases.iter().filter(|case| case.primary).count(),
-        194
+        199
     );
     assert!(
         fixture

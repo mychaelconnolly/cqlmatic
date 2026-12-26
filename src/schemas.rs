@@ -83,7 +83,10 @@ fn inventory_contract_exposes_evidence_file_schemas() {
     );
     let cancellation = &schema["$defs"]["DelegatedCancellation"];
     assert_eq!(cancellation["additionalProperties"], false);
-    assert_eq!(cancellation["properties"]["outcome"]["const"], "cancelled");
+    assert_eq!(
+        cancellation["properties"]["outcome"]["enum"],
+        serde_json::json!(["cancelled", "not-started", "lifetime-expired"])
+    );
     assert_eq!(cancellation["properties"]["cleanup"]["const"], "confirmed");
     assert_eq!(
         cancellation["properties"]["caller_assertion"]["const"],

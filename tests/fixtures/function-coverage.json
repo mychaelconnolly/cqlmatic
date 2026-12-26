@@ -1028,6 +1028,18 @@
       "inputs": []
     },
     {
+      "id": "drop-patterns",
+      "function": "drop",
+      "primary": false,
+      "forms": [
+        "field_patterns"
+      ],
+      "placement": "pipeline",
+      "query": "drop([\"error_*\"], mode=glob)",
+      "canonical": "drop([\"error_*\"], mode=\"glob\")",
+      "inputs": []
+    },
+    {
       "id": "dropEvent",
       "function": "dropEvent",
       "primary": true,
@@ -3129,8 +3141,8 @@
         "omitted_argument_name"
       ],
       "placement": "independent-source",
-      "query": "readPersistedAggregation(\"synthetic-hourly\")",
-      "canonical": "readPersistedAggregation(\"synthetic-hourly\")",
+      "query": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\")",
+      "canonical": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\")",
       "inputs": []
     },
     {
@@ -3141,8 +3153,19 @@
         "rollup"
       ],
       "placement": "independent-source",
-      "query": "readPersistedAggregation(\"synthetic-hourly\", span=\"1h\", timezone=\"UTC\")",
-      "canonical": "readPersistedAggregation(\"synthetic-hourly\", span=\"1h\", timezone=\"UTC\")"
+      "query": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\", span=\"1h\", timezone=\"UTC\")",
+      "canonical": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\", span=\"1h\", timezone=\"UTC\")"
+    },
+    {
+      "id": "readPersistedAggregation-include",
+      "function": "readPersistedAggregation",
+      "primary": false,
+      "forms": [
+        "selected_fields"
+      ],
+      "placement": "independent-source",
+      "query": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\", include=[\"host\"])",
+      "canonical": "readPersistedAggregation(\"synthetic-hourly\", view=\"synthetic_repo\", include=[\"host\"])"
     },
     {
       "id": "regex",
@@ -4763,6 +4786,152 @@
       "placement": "scalar-assignment",
       "query": "result := xml:prettyPrint(\"message\")",
       "canonical": "result := xml:prettyPrint(\"message\")"
+    },
+    {
+      "id": "math-iqrOutliers",
+      "function": "math:iqrOutliers",
+      "primary": true,
+      "forms": [
+        "documented_signature",
+        "omitted_argument_name"
+      ],
+      "placement": "pipeline",
+      "query": "math:iqrOutliers(latency, lowerQuartile=q25, upperQuartile=q75)",
+      "canonical": "math:iqrOutliers(latency, lowerQuartile=q25, upperQuartile=q75)",
+      "inputs": [
+        "latency",
+        "q25",
+        "q75"
+      ]
+    },
+    {
+      "id": "math-iqrOutliers-negated",
+      "function": "math:iqrOutliers",
+      "primary": false,
+      "forms": [
+        "negated"
+      ],
+      "placement": "pipeline",
+      "query": "!math:iqrOutliers(latency)",
+      "canonical": "!math:iqrOutliers(latency)",
+      "inputs": [
+        "latency",
+        "_25",
+        "_75"
+      ]
+    },
+    {
+      "id": "math-rangeOutliers",
+      "function": "math:rangeOutliers",
+      "primary": true,
+      "forms": [
+        "documented_signature",
+        "omitted_argument_name"
+      ],
+      "placement": "pipeline",
+      "query": "math:rangeOutliers(latency, low=0, high=500)",
+      "canonical": "math:rangeOutliers(latency, low=0, high=500)",
+      "inputs": [
+        "latency"
+      ]
+    },
+    {
+      "id": "math-rangeOutliers-negated",
+      "function": "math:rangeOutliers",
+      "primary": false,
+      "forms": [
+        "negated"
+      ],
+      "placement": "pipeline",
+      "query": "!math:rangeOutliers(latency, low=0, high=500)",
+      "canonical": "!math:rangeOutliers(latency, low=0, high=500)",
+      "inputs": [
+        "latency"
+      ]
+    },
+    {
+      "id": "math-stdDevOutliers",
+      "function": "math:stdDevOutliers",
+      "primary": true,
+      "forms": [
+        "documented_signature",
+        "omitted_argument_name"
+      ],
+      "placement": "pipeline",
+      "query": "math:stdDevOutliers(latency, average=200, standardDeviation=40, factor=3)",
+      "canonical": "math:stdDevOutliers(latency, average=200, standardDeviation=40, factor=3)",
+      "inputs": [
+        "latency"
+      ]
+    },
+    {
+      "id": "math-stdDevOutliers-negated",
+      "function": "math:stdDevOutliers",
+      "primary": false,
+      "forms": [
+        "negated"
+      ],
+      "placement": "pipeline",
+      "query": "!math:stdDevOutliers(latency)",
+      "canonical": "!math:stdDevOutliers(latency)",
+      "inputs": [
+        "latency",
+        "_avg",
+        "_stddev"
+      ]
+    },
+    {
+      "id": "statistics-holtWinters",
+      "function": "statistics:holtWinters",
+      "primary": true,
+      "forms": [
+        "documented_signature",
+        "omitted_argument_name"
+      ],
+      "placement": "ordered-sequence",
+      "query": "sort(\"@timestamp\", order=\"asc\", limit=max) | statistics:holtWinters(requests, cycleLength=24)",
+      "canonical": "sort(\"@timestamp\", order=\"asc\", limit=\"max\") | statistics:holtWinters(requests, cycleLength=24)",
+      "inputs": [
+        "requests"
+      ],
+      "outputs": [
+        "_prediction"
+      ]
+    },
+    {
+      "id": "persistedAggregationTable",
+      "function": "persistedAggregationTable",
+      "primary": true,
+      "forms": [
+        "documented_signature",
+        "omitted_argument_name"
+      ],
+      "placement": "query-preamble",
+      "query": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\") | readFile(\"t\")",
+      "canonical": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\") | readFile(\"t\")",
+      "inputs": []
+    },
+    {
+      "id": "persistedAggregationTable-include",
+      "function": "persistedAggregationTable",
+      "primary": false,
+      "forms": [
+        "selected_fields"
+      ],
+      "placement": "query-preamble",
+      "query": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\", include=[\"host\"]) | readFile(\"t\")",
+      "canonical": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\", include=[\"host\"]) | readFile(\"t\")"
+    },
+    {
+      "id": "persistedAggregationTable-rollup",
+      "function": "persistedAggregationTable",
+      "primary": false,
+      "forms": [
+        "rollup"
+      ],
+      "placement": "query-preamble",
+      "query": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\", span=\"1h\", timezone=\"UTC\") | readFile(\"t\")",
+      "canonical": "persistedAggregationTable(\"synthetic-hourly\", view=\"synthetic_repo\", name=\"t\", span=\"1h\", timezone=\"UTC\") | readFile(\"t\")"
     }
   ],
   "controls": [
@@ -4788,11 +4957,10 @@
       "diagnostic": "CQL_ARGUMENT_TYPE"
     },
     {
-      "id": "immutable-output",
+      "id": "hash-named-output",
       "query": "lower(\"message\", as=\"#tag\")",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "unknown-option",
@@ -4810,7 +4978,7 @@
     },
     {
       "id": "array-expression-list-shape",
-      "query": "array:append(\"values[]\", values=\"a\")",
+      "query": "array:append(\"values[]\", values=[[\"a\"]])",
       "outcome": "invalid",
       "typed": true,
       "diagnostic": "CQL_ARGUMENT_TYPE"
@@ -4825,9 +4993,8 @@
     {
       "id": "bit-output-tag",
       "query": "bitfield:extractFlags(field=\"flags\", output=[[0, \"#tag\"]])",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "csv-required-columns",
@@ -4932,11 +5099,10 @@
       "diagnostic": "CQL_INLINE_EFFECT"
     },
     {
-      "id": "immutable-dynamic-target",
+      "id": "hash-named-target",
       "query": "setField(target=\"#tag\", value=1)",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "computed-field-target",

@@ -11,6 +11,201 @@ const RELEASE_PHASES: [&str; 5] = [
     "failed",
 ];
 
+#[test]
+#[ignore = "Set CQLMATIC_V0120_BINARY to the unmodified CQLmatic 0.1.20 executable"]
+fn genuine_version_0120_activated_map_survives_a_knowledge_upgrade() {
+    let writer = release_binary("CQLMATIC_V0120_BINARY", "0.1.20");
+    let reader = current_binary();
+    let directory = Temp::new();
+    let path = &directory.0;
+    setup_with(&writer, path);
+    let prepared = prepare(&writer, path, 5);
+    let completed = release_answer(&writer, path, &prepared, json!({"result":[{"events":10}]}));
+    assert_eq!(completed["action"]["relay"]["status"], "complete");
+
+    let inventory = read(&state(path));
+    let active_path = Path::new(inventory["active_pack"]["path"].as_str().unwrap());
+    let pack = cqlmatic::storage::read_pack(active_path).unwrap();
+    assert_eq!(pack.knowledge_revision, RELEASED_WRITER_KNOWLEDGE_REVISION);
+    assert_eq!(
+        pack.content_digest,
+        inventory["active_pack"]["content_digest"]
+    );
+    let retained = snapshot(path);
+    let status = cli_support::binary_in(reader, path)
+        .args(["status", "--json", "--state"])
+        .arg(state(path))
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let checked = cli_support::binary_in(reader, path)
+        .args(["check", "--json", "--pack"])
+        .arg(active_path)
+        .arg("#type=synthetic | count()")
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let check: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(check["outcome"], "ready", "{check:?}");
+    unchanged(&retained);
+
+    let prepared = call(
+        reader,
+        path,
+        json!({"kind":"prepare-discovery","start":"2026-01-02T00:00:00Z","end":"2026-01-03T00:00:00Z",
+            "max_queries":5,"max_seconds":120}),
+    );
+    assert_eq!(prepared["action"]["run_index"], 1);
+    let completed = answer(reader, path, &prepared, json!({"result":[{"events":20}]}));
+    assert_eq!(completed["action"]["relay"]["status"], "complete");
+    let updated = read(&state(path));
+    let new_pack =
+        cqlmatic::storage::read_pack(Path::new(updated["active_pack"]["path"].as_str().unwrap()))
+            .unwrap();
+    assert_eq!(
+        new_pack.knowledge_revision,
+        cqlmatic::environment::KNOWLEDGE_REVISION
+    );
+    assert_eq!(new_pack.data.sources.len(), 1);
+    unchanged(&retained[1..]);
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_PREVIOUS_KNOWLEDGE_BINARY to a build from the same package version and discovery plan with the previous knowledge revision"]
+fn same_plan_resumes_across_knowledge_revisions() {
+    let writer = release_binary(
+        "CQLMATIC_PREVIOUS_KNOWLEDGE_BINARY",
+        env!("CARGO_PKG_VERSION"),
+    );
+    let reader = current_binary();
+    let plan_fixture = Temp::new();
+    setup_with(reader, &plan_fixture.0);
+    prepare(reader, &plan_fixture.0, 5);
+    let current_plan = read(&checkpoint(&plan_fixture.0, 0))["discovery_algorithm"].clone();
+    assert!(current_plan.is_string());
+    for legacy_without_active in [false, true] {
+        let dir = Temp::new();
+        let path = &dir.0;
+        setup_with(&writer, path);
+        let request = |start: &str, end: &str| {
+            json!({"kind":"prepare-discovery","start":start,"end":end,
+                "max_queries":5,"max_seconds":120})
+        };
+        for (start, end) in [
+            ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            ("2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"),
+        ] {
+            let prepared = call(&writer, path, request(start, end));
+            let completed =
+                release_answer(&writer, path, &prepared, json!({"result":[{"events":10}]}));
+            assert_eq!(completed["action"]["relay"]["status"], "complete");
+        }
+        let mut inventory = read(&state(path));
+        let packs: Vec<_> = inventory["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let path = PathBuf::from(entry["path"].as_str().unwrap());
+                let bytes = fs::read(&path).unwrap();
+                let pack: cqlmatic::environment::Pack = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(pack.knowledge_revision, RELEASED_WRITER_KNOWLEDGE_REVISION);
+                assert_eq!(
+                    pack.content_digest,
+                    entry["content_digest"].as_str().unwrap()
+                );
+                (path, bytes)
+            })
+            .collect();
+        assert_eq!(packs.len(), 2);
+        if legacy_without_active {
+            inventory["active_pack"] = Value::Null;
+            write(&state(path), &inventory);
+        }
+
+        confirm_release_target(&writer, path, true);
+        let request = request("2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z");
+        let prepared = call(&writer, path, request.clone());
+        assert_eq!(prepared["action"]["run_index"], 2);
+        let next = release_answer(&writer, path, &prepared, json!({"result":[{"events":10}]}));
+        assert_eq!(next["action"]["relay"]["status"], "needs-probes");
+        let paused = call(&writer, path, json!({"kind":"pause-discovery"}));
+        assert_eq!(paused["action"]["relay"]["status"], "paused");
+        let saved = read(&checkpoint(path, 2));
+        assert_eq!(
+            saved["discovery_algorithm"], current_plan,
+            "Use a writer with the reader's discovery plan."
+        );
+        let next_probe = next["action"]["relay"]["probes"][0]["probe_id"].clone();
+        assert_ne!(
+            next_probe,
+            prepared["action"]["relay"]["probes"][0]["probe_id"]
+        );
+        assert_eq!(saved["answers"].as_object().unwrap().len(), 1);
+        assert!(!saved["session"]["predecessor_sha256"].is_null());
+        assert_eq!(
+            read(&state(path))["active_pack"].is_null(),
+            legacy_without_active
+        );
+
+        let status = cli_support::binary_in(reader, path)
+            .args(["status", "--json", "--state"])
+            .arg(state(path))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let before = snapshot(path);
+        reject(reader, path, request, "INVENTORY_INPUT");
+        unchanged(&before);
+        let resumed = call(
+            reader,
+            path,
+            json!({"kind":"resume-discovery","run_index":2}),
+        );
+        assert_eq!(resumed["action"]["relay"]["status"], "needs-probes");
+        assert_eq!(
+            resumed["action"]["relay"]["probes"][0]["probe_id"],
+            next_probe
+        );
+        let resumed_state = read(&checkpoint(path, 2));
+        assert_eq!(resumed_state["answers"], saved["answers"]);
+        assert_eq!(resumed_state["request"], saved["request"]);
+        assert_eq!(
+            resumed_state["session"]["predecessor_sha256"],
+            saved["session"]["predecessor_sha256"]
+        );
+
+        let before_promotion = fs::read(state(path)).unwrap();
+        let completed = answer(reader, path, &resumed, json!({"result":[{"events":20}]}));
+        assert_eq!(completed["action"]["relay"]["status"], "complete");
+        let inventory = read(&state(path));
+        assert_eq!(inventory["discovery_runs"].as_array().unwrap().len(), 3);
+        assert_eq!(inventory["discovery_runs"][2]["answered"], 2);
+        let active = Path::new(inventory["active_pack"]["path"].as_str().unwrap());
+        let pack = cqlmatic::storage::read_pack(active).unwrap();
+        assert_eq!(
+            pack.knowledge_revision,
+            cqlmatic::environment::KNOWLEDGE_REVISION
+        );
+        assert_eq!(pack.data.sources.len(), 2);
+        if legacy_without_active {
+            // An interrupted promotion leaves the completed checkpoint and pack on disk.
+            fs::write(state(path), before_promotion).unwrap();
+            let recovered = call(
+                reader,
+                path,
+                json!({"kind":"resume-discovery","run_index":2}),
+            );
+            assert_eq!(recovered["action"]["relay"]["status"], "complete");
+            assert_eq!(
+                recovered["status"]["active_pack"]["content_digest"],
+                inventory["active_pack"]["content_digest"]
+            );
+        }
+        unchanged(&packs);
+    }
+}
+
 fn confirm_release_target(writer: &Path, dir: &Path, two_sources: bool) {
     let sources = if two_sources {
         json!([{"type":"synthetic"},{"type":"synthetic-second"}])

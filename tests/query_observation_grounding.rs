@@ -158,6 +158,20 @@ fn exact_direct_field_qualifies_without_a_pack_and_supersedes_an_ordered_older_m
 }
 
 #[test]
+fn a_field_of_a_saved_result_needs_no_where_clause_to_set_it() {
+    let query = "#repo=synthetic | selfJoinFilter(#repo, where=[{user := 1}]) | user=* | count()";
+    for (observations, expected) in [(vec![observation()], false), (vec![], true)] {
+        let result = checked(query, None, None, &observations);
+        let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes.contains(&"CQL_WHERE_CLAUSE_FIELD"),
+            expected,
+            "{codes:?}"
+        );
+    }
+}
+
+#[test]
 fn observation_does_not_qualify_other_fields_sources_targets_or_shapes() {
     let observation = observation();
     for query in [
@@ -683,6 +697,73 @@ fn unordered_or_overlapping_measurements_cannot_be_revived() {
 }
 
 #[test]
+fn a_dated_negative_is_overruled_by_a_search_over_a_later_window_even_an_overlapping_one() {
+    // The saved search covers 2026-02-01 to 2026-02-02 and was read on 2026-02-03.
+    for (window, retrieved_at, overruled) in [
+        // The run was made after the start of the searched window.
+        (
+            "2026-01-30T00:00:00Z/2026-01-31T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-01-01T00:00:00Z/2026-02-01T12:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z",
+            "2026-02-04T00:00:00Z",
+            false,
+        ),
+        (
+            "2026-02-01T23:45:00Z/2026-02-02T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            false,
+        ),
+        (
+            "2026-01-01T00:00:00Z/2026-02-02T06:00:00Z",
+            "2026-02-02T12:00:00Z",
+            false,
+        ),
+    ] {
+        for negative in ["field", "source", "measured name"] {
+            let mut d = data();
+            d.provenance[0]["observation_window"] = json!(window);
+            d.provenance[0]["retrieved_at"] = json!(retrieved_at);
+            d.fields[0]["observation_window"] = json!(window);
+            d.sources[0]["evidence"]["observation_window"] = json!(window);
+            match negative {
+                "field" => d.fields[0]["coverage"]["observed"] = json!(false),
+                "source" => d.sources[0]["evidence"]["observed"] = json!(false),
+                _ => {
+                    d.fields.clear();
+                    d.sources[0]["evidence"]["measured_fields"] = json!(["user"]);
+                }
+            }
+            let active = pack(d, "2026-02-05T00:00:00Z");
+            let result = checked(
+                "#repo=synthetic | user=*",
+                None,
+                Some(&active),
+                &[observation()],
+            );
+            let basis = &result.grounding.basis["synthetic:*:user"];
+            assert_eq!(
+                result.outcome == Outcome::Ready,
+                overruled,
+                "{negative}, {window}, {retrieved_at}: {basis}"
+            );
+        }
+    }
+}
+
+#[test]
 fn record_kind_guard_unions_active_and_explicit_evidence_in_both_directions() {
     let with_kinds = |kinds: Value, time| {
         let mut d = data();
@@ -1019,6 +1100,36 @@ fn exact_event_filters_select_saved_field_evidence() {
 }
 
 #[test]
+fn late_event_filters_qualify_saved_reads_across_pass_through_steps() {
+    let saved = [family_observation(
+        "#event_simpleName=Process",
+        json!({"user":"alice","#event_simpleName":"Process"}),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+    )
+    .unwrap()];
+    for (before, stage) in [
+        ("user=*", "head(100) | "),
+        ("user=*", "tail(100) | "),
+        ("user=*", "sort(@timestamp, limit=100) | "),
+        ("user=*", "select([user,#event_simpleName]) | "),
+        ("user=*", "table([user,#event_simpleName], limit=100) | "),
+        ("user=*", "x := 1 | "),
+        ("user=/(?<captured>.+)/", ""),
+    ] {
+        for (event, admitted) in [("File", false), ("Process", true)] {
+            let query = format!("#repo=synthetic | {before} | {stage}#event_simpleName={event}");
+            let result = checked(&query, None, None, &saved);
+            assert_eq!(
+                result.grounding.basis["synthetic:*:user"].contains(&saved[0].id),
+                admitted,
+                "{query}: {:?}",
+                result.grounding
+            );
+        }
+    }
+}
+
+#[test]
 fn only_a_literal_event_filter_binds_an_observation() {
     let observe = |filter, row| {
         family_observation(
@@ -1046,9 +1157,26 @@ fn only_a_literal_event_filter_binds_an_observation() {
             None,
         ),
         ("#event_simpleName=?{name=Process}", None),
-        ("#event_simpleName=Process | user=\"what?\"", None),
+        (
+            "#event_simpleName=Process | user=\"what?\"",
+            Some("Process"),
+        ),
+        (
+            "#event_simpleName=Process | user=\"?{name=alice}\"",
+            Some("Process"),
+        ),
+        (
+            "#event_simpleName=Process | user=/(?i)alice/",
+            Some("Process"),
+        ),
+        (
+            "#event_simpleName=Process | user=* // ?{name=alice}",
+            Some("Process"),
+        ),
+        ("#event_simpleName=Process | user=?{name=alice}", None),
     ] {
-        let obs = observe(filter, json!({"user":"alice"})).unwrap();
+        let obs = observe(filter, json!({"user":"alice"}))
+            .unwrap_or_else(|err| panic!("{filter}: {err:?}"));
         assert_eq!(obs.event_family.as_deref(), expected, "{filter}");
     }
     for tag in [json!("File"), json!(false), Value::Null] {
@@ -1067,6 +1195,30 @@ fn only_a_literal_event_filter_binds_an_observation() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn a_regex_question_mark_keeps_a_saved_result_bound_to_its_event() {
+    let saved = [family_observation(
+        "#event_simpleName=Process | user=/(?i)alice/",
+        json!({"user":"alice","#event_simpleName":"Process"}),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+    )
+    .unwrap()];
+    let matching = checked(
+        "#repo=synthetic | #event_simpleName=Process | user=*",
+        None,
+        None,
+        &saved,
+    );
+    assert_eq!(matching.outcome, Outcome::Ready, "{matching:?}");
+    let different = checked(
+        "#repo=synthetic | #event_simpleName=File | user=*",
+        None,
+        None,
+        &saved,
+    );
+    assert_eq!(different.outcome, Outcome::NeedsContext, "{different:?}");
 }
 
 fn observed(query: &str, rows: Value) -> Result<Vec<(String, u64)>, Diagnostic> {
@@ -1157,10 +1309,7 @@ fn captures_assignments_aggregates_selectors_and_extra_fields_stay_refused() {
             r#"#repo="synthetic" | table([aid, ComputerName], limit=x+1)"#,
             profile,
         ),
-        (
-            r#"#repo="synthetic" | table([*])"#,
-            "Expected an identifier.",
-        ),
+        (r#"#repo="synthetic" | table([*])"#, unchanged),
         (r#"#repo="synthetic" | table(["a*"])"#, unchanged),
         (
             r#"#repo="synthetic" | select([aid]) | table([aid, ComputerName])"#,
@@ -1734,6 +1883,13 @@ fn repo_only_and_typed_observations_respect_scope_strictness_and_negatives() {
         std::slice::from_ref(&family_typed),
     );
     assert_eq!(wrong_family.outcome, Outcome::NeedsFix, "{wrong_family:?}");
+    let other_excluded = run_check(
+        "#repo=synthetic | #event_simpleName!=File | extra=* | count()",
+        false,
+        &active,
+        std::slice::from_ref(&family_typed),
+    );
+    assert_eq!(other_excluded.outcome, Outcome::Ready, "{other_excluded:?}");
     let same_family = run_check(
         "#repo=synthetic | #event_simpleName=Process | extra=* | count()",
         false,

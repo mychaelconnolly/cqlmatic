@@ -1473,6 +1473,17 @@
           "maximum": null,
           "default": null,
           "omittable_name": true
+        },
+        {
+          "name": "mode",
+          "choices": [
+            "exact",
+            "glob"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "default": "exact",
+          "omittable_name": false
         }
       ]
     },
@@ -3061,6 +3072,44 @@
       ]
     },
     {
+      "name": "math:iqrOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html",
+      "parameters": [
+        {
+          "name": "factor",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "1.5",
+          "omittable_name": false
+        },
+        {
+          "name": "lowerQuartile",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "_25",
+          "omittable_name": false
+        },
+        {
+          "name": "upperQuartile",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "_75",
+          "omittable_name": false
+        },
+        {
+          "name": "value",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": true
+        }
+      ]
+    },
+    {
       "name": "math:log",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-log.html",
       "parameters": [
@@ -3231,6 +3280,36 @@
       ]
     },
     {
+      "name": "math:rangeOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html",
+      "parameters": [
+        {
+          "name": "high",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "low",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "value",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": true
+        }
+      ]
+    },
+    {
       "name": "math:sin",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-sin.html",
       "parameters": [
@@ -3288,6 +3367,44 @@
         },
         {
           "name": "field",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": true
+        }
+      ]
+    },
+    {
+      "name": "math:stdDevOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html",
+      "parameters": [
+        {
+          "name": "average",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "_avg",
+          "omittable_name": false
+        },
+        {
+          "name": "factor",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "1",
+          "omittable_name": false
+        },
+        {
+          "name": "standardDeviation",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "_stddev",
+          "omittable_name": false
+        },
+        {
+          "name": "value",
           "choices": [],
           "minimum": null,
           "maximum": null,
@@ -4122,6 +4239,76 @@
       ]
     },
     {
+      "name": "persistedAggregationTable",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html",
+      "parameters": [
+        {
+          "name": "end",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "The end time of the primary query",
+          "omittable_name": false
+        },
+        {
+          "name": "include",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "All fields",
+          "omittable_name": false
+        },
+        {
+          "name": "name",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "span",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "start",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "The start time of the primary query",
+          "omittable_name": false
+        },
+        {
+          "name": "tag",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": true
+        },
+        {
+          "name": "timezone",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "view",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        }
+      ]
+    },
+    {
       "name": "range",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-range.html",
       "parameters": [
@@ -4186,6 +4373,14 @@
           "omittable_name": false
         },
         {
+          "name": "include",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "All fields",
+          "omittable_name": false
+        },
+        {
           "name": "span",
           "choices": [],
           "minimum": null,
@@ -4222,7 +4417,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "Same as the primary query",
+          "default": null,
           "omittable_name": false
         }
       ]
@@ -4904,7 +5099,7 @@
           "omittable_name": false
         },
         {
-          "name": "timestampfield",
+          "name": "timestampField",
           "choices": [],
           "minimum": null,
           "maximum": null,
@@ -5078,6 +5273,79 @@
           "maximum": null,
           "default": "_start",
           "omittable_name": true
+        }
+      ]
+    },
+    {
+      "name": "statistics:holtWinters",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html",
+      "parameters": [
+        {
+          "name": "as",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "_prediction",
+          "omittable_name": false
+        },
+        {
+          "name": "baselineConstant",
+          "choices": [],
+          "minimum": 0,
+          "maximum": 1,
+          "default": "0.3",
+          "omittable_name": false
+        },
+        {
+          "name": "cycleLength",
+          "choices": [],
+          "minimum": 2,
+          "maximum": null,
+          "default": null,
+          "omittable_name": false
+        },
+        {
+          "name": "field",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": null,
+          "omittable_name": true
+        },
+        {
+          "name": "forecastLength",
+          "choices": [],
+          "minimum": 1,
+          "maximum": null,
+          "default": "1",
+          "omittable_name": false
+        },
+        {
+          "name": "seasonalityConstant",
+          "choices": [],
+          "minimum": 0,
+          "maximum": 1,
+          "default": "0.1",
+          "omittable_name": false
+        },
+        {
+          "name": "seasonalityMode",
+          "choices": [
+            "additive",
+            "multiplicative"
+          ],
+          "minimum": null,
+          "maximum": null,
+          "default": "multiplicative",
+          "omittable_name": false
+        },
+        {
+          "name": "slopeConstant",
+          "choices": [],
+          "minimum": 0,
+          "maximum": 1,
+          "default": "0.1",
+          "omittable_name": false
         }
       ]
     },
@@ -6176,8 +6444,8 @@
         {
           "name": "error",
           "choices": [],
-          "minimum": null,
-          "maximum": null,
+          "minimum": 0,
+          "maximum": 100,
           "default": "5",
           "omittable_name": false
         },
@@ -6193,7 +6461,7 @@
           "name": "limit",
           "choices": [],
           "minimum": 1,
-          "maximum": 24576,
+          "maximum": 2147483647,
           "default": "10",
           "omittable_name": false
         },
