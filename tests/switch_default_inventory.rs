@@ -614,6 +614,28 @@ fn a_switch_waits_for_a_search_whose_answer_would_reach_the_wrong_inventory() {
 }
 
 #[test]
+fn a_switch_finds_the_waiting_search_behind_a_run_that_cannot_be_read() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let paused = home.act(
+        None,
+        json!({"kind":"prepare-discovery","start":"2026-12-08T00:00:00Z",
+            "end":"2026-12-09T00:00:00Z","max_queries":60,"max_seconds":900}),
+    );
+    home.act(None, json!({"kind":"pause-discovery","run_index":0}));
+    let probe = open_run(&home, 900, true);
+    let checkpoint = &paused["status"]["discovery_runs"][0]["state_path"];
+    fs::remove_file(checkpoint.as_str().unwrap()).unwrap();
+    let message = home.refused(Some(&new), make_default());
+    for part in ["run_index 1", probe["probe_id"].as_str().unwrap()] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!home.choice().exists());
+}
+
+#[test]
 fn a_switch_names_an_open_run_and_does_not_wait_for_a_search_past_its_time_limit() {
     let home = Home::new();
     let new = home.new_state();

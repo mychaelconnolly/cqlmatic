@@ -431,6 +431,49 @@ fn a_source_that_the_inventory_lists_is_not_called_a_misspelling() {
 }
 
 #[test]
+fn a_search_that_counted_nothing_adds_no_source() {
+    let map = Map::finished(quick("sources-and-fields"));
+    let before = state_of(&map);
+    let count = "#repo=synthetic_repo #type=alpah | count()";
+    let either = "#repo=synthetic_repo (#type=alpah or #type=beta) | count()";
+    for query in [count, either] {
+        for row in [
+            json!({"_count":"0"}),
+            json!({"_count":0}),
+            json!({"_count":"0","_max":null,"user":""}),
+            json!({}),
+        ] {
+            map.capture(query, json!([row.clone()]));
+            assert_eq!(state_of(&map), before, "{query} {row}");
+        }
+        assert_eq!(map.saved()["pending_inventory"], json!([]), "{query}");
+    }
+    map.capture(count, json!([{"_count":"0","_max":"7"}]));
+    assert_eq!(
+        map.saved()["pending_inventory"][0]["source"]["type"],
+        "alpah"
+    );
+}
+
+#[test]
+fn a_pack_of_the_command_does_not_stand_in_for_the_map_of_the_inventory() {
+    let other = Map::finished(quick("sources-and-fields"));
+    let pack = other.saved()["discovery_runs"][0]["pack_path"].clone();
+    let query = "#repo=synthetic_repo #type=beta | count()";
+    let with_pack = ["--pack", pack.as_str().unwrap()];
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    map.check(query, &with_pack);
+    assert_eq!(
+        map.saved()["pending_inventory"][0]["source"]["type"],
+        "beta"
+    );
+
+    let finished = Map::finished(quick("sources-and-fields"));
+    finished.check(query, &with_pack);
+    assert_eq!(finished.saved()["pending_inventory"], json!([]));
+}
+
+#[test]
 fn a_full_list_of_suggestions_still_takes_new_names_and_new_sources() {
     let map = Map::finished(quick("sources-and-fields"));
     let mut state = map.saved();
@@ -571,6 +614,34 @@ fn a_failed_run_is_unfinished_until_a_later_run_measures_its_sources() {
 }
 
 #[test]
+fn a_failed_run_stays_unfinished_until_a_run_of_its_depth_counts_events() {
+    // A completed run that counted zero for the source did not do the work.
+    let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
+    assert_eq!(map.run(1, &["alpha"], NO_ALPHA), "failed");
+    let zero: World = &[("alpha", 0, &[]), ("beta", 8, &["user"])];
+    assert_eq!(map.run(2, &["alpha", "beta"], zero), "complete");
+    failed_run_is_open(&map, true);
+    assert_eq!(map.run(3, &["alpha"], ALPHA), "complete");
+    failed_run_is_open(&map, false);
+
+    // Neither did a run that asked for less.
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], &[("alpha", 9, &[])]), "failed");
+    map.act(quick("sources-only"));
+    assert_eq!(map.run(2, &["alpha"], ALPHA), "complete");
+    failed_run_is_open(&map, true);
+    map.act(quick("sources-and-fields"));
+    assert_eq!(map.run(3, &["alpha"], ALPHA), "complete");
+    failed_run_is_open(&map, false);
+
+    // A run that only counts is settled by any later count.
+    let map = Map::new(quick("sources-only"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], NO_ALPHA), "failed");
+    assert_eq!(map.run(2, &["alpha"], ALPHA), "complete");
+    failed_run_is_open(&map, false);
+}
+
+#[test]
 fn a_failed_run_of_quiet_sources_is_finished_once_they_are_recorded_as_quiet() {
     let map = Map::new(quick("sources-and-fields"), &["alpha", "beta"]);
     let world: World = &[("alpha", 100, &["user"]), ("beta", 0, &[])];
@@ -657,6 +728,13 @@ fn a_source_with_earlier_events_is_told_which_window_had_them() {
     map.reconcile();
     assert!(complete(&map.brief()), "{}", map.brief());
 
+    // The same window cannot show that events came back.
+    assert_eq!(map.run(9, &["beta"], &[("beta", 0, &[])]), "failed");
+    map.census((&day(9), &day(10)), &[("beta", 4)]);
+    let step = map.source("beta")["next_actions"].to_string();
+    assert!(!step.contains("events again"), "{step}");
+    assert!(step.contains("a saved census over 2026-01-09"), "{step}");
+
     // Events after the zero are events again, with their evidence and window.
     assert_eq!(map.run(10, &["beta"], &[("beta", 0, &[])]), "failed");
     map.census((&day(11), &day(12)), &[("beta", 4)]);
@@ -692,6 +770,61 @@ fn a_presence_check_leaves_the_field_work_as_it_was() {
         map.reconcile();
         assert!(!complete(&map.brief()), "{mode}");
         assert!(map.source("alpha")["quiet"].is_object(), "{mode}");
+    }
+}
+
+#[test]
+fn a_retry_without_an_answer_leaves_a_quiet_source_quiet() {
+    for mode in [quick("sources-and-fields"), full()] {
+        let map = Map::finished(mode.clone());
+        map.act(quick("sources-only"));
+        assert_eq!(map.run(4, &["alpha"], NO_ALPHA), "failed");
+        map.act(
+            json!({"kind":"confirm-quiet-source","source_id":id("alpha"),
+            "reason":"Switched off","reviewed_at":day(20)}),
+        );
+        let retry = |start, max_seconds| {
+            map.act(quick("sources-only"));
+            map.act(json!({"kind":"prepare-discovery","start":day(start),
+                "end":day(start + 1),"max_queries":10,"max_seconds":max_seconds}));
+        };
+        // What status says once the map is back in its own mode.
+        let quiet = |open: bool| {
+            map.act(mode.clone());
+            map.reconcile();
+            let (source, brief) = (map.source("alpha"), map.brief());
+            assert_eq!(source["quiet"]["start"], day(4), "{mode}: {source}");
+            assert_eq!(source["known_quiet"]["active"], true, "{mode}: {source}");
+            assert_eq!(source["measurements"], "pending", "{mode}: {source}");
+            assert_eq!(brief["known_quiet_source_count"], 1, "{mode}: {brief}");
+            assert_eq!(
+                brief["complete_except_known_quiet"], !open,
+                "{mode}: {brief}"
+            );
+            assert!(!complete(&brief), "{mode}: {brief}");
+        };
+        quiet(false);
+        retry(6, 600);
+        quiet(true);
+        map.act(json!({"kind":"pause-discovery","run_index":2}));
+        quiet(true);
+
+        // A run that ends before it counted anything changes nothing either.
+        retry(8, 1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let ended = map.act(json!({"kind":"next-probe","run_index":3}));
+        assert_eq!(ended["action"]["state"], "failed", "{ended}");
+        map.act(mode.clone());
+        assert_eq!(map.source("alpha")["quiet"]["start"], day(4));
+
+        // Events end it.
+        map.act(quick("sources-only"));
+        assert_eq!(map.run(10, &["alpha"], ALPHA), "complete");
+        map.act(mode.clone());
+        map.reconcile();
+        let source = map.source("alpha");
+        assert!(source["quiet"].is_null(), "{mode}: {source}");
+        assert_eq!(source["known_quiet"]["active"], false, "{mode}: {source}");
     }
 }
 

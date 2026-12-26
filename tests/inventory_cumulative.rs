@@ -1681,14 +1681,28 @@ fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
     };
     assert_eq!(unfinished(), 1);
 
+    // Counting events is not the measurement that failed.
+    ws.import_native(&ws.run_native(native_sources_only_census_request(2, 3), &[], None));
+    assert_eq!(unfinished(), 1);
     let imported =
-        ws.import_native(&ws.run_native(native_full_request(2, 3, None), &["user"], None));
+        ws.import_native(&ws.run_native(native_full_request(3, 4, None), &["user"], None));
     let source = &imported["status"]["sources"][0];
     assert_eq!(source["measurements"], "done", "{source}");
     assert_eq!(unfinished(), 0);
 
+    // An import from before a failed run does not finish it.
     ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
-    ws.finish_relay_full(3, 4, &[]);
+    let late = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(4), "end": day(5),
+        "max_queries": 40, "max_seconds": 1}),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let index = &late["action"]["run_index"];
+    let ended = ws.call(json!({"kind": "next-probe", "run_index": index}));
+    assert_eq!(ended["action"]["state"], "failed", "{ended}");
+    assert_eq!(unfinished(), 1);
+    ws.finish_relay_full(5, 6, &[]);
+    assert_eq!(unfinished(), 0);
     let after = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
     let source = &after["status"]["sources"][0];
     assert_eq!(source["measurements"], "done", "{source}");
