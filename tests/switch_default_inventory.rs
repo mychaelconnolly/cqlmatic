@@ -1014,15 +1014,11 @@ fn actions_at_the_default_location_change_the_chosen_inventory() {
         json!({"state":new,"replaces":default}),
         "{reply}"
     );
-    // A check of an unmapped source records its pending work where the map came from.
-    home.run(&["check", OLD, "--json"]);
+    // A check of an unmapped field records its suggestion where the map came from.
+    home.run(&["check", "#type=new-parser usr=* | head(5)", "--json"]);
     let saved: Value = serde_json::from_slice(&fs::read(&new).unwrap()).unwrap();
     assert_eq!(saved["refresh_settings"]["lookback"], "7d", "{saved}");
-    assert_eq!(
-        saved["pending_inventory"].as_array().unwrap().len(),
-        1,
-        "{saved}"
-    );
+    assert_eq!(saved["unverified_leads"][0]["field"], "usr", "{saved}");
     // A check waits for a capture that is being saved into the chosen inventory only.
     for (state, waits) in [(&default, false), (&new, true)] {
         let _capture = running_capture(state);

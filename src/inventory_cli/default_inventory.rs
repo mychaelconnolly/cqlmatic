@@ -532,6 +532,7 @@ mod tests {
                         },
                         fields: vec!["unlisted".into()],
                     }],
+                    true,
                 )
                 .unwrap();
                 let saved = load(&old).unwrap();
