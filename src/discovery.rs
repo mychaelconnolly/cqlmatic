@@ -801,6 +801,27 @@ pub fn check_source_count(r: &DiscoverRequest) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+/// Refuses a new run that asks for a field no map can hold. Saved runs of earlier releases may
+/// name one and stay readable.
+pub fn refuse_unusable_names(r: &DiscoverRequest) -> Result<(), Diagnostic> {
+    let declared = r.contracts.iter().map(|c| &c.contract.declared_fields);
+    for name in r
+        .population_fields
+        .iter()
+        .map(|selection| &selection.fields)
+        .chain([&r.value_fields, &r.kind_fields])
+        .chain(declared)
+        .flatten()
+    {
+        if let Some(problem) = environment::field_name_problem(name) {
+            return Err(fail(&format!(
+                "The request names the field {} ({problem}), and a map cannot hold it. Leave it out of the request.",
+                shown_name(name)
+            )));
+        }
+    }
+    Ok(())
+}
 /// Admission of a new run against one reading of the clock: the window has ended, the pack it
 /// would extend was not created later than now, and the query limit covers every selected source
 /// completing live. Activation still requires a candidate created after its predecessor.
@@ -823,22 +844,7 @@ pub fn admit(
             "The active pack was created at {created_at}, after the current time {now}, so no new discovery pack can follow it yet. Prepare discovery after that time."
         )));
     }
-    let declared = r.contracts.iter().map(|c| &c.contract.declared_fields);
-    for name in r
-        .population_fields
-        .iter()
-        .map(|selection| &selection.fields)
-        .chain([&r.value_fields, &r.kind_fields])
-        .chain(declared)
-        .flatten()
-    {
-        if let Some(problem) = environment::field_name_problem(name) {
-            return Err(fail(&format!(
-                "The request names the field {} ({problem}), and a map cannot hold it. Leave it out of the request.",
-                shown_name(name)
-            )));
-        }
-    }
+    refuse_unusable_names(r)?;
     validate_partial_mandatory_cap(r)?;
     if let Some(expected) = try_expected_searches(r)? {
         if expected.minimum_all_live > MAX_QUERIES {
