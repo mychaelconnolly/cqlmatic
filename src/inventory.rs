@@ -58,6 +58,8 @@ pub const REFRESH_SECONDS: u64 = 300;
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
 pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
 
+pub const IMPORT_REFRESH: &str = "The refresh search is settled and its result is not imported. Submit import-refresh with its attempt_id, the saved result_file and retrieved_at.";
+
 /// How a source outside the target gets into it. `confirm-target` replaces the whole selection.
 pub const CONFIRM_SOURCE: &str = "This source is not in the confirmed target. Submit confirm-target with environment, scope, context and expected_sources that holds the selectors of this source and of every source to keep. Then submit prepare-discovery.";
 
@@ -783,6 +785,17 @@ impl RefreshAttempt {
         let host: RefreshHostEvidence = serde_json::from_slice(&self.host_evidence.bytes()?)
             .map_err(|_| fail("Invalid saved refresh host capability evidence."))?;
         Ok(host.max_search_seconds)
+    }
+
+    /// The search completed, and its settled result is not imported yet.
+    pub fn awaits_import(&self) -> bool {
+        self.phase == RefreshPhase::Settled
+            && self
+                .settlement
+                .as_ref()
+                .and_then(|settlement| settlement.bytes().ok())
+                .and_then(|raw| serde_json::from_slice::<RefreshSettlement>(&raw).ok())
+                .is_some_and(|report| report.termination == RefreshTermination::Completed)
     }
 }
 
@@ -2609,6 +2622,14 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     } else if reserved.is_some() {
         notices.push(json!({"code":"REFRESH_RESERVED","severity":"info",
             "message":"A refresh attempt is reserved. Dispatch requires its exact verified session. Reservation does not establish that a backend search is running."}));
+    }
+    if status
+        .next_actions
+        .iter()
+        .any(|step| step == IMPORT_REFRESH)
+    {
+        notices.push(json!({"code":"REFRESH_IMPORT_PENDING","severity":"info",
+            "message":IMPORT_REFRESH}));
     }
     if blocker == "target-required" {
         notices.push(json!({"code":"INVENTORY_TARGET_REQUIRED","severity":"info",
@@ -8065,6 +8086,13 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
 
     let mut notes: Vec<String> = Vec::new();
+    if state
+        .refresh_attempts
+        .last()
+        .is_some_and(RefreshAttempt::awaits_import)
+    {
+        notes.push(IMPORT_REFRESH.into());
+    }
     if !state.suspended_parser_reviews.is_empty() {
         notes.push(SUSPENDED_PARSER_REVIEWS.into());
     }

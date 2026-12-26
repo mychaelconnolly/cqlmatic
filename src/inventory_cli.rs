@@ -5884,8 +5884,9 @@ fn action_brief(action: &Value) -> Value {
         compact["captured"] = json!({"retrieved_at":captured["retrieved_at"],
             "rows":captured["rows"],"at_row_ceiling":captured["at_row_ceiling"]});
     }
-    if let Some(next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT)) =
-        action["next_action"].as_str()
+    if let Some(
+        next @ (PREPARE_REFRESH_NEXT | PREPARE_CAPABILITIES_NEXT | inventory::IMPORT_REFRESH),
+    ) = action["next_action"].as_str()
     {
         compact["next_action"] = json!(next);
     }
@@ -7516,7 +7517,7 @@ fn apply(
             Ok(
                 json!({"attempt_id":attempt_id,"phase":"dispatched","tool":"falcon_search_ngsiem","arguments":arguments,
                 "search_budget":{"max_queries":1,"max_seconds":max_seconds,"enforced_by":"verified-provider-search-lifetime"},
-                "executes_searches":false,"next_action":"The dispatch is durably reserved. Execute exactly once through the verified host session. Save the entire result and exact settlement evidence; do not retry after a lost response. Reconcile termination before another attempt."}),
+                "executes_searches":false,"next_action":"The dispatch is durably reserved. Execute exactly once through the verified host session. Save the entire result and exact settlement evidence; do not retry after a lost response. Submit settle-refresh with this attempt_id and evidence_file, and after a completed search import-refresh with this attempt_id, result_file and retrieved_at."}),
             )
         }
         InventoryAction::SettleRefresh {
@@ -7526,10 +7527,16 @@ fn apply(
             distinct_from_state(path, Path::new(&evidence_file))?;
             let raw = observation_input(Path::new(&evidence_file), 64 * 1024)?;
             state.settle_refresh(&attempt_id, &raw, now)?;
-            Ok(
-                json!({"attempt_id":attempt_id,"refresh_blocked":state.refresh_blocked(),"executes_searches":false,
-                "evidence_basis":"caller-attested exact-attempt host termination evidence"}),
-            )
+            let mut reply = json!({"attempt_id":attempt_id,"refresh_blocked":state.refresh_blocked(),"executes_searches":false,
+                "evidence_basis":"caller-attested exact-attempt host termination evidence"});
+            if state
+                .refresh_attempts
+                .iter()
+                .any(|attempt| attempt.id == attempt_id && attempt.awaits_import())
+            {
+                reply["next_action"] = json!(inventory::IMPORT_REFRESH);
+            }
+            Ok(reply)
         }
         InventoryAction::ImportRefresh {
             attempt_id,
