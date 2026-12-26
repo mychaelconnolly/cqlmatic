@@ -122,6 +122,61 @@ fn warnings<'a>(result: &'a Analysis, code: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[test]
+fn a_grounding_warning_at_one_stage_has_a_position() {
+    let pack = pack();
+    for (query, code, line, text) in [
+        (
+            "#repo=alpha_repo\n| dest.made_up=x",
+            "CQL_UNMAPPED_FIELD",
+            2,
+            "dest.made_up=x",
+        ),
+        (
+            "// source selection\n#repo=unknown_repo\n| count()",
+            "CQL_UNMAPPED_SOURCE",
+            2,
+            "#repo=unknown_repo",
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let diagnostic = result.diagnostics.iter().find(|d| d.code == code).unwrap();
+        let span = diagnostic
+            .span
+            .as_ref()
+            .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+        assert_eq!((span.line, &query[span.start..span.end]), (line, text));
+    }
+}
+
+#[test]
+fn a_grounding_warning_across_stages_has_no_single_position() {
+    let result = check(
+        "#repo=alpha_repo | made.up=a | made.up=b",
+        Some(&pack()),
+        false,
+    );
+    let warnings: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_UNMAPPED_FIELD")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{result:?}");
+    assert!(warnings[0].span.is_none(), "{warnings:?}");
+}
+
+#[test]
+fn match_guard_reads_require_field_grounding() {
+    let query = "#repo=alpha_repo | made.up match { in(values=[a]) => y:=1; * => y:=2 }";
+    let mapped = pack();
+    let ordinary = check(query, Some(&mapped), false);
+    assert_eq!(ordinary.outcome, Outcome::NeedsFix, "{ordinary:?}");
+    assert!(one_warning(&ordinary, "CQL_UNMAPPED_FIELD").contains("made.up"));
+    let strict = check(query, Some(&mapped), true);
+    assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+    assert_eq!(strict.grounding.missing, ["alpha_repo:*:made.up"]);
+}
+
 fn assert_no_warning(query: &str, pack: &Pack) {
     let result = check(query, Some(pack), false);
     assert_eq!(
@@ -419,6 +474,16 @@ fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
             assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
             let message = one_warning(&result, "CQL_DROPPED_FIELD");
             assert!(message.starts_with("'src.ip' "), "{message}");
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "CQL_DROPPED_FIELD")
+                .unwrap();
+            let span = diagnostic
+                .span
+                .as_ref()
+                .unwrap_or_else(|| panic!("{query}: {diagnostic:?}"));
+            assert_eq!(&query[span.start..span.end], "src.ip=*");
             assert_eq!(result.exit_code(true), 1, "{query}");
         }
     }

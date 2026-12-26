@@ -179,11 +179,14 @@ fn square_brackets_in_text_filters_need_quotes() {
 
 #[test]
 fn like_requires_a_text_pattern() {
-    for query in ["FileName like /cmd/i", "FileName like ?{value=/cmd/i}"] {
+    for (query, advice) in [
+        ("FileName like /cmd/i", "field=/pattern/"),
+        ("FileName like ?{value=/cmd/i}", "double quotes"),
+    ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
         let diagnostic = &result.diagnostics[0];
-        assert!(diagnostic.message.contains("field=/pattern/"));
+        assert!(diagnostic.message.contains(advice));
         assert_eq!(
             diagnostic.span.as_ref().unwrap().start,
             query.find('/').unwrap()
