@@ -1358,6 +1358,43 @@ fn a_run_with_only_quiet_sources_names_the_quiet_step() {
 }
 
 #[test]
+fn an_empty_field_listing_names_its_source_and_the_way_to_map_the_others() {
+    let dir = Temp::new();
+    dir.quick("sources-and-fields", &["silent", "synthetic"]);
+    let answer = |query: &str| {
+        if query.contains("silent") && query.contains("| fieldset()") {
+            json!([])
+        } else {
+            rows(query)
+        }
+    };
+    let failed = full_map(&dir, DAY, &[], answer);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    let step = next(&failed);
+    let fields = ["source_ids", "another window with events"];
+    assert_names(step, "discovery run", &fields);
+    assert_names(step, "next-probe", &["without --brief", "source_id"]);
+    assert_same_step_everywhere(&dir, step);
+
+    let silent = dir.poll()["source_id"].clone();
+    let status = dir.status();
+    let sources = status["sources"].as_array().unwrap();
+    let (named, others): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .partition(|source| source["source_id"] == silent);
+    assert_eq!(named[0]["selectors"]["type"], "silent", "{silent}");
+    let mut run = prepare(DAY, 60);
+    run["source_ids"] = json!([others[0]["source_id"]]);
+    assert_eq!(answer_all(&dir, run, answer)["state"], "complete");
+    let mut run = prepare(HOUR, 60);
+    run["source_ids"] = json!([silent]);
+    assert_eq!(answer_all(&dir, run, rows)["state"], "complete");
+    for source in dir.status()["sources"].as_array().unwrap() {
+        assert_eq!(source["measurements"], "done", "{source}");
+    }
+}
+
+#[test]
 fn brief_refusals_keep_the_reason_of_an_action_that_takes_no_answer() {
     let dir = Temp::new();
     dir.quick("sources-only", &["synthetic"]);
