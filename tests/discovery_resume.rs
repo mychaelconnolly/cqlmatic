@@ -631,7 +631,7 @@ fn inventory_association_preserves_legacy_captures_and_requires_the_held_owner()
     assert_eq!(fs::read(&run.state).unwrap(), bytes);
     for error in [
         mcp::bind_inventory_owner(&relay, &other).unwrap_err(),
-        mcp::resume_inventory(&relay, &other).unwrap_err(),
+        mcp::resume_inventory(&relay, &other, None).unwrap_err(),
         mcp::dispatch_inventory(&relay, &other, &first).unwrap_err(),
     ] {
         assert_eq!(error.code, "DISCOVERY_INVENTORY_OWNER");
@@ -648,7 +648,7 @@ fn inventory_association_preserves_legacy_captures_and_requires_the_held_owner()
     assert_eq!(fs::read(&run.state).unwrap(), bytes);
 
     let relay = storage::Writer::acquire(&run.state).unwrap();
-    let resumed = mcp::resume_inventory(&relay, &owner).unwrap();
+    let resumed = mcp::resume_inventory(&relay, &owner, None).unwrap();
     let second = resumed.probes[0]["probe_id"].as_str().unwrap();
     assert_ne!(second, first);
     mcp::dispatch_inventory(&relay, &owner, second).unwrap();
@@ -708,7 +708,7 @@ fn nonresumable_inventory_actions_require_original_recovery_workflow() {
     let before = fs::read(&legacy).unwrap();
     assert!(!mcp::inspect_inventory_owner(&mcp::inspect_state(&legacy).unwrap(), &owner).unwrap());
     for diagnostic in [
-        mcp::resume_inventory(&relay, &owner).unwrap_err(),
+        mcp::resume_inventory(&relay, &owner, None).unwrap_err(),
         mcp::dispatch_inventory(&relay, &owner, "unused").unwrap_err(),
     ] {
         assert_eq!(diagnostic.code, "MCP_STATE_RESTART");
@@ -1917,7 +1917,7 @@ fn native_resume_charges_recorded_work_instead_of_time_away() {
 }
 
 #[test]
-fn late_complete_original_closes_lifecycle_without_accepting_evidence() {
+fn a_late_original_is_kept_and_pauses_the_run() {
     let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for phase in ["dispatched", "cancel-requested", "cleanup-pending"] {
@@ -1949,43 +1949,120 @@ fn late_complete_original_closes_lifecycle_without_accepting_evidence() {
         );
         assert_eq!(fs::read(&run.state).unwrap(), before);
         let output = mcp::step_resumable(&run.state, &[(id.clone(), original.clone())]).unwrap();
-        assert_eq!(output.status, "failed", "{phase}");
-        assert!(output.terminal_failure);
+        assert_eq!(output.status, "paused", "{phase}");
+        assert!(!output.terminal_failure);
         assert_eq!(output.diagnostics[0].code, "MCP_DEADLINE");
-        assert_eq!(output.answered, 0);
-        let saved = run.saved();
-        let attempt = &saved["session"]["attempts"][0];
-        assert_eq!(attempt["outcome"], "completed");
-        assert_eq!(attempt["terminal"]["raw_sha256"], sha256_hex(raw));
-        assert!(!attempt["terminal"]["raw_hex"].as_str().unwrap().is_empty());
-        assert!(saved["session"]["periods"][0]["end"].is_string());
-        assert_eq!(saved["answers"], json!({}));
-        assert_eq!(saved["session"]["captures"], json!({}));
-        assert_eq!(saved["session"]["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(output.answered, 1);
         fs::remove_file(&original).unwrap();
-        assert!(!mcp::has_in_flight(
-            &mcp::inspect_state(&run.state).unwrap()
-        ));
-        assert_eq!(mcp::resume(&run.state).unwrap().status, "failed");
+        let saved = run.saved();
+        assert_eq!(saved["session"]["attempts"][0]["outcome"], "complete");
+        assert_eq!(saved["answers"][&id]["raw_sha256"], sha256_hex(raw));
+        assert!(saved["session"]["periods"][0]["end"].is_string());
+        assert_eq!(saved["session"]["attempts"].as_array().unwrap().len(), 1);
+
+        // Without more time, nothing starts and nothing changes.
+        assert_eq!(mcp::resume(&run.state).unwrap_err().code, "MCP_DEADLINE");
         assert!(mcp::dispatch(&run.state, &id).is_err());
         assert!(!run.pack.exists() && !run.receipt.exists());
         assert_eq!(run.saved(), saved);
+
+        // The search itself must have been handed out within the time limit.
         let mut altered = saved.clone();
-        altered["session"]["attempts"][0]["terminal"]["raw_sha256"] = json!("0".repeat(64));
+        altered["session"]["attempts"][0]["dispatched_at"] = json!("2026-01-02T00:02:00Z");
         run.save(&altered);
         assert_eq!(
             mcp::inspect_state(&run.state).unwrap_err().code,
             "MCP_STATE_TAMPERED"
         );
-        let mut altered = saved.clone();
-        altered["status"] = json!("needs-probes");
-        altered.as_object_mut().unwrap().remove("failure");
+        run.save(&saved);
+        let resumed = mcp::resume_with(&run.state, Some(60)).unwrap();
+        assert_eq!((resumed.status, resumed.probes.len()), ("needs-probes", 1));
+        // Only a resume gives more time, and only within its bounds.
+        let resumed = run.saved();
+        for (period, seconds) in [(0, 60), (1, 0), (1, 3601)] {
+            let mut altered = resumed.clone();
+            altered["session"]["periods"][period]["max_seconds"] = json!(seconds);
+            run.save(&altered);
+            assert_eq!(
+                mcp::inspect_state(&run.state).unwrap_err().code,
+                "MCP_STATE_TAMPERED",
+                "{period} {seconds}"
+            );
+        }
+        run.save(&resumed);
+        let last = run.probe();
+        mcp::dispatch(&run.state, &last).unwrap();
+        assert_eq!(run.answer(&last).status, "complete", "{phase}");
+    }
+}
+
+#[test]
+fn only_a_relayed_run_gets_more_time() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for (transport, seconds, code) in [
+        (Transport::Native, 60, "DISCOVERY_TRANSPORT"),
+        (Transport::Mcp, 0, "DISCOVERY_EVIDENCE"),
+        (Transport::Mcp, 3601, "DISCOVERY_EVIDENCE"),
+    ] {
+        let run = Run::new(transport, 2);
+        let before = fs::read(&run.state).unwrap();
+        let error = mcp::resume_with(&run.state, Some(seconds)).unwrap_err();
+        assert_eq!(error.code, code, "{seconds}");
+        assert_eq!(fs::read(&run.state).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_run_that_an_earlier_release_ended_at_its_time_limit_stays_failed() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Mcp, 3);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    age_checkpoint(&run, Some(400));
+    let raw = br#"{"result":[{"events":"10"}]}"#;
+    let raw_hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut ended = run.saved();
+    ended["status"] = json!("failed");
+    ended["failure"] = json!({"code":"MCP_DEADLINE","severity":"error",
+        "message":"Discovery active-time budget expired; pause and resume do not renew it."});
+    let attempt = &mut ended["session"]["attempts"][0];
+    attempt["outcome"] = json!("completed");
+    attempt["terminal"] = json!({"file":run.directory.join("late.json"),"raw_hex":raw_hex,
+        "raw_sha256":sha256_hex(raw),"exact_result_framing":true});
+    run.save(&ended);
+    for reply in [
+        mcp::resume(&run.state).unwrap(),
+        mcp::resume_with(&run.state, Some(60)).unwrap(),
+        mcp::step_resumable(&run.state, &[]).unwrap(),
+    ] {
+        assert_eq!((reply.status, reply.answered), ("failed", 0));
+        assert!(reply.diagnostics[0].message.contains("budget expired"));
+    }
+    assert_eq!(run.saved(), ended);
+    for change in ["bytes", "status", "in time"] {
+        let mut altered = ended.clone();
+        match change {
+            "bytes" => {
+                altered["session"]["attempts"][0]["terminal"]["raw_sha256"] = json!("0".repeat(64))
+            }
+            "status" => {
+                altered["status"] = json!("needs-probes");
+                altered.as_object_mut().unwrap().remove("failure");
+            }
+            _ => altered["session"]["periods"][0]["end"] = json!("2026-01-02T00:01:00Z"),
+        }
         run.save(&altered);
         assert_eq!(
             mcp::inspect_state(&run.state).unwrap_err().code,
-            "MCP_STATE_TAMPERED"
+            "MCP_STATE_TAMPERED",
+            "{change}"
         );
     }
+    released(&mut ended, "0.1.13");
+    run.save(&ended);
+    assert_eq!(mcp::inspect_state(&run.state).unwrap().status, "failed");
 }
 
 #[test]
@@ -2011,17 +2088,16 @@ fn late_rejected_originals_still_need_exact_cleanup() {
         let ended = mcp::normalize(raw).is_ok();
         assert_eq!(
             output.status,
-            if ended { "failed" } else { "cleanup-pending" }
+            if ended { "paused" } else { "cleanup-pending" }
         );
+        assert!(!output.terminal_failure);
         if ended {
-            assert!(output.terminal_failure);
             assert!(!mcp::has_in_flight(
                 &mcp::inspect_state(&run.state).unwrap()
             ));
             assert!(output.diagnostics.iter().any(|d| d.code == "MCP_DEADLINE"));
             continue;
         }
-        assert!(!output.terminal_failure);
         assert_eq!(output.answered, 0);
         assert!(mcp::has_in_flight(&mcp::inspect_state(&run.state).unwrap()));
         assert!(mcp::resume(&run.state).is_err());
@@ -2550,8 +2626,8 @@ fn final_answer_proofs_reject_tampering_and_enforce_budgets() {
         let file = late.directory.join("late.json");
         fs::write(&file, &raw).unwrap();
         let output = mcp::step_resumable(&late.state, &[(id, file)]).unwrap();
-        assert_eq!(output.status, "failed");
-        assert_eq!(output.exit_code(), 2);
+        assert_eq!(output.status, "paused");
+        assert_eq!(output.exit_code(), 3);
         assert!(output.diagnostics.iter().any(|d| d.code == "MCP_DEADLINE"));
         assert!(mcp::inspect_state(&late.state).is_ok());
     }

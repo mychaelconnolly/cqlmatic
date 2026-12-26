@@ -375,6 +375,10 @@ pub enum InventoryAction {
     ResumeDiscovery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_index: Option<usize>,
+        /// New time for the run, in seconds from this resume on. It replaces what is left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, schemars(range(min = 1, max = 3600)))]
+        max_seconds: Option<u64>,
     },
     SettleCancelledDiscovery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1737,9 +1741,11 @@ pub struct CompletionDetail {
     pub next_action: Option<String>,
 }
 
-/// A retained discovery run that must be handled before another search.
+/// A retained discovery run that must be handled before another search, or that needs more time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetainedRun {
+    /// It is paused at its time limit. It blocks no search.
+    OutOfTime(usize),
     /// Its checkpoint is readable, so it can be continued or paused.
     Settle(usize),
     /// Its checkpoint is missing or cannot be read.
@@ -7911,7 +7917,18 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     // A complete selected scope leaves only optional work towards a full-environment map.
     let optional_map = selected_full && status.selected_scope_complete;
     let (census, census_qualifies) = full_census(state);
-    status.retained_run_blocker = retained;
+    let out_of_time = match retained {
+        Some(RetainedRun::OutOfTime(index)) => Some(index),
+        _ => None,
+    };
+    status.retained_run_blocker = retained.filter(|_| out_of_time.is_none());
+    if out_of_time.is_some() {
+        status.field_coverage.residual_action = field_coverage::global_residual_action(
+            &quiet::measurable(&status.sources),
+            state.discovery_mode,
+            out_of_time,
+        );
+    }
     let detail = status
         .completion_detail
         .as_ref()
@@ -7955,7 +7972,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         Some(RetainedRun::Unreadable(index)) => steps.push(format!("The checkpoint of discovery run_index {index} is missing or cannot be read, so the run cannot be continued or paused. Restore that file at the state_path shown in full status, then reconcile again.")),
         Some(RetainedRun::ProducerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} was written by a different CQLmatic release, so this executable cannot continue or pause it. Preserve the inventory and checkpoint files and settle the run with its producing release before another search.")),
         Some(RetainedRun::OwnerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} belongs to a different inventory, so this inventory cannot continue, pause or settle it. Restore the inventory at its original path, or start a fresh inventory and import a supported pack.")),
-        None => {}
+        Some(RetainedRun::OutOfTime(_)) | None => {}
     }
     // A pending scout is only advised when nothing above blocks another search.
     if steps.is_empty() && detail.scout_awaiting_capture {
@@ -7995,6 +8012,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                     &quiet::measurable(&status.sources),
                     open.measurements,
                     state.measures_values(),
+                    out_of_time,
                 )
             })
         };

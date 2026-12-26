@@ -395,6 +395,14 @@ enum EnvCommand {
         resume: bool,
         #[arg(
             long,
+            value_name = "SECONDS",
+            requires = "resume",
+            value_parser = clap::value_parser!(u64).range(1..=3600),
+            help = "Give a resumed --mcp run this much time from now on (1 to 3600)"
+        )]
+        max_seconds: Option<u64>,
+        #[arg(
+            long,
             value_name = "PROBE_ID",
             help = "Durably reserve an MCP probe before its host call"
         )]
@@ -2384,6 +2392,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             answers,
             cancel,
             resume,
+            max_seconds,
             dispatch,
             settle_cancelled,
             cleanup_status,
@@ -2445,6 +2454,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     "Use one discovery control with an existing --state, without initialization or answers.",
                 ));
             }
+            if max_seconds.is_some() && !mcp_mode {
+                return Err(input_error(
+                    "Use --max-seconds only with --mcp --state PATH --resume.",
+                ));
+            }
             if cleanup_status || write_lookup.is_some() || settle_native.is_some() {
                 if !execute || mcp_mode {
                     return Err(input_error(
@@ -2490,7 +2504,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     })?
                 } else if resume {
                     admit(&mcp::resumable_request(path)?)?;
-                    mcp::resume(path)?
+                    mcp::resume_with(path, max_seconds)?
                 } else if let Some(id) = dispatch {
                     if !mcp_mode {
                         return Err(input_error(
@@ -3257,6 +3271,7 @@ mod tests {
             answers: vec![],
             cancel: false,
             resume: false,
+            max_seconds: None,
             dispatch: None,
             settle_cancelled: None,
             cleanup_status: false,
@@ -3283,6 +3298,7 @@ mod tests {
             answers: vec![],
             cancel: false,
             resume: false,
+            max_seconds: None,
             dispatch: None,
             settle_cancelled: None,
             cleanup_status: false,

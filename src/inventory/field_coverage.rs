@@ -199,7 +199,7 @@ impl InventoryFieldCoverage {
                 coverage.sources_with_unmeasured_fields += 1;
             }
         }
-        coverage.residual_action = global_residual_action(sources, mode);
+        coverage.residual_action = global_residual_action(sources, mode, None);
         coverage
     }
 }
@@ -1042,6 +1042,16 @@ fn expected_residual_totals(
 
 const MEASURE_REMAINING: &str = "For native discovery, prepare-native-residual builds a request that measures the remaining names of one source, up to 20 names per search and without a new listing. For the relay, select them with population_fields in prepare-discovery";
 
+/// How a paused run goes on. The run at this index is at its time limit.
+fn paused_run_step(out_of_time: Option<usize>) -> String {
+    match out_of_time {
+        Some(index) => format!(
+            "Discovery run_index {index} is paused at its time limit. Submit resume-discovery with run_index={index} and max_seconds, 1 to 3600, to give this run more time, or use prepare-discovery for other sources. Then relay with next-probe."
+        ),
+        None => "Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into(),
+    }
+}
+
 /// Primary measurement step shared by `status`, `summary`, `brief`, and `reconcile`
 /// when `open_measurements > 0`. Kept bounded for the 4,096-byte brief contract and
 /// free of `/` characters.
@@ -1049,6 +1059,7 @@ pub(super) fn global_measurement_step(
     sources: &[SourceStatus],
     open_measurements: usize,
     values: bool,
+    out_of_time: Option<usize>,
 ) -> String {
     let totals = expected_residual_totals(sources, true);
     let u = totals.counts.unmeasured;
@@ -1073,8 +1084,13 @@ pub(super) fn global_measurement_step(
             )
         } else {
             let sword = plural(totals.unmeasured_sources, "source", "sources");
+            let paused = if out_of_time.is_some() {
+                format!(". {}", paused_run_step(out_of_time))
+            } else {
+                ", or continue a paused run with resume-discovery.".into()
+            };
             format!(
-                "{u} unmeasured {fword} ({breakdown}) across {} expected {sword}. {MEASURE_REMAINING}, or continue a paused run with resume-discovery.",
+                "{u} unmeasured {fword} ({breakdown}) across {} expected {sword}. {MEASURE_REMAINING}{paused}",
                 totals.unmeasured_sources
             )
         }
@@ -1087,7 +1103,8 @@ pub(super) fn global_measurement_step(
     } else if p > 0 {
         let verb = plural(p, "retains", "retain");
         format!(
-            "Expected sources need measurements ({p} also {verb} a partial field listing). Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe."
+            "Expected sources need measurements ({p} also {verb} a partial field listing). {}",
+            paused_run_step(out_of_time)
         )
     } else {
         let open: Vec<_> = sources
@@ -1102,7 +1119,10 @@ pub(super) fn global_measurement_step(
                 plural(count, "field", "fields")
             );
         }
-        "Expected sources need measurements. Resume a paused run with resume-discovery or use prepare-discovery, then relay with next-probe.".into()
+        format!(
+            "Expected sources need measurements. {}",
+            paused_run_step(out_of_time)
+        )
     }
 }
 
@@ -1153,7 +1173,11 @@ pub(super) fn residual_coverage_note(sources: &[SourceStatus]) -> Option<String>
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
-fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Option<String> {
+pub(super) fn global_residual_action(
+    sources: &[SourceStatus],
+    mode: DiscoveryMode,
+    out_of_time: Option<usize>,
+) -> Option<String> {
     let open_measurements = sources
         .iter()
         .filter(|s| s.expected && s.measurements != Progress::Done)
@@ -1164,7 +1188,12 @@ fn global_residual_action(sources: &[SourceStatus], mode: DiscoveryMode) -> Opti
             || totals.unproven_fields > 0
             || totals.partial_sources > 0)
     {
-        Some(global_measurement_step(sources, open_measurements, true))
+        Some(global_measurement_step(
+            sources,
+            open_measurements,
+            true,
+            out_of_time,
+        ))
     } else if mode == DiscoveryMode::Quick || open_measurements == 0 {
         residual_coverage_note(sources)
     } else {

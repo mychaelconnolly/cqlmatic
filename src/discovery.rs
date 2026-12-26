@@ -263,7 +263,14 @@ pub struct Probe {
 pub fn probe_id(view: &str, p: &Probe) -> String {
     probe_id_for(view, &p.query, &p.start, &p.end)
 }
+#[cfg(test)]
+thread_local! {
+    /// How many probe IDs this test computed.
+    pub(crate) static PROBE_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub fn probe_id_for(view: &str, query: &str, start: &str, end: &str) -> String {
+    #[cfg(test)]
+    PROBE_IDS.set(PROBE_IDS.get() + 1);
     let bytes = serde_json::to_vec(&(view, query, start, end)).expect("probe identity serializes");
     format!("p-{}", &sha256_hex(&bytes)[..16])
 }
@@ -342,7 +349,7 @@ pub fn timestamp() -> String {
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC formats")
 }
-fn stamp(t: time::OffsetDateTime) -> String {
+pub(crate) fn stamp(t: time::OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp formats")
 }

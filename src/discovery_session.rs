@@ -20,6 +20,9 @@ pub enum Transport {
 struct ActivePeriod {
     start: String,
     end: Option<String>,
+    /// The seconds that a resume allowed from this start on, in place of what was left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -194,10 +197,10 @@ impl Session {
             .map(|evidence| evidence.raw_hex.len() / 2)
             .sum()
     }
-    fn active_nanos(&self, now: &str) -> Result<u64, Diagnostic> {
+    fn active_nanos(periods: &[ActivePeriod], now: &str) -> Result<u64, Diagnostic> {
         let now = environment::parse_time(now)?;
         let mut total = 0_u64;
-        for period in &self.periods {
+        for period in periods {
             let start = environment::parse_time(&period.start)?;
             if now < start {
                 break;
@@ -216,7 +219,21 @@ impl Session {
     }
 
     pub(super) fn active_millis(&self, now: &str) -> Result<u64, Diagnostic> {
-        Ok(self.active_nanos(now)? / 1_000_000)
+        Ok(Self::active_nanos(&self.periods, now)? / 1_000_000)
+    }
+
+    /// The seconds allowed at this time, and the active time used of them in nanoseconds.
+    fn allowance(&self, state: &State, now: &str) -> Result<(u64, u64), Diagnostic> {
+        let at = environment::parse_time(now)?;
+        let mut current = (state.request.max_seconds, self.periods.as_slice());
+        for (index, period) in self.periods.iter().enumerate() {
+            if let Some(seconds) = period.max_seconds
+                && environment::parse_time(&period.start)? <= at
+            {
+                current = (seconds, &self.periods[index..]);
+            }
+        }
+        Ok((current.0, Self::active_nanos(current.1, now)?))
     }
 
     pub(super) fn native_clock_at<'a>(&'a self, now: &'a str) -> Result<&'a str, Diagnostic> {
@@ -267,16 +284,48 @@ impl Session {
         if environment::parse_time(now)? < environment::parse_time(&state.created_at)? {
             return Err(tampered());
         }
-        let used = self.active_nanos(now)?;
-        let budget = state.request.max_seconds * 1_000_000_000;
+        let (seconds, used) = self.allowance(state, now)?;
+        let budget = seconds * 1_000_000_000;
         if used >= budget {
-            return Err(time_used_up());
+            return Err(match self.transport {
+                Transport::Native => time_used_up(),
+                Transport::Mcp => self.time_limit_reached(state, used / 1_000_000_000, seconds),
+            });
         }
         Ok(Duration::from_nanos(budget - used))
     }
 
+    fn time_limit_reached(&self, state: &State, used: u64, seconds: u64) -> Diagnostic {
+        let saved = match state.answers.len() {
+            0 => "No answer is saved yet.".to_owned(),
+            1 => "1 answer is saved.".to_owned(),
+            answers => format!("All {answers} answers are saved."),
+        };
+        let mut message = format!("{TIME_LIMIT_REACHED} {used} of {seconds} seconds used. {saved}");
+        if self.inventory_owner.is_none() {
+            const RESUME: &str = "run cqlmatic env discover --mcp --state FILE --resume --max-seconds SECONDS with 1 to 3600 seconds";
+            if let Some(attempt) = outstanding_attempt(state) {
+                let id = discovery::probe_id(state.request.repository(), &attempt.probe);
+                message.push_str(&format!(" Search {id} is still open. If it ran, submit its result with --answer {id}=FILE."));
+                if attempt.outcome == "dispatched" {
+                    message.push_str(&format!(" If it never started, do not run it now. Report that with --settle-cancelled {id}=FILE."));
+                }
+                message.push_str(&format!(
+                    " If searches are left after that, {RESUME} to give the run more time."
+                ));
+            } else {
+                message.push_str(&format!(" To give the run more time, {RESUME}."));
+            }
+        }
+        error("MCP_DEADLINE", &message)
+    }
+
     /// The wall clock, or the last recorded time if the clock was set back since.
     fn now(&self) -> String {
+        self.not_before_recorded(discovery::timestamp())
+    }
+
+    fn not_before_recorded(&self, now: String) -> String {
         let period = self.periods.last();
         let attempt = self.attempts.last();
         [
@@ -286,11 +335,8 @@ impl Session {
         ]
         .into_iter()
         .flatten()
-        .fold(discovery::timestamp(), |now, recorded| {
-            let earlier =
-                environment::parse_time(&now).ok() < environment::parse_time(recorded).ok();
-            if earlier { recorded.clone() } else { now }
-        })
+        .map(String::as_str)
+        .fold(now, later)
     }
 
     pub(super) fn pause_now(&mut self) -> Result<(), Diagnostic> {
@@ -309,7 +355,7 @@ impl Session {
         Ok(())
     }
 
-    fn open_clock(&mut self, now: String) -> Result<(), Diagnostic> {
+    fn open_clock(&mut self, now: String, max_seconds: Option<u64>) -> Result<(), Diagnostic> {
         if self.periods.len() >= MAX_ACTIVE_PERIODS {
             return Err(error(
                 "LOCAL_SIZE",
@@ -319,9 +365,44 @@ impl Session {
         self.periods.push(ActivePeriod {
             start: now,
             end: None,
+            max_seconds,
         });
         Ok(())
     }
+}
+
+/// How the message of a relayed run without time left starts.
+pub const TIME_LIMIT_REACHED: &str = "Discovery time limit reached:";
+/// The most seconds that one request can allow.
+const MAX_ALLOWANCE: u64 = 3600;
+/// The code of the notice that the searches of a new run may not fit into its time.
+pub const TIME_ESTIMATE: &str = "DISCOVERY_TIME_ESTIMATE";
+/// What a relayed run says when it is paused beside an outstanding search.
+pub const CANCEL_REQUESTED: &str = "Cancel requested; current search finishing. The run's time goes on until you submit the answer of this search. The answer is kept after the time limit too. The host owns remote cancellation and cleanup.";
+
+/// The time that a relayed run has used and has left. The clock of a failed run means nothing.
+pub(super) fn time(state: &State) -> Option<Time> {
+    let session = state
+        .session
+        .as_ref()
+        .filter(|session| session.transport == Transport::Mcp && state.status != "failed")?;
+    let (limit_seconds, used) = session.allowance(state, &clock(state)).ok()?;
+    let used_seconds = used / 1_000_000_000;
+    Some(Time {
+        used_seconds,
+        left_seconds: limit_seconds.saturating_sub(used_seconds),
+        limit_seconds,
+    })
+}
+
+/// Say so when the most searches of a new relayed run may take longer than its time.
+fn time_estimate(state: &State) -> Option<Diagnostic> {
+    let searches = u64::from(discovery::expected_searches(&state.request)?.high);
+    let (fast, slow) = (searches * 15, searches * 20);
+    let allowed = state.request.max_seconds;
+    (slow > allowed).then(|| {
+        Diagnostic::warning(TIME_ESTIMATE, format!("This run takes up to {searches} searches. At 15 to 20 seconds each that is about {fast} to {slow} seconds, and max_seconds allows {allowed}. When the time is over, the run pauses, keeps its answers and waits for more time."))
+    })
 }
 
 fn time_used_up() -> Diagnostic {
@@ -344,12 +425,28 @@ fn search_time(state: &State, now: &str) -> Result<Duration, Diagnostic> {
     Ok(left)
 }
 
-/// The time for a saved run. In a native run, it never goes back.
-pub(super) fn clock(state: &State) -> String {
-    match &state.session {
-        Some(session) if session.transport == Transport::Native => session.now(),
-        _ => discovery::timestamp(),
+fn later(now: String, recorded: &str) -> String {
+    if environment::parse_time(&now).ok() < environment::parse_time(recorded).ok() {
+        recorded.into()
+    } else {
+        now
     }
+}
+
+/// The time for a saved run. In a resumable run, it never goes back.
+pub(super) fn clock(state: &State) -> String {
+    clock_at(state, discovery::timestamp())
+}
+
+fn clock_at(state: &State, now: String) -> String {
+    let Some(session) = &state.session else {
+        return now;
+    };
+    let answers = state
+        .answers
+        .values()
+        .map(|answer| answer.ingested_at.as_str());
+    answers.fold(session.not_before_recorded(now), later)
 }
 
 pub(super) fn close_native_idle_period(state: &mut State) -> Result<(), Diagnostic> {
@@ -365,19 +462,44 @@ pub(super) fn close_native_idle_period(state: &mut State) -> Result<(), Diagnost
     Ok(())
 }
 
-/// Check whether the run has time left to settle, complete, or reserve a search.
-pub fn has_search_allowance(state: &State, now: &str) -> Result<bool, Diagnostic> {
-    let session = state.session.as_ref().ok_or_else(tampered)?;
-    match session.remaining(state, now) {
-        Ok(_) => Ok(has_in_flight(state) || has_discovery_work_after_resume(state)),
-        Err(diagnostic) if diagnostic.code == "MCP_DEADLINE" => Ok(false),
-        Err(diagnostic) => Err(diagnostic),
-    }
+/// Whether a relayed run can still settle, complete, or reserve a search. A run without time left
+/// can go on when a resume gives it more.
+pub fn has_search_allowance(state: &State) -> bool {
+    has_in_flight(state) || has_discovery_work_after_resume(state)
 }
 
-/// Whether a resumable run has no search time left, so it can never continue.
+/// Why an unfinished relayed run hands out no search: its time limit is reached.
+pub fn out_of_time(state: &State) -> Option<Diagnostic> {
+    let session = state.session.as_ref()?;
+    if session.transport != Transport::Mcp
+        || !matches!(
+            state.status.as_str(),
+            "needs-probes" | "paused" | "cancel-requested" | "cleanup-pending"
+        )
+    {
+        return None;
+    }
+    let time = session.remaining(state, &clock(state));
+    let limit = time.err().filter(|d| d.code == "MCP_DEADLINE")?;
+    // Without a search to make, the run needs no time.
+    let finished = !has_in_flight(state) && pending(state).is_ok_and(|probes| probes.is_empty());
+    (!finished).then_some(limit)
+}
+
+/// Whether a run without an open search goes on only when a resume gives it more time.
+pub fn needs_more_time(state: &State) -> bool {
+    !has_in_flight(state) && out_of_time(state).is_some()
+}
+
+/// Whether a resumable run has no search time left. A native run can then never continue.
 pub fn time_limit_passed(state: &State, now: &str) -> bool {
-    state.session.is_some() && search_time(state, now).is_err_and(|d| d.code == "MCP_DEADLINE")
+    state.session.as_ref().is_some_and(|session| {
+        let now = match session.transport {
+            Transport::Mcp => clock_at(state, now.into()),
+            Transport::Native => now.into(),
+        };
+        search_time(state, &now).is_err_and(|d| d.code == "MCP_DEADLINE")
+    })
 }
 
 pub fn is_resumable(state: &State) -> bool {
@@ -621,7 +743,7 @@ pub fn resumable_info(path: &Path) -> Result<Value, Diagnostic> {
         .session
         .as_ref()
         .ok_or_else(|| error("MCP_STATE_RESTART", "This run has no resumable checkpoint."))?;
-    let now = discovery::timestamp();
+    let now = clock(&state);
     Ok(
         json!({"transport":session.transport,"status":state.status,"attempts":session.attempts.len(),
         "max_queries":state.request.max_queries,"active_milliseconds":session.active_millis(session.native_clock_at(&now)?)?,
@@ -681,6 +803,11 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             .map(environment::parse_time)
             .transpose()?;
         if start < previous
+            || period.max_seconds.is_some_and(|seconds| {
+                index == 0
+                    || session.transport != Transport::Mcp
+                    || !(1..=MAX_ALLOWANCE).contains(&seconds)
+            })
             || start > now
             || end.is_some_and(|end| end > now)
             || end.is_some_and(|end| end < start)
@@ -694,7 +821,8 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
         return Err(tampered());
     }
     let mut pending = 0;
-    let mut completed_probes = BTreeSet::new();
+    // The attempt that completed each probe.
+    let mut completed_probes = BTreeMap::new();
     let mut last_dispatch = environment::parse_time(&state.created_at)?;
     let historical_ended_attempts = matches!(
         state.producer_version.as_str(),
@@ -783,7 +911,10 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             }
         }
         if attempt.outcome == "complete"
-            && (!completed_probes.insert(id.clone())
+            && (completed_probes.insert(id.clone(), attempt).is_some()
+                // An answer can come late, but its search was handed out in time.
+                || (session.transport == Transport::Mcp
+                    && session.remaining(state, &attempt.dispatched_at).is_err())
                 || (!state.answers.contains_key(&id) && !session.captures.contains_key(&id)))
         {
             return Err(tampered());
@@ -1028,11 +1159,8 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
     }
     for (id, answer) in &state.answers {
         let ingested = environment::parse_time(&answer.ingested_at)?;
-        if !session.attempts.iter().any(|attempt| {
-            attempt.outcome == "complete"
-                && discovery::probe_id(state.request.repository(), &attempt.probe) == *id
-                && environment::parse_time(&attempt.dispatched_at)
-                    .is_ok_and(|time| time <= ingested)
+        if !completed_probes.get(id).is_some_and(|attempt| {
+            environment::parse_time(&attempt.dispatched_at).is_ok_and(|time| time <= ingested)
         }) || !session.periods.iter().any(|period| {
             environment::parse_time(&period.start).is_ok_and(|start| start <= ingested)
                 && period
@@ -1057,11 +1185,9 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             || capture.receipt.end != capture.probe.end
             || environment::parse_time(&capture.retrieved_at)?
                 < environment::parse_time(&capture.probe.end)?
-            || !session.attempts.iter().any(|attempt| {
-                attempt.outcome == "complete"
-                    && discovery::probe_id(state.request.repository(), &attempt.probe) == *id
-                    && attempt.job_id == capture.receipt.job_id
-            })
+            || !completed_probes
+                .get(id)
+                .is_some_and(|attempt| attempt.job_id == capture.receipt.job_id)
         {
             return Err(tampered());
         }
@@ -1263,6 +1389,7 @@ fn init_resumable_with_owner(
         periods: vec![ActivePeriod {
             start: created_at,
             end: None,
+            max_seconds: None,
         }],
         attempts: vec![],
         captures: BTreeMap::new(),
@@ -1272,7 +1399,16 @@ fn init_resumable_with_owner(
     state.session = Some(session);
     let probes = pending(&state)?;
     writer.create_new_bytes(&state_bytes(&state)?, MAX_PACK_BYTES)?;
-    Ok(progress(&state, "needs-probes", probes, false, vec![]))
+    let notices = (transport == Transport::Mcp)
+        .then(|| time_estimate(&state))
+        .flatten();
+    Ok(progress(
+        &state,
+        "needs-probes",
+        probes,
+        false,
+        notices.into_iter().collect(),
+    ))
 }
 
 pub(super) fn accepted_rows(state: &State) -> Result<BTreeMap<String, Vec<Value>>, Diagnostic> {
@@ -1307,6 +1443,20 @@ fn audit_key(
     )
 }
 
+/// The time of the next search. A report names its attempt by this time, so it is later than that
+/// of the attempt before, also after the clock was set back.
+fn dispatch_time(state: &State) -> Result<String, Diagnostic> {
+    let now = clock(state);
+    let Some(last) = state.session.as_ref().and_then(|s| s.attempts.last()) else {
+        return Ok(now);
+    };
+    let last = environment::parse_time(&last.dispatched_at)?;
+    if environment::parse_time(&now)? > last {
+        return Ok(now);
+    }
+    Ok(discovery::stamp(last + time::Duration::microseconds(1)))
+}
+
 fn reserve(
     writer: &storage::Writer,
     state: &mut State,
@@ -1325,7 +1475,7 @@ fn reserve(
             "No new probe can start; settle the outstanding attempt or resume the paused run first.",
         ));
     }
-    let now = clock(state);
+    let now = dispatch_time(state)?;
     elapsed(state, &now)?;
     let session = state.session.as_ref().ok_or_else(tampered)?;
     if session.transport != transport {
@@ -1410,7 +1560,7 @@ pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
     } else {
         vec![]
     };
-    let diagnostics = match status {
+    let mut diagnostics = match status {
         "cancel-requested"
             if state
                 .session
@@ -1422,16 +1572,14 @@ pub(super) fn current_output(state: &State) -> Result<StepOutput, Diagnostic> {
                 &native_cleanup_pending_output(state).diagnostics[0].message,
             )]
         }
-        "cancel-requested" => vec![error(
-            "DISCOVERY_CANCEL_REQUESTED",
-            "Cancel requested; current search finishing. The host owns remote cancellation and cleanup.",
-        )],
+        "cancel-requested" => vec![error("DISCOVERY_CANCEL_REQUESTED", CANCEL_REQUESTED)],
         "cleanup-pending" => vec![error(
             "DISCOVERY_CLEANUP_PENDING",
             "The outstanding job must have bound terminal cleanup evidence before another attempt can start.",
         )],
         _ => vec![],
     };
+    diagnostics.extend(out_of_time(state));
     Ok(progress(state, status, probes, false, diagnostics))
 }
 
@@ -1478,20 +1626,27 @@ pub fn outstanding_probe(state: &State) -> Option<Value> {
         .map(|attempt| wire_probe(state, &attempt.probe))
 }
 
+/// The outstanding search, if its result can be accepted without another step: the run is handing
+/// out probes, and the search was handed out.
+pub fn awaited_probe(state: &State) -> Option<Value> {
+    let attempt = outstanding_attempt(state)?;
+    (state.status == "needs-probes" && attempt.outcome == "dispatched")
+        .then(|| outstanding_probe(state))
+        .flatten()
+}
+
 /// Read the exact outstanding MCP probe or the first ready probe without reserving it.
 pub fn inventory_probe(state: &State) -> Result<Option<Value>, Diagnostic> {
     if state.status != "needs-probes" {
         return Ok(None);
     }
-    if let Some(attempt) = outstanding_attempt(state) {
-        let Some(session) = state.session.as_ref().filter(|session| {
-            session.transport == Transport::Mcp && attempt.outcome == "dispatched"
-        }) else {
-            return Ok(None);
-        };
+    if has_in_flight(state) {
+        let probe = awaited_probe(state);
         // A reserved search must not be started once the run's time limit has passed.
-        session.remaining(state, &discovery::timestamp())?;
-        return Ok(Some(wire_probe(state, &attempt.probe)));
+        if probe.is_some() {
+            elapsed(state, &clock(state))?;
+        }
+        return Ok(probe);
     }
     Ok(pending(state)?
         .first()
@@ -1694,7 +1849,10 @@ pub fn pause(path: &Path) -> Result<StepOutput, Diagnostic> {
     pause_locked(&writer, &mut state)
 }
 
-fn pause_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Diagnostic> {
+pub(super) fn pause_locked(
+    writer: &storage::Writer,
+    state: &mut State,
+) -> Result<StepOutput, Diagnostic> {
     if state.session.is_none() {
         return Err(error(
             "MCP_STATE_RESTART",
@@ -1715,11 +1873,12 @@ fn pause_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutpu
         state.status = "cancel-requested".into();
     } else {
         state.status = "paused".into();
+        let now = clock(state);
         state
             .session
             .as_mut()
             .expect("session checked")
-            .pause_clock(&discovery::timestamp())?;
+            .pause_clock(&now)?;
     }
     store(writer, state)?;
     current_output(state)
@@ -1773,22 +1932,38 @@ impl State {
 }
 
 pub fn resume(path: &Path) -> Result<StepOutput, Diagnostic> {
+    resume_with(path, None)
+}
+
+/// Resume a run. For a relayed run, `max_seconds` replaces the time that it has left.
+pub fn resume_with(path: &Path, max_seconds: Option<u64>) -> Result<StepOutput, Diagnostic> {
     let writer = storage::Writer::acquire(path)?;
     let mut state = read_state(path)?;
     require_standalone(&state)?;
-    resume_locked(&writer, &mut state)
+    resume_locked(&writer, &mut state, max_seconds)
 }
 
 pub fn resume_inventory(
     writer: &storage::Writer,
     owner: &storage::Writer,
+    max_seconds: Option<u64>,
 ) -> Result<StepOutput, Diagnostic> {
     let mut state = read_state(&writer.identity()?)?;
     require_inventory(&state, owner)?;
-    resume_locked(writer, &mut state)
+    resume_locked(writer, &mut state, max_seconds)
 }
 
-fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Diagnostic> {
+fn resume_locked(
+    writer: &storage::Writer,
+    state: &mut State,
+    max_seconds: Option<u64>,
+) -> Result<StepOutput, Diagnostic> {
+    if max_seconds.is_some_and(|seconds| !(1..=MAX_ALLOWANCE).contains(&seconds)) {
+        return Err(error(
+            "DISCOVERY_EVIDENCE",
+            "More time for a run is 1 to 3600 seconds.",
+        ));
+    }
     let Some(session) = &state.session else {
         return Err(error(
             "MCP_STATE_RESTART",
@@ -1796,6 +1971,12 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
         ));
     };
     let native = session.transport == Transport::Native;
+    if native && max_seconds.is_some() {
+        return Err(error(
+            "DISCOVERY_TRANSPORT",
+            "Only a relayed run can get more time.",
+        ));
+    }
     close_native_idle_period(state)?;
     ensure_predecessor(state)?;
     if matches!(state.status.as_str(), "activated" | "activating" | "failed") {
@@ -1818,15 +1999,27 @@ fn resume_locked(writer: &storage::Writer, state: &mut State) -> Result<StepOutp
             }
         }
         let now = clock(state);
-        search_time(state, &now)?;
-        if !native {
+        if native {
+            search_time(state, &now)?;
+        } else {
+            if max_seconds.is_none()
+                && let Some(limit) = out_of_time(state)
+            {
+                return Err(limit);
+            }
             state
                 .session
                 .as_mut()
                 .expect("session checked")
-                .open_clock(now)?;
+                .open_clock(now, max_seconds)?;
         }
         state.status = "needs-probes".into();
+        store(writer, state)?;
+    } else if max_seconds.is_some() && state.status == "needs-probes" {
+        let now = clock(state);
+        let session = state.session.as_mut().expect("session checked");
+        session.pause_clock(&now)?;
+        session.open_clock(now, max_seconds)?;
         store(writer, state)?;
     }
     if native && state.status == "needs-probes" {
@@ -2106,7 +2299,7 @@ fn step_resumable_locked(
             ));
         }
         let raw = storage::read_bytes(file, MAX_CAPTURE_BYTES as u64)?;
-        let now = discovery::timestamp();
+        let now = clock(state);
         let extended = uses_extended_framing(&raw);
         let earlier = state
             .session
@@ -2141,17 +2334,9 @@ fn step_resumable_locked(
                         exact_result_framing: true,
                     });
                     session.pause_clock(&now)?;
-                    let mut output = match elapsed(state, &now) {
-                        Err(deadline) if deadline.code == "MCP_DEADLINE" => {
-                            fail_state(writer, state, deadline)?
-                        }
-                        Err(other) => return Err(other),
-                        Ok(_) => {
-                            state.status = "paused".into();
-                            store(writer, state)?;
-                            current_output(state)?
-                        }
-                    };
+                    state.status = "paused".into();
+                    store(writer, state)?;
+                    let mut output = current_output(state)?;
                     output.diagnostics.insert(0, Diagnostic::warning("DISCOVERY_ATTEMPT_ENDED", format!("Discovery attempt ended as {outcome}. Its allowance remains charged.")));
                     output.diagnostics.insert(0, d);
                     return Ok(output);
@@ -2199,23 +2384,6 @@ fn step_resumable_locked(
                 return Ok(output);
             }
         };
-        if let Err(d) = elapsed(state, &now) {
-            if d.code != "MCP_DEADLINE" {
-                return Err(d);
-            }
-            let session = state.session.as_mut().expect("session checked");
-            let attempt = session.attempts.last_mut().expect("attempt checked");
-            attempt.outcome = "completed".into();
-            attempt.terminal = Some(TerminalEvidence {
-                file: path_identity(file)?,
-                raw_hex: raw_hex(&raw),
-                raw_sha256: sha256_hex(&raw),
-                extended_result_framing: extended,
-                exact_result_framing: true,
-            });
-            session.pause_clock(&now)?;
-            return fail_state(writer, state, d);
-        }
         let probe = state
             .session
             .as_ref()
@@ -2254,12 +2422,17 @@ fn step_resumable_locked(
             state.status.as_str(),
             "cancel-requested" | "cleanup-pending"
         ) {
-            state.status = "paused".into();
-            state
-                .session
-                .as_mut()
-                .expect("session checked")
-                .pause_clock(&now)?;
+            if pending(state).is_err() {
+                // The answers leave nothing to search and nothing to save, so the run ends here.
+                state.status = "needs-probes".into();
+            } else {
+                state.status = "paused".into();
+                state
+                    .session
+                    .as_mut()
+                    .expect("session checked")
+                    .pause_clock(&now)?;
+            }
         }
         store(writer, state)?;
     }
@@ -2488,13 +2661,8 @@ fn settle_cancelled_locked(
             )
         })?;
     let raw = storage::read_bytes(evidence_file, MAX_RESULT_BYTES as u64)?;
-    validate_cancellation(
-        state,
-        attempt,
-        probe_id,
-        &raw,
-        Some(&discovery::timestamp()),
-    )?;
+    let now = clock(state);
+    validate_cancellation(state, attempt, probe_id, &raw, Some(&now))?;
     let session = state.session.as_mut().expect("session checked");
     let attempt = session.attempts.last_mut().expect("attempt checked");
     attempt.outcome = "cancelled".into();
@@ -2505,7 +2673,7 @@ fn settle_cancelled_locked(
         extended_result_framing: false,
         exact_result_framing: false,
     });
-    session.pause_clock(&discovery::timestamp())?;
+    session.pause_clock(&now)?;
     state.status = "paused".into();
     store(writer, state)?;
     current_output(state)
@@ -2692,6 +2860,7 @@ fn native_storage_reply(
                 below_expected_high: None,
             },
             answer_bytes: None,
+            time: None,
         },
         probes: vec![],
         active_pack_updated: false,
@@ -2707,6 +2876,7 @@ fn native_storage_reply(
         terminal_failure: false,
         quiet_source_ids: None,
         events_source_ids: vec![],
+        needs_more_time: false,
     })
 }
 
@@ -2913,7 +3083,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
             .last()
             .is_none_or(|period| period.end.is_some());
         if opened {
-            session.open_clock(now)?;
+            session.open_clock(now, None)?;
         }
         let attempts = self
             .state
@@ -3829,6 +3999,7 @@ mod tests {
             periods: vec![ActivePeriod {
                 start: state.created_at.clone(),
                 end: Some("2026-01-01T00:01:00.000000001Z".into()),
+                max_seconds: None,
             }],
             attempts: vec![],
             captures: BTreeMap::new(),
@@ -3841,6 +4012,7 @@ mod tests {
         session.periods.push(ActivePeriod {
             start: "2026-02-01T00:00:00Z".into(),
             end: None,
+            max_seconds: None,
         });
         assert_eq!(
             session.remaining(&state, "2026-02-01T00:00:59Z").unwrap(),
@@ -4024,7 +4196,7 @@ mod tests {
             "paused"
         );
         assert_eq!(
-            resume_inventory(&relay_writer, &alias_writer)
+            resume_inventory(&relay_writer, &alias_writer, None)
                 .unwrap()
                 .status,
             "needs-probes"
