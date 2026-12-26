@@ -629,8 +629,11 @@ fn a_failed_run_stays_unfinished_until_a_run_of_its_depth_counts_events() {
     failed_run_is_open(&map, true);
     assert_eq!(map.run(3, &["alpha"], ALPHA), "complete");
     failed_run_is_open(&map, false);
+    // That run says nothing about one that fails after it.
+    assert_eq!(map.run(4, &["alpha"], NO_ALPHA), "failed");
+    failed_run_is_open(&map, true);
 
-    // Neither did a run that asked for less.
+    // A run that asked for less did not do the work either.
     let map = Map::new(quick("sources-and-fields"), &["alpha"]);
     assert_eq!(map.run(1, &["alpha"], &[("alpha", 9, &[])]), "failed");
     map.act(quick("sources-only"));
