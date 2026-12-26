@@ -1883,7 +1883,8 @@ impl QueryObservation {
         scope_ok(&source)?;
         let query_text = std::str::from_utf8(query)
             .map_err(|_| fail("Query file must contain exact UTF-8 CQL."))?;
-        let pipeline = crate::language::parser::parse(query_text).map_err(|e| e.diagnostic)?;
+        let (pipeline, takes_parameters) =
+            crate::language::parser::parse_with_parameters(query_text).map_err(|e| e.diagnostic)?;
         if crate::language::validate::validate(&pipeline, query_text).status
             != crate::contracts::Acceptance::Accepted
         {
@@ -2115,7 +2116,7 @@ impl QueryObservation {
         }
         let mut families = BTreeSet::new();
         let bind_family =
-            !query.contains(&b'?') && retained.is_none_or(|saved| saved.event_family.is_some());
+            !takes_parameters && retained.is_none_or(|saved| saved.event_family.is_some());
         let mut seen_selectors = BTreeSet::new();
         let mut selected: Option<BTreeSet<String>> = None;
         let mut non_creditable = BTreeSet::<String>::new();

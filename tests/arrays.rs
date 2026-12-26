@@ -712,6 +712,43 @@ fn overwriting_an_array_does_not_promise_prior_member_presence() {
 }
 
 #[test]
+fn joins_can_read_fields_kept_by_row_retaining_array_reducers() {
+    for (reduce, keeps_rows) in [("head(1)", true), ("tail(1)", true), ("count()", false)] {
+        let query = format!(
+            r#"#repo=outer_repo | join({{#repo=inner_repo | array:reduceAll("items[]", function=groupBy(x, function={reduce}), var="x")}}, field=join_key, key=x, include=[source.ip])"#
+        );
+        let result = app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.clone(),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert_eq!(
+            result.outcome,
+            if keeps_rows {
+                Outcome::Ready
+            } else {
+                Outcome::NeedsFix
+            },
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNEXPORTED_FIELD" && d.message.contains("source.ip")),
+            !keeps_rows,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn an_array_write_can_recreate_explicitly_removed_physical_members() {
     let q = r#"#repo=example | drop(["out[0]"]) | array:eval("items[]",asArray="out[]",var=x,function={out:=1}) | out[0]=*"#;
     assert_eq!(
