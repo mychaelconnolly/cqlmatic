@@ -4788,11 +4788,10 @@
       "diagnostic": "CQL_ARGUMENT_TYPE"
     },
     {
-      "id": "immutable-output",
+      "id": "hash-named-output",
       "query": "lower(\"message\", as=\"#tag\")",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "unknown-option",
@@ -4810,7 +4809,7 @@
     },
     {
       "id": "array-expression-list-shape",
-      "query": "array:append(\"values[]\", values=\"a\")",
+      "query": "array:append(\"values[]\", values=[[\"a\"]])",
       "outcome": "invalid",
       "typed": true,
       "diagnostic": "CQL_ARGUMENT_TYPE"
@@ -4825,9 +4824,8 @@
     {
       "id": "bit-output-tag",
       "query": "bitfield:extractFlags(field=\"flags\", output=[[0, \"#tag\"]])",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "csv-required-columns",
@@ -4932,11 +4930,10 @@
       "diagnostic": "CQL_INLINE_EFFECT"
     },
     {
-      "id": "immutable-dynamic-target",
+      "id": "hash-named-target",
       "query": "setField(target=\"#tag\", value=1)",
-      "outcome": "invalid",
-      "typed": true,
-      "diagnostic": "CQL_OUTPUT_FIELD"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "computed-field-target",

@@ -4,6 +4,7 @@
 //! and grounding requirements while omitting tenant identifiers, lifting invariant inventory
 //! context once, and sharing bounded record-kind summaries across diagnostics and grounding.
 
+use crate::inventory_cli::default_inventory;
 use cqlmatic::contracts::{Analysis, Diagnostic, Severity};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,6 +131,9 @@ impl BriefStream {
         grounding.insert("missing".into(), json!(missing));
         grounding.insert("conflicting".into(), json!(&analysis.grounding.conflicting));
         grounding.insert("stale".into(), json!(&analysis.grounding.stale));
+        if let Some(line) = cqlmatic::app::map_last_observed(&analysis.grounding) {
+            grounding.insert("map_last_observed".into(), json!(line));
+        }
         grounding.insert("basis".into(), Value::Object(basis));
         if omitted_basis_count > 0 {
             grounding.insert("omitted_basis_count".into(), json!(omitted_basis_count));
@@ -214,7 +218,7 @@ fn render_diagnostic(d: &Diagnostic) -> Value {
     let message = if d.code == "CQL_TARGET_REQUIREMENT" && d.severity == Severity::Info {
         format_version_requirement(&d.message).unwrap_or_else(|| d.message.clone())
     } else {
-        d.message.clone()
+        default_inventory::brief_message(d).unwrap_or_else(|| d.message.clone())
     };
     let mut obj = Map::new();
     obj.insert("code".into(), json!(&d.code));
@@ -727,6 +731,7 @@ mod tests {
                 missing: vec![],
                 conflicting: vec![],
                 stale: vec![],
+                mapped_sources: vec![],
             },
             interpretation: Interpretation {
                 path: "raw-cql".into(),

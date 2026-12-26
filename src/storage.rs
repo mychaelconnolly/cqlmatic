@@ -12,6 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 pub fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -49,6 +50,26 @@ pub fn remove_in(directory: &Path, file: &Path) -> std::io::Result<()> {
 
 fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
+}
+
+fn snapshot_write_error(path: &Path, action: &str, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error("LOCAL_IO", format!("{action} {path:?}: {error}."))
+}
+
+fn replace_snapshot(
+    windows: bool,
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    for delay in [50, 100, 200, 400, 800, 1000, 1000, 1000] {
+        match rename() {
+            Err(error) if windows && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    rename()
 }
 
 /// An access failure that names the location, so that a sandbox or device policy
@@ -133,10 +154,114 @@ pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
     Ok(p)
 }
 
+/// Checks the digest of a previously validated snapshot without building its records in memory.
+/// Noncanonical snapshots and snapshots from unknown writers still need the ordinary decoder.
+pub fn matches_retained_pack(
+    bytes: &[u8],
+    expected: &str,
+    environment: &crate::contracts::EnvironmentId,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header<'a> {
+        format_version: u32,
+        producer_version: &'a str,
+        profile_id: &'a str,
+        knowledge_revision: &'a str,
+        environment: crate::contracts::EnvironmentId,
+        created_at: &'a str,
+        content_digest: &'a str,
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<Header<'_>>(text) else {
+        return false;
+    };
+    if (header.producer_version != env!("CARGO_PKG_VERSION")
+        && !crate::mcp::known_historical_producer(header.producer_version))
+        || &header.environment != environment
+        || header.content_digest != expected
+        || crate::environment::validate_pack_header(
+            header.format_version,
+            &header.environment,
+            header.profile_id,
+            header.knowledge_revision,
+            header.created_at,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let digest_field = format!("\"content_digest\": \"{expected}\"");
+    let Some((before, after)) = text.split_once(&digest_field) else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    const BUFFER_BYTES: usize = 64 * 1024;
+    let mut digest = Sha256::new();
+    let mut buffer = Vec::with_capacity(BUFFER_BYTES);
+    let mut append = |chunk: &[u8]| {
+        if buffer.len() + chunk.len() > BUFFER_BYTES {
+            digest.update(&buffer);
+            buffer.clear();
+        }
+        if chunk.len() > BUFFER_BYTES {
+            digest.update(chunk);
+        } else {
+            buffer.extend_from_slice(chunk);
+        }
+    };
+    compact_json_chunks(before.as_bytes(), &mut append);
+    append(br#""content_digest":"""#);
+    compact_json_chunks(after.as_bytes(), append);
+    digest.update(&buffer);
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex == expected
+}
+
+fn compact_json_chunks(bytes: &[u8], mut append: impl FnMut(&[u8])) {
+    let mut in_string = false;
+    for part in bytes.split_inclusive(|&byte| byte == b'"') {
+        if in_string {
+            append(part);
+            if let Some(prefix) = part.strip_suffix(b"\"") {
+                in_string = prefix
+                    .iter()
+                    .rev()
+                    .take_while(|&&byte| byte == b'\\')
+                    .count()
+                    % 2
+                    != 0;
+            }
+        } else {
+            for token in part.split(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t')) {
+                if !token.is_empty() {
+                    append(token);
+                }
+            }
+            in_string = part.ends_with(b"\"");
+        }
+    }
+}
+
 fn durability_error(error: std::io::Error) -> Diagnostic {
     Diagnostic::error(
         "PACK_DURABILITY",
         format!("Snapshot is visible, but durability could not be confirmed: {error}"),
+    )
+}
+
+fn snapshot_durability_error(path: &Path, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error(
+        "PACK_DURABILITY",
+        format!(
+            "Snapshot {path:?} is visible, but directory durability could not be confirmed: {error}."
+        ),
     )
 }
 
@@ -328,7 +453,7 @@ impl Writer {
         if bytes.len().saturating_add(1) as u64 > MAX_PACK_BYTES {
             return Err(Diagnostic::error(
                 "PACK_SIZE",
-                "Pack exceeds the 64 MiB storage budget.",
+                "Pack exceeds the 256 MiB storage budget.",
             ));
         }
         self.commit_bytes_with(&bytes, stage, sync_parent)
@@ -398,12 +523,12 @@ impl Writer {
             .map_err(|e| io("Cannot open committed snapshot", e))?;
         file.sync_all()
             .and_then(|_| sync_directory(&self.parent))
-            .map_err(durability_error)
+            .map_err(|error| snapshot_durability_error(&self.path, error))
     }
     /// Reconfirm the directory entry of a snapshot synced before an atomic rename.
     pub fn confirm_parent_durable(&self) -> Result<(), Diagnostic> {
         snapshot_fault(&self.path, "directory-sync")?;
-        sync_directory(&self.parent).map_err(durability_error)
+        sync_directory(&self.parent).map_err(|error| snapshot_durability_error(&self.path, error))
     }
     fn commit_bytes_with(
         &self,
@@ -433,29 +558,33 @@ impl Writer {
         opts.mode(0o600);
         let mut file = opts
             .open(&temp)
-            .map_err(|e| io("Cannot create candidate snapshot", e))?;
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot stage snapshot", e))?;
         let result = (|| {
-            file.write_all(bytes)
-                .map_err(|e| io("Cannot write candidate snapshot", e))?;
-            file.sync_all()
-                .map_err(|e| io("Cannot sync candidate snapshot", e))?;
+            file.write_all(bytes).map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot write candidate for snapshot", e)
+            })?;
+            file.sync_all().map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot sync candidate for snapshot", e)
+            })?;
+            drop(file);
             stage("before-rename")?;
             snapshot_fault(&self.path, "before-rename")?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
-            )]
-            fs::rename(&temp, &self.path).map_err(|e| io("Cannot activate snapshot", e))?;
+            replace_snapshot(
+                cfg!(windows),
+                || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
+                    )]
+                    fs::rename(&temp, &self.path)
+                },
+                std::thread::sleep,
+            )
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
-            sync_parent(&self.parent).map_err(|e| {
-                Diagnostic::error(
-                    "PACK_DURABILITY",
-                    format!(
-                        "Snapshot activated, but directory durability could not be confirmed: {e}"
-                    ),
-                )
-            })?;
+            sync_parent(&self.parent)
+                .map_err(|error| snapshot_durability_error(&self.path, error))?;
             Ok(())
         })();
         if temp.exists() {
@@ -472,6 +601,13 @@ impl Writer {
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_FAULT: std::cell::RefCell<Option<(PathBuf, &'static str)>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn inject_snapshot_write_failure(path: &Path, attempts: usize) {
+    SNAPSHOT_WRITE_FAILURE.with(|fault| {
+        *fault.borrow_mut() = (attempts > 0).then(|| (path.to_path_buf(), attempts));
+    });
 }
 #[cfg(test)]
 pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
@@ -480,6 +616,28 @@ pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
 fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
     #[cfg(test)]
     {
+        if _stage == "before-rename"
+            && SNAPSHOT_WRITE_FAILURE.with(|fault| {
+                let mut fault = fault.borrow_mut();
+                let Some((path, attempts)) = fault.as_mut() else {
+                    return false;
+                };
+                if path != _path {
+                    return false;
+                }
+                *attempts -= 1;
+                if *attempts == 0 {
+                    fault.take();
+                }
+                true
+            })
+        {
+            return Err(snapshot_write_error(
+                _path,
+                "Cannot activate snapshot",
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
         let triggered = SNAPSHOT_FAULT.with(|fault| {
             let mut fault = fault.borrow_mut();
             if fault
@@ -492,12 +650,14 @@ fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
             false
         });
         if triggered {
+            if _stage == "directory-sync" {
+                return Err(snapshot_durability_error(
+                    _path,
+                    std::io::Error::other("injected interruption"),
+                ));
+            }
             return Err(Diagnostic::error(
-                if _stage == "directory-sync" {
-                    "PACK_DURABILITY"
-                } else {
-                    "TEST_INTERRUPTED"
-                },
+                "TEST_INTERRUPTED",
                 "Injected snapshot interruption.",
             ));
         }
@@ -654,6 +814,31 @@ mod tests {
     }
 
     #[test]
+    fn retained_pack_digest_shortcut_requires_a_known_writer_and_compatible_header() {
+        let mut pack = empty("2026-01-01T00:00:00Z");
+        let old_revision = crate::environment::compatible_knowledge_revisions()
+            .find(|revision| *revision != crate::environment::KNOWLEDGE_REVISION)
+            .unwrap();
+        for (writer, revision, shortcut) in [
+            ("0.1.19", old_revision, true),
+            ("unknown", old_revision, false),
+            ("999.0.0", old_revision, false),
+            ("0.1.19", "incompatible", false),
+        ] {
+            pack.producer_version = writer.into();
+            pack.knowledge_revision = revision.into();
+            pack.content_digest = pack.digest().unwrap();
+            let bytes = serde_json::to_vec_pretty(&pack).unwrap();
+            assert_eq!(
+                matches_retained_pack(&bytes, &pack.content_digest, &pack.environment),
+                shortcut,
+                "{writer} {revision}"
+            );
+            assert_eq!(decode_pack(&bytes).is_ok(), revision == old_revision);
+        }
+    }
+
+    #[test]
     fn remove_in_only_deletes_direct_children() {
         let root = temp();
         let directory = root.join("owned");
@@ -689,6 +874,62 @@ mod tests {
             "LOCAL_SIZE"
         );
         assert_eq!(read_bytes(&path, 3).unwrap(), b"{}\n");
+        drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_rename_retries_only_windows_sharing_errors_for_a_bounded_time() {
+        for (windows, code, retries) in [(true, 5, 8), (true, 32, 8), (true, 3, 0), (false, 5, 0)] {
+            let mut calls = 0;
+            let mut waits = vec![];
+            let error = replace_snapshot(
+                windows,
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |delay| waits.push(delay),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(calls, retries + 1);
+            assert_eq!(waits.len(), retries);
+            if retries > 0 {
+                assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+                assert!(
+                    (Duration::from_secs(4)..=Duration::from_secs(6))
+                        .contains(&waits.iter().sum::<Duration>())
+                );
+            }
+        }
+        let mut attempts = [Err(std::io::Error::from_raw_os_error(5)), Ok(())].into_iter();
+        replace_snapshot(true, || attempts.next().unwrap(), |_| {}).unwrap();
+        assert_eq!(attempts.len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_replaces_file_after_reader_releases_it() {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        let directory = temp();
+        let path = directory.join("snapshot");
+        let writer = Writer::acquire(&path).unwrap();
+        writer.commit_bytes(b"old", 4096).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            drop(held);
+        });
+        let result = writer.commit_bytes(b"new", 4096);
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(read_bytes(&path, 4096).unwrap(), b"new\n");
         drop(writer);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -826,6 +1067,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(original, fs::read(&path).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         drop(w);
         assert!(Writer::acquire(&path).is_ok());
         fs::remove_dir_all(dir).unwrap();
@@ -888,6 +1130,8 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, "PACK_DURABILITY");
+        assert!(error.message.contains(&format!("{path:?}")));
+        assert!(error.message.ends_with("injected directory sync failure."));
         assert_eq!(
             read_pack(&path).unwrap().content_digest,
             replacement.content_digest

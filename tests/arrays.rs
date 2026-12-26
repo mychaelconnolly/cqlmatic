@@ -157,7 +157,7 @@ fn repeated_regex_matches_do_not_produce_array_members() {
         assert_eq!(scalar.outcome, Outcome::Ready, "{scalar:?}");
         for (read, field) in [
             ("table([hit[0]])", "hit[0]"),
-            ("array:length(hit)", "hit[]"),
+            ("array:length(\"hit[]\")", "hit[]"),
         ] {
             let query = format!("{prefix} | {read}");
             let strict = check(&query, true);
@@ -189,7 +189,7 @@ fn wildcard_projections_keep_only_matching_array_outputs() {
             );
             for (read, field) in [
                 ("table([user, parts[0]])", "parts[0]"),
-                ("array:length(parts)", "parts[]"),
+                ("array:length(\"parts[]\")", "parts[]"),
             ] {
                 let query = format!("{prefix} | {read}");
                 let strict = check(&query, true);
@@ -215,11 +215,11 @@ fn wildcard_projections_keep_only_matching_array_outputs() {
     }
     let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
     for tail in [
-        r#"select(["parts*"]) | array:length(parts)"#,
+        r#"select(["parts*"]) | array:length("parts[]")"#,
         r#"select(["parts[*]"]) | array:length("parts[]")"#,
         r#"table(["*"],limit=max) | table([user,parts[0]])"#,
         r#"select(["us*",parts[0]]) | table([user,parts[0]])"#,
-        r#"select(["us*",parts[0]]) | array:length(parts)"#,
+        r#"select(["us*",parts[0]]) | array:length("parts[]")"#,
     ] {
         let result = check(&format!("{prefix} | {tail}"), true);
         assert_eq!(result.outcome, Outcome::Ready, "{tail}: {result:?}");
@@ -336,7 +336,7 @@ fn indexed_wildcards_preserve_just_the_matching_generated_members() {
 #[test]
 fn wildcard_array_reads_respect_the_surviving_indices() {
     for pattern in ["*", "items*", "items[?]", "items[??]"] {
-        let q = format!(r#"#repo=example | select(["{pattern}"]) | array:length(items)"#);
+        let q = format!(r#"#repo=example | select(["{pattern}"]) | array:length("items[]")"#);
         let result = check(&q, false);
         assert_eq!(result.outcome, Outcome::Ready, "{q}");
         assert!(
@@ -345,7 +345,7 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
         );
     }
     let mixed = check(
-        r#"#repo=example | select(["items[?]"]) | array:length(items) | table([items[0]], limit=max)"#,
+        r#"#repo=example | select(["items[?]"]) | array:length("items[]") | table([items[0]], limit=max)"#,
         true,
     );
     assert!(
@@ -358,7 +358,7 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
         r#"select(["parts[??]"]) | select(["*"])"#,
         r#"select(["parts[?]"]) | hint := "parts[0]""#,
     ] {
-        let q = format!("{prefix} | {stages} | array:length(parts)");
+        let q = format!("{prefix} | {stages} | array:length(\"parts[]\")");
         let result = check(&q, true);
         assert_eq!(result.outcome, Outcome::Ready, "{q}: {result:?}");
         assert_eq!(
@@ -366,8 +366,9 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
             "query-produced"
         );
     }
-    let q =
-        format!(r#"{prefix} | select(["parts[?]"]) | select(["parts[??]"]) | array:length(parts)"#);
+    let q = format!(
+        r#"{prefix} | select(["parts[?]"]) | select(["parts[??]"]) | array:length("parts[]")"#
+    );
     assert_eq!(check(&q, false).outcome, Outcome::NeedsFix);
 }
 
@@ -404,7 +405,7 @@ fn whole_array_reads_require_a_common_member_across_projections() {
             false,
         ),
     ] {
-        let q = format!("{start} | {stages} | array:length(parts)");
+        let q = format!("{start} | {stages} | array:length(\"parts[]\")");
         for strict in [false, true] {
             let result = check(&q, strict);
             assert_eq!(
@@ -431,8 +432,7 @@ fn whole_array_reads_require_a_common_member_across_projections() {
             );
         }
     }
-    let q =
-        r#"#repo=example | select(["items[1?]"]) | select(["items[?2]"]) | array:length(items)"#;
+    let q = r#"#repo=example | select(["items[1?]"]) | select(["items[?2]"]) | array:length("items[]")"#;
     let result = check(q, false);
     assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
     assert!(result.grounding.basis["example:*:items[]"].starts_with("observed"));
@@ -448,7 +448,7 @@ fn whole_array_reads_require_a_common_member_across_projections() {
 
 #[test]
 fn intersecting_projections_preserve_conditional_array_origin() {
-    let q = r#"#repo=example | parts := splitString(user, by=",") | select(["parts[1?]"]) | select(["parts[?2]"]) | array:length(parts)"#;
+    let q = r#"#repo=example | parts := splitString(user, by=",") | select(["parts[1?]"]) | select(["parts[?2]"]) | array:length("parts[]")"#;
     let result = check(q, true);
     assert_eq!(result.outcome, Outcome::NeedsContext);
     assert_eq!(
@@ -470,7 +470,7 @@ fn excessive_index_glob_combinations_are_reported_as_unsupported() {
         let pattern = format!("{}1{}", "?".repeat(i), "?".repeat(15 - i));
         q.push_str(&format!(r#" | select(["parts[{pattern}]"])"#));
     }
-    q.push_str(" | array:length(parts)");
+    q.push_str(" | array:length(\"parts[]\")");
     let result = check(&q, true);
     assert_eq!(result.outcome, Outcome::Unsupported);
     let pipeline = cqlmatic::language::parser::parse(&q).unwrap();
@@ -508,7 +508,7 @@ fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
 fn a_whole_array_read_can_follow_an_index_or_name_glob() {
     for mask in ["*[?]", "p*[??]", "parts[1*]", "parts[?*]"] {
         let q = format!(
-            r#"#repo=example | select(user) | parts := splitString(user, by=",") | select(["{mask}"]) | array:length(parts)"#
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | select(["{mask}"]) | array:length("parts[]")"#
         );
         let result = check(&q, true);
         assert_eq!(result.outcome, Outcome::Ready, "{q}: {result:?}");
@@ -559,7 +559,6 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
         r#"array:filter("v[]",var=x,function=match(table="missing",field=x))"#,
         r#"array:filter("v[]",var=x,function=match())"#,
         r#"array:filter("v[]",var=x,function=neighbor(x))"#,
-        r##"array:filter("#tag[]",var=x,function=test(x>0))"##,
         r#"array:eval("v[bad][]",asArray="out[]",var=x,function={out:=x})"#,
         r#"array:eval("v[]",asArray="a..b[]",var=x,function={"a..b":=x})"#,
         r#"array:eval("v[]",asArray="out[]",var=x,function={splitString(x,by=",",as=out)})"#,
@@ -573,6 +572,7 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
     for q in [
         r#"array:eval("v[]",asArray="out[]",var=x,function={splitString(x,by=",",index=0,as=out)})"#,
         r#"array:eval("v[]",asArray="out[]",var=x,function={out:=1 | splitString(x,by=",",as=out)})"#,
+        r##"array:filter("#tag[]",var=x,function=test(x>0))"##,
         r##"array:filter("#tag[]",asArray="out[]",var=x,function=test(x>0))"##,
     ] {
         let r = check(q, false);
@@ -601,14 +601,29 @@ fn array_context_shape_and_binding_controls_cover_raw_and_public_calls() {
             "array:eval",
             json!([{"value":{"kind":"literal","value":"v[bad][]"}},{"name":"function","value":{"kind":"query","plan":{"source":{},"steps":[{"op":"assign","field":"v[bad]","expression":{"kind":"literal","value":1}}]}}}]),
         ),
-        (
-            "array:filter",
-            json!([{"value":{"kind":"literal","value":"#tag[]"}},{"name":"function","value":{"kind":"call","function":"test","args":[{"value":{"kind":"literal","value":true}}]}}]),
-        ),
     ] {
         let req:GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"steps":[{"op":"call","function":function,"args":args}]}}})).unwrap();
         assert_ne!(app::generate(req, None).outcome, Outcome::Ready);
     }
+    let req: GenerateRequest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "input": {"mode": "plan", "plan": {"source": {}, "steps": [{
+            "op": "call", "function": "array:filter", "args": [
+                {"value": {"kind": "literal", "value": "#tag[]"}},
+                {"name": "function", "value": {"kind": "call", "function": "test", "args": [
+                    {"value": {"kind": "literal", "value": true}}
+                ]}}
+            ]
+        }]}}
+    }))
+    .unwrap();
+    let result = app::generate(req, None);
+    assert_eq!(
+        result.outcome,
+        accepted_outcome(&result),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]
