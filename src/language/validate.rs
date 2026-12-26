@@ -5831,7 +5831,8 @@ fn format_field_count(mut format: &str) -> Option<usize> {
                 previous = index;
                 continue;
             }
-            "b" | "c" | "d" | "e" | "f" | "g" | "o" | "s" | "x" | "B" | "C" | "E" | "G" | "X" => {}
+            "b" | "c" | "d" | "e" | "f" | "g" | "i" | "o" | "s" | "x" | "B" | "C" | "E" | "G"
+            | "X" => {}
             _ => return None,
         }
         let index = index.or(previous.filter(|_| reuse)).unwrap_or_else(|| {
