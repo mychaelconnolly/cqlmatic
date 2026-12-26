@@ -2171,3 +2171,81 @@ fn check_timeout_kills_descendants_and_wrappers_stay_silent_on_generic_failure()
         }
     }
 }
+
+#[test]
+fn a_report_that_skipped_every_search_says_so() {
+    let dir = Temp::new("other-spelling");
+    let events = dir.0.join("events.jsonl");
+    let arguments = search_args("count()");
+    let event = |kind: &str| {
+        json!({"event": kind, "session_id": "s", "call_id": "1", "timestamp": "2026-12-10T01:00:00Z",
+            "tool_name": format!("mcp__{SERVER}__falcon_search_ngsiem"), "arguments": arguments})
+    };
+    let mut timeout = event("guard_outcome");
+    timeout["outcome"] = json!("timeout");
+    let header = json!({"record": "header", "format": EVENT_FORMAT, "schema_version": 1,
+        "client": "claude-code", "hook_scope": "paired-hooks", "rotated": false, "incomplete": false});
+    fs::write(
+        &events,
+        format!("{header}\n{}\n{timeout}\n", event("tool_call")),
+    )
+    .unwrap();
+    let warnings = |client: &str, server: &str| {
+        let report = run_json(
+            cqlmatic(&dir.0)
+                .args(["env", "capture", "--client", client, "--server", server])
+                .args(["--json", "--guard-events"])
+                .arg(&events),
+        );
+        report["warnings"].to_string()
+    };
+    let skipped = "No search matched the selected client and server";
+    let timestamps = "No valid RFC 3339 timestamps";
+    assert!(!warnings("claude-code", SERVER).contains(skipped));
+    for (client, server, named) in [
+        (
+            "claude-code",
+            "Synthetic-Server",
+            "2 events name another server",
+        ),
+        ("codex", SERVER, "2 events name another client"),
+    ] {
+        let text = warnings(client, server);
+        assert!(text.contains(skipped) && text.contains(named), "{text}");
+        assert!(!text.contains(timestamps), "{text}");
+    }
+
+    // The compact status is what an agent reads.
+    let brief = |client: &str, server: &str| {
+        let mut status = run_json(
+            cqlmatic(&dir.0)
+                .args(["status", "--json", "--brief", "--guard-events"])
+                .arg(&events)
+                .args(["--guard-client", client, "--guard-server", server]),
+        );
+        status["guard_health"].take()
+    };
+    for (client, server) in [("claude-code", "Synthetic-Server"), ("codex", SERVER)] {
+        let other = brief(client, server);
+        assert_eq!(other["executed_calls"], 0, "{other}");
+        assert_eq!(other["ignored_events"], 2, "{other}");
+    }
+    assert_eq!(brief("claude-code", SERVER)["ignored_events"], 0);
+
+    // One search that matched is reported as such, whatever else the log holds.
+    let mut elsewhere = event("tool_call");
+    elsewhere["tool_name"] = json!("mcp__elsewhere__falcon_search_ngsiem");
+    let mut both = fs::read_to_string(&events).unwrap();
+    both.push_str(&format!("{elsewhere}\n"));
+    fs::write(&events, both).unwrap();
+    assert_eq!(brief("claude-code", SERVER)["ignored_events"], 1);
+    assert!(!warnings("claude-code", SERVER).contains(skipped));
+
+    // The name was right also for a search that is left out for want of a call id.
+    let mut unnamed = event("tool_call");
+    unnamed["call_id"].take();
+    fs::write(&events, format!("{header}\n{unnamed}\n{elsewhere}\n")).unwrap();
+    let text = warnings("claude-code", SERVER);
+    assert!(text.contains("and were not matched"), "{text}");
+    assert!(!text.contains(skipped), "{text}");
+}

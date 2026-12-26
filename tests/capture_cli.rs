@@ -44,7 +44,7 @@ impl Temp {
         Self(path)
     }
     fn state(&self) -> PathBuf {
-        self.0.join("workflow/state.json")
+        self.0.join("workflow").join("state.json")
     }
     fn saved(&self) -> Value {
         serde_json::from_slice(&fs::read(self.state()).unwrap()).unwrap()
@@ -376,6 +376,13 @@ fn install_report(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// The report of a run that left an entry alone. Only a removal that did so exits 1.
+fn manual_report(output: &Output, hooks: &str) -> Value {
+    let code = i32::from(hooks == "none");
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 fn install_error(output: &Output) -> Value {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     serde_json::from_slice(&output.stderr).unwrap()
@@ -532,7 +539,10 @@ fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
                 "powershell": fresh["command"]["powershell"],
             }]}})
         } else {
-            assert_eq!(fresh["events"], json!(["PostToolUse", "PreToolUse"]));
+            assert_eq!(
+                fresh["events"],
+                json!([capture_events(client), &["PreToolUse"]].concat())
+            );
             assert_eq!(
                 fresh["hooks"],
                 json!({"capture": "added", "guard": "added"})
@@ -549,10 +559,14 @@ fn capture_install_previews_writes_and_keeps_the_documented_hooks() {
                 guard["shell"] = json!("powershell");
             }
             let matcher = format!("mcp__{server}__.*");
-            json!({"hooks": {
-                "PostToolUse": [{"matcher": "mcp__.+__(falcon_search_ngsiem|execute_tool)$", "hooks": [capture]}],
-                "PreToolUse": [{"matcher": matcher, "hooks": [guard]}],
-            }})
+            let mut expected =
+                json!({"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [guard]}]}});
+            expected["hooks"]["PostToolUse"] = json!([{"matcher": "mcp__.+__(falcon_search_ngsiem|execute_tool)$", "hooks": [capture]}]);
+            if client == "claude-code" {
+                expected["hooks"]["PostToolUseFailure"] =
+                    json!([{"matcher": matcher, "hooks": [capture]}]);
+            }
+            expected
         };
         if client == "codex" {
             assert!(
@@ -599,19 +613,19 @@ fn capture_install_preserves_existing_settings_and_custom_fields() {
         let file = home.0.join(default).join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let copilot = client.starts_with("copilot-");
-        let event = if copilot {
-            "postToolUse"
-        } else {
-            "PostToolUse"
-        };
         let version = if copilot { r#", "version": 1"# } else { "" };
         let old_hook = if copilot {
             r#"{"type":"command","bash":"another command"}"#
         } else {
             r#"{"matcher":"another","hooks":[{"type":"command","command":"another command"}]}"#
         };
+        let registered = capture_events(client)
+            .iter()
+            .map(|event| format!("\"{event}\": [{old_hook}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let original = format!(
-            "{{\r\n  \"z-before\": {{\"z\": 1e+01, \"a\": \"\\u0061\"}},\r\n  \"hooks\": {{\"unrelated\": [], \"{event}\": [{old_hook}]}},\r\n  \"a-after\": true{version}\r\n}}\r\n"
+            "{{\r\n  \"z-before\": {{\"z\": 1e+01, \"a\": \"\\u0061\"}},\r\n  \"hooks\": {{\"unrelated\": [], {registered}}},\r\n  \"a-after\": true{version}\r\n}}\r\n"
         );
         fs::write(&file, &original).unwrap();
         #[cfg(unix)]
@@ -623,14 +637,21 @@ fn capture_install_preserves_existing_settings_and_custom_fields() {
         command.args(["--hooks", "capture"]);
         let fresh = report(&mut command);
         let after = fs::read_to_string(&file).unwrap();
-        let inserted_at = original.find(old_hook).unwrap() + old_hook.len();
-        assert!(after.starts_with(&original[..inserted_at]), "{after}");
-        assert!(after.ends_with(&original[inserted_at..]), "{after}");
+        // Entries are added after the old ones, and every byte around them is kept.
+        let mut rest = after.as_str();
+        for (index, kept) in original.split_inclusive(old_hook).enumerate() {
+            let at = rest.find(kept).expect(&after);
+            assert!(index > 0 || at == 0, "{after}");
+            rest = &rest[at + kept.len()..];
+        }
+        assert_eq!(rest, "", "{after}");
         let mut expected: Value = serde_json::from_str(&original).unwrap();
-        expected["hooks"][event]
-            .as_array_mut()
-            .unwrap()
-            .push(fresh["entry"]["hooks"][event][0].clone());
+        for event in capture_events(client) {
+            expected["hooks"][event]
+                .as_array_mut()
+                .unwrap()
+                .push(fresh["entry"]["hooks"][event][0].clone());
+        }
         assert_eq!(serde_json::from_str::<Value>(&after).unwrap(), expected);
         #[cfg(unix)]
         {
@@ -650,6 +671,7 @@ fn capture_install_preserves_existing_settings_and_custom_fields() {
         assert_eq!(fs::read(&file).unwrap(), exact, "{client}");
 
         // Changing fields outside the command leaves them in place.
+        let event = capture_events(client)[0];
         let hook = &mut expected["hooks"][event][1];
         hook["extra-setting"] = json!(true);
         let changed = serde_json::to_vec(&expected).unwrap();
@@ -2519,6 +2541,62 @@ fn pass_through_relays_every_message_unchanged_and_records_a_finished_search() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("PASS_THROUGH"));
 }
 
+/// A search that waits for its turn is not later than its answer.
+#[cfg(unix)]
+#[test]
+fn pass_through_dates_a_search_when_its_answer_arrives() {
+    use std::io::Read;
+
+    let dir = Temp::new();
+    dir.confirm();
+    let messages = [("a", 1), ("b", 2)].map(|(field, id)| {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "falcon_search_ngsiem",
+            "arguments": {
+                "repository": "third-party", "query_string": "#type=synthetic | head(5)",
+                "start": hours_ago(2), "end": hours_ago(-20)
+            }
+        }});
+        let answer = json!({"jsonrpc": "2.0", "id": id, "result": {
+            "content": [{"type": "text", "text": body(json!([{field: "x"}]))}], "isError": false
+        }});
+        format!("{call}\n{answer}\n")
+    });
+    // Another program is writing the inventory while both answers arrive.
+    let writer = Writer::acquire(&dir.state()).unwrap();
+    let mut child = cli_support::command_in(&dir.0)
+        .args(["env", "pass-through", "--state"])
+        .arg(dir.state())
+        .args(["--", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut client = child.stdin.take().unwrap();
+    client.write_all(messages.concat().as_bytes()).unwrap();
+    let mut read = vec![0; messages.concat().len()];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut read)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let released = time::OffsetDateTime::now_utc();
+    drop(writer);
+    drop(client);
+    assert!(child.wait().unwrap().success());
+
+    assert_eq!(dir.tally(), json!({"recorded": 2}));
+    for observation in dir.saved()["captured_observations"].as_array().unwrap() {
+        let answered = observation["retrieved_at"].as_str().unwrap();
+        assert_eq!(observation["end"], answered);
+        let answered =
+            time::OffsetDateTime::parse(answered, &time::format_description::well_known::Rfc3339);
+        assert!(answered.unwrap() < released, "{observation}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn pass_through_answers_the_outstanding_probe_of_a_run() {
@@ -3014,12 +3092,15 @@ impl Temp {
     /// Runs the hook command on one payload and returns its answer, or `None` when it printed
     /// nothing. Whatever happens, it exits 0 and writes nothing to stderr.
     fn guard(&self, client: &str, payload: &[u8]) -> Option<Value> {
+        self.guard_at(&self.state(), client, payload)
+    }
+    fn guard_at(&self, state: &Path, client: &str, payload: &[u8]) -> Option<Value> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
         let mut child = isolated(&mut command, &self.0)
             .args([
                 "env", "capture", "--client", client, "--server", SERVER, "--state",
             ])
-            .arg(self.state())
+            .arg(state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3435,6 +3516,14 @@ fn guard_never_denies_an_outstanding_discovery_probe() {
             "{reason}"
         );
     }
+    // Nor does it add a note to one when the map cannot be read.
+    fs::write(home.state().with_file_name("pack.json"), "{").unwrap();
+    for client in ["claude-code", "codex"] {
+        let payload = pre_probe(client, probe);
+        assert_eq!(home.guard(client, payload.to_string().as_bytes()), None);
+        let context = note(home.guard(client, pre_probe(client, &moved).to_string().as_bytes()));
+        assert!(context.contains("only static checks ran"), "{context}");
+    }
 }
 
 #[test]
@@ -3574,11 +3663,23 @@ fn a_crowded_guard_note_keeps_the_entire_accepted_code_line() {
     }
 }
 
+/// The events that the installer registers the capture hook for.
+fn capture_events(client: &str) -> &'static [&'static str] {
+    match client {
+        "claude-code" => &["PostToolUse", "PostToolUseFailure"],
+        "codex" => &["PostToolUse"],
+        _ => &["postToolUse"],
+    }
+}
+
 fn settings_file(home: &Path, client: &str) -> PathBuf {
     match client {
-        "claude-code" => home.join(".claude/settings.json"),
-        "codex" => home.join(".codex/hooks.json"),
-        _ => home.join(".copilot/hooks/cqlmatic-capture.json"),
+        "claude-code" => home.join(".claude").join("settings.json"),
+        "codex" => home.join(".codex").join("hooks.json"),
+        _ => home
+            .join(".copilot")
+            .join("hooks")
+            .join("cqlmatic-capture.json"),
     }
 }
 
@@ -3587,7 +3688,10 @@ fn guard_install_registers_both_events_with_one_fail_open_command() {
     for client in ["claude-code", "codex"] {
         let home = Temp::new();
         let output = report(&mut install(&home.0, client));
-        assert_eq!(output["events"], json!(["PostToolUse", "PreToolUse"]));
+        assert_eq!(
+            output["events"],
+            json!([capture_events(client), &["PreToolUse"]].concat())
+        );
         let settings: Value =
             serde_json::from_slice(&fs::read(settings_file(&home.0, client)).unwrap()).unwrap();
         let command = output["command"].as_str().unwrap();
@@ -3624,7 +3728,7 @@ fn guard_install_switches_each_hook_and_keeps_every_other_byte() {
         let home = Temp::new();
         let file = settings_file(&home.0, client);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let original = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo before\"}]}\n    ],\n    \"PostToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo after\"}]}\n    ]\n  },\n  \"theme\": \"synthetic\"\n}\n";
+        let original = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo before\"}]}\n    ],\n    \"PostToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo after\"}]}\n    ],\n    \"PostToolUseFailure\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo failed\"}]}\n    ]\n  },\n  \"theme\": \"synthetic\"\n}\n";
         fs::write(&file, original).unwrap();
         let run = |hooks: &str, dry_run: bool| {
             let mut command = install(&home.0, client);
@@ -3651,11 +3755,11 @@ fn guard_install_switches_each_hook_and_keeps_every_other_byte() {
         );
         let installed = fs::read_to_string(&file).unwrap();
         let mut expected: Value = serde_json::from_str(original).unwrap();
-        for event in ["PostToolUse", "PreToolUse"] {
+        for (event, entries) in both["entry"]["hooks"].as_object().unwrap() {
             expected["hooks"][event]
                 .as_array_mut()
                 .unwrap()
-                .push(both["entry"]["hooks"][event][0].clone());
+                .push(entries[0].clone());
         }
         assert_eq!(serde_json::from_str::<Value>(&installed).unwrap(), expected);
         let repeat = run("capture,guard", false);
@@ -3671,7 +3775,7 @@ fn guard_install_switches_each_hook_and_keeps_every_other_byte() {
             capture["hooks"],
             json!({"capture": "present", "guard": "removed"})
         );
-        assert_eq!(capture["events"], json!(["PostToolUse"]));
+        assert_eq!(capture["events"], json!(capture_events(client)));
         expected["hooks"]["PreToolUse"]
             .as_array_mut()
             .unwrap()
@@ -3784,12 +3888,9 @@ fn guard_install_upgrades_legacy_capture_and_preserves_other_handlers() {
             .as_array_mut()
             .unwrap()
             .push(user_hook.clone());
-        let written = json!({"hooks": {
-            "PostToolUse": upgraded["entry"]["hooks"]["PostToolUse"],
-            "PreToolUse": [&changed, &copy],
-        }})
-        .to_string();
-        fs::write(&file, &written).unwrap();
+        let mut written = upgraded["entry"].clone();
+        written["hooks"]["PreToolUse"] = json!([&changed, &copy]);
+        fs::write(&file, written.to_string()).unwrap();
         let mut command = install();
         let kept = report(command.args(["--hooks", "capture"]));
         assert_eq!(
@@ -3848,9 +3949,13 @@ fn guard_install_finds_another_copy_by_its_complete_server_and_state() {
             !actions.contains("holds a different hook entry"),
             "{actions}"
         );
+        let mut emptied = json!({"hooks": {"PreToolUse": []}});
+        for event in capture_events(client) {
+            emptied["hooks"][event] = json!([]);
+        }
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
-            json!({"hooks": {"PostToolUse": [], "PreToolUse": []}})
+            emptied
         );
 
         // A server whose name starts with another's is a different server.
@@ -3889,12 +3994,12 @@ fn guard_install_keeps_one_of_several_identical_entries() {
         let home = Temp::new();
         let file = settings_file(&home.0, client);
         let installed = report(&mut install(&home.0, client));
-        let entry = &installed["entry"]["hooks"];
-        let doubled = json!({"hooks": {
-            "PostToolUse": [&entry["PostToolUse"][0], &entry["PostToolUse"][0]],
-            "PreToolUse": [&entry["PreToolUse"][0], &entry["PreToolUse"][0], &entry["PreToolUse"][0]],
-        }});
-        fs::write(&file, serde_json::to_vec_pretty(&doubled).unwrap()).unwrap();
+        let mut repeated = installed["entry"].clone();
+        for (event, entries) in repeated["hooks"].as_object_mut().unwrap() {
+            let copies = if event == "PreToolUse" { 3 } else { 2 };
+            *entries = json!(vec![entries[0].clone(); copies]);
+        }
+        fs::write(&file, serde_json::to_vec_pretty(&repeated).unwrap()).unwrap();
         let again = report(&mut install(&home.0, client));
         assert_eq!(
             again["hooks"],
@@ -4388,7 +4493,7 @@ fn capture_install_from_any_path_keeps_one_set_and_leaves_other_hooks_alone() {
         let original = if copilot {
             "{\n  \"version\": 1,\n  \"hooks\": {\n    \"postToolUse\": [\n      {\"type\": \"command\", \"bash\": \"other-tool record\"}\n    ]\n  }\n}\n"
         } else {
-            "{\n  \"hooks\": {\n    \"PostToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other-tool record\"}]}\n    ],\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other-tool check\"}]}\n    ]\n  }\n}\n"
+            "{\n  \"hooks\": {\n    \"PostToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other-tool record\"}]}\n    ],\n    \"PostToolUseFailure\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other-tool failure\"}]}\n    ],\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other-tool check\"}]}\n    ]\n  }\n}\n"
         };
         fs::write(&file, original).unwrap();
         let mut preview = install_copy(&home.0, client, SERVER, "/v1/cqlmatic", &state);
@@ -4610,7 +4715,8 @@ fn capture_install_preserves_shell_pipelines_and_mixed_copilot_pairs() {
         let original = serde_json::to_string_pretty(&settings).unwrap();
         fs::write(&file, &original).unwrap();
         for hooks in ["capture", "none"] {
-            let result = report(install().args(["--hooks", hooks]));
+            let output = install().args(["--hooks", hooks]).output().unwrap();
+            let result = manual_report(&output, hooks);
             assert_eq!(result["hooks"]["capture"], "manual", "{result}");
             assert_eq!(fs::read_to_string(&file).unwrap(), original);
             assert!(!marker.exists(), "{result}");
@@ -4628,11 +4734,16 @@ fn capture_install_marker_tracks_shared_client_and_server() {
     report(install("copilot-cli", SERVER).args(["--hooks", "none"]));
     assert!(!marker.exists());
 
-    report(&mut install("claude-code", "previous"));
-    report(&mut install("claude-code", SERVER));
-    let active = fs::read(&marker).unwrap();
-    report(install("claude-code", "previous").args(["--hooks", "none"]));
-    assert_eq!(fs::read(&marker).unwrap(), active);
+    // Two servers of one client are two installations, and removing one keeps the other.
+    let noted =
+        || serde_json::from_slice::<Value>(&fs::read(&marker).unwrap()).unwrap()["server"].clone();
+    for (removed, kept) in [("previous", SERVER), (SERVER, "previous")] {
+        report(&mut install("claude-code", "previous"));
+        report(&mut install("claude-code", SERVER));
+        assert_eq!(noted(), SERVER);
+        report(install("claude-code", removed).args(["--hooks", "none"]));
+        assert_eq!(noted(), kept);
+    }
 
     let file = settings_file(&home.0, "claude-code");
     let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -4764,10 +4875,11 @@ fn hook_ownership_preserves_user_launchers() {
             assert_eq!(same["hooks"]["capture"], "present", "{client} {program}");
 
             for hooks in ["capture", "none"] {
-                let result = report(
-                    install_copy(&home.0, client, SERVER, "cqlmatic", &state)
-                        .args(["--hooks", hooks]),
-                );
+                let output = install_copy(&home.0, client, SERVER, "cqlmatic", &state)
+                    .args(["--hooks", hooks])
+                    .output()
+                    .unwrap();
+                let result = manual_report(&output, hooks);
                 assert_eq!(
                     result["hooks"]["capture"], "manual",
                     "{client} {program} {hooks}"
@@ -4776,6 +4888,51 @@ fn hook_ownership_preserves_user_launchers() {
             }
         }
     }
+}
+
+#[test]
+fn an_install_without_the_earlier_program_changes_neither_capture_entry() {
+    let home = Temp::new();
+    let state = home.state();
+    let file = settings_file(&home.0, "claude-code");
+    let install = |program: &str, hooks: &str| {
+        install_copy(&home.0, "claude-code", SERVER, program, &state)
+            .args(["--hooks", hooks])
+            .output()
+            .unwrap()
+    };
+    let saved = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let installed = |program: &str| {
+        let _ = fs::remove_file(&file);
+        install_report(&install(program, "capture"));
+        saved()
+    };
+    let both = installed("/tools/team-wrapper");
+    // Release 0.1.20 registered only the first event.
+    let mut earlier = both.clone();
+    let events = earlier["hooks"].as_object_mut().unwrap();
+    events.remove("PostToolUseFailure").unwrap();
+    let mut mixed = installed("cqlmatic");
+    mixed["hooks"]["PostToolUse"] = both["hooks"]["PostToolUse"].clone();
+
+    for settings in [&earlier, &mixed, &both] {
+        for hooks in ["capture", "none"] {
+            fs::write(&file, settings.to_string()).unwrap();
+            let report = manual_report(&install("cqlmatic", hooks), hooks);
+            assert_eq!(report["hooks"]["capture"], "manual", "{report}");
+            assert_eq!(report["changed"], false, "{report}");
+            assert_eq!(saved(), *settings, "{report}");
+            let first = report["next_actions"][0].as_str().unwrap();
+            assert!(
+                first.contains("/tools/team-wrapper") && first.contains("--program"),
+                "{report}"
+            );
+        }
+    }
+    fs::write(&file, earlier.to_string()).unwrap();
+    let completed = install_report(&install("/tools/team-wrapper", "capture"));
+    assert_eq!(completed["hooks"]["capture"], "added", "{completed}");
+    assert_eq!(saved(), both);
 }
 
 #[test]
@@ -4917,12 +5074,20 @@ fn hook_marker_is_bound_to_the_profile_and_survives_another_servers_removal() {
         let install = |server, program| install_copy(&home.0, client, server, program, &state);
         report(install("old", "cqlmatic").args(["--hooks", "capture"]));
         report(install("working", "npm --silent run cq --").args(["--hooks", "capture"]));
-        let original = fs::read(&marker).unwrap();
+        let mut working: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(working["server"], "working");
+        let others = working.as_object_mut().unwrap().remove("others").unwrap();
+        assert_eq!(others[0]["server"], "old", "{client}");
         assert_eq!(
             report(install("old", "cqlmatic").args(["--hooks", "none"]))["hooks"]["capture"],
             "removed"
         );
-        assert_eq!(fs::read(&marker).unwrap(), original, "{client}");
+        let original = fs::read(&marker).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&original).unwrap(),
+            working,
+            "{client}"
+        );
         let empty = home.0.join("empty-profile");
         let removed = report(
             install("working", "cqlmatic")
@@ -4992,9 +5157,15 @@ fn hook_ownership_splits_shared_stock_matcher_without_rewriting_siblings() {
             format!(r#"{{"hooks":{{"PostToolUse":[{mixed},{{"matcher":"later","hooks":[]}}]}}}}"#),
         )
         .unwrap();
+        // Only one of the clients has a second event, and so an entry to add.
+        let status = if capture_events(client).len() == 1 {
+            "present"
+        } else {
+            "added"
+        };
         assert_eq!(
             report(install().args(["--hooks", "capture"]))["hooks"]["capture"],
-            "present"
+            status
         );
         let saved = fs::read_to_string(&file).unwrap();
         assert!(saved.contains(&sibling_group), "{client}: {saved}");
@@ -5239,5 +5410,700 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["hooks"]["PostToolUse"], json!([]));
         assert_eq!(saved["hooks"]["PreToolUse"], json!([]));
+    }
+}
+
+#[test]
+fn capture_ends_a_window_that_is_still_open_at_the_answer() {
+    let dir = Temp::new();
+    dir.confirm();
+    let captured = |field: &str, start: &str, end: &str| {
+        let mut payload = search(
+            "#type=synthetic | head(5)",
+            json!(body(json!([{field: "x"}]))),
+        );
+        payload["tool_input"]["arguments"]["start"] = json!(start);
+        payload["tool_input"]["arguments"]["end"] = json!(end);
+        dir.capture(payload);
+    };
+    let ahead = (time::OffsetDateTime::now_utc() + time::Duration::minutes(2))
+        .to_offset(time::UtcOffset::from_hms(5, 30, 0).unwrap())
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (start, midnight, past) = (hours_ago(2), hours_ago(-20), hours_ago(1));
+    captured("a", &start, &midnight);
+    captured("b", &start, &ahead);
+    captured("c", &start, &past);
+    assert_eq!(dir.tally(), json!({"recorded": 3}));
+    let state = dir.saved();
+    let [open, offset, closed] = [0, 1, 2].map(|index| &state["captured_observations"][index]);
+    for observation in [open, offset] {
+        assert_eq!(observation["start"], json!(start));
+        assert_eq!(observation["end"], observation["retrieved_at"]);
+    }
+    assert_eq!(closed["end"], json!(past));
+
+    // A window that has not begun, or whose times cannot be read, proves nothing.
+    captured("d", &hours_ago(-1), &midnight);
+    captured("e", "yesterday", &midnight);
+    captured("f", &start, "tomorrow");
+    captured("g", &start, "2099-02-01X02:00:00Z");
+    assert_eq!(dir.tally(), json!({"recorded": 3, "not-creditable": 4}));
+}
+
+#[test]
+fn the_plain_search_the_guide_recommends_is_recorded_for_a_source_from_the_census() {
+    let guide =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/MCP-COMPANION.md"))
+            .unwrap();
+    let (_, example) = guide.split_once("One plain search such as `").unwrap();
+    let query = example
+        .split_once('`')
+        .unwrap()
+        .0
+        .replace("REPO", "synthetic_repo")
+        .replace("NAME", "example-parser");
+    let dir = Temp::new();
+    // Every row of a census names a repository and a type, so its confirmed source has both.
+    dir.act_on(
+        &dir.state(),
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources","context":"Synthetic capture target","expected_sources":[{"repo":"synthetic_repo","type":"example-parser"}]}),
+    );
+    let rows = || json!(body(json!([{"user.name": "ann"}])));
+    dir.capture(search(&query, rows()));
+    assert_eq!(dir.tally(), json!({"recorded": 1}), "{query}");
+    // The type alone can also match another repository.
+    dir.capture(search("#type=\"example-parser\" | head(20)", rows()));
+    assert_eq!(dir.tally(), json!({"recorded": 1, "not-creditable": 1}));
+}
+
+#[cfg(unix)]
+#[test]
+fn pass_through_records_a_search_whose_request_escapes_the_slash() {
+    for method in [r"tools\/call", r"tools\u002fcall"] {
+        let dir = Temp::new();
+        dir.confirm();
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "METHOD", "params": {
+            "name": "falcon_search_ngsiem",
+            "arguments": {
+                "repository": "third-party", "query_string": "#type=synthetic | head(5)",
+                "start": hours_ago(2), "end": hours_ago(1)
+            }
+        }})
+        .to_string()
+        .replace("METHOD", method);
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": body(json!([{"user": "ann"}]))}]
+        }});
+        let input = format!("{request}\n{answer}\n");
+        let mut child = cli_support::command_in(&dir.0)
+            .args(["env", "pass-through", "--state"])
+            .arg(dir.state())
+            .args(["--", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), input);
+        assert_eq!(
+            dir.saved()["captured_observations"][0]["fields"][0]["field"],
+            "user",
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn capture_reads_a_complete_result_above_the_note_that_it_was_also_saved() {
+    let dir = Temp::new();
+    dir.confirm();
+    let captured = |display: String| {
+        let sample = search("#type=synthetic | head(5)", Value::Null);
+        dir.capture_as(
+            "qwen-code",
+            SERVER,
+            json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": format!("mcp__{SERVER}__falcon_search_ngsiem"),
+                "tool_input": sample["tool_input"]["arguments"],
+                "tool_response": {"llmContent": "shortened", "returnDisplay": display},
+            }),
+        );
+    };
+    let saved = "\nOutput too long and was saved to:\n- /synthetic/result.output";
+    // An event may hold the same words; inside the result its line breaks are escaped.
+    let result = body(json!([{"user": "ann", "message": saved}]));
+    captured(format!("{result}{saved}"));
+    assert_eq!(dir.tally(), json!({"recorded": 1}));
+    let state = dir.saved();
+    let fields = state["captured_observations"][0]["fields"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fields.len(), 2, "{state}");
+    // A result that really is cut short stays unread.
+    captured(format!("{}{saved}", &result[..result.len() / 2]));
+    assert_eq!(dir.tally(), json!({"recorded": 1, "search-failed": 1}));
+}
+
+#[test]
+fn guard_check_and_install_name_a_switch_that_turns_every_hook_off() {
+    let dir = Temp::new();
+    let state = dir.state();
+    let file = settings_file(&dir.0, "claude-code");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{\"disableAllHooks\": true}\n").unwrap();
+    let guard = |json| check_guard(&dir.0, "claude-code", &state, json);
+    // Without the guard there is nothing that the switch could turn off.
+    let (code, line) = guard(true);
+    assert_eq!(code, Some(1));
+    assert!(line.contains(r#""guard":"not-installed""#), "{line}");
+
+    let install = |client: &str, hooks: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cqlmatic"));
+        isolated(&mut command, &dir.0)
+            .args(["env", "capture", "--client", client])
+            .args(["--server", SERVER, "--install", "--hooks", hooks, "--state"])
+            .arg(&state);
+        report(&mut command)
+    };
+    let run = |hooks: &str| install("claude-code", hooks);
+    let switched_off = |report: &Value| {
+        let actions = report["next_actions"].as_array().unwrap().iter();
+        let named = actions.filter(|action| {
+            let action = action.as_str().unwrap();
+            action.contains("disableAllHooks") && action.contains(file.to_str().unwrap())
+        });
+        named.count()
+    };
+    for hooks in ["capture", "guard", "capture,guard"] {
+        let installed = run(hooks);
+        assert_eq!(installed["installed"], true, "{installed}");
+        assert_eq!(switched_off(&installed), 1, "{hooks}: {installed}");
+    }
+    let (code, line) = guard(true);
+    assert_eq!(code, Some(1), "{line}");
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(answer["guard"], "disabled", "{line}");
+    assert_eq!(answer["healthy"], false, "{line}");
+    assert_eq!(answer["needs_upgrade"], false, "{line}");
+    let (code, line) = guard(false);
+    assert_eq!(code, Some(1), "{line}");
+    assert!(
+        line.starts_with("failed: ")
+            && line.contains("installed, but")
+            && line.contains("switched off")
+            && line.contains(file.to_str().unwrap())
+            && line.contains("disableAllHooks"),
+        "{line}"
+    );
+
+    let settings = fs::read_to_string(&file).unwrap();
+    assert!(
+        settings.starts_with("{\"disableAllHooks\": true"),
+        "{settings}"
+    );
+    fs::write(&file, settings.replacen("true", "false", 1)).unwrap();
+    assert_eq!(guard(false).0, Some(0));
+    assert_eq!(switched_off(&run("capture,guard")), 0);
+    fs::write(&file, &settings).unwrap();
+    assert_eq!(switched_off(&run("none")), 0);
+
+    // The setting means nothing to a client that does not document it.
+    let other = settings_file(&dir.0, "codex");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "{\"disableAllHooks\": true}\n").unwrap();
+    let installed = install("codex", "capture,guard");
+    assert!(!installed.to_string().contains("disableAllHooks"));
+    let (code, line) = check_guard(&dir.0, "codex", &state, false);
+    assert_eq!(code, Some(0), "{line}");
+}
+
+/// Runs a command that a report prints between backticks, with this build as `cqlmatic`.
+fn run_printed(text: &str, home: &Path) -> Output {
+    let command = text.split('`').nth(1).expect("A command in backticks");
+    let arguments = command.strip_prefix("cqlmatic ").expect(command);
+    let program = env!("CARGO_BIN_EXE_cqlmatic");
+    #[cfg(unix)]
+    let mut shell = {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", &format!("'{program}' {arguments}")]);
+        shell
+    };
+    #[cfg(windows)]
+    let mut shell = {
+        let mut shell = powershell();
+        shell
+            .arg("& ([ScriptBlock]::Create($env:CQLMATIC_TEST_HOOK)); exit $LASTEXITCODE")
+            .env("CQLMATIC_TEST_HOOK", format!("& '{program}' {arguments}"));
+        shell
+    };
+    isolated(&mut shell, home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn capture_install_names_hooks_that_another_server_name_left() {
+    for (client, _, _, _) in WRITTEN_CLIENTS {
+        let home = Temp::new();
+        let state = home.0.join("it's here/state.json");
+        let file = settings_file(&home.0, client);
+        let install = |server: &str, state: &Path| {
+            install_copy(&home.0, client, server, "/tools/cqlmatic", state)
+        };
+        let others = |report: &Value| {
+            let actions = report["next_actions"].as_array().unwrap().iter();
+            actions
+                .map(|action| action.as_str().unwrap().to_owned())
+                .filter(|action| action.contains("another server name"))
+                .collect::<Vec<_>>()
+        };
+        let first = report(&mut install("Example", &state));
+        assert!(others(&first).is_empty(), "{first}");
+        // The hooks of another inventory belong to another environment.
+        report(&mut install("elsewhere", &home.0.join("other/state.json")));
+
+        for dry_run in [true, false] {
+            let mut second = install("example", &state);
+            if dry_run {
+                second.arg("--dry-run");
+            }
+            let second = report(&mut second);
+            assert_eq!(others(&second).len(), 1, "{client}: {second}");
+        }
+        // Installing or removing the right name again still names the wrong one.
+        let named = others(&report(&mut install("example", &state)));
+        let removed = report(install("example", &state).args(["--hooks", "none"]));
+        assert_eq!(others(&removed), named, "{client}");
+        assert!(named[0].contains("'Example'"), "{named:?}");
+
+        report(&mut install("example", &state));
+        let output = run_printed(&named[0], &home.0);
+        let cleaned = install_report(&output);
+        assert_eq!(
+            cleaned["hooks"]["capture"], "removed",
+            "{client}: {cleaned}"
+        );
+        let settings = fs::read_to_string(&file).unwrap();
+        assert!(!settings.contains("Example"), "{client}: {settings}");
+        assert!(settings.contains("elsewhere"), "{client}: {settings}");
+        assert!(others(&report(&mut install("example", &state))).is_empty());
+    }
+}
+
+#[test]
+fn hooks_left_by_another_launcher_are_named_without_the_program_of_this_install() {
+    for (client, _, _, _) in WRITTEN_CLIENTS {
+        let home = Temp::new();
+        let state = home.state();
+        let install = |server: &str, program: &str| {
+            report(
+                install_copy(&home.0, client, server, program, &state).args(["--hooks", "capture"]),
+            )
+        };
+        install("first", "/tools/team-wrapper");
+        install("second", "/tools/other-wrapper");
+        let third = install("third", "/tools/other-wrapper");
+        let named = |server: &str| {
+            let actions = third["next_actions"].as_array().unwrap().iter();
+            actions
+                .map(|action| action.as_str().unwrap())
+                .find(|action| action.contains(&format!("server name, '{server}'")))
+                .unwrap()
+        };
+        assert!(named("second").contains("--program '/tools/other-wrapper'`"));
+        let first = named("first");
+        assert!(!first.contains("other-wrapper"), "{client}: {first}");
+        assert!(first.contains("--program"), "{client}: {first}");
+
+        let printed = first.replacen(
+            "--hooks none",
+            "--hooks none --program /tools/team-wrapper",
+            1,
+        );
+        for text in [named("second"), &printed] {
+            let removed = install_report(&run_printed(text, &home.0));
+            assert_eq!(removed["hooks"]["capture"], "removed", "{client}: {text}");
+        }
+    }
+}
+
+#[test]
+fn hooks_that_cannot_be_removed_are_reported_with_what_to_delete() {
+    for (client, _, _, _) in WRITTEN_CLIENTS {
+        let home = Temp::new();
+        let state = home.state();
+        let file = settings_file(&home.0, client);
+        let run = |hooks: &str| {
+            let mut command = install_copy(&home.0, client, SERVER, "cqlmatic", &state);
+            command.args(["--hooks", hooks]).output().unwrap()
+        };
+        assert_eq!(run("capture").status.code(), Some(0));
+        let installed = fs::read(&file).unwrap();
+        let refused = |reason: &str| {
+            let before = fs::read(&file).unwrap();
+            let output = run("none");
+            assert_eq!(output.status.code(), Some(1), "{client}, {reason}");
+            assert_eq!(fs::read(&file).unwrap(), before);
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["hooks"]["capture"], "manual", "{report}");
+            let first = report["next_actions"][0].as_str().unwrap();
+            assert!(first.contains(reason), "{report}");
+            let server = if client == "codex" {
+                SERVER.replace('-', "_")
+            } else {
+                SERVER.into()
+            };
+            assert!(
+                first.contains("delete")
+                    && first.contains("env capture")
+                    && first.contains(&server),
+                "{report}"
+            );
+            // Another inventory can have hooks for the same server in the same file.
+            assert!(
+                first.contains(state.to_str().unwrap())
+                    && first.contains("Keep the entries of other servers and state files"),
+                "{report}"
+            );
+            let actions = report["next_actions"].to_string();
+            assert!(!actions.contains("merge"), "{report}");
+            assert!(!actions.contains("The hook records"), "{report}");
+        };
+        fs::write(&file, [b"// my settings\n", &installed[..]].concat()).unwrap();
+        refused("strict JSON");
+
+        fs::write(&file, &installed).unwrap();
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&file, read_only.clone()).unwrap();
+        refused("read-only");
+
+        // A read-only file without the hooks has nothing to remove.
+        fs::set_permissions(&file, writable.clone()).unwrap();
+        let removed = install_report(&run("none"));
+        assert_eq!(removed["hooks"]["capture"], "removed", "{removed}");
+        assert!(
+            !removed["next_actions"]
+                .to_string()
+                .contains("The hook records"),
+            "{removed}"
+        );
+        fs::set_permissions(&file, read_only).unwrap();
+        assert_eq!(install_report(&run("none"))["hooks"]["capture"], "absent");
+        fs::set_permissions(&file, writable).unwrap();
+    }
+}
+
+#[test]
+fn installed_claude_code_hooks_count_the_searches_that_fail() {
+    let home = Temp::new();
+    home.confirm();
+    let state = home.state();
+    let file = settings_file(&home.0, "claude-code");
+    let executable = env!("CARGO_BIN_EXE_cqlmatic");
+    let run = |hooks: &str| {
+        let mut command = Command::new(executable);
+        isolated(&mut command, &home.0)
+            .args(["env", "capture", "--client", "claude-code"])
+            .args(["--server", SERVER, "--install", "--hooks", hooks, "--state"])
+            .arg(&state);
+        report(&mut command)
+    };
+    let saved = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let installed = run("capture,guard");
+    assert_eq!(
+        installed["events"],
+        json!(["PostToolUse", "PostToolUseFailure", "PreToolUse"])
+    );
+    // The client reports a failed call as an event of its own, without a result.
+    let registered = saved()["hooks"]["PostToolUseFailure"].clone();
+    assert_eq!(registered.as_array().unwrap().len(), 1);
+    assert_eq!(
+        registered[0]["hooks"],
+        saved()["hooks"]["PostToolUse"][0]["hooks"]
+    );
+    // The hook of another server would count the same failure once more.
+    assert_eq!(
+        registered[0]["matcher"],
+        saved()["hooks"]["PreToolUse"][0]["matcher"]
+    );
+    let mut failed = search("#type=synthetic | head(5)", Value::Null);
+    failed["hook_event_name"] = json!("PostToolUseFailure");
+    failed.as_object_mut().unwrap().remove("tool_response");
+    failed["error"] = json!("Search timed out");
+    let command = registered[0]["hooks"][0]["command"].as_str().unwrap();
+    let runs = launch(
+        "claude-code",
+        command,
+        failed.to_string().as_bytes(),
+        &home.0,
+    );
+    assert!(runs.iter().all(|output| output.status.success()));
+    assert_eq!(home.tally(), json!({"search-failed": runs.len()}));
+
+    // An installation by an earlier release has no entry for that event yet.
+    let own = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "echo failed"}]});
+    let mut earlier = saved();
+    earlier["hooks"]["PostToolUseFailure"] = json!([own]);
+    fs::write(&file, earlier.to_string()).unwrap();
+    let upgraded = run("capture,guard");
+    assert_eq!(
+        upgraded["hooks"],
+        json!({"capture": "added", "guard": "present"})
+    );
+    assert_eq!(
+        saved()["hooks"]["PostToolUseFailure"],
+        json!([own, registered[0]])
+    );
+    assert_eq!(run("capture,guard")["changed"], false);
+    assert_eq!(
+        run("guard")["hooks"],
+        json!({"capture": "removed", "guard": "present"})
+    );
+    assert_eq!(saved()["hooks"]["PostToolUseFailure"], json!([own]));
+    assert_eq!(saved()["hooks"]["PostToolUse"], json!([]));
+
+    // The other client that the installer gives both hooks reports no such event.
+    let codex = report(&mut install(&home.0, "codex"));
+    assert_eq!(codex["events"], json!(["PostToolUse", "PreToolUse"]));
+}
+
+#[test]
+fn a_search_counts_once_when_two_servers_have_hooks_for_one_inventory() {
+    for (client, server, other) in [
+        ("claude-code", SERVER, "codex"),
+        ("codex", "synthetic_server", "claude-code"),
+    ] {
+        let home = Temp::new();
+        home.confirm();
+        let install = |client: &str, server: &str| {
+            let mut command = install_copy(&home.0, client, server, "cqlmatic", &home.state());
+            report(command.args(["--hooks", "capture"]))
+        };
+        let finished = |server: &str, field: &str| {
+            let mut payload = search(
+                "#type=synthetic | head(5)",
+                json!(body(json!([{field: "x"}]))),
+            );
+            payload["tool_name"] = json!(format!("mcp__{server}__execute_tool"));
+            payload
+        };
+        install(client, "another");
+        install(client, server);
+        // The client runs the hooks of both servers for every search.
+        for (searched, field) in [(server, "a"), ("another", "b")] {
+            for hook in [server, "another"] {
+                home.capture_as(client, hook, finished(searched, field));
+            }
+        }
+        assert_eq!(home.tally(), json!({"recorded": 2}), "{client}");
+
+        // A server without a hook of its own is still counted, also when another client has one.
+        install(other, "third");
+        home.capture_as(client, server, finished("third", "c"));
+        assert_eq!(
+            home.tally(),
+            json!({"recorded": 2, "hook-server-not-matched": 1}),
+            "{client}"
+        );
+
+        // The hooks of another profile of this client do not run for the search either.
+        let variable = match client {
+            "claude-code" => "CLAUDE_CONFIG_DIR",
+            _ => "CODEX_HOME",
+        };
+        let mut command = install_copy(&home.0, client, "fourth", "cqlmatic", &home.state());
+        command.env(variable, home.0.join("other-profile"));
+        report(command.args(["--hooks", "capture"]));
+        home.capture_as(client, server, finished("fourth", "d"));
+        assert_eq!(
+            home.tally(),
+            json!({"recorded": 2, "hook-server-not-matched": 2}),
+            "{client}"
+        );
+    }
+}
+
+#[test]
+fn removing_the_hooks_of_one_client_keeps_what_is_known_about_the_other() {
+    let home = Temp::new();
+    home.confirm();
+    let state = home.state();
+    let marker = home.0.join("workflow/state.json.captures/hooks.json");
+    let install = |client: &str, profile: &str, hooks: &str| {
+        let variable = match client {
+            "claude-code" => "CLAUDE_CONFIG_DIR",
+            _ => "CODEX_HOME",
+        };
+        let mut command = install_copy(&home.0, client, SERVER, "cqlmatic", &state);
+        command.env(variable, home.0.join(profile));
+        report(command.args(["--hooks", hooks]))
+    };
+    let configured = || {
+        let output = cli_support::command_in(&home.0)
+            .args(["status", "--json", "--state"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let note = status["capture"]["note"].as_str().unwrap();
+        let configured = status["capture"]["hooks_configured"].as_bool().unwrap();
+        assert_eq!(note.contains("Capture hook is installed"), configured);
+        configured
+    };
+    let client = || {
+        let note: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        note["client"].as_str().unwrap().to_owned()
+    };
+    assert!(!configured());
+    // Two clients, and two profiles of one of them.
+    install("claude-code", "first", "capture");
+    install("claude-code", "second", "capture");
+    install("codex", "third", "capture,guard");
+    // Earlier releases read the latest installation from the same place.
+    assert_eq!(client(), "codex");
+    install("codex", "third", "none");
+    assert!(configured());
+    assert_eq!(client(), "claude-code");
+    install("claude-code", "first", "none");
+    assert!(configured());
+    install("claude-code", "second", "guard");
+    assert!(!configured());
+    assert!(!marker.exists());
+
+    // Removing the latest or an earlier one leaves the rest.
+    install("claude-code", "first", "capture");
+    install("codex", "third", "capture");
+    install("claude-code", "first", "none");
+    assert_eq!(client(), "codex");
+    // A profile that was deleted with its settings has no hooks any more.
+    install("claude-code", "second", "capture");
+    fs::remove_dir_all(home.0.join("third")).unwrap();
+    install("claude-code", "second", "none");
+    assert!(!configured());
+
+    // The first notes named no settings file, so nothing can tell whether they still hold.
+    fs::write(
+        &marker,
+        json!({"client": "codex", "server": SERVER}).to_string(),
+    )
+    .unwrap();
+    // A note of an earlier release holds one installation and no list.
+    install("claude-code", "first", "capture");
+    let note: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(
+        note.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["client", "hooks", "server", "settings_path"]
+    );
+    install("codex", "fourth", "capture");
+    install("codex", "fourth", "none");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&marker).unwrap()).unwrap(),
+        note
+    );
+}
+
+#[test]
+fn the_notice_about_an_unreadable_map_names_a_command_that_gives_the_reason() {
+    let dir = Temp::new();
+    dir.confirm();
+    // The notice never shows the path. It says where to find a state that is not the default.
+    let default = dir.0.join("data/cqlmatic/inventory/state.json");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    for state in [dir.state(), default.clone()] {
+        fs::write(&state, "{").unwrap();
+        for client in ["claude-code", "codex"] {
+            for query in [
+                "#type=synthetic | head(5)",
+                "#type=synthetic | groupBy([alpha_field])",
+                SORT_HEAD,
+            ] {
+                let payload = pre_search(client, false, "third-party", query).to_string();
+                let answer = dir.guard_at(&state, client, payload.as_bytes()).unwrap();
+                let output = &answer["hookSpecificOutput"];
+                let text = output["additionalContext"]
+                    .as_str()
+                    .or(output["permissionDecisionReason"].as_str())
+                    .unwrap();
+                assert!(text.contains("only static checks ran"), "{text}");
+                assert!(!text.contains(state.to_str().unwrap()), "{text}");
+                assert_eq!(text.contains("--state FILE"), state != default, "{text}");
+                let path = format!("--state '{}'", state.display());
+                let run = run_printed(&text.replace("--state FILE", &path), &dir.0);
+                assert_eq!(run.status.code(), Some(2), "{text}: {run:?}");
+                let reason: Value = serde_json::from_slice(&run.stderr).unwrap();
+                assert_eq!(reason["code"], "INVENTORY_INPUT", "{text}: {reason}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hooks_can_be_changed_after_a_first_installation_was_stopped() {
+    for (client, _, _, _) in WRITTEN_CLIENTS {
+        for hooks in ["capture", "none"] {
+            let home = Temp::new();
+            let state = home.state();
+            let file = settings_file(&home.0, client);
+            let run = |program: &str, dry_run: bool| {
+                let mut command = install_copy(&home.0, client, SERVER, program, &state);
+                command.args(["--hooks", hooks]);
+                if dry_run {
+                    command.arg("--dry-run");
+                }
+                report(&mut command)
+            };
+            report(
+                install_copy(&home.0, client, SERVER, "/old/cqlmatic", &state)
+                    .args(["--hooks", "capture"]),
+            );
+            // A new settings file is published under its name before its temporary name goes.
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let temporary = file.with_file_name(format!(".{name}.cqlmatic.4242.0.tmp"));
+            fs::hard_link(&file, &temporary).unwrap();
+            assert_eq!(run("/new/cqlmatic", true)["changed"], true);
+            assert!(temporary.exists());
+            // The same kind of name can also hold what another installation is writing.
+            let unfinished = file.with_file_name(format!(".{name}.cqlmatic.4343.0.tmp"));
+            fs::write(&unfinished, b"{}").unwrap();
+
+            // A second name that someone else gave the file still stops the installer.
+            let original = fs::read(&file).unwrap();
+            let own = ["backup", "4242", "4242.0.1", "4242.x", ".0"]
+                .map(|text| file.with_file_name(format!(".{name}.cqlmatic.{text}.tmp")));
+            for (twin, dry_run) in [home.0.join("copy.json")]
+                .iter()
+                .chain(&own)
+                .flat_map(|twin| [(twin, true), (twin, false)])
+            {
+                fs::hard_link(&file, twin).unwrap();
+                let mut command = install_copy(&home.0, client, SERVER, "/new/cqlmatic", &state);
+                command.args(["--hooks", hooks]);
+                if dry_run {
+                    command.arg("--dry-run");
+                }
+                let refused = command.output().unwrap();
+                assert!(
+                    String::from_utf8_lossy(&refused.stdout).contains("more than one hard link"),
+                    "{refused:?}"
+                );
+                assert_eq!(fs::read(&file).unwrap(), original);
+                fs::remove_file(twin).unwrap();
+            }
+
+            let changed = run("/new/cqlmatic", false);
+            assert_eq!(changed["changed"], true, "{client}: {changed}");
+            assert!(!fs::read_to_string(&file).unwrap().contains("/old/cqlmatic"));
+            assert_eq!(fs::read(&unfinished).unwrap(), b"{}");
+            fs::remove_file(unfinished).unwrap();
+            assert_eq!(entries(file.parent().unwrap()), with_lock(&file));
+        }
     }
 }

@@ -25,8 +25,8 @@ use std::{
 };
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_MARKER_BYTES: u64 = 4096;
 const POST_TOOL_USE: &str = "PostToolUse";
+const POST_TOOL_USE_FAILURE: &str = "PostToolUseFailure";
 const COPILOT_EVENT: &str = "postToolUse";
 /// Long enough for a check against a large map; after it the client runs the search unchecked.
 const GUARD_TIMEOUT_SECONDS: u64 = 5;
@@ -53,13 +53,14 @@ struct Managed {
     policy: Option<HandlerPolicy>,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+/// A hook with entries under several events has the greatest of their statuses.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
-    Present,
-    Added,
-    Removed,
     Absent,
+    Present,
+    Removed,
+    Added,
     Manual,
 }
 
@@ -72,6 +73,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         .to_possible_value()
         .expect("A capture client has a name");
     let (capture, guard) = chosen(&args.hooks, client)?;
+    let removing = !capture && !guard;
     let mut next_actions = Vec::new();
     let mut refusal = None;
     let _lock;
@@ -127,37 +129,45 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 }
             }
             let [capture_entry, guard_entry] = entries;
-            (
-                json!(command),
-                vec![
-                    Managed {
-                        name: "capture",
-                        event: POST_TOOL_USE,
-                        entry: capture_entry,
-                        previous_matcher: Some(matcher),
-                        wanted: capture,
-                        policy: Some(HandlerPolicy {
-                            client,
-                            shell,
-                            is_guard: false,
-                        }),
-                    },
-                    Managed {
-                        name: "guard",
-                        event: GUARD_EVENT,
-                        entry: guard_entry,
-                        previous_matcher: None,
-                        wanted: guard,
-                        policy: Some(HandlerPolicy {
-                            client,
-                            shell,
-                            is_guard: true,
-                        }),
-                    },
-                ],
-                launches,
-                legacy,
-            )
+            let capture_policy = Some(HandlerPolicy {
+                client,
+                shell,
+                is_guard: false,
+            });
+            // Claude Code reports a failed call as an event of its own, not as PostToolUse. Only
+            // the hook of the search's own server counts it.
+            let mut failure_entry = capture_entry.clone();
+            failure_entry["matcher"] = json!(matcher);
+            let failures = (client == Client::ClaudeCode).then_some(Managed {
+                name: "capture",
+                event: POST_TOOL_USE_FAILURE,
+                entry: failure_entry,
+                previous_matcher: None,
+                wanted: capture,
+                policy: capture_policy,
+            });
+            let mut managed = vec![Managed {
+                name: "capture",
+                event: POST_TOOL_USE,
+                entry: capture_entry,
+                previous_matcher: Some(matcher),
+                wanted: capture,
+                policy: capture_policy,
+            }];
+            managed.extend(failures);
+            managed.push(Managed {
+                name: "guard",
+                event: GUARD_EVENT,
+                entry: guard_entry,
+                previous_matcher: None,
+                wanted: guard,
+                policy: Some(HandlerPolicy {
+                    client,
+                    shell,
+                    is_guard: true,
+                }),
+            });
+            (json!(command), managed, launches, legacy)
         };
         let mut entry = json!({"hooks": {}});
         for hook in managed.iter().filter(|hook| hook.wanted) {
@@ -211,6 +221,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
             edit: Edit::Manual(reason),
             statuses: vec![Status::Manual; managed.len()],
             others: Vec::new(),
+            servers: BTreeMap::new(),
         };
         let plan = |settings: &Settings| {
             match settings {
@@ -233,6 +244,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                     })
                     .collect(),
                 others: Vec::new(),
+                servers: BTreeMap::new(),
             },
             // Clients fail to read a settings file that starts with a byte order mark.
             Settings::File(snapshot) if snapshot.bytes.starts_with(b"\xEF\xBB\xBF") => manual(
@@ -273,6 +285,15 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
             match lock_installation(&configured, &path) {
                 Ok(Some(lock)) => {
                     _lock = lock;
+                    if let Settings::File(snapshot) = &settings {
+                        for name in leftover_names(&path, snapshot.stamp.identity) {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "The name has the hook installer's own temporary form and leads to the settings file, which keeps its other name."
+                            )]
+                            let _ = fs::remove_file(name);
+                        }
+                    }
                     // Another installation may have written while this one waited for the lock.
                     settings = read()?;
                     planned = plan(&settings);
@@ -297,16 +318,69 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
             edit,
             statuses,
             others,
+            servers,
         } = planned;
         let settled = !statuses.contains(&Status::Manual);
+        let mut by_name = BTreeMap::new();
+        for (hook, status) in managed.iter().zip(statuses) {
+            let strongest = by_name.entry(hook.name).or_insert(status);
+            *strongest = status.max(*strongest);
+        }
         for other in others {
             next_actions.push(format!("{other} ({location})."));
         }
+        let shell = Shell::for_client(client);
+        let own = super::codex_server(client, &args.server);
+        let program = args.program.as_ref().map_or_else(String::new, |program| {
+            format!(" {}", shell.argument("--program", program))
+        });
+        for (server, same_program) in servers {
+            if super::codex_server(client, &server) == own {
+                continue;
+            }
+            let other = CaptureArgs {
+                server: server.clone(),
+                ..args.clone()
+            };
+            let (program, hint) = if same_program {
+                (program.as_str(), "")
+            } else {
+                ("", " If that install used --program, add the same one.")
+            };
+            next_actions.push(format!(
+                "Hooks for this client and inventory are also installed under another server name, {}. If the client does not use that name, remove them with `cqlmatic{} --install --hooks none{program}`.{hint}",
+                shell.quote(&server),
+                arguments(&other, name.get_name(), shell)?
+            ));
+        }
+        if !events.is_empty()
+            && let Settings::File(snapshot) = &settings
+            && settings_value(&snapshot.bytes, []).is_ok_and(|value| switched_off(client, &value))
+        {
+            next_actions.push(format!(
+                "Every hook of this client is switched off ({OFF_SWITCH} in {location}), so these do not run. Remove that setting or set it to false."
+            ));
+        }
+        let by_hand = if removing {
+            let registered = if copilot { Client::CopilotCli } else { client };
+            let registered = registered
+                .to_possible_value()
+                .expect("A capture client has a name");
+            format!(
+                "delete by hand the entries whose command contains `env capture --client {}` and names the server {own} and the state file {}. Keep the entries of other servers and state files",
+                registered.get_name(),
+                inventory_cli::state_location(args.state.clone())?.display()
+            )
+        } else {
+            "merge the reported entry by hand".into()
+        };
         let (installed, changed) = match edit {
             Edit::Manual(reason) => {
-                next_actions.push(format!(
-                    "{reason} ({location}). Review and merge the reported entry by hand."
-                ));
+                next_actions.push(if removing {
+                    format!("{reason} ({location}). Nothing was removed. To remove the hooks, {by_hand}.")
+                } else {
+                    format!("{reason} ({location}). Review and {by_hand}.")
+                });
                 (false, false)
             }
             Edit::Unchanged => (settled, false),
@@ -332,10 +406,8 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                         }
                         // The entry is still reported, so it can be added by hand.
                         Err(error) => {
-                            next_actions.push(format!(
-                                "{} If this persists, merge the reported entry by hand.",
-                                error.message
-                            ));
+                            next_actions
+                                .push(format!("{} If this persists, {by_hand}.", error.message));
                             refusal = Some(error);
                             (false, false)
                         }
@@ -348,11 +420,10 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         }
         if !args.dry_run {
             let certain = settled && refusal.is_none();
-            let hooks: Vec<_> = managed
+            let hooks: Vec<_> = by_name
                 .iter()
-                .zip(&statuses)
                 .filter(|(_, status)| certain && matches!(status, Status::Present | Status::Added))
-                .map(|(hook, _)| hook.name)
+                .map(|(name, _)| *name)
                 .collect();
             match mark(args, &path, &hooks, |server| match read_settings(&path, &user) {
                 Ok(Settings::File(snapshot)) => has_capture(args, server, &snapshot.bytes),
@@ -370,10 +441,9 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 )),
             }
         }
-        let statuses: serde_json::Map<_, _> = managed
-            .iter()
-            .zip(statuses)
-            .map(|(hook, status)| (hook.name.to_owned(), json!(status)))
+        let statuses: serde_json::Map<_, _> = by_name
+            .into_iter()
+            .map(|(name, status)| (name.to_owned(), json!(status)))
             .collect();
         (
             Some(destination),
@@ -410,7 +480,13 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
     if guard {
         next_actions.push("The pre-search guard can deny queries with unresolved blocking warnings. For result capture alone, use --hooks capture instead.".into());
     }
-    next_actions.push(spelling(client, &args.server));
+    if !removing {
+        next_actions.push(spelling(client, &args.server));
+    }
+    let kept = removing
+        && statuses
+            .values()
+            .any(|status| *status == json!(Status::Manual));
     crate::line(
         &json!({
             "path": path, "events": events, "command": command, "entry": entry,
@@ -419,7 +495,7 @@ pub(super) fn run(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         })
         .to_string(),
     )?;
-    refusal.map_or(Ok(0), Err)
+    refusal.map_or(Ok(i32::from(kept)), Err)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -433,6 +509,7 @@ enum Health {
     Unusable,
     Outdated,
     Unverifiable,
+    Disabled,
     LaunchFailed,
     Timeout,
     NoAnswer,
@@ -457,6 +534,7 @@ impl Health {
             | Self::NoSettings
             | Self::UnreadableSettings
             | Self::NotInstalled
+            | Self::Disabled
             | Self::LaunchFailed
             | Self::CheckFailed
             | Self::Timeout => false,
@@ -477,6 +555,7 @@ struct RegisteredGuard {
     invocation: &'static str,
     timeout_seconds: u64,
     launcher: Option<Vec<String>>,
+    switched_off: bool,
 }
 
 pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
@@ -531,6 +610,14 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                 verify_launcher_version(shell, reg.launcher.as_deref(), deadline)
             } else {
                 (functional, None, None)
+            };
+            let (health, reason) = if health == Health::Ok && reg.switched_off {
+                (
+                    Health::Disabled,
+                    Some(format!("the settings hold {OFF_SWITCH}")),
+                )
+            } else {
+                (health, reason)
             };
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             (
@@ -639,6 +726,9 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
                     "the {client_name} guard in {settings} could not be verified for cqlmatic {CURRENT_VERSION} ({detail}); {action}"
                 )
             }
+            Health::Disabled => format!(
+                "the {client_name} guard is installed, but every hook is switched off in {settings} ({OFF_SWITCH}); remove that setting or set it to false"
+            ),
             Health::CheckFailed => format!(
                 "the {client_name} guard reported a failed check; verify the configured executable and any --program launcher"
             ),
@@ -682,6 +772,13 @@ pub(super) fn check(args: &CaptureArgs) -> Result<i32, Diagnostic> {
         crate::line(&crate::human(&format!("{verdict}: {guard}; {map}")))?;
     }
     Ok(if healthy { 0 } else { 1 })
+}
+
+const OFF_SWITCH: &str = r#""disableAllHooks": true"#;
+
+/// Whether the client's own setting keeps every hook in these settings from running.
+fn switched_off(client: Client, settings: &Value) -> bool {
+    client == Client::ClaudeCode && settings["disableAllHooks"] == true
 }
 
 fn validate_guard_handler(
@@ -844,6 +941,7 @@ fn registered_guard(
                     invocation: wrapper_kind.as_str(),
                     timeout_seconds,
                     launcher,
+                    switched_off: switched_off(client, &settings),
                 }),
                 Err(reason) => unusable_reasons.push(reason),
             }
@@ -1166,12 +1264,32 @@ fn judge(answer: &[u8]) -> Health {
     }
 }
 
-/// Record the settings file that confirmed capture, so a different profile can't clear the note.
+/// Whether an installation in the hook note is one of `client`. The Copilot clients share theirs.
+pub(super) fn same_client(note: &Value, client: Client) -> bool {
+    note["client"]
+        .as_str()
+        .and_then(|name| Client::from_str(name, false).ok())
+        .is_some_and(|noted| noted == client || is_copilot(noted) && is_copilot(client))
+}
+
+/// Whether an installation in the hook note is in the settings file that this process would use
+/// for `client`. A note or a client without a settings file cannot tell, and counts as the same.
+pub(super) fn same_profile(note: &Value, client: Client) -> bool {
+    let settings = config_path(client).ok().flatten();
+    let noted = note["settings_path"].as_str().map(Path::new);
+    noted
+        .zip(settings)
+        .is_none_or(|(noted, settings)| noted == settings || same_existing_path(noted, &settings))
+}
+
+/// Note the hooks that this run left in `settings`. The note holds the latest installation, and
+/// under `others` those of other clients, profiles and servers for the same inventory. Returns
+/// whether a run that left no capture hook dropped an installation from it.
 fn mark(
     args: &CaptureArgs,
     settings: &Path,
     hooks: &[&str],
-    has_registration: impl FnOnce(&str) -> bool,
+    has_registration: impl Fn(&str) -> bool,
 ) -> Result<bool, Diagnostic> {
     let client = args.client;
     let name = client
@@ -1188,50 +1306,65 @@ fn mark(
     else {
         return Ok(false);
     };
-    if hooks.contains(&"capture") {
+    let installed = hooks.contains(&"capture");
+    if installed {
         setup_cli::protect_directory(&directory)?;
-        let bytes = serde_json::to_vec_pretty(&json!({
-            "client": name.get_name(), "server": args.server, "hooks": hooks,
-            "settings_path": settings
-        }))
-        .expect("A marker serializes");
-        storage::Writer::acquire(&marker)?.commit_bytes(&bytes, MAX_MARKER_BYTES)?;
+    } else if !marker.is_file() {
         return Ok(false);
     }
-    if !marker.is_file() {
-        return Ok(false);
-    }
-    let _writer = storage::Writer::acquire(&marker)?;
-    let named = storage::read_bytes(&marker, MAX_MARKER_BYTES)
+    let writer = storage::Writer::acquire(&marker)?;
+    let mut notes = Vec::new();
+    if let Some(mut latest) = storage::read_bytes(&marker, super::MAX_HOOK_NOTE_BYTES)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|note| {
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Map<_, _>>(&bytes).ok())
+    {
+        let others = latest.remove("others");
+        notes.push(Value::Object(latest));
+        notes.extend(others.iter().filter_map(Value::as_array).flatten().cloned());
+    }
+    let noted = notes.len();
+    notes.retain(|note| {
+        let Some(noted_path) = note["settings_path"].as_str().map(Path::new) else {
             // Earlier notes have no profile binding and are replaced on the next install.
-            let Some(noted_path) = note["settings_path"].as_str().map(Path::new) else {
-                return false;
-            };
-            if noted_path != settings && !same_existing_path(noted_path, &settings) {
-                return false;
-            }
-            let noted_client = note["client"]
-                .as_str()
-                .and_then(|name| Client::from_str(name, false).ok());
-            let same_client = noted_client
-                .is_some_and(|noted| noted == client || is_copilot(noted) && is_copilot(client));
-            same_client
-                && note["server"].as_str().is_none_or(|name| {
-                    super::codex_server(client, name) == server || !has_registration(name)
-                })
-        });
-    if named {
+            return !installed;
+        };
+        if !same_client(note, client)
+            || noted_path != settings && !same_existing_path(noted_path, &settings)
+        {
+            return noted_path.is_file();
+        }
+        note["server"].as_str().is_some_and(|name| {
+            super::codex_server(client, name) != server && has_registration(name)
+        })
+    });
+    let dropped = notes.len() < noted;
+    if installed {
+        notes.insert(
+            0,
+            json!({
+                "client": name.get_name(), "server": args.server, "hooks": hooks,
+                "settings_path": settings
+            }),
+        );
+    } else if !dropped {
+        return Ok(false);
+    }
+    if notes.is_empty() {
         #[expect(
             clippy::disallowed_methods,
             reason = "Capture owns this hook note and verified its binding to the client settings under the writer lock."
         )]
         fs::remove_file(&marker)
             .map_err(|e| io_error(&marker, "Cannot remove the hook note", e))?;
+        return Ok(true);
     }
-    Ok(named)
+    let mut latest = notes.remove(0);
+    if !notes.is_empty() {
+        latest["others"] = json!(notes);
+    }
+    let bytes = serde_json::to_vec_pretty(&latest).expect("A note serializes");
+    writer.commit_bytes(&bytes, super::MAX_HOOK_NOTE_BYTES)?;
+    Ok(!installed)
 }
 
 fn has_capture(args: &CaptureArgs, server: &str, bytes: &[u8]) -> bool {
@@ -1689,6 +1822,38 @@ impl Launch {
         command.contains(&self.arguments)
             || command.contains(&self.shell.escape(&self.arguments))
             || self.prefix(&self.unwrap(command)).is_some()
+    }
+
+    /// The server that `command` was registered for, if its client and state are this launch's.
+    fn server(&self, command: &str) -> Option<String> {
+        // Up to the space after ` env capture --client NAME`.
+        let (end, _) = self.arguments.match_indices(' ').nth(4)?;
+        let direct = self.unwrap(command);
+        let (_, registered) = direct.rsplit_once(&self.arguments[..=end])?;
+        let words = literal_words(self.shell, registered)?;
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let (server, state) = match words[..] {
+            ["--server", server, "--state", state] => (server, state),
+            [server, "--state", state] => (server.strip_prefix("--server=")?, state),
+            _ => return None,
+        };
+        same_state(
+            self.state_identity.as_deref()?,
+            &resolved_parent_path(Path::new(state))?,
+        )
+        .then(|| server.to_owned())
+    }
+
+    /// Whether `command` starts the same program as this launch.
+    fn starts(&self, command: &str) -> bool {
+        self.direct
+            .as_deref()
+            .and_then(|direct| direct.strip_suffix(&self.arguments))
+            .is_some_and(|program| {
+                self.unwrap(command)
+                    .strip_prefix(program)
+                    .is_some_and(|rest| rest.starts_with(" env capture "))
+            })
     }
 
     fn unwrap_with_kind<'a>(&self, command: &'a str) -> (WrapperKind, std::borrow::Cow<'a, str>) {
@@ -2536,7 +2701,12 @@ fn read_settings(path: &Path, user: &User) -> Result<Settings, Diagnostic> {
     #[cfg(windows)]
     let links = setup_cli::windows_link_count(&file)
         .map_err(|_| file_error("LOCAL_IO", path, "Cannot identify open settings"))?;
-    if links > 1 {
+    #[cfg(unix)]
+    let identity = unix_identity(&metadata);
+    #[cfg(windows)]
+    let identity = setup_cli::windows_file_identity(&file)
+        .map_err(|_| file_error("LOCAL_IO", path, "Cannot identify open settings"))?;
+    if links > 1 && links as usize > 1 + leftover_names(path, identity).len() {
         return Ok(Settings::Manual(
             "Settings file has more than one hard link, and replacing it would separate them",
         ));
@@ -2563,11 +2733,7 @@ fn read_settings(path: &Path, user: &User) -> Result<Settings, Diagnostic> {
             .map_err(|e| io_error(path, "Cannot read settings modification time", e))
     };
     let stamp = Stamp {
-        #[cfg(unix)]
-        identity: unix_identity(&metadata),
-        #[cfg(windows)]
-        identity: setup_cli::windows_file_identity(&file)
-            .map_err(|_| file_error("LOCAL_IO", path, "Cannot identify open settings"))?,
+        identity,
         mode: mode(&metadata),
         length: metadata.len(),
         modified: modified(&metadata)?,
@@ -2609,6 +2775,37 @@ fn read_settings(path: &Path, user: &User) -> Result<Settings, Diagnostic> {
     Ok(Settings::File(Snapshot { bytes, stamp, file }))
 }
 
+/// Temporary names that still lead to this settings file. A first installation that was stopped
+/// after it published the file, and before it removed the temporary name, leaves one.
+fn leftover_names(path: &Path, identity: (u64, u64)) -> Vec<PathBuf> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let prefix = format!(".{}.cqlmatic.", name.unwrap_or_default());
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let is_temporary = |name: &str| {
+        name.strip_prefix(&prefix)
+            .and_then(|name| name.strip_suffix(".tmp")?.split_once('.'))
+            .is_some_and(|(process, counter)| is_number(process) && is_number(counter))
+    };
+    let same_file = |path: &Path| {
+        #[cfg(unix)]
+        let found = fs::symlink_metadata(path).ok().map(|m| unix_identity(&m));
+        #[cfg(windows)]
+        let found = read_options()
+            .open(path)
+            .ok()
+            .and_then(|file| setup_cli::windows_file_identity(&file).ok());
+        found == Some(identity)
+    };
+    fs::read_dir(settings_directory(path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_temporary))
+        .map(|entry| entry.path())
+        .filter(|path| same_file(path))
+        .collect()
+}
+
 fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -2632,6 +2829,9 @@ struct Plan {
     edit: Edit,
     statuses: Vec<Status>,
     others: Vec<String>,
+    /// Servers with an entry for this client and state, and whether every such entry starts the
+    /// program that this installation would write.
+    servers: BTreeMap<String, bool>,
 }
 
 #[derive(PartialEq)]
@@ -2656,11 +2856,31 @@ fn edit(
     launches: &[Launch],
     legacy_cmd: Option<&Launch>,
 ) -> Result<Plan, String> {
-    settings_value(bytes, managed.iter().map(|hook| hook.event))?;
+    let settings = settings_value(bytes, managed.iter().map(|hook| hook.event))?;
+    let mut servers = BTreeMap::new();
+    for command in managed
+        .iter()
+        .filter_map(|hook| settings["hooks"][hook.event].as_array())
+        .flatten()
+        .flat_map(commands)
+    {
+        if let Some(server) = launches.iter().find_map(|launch| launch.server(command)) {
+            *servers.entry(server).or_insert(true) &=
+                launches.iter().any(|launch| launch.starts(command));
+        }
+    }
     let mut output = bytes.to_vec();
     let mut statuses = Vec::new();
     let mut others = Vec::new();
-    for hook in managed {
+    let mut before = Vec::new();
+    for (index, hook) in managed.iter().enumerate() {
+        let first = managed[..index]
+            .iter()
+            .position(|earlier| earlier.name == hook.name)
+            .unwrap_or(index);
+        if first == index {
+            before.clone_from(&output);
+        }
         let copilot = hook.event == COPILOT_EVENT;
         let installed = commands(&hook.entry);
         let mut found = BTreeSet::new();
@@ -2688,7 +2908,7 @@ fn edit(
                 }) {
                     ambiguous = true;
                     others.push(format!(
-                        "hooks.{} holds a different hook entry that runs CQLmatic for this server and state: {}. Review it by hand",
+                        "hooks.{} holds a different hook entry that runs CQLmatic for this server and state: {}. If an install wrote it, repeat this with the --program of that install. Otherwise review it by hand",
                         hook.event, old.join(" | ")
                     ));
                 }
@@ -2848,6 +3068,10 @@ fn edit(
             Status::Absent
         };
         statuses.push(status);
+        // The entries of one hook start the same program, so none changes when one is unclear.
+        if first < index && statuses[first..].contains(&Status::Manual) {
+            output.clone_from(&before);
+        }
     }
     Ok(Plan {
         edit: if output == bytes {
@@ -2857,6 +3081,7 @@ fn edit(
         },
         statuses,
         others,
+        servers,
     })
 }
 
