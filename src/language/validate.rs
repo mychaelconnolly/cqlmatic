@@ -3494,6 +3494,12 @@ impl Checker<'_> {
             {
                 "Give readFile at least one file or table name."
             }
+            "top" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give top at least one grouping field."
+            }
+            "series" if matches!(args.get("collect"), Some(Value::Array(fields)) if fields.is_empty()) => {
+                "Give series at least one collection field, or omit collect."
+            }
             _ => "",
         };
         if !message.is_empty() {
