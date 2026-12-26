@@ -1,7 +1,6 @@
 - Catch missing `[]` in array argument names during local checks and generation.
-- Report malformed literal CIDR subnets and missing subnet or lookup arguments before a search.
+- Report malformed literal CIDR subnets, missing lookup arguments, unsupported file suffixes and ad-hoc table names with periods. Flag unused ad-hoc tables when all function names are known. Allow one-element lookup key lists in glob and CIDR modes.
 - Catch sort directions and types that do not fit the sort keys, and simultaneous order and reverse options.
-- Report unsupported lookup file suffixes, ad-hoc table names with periods, and tables with no known reads when all functions can be checked. Allow one-element lookup key lists in glob and CIDR modes.
 - Reject correlations with too few queries, disconnected mandatory queries, or a window shorter than one second.
 - Check format placeholders and widths, timestamp patterns, time zone syntax and duration literals. Accept additional epoch timestamp names and subsecond conversion rates.
 - Report missing regex captures in replacements and malformed literal options in array sort, conversion, parsing, network and geography functions, as well as empty field and mapping lists.
