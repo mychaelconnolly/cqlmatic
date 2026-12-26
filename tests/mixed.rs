@@ -56,7 +56,7 @@ fn alias_key_and_definition_errors_cannot_hide_in_nested_calls() {
         r#"join({user=*},field=a,limit=200001)"#,
         r#"match(file="a.csv",table="a",field=x)"#,
         r#"match(file="a.csv",field=[a,b],column=a)"#,
-        r#"match(file="a.csv",field=[a],mode=glob)"#,
+        r#"match(file="a.csv",field=[a,b],mode=glob)"#,
         r#"match(file="a.csv",field=a,nrows=501)"#,
         r#"!match(table="missing",field=x)"#,
         r#"readFile(table="missing")"#,
