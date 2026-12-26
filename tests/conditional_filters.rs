@@ -562,3 +562,36 @@ fn match_arm_patterns_reject_named_capture_groups() {
         Some("user match { /(x)/ => k := 1; * => true }")
     );
 }
+
+#[test]
+fn wildcard_match_guard_uses_the_subject_field() {
+    for guard in [
+        r#"wildcard(pattern="hello*world")"#,
+        r#"wildcard("hello*world", ignoreCase=true, includeEverythingOnAsterisk=true)"#,
+        r#"!wildcard(pattern="hello*world")"#,
+        r#"not wildcard(pattern="(?<name>*)")"#,
+    ] {
+        let query = format!(
+            r#"createEvents(["example"]) | user := "hello world" | user match {{ {guard} => kind := "wild"; * => * }}"#
+        );
+        let checked = check(&query);
+        assert_eq!(checked.outcome, Outcome::Ready, "{query}: {checked:?}");
+    }
+    let checked =
+        check(r#"createEvents(["example"]) | user match { wildcard("hello*world") => *; * => * }"#);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SYNTHETIC_FIELD_BEFORE_PARSE" && d.message.contains("user")),
+        "{checked:?}"
+    );
+    rejected(
+        r#"user match { wildcard(ignoreCase=true) => *; * => * }"#,
+        "CQL_ARGUMENT_REQUIRED",
+    );
+    rejected(
+        r#"user match { /(?<name>hello)/ => *; * => * }"#,
+        "CQL_MATCH_ARM_CAPTURE",
+    );
+}

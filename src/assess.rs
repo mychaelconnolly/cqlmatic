@@ -1343,6 +1343,20 @@ fn inspect_pipeline(
             }
             Step::Link { .. } => {}
         }
+        match catalog::expression_lookup_outputs(step) {
+            Some(outputs) => {
+                for output in outputs {
+                    state.write(output, false);
+                }
+            }
+            None => {
+                state.closed = false;
+                state.counts.clear();
+                for cap in &mut state.caps {
+                    cap.values_observable = false;
+                }
+            }
+        }
         // An assigned call starts the same row bound as its call form.
         if let Step::Assign {
             value: Value::Call(call),
@@ -1933,7 +1947,7 @@ fn inspect_call(
                 spec.name,
                 "select" | "drop" | "rename" | "eval" | "default" | "test"
             )
-            && !spec.scalar_computation())
+            && !spec.tracked_scalar_computation())
     {
         state.closed = false;
     }
@@ -2139,6 +2153,12 @@ fn inspect_value(
     nested: bool,
     aggregate: bool,
 ) {
+    if let Some(call) = catalog::negated_scalar_lookup(value) {
+        let mut inspected = inherited.clone();
+        inspect_call(call, &mut inspected, &mut tables.clone(), nested, false);
+        state.dependency(&inspected);
+        return;
+    }
     match value {
         Value::Query {
             pipeline,
@@ -2745,7 +2765,7 @@ fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool
                     }))
         }
         "in" | "wildcard" | "cidr" | "array:contains" | "objectArray:exists" => false,
-        _ if resolved.function.scalar_computation() => {
+        _ if resolved.function.tracked_scalar_computation() => {
             keys.is_none()
                 || catalog::output_writes(call).is_some_and(|writes| {
                     writes.dynamic_prefix.is_none()
@@ -2790,8 +2810,12 @@ fn read_only_predicate(call: &Call) -> bool {
 fn scalar_expression(value: &Value) -> bool {
     match value {
         Value::Call(call) => catalog::resolve(call).is_some_and(|resolved| {
+            let function = resolved.function;
             resolved.diagnostics.is_empty()
-                && resolved.function.scalar_computation()
+                && function.scalar_computation()
+                && !matches!(function.name, "match" | "ioc:lookup")
+                && (function.effect != catalog::Effect::Filter
+                    || function.resolved_effect(&resolved.arguments) == catalog::Effect::Filter)
                 && call.args.iter().all(|arg| scalar_expression(&arg.value))
         }),
         Value::Array(items) => items.iter().all(scalar_expression),

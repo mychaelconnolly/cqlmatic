@@ -440,6 +440,7 @@ enum ExpressionContext {
     Aggregate,
     Text,
     IntervalEndpoint,
+    InlineCondition,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -970,10 +971,15 @@ impl Parser<'_> {
             let adjacent_call = self.rest().starts_with('(') && !name.contains('%');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
-                return Ok(Step::Assign {
-                    field: name,
-                    value: self.expression(0)?,
-                });
+                let (value, word_negation) =
+                    self.expression_with_word_negation(0, ExpressionContext::Field)?;
+                if word_negation {
+                    return self.fail(
+                        "Use ! to negate a direct assignment value, as in !(a > 1).",
+                        false,
+                    );
+                }
+                return Ok(Step::Assign { field: name, value });
             }
             if self.eat("=~") {
                 self.check_field_name(start, &name)?;
@@ -1180,11 +1186,11 @@ impl Parser<'_> {
         {
             let mut call = self.call(name, start)?;
             if !crate::catalog::function(&call.name)
-                .is_some_and(|spec| matches!(spec.name, "in" | "cidr" | "hashMatch"))
+                .is_some_and(|spec| matches!(spec.name, "in" | "cidr" | "hashMatch" | "wildcard"))
             {
                 self.rewind(start);
                 return self.fail(
-                    "Use a single-field filter such as in() or cidr() as the match guard.",
+                    "Use a single-field filter such as in(), cidr() or wildcard() as the match guard.",
                     false,
                 );
             }
@@ -2032,6 +2038,11 @@ impl Parser<'_> {
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
                         Some("values") if spec.name == "in" => ExpressionContext::Compared,
+                        Some("condition")
+                            if matches!(spec.name, "array:exists" | "objectArray:exists") =>
+                        {
+                            ExpressionContext::InlineCondition
+                        }
                         Some(arg @ ("start" | "end")) if spec.argument_kind(arg) == Some("t") => {
                             ExpressionContext::IntervalEndpoint
                         }
@@ -2317,8 +2328,35 @@ impl Parser<'_> {
         self.expression_in_context(min, ExpressionContext::Field)
     }
     fn expression_in_context(&mut self, min: u8, context: ExpressionContext) -> Result<Value> {
+        self.expression_with_word_negation(min, context)
+            .map(|(value, _)| value)
+    }
+    fn expression_not(&mut self) -> bool {
+        let start = self.pos;
+        if !self.keyword("NOT") {
+            return false;
+        }
+        self.space();
+        if self
+            .rest()
+            .starts_with(|ch: char| ch.is_alphanumeric() || "_@#.(\"?".contains(ch))
+        {
+            true
+        } else {
+            // A bare not can be a field, including to the left of a binary operator.
+            self.rewind(start);
+            false
+        }
+    }
+    fn expression_with_word_negation(
+        &mut self,
+        min: u8,
+        context: ExpressionContext,
+    ) -> Result<(Value, bool)> {
         let inner_context = match context {
-            ExpressionContext::Aggregate => ExpressionContext::Value,
+            ExpressionContext::Aggregate | ExpressionContext::InlineCondition => {
+                ExpressionContext::Value
+            }
             _ => context,
         };
         self.nested(|p| {
@@ -2327,10 +2365,35 @@ impl Parser<'_> {
                 return p.fail("Expected an expression.", false);
             }
             let start = p.pos;
+            let mut word_negation = false;
             let mut left = if p.eat("!") {
                 Value::Unary {
                     op: "!".into(),
                     value: Box::new(p.expression_in_context(9, inner_context)?),
+                }
+            } else if p.expression_not() {
+                let call_start = p.pos;
+                let Some(name) = p.unquoted_identifier().ok().filter(|_| p.probe(p.pos, |p| p.eat("("))) else {
+                    return p.fail("Use ! to negate an expression, as in !(a > 1). The word not must be followed by a function call.", false);
+                };
+                let call = p.call(name, call_start)?;
+                if matches!(context, ExpressionContext::InlineCondition) {
+                    let range = start..call.end;
+                    Value::Query {
+                        label: None,
+                        pipeline: Pipeline {
+                            steps: vec![Step::Filter(Filter::Not(Box::new(Filter::Call(call))))],
+                            step_ranges: vec![range],
+                            ..Pipeline::default()
+                        },
+                        attributes: vec![],
+                    }
+                } else {
+                    word_negation = true;
+                    Value::Unary {
+                        op: "!".into(),
+                        value: Box::new(Value::Call(call)),
+                    }
                 }
             } else if p.eat("-") {
                 let separated = matches!(context, ExpressionContext::IntervalEndpoint)
@@ -2355,8 +2418,14 @@ impl Parser<'_> {
             } else if p.rest().starts_with('+') {
                 p.positive_atom(context)?
             } else if p.eat("(") {
-                let v = p.expression_in_context(0, inner_context)?;
+                let paren_context = if matches!(context, ExpressionContext::InlineCondition) {
+                    context
+                } else {
+                    inner_context
+                };
+                let (v, negated) = p.expression_with_word_negation(0, paren_context)?;
                 p.expect(")")?;
+                word_negation = negated;
                 v
             } else if p.eat("[") {
                 let mut xs = Vec::new();
@@ -2552,8 +2621,9 @@ impl Parser<'_> {
                     right: Box::new(right),
                     range: Some(start..p.input[..p.pos].trim_end().len()),
                 };
+                word_negation = false;
             }
-            Ok(left)
+            Ok((left, word_negation))
         })
     }
 }

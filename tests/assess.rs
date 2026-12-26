@@ -5228,3 +5228,106 @@ fn coverage_for_truncated_record_kinds_is_source_wide_information() {
     );
     finding(&result, "RESULT_KEY_COVERAGE", Severity::Info);
 }
+
+#[test]
+fn scalar_lookup_columns_are_optional_in_results() {
+    let query = r#"groupBy([user], function=count(), limit=10) | eval(pred=match(file="example.csv", field=user, include=[detail]))"#;
+    for row in [
+        json!({"user":"alice","_count":2,"pred":true,"detail":"example"}),
+        json!({"user":"alice","_count":2,"pred":false}),
+    ] {
+        let has_detail = row.get("detail").is_some();
+        let result = assess(query, json!({"result":[row]}));
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|d| d.code == "RESULT_UNEXPECTED_COLUMNS"),
+            "{:?}",
+            result.findings
+        );
+        assert_eq!(result.columns.contains_key("detail"), has_detail);
+    }
+    let result = assess(
+        query,
+        json!({"result":[{"user":"alice","_count":2,"pred":true,"unrelated":"example"}]}),
+    );
+    finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
+}
+
+#[test]
+fn directly_negated_scalar_lookup_results_keep_the_columns_closed() {
+    let row = json!({"user":"alice","_count":2,"detail":"unexpected"});
+    for filter in [
+        r#"!match(file="example.csv",field=user)"#,
+        r#"test(not match(file="example.csv",field=user))"#,
+        r#"test(!match(file="example.csv",field=user,include=[detail]))"#,
+    ] {
+        let result = assess(
+            &format!("groupBy(user,limit=10) | {filter}"),
+            json!({"result":[row.clone()]}),
+        );
+        finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
+    }
+}
+
+#[test]
+fn open_scalar_lookup_results_keep_columns_and_count_values_unverified() {
+    let query = r#"count(as=n) | eval(p=match(file="example.csv",field=user))"#;
+    let result = assess(
+        query,
+        json!({"result":[{"n":0,"p":true,"detail":"possible"}]}),
+    );
+    assert!(
+        !result.findings.iter().any(|d| matches!(
+            d.code.as_str(),
+            "RESULT_UNEXPECTED_COLUMNS" | "RESULT_ZERO_COUNT"
+        )),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn boolean_operands_in_assignments_preserve_row_bounds() {
+    let prefix = "groupBy([user],function=count(),limit=10)";
+    let saved = json!({"result":[{"user":"alice","_count":1,"x":1}]});
+    for (tail, hide) in [
+        (
+            r#"x := if(text:contains(user,substring="a"),then=1,else=0)"#,
+            false,
+        ),
+        (
+            r#"x := if(match(file="example.csv",field=user),then=1,else=0)"#,
+            true,
+        ),
+        (
+            r#"x := if(ioc:lookup(field=user,type=domain,strict=true),then=1,else=0)"#,
+            true,
+        ),
+    ] {
+        let result = assess(&format!("{prefix} | {tail}"), saved.clone());
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .any(|d| d.code == "RESULT_UPSTREAM_CAP_UNVERIFIED"
+                    && d.message.contains("may hide")),
+            hide,
+            "{tail}: {:?}",
+            result.findings
+        );
+    }
+    let result = assess(
+        r#"groupBy(user,limit=10) | text:contains(user,substring="a")"#,
+        json!({"result":[{"user":"alice","_count":1}]}),
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|d| d.code == "RESULT_UPSTREAM_CAP_UNVERIFIED" && d.message.contains("may hide")),
+        "{:?}",
+        result.findings
+    );
+}
