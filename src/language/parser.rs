@@ -1833,9 +1833,7 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
             && let (Some(high), Some(low)) = (high.to_digit(16), low.to_digit(16))
             && (path_prefix()
                 || (chars.get(i + 4) == Some(&'\\')
-                    && chars
-                        .get(i + 5)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '\\'))))
+                    && matches!(chars.get(i + 5), Some('*' | '\\'))))
         {
             return Some(format!(
                 "The escape writes U+{:04X} in this Windows path. Write {backslash} for a backslash.",
