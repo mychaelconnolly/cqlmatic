@@ -2542,6 +2542,9 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         .iter()
         .filter(|run| matches!(run.status.as_str(), "cancel-requested" | "cleanup-pending"))
         .count();
+    // A failed run stops a refresh only if its checkpoint still holds a search or is lost.
+    let discovery_blocks = discovery_work.iter().any(|run| run.status != "failed")
+        || status.retained_run_blocker.is_some();
     let blocker = if status.capability_blocked {
         "capability-termination-unresolved"
     } else {
@@ -2568,12 +2571,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
             {
                 "recorded-discovery-recovery-required"
             }
-            // A failed run stops a refresh only if its checkpoint still holds a search.
-            None if discovery_work.iter().any(|run| run.status != "failed")
-                || status.retained_run_blocker.is_some() =>
-            {
-                "recorded-discovery-unfinished"
-            }
+            None if discovery_blocks => "recorded-discovery-unfinished",
             None if status
                 .completion_detail
                 .as_ref()
@@ -2614,7 +2612,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         notices.push(json!({"code":"DISCOVERY_RECOVERY_RECORDED","severity":"warning",
             "message":"Discovery has recorded unresolved termination or cleanup. Reconcile the saved attempt before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
     } else if !discovery_work.is_empty() {
-        let message = if blocker == "recorded-discovery-unfinished" {
+        let message = if discovery_blocks {
             "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
         } else {
             "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, record a quiet source with confirm-quiet-source, or send confirm-target without a source that does not exist; then this notice ends."
