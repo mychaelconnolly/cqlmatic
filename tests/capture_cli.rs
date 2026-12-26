@@ -1,5 +1,10 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+use cli_support::copy_runner;
+#[cfg(unix)]
+use cli_support::wait_until_runnable;
+#[path = "support/relay_clock.rs"]
+mod relay_clock;
 
 use cqlmatic::{
     contracts::{EnvironmentId, Scope},
@@ -394,7 +399,7 @@ fn persistent_hooks_do_not_depend_on_an_evictable_npx_launcher() {
         .0
         .join("_npx/1234/node_modules/cqlmatic/native/linux-x64/cqlmatic");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), &executable).unwrap();
+    copy_runner(&executable);
     let mut command = Command::new(&executable);
     isolated(&mut command, &home.0).args([
         "env",
@@ -1374,24 +1379,6 @@ fn powershell() -> Command {
     let mut shell = Command::new(root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
     shell
-}
-
-/// Copies the built executable to `executable` and returns once it can be run.
-fn copy_runner(executable: &Path) {
-    fs::copy(env!("CARGO_BIN_EXE_cqlmatic"), executable).unwrap();
-    wait_until_runnable(executable);
-}
-
-/// Another test's child process, started while `executable` was written, can hold it open for
-/// writing for a moment, and Linux will not run a file in that state.
-fn wait_until_runnable(executable: &Path) {
-    if cfg!(target_os = "macos") {
-        return;
-    }
-    while let Err(error) = Command::new(executable).arg("--version").output() {
-        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
 }
 
 /// The built executable under a name and folder that need quoting.
@@ -2798,6 +2785,21 @@ fn capture_answers_the_outstanding_probe_of_a_run() {
 }
 
 #[test]
+fn capture_keeps_a_probe_result_that_comes_after_the_time_limit() {
+    let home = Temp::new();
+    let first = home.probing();
+    let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
+    let checkpoint = state["discovery_runs"][0]["state_path"].as_str().unwrap();
+    relay_clock::let_time_pass(Path::new(checkpoint), 3600);
+    let counted = json!(body(json!([{"events": 10}])));
+    home.capture(probe_search(&first["probe"], counted));
+    assert_eq!(home.tally(), json!({"probe-answered": 1}));
+    let paused = home.next_probe();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["diagnostics"][0]["code"], "MCP_DEADLINE", "{paused}");
+}
+
+#[test]
 fn capture_answers_a_probe_only_with_its_own_completed_search() {
     let home = Temp::new();
     let first = home.probing();
@@ -3091,7 +3093,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
             assert_eq!(
                 denial(dir.ask(client, gateway, "third-party", "#type=synthetic | limit 20")),
                 format!(
-                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
+                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD at line 1, column 19: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
                 )
             );
             assert_eq!(
@@ -3330,7 +3332,10 @@ fn guard_uses_the_map_only_for_its_own_view_and_writes_nothing() {
     let before = snapshot(&dir.0);
     let unmapped = "#type=unmapped_type | count()";
     let reason = denial(dir.ask("claude-code", false, "third-party", unmapped));
-    assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
+    assert!(
+        reason.contains("\n- CQL_UNMAPPED_SOURCE at line 1, column 1: "),
+        "{reason}"
+    );
     // The map belongs to the view third-party; a search of another view, or of search-all when
     // the call names no repository, is checked without it.
     assert_eq!(dir.ask("codex", false, "other-view", unmapped), None);
@@ -3425,7 +3430,10 @@ fn guard_never_denies_an_outstanding_discovery_probe() {
         assert_eq!(home.guard(client, payload.to_string().as_bytes()), None);
         // The same query outside the probe's exact arguments is an ordinary search.
         let reason = denial(home.guard(client, pre_probe(client, &moved).to_string().as_bytes()));
-        assert!(reason.contains("\n- CQL_UNMAPPED_SOURCE: "), "{reason}");
+        assert!(
+            reason.contains("\n- CQL_UNMAPPED_SOURCE at line 1, column 1: "),
+            "{reason}"
+        );
     }
 }
 
@@ -3541,6 +3549,28 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
                 "{NOTE_HEADING}\n{ACCEPTED_SORT_HEAD}\n- CQL_UNUSED_ACCEPT at line 3, column 1: No blocking CQL_DEFAULT_ROW_LIMIT warning applies to this query, so there is nothing to accept. This accept comment is redundant and can be removed."
             )
         );
+    }
+}
+
+#[test]
+fn a_crowded_guard_note_keeps_the_entire_accepted_code_line() {
+    let dir = Temp::new();
+    let extractions: String = (0..70)
+        .map(|n| format!(" | regex(\"(?<user{n}>\\w+)@\", field=email)"))
+        .collect();
+    let query = format!(
+        r"#type=synthetic ImageFileName=/C:\Windows\system32/{extractions} | sort(score) | head(3) | timeChart(series=src, span=1h, function=count())
+// cqlmatic accept CQL_SORT_HEAD: the default is suitable here
+// cqlmatic accept CQL_REGEX_PATH_ESCAPE: the default is suitable here
+// cqlmatic accept CQL_TIME_BUCKET_SERIES_LIMIT: the default is suitable here"
+    );
+    let accepted = "- Accepted blocking warnings in this query: CQL_REGEX_PATH_ESCAPE, CQL_SORT_HEAD, CQL_TIME_BUCKET_SERIES_LIMIT. Verify each override is intentional.";
+    for client in ["claude-code", "codex"] {
+        let context = note(dir.ask(client, false, "third-party", &query));
+        assert_eq!(context.lines().nth(1), Some(accepted), "{context}");
+        assert!(context.contains("more. Run cqlmatic check"), "{context}");
+        assert!(context.encode_utf16().count() <= 8_000, "{context}");
+        assert!(context.lines().count() <= 200, "{context}");
     }
 }
 
@@ -4097,7 +4127,7 @@ fn check_guard(home: &Path, client: &str, state: &Path, json: bool) -> (Option<i
     if json {
         command.arg("--json");
     }
-    let output = command.output().unwrap();
+    let output = cli_support::guard_check(&mut command);
     assert!(
         output.stderr.is_empty(),
         "stderr: {}",
@@ -5186,7 +5216,7 @@ fn windows_codex_install_upgrades_removes_and_checks_legacy_cmd_entries() {
             .args(["env", "capture", "--client", "codex", "--server", SERVER])
             .args(["--check", "--json", "--state"])
             .arg(&state);
-        let out = check_after_percent_upgrade.output().unwrap();
+        let out = cli_support::guard_check(&mut check_after_percent_upgrade);
         assert_eq!(out.status.code(), Some(0), "{old_exe}: {out:?}");
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(answer["healthy"], true, "{old_exe}");
