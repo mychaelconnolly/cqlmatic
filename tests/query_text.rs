@@ -1,0 +1,80 @@
+use cqlmatic::{app, contracts::*};
+
+fn check(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
+#[test]
+fn refuses_invisible_characters_in_bare_query_text() {
+    let non_ascii_spaces = "\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+    let zero_width_and_direction_marks = "\u{ad}\u{61c}\u{180e}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+    let controls = "\u{1}\u{8}\u{b}\u{1f}\u{7f}\u{85}\u{9b}";
+    for c in non_ascii_spaces
+        .chars()
+        .chain(zero_width_and_direction_marks.chars())
+        .chain(controls.chars())
+    {
+        let query = format!("kind=é\n| a=x{c} | count()");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{c:?}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], c.to_string());
+        assert_eq!((span.line, span.column), (2, 6));
+        assert!(diagnostic.message.contains(&format!("U+{:04X}", c as u32)));
+        assert!(diagnostic.message.contains("space or remove it"));
+    }
+    for query in ["groupBy([user],\u{a0}limit=max)", "\u{200b}count()"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query:?}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert!(diagnostic.message.contains("space or remove it"));
+    }
+}
+
+#[test]
+fn preserves_query_trivia_and_quoted_text() {
+    for c in [' ', '\t', '\n', '\r', '\x0c'] {
+        let query = format!("a=1 |{c}count()");
+        assert_eq!(check(&query).outcome, Outcome::Ready, "{query:?}");
+    }
+    for query in [
+        "p=\"John\u{a0}Smith\" /* \u{200b} */ | count()",
+        "p=\"José\" // a\u{a0}b\n| count()",
+        "p=\"\u{fe0f}\"",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query:?}");
+    }
+}
+
+#[test]
+fn english_no_break_space_separates_words() {
+    let generate = |text: &str| {
+        app::generate(
+            GenerateRequest {
+                schema_version: 1,
+                id: None,
+                input: GenerateInput::English {
+                    text: text.into(),
+                    source: Scope::default(),
+                },
+                context: Context::default(),
+            },
+            None,
+        )
+    };
+    let plain = generate(r#"count events where FileName equals "cmd.exe""#);
+    let pasted =
+        generate("count\u{a0}events\u{a0}where\u{a0}FileName\u{a0}equals\u{a0}\"cmd.exe\"");
+    assert_eq!(pasted.outcome, Outcome::Ready, "{pasted:?}");
+    assert_eq!(pasted.query, plain.query);
+    assert!(!pasted.query.unwrap().contains('\u{a0}'));
+}
