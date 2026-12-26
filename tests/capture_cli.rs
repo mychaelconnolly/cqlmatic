@@ -3535,6 +3535,28 @@ fn guard_denies_until_each_blocking_warning_is_fixed_or_accepted() {
     }
 }
 
+#[test]
+fn a_crowded_guard_note_keeps_the_entire_accepted_code_line() {
+    let dir = Temp::new();
+    let extractions: String = (0..70)
+        .map(|n| format!(" | regex(\"(?<user{n}>\\w+)@\", field=email)"))
+        .collect();
+    let query = format!(
+        r"#type=synthetic ImageFileName=/C:\Windows\system32/{extractions} | sort(score) | head(3) | timeChart(series=src, span=1h, function=count())
+// cqlmatic accept CQL_SORT_HEAD: the default is suitable here
+// cqlmatic accept CQL_REGEX_PATH_ESCAPE: the default is suitable here
+// cqlmatic accept CQL_TIME_BUCKET_SERIES_LIMIT: the default is suitable here"
+    );
+    let accepted = "- Accepted blocking warnings in this query: CQL_REGEX_PATH_ESCAPE, CQL_SORT_HEAD, CQL_TIME_BUCKET_SERIES_LIMIT. Verify each override is intentional.";
+    for client in ["claude-code", "codex"] {
+        let context = note(dir.ask(client, false, "third-party", &query));
+        assert_eq!(context.lines().nth(1), Some(accepted), "{context}");
+        assert!(context.contains("more. Run cqlmatic check"), "{context}");
+        assert!(context.encode_utf16().count() <= 8_000, "{context}");
+        assert!(context.lines().count() <= 200, "{context}");
+    }
+}
+
 fn settings_file(home: &Path, client: &str) -> PathBuf {
     match client {
         "claude-code" => home.join(".claude/settings.json"),
