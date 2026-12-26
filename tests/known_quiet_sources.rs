@@ -1543,10 +1543,22 @@ fn an_import_gives_the_same_next_step_as_status() {
     let reply = dir.call(import_quiet(&other));
     let expected = json!({id("other"): confirm_or_measure});
     assert_eq!(reply["action"]["next_actions"], expected, "{reply}");
-    import_record(&dir, "other", (8, 9), true);
-    let reply = dir.call(import_quiet(&other));
-    let expected = json!({id("other"): measure});
-    assert_eq!(reply["action"]["next_actions"], expected, "{reply}");
+    let measure = |window| {
+        import_record(&dir, "other", window, true);
+        let steps = dir.call(import_quiet(&other))["action"]["next_actions"].clone();
+        assert_eq!(steps.as_object().unwrap().len(), 1, "{steps}");
+        let step = steps[id("other")].as_str().unwrap().to_owned();
+        let seen = format!("has events again: a pack over {} ", span(window));
+        assert!(step.contains(&seen), "{step}");
+        step
+    };
+    let step = measure((8, 9));
+    let window = format!("start {} and end {}", day(8), day(9));
+    assert!(step.contains(&window), "{step}");
+    // One run covers at most seven days, so a longer window is not the one to measure.
+    let step = measure((8, 20));
+    assert!(step.contains("at most seven days"), "{step}");
+    assert!(!step.contains(&format!("start {}", day(8))), "{step}");
 }
 
 #[test]
