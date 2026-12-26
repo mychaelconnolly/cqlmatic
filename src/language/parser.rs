@@ -221,7 +221,7 @@ pub fn bare_comparisons<'a>(
     pipeline: &'a Pipeline,
     input: &str,
 ) -> Vec<(&'a Filter, BareComparison)> {
-    let Ok((_, _, comparisons)) = parse_all(input) else {
+    let Ok((_, _, comparisons, _)) = parse_all(input) else {
         return Vec::new();
     };
     let mut nodes = Vec::new();
@@ -302,13 +302,18 @@ pub fn parse(input: &str) -> Result<Pipeline> {
 /// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
 /// trivia, in order. Text inside a string or regex literal is never one of them.
 pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
-    parse_all(input).map(|(pipeline, comments, _)| (pipeline, comments))
+    parse_all(input).map(|(pipeline, comments, _, _)| (pipeline, comments))
+}
+
+pub(crate) fn parse_with_parameters(input: &str) -> Result<(Pipeline, bool)> {
+    parse_all(input).map(|(pipeline, _, _, parameters)| (pipeline, parameters))
 }
 
 type Parsed = (
     Pipeline,
     Vec<std::ops::Range<usize>>,
     Vec<Option<BareComparison>>,
+    bool,
 );
 
 fn parse_all(input: &str) -> Result<Parsed> {
@@ -377,6 +382,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         line_comments: Vec::new(),
         comparisons: Vec::new(),
         strings: Vec::new(),
+        first_parameter: None,
     };
     let result = p.pipeline(PipelineKind::TopLevel)?;
     if pipeline_depth(&result) > MAX_DEPTH {
@@ -390,6 +396,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         result,
         p.line_comments,
         p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
+        p.first_parameter.is_some(),
     ))
 }
 
@@ -408,6 +415,7 @@ struct Parser<'a> {
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
+    first_parameter: Option<usize>,
 }
 
 struct QuotedString {
@@ -508,18 +516,21 @@ impl Parser<'_> {
         self.line_comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
+        self.first_parameter = self.first_parameter.filter(|start| *start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.line_comments.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
+        let saved_parameter = self.first_parameter;
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.line_comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
+        self.first_parameter = saved_parameter;
         out
     }
     fn space(&mut self) {
@@ -1734,6 +1745,7 @@ impl Parser<'_> {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
             if c == '?' {
+                self.first_parameter.get_or_insert(self.pos);
                 self.pos += 1;
                 if self.rest().starts_with('{') {
                     self.pos += 1;
@@ -2245,6 +2257,7 @@ impl Parser<'_> {
                 p.pos += pattern.len();
                 Value::String(pattern)
             } else if p.eat("?") {
+                p.first_parameter.get_or_insert(p.pos - 1);
                 if p.eat("{") {
                     p.parameter_default_start()?;
                     let bare = p

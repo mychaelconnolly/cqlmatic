@@ -1109,7 +1109,7 @@ fn prerequisite_advice_offers_automated_checks_only_for_covered_call_forms() {
         ("array:union(items,as=out)", true),
         ("array:union(items)", false),
         (
-            "remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=[out])|readFile(t)",
+            r#"remoteTable(connection=external,name=t,query={array:union(items,as=out)},include=["out[0]"])|readFile(t)"#,
             false,
         ),
         ("beta:repeating()", false),
