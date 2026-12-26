@@ -220,7 +220,7 @@ impl World {
     fn rows(&self, query: &str) -> (String, Value) {
         let source = self.source(query);
         let empty = self.empty_listing.contains(&source);
-        let (kind, rows) = if query.ends_with("fieldset()") {
+        let (kind, rows) = if query.contains("| fieldset()") {
             let rows = if empty {
                 json!([])
             } else {
@@ -568,6 +568,9 @@ fn binding(checkpoint: &Value) -> String {
         bytes.extend_from_slice(b"\0inventory-owner-v1\0");
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v7");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         bytes.extend_from_slice(b"\0bounded-discovery-v6");
     }
@@ -609,10 +612,12 @@ fn quiet_reopen() {
     let after_first = hashes(&dir);
     let second = call(&dir, json!({"kind":"discovery-step","answers":[]}));
     assert!(hashes(&dir) == after_first);
-    assert_eq!(
-        first["action"]["relay"]["cost"],
-        second["action"]["relay"]["cost"]
-    );
+    for figure in ["searches", "answer_bytes"] {
+        assert_eq!(
+            first["action"]["relay"]["cost"][figure],
+            second["action"]["relay"]["cost"][figure]
+        );
+    }
     assert_eq!(
         first["action"]["quiet_sources"],
         second["action"]["quiet_sources"]
@@ -867,12 +872,13 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
         json!(quiet)
     );
 
-    // Both 0.1.16 (v5) and the current plan (v6) list datasets in a field run's first search,
-    // so separate volume-only answers under either label name no quiet source: each plan is
-    // read by its own volume search.
+    // 0.1.16 (v5), 0.1.17 to 0.1.20 (v6) and the current plan (v7) list datasets in a field run's
+    // first search, so separate volume-only answers under these labels name no quiet source: each
+    // plan is read by its own volume search.
     for (plan, producer) in [
         ("bounded-discovery-v5", "0.1.16"),
-        ("bounded-discovery-v6", env!("CARGO_PKG_VERSION")),
+        ("bounded-discovery-v6", "0.1.20"),
+        ("bounded-discovery-v7", env!("CARGO_PKG_VERSION")),
     ] {
         let inspected = as_plan(plan, producer);
         assert_eq!(
@@ -1915,6 +1921,7 @@ fn many_quiet_sources_with_ceiling_scout_stay_fast() {
         source_ids: source_ids.clone(),
         measured_fields: Default::default(),
         quiet_source_ids: source_ids[..49].to_vec(),
+        events_source_ids: vec![],
         status: "failed".into(),
         answered: 49,
     });

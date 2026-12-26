@@ -1,6 +1,15 @@
 //! Offline verification of completed API-owned discovery evidence.
 use super::*;
 
+/// What to do with a native run that ended because every selected source had zero events.
+const NOT_ALL_QUIET: &str = "This is not a finished native run in which every selected source had zero events, so it proves no quiet source. Use the checkpoint of such a run.";
+const NOT_A_CHECKPOINT: &str = "This file is not a discovery checkpoint. Use the file that env discover --execute --state FILE saved. A run without --state cannot be imported this way.";
+const HAS_A_PACK: &str = "This run measured events and has a pack. Use import-pack with mode update, pack_file and native_proof_file. That also records its quiet sources.";
+const TOO_OLD: &str = "This run was made by release 0.1.15 or older, and the inventory cannot import it. Run the same sources again with this release, then use import-quiet-run with the new checkpoint.";
+/// Every reason to refuse a checkpoint for `import-quiet-run`. None holds data of the user.
+pub const QUIET_RUN_REFUSALS: [&str; 4] = [NOT_ALL_QUIET, NOT_A_CHECKPOINT, HAS_A_PACK, TOO_OLD];
+pub(super) const ALL_QUIET_IMPORT: &str = "Every selected source had zero events in the window, so there is no pack to import. The zeros are evidence. Use import-quiet-run with this checkpoint as proof_file to record them in the inventory.";
+
 /// A self-contained receipt for a single native execution. Its captures are observations,
 /// while the output pack may also contain evidence inherited from the starting pack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +240,80 @@ pub fn verify_native_snapshot(
     ))
 }
 
+/// Read the identity of a retained proof whose exact bytes have already been verified.
+#[doc(hidden)]
+pub fn retained_native_snapshot_identity(
+    bytes: &[u8],
+) -> Option<(crate::contracts::EnvironmentId, &str)> {
+    #[derive(Deserialize)]
+    struct Request {
+        environment: crate::contracts::EnvironmentId,
+    }
+
+    #[derive(Deserialize)]
+    struct Activation<'a> {
+        run_id: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct SessionHeader {
+        transport: Transport,
+    }
+
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        schema_version: u32,
+        producer_version: &'a str,
+        discovery_algorithm: &'a str,
+        request: Request,
+        run_id: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        schema_version: u32,
+        format: Option<&'a str>,
+        producer_version: Option<&'a str>,
+        discovery_algorithm: Option<&'a str>,
+        request: Option<Request>,
+        status: Option<&'a str>,
+        session: Option<SessionHeader>,
+        active_pack_updated: Option<bool>,
+        #[serde(borrow)]
+        activation: Option<Activation<'a>>,
+        #[serde(borrow)]
+        native_proof: Option<Receipt<'a>>,
+    }
+
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return None;
+    }
+    let header: Header<'_> = serde_json::from_slice(bytes).ok()?;
+    if header.format == Some("cqlmatic-mcp-state") {
+        let producer = header.producer_version?;
+        let algorithm = header.discovery_algorithm?;
+        let reader = env!("CARGO_PKG_VERSION");
+        (header.schema_version == 3
+            && header.status == Some("activated")
+            && header.session?.transport == Transport::Native
+            && native_checkpoint_algorithm(algorithm)
+            && (producer == reader || compatible_resumable_producer(producer))
+            && checkpoint_plan_accepts_producer(algorithm, producer, reader))
+        .then_some((header.request?.environment, header.activation?.run_id))
+    } else {
+        let receipt = header.native_proof?;
+        (header.schema_version == 1
+            && header.active_pack_updated == Some(true)
+            && native_receipt_header_supported(
+                receipt.schema_version,
+                receipt.producer_version,
+                receipt.discovery_algorithm,
+                true,
+            ))
+        .then_some((receipt.request.environment, receipt.run_id))
+    }
+}
+
 pub fn verify_native_census(bytes: &[u8]) -> Result<(DiscoverRequest, DiscoverReport), Diagnostic> {
     verify_native_census_identity(bytes).map(|(request, report, _)| (request, report))
 }
@@ -266,6 +349,61 @@ struct Verified {
     measured: Option<Pack>,
     output: Option<Pack>,
     run_id: String,
+}
+
+/// Verify a native checkpoint that ended because every selected source had zero events. It has no
+/// pack, so its answers are the whole result.
+pub fn verify_native_quiet_run(
+    bytes: &[u8],
+) -> Result<(DiscoverRequest, DiscoverReport, String), Diagnostic> {
+    let refuse = |message: &str| Err(Diagnostic::error("DISCOVERY_EVIDENCE", message));
+    let header =
+        parse_unique_json(bytes, "Invalid native discovery proof.").map_err(|_| tampered())?;
+    if header.get("format").and_then(Value::as_str) != Some("cqlmatic-mcp-state") {
+        return refuse(NOT_A_CHECKPOINT);
+    }
+    drop(header);
+    let mut state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), false)?;
+    if state.activation.is_some() {
+        return refuse(HAS_A_PACK);
+    }
+    let quiet_failure = |d: &Diagnostic| {
+        d.code == "DISCOVERY_EVIDENCE" && d.message == discovery::ALL_QUIET_SOURCES
+    };
+    if state.status != "failed"
+        || !state.failure.as_ref().is_some_and(quiet_failure)
+        || state
+            .session
+            .as_ref()
+            .is_none_or(|session| session.transport != Transport::Native)
+    {
+        return refuse(NOT_ALL_QUIET);
+    }
+    if !native_checkpoint_algorithm(&state.discovery_algorithm) {
+        return refuse(TOO_OLD);
+    }
+    let (_, replay) = session::replay_native_offline(&state);
+    if !replay.diagnostics.last().is_some_and(quiet_failure) {
+        return Err(tampered());
+    }
+    // A run that ends in a failure leaves its last active period open.
+    let finished = replay
+        .captures
+        .last()
+        .ok_or_else(tampered)?
+        .retrieved_at
+        .clone();
+    state
+        .session
+        .as_mut()
+        .ok_or_else(tampered)?
+        .pause_clock(&finished)?;
+    session::validate_native_completion(&state, &replay).map_err(|_| tampered())?;
+    for capture in &replay.captures {
+        complete_capture(capture)?;
+    }
+    let run_id = run_id(&state);
+    Ok((state.request, replay, run_id))
 }
 
 /// Return the identity only after validating the complete immutable proof.
@@ -329,20 +467,30 @@ fn complete_capture(capture: &discovery::Capture) -> Result<(), Diagnostic> {
     discovery::check_measurement(&capture.probe, &receipt.events).map_err(|_| tampered())
 }
 
+fn native_receipt_header_supported(
+    schema_version: u32,
+    producer: &str,
+    algorithm: &str,
+    retained: bool,
+) -> bool {
+    schema_version == 1
+        && (algorithm == DISCOVERY_ALGORITHM && producer == env!("CARGO_PKG_VERSION")
+            || retained
+                && algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
+                && SHORT_LISTING_PRODUCERS.contains(&producer))
+}
+
 fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     let report: DiscoverReport = serde_json::from_value(header).map_err(|_| tampered())?;
     let proof = report.native_proof.as_ref().ok_or_else(tampered)?;
     let request = &proof.request;
     discovery::validate_request(request).map_err(|_| tampered())?;
-    if proof.schema_version != 1
-        || (proof.producer_version != env!("CARGO_PKG_VERSION")
-            && !(retained
-                && matches!(
-                    proof.producer_version.as_str(),
-                    "0.1.17" | "0.1.18" | "0.1.19"
-                )))
-        || proof.discovery_algorithm != DISCOVERY_ALGORITHM
-        || proof.request_sha256 != digest(request)
+    if !native_receipt_header_supported(
+        proof.schema_version,
+        &proof.producer_version,
+        &proof.discovery_algorithm,
+        retained,
+    ) || proof.request_sha256 != digest(request)
         || report.schema_version != 1
         || report.environment != request.environment
         || !matches!(
@@ -442,7 +590,8 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
         previous_time = received;
         previous_elapsed = attempt.elapsed_nanoseconds;
     }
-    let (measured, replay) = session::replay_captures(request, &captures, true);
+    let (measured, replay) =
+        session::replay_captures(request, &captures, true, &proof.discovery_algorithm);
     if replay.status != "complete"
         || frozen_json(&replay.captures)? != frozen_json(&report.captures)?
         || (measured.is_none() && !request.scout_only)
@@ -464,13 +613,25 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     })
 }
 
+/// Whether the inventory can import native evidence of this discovery plan.
+pub(super) fn native_checkpoint_algorithm(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
+    )
+}
+
 fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
-    let state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), true)?;
+    let state =
+        inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), true).map_err(|error| {
+            if verify_native_quiet_run(bytes).is_ok() {
+                Diagnostic::error("DISCOVERY_EVIDENCE", ALL_QUIET_IMPORT)
+            } else {
+                error
+            }
+        })?;
     if state.status != "activated"
-        || !matches!(
-            state.discovery_algorithm.as_str(),
-            DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
-        )
+        || !native_checkpoint_algorithm(&state.discovery_algorithm)
         || state
             .session
             .as_ref()
@@ -729,9 +890,10 @@ mod tests {
     fn frozen_previous_producer_checkpoint_keeps_its_own_plan_binding() {
         for (producer, algorithm) in [
             (PREVIOUS_PRODUCER, PREVIOUS_DISCOVERY_ALGORITHM),
-            ("0.1.17", DISCOVERY_ALGORITHM),
-            ("0.1.18", DISCOVERY_ALGORITHM),
-            ("0.1.19", DISCOVERY_ALGORITHM),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM),
         ] {
             let (directory, bytes, mut pack) = completed_checkpoint();
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
@@ -755,6 +917,10 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&state).unwrap();
             verify_native_proof(&bytes, &pack).unwrap();
+            assert_eq!(
+                retained_native_snapshot_identity(&bytes).unwrap().1,
+                state["activation"]["run_id"].as_str().unwrap()
+            );
             if producer != env!("CARGO_PKG_VERSION") {
                 let mut relabelled = state.clone();
                 relabelled["producer_version"] = json!(env!("CARGO_PKG_VERSION"));
@@ -762,13 +928,120 @@ mod tests {
                     verify_native_proof(&serde_json::to_vec(&relabelled).unwrap(), &pack).is_err()
                 );
             }
-            state["discovery_algorithm"] = json!(if algorithm == DISCOVERY_ALGORITHM {
-                PREVIOUS_DISCOVERY_ALGORITHM
-            } else {
-                DISCOVERY_ALGORITHM
-            });
+            state["discovery_algorithm"] =
+                json!(if algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM {
+                    PREVIOUS_DISCOVERY_ALGORITHM
+                } else {
+                    SHORT_LISTING_DISCOVERY_ALGORITHM
+                });
             assert!(verify_native_proof(&serde_json::to_vec(&state).unwrap(), &pack).is_err());
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_retained_run_of_a_later_release_or_without_a_pack_is_replayed() {
+        let (directory, bytes, _) = completed_checkpoint();
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(retained_native_snapshot_identity(&bytes).is_some());
+        for (key, value) in [("producer_version", "999.0.0"), ("status", "paused")] {
+            let mut changed = state.clone();
+            changed[key] = json!(value);
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert!(retained_native_snapshot_identity(&bytes).is_none(), "{key}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// One source with `names` plain fields.
+    struct Listed {
+        names: usize,
+        query: String,
+    }
+    impl SearchBackend for Listed {
+        fn start(
+            &mut self,
+            _: &str,
+            query: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            self.query = query.into();
+            Ok("synthetic-job".into())
+        }
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            let events = if self.query.contains("| fieldset()") {
+                (0..self.names)
+                    .map(|n| json!({"field": format!("f{n:05}")}))
+                    .collect()
+            } else if self.query.contains("count(as=total)") {
+                let mut row = json!({"total":"10"});
+                for alias in 0..self.query.matches("count(field=").count() {
+                    row[format!("c{alias}")] = json!("1");
+                }
+                vec![row]
+            } else {
+                vec![]
+            };
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":events}))
+        }
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_saved_run_replays_with_the_field_listing_of_its_own_plan() {
+        use discovery::Graph::{Current, ShortListing};
+        let plain = |pack: Pack| {
+            let fields = pack.data.fields.iter();
+            fields.filter(|field| field["is_tag"] == false).count()
+        };
+        let plans = [DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM];
+        for (plan, graph, partial_listing, names, listing, kept) in [
+            (plans[0], Current, false, 4001, "head(20000)", 4001),
+            (plans[1], ShortListing, false, 4000, "fieldset()", 4000),
+            (plans[1], ShortListing, true, 4001, "head(4001)", 4000),
+        ] {
+            let mut request = serde_json::to_value(request()).unwrap();
+            for (key, value) in [
+                ("census", json!(false)),
+                ("depth", json!("full")),
+                ("sources", json!([{"repo":"synthetic"}])),
+                ("max_population_fields_per_source", json!(20)),
+                ("partial_listing", json!(partial_listing)),
+                ("max_queries", json!(40)),
+            ] {
+                request[key] = value;
+            }
+            let request: DiscoverRequest = serde_json::from_value(request).unwrap();
+            let mut backend = Listed {
+                names,
+                query: String::new(),
+            };
+            let limit = Duration::from_secs(request.max_seconds);
+            let origin = discovery::Origin::Api;
+            let (pack, report) =
+                discovery::execute_graph(&request, &mut backend, origin, limit, true, graph);
+            let pack = pack.unwrap_or_else(|| panic!("{plan}: {:?}", report.diagnostics));
+            let is_listing = |c: &&discovery::Capture| c.probe.kind == "fieldset";
+            let sent = &report.captures.iter().find(is_listing).unwrap().probe.query;
+            assert!(sent.ends_with(&format!(" | {listing}")), "{plan}: {sent}");
+            assert_eq!(plain(pack), kept, "{plan}");
+
+            let id = |c: &discovery::Capture| discovery::probe_id(request.repository(), &c.probe);
+            let captures: BTreeMap<_, _> =
+                report.captures.iter().map(|c| (id(c), c.clone())).collect();
+            for replayed in plans {
+                let (again, replay) = session::replay_captures(&request, &captures, true, replayed);
+                assert_eq!(
+                    replay.status == "complete",
+                    replayed == plan,
+                    "{plan} {replayed}"
+                );
+                assert_eq!(again.map(plain), (replayed == plan).then_some(kept));
+            }
         }
     }
 
@@ -789,21 +1062,41 @@ mod tests {
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
         let (mut report, pack) = one_shot_receipt();
-        for producer in ["0.1.16", "0.1.17", "0.1.18", "0.1.19", "999.0.0"] {
-            if producer == env!("CARGO_PKG_VERSION") {
-                continue;
+        let current = env!("CARGO_PKG_VERSION");
+        for producer in [
+            "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", current, "999.0.0",
+        ] {
+            for plan in [
+                DISCOVERY_ALGORITHM,
+                SHORT_LISTING_DISCOVERY_ALGORITHM,
+                PREVIOUS_DISCOVERY_ALGORITHM,
+            ] {
+                let mut proof = report.native_proof.take().unwrap();
+                proof.producer_version = producer.into();
+                proof.discovery_algorithm = plan.into();
+                proof.run_id = receipt_run_id(&report, &proof).unwrap();
+                report.native_proof = Some(proof);
+                let bytes = serde_json::to_vec(&report).unwrap();
+                let is_current = producer == current && plan == DISCOVERY_ALGORITHM;
+                assert_eq!(
+                    verify_native_proof(&bytes, &pack).is_ok(),
+                    is_current,
+                    "{producer} {plan}"
+                );
+                let readable = is_current
+                    || plan == SHORT_LISTING_DISCOVERY_ALGORITHM
+                        && SHORT_LISTING_PRODUCERS.contains(&producer);
+                assert_eq!(
+                    verify_native_snapshot(&bytes).is_ok(),
+                    readable,
+                    "{producer} {plan}"
+                );
+                assert_eq!(
+                    retained_native_snapshot_identity(&bytes).is_some(),
+                    readable,
+                    "{producer} {plan}"
+                );
             }
-            let mut proof = report.native_proof.take().unwrap();
-            proof.producer_version = producer.into();
-            proof.run_id = receipt_run_id(&report, &proof).unwrap();
-            report.native_proof = Some(proof);
-            let bytes = serde_json::to_vec(&report).unwrap();
-            assert!(verify_native_proof(&bytes, &pack).is_err(), "{producer}");
-            assert_eq!(
-                verify_native_snapshot(&bytes).is_ok(),
-                matches!(producer, "0.1.17" | "0.1.18" | "0.1.19"),
-                "{producer}"
-            );
         }
     }
 

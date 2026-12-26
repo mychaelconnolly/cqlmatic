@@ -50,6 +50,50 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn inventory_discovery_resubmits_the_answer_after_a_checkpoint_write_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("relay-save");
+    workspace.confirm_full_selected();
+    let prepared = workspace.call(json!({
+        "kind":"prepare-discovery", "start":day(1), "end":day(2),
+        "max_queries":40, "max_seconds":600,
+    }));
+    let id = &prepared["action"]["relay"]["probes"][0]["probe_id"];
+    let index = &prepared["action"]["run_index"];
+    workspace.call(json!({"kind":"dispatch-discovery", "run_index":index, "probe_id":id}));
+    let state = workspace.state();
+    let saved = read_json(&state);
+    let checkpoint = Path::new(saved["discovery_runs"][0]["state_path"].as_str().unwrap());
+    let directory = checkpoint.parent().unwrap();
+    let answer = workspace.root.join("saved-answer.json");
+    write_json(&answer, &json!({"result":[{"total":10}]}));
+    let submit = json!({"kind":"discovery-step", "run_index":index,
+        "answers":[{"probe_id":id, "result_file":answer}]});
+    let before = fs::read(checkpoint).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(directory.join("probe.tmp"), []).is_ok() {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this account can write a directory without write permission");
+        return;
+    }
+    let blocked = workspace.send(submit.clone());
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(blocked.status.success(), "{blocked:?}");
+    let reply: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(reply["action"]["diagnostics"][0]["code"], "LOCAL_IO");
+    assert_eq!(fs::read(checkpoint).unwrap(), before);
+    assert_eq!(
+        read_json(&state)["discovery_runs"][0]["status"],
+        "needs-probes"
+    );
+    let retried = workspace.call(submit);
+    assert_eq!(retried["action"]["relay"]["answered"], 1);
+    assert_eq!(retried["action"]["relay"]["cost"]["searches"]["used"], 1);
+}
+
 struct Workspace {
     root: PathBuf,
     next_run: AtomicU64,
@@ -415,8 +459,9 @@ fn native_partial_full_request(
     request
 }
 
-fn partial_sentinel_fields(tail: &str) -> Vec<&str> {
-    let mut fields = vec!["user"; 4000];
+/// A listing of exactly 10,000 rows, which counts as cut off.
+fn cut_off_listing(tail: &str) -> Vec<&str> {
+    let mut fields = vec!["user"; 9_999];
     fields.push(tail);
     fields
 }
@@ -988,6 +1033,42 @@ fn batch_rejects_truncated_retained_native_measurement_proof_atomically() {
     assert_batch_rejects_invalid_native_measurement_proof(false);
 }
 
+#[test]
+fn import_refuses_changed_retained_proof_and_damaged_new_proof() {
+    let ws = Workspace::new("import-native-proof");
+    ws.confirm_full_selected();
+    let first = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+    let next = ws.run_native(
+        native_full_request(2, 3, None),
+        &["user", "source_ip"],
+        None,
+    );
+    ws.import_native(&first);
+    let saved = fs::read(ws.state()).unwrap();
+    let state: Value = serde_json::from_slice(&saved).unwrap();
+    let retained = state["native_runs"][0]["path"].as_str().unwrap();
+    let retained_bytes = fs::read(retained).unwrap();
+    let action = json!({"kind":"import-pack","mode":"update","pack_file":next.pack,
+        "native_proof_file":next.state});
+    let refuse = |code: &str| {
+        let output = ws.send(action.clone());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(fs::read(ws.state()).unwrap(), saved);
+    };
+    fs::write(retained, fs::read(&next.state).unwrap()).unwrap();
+    refuse("INVENTORY_INPUT");
+    let mut reformatted = retained_bytes.clone();
+    reformatted.push(b'\n');
+    fs::write(retained, reformatted).unwrap();
+    refuse("INVENTORY_INPUT");
+    fs::write(retained, retained_bytes).unwrap();
+
+    fs::write(&next.state, b"{").unwrap();
+    refuse("MCP_STATE_TAMPERED");
+}
+
 fn assert_batch_rejects_invalid_native_measurement_proof(missing: bool) {
     let ws = Workspace::new("batch-native-proof");
     ws.confirm_full_selected();
@@ -1086,6 +1167,60 @@ fn native_full_then_native_sources_only_census_retains_complete_listing_and_done
         quick_source["status"], "done",
         "Quick SourcesAndFields must retain source status done: {quick_source}"
     );
+}
+
+#[test]
+fn relay_keeping_a_map_measurement_can_promote_and_start_the_next_inventory_run() {
+    let ws = Workspace::new("relay-keeps-measurement");
+    ws.confirm_full_selected();
+    let old = unproven_pack_with_measured_field(3, 4, "user");
+    ws.import_plain_pack("initial.json", &old);
+
+    let earlier = ws.finish_relay_full(1, 2, &["user", "earlier_only"]);
+    let relay = &earlier["action"]["relay"];
+    let warning = relay["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FIELD_MEASUREMENT_NOT_APPLIED")
+        .unwrap();
+    let poll = ws.call(json!({
+        "kind":"discovery-step","run_index":earlier["action"]["run_index"],"answers":[]
+    }));
+    assert!(
+        poll["action"]["relay"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .contains(warning)
+    );
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert!(active.data.fields.contains(&old.data.fields[0]));
+    assert!(
+        active
+            .data
+            .fields
+            .iter()
+            .any(|f| f["path"] == "earlier_only")
+    );
+
+    let later = ws.finish_relay_full(5, 6, &["user", "earlier_only"]);
+    assert_eq!(later["action"]["relay"]["status"], "complete");
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let user = active
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(user["coverage"]["rate"], 1.0);
+    assert_eq!(saved["discovery_runs"][0]["status"], "complete");
+    assert_eq!(saved["discovery_runs"][1]["status"], "complete");
 }
 
 #[test]
@@ -1355,7 +1490,7 @@ fn partial_native_then_newer_complete_relay_or_native_then_census_stays_complete
         let ws = Workspace::new(label);
         ws.confirm_full_selected();
 
-        let partial_fields = partial_sentinel_fields("user");
+        let partial_fields = cut_off_listing("user");
         let partial_run = ws.run_native(
             native_partial_full_request(1, 2, None),
             &partial_fields,
@@ -1408,7 +1543,7 @@ fn stale_carried_documented_partial_field_cannot_downgrade_later_complete_listin
 
         // Cap at 1 measured field so "user" is measured and "z_stale_partial" stays documented
         // under the partial fieldset provenance.
-        let partial_fields = partial_sentinel_fields("z_stale_partial");
+        let partial_fields = cut_off_listing("z_stale_partial");
         let partial_run = ws.run_native(
             native_partial_full_request(1, 2, Some(1)),
             &partial_fields,
@@ -1454,6 +1589,15 @@ fn stale_carried_documented_partial_field_cannot_downgrade_later_complete_listin
 
 #[test]
 fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_measurement_proof() {
+    assert_plain_pack_needs_proof_after_relay(false);
+}
+
+#[test]
+fn legacy_relay_snapshot_supplies_its_fields_after_import() {
+    assert_plain_pack_needs_proof_after_relay(true);
+}
+
+fn assert_plain_pack_needs_proof_after_relay(legacy: bool) {
     let ws = Workspace::new("relay-full-then-plain-unproven-field");
     ws.confirm_full_selected();
 
@@ -1461,6 +1605,16 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
     let source = &after_relay["status"]["sources"][0];
     assert_eq!(source["field_coverage"]["listing"], "complete", "{source}");
     assert_eq!(source["measurements"], "done", "{source}");
+
+    if legacy {
+        let mut saved = read_json(&ws.state());
+        let fields = saved["discovery_runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("measured_fields");
+        assert!(fields.is_some());
+        write_json(&ws.state(), &saved);
+    }
 
     let after_plain = ws.import_plain_pack(
         "unproven-later.json",
@@ -1471,20 +1625,209 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
         after_plain["action"]["not_applied"][0]["reason"],
         "older-observation"
     );
-    let source = &after_plain["status"]["sources"][0];
-    let unproven_field = source["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["field"] == "z_unproven")
-        .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
-    assert_eq!(unproven_field["measured"], true, "{unproven_field}");
-    assert_eq!(
-        unproven_field["needs_measurement_proof"], true,
-        "plain pack field after relay Full must require measurement proof: {unproven_field}"
+    // A presence check after the import proves no field either.
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    ws.finish_relay_full(2, 3, &[]);
+    let after_presence = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+
+    for reply in [after_plain, after_presence] {
+        let source = &reply["status"]["sources"][0];
+        let fields = source["fields"].as_array().unwrap();
+        let user = fields.iter().find(|f| f["field"] == "user").unwrap();
+        assert!(user.get("needs_measurement_proof").is_none(), "{user}");
+        let unproven_field = fields
+            .iter()
+            .find(|f| f["field"] == "z_unproven")
+            .unwrap_or_else(|| panic!("expected z_unproven field in status: {source}"));
+        assert_eq!(unproven_field["measured"], true, "{unproven_field}");
+        assert_eq!(
+            unproven_field["needs_measurement_proof"], true,
+            "plain pack field after relay Full must require measurement proof: {unproven_field}"
+        );
+        assert_eq!(
+            source["measurements"], "pending",
+            "plain pack adding unproven measured field after relay Full must stay pending: {source}"
+        );
+    }
+}
+
+#[test]
+fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
+    let ws = Workspace::new("failed-native-presence");
+    ws.confirm_full_selected();
+    let prepared = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(1), "end": day(2),
+        "max_queries": 40, "max_seconds": 600}),
     );
-    assert_eq!(
-        source["measurements"], "pending",
-        "plain pack adding unproven measured field after relay Full must stay pending: {source}"
+    let fail = |prepared: &Value, kind: &str, count: &str| {
+        let index = &prepared["action"]["run_index"];
+        let probe = &prepared["action"]["relay"]["probes"][0];
+        assert_eq!(probe["kind"], kind, "{probe}");
+        let answer = ws.root.join("no-events.json");
+        write_json(&answer, &json!({"result": [{count: 0}]}));
+        ws.call(json!({"kind": "dispatch-discovery", "run_index": index,
+            "probe_id": probe["probe_id"]}));
+        let ended = ws.call(json!({"kind": "discovery-step", "run_index": index,
+            "answers": [{"probe_id": probe["probe_id"], "result_file": answer}]}));
+        assert_eq!(ended["action"]["relay"]["status"], "failed", "{ended}");
+    };
+    fail(&prepared, "volume-dataset", "total");
+    let unfinished = || {
+        let output = ws
+            .command()
+            .args(["status", "--json", "--brief", "--state"])
+            .arg(ws.state())
+            .output()
+            .unwrap();
+        let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+        brief["counts"]["discovery_unfinished"].clone()
+    };
+    assert_eq!(unfinished(), 1);
+
+    // Counting events is not the measurement that failed.
+    ws.import_native(&ws.run_native(native_sources_only_census_request(2, 3), &[], None));
+    assert_eq!(unfinished(), 1);
+    let imported =
+        ws.import_native(&ws.run_native(native_full_request(3, 4, None), &["user"], None));
+    let source = &imported["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert_eq!(unfinished(), 0);
+
+    // An import from before a failed run does not finish it.
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-only"}));
+    let late = ws.call(
+        json!({"kind": "prepare-discovery", "start": day(4), "end": day(5),
+        "max_queries": 40, "max_seconds": 600}),
     );
+    fail(&late, "volume", "events");
+    assert_eq!(unfinished(), 1);
+    ws.import_native(&ws.run_native(native_sources_only_census_request(5, 6), &[], None));
+    assert_eq!(unfinished(), 0);
+    ws.finish_relay_full(6, 7, &[]);
+    let after = ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    let source = &after["status"]["sources"][0];
+    assert_eq!(source["measurements"], "done", "{source}");
+    assert!(source["native_measurement"].is_object(), "{source}");
+}
+
+#[test]
+fn a_cut_off_listing_stays_pending_and_does_not_reject_other_names() {
+    for relayed in [false, true] {
+        let ws = Workspace::new("cut-off");
+        ws.confirm_full_selected();
+        let fields = cut_off_listing("Vendor.last");
+        let mut status = if relayed {
+            ws.finish_relay_full(1, 2, &fields)
+        } else {
+            let run = ws.run_native(native_full_request(1, 2, None), &fields, None);
+            ws.import_native(&run)
+        };
+        for later_census in [false, true] {
+            if later_census {
+                let census = ws.run_native(native_sources_only_census_request(2, 3), &[], None);
+                status = ws.import_native(&census);
+                let native = &status["status"]["sources"][0]["native_measurement"];
+                assert_eq!(native["listing_complete"], false, "{native}");
+            }
+            let source = &status["status"]["sources"][0];
+            assert_eq!(source["field_coverage"]["listing"], "partial", "{source}");
+            assert_eq!(
+                source["field_coverage"]["counts"]["unmeasured"], 0,
+                "{source}"
+            );
+            assert_eq!(source["measurements"], "pending", "{source}");
+            let (code, result) =
+                ws.check_json("#repo=synthetic #type=events | typo_field=* | count()");
+            assert_eq!(code, 0, "{result}");
+            let codes: Vec<_> = result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"CQL_INCOMPLETE_MAP"), "{result}");
+            assert!(!codes.contains(&"CQL_UNMAPPED_FIELD"), "{result}");
+        }
+    }
+}
+
+#[test]
+fn a_follow_up_is_optional_once_four_thousand_fields_are_measured() {
+    // A partial listing stays pending, but its listed names need no more measurements either.
+    for partial in [false, true] {
+        let ws = Workspace::new("optional-follow-up");
+        ws.confirm_full_selected();
+        ws.call(json!({"kind": "set-discovery-mode", "mode": "quick"}));
+        let mut request = native_full_request(1, 2, None);
+        request.max_population_fields_per_source = Some(20);
+        ws.import_native(&ws.run_native(request, &["user"], None));
+        let follow_up = || {
+            let prepared = ws.call(json!({
+                "kind": "prepare-native-residual", "source_id": discovery::source_id(&target_scope()),
+                "start": day(3), "end": day(4), "max_fields": 20, "max_queries": 40, "max_seconds": 600
+            }));
+            assert!(prepared["action"]["request"].is_object(), "{prepared}");
+            let residual = &prepared["action"]["residual"];
+            let advice = residual["next_action"].as_str().unwrap();
+            let finished = advice.starts_with("This source needs no more measurements.");
+            (residual["pending"] == true, finished)
+        };
+        for measured in [3_900, 4_000] {
+            let base = unproven_pack_with_measured_field(3, 4, "f_0000");
+            let mut data = base.data.clone();
+            if partial {
+                let mut listing = data.provenance[0].clone();
+                listing["id"] = json!("prov:unproven:listing");
+                listing["coverage_status"] = json!("partial");
+                listing["sampling"] =
+                    json!({"method": "bounded-fieldset-head", "budget": "20000-retained"});
+                data.provenance.push(listing);
+                let proofs = data.sources[0]["provenance_ids"].as_array_mut().unwrap();
+                proofs.push(json!("prov:unproven:listing"));
+            }
+            let field = data.fields.remove(0);
+            for i in 0..4_050 {
+                let mut record = field.clone();
+                record["id"] = json!(format!("env:field:wide:{i}"));
+                record["path"] = json!(format!("f_{i:04}"));
+                if i >= measured {
+                    record["evidence_kind"] = json!("documented");
+                    record["coverage"] = json!({"observed": null, "rate": null});
+                }
+                data.fields.push(record);
+            }
+            let pack = Pack::new(target_env(), base.created_at, data).unwrap();
+            let status = ws.import_plain_pack(&format!("wide-{measured}.json"), &pack);
+            let coverage = &status["status"]["sources"][0]["field_coverage"];
+            assert_eq!(coverage["listing"] == "partial", partial, "{coverage}");
+            assert_eq!(coverage["counts"]["listed_only"], 4_050 - measured);
+            let enough = measured == 4_000;
+            assert_eq!(follow_up(), (partial || !enough, enough), "{partial}");
+        }
+        // Full mode counts a measurement only with the proof of its run, which this pack lacks.
+        ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+        assert_eq!(follow_up(), (true, false), "{partial}");
+    }
+}
+
+#[test]
+fn repeated_runs_do_not_fill_the_map_with_old_proofs() {
+    let workspace = Workspace::new("repeated-runs");
+    workspace.confirm_full_selected();
+    let mut proofs = Vec::new();
+    for run in 1..=5 {
+        let result = workspace.finish_relay_full(run, run + 1, &["user", "action"]);
+        let active = result["status"]["active_pack"]["path"].as_str().unwrap();
+        let records = read_json(Path::new(active))["data"]["provenance"].take();
+        let records = records.as_array().unwrap().iter();
+        proofs.push(
+            records
+                .filter(|proof| proof["source_type"] == "mcp-observation")
+                .count(),
+        );
+        workspace.assert_typo_blocked_unmapped();
+        let (code, result) = workspace.check_json("#repo=synthetic #type=events | user=*");
+        assert_eq!(code, 0, "{result}");
+    }
+    assert_eq!(proofs[1..], [proofs[1]; 4], "{proofs:?}");
 }
