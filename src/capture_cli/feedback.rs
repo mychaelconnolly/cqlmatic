@@ -830,11 +830,22 @@ fn extract_fields_from_unmapped_diagnostic(
         .iter()
         .find_map(|marker| body.split_once(marker).map(|(left, _)| left))
         .unwrap_or("");
+    // The message writes each name as a query takes it, and a quoted name can hold a comma.
+    let (mut quoted, mut escaped) = (false, false);
+    let names = head.split(|c| {
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        c == ',' && !quoted
+    });
     let mut fields = Vec::new();
-    for token in head.split(',') {
-        let field = token.trim();
-        if !field.is_empty() && !field.contains('*') && plan::checked_field(field).is_ok() {
-            fields.push(field.to_owned());
+    for name in names.map(str::trim) {
+        let field = if name.starts_with('"') {
+            serde_json::from_str(name).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
+        if !field.contains('*') && plan::checked_field(&field).is_ok() {
+            fields.push(field);
         }
     }
     fields
