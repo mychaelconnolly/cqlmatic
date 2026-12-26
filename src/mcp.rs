@@ -2369,7 +2369,7 @@ pub fn init(
     pack_path: &Path,
     receipt_path: &Path,
 ) -> Result<StepOutput, Diagnostic> {
-    discovery::validate_request(&request)?;
+    discovery::validate_new_request(&request)?;
     if request.scout_only {
         return Err(Diagnostic::error(
             "DISCOVERY_TRANSPORT",
@@ -5202,6 +5202,7 @@ mod recovery_tests {
             mode: DiscoveryMode::Full,
             quick_depth: QuickDepth::SourcesOnly,
             measured_fields: Default::default(),
+            measured_at: Default::default(),
             quiet_source_ids: vec![],
             events_source_ids: vec![],
         });

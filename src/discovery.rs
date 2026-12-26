@@ -619,6 +619,31 @@ pub fn validate_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
     validate_partial_mandatory_cap(r)?;
     Ok(())
 }
+/// The checks for a run that starts now. Saved runs of earlier releases can hold two contracts for
+/// one source and stay readable.
+pub fn validate_new_request(r: &DiscoverRequest) -> Result<(), Diagnostic> {
+    validate_request(r)?;
+    for (index, binding) in r.contracts.iter().enumerate() {
+        if let Some(first) = r.contracts[..index]
+            .iter()
+            .find(|earlier| earlier.source == binding.source)
+        {
+            let source = [
+                ("repo", &binding.source.repo),
+                ("type", &binding.source.type_),
+            ]
+            .into_iter()
+            .filter_map(|(tag, value)| Some(format!("#{tag}={:?}", value.as_ref()?)))
+            .collect::<Vec<_>>()
+            .join(" ");
+            return Err(fail(&format!(
+                "The request has two parser contracts for the source {source}: {:?} and {:?}. A source takes one contract. Remove one of them.",
+                first.contract.parser, binding.contract.parser
+            )));
+        }
+    }
+    Ok(())
+}
 fn validate_scope(s: &Scope) -> Result<(), Diagnostic> {
     if (s.repo.is_none() && s.type_.is_none())
         || s.repo.as_ref().is_some_and(|value| value.trim().is_empty())
@@ -1842,6 +1867,21 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
         "value-sample" => sample_rows(probe, rows),
         _ => Ok(()),
     }
+}
+/// Checks a new answer. Saved answers need `check_measurement` only, because earlier releases
+/// accepted a volume beside other columns.
+pub(crate) fn check_answer(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
+    check_measurement(probe, rows)?;
+    if probe.kind == "volume"
+        && rows[0]
+            .as_object()
+            .is_none_or(|row| !row.keys().eq(["events"]))
+    {
+        return Err(fail(
+            "The answer to a volume search is one row with the single column `events`. This result belongs to another search.",
+        ));
+    }
+    Ok(())
 }
 fn unanswered(
     r: &DiscoverRequest,

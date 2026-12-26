@@ -201,10 +201,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn valid_summary(value: &str) -> bool {
@@ -263,13 +260,20 @@ pub(super) fn validate_native_settlement(
     for (valid, field) in [
         (evidence.schema_version == 1, "schema_version"),
         (
-            evidence.request_sha256 == state.request_sha256,
+            evidence
+                .request_sha256
+                .eq_ignore_ascii_case(&state.request_sha256),
             "request_sha256",
         ),
         (evidence.attempt_index == attempt_index, "attempt_index"),
         (evidence.probe_id == expected_probe_id, "probe_id"),
         (evidence.repository == expected_repo, "repository"),
-        (evidence.query_sha256 == expected_query_sha, "query_sha256"),
+        (
+            evidence
+                .query_sha256
+                .eq_ignore_ascii_case(&expected_query_sha),
+            "query_sha256",
+        ),
         (evidence.start == attempt.probe.start, "start"),
         (evidence.end == attempt.probe.end, "end"),
         (
@@ -304,7 +308,7 @@ pub(super) fn validate_native_settlement(
             "provider_correlation.repository",
         ),
         (
-            corr.query_sha256 == expected_query_sha,
+            corr.query_sha256.eq_ignore_ascii_case(&expected_query_sha),
             "provider_correlation.query_sha256",
         ),
         (
@@ -360,7 +364,7 @@ pub(super) fn validate_native_settlement(
     let term = &evidence.terminal_record;
     if !is_sha256_hex(&term.provider_record_sha256) {
         return Err(settlement_error(
-            "terminal_record.provider_record_sha256 must be a 64-character lowercase SHA-256 hex digest.",
+            "terminal_record.provider_record_sha256 must be a 64-character SHA-256 hex digest.",
         ));
     }
     if !valid_summary(&term.summary) {
@@ -533,7 +537,10 @@ pub(super) fn validate_native_settlement(
                     "provider_correlation.job_id was already settled for another attempt.",
                 ));
             }
-            if other_evidence.terminal_record.provider_record_sha256 == term.provider_record_sha256
+            if other_evidence
+                .terminal_record
+                .provider_record_sha256
+                .eq_ignore_ascii_case(&term.provider_record_sha256)
             {
                 return Err(settlement_error(
                     "terminal_record.provider_record_sha256 was already used by another attempt.",

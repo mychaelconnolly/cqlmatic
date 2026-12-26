@@ -5,6 +5,7 @@ use cqlmatic::{
     contracts::{Cloud, Diagnostic, EnvironmentId, Scope},
     discovery::{self, DiscoverRequest, PARTIAL_LISTING_BUDGET, PARTIAL_LISTING_METHOD},
     environment::{Pack, PackData},
+    inventory,
     mcp::{self, Transport},
     network::SearchBackend,
 };
@@ -157,13 +158,23 @@ impl Workspace {
     }
 
     fn finish_relay_full(&self, start_day: u32, end_day: u32, fields: &[&str]) -> Value {
-        let prepared = self.call(json!({
+        self.finish_relay(start_day, end_day, fields, Value::Null)
+    }
+
+    /// `sources` holds the IDs of the selected sources, or null for all of them. Only the
+    /// repository after an `@` lists that field.
+    fn finish_relay(&self, start_day: u32, end_day: u32, fields: &[&str], sources: Value) -> Value {
+        let mut request = json!({
             "kind": "prepare-discovery",
             "start": day(start_day),
             "end": day(end_day),
             "max_queries": 40,
             "max_seconds": 600,
-        }));
+        });
+        if !sources.is_null() {
+            request["source_ids"] = sources;
+        }
+        let prepared = self.call(request);
         let index = prepared["action"]["run_index"].clone();
         let mut result = prepared;
         for _ in 0..40 {
@@ -178,7 +189,12 @@ impl Workspace {
                 "volume" => json!([{"events": 10}]),
                 "volume-dataset" => json!([{"total": 10}]),
                 "fieldset" => {
-                    Value::Array(fields.iter().map(|field| json!({"field": field})).collect())
+                    let search = probe["mcp"].to_string();
+                    let listed = |field: &&str| match field.split_once('@') {
+                        Some((name, repo)) => search.contains(repo).then(|| json!({"field": name})),
+                        None => Some(json!({"field": field})),
+                    };
+                    Value::Array(fields.iter().filter_map(listed).collect())
                 }
                 "tag-detect" => json!([{"events": 0}]),
                 "tag-batch" => {
@@ -754,6 +770,37 @@ fn residual_result_dependent_conflict_survives_reload_and_matching_positive_clea
         remaining["action"]["request"]["population_fields"][0]["fields"],
         json!(["z_request"])
     );
+}
+
+#[test]
+fn the_proof_comparison_tells_when_a_later_import_replaced_the_source_count() {
+    let full = |start, end| native_full_request(start, end, None);
+    let census = native_sources_only_census_request;
+    // The later pack arrives without its run. A count measures no field.
+    for (earlier, later, fields_kept) in [
+        (native_partial_full_request(1, 2, None), census(4, 5), true),
+        (census(1, 2), census(4, 5), true),
+        (full(1, 2), full(4, 5), false),
+    ] {
+        let ws = Workspace::new("native-audit-older-source");
+        ws.confirm_full_selected();
+        let run = ws.run_native(earlier, &["items"], None);
+        let imported = ws.import_native(&run);
+        let audit = &imported["action"]["native_adoption"];
+        assert_eq!(audit["credited_sources"], 1);
+        let credited = audit["credited_fields"].as_u64().unwrap();
+
+        let run_later = ws.run_native(later, &["items"], None);
+        let pack: Pack = serde_json::from_slice(&fs::read(&run_later.pack).unwrap()).unwrap();
+        ws.import_plain_pack("later-count.json", &pack);
+        let compared = ws.call(json!({"kind":"inspect-native-proof","proof_file":run.state}));
+        let audit = &compared["action"]["native_adoption"];
+        assert_eq!(audit["credited_sources"], 0, "{audit}");
+        let reasons: Vec<_> = audit["sources"].as_object().unwrap().values().collect();
+        assert_eq!(reasons, ["older-source"]);
+        let kept = if fields_kept { credited } else { 0 };
+        assert_eq!(audit["credited_fields"], kept, "{audit}");
+    }
 }
 
 #[test]
@@ -1708,6 +1755,283 @@ fn a_native_run_finishes_a_failed_run_and_stands_after_a_presence_check() {
     let source = &after["status"]["sources"][0];
     assert_eq!(source["measurements"], "done", "{source}");
     assert!(source["native_measurement"].is_object(), "{source}");
+}
+
+/// Whether each named field of the first source needs proof, and the state of its measurements.
+fn proof_state(reply: &Value, fields: &[&str]) -> (Vec<bool>, String) {
+    let source = reply["status"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["selectors"]["repo"] == "synthetic")
+        .unwrap();
+    let needs_proof = |name: &&str| {
+        let mut saved = source["fields"].as_array().unwrap().iter();
+        let field = saved.find(|field| field["field"] == **name);
+        let field = field.unwrap_or_else(|| panic!("no field {name}: {source}"));
+        assert_eq!(field["measured"], true, "{field}");
+        field["needs_measurement_proof"] == true
+    };
+    (
+        fields.iter().map(needs_proof).collect(),
+        source["measurements"].as_str().unwrap().into(),
+    )
+}
+
+#[test]
+fn a_newer_measurement_after_a_relay_needs_its_own_proof() {
+    for newer in ["later window", "same window"] {
+        let ws = Workspace::new("newer-measurement-after-relay");
+        ws.confirm_full_selected();
+        let own = ws.finish_relay_full(1, 2, &["user", "action"]);
+        let both = &["user", "action"];
+        assert_eq!(proof_state(&own, both), (vec![false; 2], "done".into()));
+
+        // Someone else's map holds a newer measurement of `user`.
+        let pack = if newer == "later window" {
+            unproven_pack_with_measured_field(2, 3, "user")
+        } else {
+            // The same searches, sent again after the relay.
+            let repeated = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+            serde_json::from_slice(&fs::read(&repeated.pack).unwrap()).unwrap()
+        };
+        let imported = ws.import_plain_pack("newer.json", &pack);
+        assert_eq!(
+            proof_state(&imported, both),
+            (vec![true, false], "pending".into()),
+            "{newer}"
+        );
+
+        // A search of the newer window by this inventory proves the field.
+        let own = ws.finish_relay_full(2, 3, &["user", "action"]);
+        assert_eq!(
+            proof_state(&own, both),
+            (vec![false; 2], "done".into()),
+            "{newer}"
+        );
+    }
+}
+
+#[test]
+fn a_relay_saves_the_times_of_the_answers_that_measured_its_fields() {
+    let ws = Workspace::new("saved-answer-times");
+    ws.confirm_full_selected();
+    let own = ws.finish_relay_full(1, 2, &["user", "action"]);
+    let pack = read_json(Path::new(
+        own["status"]["active_pack"]["path"].as_str().unwrap(),
+    ));
+    let data = &pack["data"];
+    let fields = data["fields"].as_array().unwrap();
+    let cited: Vec<_> = fields
+        .iter()
+        .flat_map(|field| field["provenance_ids"].as_array().unwrap())
+        .collect();
+    let answers = data["provenance"].as_array().unwrap();
+    let times: BTreeSet<_> = answers
+        .iter()
+        .filter(|answer| cited.contains(&&answer["id"]))
+        .map(|answer| answer["retrieved_at"].as_str().unwrap())
+        .collect();
+    assert!(!times.is_empty() && times.len() < answers.len(), "{pack}");
+    assert_eq!(
+        read_json(&ws.state())["discovery_runs"][0]["measured_at"],
+        json!(times)
+    );
+}
+
+#[test]
+fn a_newer_measurement_after_a_native_run_needs_its_own_proof() {
+    let ws = Workspace::new("newer-measurement-after-native");
+    ws.confirm_full_selected();
+    let older = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+    let imported = ws.import_native(&older);
+    assert_eq!(
+        proof_state(&imported, &["user"]),
+        (vec![false], "done".into())
+    );
+
+    let newer = ws.run_native(native_full_request(2, 3, None), &["user"], None);
+    let pack: Pack = serde_json::from_slice(&fs::read(&newer.pack).unwrap()).unwrap();
+    let alone = ws.import_plain_pack("newer.json", &pack);
+    assert_eq!(
+        proof_state(&alone, &["user"]),
+        (vec![true], "pending".into())
+    );
+
+    let proved = ws.import_native(&newer);
+    assert_eq!(
+        proof_state(&proved, &["user"]),
+        (vec![false], "done".into())
+    );
+}
+
+#[test]
+fn runs_saved_without_answer_times_keep_their_own_measurements_only() {
+    for native in [false, true] {
+        let ws = Workspace::new("saved-without-answer-times");
+        ws.confirm_full_selected();
+        if native {
+            let run = ws.run_native(native_full_request(1, 2, None), &["user"], None);
+            ws.import_native(&run);
+        } else {
+            ws.finish_relay_full(1, 2, &["user"]);
+        }
+        let mut saved: inventory::InventoryState =
+            serde_json::from_value(read_json(&ws.state())).unwrap();
+        for run in &mut saved.discovery_runs {
+            assert!(!std::mem::take(&mut run.measured_at).is_empty());
+        }
+        for run in &mut saved.native_runs {
+            for coverage in run.sources.values_mut() {
+                assert!(!std::mem::take(&mut coverage.measured_at).is_empty());
+            }
+            run.rebind();
+        }
+        write_json(&ws.state(), &saved);
+        let kept = ws.call(json!({"kind": "reconcile", "reviewed_at": day(4)}));
+        assert_eq!(proof_state(&kept, &["user"]), (vec![false], "done".into()));
+
+        let pack = unproven_pack_with_measured_field(2, 3, "user");
+        let imported = ws.import_plain_pack("newer.json", &pack);
+        assert_eq!(
+            proof_state(&imported, &["user"]),
+            (vec![true], "pending".into())
+        );
+    }
+}
+
+/// Releases before 0.1.17 pruned a run without saving which fields it had measured.
+#[test]
+fn a_run_that_an_old_release_pruned_keeps_the_measurements_of_its_window() {
+    let ws = Workspace::new("pruned-without-names");
+    let other = Scope {
+        repo: Some("synthetic_other".into()),
+        ..target_scope()
+    };
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    ws.call(json!({
+        "kind": "confirm-target",
+        "environment": target_env(),
+        "scope": "selected-sources",
+        "context": "Synthetic cumulative inventory check",
+        "expected_sources": [target_scope(), other],
+    }));
+    for scope in [target_scope(), other] {
+        ws.finish_relay(1, 2, &["user"], json!([discovery::source_id(&scope)]));
+    }
+    ws.call(json!({"kind":"prune","dry_run":false}));
+    let mut saved = read_json(&ws.state());
+    let run = saved["discovery_runs"][0].as_object_mut().unwrap();
+    assert!(run["pruned_at"].is_string());
+    run.remove("measured_fields").unwrap();
+    run.remove("measured_at").unwrap();
+    write_json(&ws.state(), &saved);
+    let kept = ws.call(json!({"kind": "reconcile", "reviewed_at": day(4)}));
+    assert_eq!(proof_state(&kept, &["user"]), (vec![false], "done".into()));
+
+    let pack = unproven_pack_with_measured_field(2, 3, "user");
+    let imported = ws.import_plain_pack("newer.json", &pack);
+    assert_eq!(
+        proof_state(&imported, &["user"]),
+        (vec![true], "pending".into())
+    );
+}
+
+#[test]
+fn a_quick_run_proves_the_fields_it_measured_in_a_later_window() {
+    let ws = Workspace::new("quick-then-older-full");
+    ws.confirm_full_selected();
+    ws.call(json!({
+        "kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-and-fields",
+    }));
+    ws.finish_relay_full(2, 3, &["user"]);
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    let full = ws.finish_relay_full(1, 2, &["user"]);
+    assert_eq!(proof_state(&full, &["user"]), (vec![false], "done".into()));
+}
+
+/// Releases up to 0.1.20 saved the names of a Full run only, also when they pruned the Quick run.
+#[test]
+fn a_quick_run_of_an_earlier_release_proves_the_fields_it_measured() {
+    for pruned in [false, true] {
+        let ws = Workspace::new("quick-without-names");
+        ws.confirm_full_selected();
+        ws.call(json!({
+            "kind": "set-discovery-mode", "mode": "quick", "quick_depth": "sources-and-fields",
+        }));
+        ws.finish_relay_full(2, 3, &["user"]);
+        ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+        ws.finish_relay_full(1, 2, &["user"]);
+        if pruned {
+            ws.call(json!({"kind": "prune", "dry_run": false}));
+        }
+        let mut saved = read_json(&ws.state());
+        for run in saved["discovery_runs"].as_array_mut().unwrap() {
+            let run = run.as_object_mut().unwrap();
+            run.remove("measured_at").unwrap();
+            if run["mode"] == "quick" {
+                run.remove("measured_fields").unwrap();
+                assert_eq!(run.contains_key("pruned_at"), pruned);
+            }
+        }
+        write_json(&ws.state(), &saved);
+        let proved = (vec![false], "done".to_owned());
+        let kept = ws.call(json!({"kind": "reconcile", "reviewed_at": day(4)}));
+        assert_eq!(proof_state(&kept, &["user"]), proved, "pruned: {pruned}");
+
+        ws.call(json!({"kind": "prune", "dry_run": false}));
+        let quick = &read_json(&ws.state())["discovery_runs"][0];
+        assert_eq!(quick["measured_fields"].is_object(), !pruned, "{quick}");
+        let kept = ws.call(json!({"kind": "reconcile", "reviewed_at": day(4)}));
+        assert_eq!(proof_state(&kept, &["user"]), proved, "pruned: {pruned}");
+
+        let pack = unproven_pack_with_measured_field(3, 4, "user");
+        let imported = ws.import_plain_pack("newer.json", &pack);
+        assert_eq!(
+            proof_state(&imported, &["user"]),
+            (vec![true], "pending".into())
+        );
+    }
+}
+
+#[test]
+fn measuring_one_source_leaves_the_missing_proof_of_another() {
+    let ws = Workspace::new("proof-per-source");
+    let other = Scope {
+        repo: Some("synthetic_other".into()),
+        ..target_scope()
+    };
+    ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+    ws.call(json!({
+        "kind": "confirm-target",
+        "environment": target_env(),
+        "scope": "selected-sources",
+        "context": "Synthetic cumulative inventory check",
+        "expected_sources": [target_scope(), other],
+    }));
+    let relay = |start, end, fields: &[&str], scope: &Scope| {
+        ws.finish_relay(start, end, fields, json!([discovery::source_id(scope)]))
+    };
+    let both = &["user", "z_unproven"];
+    relay(1, 2, &["user"], &target_scope());
+    let pack = unproven_pack_with_measured_field(1, 2, "z_unproven");
+    let imported = ws.import_plain_pack("unproven.json", &pack);
+    let missing = (vec![false, true], "pending".to_owned());
+    assert_eq!(proof_state(&imported, both), missing);
+
+    let measured = relay(1, 2, &["user"], &other);
+    assert_eq!(proof_state(&measured, both), missing);
+
+    // A run that finds no such field in its window proves nothing about it.
+    let earlier = ws.finish_relay_full(1, 2, &["user"]);
+    assert_eq!(proof_state(&earlier, both), missing);
+
+    // Neither does a run that measures the name for another source only.
+    let elsewhere = ws.finish_relay_full(1, 2, &["user", "z_unproven@synthetic_other"]);
+    assert_eq!(proof_state(&elsewhere, both), missing);
+
+    let own = relay(1, 2, both, &target_scope());
+    assert_eq!(proof_state(&own, both), (vec![false; 2], "done".to_owned()));
 }
 
 #[test]

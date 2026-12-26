@@ -33,6 +33,9 @@ pub struct NativeCoverage {
     pub listing: Option<bool>,
     pub fields: BTreeSet<String>,
     pub value_fields: BTreeSet<String>,
+    /// When the measurements of `fields` were retrieved. Earlier releases saved none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub measured_at: BTreeSet<String>,
 }
 
 impl NativeCoverage {
@@ -178,6 +181,7 @@ impl NativeRun {
                 }
                 let source_matched = active_key == key;
                 let mut fields = BTreeSet::new();
+                let mut measured_at = BTreeSet::new();
                 for ((_, field_name), field) in measured_fields
                     .iter()
                     .filter(|((source_id, _), _)| source_id == &measured.id)
@@ -194,6 +198,7 @@ impl NativeRun {
                         })
                     {
                         fields.insert(field_name.clone());
+                        measured_at.extend(rfc3339(proof.retrieved_at));
                     }
                 }
                 // Explicit population lists can accompany a real fieldset. Only a run
@@ -214,11 +219,7 @@ impl NativeRun {
                 if !source_matched && fields.is_empty() {
                     continue;
                 }
-                let retrieved_at = key
-                    .2
-                    .to_offset(time::UtcOffset::UTC)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok();
+                let retrieved_at = rfc3339(key.2);
                 sources.insert(
                     scope_id,
                     NativeCoverage {
@@ -233,6 +234,7 @@ impl NativeRun {
                             .filter(|f| fields.contains(*f))
                             .cloned()
                             .collect(),
+                        measured_at,
                         fields,
                     },
                 );
@@ -250,6 +252,12 @@ impl NativeRun {
         run.binding_sha256 = run.binding();
         Ok(run)
     }
+}
+
+fn rfc3339(time: time::OffsetDateTime) -> Option<String> {
+    time.to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 fn report_skipped_all(report: &DiscoverReport) -> bool {
