@@ -1,0 +1,5 @@
+- Accept filtering calls as booleans in conditions and other expressions where they were previously reported as unsupported.
+- Accept `not FUNCTION(...)` in expression arguments and explain how to use `!` where the word `not` is invalid.
+- Accept `wildcard()` as a `match` arm guard, using the match field when the guard omits `field`.
+- Keep directly negated scalar lookups read-only. Check lookup keys against the input and account for possible lookup outputs when checking other reads in the step.
+- Preserve row-bound assessment for boolean computations in assignments and identify spaces before a negated call's opening parenthesis.
