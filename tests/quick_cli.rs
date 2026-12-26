@@ -201,22 +201,33 @@ fn quick_target_mismatch_and_lead_save_failure_are_visible_without_breaking_json
     );
 
     state(&path, true);
-    let (code, result) = run(&[
-        "check",
-        "#repo=example new_field=* | head(1)",
-        "--inventory-state",
-        path.to_str().unwrap(),
-        "--json",
-    ]);
+    let saved = fs::read(&path).unwrap();
+    let check = || {
+        run(&[
+            "check",
+            "#repo=example new_field=* | head(1)",
+            "--inventory-state",
+            path.to_str().unwrap(),
+            "--json",
+        ])
+    };
+    let writer = Writer::acquire(&path).unwrap();
+    let (code, result) = check();
     assert_eq!(code, 0, "{result}");
     assert!(diagnostic(&result, "CQL_QUICK_LEAD_SAVE"));
-    assert_eq!(
-        serde_json::from_slice::<InventoryState>(&fs::read(&path).unwrap())
-            .unwrap()
-            .unverified_leads
-            .len(),
-        1000
-    );
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    drop(writer);
+
+    // A full list gives up its oldest entry for the new one.
+    let (code, result) = check();
+    assert_eq!(code, 0, "{result}");
+    assert!(!diagnostic(&result, "CQL_QUICK_LEAD_SAVE"), "{result}");
+    let leads = serde_json::from_slice::<InventoryState>(&fs::read(&path).unwrap())
+        .unwrap()
+        .unverified_leads;
+    assert_eq!(leads.len(), 1000);
+    assert_eq!(leads[0].field, "lead1");
+    assert_eq!(leads[999].field, "new_field");
 }
 
 #[test]

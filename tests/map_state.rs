@@ -403,3 +403,39 @@ fn a_search_with_rows_adds_its_source_and_status_names_both_ways_on() {
     assert!(complete(&brief), "{brief}");
     assert_eq!(brief["settings_attention"], false, "{brief}");
 }
+
+#[test]
+fn a_full_list_of_suggestions_still_takes_new_names_and_new_sources() {
+    let map = Map::finished(quick("sources-and-fields"));
+    let mut state = map.saved();
+    state["unverified_leads"] = (0..1000)
+        .map(|index| json!({"source":scope("alpha"),"field":format!("lead{index}")}))
+        .collect();
+    fs::write(map.state(), state.to_string()).unwrap();
+    let names = |map: &Map| {
+        let saved = map.saved();
+        let leads = saved["unverified_leads"].as_array().unwrap().clone();
+        let name = |lead: &Value| lead["field"].as_str().unwrap().to_owned();
+        leads.iter().map(name).collect::<Vec<_>>()
+    };
+
+    let result = map.check("#type=alpha | one=* two=* | count()", &[]);
+    assert!(!has(&result, "CQL_QUICK_LEAD_SAVE"), "{result}");
+    assert!(has(&result, "CQL_QUICK_LEADS"), "{result}");
+    let saved = names(&map);
+    assert_eq!(saved.len(), 1000);
+    assert_eq!(saved[0], "lead2");
+    assert_eq!(saved[998..], ["one", "two"]);
+
+    // A search returned rows for a source that the map lacks.
+    map.capture(
+        "#repo=synthetic_repo #type=beta | select([user])",
+        json!([{"user":"example"}]),
+    );
+    let saved = names(&map);
+    assert_eq!(saved.len(), 1000);
+    assert_eq!(saved[0], "lead3");
+    assert_eq!(saved[999], "user");
+    let work = &map.saved()["pending_inventory"][0];
+    assert_eq!(work["source"]["type"], "beta", "{work}");
+}
