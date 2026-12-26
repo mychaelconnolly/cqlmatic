@@ -1626,8 +1626,14 @@ fn format_scope_list(scopes: &[Scope]) -> String {
         .iter()
         .map(|scope| {
             let parts: Vec<String> = [
-                scope.repo.as_ref().map(|r| format!("#repo={r:?}")),
-                scope.type_.as_ref().map(|t| format!("#type={t:?}")),
+                scope
+                    .repo
+                    .as_ref()
+                    .map(|r| format!("#repo={}", ast::quote(r))),
+                scope
+                    .type_
+                    .as_ref()
+                    .map(|t| format!("#type={}", ast::quote(t))),
             ]
             .into_iter()
             .flatten()
@@ -2177,18 +2183,18 @@ pub(crate) fn render_text(out: &mut impl Write, status: &CaptureStatus) -> io::R
             .map(|sample| match sample.status {
                 FieldSampleStatus::Populated => format!(
                     "{}=populated({}/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.populated_rows.unwrap_or(0),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::EmptyInSample => format!(
                     "{}=empty-in-sample(0/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::Indeterminate => format!(
                     "{}=indeterminate({})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.reason.as_deref().unwrap_or("unknown")
                 ),
             })
