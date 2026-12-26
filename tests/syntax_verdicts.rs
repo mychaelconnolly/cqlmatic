@@ -849,10 +849,11 @@ fn canonical_strings_and_empty_stages() {
     use cqlmatic::language::parser;
     for (query, expected) in [
         ("| x=1 | count() |", "x = \"1\" | count()"),
-        (r#"p="a\tb""#, r#"p = "a\tb""#),
+        (r#"p="a\tb""#, r#"p = "a\u0009b""#),
         (r#"p="a\u0041b""#, r#"p = "aAb""#),
     ] {
         assert_eq!(parser::parse(query).unwrap().render(), expected);
+        assert_eq!(check(expected).outcome, Outcome::Ready);
     }
     assert!(
         check("| x=1 |")

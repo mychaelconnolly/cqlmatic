@@ -54,6 +54,10 @@ Generation input is exactly one of:
 
 The CLI shortcut `--plan` takes only a Plan, while `--request` takes the outer request. `--recipe ID --params FILE` supplies the recipe tag separately. Do not wrap a plan twice.
 
+A typed `sort` with no `limit` emits `limit=max`, using the target's configured row ceiling. A following typed `head` can supply an explicit limit when it can be folded into the sort. Send a positive JSON integer to set the sort's limit directly.
+
+A typed `join` or `join-pivot` recipe with no `limit` emits `limit=200000`, the [documented maximum subquery size](https://library.humio.com/crowdstrike-query-language/functions-join.html). An explicit limit is kept. The generated query still caps subquery rows and matches.
+
 ### Context
 
 | Field | Default | Meaning |
