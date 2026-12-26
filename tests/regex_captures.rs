@@ -1097,3 +1097,74 @@ fn a_repeated_capture_displaces_a_count_alias() {
         result.findings
     );
 }
+
+#[test]
+fn negated_regex_literals_cannot_extract_named_groups() {
+    for query in [
+        "user!=/(?<name>a)/",
+        "not user=/(?<name>a)/",
+        "!user=/(?<name>a)/",
+        "!/(?<name>a)/",
+        "not (user=/(?<name>a)/)",
+        "a=1 and not (b=2 and c=/(?<name>a)/)",
+        "not (not user=/(?<name>a)/)",
+        "not user!=/(?<name>a)/",
+        "case { not user=/(?<name>a)/ | found:=1; * }",
+        "join({!user=/(?<name>a)/}, field=user, key=user)",
+        "selfJoinFilter(field=user, where=[{!user=/(?<name>a)/},{user=*}])",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let capture = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_NEGATED_CAPTURE")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        assert!(capture.message.contains("(?<name>"), "{query}: {capture:?}");
+        assert!(capture.message.contains("(?:...)"), "{query}: {capture:?}");
+    }
+}
+
+#[test]
+fn negated_capture_check_preserves_other_regex_forms() {
+    for query in [
+        "user!=/a/",
+        "user!=/(a)/",
+        "user!=/(?:a)/",
+        r"user!=/\(?<name>a/",
+        "user!=/[(?<name>a]/",
+        r#"!regex("(?<name>a)", field=user)"#,
+        r#"not regex("(?<name>a)", field=user)"#,
+        "(user=/(?<name>a)/)",
+        "user=/(?<name>a)/ | not host=b",
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    for query in [
+        "user!=/(?<name>a)/ or host=b",
+        "not (user=/(?<name>a)/ or host=b)",
+    ] {
+        let result = check_without_pack(query);
+        let codes = codes(&result);
+        assert!(
+            codes.contains(&"CQL_UNSUPPORTED_REGEX_FILTER_COMPOSITION"),
+            "{query}: {codes:?}"
+        );
+        assert!(
+            !codes.contains(&"CQL_NEGATED_CAPTURE"),
+            "{query}: {codes:?}"
+        );
+    }
+}
+
+#[test]
+fn an_accept_comment_cannot_override_negated_capture_errors() {
+    let result = check_without_pack(
+        "user!=/(?<name>a)/\n// cqlmatic accept CQL_NEGATED_CAPTURE: keep the filter",
+    );
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    let codes = codes(&result);
+    assert!(codes.contains(&"CQL_INVALID_ACCEPT"), "{codes:?}");
+    assert!(codes.contains(&"CQL_NEGATED_CAPTURE"), "{codes:?}");
+}

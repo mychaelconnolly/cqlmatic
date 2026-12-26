@@ -413,6 +413,8 @@ fn colon_field_names_require_double_quotes() {
         ("select([a:b])", "a:b"),
         ("select(x, a:b)", "a:b"),
         ("count(field=a:b)", "a:b"),
+        ("regex(error:timeout)", "error:timeout"),
+        ("in(kind, values=[error:timeout])", "error:timeout"),
         ("[a:b := count()]", "a:b"),
         ("groupBy(x, function=[a:b := count()])", "a:b"),
     ] {
@@ -454,8 +456,8 @@ fn colon_field_names_require_double_quotes() {
             "time=10:00",
             "error:timeout",
             "fe80::1",
-            "regex(error:timeout)",
-            "in(kind, values=[error:timeout])",
+            r#"regex("error:timeout")"#,
+            r#"in(kind, values=["error:timeout"])"#,
         ],
         &[],
     );
@@ -1634,7 +1636,7 @@ fn empty_string_negation_warns_without_presence_check() {
         "wildcard(\"*\", field=message, includeEverythingOnAsterisk=true) | message != \"\"",
         "cidr(ip, subnet=\"10.0.0.0/8\", negate=true) | ip != \"\"",
         "eval(z=a, a=1) | z != \"\"",
-        "user=* | appendAggregation(count()) | user != \"\"",
+        "head(5) | appendAggregation(count()) | user != \"\"",
         "status match { * => status != \"\" }",
     ] {
         let result = check(query);

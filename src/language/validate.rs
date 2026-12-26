@@ -791,6 +791,16 @@ impl Checker<'_> {
                 {
                     continue;
                 }
+                // A name that an earlier step wrote is one field for certain.
+                if advice.code == "CQL_MODULO_SPACING"
+                    && let Some(range) = advice.range.clone()
+                    && self
+                        .query
+                        .get(range)
+                        .is_some_and(|name| self.written.contains(name))
+                {
+                    continue;
+                }
                 let mut diagnostic = Diagnostic::warning(advice.code, &advice.message);
                 if advice.informational {
                     diagnostic.severity = Severity::Info;
@@ -939,7 +949,7 @@ impl Checker<'_> {
                         );
                     }
                     let previous = std::mem::take(&mut self.fields);
-                    self.filter(f, tables, true, false);
+                    self.filter(f, tables, true, false, false);
                     if !after_aggregate {
                         self.check_or_free_text(f);
                     }
@@ -1137,7 +1147,7 @@ impl Checker<'_> {
                         if let Pattern::Predicate { call, negated } = pattern {
                             self.function(call, tables, false, *negated, false);
                         } else {
-                            self.pattern(pattern, false, false);
+                            self.pattern(pattern, false, false, false);
                         }
                     }
                     self.projected_reads(
@@ -1895,16 +1905,12 @@ impl Checker<'_> {
     }
     fn timestamp_seconds(&mut self, literal: &str) {
         if !self.timestamp_written
-            && literal.len() == 10
-            && literal.as_bytes()[0].is_ascii_digit()
-            && let Ok(seconds) = literal.parse::<u64>()
-            && seconds >= 1_000_000_000
+            && let Some(milliseconds) = epoch_seconds(literal)
         {
             self.emit(
                 "CQL_TIMESTAMP_SECONDS",
                 format!(
-                    "@timestamp uses milliseconds. If {literal} is epoch seconds, write {}.",
-                    seconds * 1000
+                    "@timestamp uses milliseconds. If {literal} is epoch seconds, write {milliseconds}."
                 ),
                 None,
                 true,
@@ -1917,6 +1923,7 @@ impl Checker<'_> {
         tables: &mut BTreeSet<String>,
         allows_global: bool,
         negated: bool,
+        in_or: bool,
     ) {
         if !self.narrowed
             && match f {
@@ -1936,6 +1943,7 @@ impl Checker<'_> {
                     value,
                     matches!(op.as_str(), "=" | "!=" | "like"),
                     allows_global && op == "=",
+                    !in_or && (negated || op == "!="),
                 );
                 if let Pattern::Text(text) = value
                     && matches!(op.as_str(), "=" | "!=")
@@ -1951,16 +1959,19 @@ impl Checker<'_> {
                     && !matches!(value, Pattern::Parameter(_))
                     && !matches!(value,Pattern::Text(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite))
                 {
-                    self.emit(
-                        "CQL_NUMERIC_FILTER",
-                        "Numeric filter comparisons require a numeric literal.",
-                        None,
-                        false,
-                    );
+                    let mut message =
+                        "Numeric filter comparisons require a numeric literal.".to_owned();
+                    if let Pattern::Text(text) = value
+                        && let Some(advice) = numeric_date_advice(text)
+                    {
+                        message += &format!(" {advice}");
+                    }
+                    self.emit("CQL_NUMERIC_FILTER", message, None, false);
                 }
             }
             Filter::And(xs) | Filter::Or(xs) => {
-                if matches!(f, Filter::Or(_)) && xs.iter().any(has_capture_marker) {
+                let is_or = matches!(f, Filter::Or(_));
+                if is_or && xs.iter().any(has_capture_marker) {
                     self.unsupported(
                         "CQL_UNSUPPORTED_REGEX_FILTER_COMPOSITION",
                         "Regex capture markers inside OR are outside this profile.",
@@ -1976,12 +1987,23 @@ impl Checker<'_> {
                         false,
                     );
                 }
-                let allows_global = allows_global && matches!(f, Filter::And(_));
+                let allows_global = allows_global && !is_or;
                 for x in xs {
-                    self.filter(x, tables, allows_global, negated)
+                    self.filter(x, tables, allows_global, negated, in_or || is_or)
                 }
             }
-            Filter::Not(x) => self.filter(x, tables, false, true),
+            Filter::Not(x) => {
+                if matches!(x.as_ref(), Filter::Not(inner) if matches!(inner.as_ref(), Filter::Call(_)))
+                {
+                    self.emit(
+                        "CQL_FUNCTION_FILTER_COMPOSITION",
+                        "A function call takes one negation. Two cancel each other, so remove both.",
+                        None,
+                        false,
+                    );
+                }
+                self.filter(x, tables, false, true, in_or)
+            }
             Filter::Call(c) => {
                 if let Some(resolved) = catalog::resolve(c)
                     && resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter
@@ -2010,7 +2032,7 @@ impl Checker<'_> {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
                     self.free_text(None);
                 }
-                self.pattern(p, true, false);
+                self.pattern(p, true, false, negated && !in_or);
             }
             Filter::Bool(_) => {}
         }
@@ -2075,7 +2097,13 @@ impl Checker<'_> {
             true,
         );
     }
-    fn pattern(&mut self, p: &Pattern, text_filter: bool, allows_global: bool) {
+    fn pattern(
+        &mut self,
+        p: &Pattern,
+        text_filter: bool,
+        allows_global: bool,
+        reject_capture: bool,
+    ) {
         match p {
             Pattern::Regex { pattern, flags } => {
                 if !allows_global && flags.contains('g') {
@@ -2086,7 +2114,7 @@ impl Checker<'_> {
                         false,
                     );
                 }
-                self.regex(pattern, flags, None);
+                self.regex(pattern, flags, None, reject_capture);
             }
             Pattern::Parameter(name) => self.unsupported_parameter(name, text_filter),
             _ => {}
@@ -2209,6 +2237,20 @@ impl Checker<'_> {
                             if field == "@timestamp" =>
                         {
                             self.timestamp_seconds(literal);
+                        }
+                        (Value::Word(field), value) | (value, Value::Word(field))
+                            if field == "@timestamp" && !self.timestamp_written =>
+                        {
+                            if let Some((date, milliseconds)) =
+                                date_text(self.query, value).and_then(date_milliseconds)
+                            {
+                                self.emit(
+                                    "CQL_TIMESTAMP_SECONDS",
+                                    format!("@timestamp holds epoch milliseconds, not a date. For {date}, write {milliseconds}."),
+                                    None,
+                                    true,
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -2458,6 +2500,38 @@ impl Checker<'_> {
             "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
         ) {
             for name in ["start", "end"] {
+                if let Some(message) = known_args
+                    .get(name)
+                    .and_then(|value| date_text(self.query, value))
+                    .and_then(endpoint_date_advice)
+                {
+                    self.unsupported("CQL_UNSUPPORTED_DURATION", message, Some(c), false);
+                    continue;
+                }
+                if let Some(literal) = known_args.get(name).and_then(|value| value.text())
+                    && let Some(milliseconds) = epoch_seconds(literal)
+                {
+                    self.emit(
+                        "CQL_TIMESTAMP_SECONDS",
+                        format!("Interval endpoints use milliseconds. If {literal} is epoch seconds, write {milliseconds}."),
+                        Some(c),
+                        true,
+                    );
+                }
+                if matches!(spec.name, "setTimeInterval" | "defineTable")
+                    && let Some(Value::String(text)) = known_args.get(name)
+                    && let Some(duration) = text.strip_prefix('-')
+                    && duration.starts_with(char::is_whitespace)
+                    && super::plan::duration(duration.trim_start())
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!("Put the minus sign in '{name}' immediately before the duration, as in \"-5m\"."),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
                 if spec.name != "join"
                     && known_args
                         .get(name)
@@ -2478,7 +2552,7 @@ impl Checker<'_> {
                 {
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("'{name}' is outside the supported now, positive fixed-duration, signed offset, epoch-millisecond integer or offset-qualified RFC3339 forms."),
+                        format!("'{name}' is outside the supported now, positive fixed-duration, signed offset and epoch-millisecond forms."),
                         Some(c),
                         false,
                     );
@@ -2575,6 +2649,14 @@ impl Checker<'_> {
                 };
                 self.emit("CQL_NEIGHBOR_UNORDERED", message, Some(c), true);
             }
+        }
+        if spec.name == "appendAggregation" && !self.after_aggregate {
+            self.emit(
+                "CQL_SEQUENCE_PLACEMENT",
+                "appendAggregation adds rows to a result. Use it after head(), groupBy() or another aggregate.",
+                Some(c),
+                false,
+            );
         }
         if matches!(
             spec.name,
@@ -2726,6 +2808,22 @@ impl Checker<'_> {
                 for field in catalog::fields(columns) {
                     self.output_field(&field, Some(c));
                 }
+                let mut names = BTreeSet::new();
+                if let Some(repeated) = columns
+                    .items()
+                    .iter()
+                    .filter_map(Value::text)
+                    .find(|name| !names.insert(*name))
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!(
+                            "Give each column its own name. {repeated} appears more than once."
+                        ),
+                        Some(c),
+                        false,
+                    );
+                }
             }
             if spec.name == "parseCsv"
                 && known_args
@@ -2749,6 +2847,21 @@ impl Checker<'_> {
                 self.emit(
                     "CQL_ARGUMENT_COUNT",
                     "Fixed-width columns and widths must have the same length.",
+                    Some(c),
+                    false,
+                );
+            }
+            if spec.name == "parseFixedWidth"
+                && known_args.get("widths").is_some_and(|widths| {
+                    widths
+                        .items()
+                        .iter()
+                        .any(|width| numeric_literal(width).is_some_and(|width| width < 1.0))
+                })
+            {
+                self.emit(
+                    "CQL_ARGUMENT_RANGE",
+                    "Each column width must be at least 1.",
                     Some(c),
                     false,
                 );
@@ -2944,10 +3057,21 @@ impl Checker<'_> {
         }
         if matches!(spec.name, "bucket" | "timeChart") {
             for key in ["span", "minSpan"] {
-                if let Some(value) = known_args.get(key).and_then(|v| v.text())
-                    && !(fixed_time_span(value) || key == "span" && value == "auto")
-                {
-                    self.unsupported("CQL_UNSUPPORTED_BUCKET_SPAN", "Use a positive duration, such as 1h or 1mon. For span, you can also use auto.", Some(c), false);
+                if let Some(value) = known_args.get(key) {
+                    if matches!(value, Value::Unary { op, .. } if op == "-")
+                        && numeric_literal(value).is_some()
+                    {
+                        self.emit(
+                            "CQL_ARGUMENT_RANGE",
+                            format!("{key} must be a positive duration. Write a number with its unit, such as 1h."),
+                            Some(c),
+                            false,
+                        );
+                    } else if let Some(text) = value.text()
+                        && !(fixed_time_span(text) || key == "span" && text == "auto")
+                    {
+                        self.unsupported("CQL_UNSUPPORTED_BUCKET_SPAN", "Use a positive duration, such as 1h or 1mon. For span, you can also use auto.", Some(c), false);
+                    }
                 }
             }
             if let Some(Value::Array(units)) = args.get("unit")
@@ -3166,6 +3290,22 @@ impl Checker<'_> {
                     continue;
                 }
             }
+            if spec.name == "formatTime"
+                && name == "field"
+                && matches!(
+                    value,
+                    Value::Call(_) | Value::Binary { .. } | Value::Unary { .. }
+                )
+                && numeric_literal(value).is_none()
+            {
+                self.unsupported(
+                    "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION",
+                    "formatTime takes a field name or a number. Assign the computed value first, then pass that field to formatTime.",
+                    Some(c),
+                    false,
+                );
+                continue;
+            }
             if kind == "y" && value.text().is_some_and(|s| s.contains('`')) {
                 self.unsupported(
                     "CQL_UNSUPPORTED_ARRAY_NAME",
@@ -3334,9 +3474,20 @@ impl Checker<'_> {
                     .find(|a| a.name.as_deref() == Some("flags"))
                     .and_then(|a| a.value.text())
                     .unwrap_or("m");
-                self.regex(pattern, flags, Some(c));
+                self.regex(pattern, flags, Some(c), false);
             }
             if kind == "g" {
+                if matches!(spec.name, "appendAggregation" | "sankey" | "worldMap")
+                    && matches!(value, Value::Array(_))
+                {
+                    self.emit(
+                        "CQL_AGGREGATE_REQUIRED",
+                        "Give one aggregate call or one aggregate subquery.",
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
                 let element_scope =
                     spec.argument_scope(name) == catalog::ArgumentScope::ElementAggregate;
                 let binding = element_scope
@@ -3483,7 +3634,7 @@ impl Checker<'_> {
         }
         for key in ["limit", "max", "maxPerRoot"] {
             if matches!(spec.argument_kind(key), Some("i" | "l"))
-                && !(key == "limit" && matches!(spec.name, "head" | "tail"))
+                && !(key == "limit" && matches!(spec.name, "head" | "tail" | "regex"))
                 && let Some(v) = known_args.get(key)
                 && v.unsigned_integer() == Some(0)
             {
@@ -3702,11 +3853,13 @@ impl Checker<'_> {
             Value::Array(items) => items.as_slice(),
             value => std::slice::from_ref(*value),
         };
-        if let Some(subnet) = subnets
-            .iter()
-            .filter_map(catalog::static_field_name)
-            .find(|subnet| !valid_cidr_subnet(subnet))
-        {
+        let invalid = |subnet: &Value| match numeric_literal(subnet) {
+            Some(number) => Some(number.to_string()),
+            None => catalog::static_field_name(subnet)
+                .filter(|subnet| !valid_cidr_subnet(subnet))
+                .map(str::to_owned),
+        };
+        if let Some(subnet) = subnets.iter().find_map(invalid) {
             self.emit(
                 "CQL_ARGUMENT_VALUE",
                 format!("Invalid subnet {subnet:?}. Use an IPv4 or IPv6 address with an optional prefix length from 0 to 32 or 128, respectively."),
@@ -3867,7 +4020,16 @@ impl Checker<'_> {
         let format = args.get("format").and_then(|value| value.text());
         let message = match (function, format) {
             ("format", Some(format)) => match format_field_count(format) {
-                Some(count) => {
+                Some((_, true)) => {
+                    self.emit(
+                        "CQL_ARGUMENT_RANGE",
+                        "Format precision must be at most 19 for conversions other than %s. Reduce the number after the decimal point.",
+                        Some(call),
+                        false,
+                    );
+                    return;
+                }
+                Some((count, false)) => {
                     let fields = args
                         .get("field")
                         .and_then(|v| catalog::static_field_list(v));
@@ -4006,6 +4168,9 @@ impl Checker<'_> {
             "top" if matches!(args.get("field"), Some(Value::Array(fields)) if fields.is_empty()) => {
                 "Give top at least one grouping field."
             }
+            "parseCsv" | "parseFixedWidth" if matches!(args.get("columns"), Some(Value::Array(columns)) if columns.is_empty()) => {
+                "Name at least one column."
+            }
             "collect" if matches!(args.get("fields"), Some(Value::Array(fields)) if fields.is_empty()) => {
                 "Give collect at least one field."
             }
@@ -4022,7 +4187,11 @@ impl Checker<'_> {
         }
         let bounds = match function {
             "geohash" | "worldMap" => Some(("precision", 1, 12)),
+            "regex" => Some(("limit", 0, 500)),
             "subnet" => Some(("bits", 0, 32)),
+            "window" => Some(("buckets", 1, 1500)),
+            "selfJoin" => Some(("limit", 1, 1_000_000)),
+            "formatDuration" => Some(("precision", 0, 7)),
             _ => None,
         };
         if let Some((name, low, high)) = bounds
@@ -4034,6 +4203,38 @@ impl Checker<'_> {
             self.emit(
                 "CQL_ARGUMENT_RANGE",
                 format!("{name} must be from {low} through {high}."),
+                Some(call),
+                false,
+            );
+        }
+        let print_bounds = match function {
+            "xml:prettyPrint" => &[("step", 0, 20), ("width", 1, u64::MAX)][..],
+            "json:prettyPrint" => &[("step", 2, u64::MAX)][..],
+            _ => &[],
+        };
+        for &(name, low, high) in print_bounds {
+            if let Some(value) = args.get(name)
+                && (signed_integer(value).is_some_and(|number| number < 0)
+                    || value
+                        .unsigned_integer()
+                        .is_some_and(|number| !(low..=high).contains(&number)))
+            {
+                let message = if high == u64::MAX {
+                    format!("{name} must be at least {low}.")
+                } else {
+                    format!("{name} must be from {low} through {high}.")
+                };
+                self.emit("CQL_ARGUMENT_RANGE", message, Some(call), false);
+            }
+        }
+        if function == "concatArray"
+            && let Some(from) = args.get("from").and_then(|value| value.unsigned_integer())
+            && let Some(to) = args.get("to").and_then(|value| value.unsigned_integer())
+            && from > to
+        {
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                "The 'from' index must be at or below 'to'. Decrease 'from' or increase 'to'.",
                 Some(call),
                 false,
             );
@@ -4492,6 +4693,14 @@ impl Checker<'_> {
             Value::Parameter(_) => self.value(v, tables),
             Value::Array(xs) => {
                 for x in xs {
+                    if matches!(x, Value::Array(_)) {
+                        self.emit(
+                            "CQL_AGGREGATE_REQUIRED",
+                            "Put the aggregate functions in one list, without a list inside it.",
+                            Some(c),
+                            false,
+                        );
+                    }
                     self.aggregates(x, c, tables)
                 }
             }
@@ -4547,7 +4756,7 @@ impl Checker<'_> {
             }
         }
     }
-    fn regex(&mut self, pattern: &str, flags: &str, c: Option<&Call>) {
+    fn regex(&mut self, pattern: &str, flags: &str, c: Option<&Call>, reject_capture: bool) {
         if c.is_none() {
             if !super::parser::valid_literal_regex_flags(flags) {
                 self.emit(
@@ -4568,6 +4777,17 @@ impl Checker<'_> {
             );
         }
         let analysis = regex_analysis_with_case(pattern, flags.contains('i'));
+        if reject_capture
+            && let Ok(info) = &analysis
+            && let Some(name) = info.captures.first()
+        {
+            self.emit(
+                "CQL_NEGATED_CAPTURE",
+                format!("A negated regex filter cannot extract the named group (?<{name}>...). Events that pass the filter have no match to capture. Write the group as (...) or (?:...)."),
+                c,
+                false,
+            );
+        }
         if let Ok(info) = &analysis
             && let Some(ch) = info.cased_literal
         {
@@ -6327,6 +6547,56 @@ fn compare_numeric_literal(value: &Value, bound: f64) -> Option<Ordering> {
     })
 }
 
+/// The text of a value that can spell a date, quoted or as the subtraction `2026-01-01`.
+fn date_text<'a>(query: &'a str, value: &'a Value) -> Option<&'a str> {
+    match value {
+        Value::String(text) | Value::Word(text) => Some(text),
+        Value::Binary { range, .. } => query.get(range.clone()?),
+        _ => None,
+    }
+}
+
+/// A date with an optional time, as the text to repeat and its epoch milliseconds.
+/// Without an offset it counts as UTC.
+fn date_milliseconds(text: &str) -> Option<(String, i128)> {
+    let (date, rest) = text.split_at_checked(10)?;
+    let clock = match rest {
+        "" => "00:00",
+        _ => rest.strip_prefix(['T', 't', ' '])?,
+    };
+    let (minutes, tail) = clock.split_at_checked(5)?;
+    let seconds = if tail.starts_with(':') { "" } else { ":00" };
+    let (zone, shown) = if tail.contains(['Z', 'z', '+', '-']) {
+        ("", text.to_owned())
+    } else {
+        ("Z", format!("{text} in UTC"))
+    };
+    let time =
+        crate::environment::parse_time(&format!("{date}T{minutes}{seconds}{tail}{zone}")).ok()?;
+    Some((shown, time.unix_timestamp_nanos().div_euclid(1_000_000)))
+}
+
+pub(super) fn endpoint_date_advice(text: &str) -> Option<String> {
+    let (date, milliseconds) = date_milliseconds(text)?;
+    Some(format!(
+        "An interval endpoint is a relative time such as 7d or epoch milliseconds, not a date. For {date}, write {milliseconds}."
+    ))
+}
+
+/// The advice for a date where a comparison takes a number.
+pub(super) fn numeric_date_advice(text: &str) -> Option<String> {
+    let (date, milliseconds) = date_milliseconds(text)?;
+    Some(format!(
+        "For {date}, write {milliseconds} if the field holds epoch milliseconds."
+    ))
+}
+
+/// The milliseconds behind a ten-digit number, which reads as epoch seconds of 2001 or later.
+fn epoch_seconds(literal: &str) -> Option<u64> {
+    let seconds = literal.parse::<u64>().ok()?;
+    (literal.len() == 10 && seconds >= 1_000_000_000).then(|| seconds * 1000)
+}
+
 enum IntervalValue {
     Absolute(i128),
     Relative(i128),
@@ -6346,14 +6616,10 @@ fn interval_value(value: &Value) -> Option<IntervalValue> {
                 super::plan::duration_millis(text).filter(|duration| *duration > 0)
             {
                 Some(IntervalValue::Relative(-i128::from(duration) * 1_000_000))
-            } else if let Some(duration) =
-                super::plan::signed_duration(text).filter(|duration| *duration != 0)
-            {
-                Some(IntervalValue::Relative(duration * 1_000_000))
             } else {
-                crate::environment::parse_time(text)
-                    .ok()
-                    .map(|time| IntervalValue::Absolute(time.unix_timestamp_nanos()))
+                super::plan::signed_duration(text)
+                    .filter(|duration| *duration != 0)
+                    .map(|duration| IntervalValue::Relative(duration * 1_000_000))
             }
         }
         Value::Unary { op, value } if matches!(op.as_str(), "+" | "-") => {
@@ -6581,10 +6847,11 @@ fn valid_time_format(mut format: &str) -> bool {
     true
 }
 
-fn format_field_count(mut format: &str) -> Option<usize> {
+fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
     let mut implicit = 0;
     let mut previous = None;
     let mut highest = 0;
+    let mut precision_exceeded = false;
     while let Some((_, suffix)) = format.split_once('%') {
         let after_digits = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
         let (index, suffix) = if let Some(rest) = after_digits.strip_prefix('$') {
@@ -6611,12 +6878,19 @@ fn format_field_count(mut format: &str) -> Option<usize> {
                 .ok()
                 .filter(|width| *width <= 1_048_576)?;
         }
-        let suffix = after_width;
-        let suffix = suffix.strip_prefix('.').map_or(suffix, |s| {
-            s.trim_start_matches(|c: char| c.is_ascii_digit())
-        });
+        let (precision, suffix) = after_width
+            .strip_prefix('.')
+            .map_or(("", after_width), |s| {
+                let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+                (&s[..s.len() - rest.len()], rest)
+            });
         let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
         let (kind, rest) = suffix.split_at_checked(1)?;
+        if kind != "s" {
+            let digits = precision.trim_start_matches('0');
+            precision_exceeded |=
+                !digits.is_empty() && !digits.parse::<u8>().is_ok_and(|n| n <= 19);
+        }
         format = rest;
         match kind {
             "t" | "T" => {
@@ -6641,7 +6915,7 @@ fn format_field_count(mut format: &str) -> Option<usize> {
         previous = Some(index);
         highest = highest.max(index);
     }
-    Some(highest)
+    Some((highest, precision_exceeded))
 }
 
 fn valid_timestamp_pattern(format: &str) -> bool {
@@ -7080,18 +7354,13 @@ fn bare_format_field_count(mut format: &str) -> Option<usize> {
     let mut fields = 0;
     while let Some((_, directive)) = format.split_once('%') {
         let (width, rest) = directive.split_at(digits(directive));
-        let (precision, rest) = rest
+        let rest = rest
             .strip_prefix('.')
-            .map_or(("", rest), |rest| rest.split_at(digits(rest)));
+            .map_or(rest, |rest| &rest[digits(rest)..]);
         let rest = rest.strip_prefix('h').unwrap_or(rest);
         let mut specifier = rest.chars();
         let kind = specifier.next()?;
-        let precision_max = if "eEfFgG".contains(kind) {
-            19
-        } else {
-            1_048_576
-        };
-        if exceeds(width, 1_048_576) || exceeds(precision, precision_max) {
+        if exceeds(width, 1_048_576) {
             return None;
         }
         match kind {

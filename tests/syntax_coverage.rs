@@ -956,3 +956,392 @@ fn time_declarations_are_metadata_only_and_require_a_top_level_preamble() {
         );
     }
 }
+
+#[test]
+fn unquoted_colon_in_an_argument_needs_quotes() {
+    for query in [
+        "in(address, values=[10.0.0.1:443])",
+        "in(x, values=[a:b])",
+        r#"in(x, values=["a:b", c:d])"#,
+        "default(field=x, value=a:b)",
+        r#"replace("x", with=a:b, field=y)"#,
+        "splitString(x, by=a:b)",
+        "regex(a:b, field=x)",
+        "wildcard(field=x, pattern=a:b)",
+        r#"array:contains("x[]", value=a:b)"#,
+        "parseJson(prefix=a:b)",
+        "parseXml(prefix=a:b)",
+        "collect(a, separator=a:b)",
+        "unit:convert(field=x, from=a:b, to=c)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FIELD_NAME_COLON" && d.message.contains("double quotes")),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "x=a:b",
+        "x=10.0.0.1:443",
+        "x=fe80::1",
+        "case { x=a:b | y:=1; * }",
+        "x match { a:b => y:=1; * => * }",
+        "x=?{p=a:b}",
+        "in(x, values=[?{p=a:b}])",
+        "default(field=x, value=?{p=a:b})",
+        "eval(a:b=1)",
+        "test(text:length(a)==1)",
+        r#"in(x, values=["a:b"])"#,
+        r#"default(field=x,value="a:b")"#,
+        "wildcard(field=x,pattern=*a:b*)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    let result = check("correlate(q1:{x=*})");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_CORRELATION_BINDINGS"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn colon_diagnostics_quote_the_whole_unquoted_timestamp() {
+    for (query, text) in [
+        (
+            "test(@timestamp > 2026-01-01T10:00:00)",
+            "2026-01-01T10:00:00",
+        ),
+        (
+            "in(ts, values=[2026-01-01T10:00:00])",
+            "2026-01-01T10:00:00",
+        ),
+        (
+            "in(ts, values=[2026-01-01T10:00:00.123+01:00])",
+            "2026-01-01T10:00:00.123+01:00",
+        ),
+        (
+            "in(ts, values=[2026-01-01T10:00:00-05:00])",
+            "2026-01-01T10:00:00-05:00",
+        ),
+        (
+            "test(@timestamp > 2026-01-01T10:00:00.123+1)",
+            "2026-01-01T10:00:00.123",
+        ),
+        ("test(@timestamp > 2026-01-01T10:00Z)", "2026-01-01T10:00Z"),
+        (
+            "in(ts, values=[2026-01-01T10:00+01:00])",
+            "2026-01-01T10:00+01:00",
+        ),
+        ("in(ts, values=[2026-01-01T10:000])", "01T10:000"),
+        ("test(a - b:c > 0)", "b:c"),
+        ("test(2026-01- 01T10:00:00 > 0)", "01T10:00:00"),
+        ("in(ts, values=[12026-01-01T10:00:00])", "01T10:00:00"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_FIELD_NAME_COLON")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        let quotes =
+            format!("Unquoted text '{text}' contains ':'. Put it in double quotes: \"{text}\".");
+        let milliseconds = match (query.starts_with("test"), text) {
+            (true, "2026-01-01T10:00:00") => {
+                " For 2026-01-01T10:00:00 in UTC, write 1767261600000 if the field holds epoch milliseconds."
+            }
+            (true, "2026-01-01T10:00:00.123") => {
+                " For 2026-01-01T10:00:00.123 in UTC, write 1767261600123 if the field holds epoch milliseconds."
+            }
+            (true, "2026-01-01T10:00Z") => {
+                " For 2026-01-01T10:00Z, write 1767261600000 if the field holds epoch milliseconds."
+            }
+            _ => "",
+        };
+        assert_eq!(diagnostic.message, quotes + milliseconds, "{query}");
+        let span = diagnostic.span.as_ref().expect("colon diagnostic span");
+        let start = query.find(text).unwrap();
+        assert_eq!(
+            (span.start, span.end),
+            (start, start + text.len()),
+            "{query}"
+        );
+    }
+    let arithmetic = check("test(x-10:00 > 0)");
+    assert_eq!(arithmetic.outcome, Outcome::Invalid, "{arithmetic:?}");
+    assert!(
+        arithmetic
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SYNTAX" && d.message == "Expected ','."),
+        "{arithmetic:?}"
+    );
+}
+
+#[test]
+fn an_index_stands_inside_the_quotes_of_a_field_name() {
+    for (query, name) in [
+        (r#""user roles"[0]="admin""#, r#""user roles[0]""#),
+        (
+            r#"a=1 "user roles"[12]=/admin/ | count()"#,
+            r#""user roles[12]""#,
+        ),
+        (r#"case { "x-y"[0]>0 | z:=1; * }"#, r#""x-y[0]""#),
+        (r#""user roles"[0].name="admin""#, r#""user roles[0].name""#),
+        (
+            r#""user roles"[0].rights[12].name=/admin/"#,
+            r#""user roles[0].rights[12].name""#,
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let message = format!("Write the index inside the double quotes: {name}.");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message == message),
+            "{query}: {result:?}"
+        );
+    }
+    for query in ["a [0]=1", r#""a" [0]=1"#, r#"a="b"[0]"#, "a=1 [0]=1"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+    }
+    for query in [
+        r#""user roles[0]"="admin""#,
+        "roles[0]=admin",
+        "roles[0].name=admin",
+        r#"groupBy("user roles[0]", limit=max)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn a_function_call_in_a_filter_takes_one_negation() {
+    let doubled = |query: &str| {
+        let result = check(query);
+        let found = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
+            .count();
+        (result.outcome, found)
+    };
+    for query in [
+        "!!in(a, values=[1])",
+        r#"not not cidr(ip, subnet="10.0.0.0/8")"#,
+        r#"a=1 | not !regex("x", field=a)"#,
+        "!!!in(a, values=[1])",
+        "case { !!in(a, values=[1]) | x:=1; * }",
+    ] {
+        assert_eq!(doubled(query), (Outcome::Invalid, 1), "{query}");
+    }
+    for query in [
+        "!in(a, values=[1])",
+        "!!a=1",
+        "not (not a=1)",
+        "test(!!in(a, values=[1]))",
+        "x := !!in(a, values=[1])",
+    ] {
+        assert_eq!(doubled(query), (Outcome::Ready, 0), "{query}");
+    }
+}
+
+#[test]
+fn a_list_of_aggregates_holds_no_other_list() {
+    for query in [
+        "groupBy(a, function=[[count()]], limit=max)",
+        "groupBy(a, function=[count(), [sum(b)]], limit=max)",
+        "timeChart(function=[[count()]])",
+        "stats([[count(), sum(b)]])",
+        "[[count()]]",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(
+                |d| d.code == "CQL_AGGREGATE_REQUIRED" && d.message.contains("without a list")
+            ),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "groupBy(a, function=[count(), sum(b)], limit=max)",
+        "groupBy(a, function=[{count()}], limit=max)",
+        "groupBy(a, function={[count(), sum(b)]}, limit=max)",
+        "groupBy(a, function=[stats([count(), sum(b)])], limit=max)",
+        "groupBy(a, function=[], limit=max)",
+        "[count(), sum(b)]",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn a_percent_sign_after_a_word_belongs_to_the_name() {
+    for query in [
+        "cpu%used=5",
+        "cpu%=5",
+        "cpu%used>5 | groupBy([host, cpu%used], limit=max)",
+        "cpu%used := 5 | x := cpu%used",
+        r#""cpu%used" := 5 | x := cpu%used * 2"#,
+        r#""cpu%" := 40 | x := cpu% - 5"#,
+        "eval(cpu%used = 5, x = 1)",
+        "x := cpu%/5",
+        "x := %5",
+        "correlate(A: {a=1} include: [cpu%used], B: {b=1 | u <=> A.u} include: *)",
+        "x := (100 - cpu%) / 2",
+        "rename(cpu, as=cpu%)",
+        "count(as=cpu%)",
+        "count(as=cpu%) | sort(cpu%, limit=max)",
+        "table([user, load%], limit=max)",
+        "in(load, values=[5%, 10%])",
+        "in(load, values=[5%2, a%b])",
+        "splitString(line, by=%)",
+        r#"replace(%20, with=" ", field=url)"#,
+        "a=5%2",
+        r#"x := format("%s%d", field=[a, b])"#,
+        "x := format(%s, field=a)",
+        r#"in(load, values=["5%", "10%"])"#,
+        "x := bytes % 1024",
+        "x := bytes %1024",
+        "x := (bytes)%1024",
+        "x := now()%(60*1000)",
+        "100%(cpu)",
+        "error (cpu) 100%(cpu)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_MODULO_SPACING"),
+            "{query}: {result:?}"
+        );
+    }
+    for (query, field) in [
+        ("cpu%used=5", "cpu%used"),
+        ("x := cpu% - 5", "cpu%"),
+        ("groupBy([host, cpu%used], limit=max)", "cpu%used"),
+    ] {
+        let result = check(query);
+        assert!(
+            result.grounding.basis.contains_key(&format!("*:*:{field}")),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_remainder_needs_spaces_around_the_percent_sign() {
+    for (query, name, remainder) in [
+        ("x := bytes%1024", "bytes%1024", "bytes % 1024"),
+        (
+            "test(@timestamp%1000 == 0)",
+            "@timestamp%1000",
+            "@timestamp % 1000",
+        ),
+        ("eval(x = a * b[0]%c)", "b[0]%c", "b[0] % c"),
+        ("x := if(5%n == 0, then=1, else=2)", "5%n", "5 % n"),
+        ("x := coalesce([a%b[0], 0])", "a%b[0]", "a % b[0]"),
+        ("x := a%b%c + 1", "a%b%c", "a % b % c"),
+        ("x := -a%2", "a%2", "a % 2"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let found: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_MODULO_SPACING")
+            .collect();
+        let [diagnostic] = found[..] else {
+            panic!("{query}: {result:?}");
+        };
+        let field = format!("getField(\"{name}\")");
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "{name} is one field name here, so this calculates no remainder. Put spaces around %: {remainder}. To read a field with this name, write {field}."
+            ),
+            "{query}"
+        );
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], name, "{query}");
+        for fixed in [query.replace(name, remainder), query.replace(name, &field)] {
+            let result = check(&fixed);
+            assert_eq!(result.outcome, Outcome::Ready, "{fixed}: {result:?}");
+        }
+    }
+    for (query, name, remainder) in [
+        ("bytes%1024=0", "bytes%1024", "bytes % 1024"),
+        ("a=1 and bytes%2>0 | count()", "bytes%2", "bytes % 2"),
+        ("not bytes%2=0", "bytes%2", "bytes % 2"),
+        (
+            "groupBy([host, bytes%1024], limit=max)",
+            "bytes%1024",
+            "bytes % 1024",
+        ),
+        ("round(bytes%7)", "bytes%7", "bytes % 7"),
+        (
+            "bytes%2 match { 0 => x := 1; * => * }",
+            "bytes%2",
+            "bytes % 2",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_MODULO_SPACING")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "{name} is one field name here, so this calculates no remainder. Calculate it in a step before, as in remainder := {remainder}. To use a field with this name, write \"{name}\"."
+            ),
+            "{query}"
+        );
+        for fixed in [
+            query.replace(name, &format!("\"{name}\"")),
+            format!(
+                "remainder := {remainder} | {}",
+                query.replace(name, "remainder")
+            ),
+        ] {
+            let result = check(&fixed);
+            assert_eq!(result.outcome, Outcome::Ready, "{fixed}: {result:?}");
+        }
+    }
+    for query in [
+        "x := a%(b + 1)",
+        "x := a% b",
+        r#"x := a%"b""#,
+        "x := a%lower(b)",
+        "x := 5% 2",
+        "groupBy(a% 2, limit=max)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains("Put spaces around %")),
+            "{query}: {result:?}"
+        );
+    }
+}

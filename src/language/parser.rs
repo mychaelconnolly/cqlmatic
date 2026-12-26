@@ -433,10 +433,13 @@ enum StringUse {
 #[derive(Clone, Copy)]
 enum ExpressionContext {
     Field,
+    /// A position that takes a field name and no calculation.
+    Name,
     Value,
     Compared,
     Aggregate,
     Text,
+    IntervalEndpoint,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -684,8 +687,17 @@ impl Parser<'_> {
     }
     fn unquoted_identifier(&mut self) -> Result<String> {
         let start = self.pos;
+        self.name_letters(start);
+        if self.pos == start {
+            self.fail("Expected an identifier.", true)
+        } else {
+            Ok(self.input[start..self.pos].into())
+        }
+    }
+    /// Skip the letters and indices that belong to the name starting at `start`.
+    fn name_letters(&mut self, start: usize) {
         while let Some(c) = self.rest().chars().next() {
-            if c.is_alphanumeric() || "_@#.".contains(c) {
+            if c.is_alphanumeric() || "_@#.%".contains(c) {
                 self.pos += c.len_utf8();
             } else if c == ':'
                 && !self.rest().starts_with(":=")
@@ -695,7 +707,7 @@ impl Parser<'_> {
                     .is_some_and(|x| x.is_alphanumeric() || x == '_')
             {
                 self.pos += 1;
-            } else if c == '[' {
+            } else if c == '[' && self.pos > start {
                 let before = self.pos;
                 self.pos += 1;
                 while self.rest().starts_with(|x: char| x.is_ascii_digit()) {
@@ -711,28 +723,131 @@ impl Parser<'_> {
                 break;
             }
         }
-        if self.pos == start {
-            self.fail("Expected an identifier.", true)
-        } else {
-            Ok(self.input[start..self.pos].into())
-        }
     }
     fn check_field_name(&self, start: usize, field: &str) -> Result<()> {
         if !self.input[start..].starts_with('"') && field.contains(':') {
+            let (start, text) = self
+                .unquoted_timestamp(start, field)
+                .unwrap_or((start, field));
             let mut diagnostic = Diagnostic::error(
                 "CQL_FIELD_NAME_COLON",
                 format!(
-                    "Unquoted field name '{field}' contains ':'. Use {} to quote the field name.",
-                    quote(field)
+                    "Unquoted text '{text}' contains ':'. Put it in double quotes: {}.",
+                    quote(text)
                 ),
             );
-            diagnostic.span = Some(Box::new(span(self.input, start, start + field.len())));
+            diagnostic.span = Some(Box::new(span(self.input, start, start + text.len())));
             return Err(Failure {
                 diagnostic,
                 unsupported: false,
             });
         }
         Ok(())
+    }
+    fn unquoted_timestamp(&self, start: usize, word: &str) -> Option<(usize, &str)> {
+        if !matches!(word.as_bytes().get(2), Some(b'T' | b't')) {
+            return None;
+        }
+        // The expression parser has already read YYYY-MM- as arithmetic.
+        let start = start.checked_sub(8)?;
+        let source = self.input.get(start..)?;
+        if self.input[..start].ends_with(|c: char| c.is_alphanumeric() || "_.@#".contains(c)) {
+            return None;
+        }
+        let (date_time, mut tail) = source.split_at_checked(16)?;
+        if !date_time
+            .bytes()
+            .zip(*b"0000-00-00T00:00")
+            .all(|(byte, expected)| match expected {
+                b'0' => byte.is_ascii_digit(),
+                b'T' => byte.eq_ignore_ascii_case(&expected),
+                _ => byte == expected,
+            })
+        {
+            return None;
+        }
+        if let [b':', b'0'..=b'9', b'0'..=b'9', ..] = tail.as_bytes() {
+            tail = &tail[3..];
+        }
+        if let Some(fraction) = tail.strip_prefix('.')
+            && fraction.starts_with(|c: char| c.is_ascii_digit())
+        {
+            tail = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        tail = match tail.as_bytes() {
+            [b'Z' | b'z', ..] => &tail[1..],
+            [
+                b'+' | b'-',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                b':',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                ..,
+            ] => &tail[6..],
+            _ => tail,
+        };
+        let text = &source[..source.len() - tail.len()];
+        (text.len() >= 8 + word.len()
+            && !tail.starts_with(|c: char| c.is_alphanumeric() || "_.:".contains(c)))
+        .then_some((start, text))
+    }
+    /// A bare word in an expression can be a date that needs another form.
+    fn check_operand_word(
+        &self,
+        start: usize,
+        word: &str,
+        context: ExpressionContext,
+    ) -> Result<()> {
+        let date = self.unquoted_timestamp(start, word);
+        if matches!(context, ExpressionContext::IntervalEndpoint)
+            && let Some((start, text)) = date
+            && let Some(message) = super::validate::endpoint_date_advice(text)
+        {
+            let mut diagnostic = Diagnostic::error("CQL_UNSUPPORTED_DURATION", message);
+            diagnostic.span = Some(Box::new(span(self.input, start, start + text.len())));
+            return Err(Failure {
+                diagnostic,
+                unsupported: true,
+            });
+        }
+        self.check_field_name(start, word).map_err(|mut failure| {
+            if matches!(context, ExpressionContext::Field | ExpressionContext::Value)
+                && let Some((_, text)) = date
+                && let Some(advice) = super::validate::numeric_date_advice(text)
+            {
+                failure.diagnostic.message += &format!(" {advice}");
+            }
+            failure
+        })
+    }
+    /// `bytes%1024` is one name to the platform, though it reads like a remainder.
+    fn advise_modulo_name(&mut self, start: usize, name: &str, calculation: bool) {
+        let mut parts = name.split('%');
+        let divisor = parts.next_back().unwrap_or_default();
+        if self.input[start..].starts_with('"')
+            || !name.contains('%')
+            || divisor.is_empty()
+            || parts.any(str::is_empty)
+            || !(calculation || divisor.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return;
+        }
+        let remainder = name.replace('%', " % ");
+        let quoted = quote(name);
+        let advice = if calculation {
+            format!(
+                "Put spaces around %: {remainder}. To read a field with this name, write getField({quoted})."
+            )
+        } else {
+            format!(
+                "Calculate it in a step before, as in remainder := {remainder}. To use a field with this name, write {quoted}."
+            )
+        };
+        let message =
+            format!("{name} is one field name here, so this calculates no remainder. {advice}");
+        let range = start..start + name.len();
+        self.advise("CQL_MODULO_SPACING", message, false, Some(range));
     }
     fn check_assignment_target(&mut self, start: usize, field: &str) -> Result<()> {
         self.check_field_name(start, field)?;
@@ -852,7 +967,7 @@ impl Parser<'_> {
         }
         self.rewind(start);
         if let Ok(name) = self.identifier() {
-            let adjacent_call = self.rest().starts_with('(');
+            let adjacent_call = self.rest().starts_with('(') && !name.contains('%');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
                 return Ok(Step::Assign {
@@ -913,6 +1028,7 @@ impl Parser<'_> {
             }
             if self.keyword("match") && self.eat("{") {
                 self.check_field_name(start, &name)?;
+                self.advise_modulo_name(start, &name, false);
                 let mut arms = Vec::new();
                 let mut unquoted_true = None;
                 loop {
@@ -1508,12 +1624,27 @@ impl Parser<'_> {
             }
             let start = p.pos;
             if let Ok(name) = p.identifier() {
-                if !p.input[start..].starts_with('"') && p.rest().starts_with('(') {
+                if !p.input[start..].starts_with('"')
+                    && p.rest().starts_with('(')
+                    && !name.contains('%')
+                {
                     return Ok(Filter::Call(p.call(name, start)?));
+                }
+                if p.input[start..].starts_with('"') && p.rest().starts_with('[') {
+                    let closed = p.pos;
+                    let path = p.probe(closed, |p| {
+                        p.name_letters(start);
+                        &p.input[closed..p.pos]
+                    });
+                    if !path.is_empty() {
+                        let indexed = quote(&format!("{name}{path}"));
+                        return p.fail(&format!("Write the index inside the double quotes: {indexed}."), false);
+                    }
                 }
                 for op in ["!=", ">=", "<=", "=", ">", "<"] {
                     if p.eat(op) {
                         p.check_field_name(start, &name)?;
+                        p.advise_modulo_name(start, &name, false);
                         p.space();
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name, op)?;
@@ -1901,13 +2032,17 @@ impl Parser<'_> {
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
                         Some("values") if spec.name == "in" => ExpressionContext::Compared,
+                        Some(arg @ ("start" | "end")) if spec.argument_kind(arg) == Some("t") => {
+                            ExpressionContext::IntervalEndpoint
+                        }
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
-                        Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
-                            ExpressionContext::Field
-                        }
-                        Some(_) => ExpressionContext::Text,
+                        Some(arg) => match spec.argument_role(arg) {
+                            ArgumentRole::Value => ExpressionContext::Text,
+                            ArgumentRole::Expression => ExpressionContext::Field,
+                            _ => ExpressionContext::Name,
+                        },
                         None => ExpressionContext::Value,
                     });
                     let value_start = p.pos;
@@ -2042,7 +2177,7 @@ impl Parser<'_> {
             .rest()
             .chars()
             .next()
-            .is_some_and(|c| c.is_alphanumeric() || "_.[".contains(c))
+            .is_some_and(|c| c.is_alphanumeric() || "_.[%".contains(c))
         {
             self.rewind(start);
             return None;
@@ -2072,7 +2207,9 @@ impl Parser<'_> {
                 let field = &self.input[start..end];
                 if !matches!(
                     context,
-                    ExpressionContext::Text | ExpressionContext::Compared
+                    ExpressionContext::Text
+                        | ExpressionContext::Compared
+                        | ExpressionContext::IntervalEndpoint
                 ) {
                     self.advisories.push(Advisory {
                         code: "CQL_UNARY_PLUS",
@@ -2118,7 +2255,7 @@ impl Parser<'_> {
                         fields.push(if self.eat("*") {
                             Value::Word("*".into())
                         } else {
-                            self.expression(0)?
+                            self.expression_in_context(0, ExpressionContext::Name)?
                         });
                         if self.eat("]") {
                             break;
@@ -2129,7 +2266,7 @@ impl Parser<'_> {
                 Value::Array(fields)
             } else {
                 let context = if name == "include" {
-                    ExpressionContext::Field
+                    ExpressionContext::Name
                 } else {
                     ExpressionContext::Value
                 };
@@ -2196,9 +2333,24 @@ impl Parser<'_> {
                     value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
             } else if p.eat("-") {
+                let separated = matches!(context, ExpressionContext::IntervalEndpoint)
+                    && (p.rest().starts_with(query_space)
+                        || p.rest().starts_with("//")
+                        || p.rest().starts_with("/*"));
+                let value = p.expression_in_context(9, inner_context)?;
+                if separated
+                    && (matches!(value, Value::Number(_))
+                        || value.text().is_some_and(super::plan::duration))
+                {
+                    p.pos = start + 1;
+                    return p.fail(
+                        "Put the minus sign immediately before the time value, as in -5m.",
+                        false,
+                    );
+                }
                 Value::Unary {
                     op: "-".into(),
-                    value: Box::new(p.expression_in_context(9, inner_context)?),
+                    value: Box::new(value),
                 }
             } else if p.rest().starts_with('+') {
                 p.positive_atom(context)?
@@ -2265,7 +2417,7 @@ impl Parser<'_> {
                         .split(bare_pattern_delimiter)
                         .next()
                         .unwrap_or_default();
-                    let value = if bare.contains(['*', '-', '/', '+', '%'])
+                    let value = if bare.contains(['*', '-', '/', '+', '%', ':'])
                         && !bare.parse::<f64>().is_ok_and(f64::is_finite)
                     {
                         match p.nested(|p| p.pattern(true))? {
@@ -2297,6 +2449,30 @@ impl Parser<'_> {
                 let before = p.pos;
                 let word = p.unquoted_identifier()?;
                 let adjacent_call = p.rest().starts_with('(');
+                if matches!(
+                    context,
+                    ExpressionContext::Field
+                        | ExpressionContext::Name
+                        | ExpressionContext::Value
+                ) && word.contains('%')
+                {
+                    if p.probe(p.pos, |p| {
+                        p.space();
+                        p.rest()
+                            .starts_with(|c: char| c.is_alphanumeric() || "_@#(\"".contains(c))
+                    }) {
+                        p.rewind(before);
+                        return p.fail(
+                            "Without a space before it, % belongs to the word it follows. Put spaces around % to calculate a remainder, as in a % b.",
+                            false,
+                        );
+                    }
+                    p.advise_modulo_name(
+                        before,
+                        &word,
+                        !matches!(context, ExpressionContext::Name),
+                    );
+                }
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
@@ -2320,9 +2496,7 @@ impl Parser<'_> {
                 } else if word.parse::<serde_json::Number>().is_ok() {
                     Value::Number(word)
                 } else {
-                    if matches!(context, ExpressionContext::Field) {
-                        p.check_field_name(before, &word)?;
-                    }
+                    p.check_operand_word(before, &word, context)?;
                     Value::Word(word)
                 }
             };

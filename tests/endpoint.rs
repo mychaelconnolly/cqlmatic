@@ -502,8 +502,6 @@ fn match_patterns_preserve_source_context() {
         );
     }
     for query in [
-        r#"#repo=example | user != /(?<x>a)/ | x=*"#,
-        r#"#repo=example | !(user = /(?<x>a)/) | x=*"#,
         r#"#repo match { "other" => user=* }"#,
         r#"#repo=example | #repo match { "other" => user=* }"#,
         r#"#repo match { "exam*" => user=* }"#,
