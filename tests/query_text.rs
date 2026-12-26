@@ -154,3 +154,51 @@ fn bracket_after_a_regex_is_a_syntax_error() {
     assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
     assert!(result.diagnostics[0].message.contains(r"\/"));
 }
+
+#[test]
+fn function_calls_require_adjacent_parentheses() {
+    for query in [
+        "error (status=500 or status=503)",
+        "error\t(status=500 or status=503)",
+        "error\n(status=500 or status=503)",
+        "error /* note */ (status=500 or status=503)",
+        "error/*note*/(status=500 or status=503)",
+        "error // note\n(status=500 or status=503)",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query:?}");
+    }
+    for gap in [" ", "\n", "\t", " /* note */ ", " // note\n"] {
+        let query = format!("count{gap}(a)");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query:?}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_BARE_FUNCTION_NAME")
+        );
+    }
+    for query in [
+        "x := lower (a)",
+        "x := lower\n(a)",
+        "x := lower/*note*/(a)",
+        "groupBy(user, function=count /* note */ (as=n))",
+        "x =~ regex (\"a\")",
+        "[n:=count ()]",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query:?}: {result:?}");
+        assert_eq!(
+            result.diagnostics[0].span.as_ref().unwrap().start,
+            query.rfind('(').unwrap()
+        );
+    }
+    for query in [
+        "x := lower(a)",
+        "groupBy(user, function=count(as=n))",
+        "x =~ regex(\"a\")",
+        "[n:=count()]",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+}
