@@ -2,6 +2,8 @@
 //! here meets a dead end, follows the printed step and goes on until the work is done.
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/relay_clock.rs"]
+mod relay_clock;
 
 use serde_json::{Value, json};
 use std::{
@@ -429,45 +431,7 @@ fn a_refused_start_after_an_unclear_error_leaves_the_search_unsettled() {
 
 /// Moves a saved run an hour back, so that its time limit has passed.
 fn let_the_time_run_out(state: &std::path::Path) {
-    let mut saved: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
-    let earlier = |at: &mut Value| {
-        if let Some(text) = at.as_str() {
-            let moved = cqlmatic::environment::parse_time(text).unwrap() - time::Duration::HOUR;
-            let format = &time::format_description::well_known::Rfc3339;
-            *at = json!(moved.format(format).unwrap());
-        }
-    };
-    earlier(&mut saved["created_at"]);
-    for period in saved["session"]["periods"].as_array_mut().unwrap() {
-        period
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-            .for_each(earlier);
-    }
-    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
-        earlier(&mut attempt["dispatched_at"]);
-    }
-    let session = &saved["session"];
-    let mut binding = serde_json::to_vec(&(
-        &saved["request_sha256"],
-        &saved["created_at"],
-        &saved["pack"],
-        &saved["receipt"],
-        &session["transport"],
-        &session["predecessor_sha256"],
-    ))
-    .unwrap();
-    if session["sparse_fieldset_fallback"] == true {
-        binding.extend(b"\0sparse-fieldset-fallback-v1");
-    }
-    if let Some(owner) = session.get("inventory_owner") {
-        binding.extend(b"\0inventory-owner-v1\0");
-        binding.extend(serde_json::to_vec(owner).unwrap());
-    }
-    binding.extend(b"\0bounded-discovery-v7");
-    saved["session"]["binding_sha256"] = json!(cqlmatic::sha256_hex(&binding));
-    fs::write(state, saved.to_string()).unwrap();
+    relay_clock::let_time_pass(state, 3600);
 }
 
 #[test]
@@ -489,8 +453,8 @@ fn a_reserved_search_is_not_offered_after_the_time_limit() {
     ));
     let step = next(&settled["action"]);
     assert_eq!(step, next(&dir.poll()));
-    assert!(step.contains("enough time"), "{step}");
-    dir.call(prepare(DAY, 10));
+    assert_names(step, "resume-discovery", &["run_index=0", "max_seconds"]);
+    dir.call(json!({"kind":"resume-discovery","run_index":0,"max_seconds":600}));
     assert_eq!(dir.finish(dir.poll())["state"], "complete");
 }
 
@@ -985,10 +949,12 @@ fn a_standalone_reserved_search_is_not_offered_after_the_time_limit() {
     assert!(step.contains("do not run"), "{step}");
     assert_names(step, "--settle-cancelled", &["not-started", "--answer"]);
     assert_names(step, "PROBE_ID=FILE", &REPORT[3..]);
-    assert_names(step, "new run", &NEW_RUN);
+    assert_names(step, "--resume", &["--max-seconds"]);
     let settled = relay.settle(&late);
-    assert_names(next(&settled), "max_seconds", &NEW_RUN);
-    assert!(!next(&settled).contains("--resume"), "{settled}");
+    assert_names(next(&settled), "--resume", &["--max-seconds"]);
+    let again = relay.reserve(&relay.run(&["--resume", "--max-seconds", "60"]));
+    let done = relay.answer(&again, &json!({"result":[{"events":10}]}));
+    assert_eq!(done["status"], "complete", "{done}");
 }
 
 #[test]

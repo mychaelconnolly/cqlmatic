@@ -72,6 +72,16 @@ fn brief_value(output: std::process::Output) -> Value {
     assert_eq!(output.stdout.last(), Some(&b'\n'));
     serde_json::from_slice(&output.stdout).unwrap()
 }
+/// A reply without the time of the run, which goes on between two calls.
+fn without_time(mut reply: Value) -> Value {
+    if let Some(cost) = reply["action"]["cost"].as_object_mut() {
+        cost.remove("time");
+    }
+    reply
+}
+fn reply_without_time(output: &std::process::Output) -> Value {
+    without_time(serde_json::from_slice(&output.stdout).unwrap())
+}
 fn brief_call(dir: &Path, action: Value) -> Value {
     brief_value(
         inventory_command(dir, action)
@@ -1255,7 +1265,12 @@ fn next_probe_rereads_an_outstanding_attempt_without_writing_or_charging() {
         first["action"]["probe"]["probe_id"]
     );
     assert_eq!(first["action"]["cost"]["searches"]["used"], 1);
-    assert_eq!(reread["action"]["cost"], first["action"]["cost"]);
+    for figure in ["searches", "answer_bytes"] {
+        assert_eq!(
+            reread["action"]["cost"][figure],
+            first["action"]["cost"][figure]
+        );
+    }
     assert_eq!(fs::read(&state).unwrap(), inventory_bytes);
     assert_eq!(fs::read(relay).unwrap(), relay_bytes);
     let file = fixture(&dir.0, "volume.json", json!({"result":[{"events":10}]}));
@@ -1311,7 +1326,12 @@ fn next_probe_refuses_wrong_ids_and_unusable_files_without_dispatching() {
     );
     assert_eq!(reread["action"]["probe"], first["action"]["probe"]);
     assert_eq!(reread["action"]["dispatched"], false);
-    assert_eq!(reread["action"]["cost"], first["action"]["cost"]);
+    for figure in ["searches", "answer_bytes"] {
+        assert_eq!(
+            reread["action"]["cost"][figure],
+            first["action"]["cost"][figure]
+        );
+    }
 
     let accepted = call(
         &dir.0,
@@ -1440,7 +1460,15 @@ fn next_probe_reports_a_blocked_reservation_after_saving_the_answer() {
     assert_eq!(compact["action"]["settled"], false);
     assert_eq!(compact["action"]["state"], "needs-probes");
     assert_eq!(compact["action"]["diagnostics"], action["diagnostics"]);
-    assert_eq!(brief_call(&dir.0, repeat), compact);
+    // The clock goes on between the two replies.
+    let without_time = |mut reply: Value| {
+        reply["action"]["cost"]["time"] = Value::Null;
+        reply
+    };
+    assert_eq!(
+        without_time(brief_call(&dir.0, repeat)),
+        without_time(compact)
+    );
     call(&dir.0, json!({"kind":"pause-discovery","run_index":0}));
     assert_eq!(
         call(&dir.0, source_run_request(4))["action"]["run_index"],
@@ -1448,8 +1476,10 @@ fn next_probe_reports_a_blocked_reservation_after_saving_the_answer() {
     );
 }
 
+const MORE_TIME: &str = "Submit resume-discovery with run_index=0 and max_seconds, 1 to 3600, to give this run more time. It keeps its answers.";
+
 #[test]
-fn next_probe_marks_an_expired_first_reservation_failed() {
+fn next_probe_pauses_a_run_whose_time_passed_before_its_first_search() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
     let request = source_run_request(4);
@@ -1463,15 +1493,13 @@ fn next_probe_marks_an_expired_first_reservation_failed() {
 
     let expired = call(&dir.0, json!({"kind":"next-probe"}));
     let action = &expired["action"];
-    assert_eq!(action["state"], "failed");
+    assert_eq!(action["state"], "paused");
     assert_eq!(action["settled"], false);
     assert_eq!(action["dispatched"], false);
     assert!(action.get("probe").is_none() && action.get("outstanding_probe_id").is_none());
+    assert_eq!(action["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(action["diagnostics"][0]["code"], "MCP_DEADLINE");
-    assert_eq!(
-        action["diagnostics"][0]["message"],
-        "Discovery time limit reached."
-    );
+    assert_eq!(action["next_action"], MORE_TIME);
     assert_eq!(action["cost"]["searches"]["used"], 0);
     assert_eq!(call(&dir.0, request)["action"]["run_index"], 1);
 }
@@ -1501,10 +1529,9 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
     );
     assert_eq!(action["diagnostics"][0]["code"], "MCP_DEADLINE");
     assert!(
-        action["next_action"]
-            .as_str()
-            .unwrap()
-            .contains("Once settlement is confirmed"),
+        action["next_action"].as_str().unwrap().ends_with(
+            "The answers are kept. If searches are left after that, submit resume-discovery with run_index=0 and max_seconds, 1 to 3600, to give this run more time."
+        ),
         "{action}"
     );
     let partial = fixture(&dir.0, "partial.json", json!({"result":[],"partial":true}));
@@ -1530,26 +1557,16 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
         &dir.0,
         json!({"kind":"next-probe","run_index":0,"answer":{"probe_id":action["outstanding_probe_id"],"result_file":result}}),
     );
-    assert_eq!(late["action"]["state"], "failed", "{late}");
-    assert_eq!(late["action"]["settled"], false);
+    // The unfinished answer paused the run. Its complete answer was the last one.
+    assert_eq!(late["action"]["state"], "paused", "{late}");
+    assert_eq!(late["action"]["settled"], true);
+    assert_eq!(late["action"].get("diagnostics"), None);
     assert_eq!(
         late["action"]["next_action"],
-        "Prepare a new discovery run with enough time for the selected sources."
+        "Submit resume-discovery with run_index=0 to continue this run."
     );
-    let reason = call(
-        &dir.0,
-        json!({"kind":"discovery-step","run_index":0,"answers":[]}),
-    );
-    assert_eq!(
-        reason["action"]["relay"]["diagnostics"][0]["code"],
-        "MCP_DEADLINE"
-    );
-    let fresh = call(&dir.0, request);
-    assert_eq!(fresh["action"]["run_index"], 1);
-    assert_eq!(
-        relay(&dir.0, fresh, &[], &[], None)["action"]["relay"]["status"],
-        "complete"
-    );
+    let done = call(&dir.0, json!({"kind":"resume-discovery"}));
+    assert_eq!(done["action"]["relay"]["status"], "complete");
 }
 
 #[test]
@@ -1593,12 +1610,8 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
     let poll = brief_call(&dir.0, json!({"kind":"next-probe","run_index":0}));
     assert_eq!(poll["action"]["state"], "paused");
     assert_eq!(poll["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
-    assert!(
-        poll["action"]["next_action"]
-            .as_str()
-            .unwrap()
-            .contains("Prepare a new")
-    );
+    assert_eq!(poll["action"]["next_action"], MORE_TIME);
+    assert_eq!(settled["action"]["next_action"], MORE_TIME);
     let resume = inventory_command(&dir.0, json!({"kind":"resume-discovery","run_index":0}))
         .arg("--brief")
         .output()
@@ -2161,8 +2174,8 @@ fn next_probe_reservation_redacts_pack_json_text() {
     pack["format_version"] = json!(marker);
     fs::write(active, serde_json::to_vec(&pack).unwrap()).unwrap();
     let action = json!({"kind":"next-probe"});
-    let full = call(&dir.0, action.clone());
-    assert_eq!(brief_call(&dir.0, action), full);
+    let full = without_time(call(&dir.0, action.clone()));
+    assert_eq!(without_time(brief_call(&dir.0, action)), full);
     assert!(!full.to_string().contains(marker));
     assert_eq!(
         full["action"]["diagnostics"][0],
@@ -2189,7 +2202,7 @@ fn next_probe_flags_match_json_for_dispatch_and_settlement() {
         first.status.success() && reserved.status.success(),
         "{first:?} {reserved:?}"
     );
-    assert_eq!(first.stdout, reserved.stdout);
+    assert_eq!(reply_without_time(&first), reply_without_time(&reserved));
     let reply: Value = serde_json::from_slice(&first.stdout).unwrap();
     let probe_id = reply["action"]["probe"]["probe_id"].as_str().unwrap();
     let result = fixture(
@@ -2217,7 +2230,7 @@ fn next_probe_flags_match_json_for_dispatch_and_settlement() {
         full.status.success() && brief.status.success(),
         "{full:?} {brief:?}"
     );
-    assert_eq!(full.stdout, brief.stdout);
+    assert_eq!(reply_without_time(&full), reply_without_time(&brief));
     let next: Value = serde_json::from_slice(&brief.stdout).unwrap();
     assert_eq!(next["action"]["settled"], true);
     assert_eq!(
@@ -2321,7 +2334,7 @@ fn next_probe_brief_matches_full_even_for_long_arguments() {
     assert!(full.status.success(), "{full:?}");
     assert!(brief.status.success(), "{brief:?}");
     assert!(brief.stderr.is_empty(), "{brief:?}");
-    assert_eq!(brief.stdout, full.stdout);
+    assert_eq!(reply_without_time(&brief), reply_without_time(&full));
     let reply: Value = serde_json::from_slice(&brief.stdout).unwrap();
     let query = reply["action"]["probe"]["arguments"]["query_string"]
         .as_str()
@@ -3781,7 +3794,7 @@ fn identical_paused_discovery_resumes_its_allowance_instead_of_replacing_it() {
 }
 
 #[test]
-fn identical_request_replaces_a_paused_run_that_used_its_whole_time_limit() {
+fn identical_request_replaces_a_run_without_answers_that_used_its_whole_time_limit() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
     let request = source_run_request(4);
@@ -3793,11 +3806,11 @@ fn identical_request_replaces_a_paused_run_that_used_its_whole_time_limit() {
     );
     shift_checkpoint_clock(relay_path, time::Duration::seconds(-125));
     call(&dir.0, json!({"kind":"pause-discovery"}));
-    // The paused run cannot continue, so nothing is kept by refusing the same request.
+    // The paused run has no answer, so nothing is kept by refusing the same request.
     assert_rejected(
         &dir.0,
         json!({"kind":"resume-discovery","run_index":0}),
-        "active-time budget expired",
+        "No answer is saved yet.",
     );
     let replacement = call(&dir.0, request);
     assert_eq!(replacement["action"]["run_index"], 1);
@@ -5219,7 +5232,7 @@ fn rejected_host_response_keeps_cleanup_pending_and_cannot_renew_discovery_budge
 }
 
 #[test]
-fn late_original_settles_retained_search_before_an_identical_new_run() {
+fn late_original_settles_the_retained_search_and_completes_its_run() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
     let prepared = prepare_source_run(&dir.0);
@@ -5281,18 +5294,12 @@ fn late_original_settles_retained_search_before_an_identical_new_run() {
         &dir.0,
         json!({"kind":"discovery-step","answers":[{"probe_id":probe["probe_id"],"result_file":original}]}),
     );
-    assert_eq!(settled["action"]["relay"]["status"], "failed");
-    assert_eq!(settled["action"]["relay"]["answered"], 0);
+    assert_eq!(settled["action"]["relay"]["status"], "paused");
+    assert_eq!(settled["action"]["relay"]["answered"], 1);
     assert!(settled["status"]["active_pack"].is_null());
-    let retained = fs::read(relay_path).unwrap();
     let resumed = call(&dir.0, json!({"kind":"resume-discovery"}));
-    assert_eq!(resumed["action"]["relay"]["status"], "failed");
-    let next = prepare_source_run(&dir.0);
-    assert_eq!(
-        next["status"]["discovery_runs"].as_array().unwrap().len(),
-        2
-    );
-    assert_eq!(fs::read(relay_path).unwrap(), retained);
+    assert_eq!(resumed["action"]["relay"]["status"], "complete");
+    assert!(resumed["status"]["active_pack"].is_object());
 }
 
 #[test]
@@ -8446,11 +8453,8 @@ fn inventory_deadline_transitions_cover_before_at_after_paused_and_reserved() {
         &state.created_at,
         time::Duration::seconds(120) + time::Duration::nanoseconds(1),
     );
-    assert!(cqlmatic::mcp::has_search_allowance(&state, &before_expiry).unwrap());
     assert!(!cqlmatic::mcp::time_limit_passed(&state, &before_expiry));
-    assert!(!cqlmatic::mcp::has_search_allowance(&state, &at_expiry).unwrap());
     assert!(cqlmatic::mcp::time_limit_passed(&state, &at_expiry));
-    assert!(!cqlmatic::mcp::has_search_allowance(&state, &after_expiry).unwrap());
     assert!(cqlmatic::mcp::time_limit_passed(&state, &after_expiry));
 
     // Active run aged partway through budget still reserves through the real CLI, then blocks after expiry.
@@ -8467,17 +8471,14 @@ fn inventory_deadline_transitions_cover_before_at_after_paused_and_reserved() {
         &reserved_state.created_at,
         time::Duration::seconds(120) + time::Duration::nanoseconds(1),
     );
-    assert!(cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_before).unwrap());
     assert!(!cqlmatic::mcp::time_limit_passed(
         &reserved_state,
         &reserved_before
     ));
-    assert!(!cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_at).unwrap());
     assert!(cqlmatic::mcp::time_limit_passed(
         &reserved_state,
         &reserved_at
     ));
-    assert!(!cqlmatic::mcp::has_search_allowance(&reserved_state, &reserved_after).unwrap());
     assert!(cqlmatic::mcp::time_limit_passed(
         &reserved_state,
         &reserved_after
@@ -8512,7 +8513,6 @@ fn inventory_deadline_transitions_cover_before_at_after_paused_and_reserved() {
     );
     let just_before_paused = cqlmatic::mcp::inspect_state(paused_relay).unwrap();
     let far_later = shift_rfc3339(&just_before_paused.created_at, time::Duration::hours(10));
-    assert!(cqlmatic::mcp::has_search_allowance(&just_before_paused, &far_later).unwrap());
     assert!(!cqlmatic::mcp::time_limit_passed(
         &just_before_paused,
         &far_later
@@ -8537,22 +8537,22 @@ fn inventory_deadline_transitions_cover_before_at_after_paused_and_reserved() {
         set_paused_active_duration(paused_relay, exact_or_over, time::Duration::hours(1));
         let paused_state = cqlmatic::mcp::inspect_state(paused_relay).unwrap();
         let check_now = shift_rfc3339(&paused_state.created_at, time::Duration::hours(2));
-        assert!(!cqlmatic::mcp::has_search_allowance(&paused_state, &check_now).unwrap());
         assert!(cqlmatic::mcp::time_limit_passed(&paused_state, &check_now));
         assert_rejected(
             &paused_dir.0,
             json!({"kind":"resume-discovery","run_index":0}),
-            "active-time budget expired",
+            "of 120 seconds used. No answer is saved yet. Submit resume-discovery with run_index=0",
         );
         let polled = brief_call(&paused_dir.0, json!({"kind":"next-probe","run_index":0}));
         assert_eq!(polled["action"]["state"], "paused");
         assert_eq!(polled["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
     }
-    let replacement = call(&paused_dir.0, request);
-    assert_eq!(replacement["action"]["run_index"], 1);
-    let reserved_after_replace = call(&paused_dir.0, json!({"kind":"next-probe"}));
-    assert_eq!(reserved_after_replace["action"]["run_index"], 1);
-    assert_eq!(reserved_after_replace["action"]["dispatched"], true);
+    call(
+        &paused_dir.0,
+        json!({"kind":"resume-discovery","max_seconds":120}),
+    );
+    let reserved_after_resume = call(&paused_dir.0, json!({"kind":"next-probe"}));
+    assert_eq!(reserved_after_resume["action"]["dispatched"], true);
 }
 
 #[test]
@@ -8565,11 +8565,9 @@ fn inventory_real_cli_wall_clock_deadline_expires_without_reservation_race() {
     // Slowness under load only increases elapsed wall time, so expiry is monotonic and race-free.
     std::thread::sleep(std::time::Duration::from_millis(1200));
     let expired = call(&dir.0, json!({"kind":"next-probe"}));
-    assert_eq!(expired["action"]["state"], "failed");
+    assert_eq!(expired["action"]["state"], "paused");
     assert_eq!(expired["action"]["diagnostics"][0]["code"], "MCP_DEADLINE");
-    let replacement = call(&dir.0, source_run_request(4));
-    assert_eq!(replacement["action"]["run_index"], 1);
+    call(&dir.0, json!({"kind":"resume-discovery","max_seconds":120}));
     let reserved = call(&dir.0, json!({"kind":"next-probe"}));
-    assert_eq!(reserved["action"]["run_index"], 1);
     assert_eq!(reserved["action"]["dispatched"], true);
 }

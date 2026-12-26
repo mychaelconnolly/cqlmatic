@@ -612,10 +612,12 @@ fn quiet_reopen() {
     let after_first = hashes(&dir);
     let second = call(&dir, json!({"kind":"discovery-step","answers":[]}));
     assert!(hashes(&dir) == after_first);
-    assert_eq!(
-        first["action"]["relay"]["cost"],
-        second["action"]["relay"]["cost"]
-    );
+    for figure in ["searches", "answer_bytes"] {
+        assert_eq!(
+            first["action"]["relay"]["cost"][figure],
+            second["action"]["relay"]["cost"][figure]
+        );
+    }
     assert_eq!(
         first["action"]["quiet_sources"],
         second["action"]["quiet_sources"]
