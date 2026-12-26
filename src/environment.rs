@@ -869,7 +869,7 @@ pub fn linked_stale(pack: &Pack, ids: &[String]) -> bool {
     linked_stale_in(&pack.data.provenance, ids)
 }
 
-type MeasurementKey = (
+pub(crate) type MeasurementKey = (
     time::OffsetDateTime,
     time::OffsetDateTime,
     time::OffsetDateTime,
