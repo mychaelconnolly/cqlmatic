@@ -13,6 +13,305 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
+fn regex_delimiters_respect_character_classes() {
+    use cqlmatic::language::parser::parse_with_line_comments;
+
+    for query in [
+        r"url=/^https?:[/][/](?<host>[^/]+)/ | select(host)",
+        r"path=/[\\/]tmp[\\/]/i",
+        r"path=/[\]/]x/",
+        r"path=/[//|]x/ | count()",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    for query in ["x=/[]/]x/", "x=/[^]/]x/"] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+    let query = "path=/[//]x/ // comment";
+    let (_, comments) = parse_with_line_comments(query).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(&query[comments[0].clone()], "// comment");
+}
+
+#[test]
+fn star_prefixed_arguments_are_patterns_and_infix_stars_still_multiply() {
+    use cqlmatic::language::parser::parse;
+
+    for (query, equivalent) in [
+        ("select(*)", r#"select("*")"#),
+        ("select(*.name)", r#"select("*.name")"#),
+        (
+            "wildcard(pattern=*foo/bar*)",
+            r#"wildcard(pattern="*foo/bar*")"#,
+        ),
+        ("wildcard(pattern=*a+b)", r#"wildcard(pattern="*a+b")"#),
+        ("selectLast([*])", r#"selectLast(["*"])"#),
+        (
+            "selectFromMax(@timestamp, include=*)",
+            r#"selectFromMax(@timestamp, include="*")"#,
+        ),
+        (
+            "in(field=FileName, values=[*shell*, *a*b])",
+            r#"in(field=FileName, values=["*shell*", "*a*b"])"#,
+        ),
+        ("score := units*price", "score := units * price"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            parse(query).unwrap().render(),
+            parse(equivalent).unwrap().render(),
+            "{query}"
+        );
+    }
+    for query in [
+        "select(a*)",
+        "select(a*b)",
+        "wildcard(a*b)",
+        "in(field=x, values=[a*])",
+    ] {
+        assert_ne!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+
+    let result = check("select(host) | selectLast([*]) | table([host])");
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+}
+
+#[test]
+fn star_arguments_apply_unquoted_pattern_quote_rules() {
+    for query in [
+        "in(FileName, values=[*'cmd'*])",
+        "select(*'x')",
+        "in(FileName, values=[*a`b*])",
+        "in(FileName, values=[*a“b*])",
+        "in(FileName, values=[*a”b*])",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+    assert_eq!(
+        check("in(FileName, values=[*a’b*])").outcome,
+        Outcome::Ready
+    );
+}
+
+#[test]
+fn defaults_in_filters_and_arguments_use_the_supplied_text() {
+    use cqlmatic::language::parser::parse;
+
+    for (query, equivalent) in [
+        (r#"user=?{actor=""}"#, r#"user="""#),
+        (r#"user!=?{actor=""}"#, r#"user!="""#),
+        (r#"user=pre?{actor=""}post"#, "user=prepost"),
+        (r#"user=?{actor="/alice/"}"#, r#"user="/alice/""#),
+        (r#"user=?{actor="prefix//"}"#, r#"user="prefix//""#),
+        ("in(user, values=?{actor=*})", r#"in(user, values="*")"#),
+        ("in(user, values=?{actor-id=*})", r#"in(user, values="*")"#),
+        ("user=?{actor-id=alice}", r#"user="alice""#),
+        ("in(user, values=?{actor=a-b})", r#"in(user, values="a-b")"#),
+        ("in(user, values=?{actor=a/b})", r#"in(user, values="a/b")"#),
+        ("in(user, values=?{actor=a+b})", r#"in(user, values="a+b")"#),
+        ("in(user, values=?{actor=a%b})", r#"in(user, values="a%b")"#),
+        (
+            "in(user, values=[?{actor=part-1/part-2}])",
+            r#"in(user, values=["part-1/part-2"])"#,
+        ),
+        ("test(score > ?{threshold=1e-2})", "test(score > 1e-2)"),
+        (
+            "in(user, values=?{actor=alice*})",
+            r#"in(user, values="alice*")"#,
+        ),
+        (r#"in(user, values=?{actor=""})"#, r#"in(user, values="")"#),
+    ] {
+        assert_eq!(
+            parse(query).unwrap().render(),
+            parse(equivalent).unwrap().render(),
+            "{query}"
+        );
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+    assert!(
+        check(r#"user!=?{actor=""}"#)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_EMPTY_STRING_NEGATION")
+    );
+    for query in [
+        "user=?{actor=/alice/}",
+        "in(user, values=?{actor=/alice/})",
+        "user=?{actor=}",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+    assert_eq!(
+        check(r#"in(user, values=?{actor="/alice/"})"#).outcome,
+        Outcome::Ready
+    );
+}
+
+#[test]
+fn unresolved_parameters_name_a_complete_example() {
+    use cqlmatic::language::parser::parse;
+
+    for (query, example) in [
+        ("user=?actor", r#"?{actor="*"}"#),
+        ("in(user, values=?actor)", "?{actor=VALUE}"),
+        ("user=?actor-id", r#"?{actor-id="*"}"#),
+        ("in(user, values=?actor-id)", "?{actor-id=VALUE}"),
+        (r#"user=?"Search Text""#, r#"?{"Search Text"="*"}"#),
+        ("x > ?limit", "?{limit=VALUE}"),
+        ("head(?n)", "?{n=VALUE}"),
+        ("regex(?p, field=x)", "?{p=VALUE}"),
+        ("bucket(span=?p)", "?{p=VALUE}"),
+        ("cidr(x, subnet=?net)", "?{net=VALUE}"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}");
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNSUPPORTED_PARAMETER")
+            .unwrap();
+        assert!(
+            diagnostic.message.contains(example),
+            "{query}: {diagnostic:?}"
+        );
+        if example.contains("=VALUE") {
+            assert!(
+                diagnostic.message.contains("replace VALUE"),
+                "{diagnostic:?}"
+            );
+        }
+    }
+    let query = r#"user=?"Search Text""#;
+    assert_eq!(parse(query).unwrap().render(), r#"user = ?"Search Text""#);
+}
+
+#[test]
+fn correlation_links_are_not_scalar_comparisons() {
+    for query in ["test(a <=> b)", "same := a <=> b", "same := (a <=> b)"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.message.contains("==")),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "test(a == b)",
+        "correlate(A: { x=1 }, B: { y=2 | aid <=> A.aid }, sequence=true, within=10m)",
+    ] {
+        assert_eq!(
+            check(query).validation.status,
+            Acceptance::Accepted,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn match_predicates_read_the_arm_field_and_do_not_catch_every_event() {
+    for query in [
+        "port match { in(values=[22, 3389]) => result := 1 }",
+        r#"ip match { cidr(subnet="192.0.2.0/24") => result := 1 }"#,
+        "port match { !in(values=[22, 3389]) => result := 1 }",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_CASE_NO_DEFAULT"),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "port match { in(port, values=[22]) => * }",
+        "port match { count() => * }",
+        r#"port match { regex("x") => * }"#,
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+    for (query, outcome) in [
+        (
+            "select(host) | port match { in(values=[22]) => * }",
+            Outcome::NeedsFix,
+        ),
+        (
+            "select(port) | port match { in(values=[22]) => * }",
+            Outcome::Ready,
+        ),
+        (
+            "select(port) | host match { in(field=port, values=[22]) => * }",
+            Outcome::Ready,
+        ),
+    ] {
+        assert_eq!(check(query).outcome, outcome, "{query}");
+    }
+    let query = "port match { in(values=[22]) => * }";
+    let canonical = cqlmatic::language::parser::parse(query).unwrap().render();
+    assert!(!canonical.contains("field="), "{canonical}");
+    assert_eq!(check(&canonical).outcome, Outcome::Ready, "{canonical}");
+}
+
+#[test]
+fn match_guard_calls_allow_negation_and_require_an_attached_parenthesis() {
+    use cqlmatic::language::parser::parse;
+
+    for call in [r#"in(values=["a"])"#, r#"cidr(subnet="192.0.2.0/24")"#] {
+        let query = |prefix: &str| format!("x match {{ {prefix}{call} => y:=1; * => y:=2 }}");
+        let canonical = parse(&query("!")).unwrap().render();
+        for prefix in ["not ", "NOT "] {
+            let query = query(prefix);
+            assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
+            assert_eq!(parse(&query).unwrap().render(), canonical, "{query}");
+        }
+    }
+    for prefix in ["", "! ", "not ", "NOT "] {
+        let query = format!(r#"x match {{ {prefix}in (values=["a"]) => y:=1; * => y:=2 }}"#);
+        assert_eq!(check(&query).outcome, Outcome::Invalid, "{query}");
+    }
+}
+
+#[test]
+fn a_negated_match_guard_does_not_prove_field_presence() {
+    let result = check(r#"x match { !in(values=["a"]) => x != ""; * => * }"#);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_EMPTY_STRING_NEGATION")
+    );
+}
+
+#[test]
+fn split_accepts_an_empty_root_array_field() {
+    let query = r#"parseJson() | split(field="")"#;
+    assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    assert_eq!(check(r#"select(field="")"#).outcome, Outcome::Invalid);
+}
+
+#[test]
+fn only_unquoted_true_is_a_match_fallback() {
+    for (guard, warns) in [("true", false), ("*", false), (r#""true""#, true)] {
+        let query =
+            format!(r#"event.action match {{ "deny" => result := 1; {guard} => result := 2 }}"#);
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_CASE_NO_DEFAULT"),
+            warns,
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn free_text_must_precede_the_first_aggregate() {
     for query in [
         r#""Lorem ipsum dolor" | tail(200) | "sit amet, consectetur""#,
@@ -159,14 +458,6 @@ fn dollar_text_in_patterns_strings_regex_and_comments_remains_supported() {
 
 #[test]
 fn unresolved_parameters_are_coverage_gaps_in_typed_and_nested_arguments() {
-    let quoted_name = check("message=?\"Search Text\"");
-    assert_eq!(quoted_name.outcome, Outcome::Invalid);
-    assert!(
-        quoted_name
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_SYNTAX")
-    );
     for query in [
         "host=?host",
         "size > ?threshold",
@@ -310,7 +601,7 @@ fn documented_bare_wildcard_patterns_remain_literal_function_arguments() {
     };
     for (query, expected) in [
         ("wildcard(field=UserName,pattern=*foo*)", "*foo*"),
-        ("wildcard(field=UserName,pattern=foo*)", "foo*"),
+        (r#"wildcard(field=UserName,pattern="foo*")"#, "foo*"),
         (
             "wildcard(field=animal,pattern=*h*rse*,ignoreCase=true)",
             "*h*rse*",
@@ -327,7 +618,7 @@ fn documented_bare_wildcard_patterns_remain_literal_function_arguments() {
             "*foo*",
         ),
         (
-            "wildcard(pattern=*foo*// ignored )\n,field=UserName)",
+            "wildcard(pattern=*foo* // ignored )\n,field=UserName)",
             "*foo*",
         ),
     ] {
@@ -399,6 +690,8 @@ fn standalone_and_field_shorthand_negation_use_the_existing_filter_ast() {
 fn wildcard_shorthand_does_not_change_other_argument_or_literal_boundaries() {
     for query in [
         "value := 2 * 3",
+        "in(field=UserName,values=[*foo*])",
+        r#"wildcard(field=*foo*,pattern="foo")"#,
         "*foo*",
         "message=*foo*",
         "\"!wildcard(pattern=*foo*)\"",
@@ -417,9 +710,9 @@ fn wildcard_shorthand_does_not_change_other_argument_or_literal_boundaries() {
         );
     }
     for query in [
-        "in(field=UserName,values=[*foo*])",
+        "in(field=UserName,values=[foo*])",
+        "wildcard(pattern=*foo*// comment\n,field=UserName)",
         "sum(field=foo*bar)",
-        "wildcard(field=*foo*,pattern=\"foo\")",
         "wildcard(pattern=*foo* | count())",
         "wildcard(pattern=*foo*,field=UserName) OR !in(UserName,values=[\"ERROR\"])",
         "wildcard(pattern=?pattern)",

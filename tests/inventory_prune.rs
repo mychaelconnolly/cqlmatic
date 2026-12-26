@@ -55,6 +55,14 @@ impl Inventory {
             .unwrap()
     }
 
+    fn status(&self) -> Output {
+        cli_support::binary_in(env!("CARGO_BIN_EXE_cqlmatic"), &self.root)
+            .args(["status", "--json", "--state"])
+            .arg(&self.state)
+            .output()
+            .unwrap()
+    }
+
     fn read(&self) -> InventoryState {
         serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap()
     }
@@ -161,6 +169,95 @@ fn ok(output: Output) -> Value {
 
 fn prune(dry_run: bool) -> Value {
     json!({"kind":"prune","dry_run":dry_run})
+}
+
+#[test]
+fn imports_refuse_damaged_or_missing_snapshots_without_changing_state() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let active = inventory.read().active_pack.unwrap().path;
+    let before = fs::read(&inventory.state).unwrap();
+    let incoming = inventory.import_action(3);
+    let refuse = |code: &str| {
+        let result = inventory.request(incoming.clone(), &[]);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(fs::read(&inventory.state).unwrap(), before);
+    };
+    let original = fs::read(&retained).unwrap();
+    fs::remove_file(&retained).unwrap();
+    refuse("INVENTORY_INPUT");
+
+    let damaged = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        let at = bytes.windows(8).position(|w| w == b"Source 1").unwrap();
+        bytes[at] = b'X';
+        bytes
+    };
+    fs::write(&retained, damaged(&original)).unwrap();
+    refuse("PACK_DIGEST");
+    fs::write(&retained, &original).unwrap();
+
+    let active_bytes = fs::read(&active).unwrap();
+    fs::write(&active, damaged(&active_bytes)).unwrap();
+    refuse("PACK_DIGEST");
+    fs::write(&active, &original).unwrap();
+    refuse("INVENTORY_EVIDENCE");
+    fs::write(&active, &active_bytes).unwrap();
+    fs::write(&retained, &active_bytes).unwrap();
+    refuse("INVENTORY_EVIDENCE");
+}
+
+#[test]
+fn status_refuses_a_damaged_active_pack_and_one_of_another_environment() {
+    let inventory = Inventory::new();
+    inventory.imports();
+    let active = inventory.read().active_pack.unwrap().path;
+    let refuse = |code: &str, message: &str| {
+        let result = inventory.status();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(diagnostic["message"], message);
+    };
+    ok(inventory.status());
+
+    let mut pack: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    pack["data"]["sources"][0]["name"] = json!("Changed");
+    fs::write(&active, serde_json::to_vec(&pack).unwrap()).unwrap();
+    refuse("PACK_DIGEST", "Pack content digest does not match.");
+
+    let mut pack: Pack = serde_json::from_value(pack).unwrap();
+    pack.environment.tenant = "1".repeat(32);
+    pack.content_digest = pack.digest().unwrap();
+    fs::write(&active, serde_json::to_vec(&pack).unwrap()).unwrap();
+    refuse(
+        "INVENTORY_EVIDENCE",
+        "Referenced pack belongs to another target environment.",
+    );
+}
+
+#[test]
+fn import_after_prune_does_not_read_the_removed_snapshot() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let result = ok(inventory.request(prune(false), &[]));
+    assert_eq!(result["action"]["removed_count"], 1);
+    assert!(!retained.exists());
+    let result = ok(inventory.request(inventory.import_action(3), &[]));
+    assert_eq!(result["action"]["pack_updated"], true);
+    assert!(inventory.read().packs[0].pruned_at.is_some());
+}
+
+#[test]
+fn import_accepts_a_reformatted_retained_pack() {
+    let inventory = Inventory::new();
+    let retained = inventory.imports();
+    let pack = storage::read_pack(&retained).unwrap();
+    fs::write(retained, serde_json::to_vec(&pack).unwrap()).unwrap();
+    let result = ok(inventory.request(inventory.import_action(3), &[]));
+    assert_eq!(result["action"]["pack_updated"], true);
 }
 
 #[test]

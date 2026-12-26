@@ -755,7 +755,6 @@ fn only_non_assigning_filter_calls_can_precede_kind_separation() {
     for query in [
         r#"#repo=fw_repo | regex("(?<kind>.*)", field=src) | kind=a | top(dst)"#,
         r#"#repo=fw_repo | regex("a", field=src, strict=false) | groupBy([kind])"#,
-        r#"#repo=fw_repo | test(src == "a") | groupBy([kind])"#,
         r#"#repo=fw_repo | match(file="labels.csv", field=user) | groupBy([kind])"#,
         r#"#repo=fw_repo | eval(kind="a") | kind=a | top(dst)"#,
     ] {
@@ -769,7 +768,7 @@ fn only_non_assigning_filter_calls_can_precede_kind_separation() {
         assert_eq!(ambiguity(&result).severity, Severity::Info, "{query}");
     }
     let filtered = check(
-        r#"#repo=fw_repo | in(src, values=["a"]) | regex("a", field=src) | wildcard("a", field=src) | kind=a | top(dst)"#,
+        r#"#repo=fw_repo | in(src, values=["a"]) | regex("a", field=src) | wildcard("a", field=src) | test(src == "a") | kind=a | top(dst)"#,
         Some(&pack),
         false,
     );

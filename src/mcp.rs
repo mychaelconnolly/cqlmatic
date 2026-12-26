@@ -865,7 +865,10 @@ use crate::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
+const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v7";
+/// The plan of 0.1.17 through 0.1.20: field listings that failed above 4,000 names, or kept the
+/// first 4,000 with `partial_listing`. Its checkpoints stay readable.
+const SHORT_LISTING_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
 /// The plan of 0.1.16: combined volume-dataset base searches without bounded partial listings.
 /// Its checkpoints stay readable.
 const PREVIOUS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v5";
@@ -877,6 +880,8 @@ const SEPARATE_VOLUME_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v4";
 const SAMPLELESS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v3";
 /// The plan of earlier builds: measured each source in turn. Its checkpoints stay readable.
 const EARLIER_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v2";
+/// The releases that wrote the short-listing plan.
+const SHORT_LISTING_PRODUCERS: [&str; 4] = ["0.1.17", "0.1.18", "0.1.19", "0.1.20"];
 /// The only release that wrote the previous plan.
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 /// The only release that wrote the separate-volume plan.
@@ -893,23 +898,24 @@ mod session;
 pub(crate) use native_proof::verify_retained_native_census_identity;
 pub use native_proof::{
     NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
-    verify_native_census, verify_native_census_identity, verify_native_proof,
-    verify_native_snapshot,
+    retained_native_snapshot_identity, verify_native_census, verify_native_census_identity,
+    verify_native_proof, verify_native_quiet_run, verify_native_snapshot,
 };
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
     NativeSettlementEvidence, NativeSettlementKind, NativeTerminalRecord, NativeTerminalSource,
-    ProviderCorrelation, ProviderCorrelationKind, native_cleanup_status, settle_native,
-    write_native_lookup,
+    ProviderCorrelation, ProviderCorrelationKind, native_cleanup_status, native_failure_report,
+    settle_native, write_native_lookup,
 };
 pub use session::has_search_allowance;
 pub use session::{
     DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
-    dispatch_inventory, earlier_release_ended, has_in_flight, init_inventory_resumable,
-    init_resumable, inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe,
-    is_resumable, outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup,
-    resumable_info, resumable_request, resume, resume_inventory, run_native, settle_cancelled,
-    step_resumable, time_limit_passed,
+    dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
+    init_inventory_resumable, init_resumable, inspect_inventory_owner,
+    inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
+    native_resume_sign_in_error, outstanding_probe_id, outstanding_refusal, pause,
+    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
+    run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1065,6 +1071,9 @@ pub struct StepOutput {
     pub probes: Vec<Value>,
     pub active_pack_updated: bool,
     pub diagnostics: Vec<Diagnostic>,
+    /// Set when a native run ended with zero events for every selected source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
     #[serde(skip)]
     pub completion: Option<VerifiedCompletion>,
     #[serde(skip)]
@@ -1072,6 +1081,9 @@ pub struct StepOutput {
     /// Sources whose accepted volume answer was zero; `None` for an earlier-plan checkpoint.
     #[serde(skip)]
     pub quiet_source_ids: Option<Vec<String>>,
+    /// Sources whose accepted volume answer showed events, under the same plans.
+    #[serde(skip)]
+    pub events_source_ids: Vec<String>,
 }
 impl StepOutput {
     pub fn exit_code(&self) -> i32 {
@@ -1182,8 +1194,10 @@ pub fn ended_at_row_limit(state: &State) -> bool {
             .is_some_and(|d| d.code == "MCP_DEADLINE")
         && state.answers.values().any(|answer| {
             answer.outcome == "failed"
-                && normalized_answer(answer)
-                    .is_ok_and(|result| result.is_ok_and(|result| result.rows.len() >= 10_000))
+                && normalized_answer(answer).is_ok_and(|result| {
+                    result
+                        .is_ok_and(|result| result.rows.len() > discovery::row_limit(&answer.query))
+                })
         })
 }
 
@@ -1310,14 +1324,28 @@ fn digest(request: &DiscoverRequest) -> String {
 fn state_bytes(state: &State) -> Result<Vec<u8>, Diagnostic> {
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|_| Diagnostic::error("LOCAL_SERIALIZATION", "Cannot serialize MCP state."))?;
-    let limit = state_byte_limit();
-    if bytes.len() as u64 + 1 > limit {
-        return Err(Diagnostic::error(
-            "LOCAL_SIZE",
-            "MCP state exceeds its byte budget.",
-        ));
+    if bytes.len() as u64 + 1 > state_byte_limit() {
+        return Err(too_large(None));
     }
     Ok(bytes)
+}
+const RUN_SIZE: &str = "DISCOVERY_RUN_SIZE";
+/// The map would hold too many records or bytes.
+const PACK_SIZE: &str = "PACK_SIZE";
+
+/// The map will hold too many records, or the run will not fit in its checkpoint, which holds every
+/// answer, the whole map and a receipt.
+fn too_large(sources: Option<usize>) -> Diagnostic {
+    if sources == Some(1) {
+        return Diagnostic::error(
+            "DISCOVERY_MAP_FULL",
+            "The map has no room for this source. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map the source in a separate inventory or pack.",
+        );
+    }
+    Diagnostic::error(
+        RUN_SIZE,
+        "This run is too large to save. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map each of its sources in a separate run.",
+    )
 }
 fn state_byte_limit() -> u64 {
     #[cfg(test)]
@@ -1652,6 +1680,63 @@ fn inspect_checkpoint(
     Ok(state)
 }
 
+pub(crate) fn known_historical_producer(producer: &str) -> bool {
+    matches!(
+        producer,
+        "0.1.0"
+            | "0.1.1"
+            | "0.1.2"
+            | "0.1.3"
+            | "0.1.4"
+            | "0.1.5"
+            | "0.1.6"
+            | "0.1.7"
+            | "0.1.8"
+            | "0.1.9"
+            | "0.1.10"
+            | "0.1.11"
+            | "0.1.12"
+            | "0.1.13"
+            | "0.1.14"
+            | "0.1.15"
+            | "0.1.16"
+            | "0.1.17"
+            | "0.1.18"
+            | "0.1.19"
+            | "0.1.20"
+    )
+}
+
+fn compatible_resumable_producer(producer: &str) -> bool {
+    known_historical_producer(producer)
+        && !matches!(
+            producer,
+            "0.1.0" | "0.1.1" | "0.1.2" | "0.1.3" | "0.1.4" | "0.1.5"
+        )
+}
+
+/// Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the sampleless
+/// one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through 0.1.20 the
+/// short-listing one, and this build the current one.
+fn checkpoint_plan_accepts_producer(algorithm: &str, writer: &str, reader: &str) -> bool {
+    match algorithm {
+        DISCOVERY_ALGORITHM => writer == reader,
+        SHORT_LISTING_DISCOVERY_ALGORITHM => SHORT_LISTING_PRODUCERS.contains(&writer),
+        PREVIOUS_DISCOVERY_ALGORITHM => writer == PREVIOUS_PRODUCER,
+        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => writer == SEPARATE_VOLUME_PRODUCER,
+        SAMPLELESS_DISCOVERY_ALGORITHM => writer == SAMPLELESS_PRODUCER,
+        // 0.1.14 through 0.1.20 never wrote the earlier plan; this build's own history may
+        // carry it.
+        _ => {
+            writer == reader
+                || !matches!(
+                    writer,
+                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
+                ) && !SHORT_LISTING_PRODUCERS.contains(&writer)
+        }
+    }
+}
+
 fn inspect_checkpoint_bytes(
     bytes: &[u8],
     producer: &str,
@@ -1674,6 +1759,7 @@ fn inspect_checkpoint_bytes(
                 .is_some_and(|plan| {
                     [
                         DISCOVERY_ALGORITHM,
+                        SHORT_LISTING_DISCOVERY_ALGORITHM,
                         PREVIOUS_DISCOVERY_ALGORITHM,
                         SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
                         SAMPLELESS_DISCOVERY_ALGORITHM,
@@ -1692,85 +1778,22 @@ fn inspect_checkpoint_bytes(
     // Producer compatibility permits inspection, never cross-version lifecycle changes.
     let compatible_history = match state.schema_version {
         STATE_SCHEMA_VERSION => {
-            state.session.is_none()
-                && matches!(
-                    state.producer_version.as_str(),
-                    "0.1.0"
-                        | "0.1.1"
-                        | "0.1.2"
-                        | "0.1.3"
-                        | "0.1.4"
-                        | "0.1.5"
-                        | "0.1.6"
-                        | "0.1.7"
-                        | "0.1.8"
-                        | "0.1.9"
-                        | "0.1.10"
-                        | "0.1.11"
-                        | "0.1.12"
-                        | "0.1.13"
-                        | "0.1.14"
-                        | "0.1.15"
-                        | "0.1.16"
-                        | "0.1.17"
-                        | "0.1.18"
-                        | "0.1.19"
-                )
+            state.session.is_none() && known_historical_producer(&state.producer_version)
         }
-        3 => matches!(
-            state.producer_version.as_str(),
-            "0.1.6"
-                | "0.1.7"
-                | "0.1.8"
-                | "0.1.9"
-                | "0.1.10"
-                | "0.1.11"
-                | "0.1.12"
-                | "0.1.13"
-                | "0.1.14"
-                | "0.1.15"
-                | "0.1.16"
-                | "0.1.17"
-                | "0.1.18"
-                | "0.1.19"
-        ),
+        3 => compatible_resumable_producer(&state.producer_version),
         _ => false,
-    };
-    // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
-    // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, and
-    // 0.1.17 through 0.1.19 and this build the current one.
-    let plan_producer = match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => {
-            state.producer_version == producer
-                || matches!(
-                    state.producer_version.as_str(),
-                    "0.1.17" | "0.1.18" | "0.1.19"
-                )
-        }
-        PREVIOUS_DISCOVERY_ALGORITHM => state.producer_version == PREVIOUS_PRODUCER,
-        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => state.producer_version == SEPARATE_VOLUME_PRODUCER,
-        SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
-        // 0.1.14 through 0.1.19 never wrote the earlier plan; this build's own history may
-        // carry it.
-        _ => {
-            state.producer_version == producer
-                || !matches!(
-                    state.producer_version.as_str(),
-                    SAMPLELESS_PRODUCER
-                        | SEPARATE_VOLUME_PRODUCER
-                        | PREVIOUS_PRODUCER
-                        | "0.1.17"
-                        | "0.1.18"
-                        | "0.1.19"
-                )
-        }
     };
     if state.format != "cqlmatic-mcp-state"
         || ![STATE_SCHEMA_VERSION, 3].contains(&state.schema_version)
         || (state.schema_version == 3) != state.session.is_some()
         || (state.producer_version != producer && !compatible_history)
-        || !plan_producer
-        || (state.discovery_algorithm != DISCOVERY_ALGORITHM
+        || !checkpoint_plan_accepts_producer(
+            &state.discovery_algorithm,
+            &state.producer_version,
+            producer,
+        )
+        || (![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
+            .contains(&state.discovery_algorithm.as_str())
             && (state.request.scout_only
                 || state.request.scout_repository.is_some()
                 || state.request.partial_listing
@@ -1848,9 +1871,10 @@ fn inspect_checkpoint_bytes(
         }
         // Replay ingestion's deadline precedence while still checking the raw capture hash.
         let normalized = normalized_answer(answer)?;
+        let row_limit = discovery::row_limit(&answer.query);
         match elapsed(&state, &answer.ingested_at).and(normalized) {
             Ok(value)
-                if value.rows.len() >= 10_000
+                if value.rows.len() > row_limit
                     && answer.outcome == "failed"
                     && answer
                         .diagnostic
@@ -1858,7 +1882,7 @@ fn inspect_checkpoint_bytes(
                         .is_some_and(|d| d.code == "SEARCH_ROW_LIMIT")
                     && answer.trace_id.is_none() => {}
             Ok(value)
-                if value.rows.len() < 10_000
+                if value.rows.len() <= row_limit
                     && answer.outcome == "complete"
                     && answer.diagnostic.is_none()
                     && answer.trace_id == value.trace_id => {}
@@ -1944,6 +1968,9 @@ pub fn cost(state: &State, ready: usize) -> Cost {
     // An earlier-plan checkpoint keeps the figures of its own plan.
     let (expected_low, minimum_all_live, expected_high) = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => figures(discovery::expected_searches(&state.request)),
+        SHORT_LISTING_DISCOVERY_ALGORITHM => {
+            figures(discovery::short_listing_plan_searches(&state.request))
+        }
         PREVIOUS_DISCOVERY_ALGORITHM => figures(discovery::previous_plan_searches(&state.request)),
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => {
             figures(discovery::separate_volume_plan_searches(&state.request))
@@ -1985,6 +2012,19 @@ pub fn cost(state: &State, ready: usize) -> Cost {
             }),
     }
 }
+/// Whether a native run ended, with evidence to import, because every selected source had zero events.
+fn ended_all_quiet(state: &State) -> bool {
+    state.status == "failed"
+        && native_proof::native_checkpoint_algorithm(&state.discovery_algorithm)
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+        && state
+            .failure
+            .as_ref()
+            .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES)
+}
 fn progress(
     state: &State,
     status: &'static str,
@@ -2002,6 +2042,7 @@ fn progress(
         } else {
             "mcp"
         },
+        next_action: ended_all_quiet(state).then_some(native_proof::ALL_QUIET_IMPORT),
         status,
         answered: state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len()),
         max_queries: state.request.max_queries,
@@ -2026,6 +2067,7 @@ fn progress(
         }),
         terminal_failure: status == "failed" && state.status == "failed",
         quiet_source_ids: quiet_source_ids(state).ok().flatten(),
+        events_source_ids: events_source_ids(state).unwrap_or_default(),
     }
 }
 
@@ -2035,7 +2077,9 @@ fn progress(
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
     let quiet_sources = match state.discovery_algorithm.as_str() {
         EARLIER_DISCOVERY_ALGORITHM => return Ok(None),
-        DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => discovery::quiet_sources,
+        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => {
+            discovery::quiet_sources
+        }
         _ => discovery::counted_quiet_sources,
     };
     Ok(Some(
@@ -2044,6 +2088,21 @@ pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic
             .map(discovery::source_id)
             .collect(),
     ))
+}
+/// Source IDs whose accepted volume answer shows events, under the same plans.
+pub fn events_source_ids(state: &State) -> Result<Vec<String>, Diagnostic> {
+    let Some(quiet) = quiet_source_ids(state)? else {
+        return Ok(vec![]);
+    };
+    let attempts = state.session.iter().flat_map(|session| &session.attempts);
+    Ok(attempts
+        .filter(|attempt| {
+            attempt.outcome == "complete"
+                && matches!(attempt.probe.kind.as_str(), "volume" | "volume-dataset")
+        })
+        .map(|attempt| discovery::source_id(&attempt.probe.source))
+        .filter(|id| !quiet.contains(id))
+        .collect())
 }
 fn elapsed(state: &State, now: &str) -> Result<Duration, Diagnostic> {
     if let Some(session) = &state.session {
@@ -2145,16 +2204,46 @@ fn fail_state(
     state: &mut State,
     diagnostic: Diagnostic,
 ) -> Result<StepOutput, Diagnostic> {
+    if let Some(session) = state
+        .session
+        .as_mut()
+        .filter(|s| s.transport == Transport::Native)
+    {
+        session.pause_now()?;
+    }
     state.status = "failed".into();
     state.failure = Some(diagnostic.clone());
     store(writer, state)?;
     Ok(progress(state, "failed", vec![], false, vec![diagnostic]))
 }
+
+fn fail_activation_read(
+    writer: &storage::Writer,
+    state: &mut State,
+    mut diagnostic: Diagnostic,
+) -> Result<StepOutput, Diagnostic> {
+    if diagnostic.code == "LOCAL_IO"
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+    {
+        if !diagnostic.message.contains(&format!("{:?}", state.pack)) {
+            diagnostic.message = format!(
+                "Cannot read starting pack {:?}. {}",
+                state.pack, diagnostic.message
+            );
+        }
+        return Err(diagnostic);
+    }
+    fail_state(writer, state, diagnostic)
+}
+
 fn activate(
     writer: &storage::Writer,
     state: &mut State,
     candidate: Pack,
-    mut report: DiscoverReport,
+    report: DiscoverReport,
 ) -> Result<StepOutput, Diagnostic> {
     if let Some(session) = state.session.as_mut() {
         session.pause_clock(&discovery::timestamp())?;
@@ -2177,12 +2266,12 @@ fn activate(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2203,6 +2292,9 @@ fn activate(
         state.request.skip_conflicts,
     ) {
         Ok(plan) => plan,
+        Err(d) if d.code == PACK_SIZE => {
+            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+        }
         Err(d) => return fail_state(writer, state, d),
     };
     let receipt_writer = match storage::Writer::acquire(&state.receipt) {
@@ -2225,6 +2317,29 @@ fn activate(
         );
     }
     let predecessor = optional_bytes(&state.pack)?.map(|bytes| sha256_hex(&bytes));
+    let intent_bytes = match freeze(state, plan, report, predecessor) {
+        Err(d) if d.code == RUN_SIZE => {
+            (state.activation, state.no_change) = (None, None);
+            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+        }
+        frozen => frozen?,
+    };
+    activation_checkpoint("before-intent")?;
+    if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
+        // A visible intent with unconfirmed directory durability must never authorize a pack write.
+        return Ok(activation_blocked(state, d));
+    }
+    activation_checkpoint("after-intent")?;
+    finish_activation(writer, &pack_writer, &receipt_writer, state)
+}
+
+/// Put the finished map and receipt into the state, and return its bytes. Nothing is saved yet.
+fn freeze(
+    state: &mut State,
+    plan: census_conflicts::MergePlan,
+    mut report: DiscoverReport,
+    predecessor: Option<String>,
+) -> Result<Vec<u8>, Diagnostic> {
     match plan {
         census_conflicts::MergePlan::Updated {
             pack: merged,
@@ -2271,13 +2386,58 @@ fn activate(
     // Preflight both serialized states before the first activation side effect.
     let intent_bytes = state_bytes(state)?;
     completed_state_bytes(state)?;
-    activation_checkpoint("before-intent")?;
-    if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
-        // A visible intent with unconfirmed directory durability must never authorize a pack write.
-        return Ok(activation_blocked(state, d));
+    Ok(intent_bytes)
+}
+
+/// Refuse a run that would be too large to save as soon as a field listing shows it, not after its
+/// last search. Any other problem is left to the finished run.
+fn check_finished_size(state: &State) -> Result<(), Diagnostic> {
+    let last = state.session.as_ref().and_then(|s| s.attempts.last());
+    let kind = last.map_or("", |attempt| &attempt.probe.kind);
+    if !matches!(kind, "fieldset" | "kind-fieldset") {
+        return Ok(());
     }
-    activation_checkpoint("after-intent")?;
-    finish_activation(writer, &pack_writer, &receipt_writer, state)
+    let (candidate, report) = match session::rehearse(state) {
+        Ok(finished) => finished,
+        Err(d) if d.code == PACK_SIZE => return Err(too_large(None)),
+        Err(_) => return Ok(()),
+    };
+    match finished_size(state, &candidate, &report) {
+        Ok(size) if size as u64 > state_byte_limit() => {}
+        Err(d) if d.code == RUN_SIZE || d.code == PACK_SIZE => {}
+        _ => return Ok(()),
+    }
+    Err(too_large(Some(candidate.data.sources.len())))
+}
+
+/// The size of the checkpoint once it holds the rehearsed answers, map and receipt.
+fn finished_size(
+    state: &State,
+    candidate: &Pack,
+    report: &DiscoverReport,
+) -> Result<usize, Diagnostic> {
+    let old = optional_bytes(&state.pack)?;
+    let old = old.map(|bytes| storage::decode_pack(&bytes)).transpose()?;
+    let plan = census_conflicts::plan_merge(old.as_ref(), candidate, state.request.skip_conflicts)?;
+    let pack = match plan {
+        census_conflicts::MergePlan::Updated { pack, .. } => frozen_json(&pack)?,
+        census_conflicts::MergePlan::NoChange { .. } => String::new(),
+    };
+    let receipt = frozen_json(&bind_receipt(state, report)?)?;
+    let later = report
+        .captures
+        .iter()
+        .filter(|c| c.receipt.job_id.as_deref() == Some(discovery::REHEARSAL));
+    let mut later = frozen_json(&later.collect::<Vec<_>>())?.len();
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+    {
+        // A run over the API keeps each answer twice: with its attempt and with its capture.
+        later *= 2;
+    }
+    Ok(state_bytes(state)?.len() + frozen_json(&(pack, receipt))?.len() + later)
 }
 
 pub(crate) fn activate_no_change(
@@ -2316,12 +2476,12 @@ pub(crate) fn activate_no_change(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2471,10 +2631,7 @@ fn frozen_json(value: &impl Serialize) -> Result<String, Diagnostic> {
     })?;
     bytes.push('\n');
     if bytes.len() as u64 > MAX_PACK_BYTES {
-        return Err(Diagnostic::error(
-            "LOCAL_SIZE",
-            "Activation payload exceeds its byte budget.",
-        ));
+        return Err(too_large(None));
     }
     Ok(bytes)
 }
@@ -2499,7 +2656,15 @@ fn visible_target(state: &State) -> bool {
             .is_some_and(|bytes| sha256_hex(&bytes) == intent.pack_sha256)
     })
 }
-fn activation_blocked(state: &State, diagnostic: Diagnostic) -> StepOutput {
+fn activation_blocked(state: &State, mut diagnostic: Diagnostic) -> StepOutput {
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+        && session::checkpoint_write_failed(&diagnostic)
+    {
+        session::add_native_resume_advice(&mut diagnostic);
+    }
     progress(
         state,
         "activation-blocked",
@@ -2669,6 +2834,7 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
                 diagnostic.code.as_str(),
                 "FIELD_MEASUREMENT_NOT_APPLIED"
                     | "SOURCE_MEASUREMENT_NOT_APPLIED"
+                    | "DISCOVERY_VALUES_NOT_APPLIED"
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)
@@ -2858,16 +3024,19 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     if state.request.scout_only && report.status == "complete" {
         return activate_no_change(writer, state, report);
     }
+    // What stopped this step comes last, after warnings about sources that are finished.
     let diagnostic = report
         .diagnostics
         .into_iter()
-        .next()
+        .next_back()
         .expect("discovery failure has a diagnostic");
     if diagnostic.code == "MCP_PROBE_REQUIRED" {
         match pending(state) {
             Ok(probes) if !probes.is_empty() => {
                 // A timely earlier answer does not extend the budget for later measurements.
-                if let Err(d) = elapsed(state, &discovery::timestamp()) {
+                if let Err(d) =
+                    elapsed(state, &discovery::timestamp()).and_then(|_| check_finished_size(state))
+                {
                     return fail_state(writer, state, d);
                 }
                 state.status = "needs-probes".into();
@@ -2947,7 +3116,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
         })?;
         let normalized = remaining.and_then(|_| {
             normalize_fresh(&raw).and_then(|value| {
-                if value.rows.len() >= 10_000 {
+                if value.rows.len() > discovery::row_limit(&probe.query) {
                     Err(Diagnostic::error(
                         "SEARCH_ROW_LIMIT",
                         "Result shape or row count exceeds the evidence budget.",
@@ -3004,6 +3173,787 @@ mod recovery_tests {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
+
+    struct SaveFaultBackend<'a> {
+        state: &'a Path,
+        starts: Vec<String>,
+        stopped: Vec<String>,
+        fault_at: &'static str,
+        failed_saves: usize,
+        failed_stops: usize,
+        clock: Option<Instant>,
+        phase_asked: std::cell::Cell<usize>,
+    }
+
+    impl SearchBackend for SaveFaultBackend<'_> {
+        fn start(
+            &mut self,
+            _: &str,
+            query: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            if !self.starts.is_empty() {
+                assert_eq!(
+                    self.stopped.last().unwrap(),
+                    &format!("synthetic-job-{}", self.starts.len())
+                );
+            }
+            if self.starts.len() == 1 && self.fault_at.starts_with("no-start") {
+                if self.fault_at == "no-start" {
+                    storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+                }
+                return Err(Diagnostic::error(
+                    "AUTH_REJECTED",
+                    "Synthetic preflight refusal.",
+                ));
+            }
+            self.starts.push(query.into());
+            if self.fault_at == "provider-error" {
+                return Err(Diagnostic::error("LOCAL_IO", "Cannot read search input."));
+            }
+            if self.starts.len() == 2 && self.fault_at == "start" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(format!("synthetic-job-{}", self.starts.len()))
+        }
+
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            if self.fault_at == "scout" {
+                return Ok(
+                    json!({"done":true,"cancelled":false,"metaData":{},"events":[{"#repo":"example_a","#type":"events","events":10}]}),
+                );
+            }
+            if self.starts.len() == 2 && self.fault_at == "answer" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
+        }
+
+        fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+            self.stopped.push(job.into());
+            if job == "synthetic-job-2" && matches!(self.fault_at, "stop" | "stop-failed") {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "stop-failed" {
+                return Err(Diagnostic::error("STOP_DENIED", "Synthetic failure."));
+            }
+            if job == "synthetic-job-2" && self.failed_stops > 0 {
+                self.failed_stops -= 1;
+                return Err(Diagnostic::error("HTTP_TRANSPORT", "Synthetic failure."));
+            }
+            Ok(())
+        }
+
+        fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
+            // The second question comes after the start returned, for its receipt.
+            self.phase_asked.set(self.phase_asked.get() + 1);
+            if self.fault_at == "no-start-receipt" && self.phase_asked.get() == 2 {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            None
+        }
+
+        fn cleanup_now(&self) -> Instant {
+            self.clock.unwrap_or_else(Instant::now)
+        }
+
+        fn wait_for_cleanup_retry(
+            &mut self,
+            delay: Duration,
+            _: Instant,
+        ) -> Result<(), Diagnostic> {
+            self.clock = Some(self.cleanup_now() + delay);
+            Ok(())
+        }
+
+        fn observed_at(&self, job: &str) -> Option<String> {
+            #[cfg(unix)]
+            if job == "synthetic-job-1" && self.fault_at == "predecessor" {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    self.state.with_file_name("pack.json"),
+                    fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
+            if job == "synthetic-job-2" && self.fault_at == "capture" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            #[cfg(unix)]
+            if job == "synthetic-job-2" && self.fault_at == "unreadable" {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.state, fs::Permissions::from_mode(0o000)).unwrap();
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "directory-sync" {
+                storage::inject_snapshot_fault(self.state, "directory-sync");
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn native_snapshot_write_failure_keeps_saved_answers_resumable() {
+        for (fault_at, failed_saves, failed_stops, answered, repeat_second) in [
+            ("capture", 1, 0, 2, false),
+            ("capture", 2, 0, 1, false),
+            ("stop", 1, 0, 2, false),
+            ("stop", 2, 0, 1, false),
+            ("start", 1, 0, 1, true),
+            ("start", 1, 2, 1, true),
+            ("directory-sync", 0, 0, 2, false),
+            ("stop-failed", 2, 0, 1, false),
+            ("answer", 2, 0, 2, false),
+            ("start", 4, 0, 1, true),
+            ("start", 1000, 0, 1, true),
+        ] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at,
+                failed_saves,
+                failed_stops,
+                clock: Some(Instant::now()),
+                phase_asked: Default::default(),
+            };
+            let output = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
+            eprintln!(
+                "{fault_at}/{failed_saves}: exit {} {}",
+                output.exit_code(),
+                json!(output)
+            );
+            assert_eq!(output.exit_code(), 3);
+            let unsaved_start = fault_at == "start" && failed_saves == 1000;
+            let cleanup_pending = matches!(fault_at, "capture" | "stop" | "stop-failed")
+                && failed_saves == 2
+                || unsaved_start;
+            assert_eq!(
+                output.status,
+                if cleanup_pending {
+                    "cleanup-pending"
+                } else {
+                    "paused"
+                }
+            );
+            assert_eq!(output.answered, answered);
+            let diagnostic = &output.diagnostics[0];
+            let reason = if fault_at == "directory-sync" {
+                "injected interruption"
+            } else {
+                "os error 5"
+            };
+            assert_eq!(
+                diagnostic.code,
+                if fault_at == "directory-sync" {
+                    "PACK_DURABILITY"
+                } else {
+                    "LOCAL_IO"
+                }
+            );
+            assert!(
+                diagnostic.message.contains("state.json") && diagnostic.message.contains(reason),
+                "{diagnostic:?}"
+            );
+            if unsaved_start {
+                assert_eq!(output.diagnostics.len(), 1);
+                assert!(
+                    diagnostic.message.contains("synthetic-job-2")
+                        && diagnostic.message.contains("confirmed")
+                        && diagnostic.message.contains("--settle-native")
+                );
+                assert!(!diagnostic.message.contains("--resume"));
+            } else {
+                assert!(diagnostic.message.contains("--resume"));
+            }
+            if fault_at == "stop-failed" {
+                assert!(diagnostic.message.contains("STOP_DENIED"), "{diagnostic:?}");
+            }
+            let saved = inspect_state(&run.state).unwrap();
+            assert_ne!(saved.status, "failed");
+            assert_eq!(has_in_flight(&saved), cleanup_pending);
+            assert_eq!(backend.stopped[0], "synthetic-job-1");
+            assert_eq!(
+                backend.stopped[1..],
+                vec!["synthetic-job-2"; 1 + failed_stops]
+            );
+            if unsaved_start {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                continue;
+            }
+            if cleanup_pending {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                backend.fault_at = "";
+                assert_eq!(
+                    recover_native_cleanup(&run.state, &mut backend)
+                        .unwrap()
+                        .status,
+                    "paused"
+                );
+                assert_eq!(backend.stopped.last().unwrap(), "synthetic-job-2");
+            }
+            resume(&run.state).unwrap();
+            let output = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(output.status, "complete");
+            assert_eq!(output.answered, 3);
+            assert_eq!(backend.starts.len(), if repeat_second { 4 } else { 3 });
+            assert!(
+                backend.starts[1..]
+                    .iter()
+                    .all(|query| query != &backend.starts[0])
+            );
+            if repeat_second {
+                assert_eq!(backend.starts[1], backend.starts[2]);
+            }
+        }
+    }
+
+    fn snapshot_test_request() -> DiscoverRequest {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "sources": [{"repo": "example_a"}, {"repo": "example_b"}, {"repo": "example_c"}],
+            "depth": "sources-only",
+            "max_queries": 6,
+            "max_seconds": 120
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn blocked_native_snapshot_recovers_a_nonstart_without_terminal_evidence() {
+        for (fault_at, failed_saves, status) in [
+            ("no-start", 6, "paused"),
+            ("no-start", 1000, "cleanup-pending"),
+            ("no-start-receipt", 6, "paused"),
+            ("no-start-receipt", 1000, "cleanup-pending"),
+        ] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let started = Instant::now();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at,
+                failed_saves,
+                failed_stops: 0,
+                clock: Some(started),
+                phase_asked: Default::default(),
+            };
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
+            assert_eq!(
+                (paused.exit_code(), paused.status, paused.answered),
+                (3, status, 1)
+            );
+            assert_eq!(backend.starts.len(), 1);
+            let message = &paused.diagnostics[0].message;
+            if status == "cleanup-pending" {
+                assert_eq!(backend.cleanup_now() - started, Duration::from_secs(120));
+                assert!(
+                    message.contains("No search was sent") && message.contains("--settle-native")
+                );
+                assert!(!message.contains("--resume"));
+            } else {
+                assert!(message.contains("--resume"));
+                assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
+                backend.fault_at = "";
+                resume(&run.state).unwrap();
+                assert_eq!(
+                    run_native(&run.state, &mut backend).unwrap().status,
+                    "complete"
+                );
+                assert_eq!(backend.starts.len(), 3);
+            }
+        }
+    }
+
+    /// Somebody sets the clock of its machine at this step.
+    struct ClockBackend {
+        set_at: &'static str,
+        clock: Option<&'static str>,
+        ending: &'static str,
+        starts: usize,
+        stops: usize,
+        asked: std::cell::Cell<bool>,
+    }
+
+    const SET_BACK: Option<&str> = Some("2020-01-01T00:00:00Z");
+
+    impl ClockBackend {
+        fn step(&self, step: &str) {
+            if self.set_at == format!("{step} {}", self.starts) {
+                discovery::WALL_CLOCK.set(self.clock);
+            }
+            assert!(
+                self.ending != format!("killed at {step} {}", self.starts),
+                "Synthetic end of the process."
+            );
+        }
+    }
+
+    impl SearchBackend for ClockBackend {
+        fn start(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            self.starts += 1;
+            self.step("start");
+            let code = match self.ending {
+                "paused" => "AUTH_REJECTED",
+                "failed" => "HTTP_START_REJECTED",
+                "cleanup-pending" => "HTTP_START_AMBIGUOUS",
+                _ => "",
+            };
+            if self.starts == 2 && !code.is_empty() {
+                return Err(Diagnostic::error(code, "Synthetic failure."));
+            }
+            Ok(format!("synthetic-job-{}", self.starts))
+        }
+
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            self.step("poll");
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
+        }
+
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            self.stops += 1;
+            self.step("stop");
+            if self.stops == 2 {
+                return Err(Diagnostic::error("HTTP_TRANSPORT", "Synthetic failure."));
+            }
+            Ok(())
+        }
+
+        fn wait_for_cleanup_retry(&mut self, _: Duration, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+
+        fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
+            // The last question about a failed start comes when its end has a time.
+            self.step(if self.asked.replace(true) {
+                "receipt"
+            } else {
+                "failure"
+            });
+            None
+        }
+
+        fn observed_at(&self, _: &str) -> Option<String> {
+            self.step("observed");
+            None
+        }
+    }
+
+    #[test]
+    fn a_native_run_goes_on_when_the_clock_is_set_back() {
+        let refused = ["paused", "failed", "cleanup-pending"];
+        let started = ["killed at poll 2", "killed at stop 2", "complete"];
+        for (set_back_at, endings) in [
+            ("observed 1", [refused, started].concat()),
+            ("start 2", [refused, started].concat()),
+            ("receipt 2", refused.to_vec()),
+            ("poll 2", started.to_vec()),
+            ("stop 2", started[1..].to_vec()),
+            ("observed 2", started[2..].to_vec()),
+        ] {
+            for ending in endings {
+                let run = empty_run();
+                init_resumable(
+                    snapshot_test_request(),
+                    &run.state,
+                    &run.pack,
+                    &run.receipt,
+                    Transport::Native,
+                )
+                .unwrap();
+                let mut backend = ClockBackend {
+                    set_at: set_back_at,
+                    clock: SET_BACK,
+                    ending,
+                    starts: 0,
+                    stops: 0,
+                    asked: Default::default(),
+                };
+                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_native(&run.state, &mut backend)
+                }));
+                let case = format!("{set_back_at}, {ending}");
+                let every_time_is_in_order = || {
+                    let saved: State =
+                        serde_json::from_slice(&fs::read(&run.state).unwrap()).unwrap();
+                    session::validate_offline(&saved, env!("CARGO_PKG_VERSION")).expect(&case);
+                };
+                let killed = output.is_err();
+                if !killed {
+                    assert_eq!(output.unwrap().expect(&case).status, ending, "{case}");
+                    every_time_is_in_order();
+                }
+                assert_eq!(killed, ending.starts_with("killed"), "{case}");
+                assert_eq!(discovery::WALL_CLOCK.get(), SET_BACK, "{case}");
+
+                // The next process reads the same file and goes on, while the clock is still behind.
+                let [right, behind] = [None, SET_BACK].map(|clock| {
+                    discovery::WALL_CLOCK.set(clock);
+                    native_cleanup_status(&run.state).expect(&case)
+                });
+                assert_eq!(behind, right, "{case}");
+                backend.ending = "complete";
+                if killed {
+                    recover_native_cleanup(&run.state, &mut backend).expect(&case);
+                } else if ending == "cleanup-pending" {
+                    settle_as_not_started(&run).expect(&case);
+                }
+                every_time_is_in_order();
+                if ending != "failed" {
+                    resume(&run.state).expect(&case);
+                    let output = run_native(&run.state, &mut backend).expect(&case);
+                    assert_eq!((output.status, output.answered), ("complete", 3), "{case}");
+                    every_time_is_in_order();
+                }
+                discovery::WALL_CLOCK.set(None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_settlement_can_be_read_when_the_clock_is_set_back_afterwards() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = ClockBackend {
+            set_at: "",
+            clock: None,
+            ending: "cleanup-pending",
+            starts: 0,
+            stops: 0,
+            asked: Default::default(),
+        };
+        run_native(&run.state, &mut backend).unwrap();
+        settle_as_not_started(&run).unwrap();
+        discovery::WALL_CLOCK.set(SET_BACK);
+        backend.ending = "complete";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        discovery::WALL_CLOCK.set(None);
+    }
+
+    #[test]
+    fn a_lookup_record_knows_the_used_time_when_the_clock_is_set_back() {
+        let run = empty_run();
+        discovery::WALL_CLOCK.set(Some("2026-02-01T00:00:00Z"));
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        // The second start fails 119 of 120 seconds later. That leaves no time for another search.
+        let mut backend = ClockBackend {
+            set_at: "start 2",
+            clock: Some("2026-02-01T00:01:59Z"),
+            ending: "cleanup-pending",
+            starts: 0,
+            stops: 0,
+            asked: Default::default(),
+        };
+        run_native(&run.state, &mut backend).unwrap();
+        let [right, behind] =
+            [("right", backend.clock), ("behind", SET_BACK)].map(|(name, clock)| {
+                discovery::WALL_CLOCK.set(clock);
+                let lookup = run.directory.join(name);
+                write_native_lookup(&run.state, &lookup).unwrap();
+                fs::read_to_string(lookup).unwrap()
+            });
+        discovery::WALL_CLOCK.set(None);
+        assert!(right.contains("the original active-time budget has expired"));
+        assert_eq!(behind, right);
+    }
+
+    #[test]
+    fn a_relay_run_is_read_with_the_wall_clock_alone() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Mcp,
+        )
+        .unwrap();
+        discovery::WALL_CLOCK.set(SET_BACK);
+        let behind = inspect_state(&run.state).err().map(|refusal| refusal.code);
+        discovery::WALL_CLOCK.set(None);
+        assert_eq!(behind.as_deref(), Some("MCP_STATE_TAMPERED"));
+        assert!(inspect_state(&run.state).is_ok());
+    }
+
+    /// Settle the open search with a record that the provider never started it.
+    fn settle_as_not_started(run: &Run) -> Result<StepOutput, Diagnostic> {
+        let lookup = run.directory.join("lookup.json");
+        write_native_lookup(&run.state, &lookup)?;
+        let lookup: Value = serde_json::from_slice(&fs::read(lookup).unwrap()).unwrap();
+        let mut evidence = lookup["settlement_binding"].clone();
+        let at = &lookup["dispatch_ended_at"];
+        evidence["settlement_kind"] = json!("not-started");
+        evidence["provider_correlation"] = json!({
+            "kind": "request-trace-id",
+            "correlation_id": "synthetic-trace",
+            "observed_at": at,
+            "repository": evidence["repository"],
+            "query_sha256": evidence["query_sha256"],
+            "start": evidence["start"],
+            "end": evidence["end"],
+        });
+        evidence["terminal_record"] = json!({
+            "source": "provider-rejection-record",
+            "http_status": 429,
+            "terminal_state": "rejected",
+            "recorded_at": at,
+            "provider_record_sha256": "0".repeat(64),
+            "summary": "Synthetic record of a rejected start.",
+        });
+        let file = run.directory.join("evidence.json");
+        fs::write(&file, evidence.to_string()).unwrap();
+        settle_native(&run.state, &file)
+    }
+
+    #[test]
+    fn blocked_native_activation_reuses_saved_answers_for_maps_and_scouts() {
+        for scout in [false, true] {
+            let run = empty_run();
+            let mut request = snapshot_test_request();
+            if scout {
+                request.sources.clear();
+                request.census = true;
+                request.scout_only = true;
+                request.scout_repository = Some("search-all".into());
+                request.max_queries = 1;
+            }
+            init_resumable(
+                request,
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let pack_writer = storage::Writer::acquire(&run.pack).unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at: if scout { "scout" } else { "" },
+                failed_saves: 0,
+                failed_stops: 0,
+                clock: None,
+                phase_asked: Default::default(),
+            };
+            let first = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(first.status, "activation-blocked", "{first:?}");
+            let starts = backend.starts.len();
+            drop(pack_writer);
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let blocked = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(
+                (blocked.exit_code(), blocked.status, blocked.answered),
+                (3, "activation-blocked", starts)
+            );
+            assert!(blocked.diagnostics[0].message.contains("--resume"));
+            let complete = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(complete.exit_code(), 0);
+            assert_eq!(backend.starts.len(), starts);
+            assert!(run.receipt.exists());
+            assert_eq!(run.pack.exists(), !scout);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_checkpoint_pauses_when_the_starting_pack_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = empty_run();
+        let request = snapshot_test_request();
+        let pack = Pack::new(
+            request.environment.clone(),
+            "2026-01-01T00:00:00Z".into(),
+            Default::default(),
+        )
+        .unwrap();
+        storage::Writer::acquire(&run.pack)
+            .unwrap()
+            .commit(&pack)
+            .unwrap();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::File::open(&run.pack).is_err();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            return;
+        }
+        init_resumable(
+            request,
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "predecessor",
+            failed_saves: 0,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        let paused = run_native(&run.state, &mut backend);
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        let paused = paused.unwrap();
+        assert_eq!(
+            (paused.exit_code(), paused.status, paused.answered),
+            (3, "paused", 1)
+        );
+        let message = &paused.diagnostics[0].message;
+        assert!(
+            message.contains("pack.json") && message.contains("--resume"),
+            "{message}"
+        );
+        backend.fault_at = "";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        assert_eq!(backend.starts.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_that_cannot_be_read_does_not_ask_for_a_settlement_of_a_known_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "unreadable",
+            failed_saves: 1000,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        let blocked = run_native(&run.state, &mut backend).unwrap();
+        storage::inject_snapshot_write_failure(&run.state, 0);
+        let denied = fs::File::open(&run.state).is_err();
+        fs::set_permissions(&run.state, fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            return;
+        }
+        let message = &blocked.diagnostics[0].message;
+        assert!(message.contains("--resume"), "{message}");
+        assert!(!message.contains("--settle-native"), "{message}");
+        backend.fault_at = "";
+        recover_native_cleanup(&run.state, &mut backend).unwrap();
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+    }
+
+    #[test]
+    fn native_snapshot_write_failure_discards_only_an_unsent_reservation() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "",
+            failed_saves: 0,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        for _ in 0..3 {
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(paused.status, "paused");
+            assert_eq!(paused.cost.searches.used, 0);
+            assert!(backend.starts.is_empty());
+            let saved: Value =
+                serde_json::from_slice(&storage::read_bytes(&run.state, MAX_PACK_BYTES).unwrap())
+                    .unwrap();
+            assert_eq!(saved["session"]["periods"].as_array().unwrap().len(), 1);
+            resume(&run.state).unwrap();
+        }
+        backend.fault_at = "provider-error";
+        let failed = run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.terminal_failure);
+        assert_eq!(failed.diagnostics[0].code, "LOCAL_IO");
+    }
+
     fn fixture(probe: &Value) -> &'static str {
         match (probe["kind"].as_str().unwrap(), probe["field"].as_str()) {
             ("volume", _) => include_str!("../examples/mcp/count.json"),
@@ -3084,11 +4034,12 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// The plan a release wrote: the current plan for 0.1.17 through 0.1.19, the previous plan for 0.1.16,
-    /// the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the earlier plan before it.
+    /// The plan a release wrote: the short-listing plan for 0.1.17 through 0.1.20, the previous
+    /// plan for 0.1.16, the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the
+    /// earlier plan before it.
     fn released_plan(producer: &str) -> &'static str {
         match producer {
-            "0.1.17" | "0.1.18" | "0.1.19" => DISCOVERY_ALGORITHM,
+            _ if SHORT_LISTING_PRODUCERS.contains(&producer) => SHORT_LISTING_DISCOVERY_ALGORITHM,
             PREVIOUS_PRODUCER => PREVIOUS_DISCOVERY_ALGORITHM,
             SEPARATE_VOLUME_PRODUCER => SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
             SAMPLELESS_PRODUCER => SAMPLELESS_DISCOVERY_ALGORITHM,
@@ -3530,6 +4481,7 @@ mod recovery_tests {
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
+            ("0.1.20", "0.1.21"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -3569,10 +4521,7 @@ mod recovery_tests {
                 assert_eq!(history.status, "paused");
                 assert_eq!(quiet_source_ids(&history).unwrap(), Some(vec![]));
                 assert!(cost(&history, 0).searches.minimum_all_live.is_some());
-                assert_eq!(
-                    require_current_producer(&history).is_err(),
-                    producer != env!("CARGO_PKG_VERSION")
-                );
+                assert!(require_current_producer(&history).is_err());
                 assert_eq!(fs::read(&run.state).unwrap(), before);
             }
             store_attempt("completed-unusable", &accepted_raw);
@@ -3605,34 +4554,28 @@ mod recovery_tests {
                 json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
             fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
         };
-        // 0.1.17 through 0.1.19 and the reading build share the current plan. Earlier releases retain
-        // their own plan bindings.
+        // Only the reading build writes the current plan. Earlier releases retain their own plan
+        // bindings.
         for (producer, plan, reader, admitted) in [
-            ("0.1.16", DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.17", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.18", true),
-            ("0.1.18", DISCOVERY_ALGORITHM, "0.1.18", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.18", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.20", true),
-            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.19", EARLIER_DISCOVERY_ALGORITHM, "0.1.20", false),
-            ("0.1.19", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.20", false),
-            ("0.1.19", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.20", true),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.21", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.16", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", EARLIER_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.21", false),
             (
-                "0.1.19",
-                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
                 "0.1.20",
-                false,
-            ),
-            ("0.1.18", EARLIER_DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.18", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.18", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.19", false),
-            (
-                "0.1.18",
                 SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
-                "0.1.19",
+                "0.1.21",
                 false,
             ),
             ("0.1.17", EARLIER_DISCOVERY_ALGORITHM, "0.1.18", false),
@@ -3645,8 +4588,6 @@ mod recovery_tests {
                 false,
             ),
             ("0.1.16", DISCOVERY_ALGORITHM, "0.1.17", false),
-            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.17", false),
-            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.17", false),
             ("0.1.13", DISCOVERY_ALGORITHM, "0.1.17", false),
             ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", true),
             ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.17", true),
@@ -3908,6 +4849,7 @@ mod recovery_tests {
             quick_depth: QuickDepth::SourcesOnly,
             measured_fields: Default::default(),
             quiet_source_ids: vec![],
+            events_source_ids: vec![],
         });
         let path = run.directory.join("inventory.json");
         let writer = storage::Writer::acquire(&path).unwrap();
@@ -4361,15 +5303,269 @@ mod recovery_tests {
         }
     }
 
+    /// A run over `sources` sources that list 200 fields each. A rare kind of event has `rare` more.
+    /// The map holds `held` fields of another source already.
+    #[derive(Debug, Clone, Copy)]
+    struct Wide {
+        sources: usize,
+        cap: Option<usize>,
+        rare: usize,
+        held: usize,
+        transport: Transport,
+    }
+    impl Wide {
+        fn rows(&self, probe: &Value) -> Value {
+            let list = |prefix, names| {
+                (0..names)
+                    .map(move |n| json!({"field": format!("{prefix}.section{}.field{n}", n % 20)}))
+            };
+            match probe["kind"].as_str().unwrap() {
+                "volume-dataset" if self.rare > 0 => json!([
+                    {"#event.dataset": "common", "events": "900000", "total": "900100"},
+                    {"#event.dataset": "rare", "events": "100", "total": "900100"}
+                ]),
+                "volume-dataset" => json!([{"total": "900100"}]),
+                "fieldset" => list("Vendor", 200).collect(),
+                "kind-fieldset" => list("Rare", self.rare).collect(),
+                "tag-batch" | "population" => {
+                    let seen = if probe["kind"] == "population" {
+                        "10"
+                    } else {
+                        "0"
+                    };
+                    let mut row = json!({"total": "900100"});
+                    for column in 0..probe["fields"].as_array().unwrap().len() {
+                        row[format!("c{column}")] = json!(seen);
+                    }
+                    json!([row])
+                }
+                _ => json!([]),
+            }
+        }
+
+        fn prepare(&self) -> Run {
+            let run = empty_run();
+            let mut request = json!({"schema_version": 1, "max_queries": 1000, "max_seconds": 3600,
+                "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+                "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z",
+                "sources": (0..self.sources).map(|n| json!({"repo": format!("wide-{n}")})).collect::<Value>()});
+            if let Some(cap) = self.cap {
+                request["max_population_fields_per_source"] = json!(cap);
+            }
+            let request: DiscoverRequest = serde_json::from_value(request).unwrap();
+            if self.held > 0 {
+                let proof = json!({"id": "prov:mcp:held", "source_type": "mcp-observation",
+                    "canonical_source": "synthetic", "retrieved_at": "2025-12-03T00:00:00Z",
+                    "redaction_status": "none", "coverage_status": "observed-only"});
+                let source = json!({"id": "env:repo:held", "kind": "repo", "name": "held",
+                    "inventory_status": "observed-only", "selectors": {"repo": "held"},
+                    "provenance_ids": ["prov:mcp:held"]});
+                let field = |n| {
+                    json!({"id": format!("env:field:held:{n}"), "source_id": "env:repo:held",
+                        "path": format!("Held.field{n}"), "data_type": "string", "is_tag": false,
+                        "evidence_kind": "documented", "provenance_ids": ["prov:mcp:held"]})
+                };
+                let data = environment::PackData {
+                    sources: vec![source],
+                    fields: (0..self.held).map(field).collect(),
+                    provenance: vec![proof],
+                    ..Default::default()
+                };
+                let created = "2025-12-03T01:00:00Z".into();
+                let pack = Pack::new(request.environment.clone(), created, data).unwrap();
+                let writer = storage::Writer::acquire(&run.pack).unwrap();
+                writer.commit(&pack).unwrap();
+            }
+            init_resumable(request, &run.state, &run.pack, &run.receipt, self.transport).unwrap();
+            run
+        }
+
+        /// Answers the run one search at a time, up to its end. Returns its last output.
+        fn finish(&self, run: &Run) -> StepOutput {
+            if self.transport == Transport::Native {
+                return run_native(&run.state, &mut WideApi(&run.state, *self)).unwrap();
+            }
+            let mut output = step(&run.state, &[]).unwrap();
+            while output.status == "needs-probes" {
+                let probe = &output.probes[0];
+                let id = probe["probe_id"].as_str().unwrap().to_owned();
+                let path = run.directory.join(format!("answer-{}", output.answered));
+                let answer = serde_json::to_vec(&json!({"result": self.rows(probe)})).unwrap();
+                fs::write(&path, answer).unwrap();
+                dispatch(&run.state, &id).unwrap();
+                output = step(&run.state, &[(id, path)]).unwrap();
+            }
+            output
+        }
+
+        /// The run is finished once to learn its size. With a limit just above that size it still
+        /// finishes. With a limit below it, it stops at a field listing.
+        fn stops_when_too_large(&self) {
+            let run = self.prepare();
+            let done = self.finish(&run);
+            assert_eq!(done.status, "complete", "{self:?}: {:?}", done.diagnostics);
+            let size = fs::metadata(&run.state).unwrap().len();
+            drop(run);
+
+            let run = self.prepare();
+            STATE_BYTE_LIMIT.with(|limit| limit.set(size * 108 / 100));
+            let done = self.finish(&run);
+            assert_eq!(done.status, "complete", "{self:?}: {:?}", done.diagnostics);
+            drop(run);
+
+            for percent in [97, 50] {
+                let run = self.prepare();
+                let before = optional_bytes(&run.pack).unwrap();
+                STATE_BYTE_LIMIT.with(|limit| limit.set(size * percent / 100));
+                let stopped = self.finish(&run);
+                let state = read_state(&run.state).unwrap();
+                let session = state.session.unwrap();
+                let kinds = session.attempts.iter().map(|a| a.probe.kind.as_str());
+                let kinds = kinds.collect::<Vec<_>>();
+                let listings = kinds.iter().filter(|kind| **kind == "fieldset").count();
+                let case = format!("{self:?} at {percent}%: {kinds:?}");
+                assert_eq!(stopped.status, "failed", "{case}");
+                assert!(stopped.terminal_failure, "{case}");
+                let code = if self.sources == 1 {
+                    "DISCOVERY_MAP_FULL"
+                } else {
+                    "DISCOVERY_RUN_SIZE"
+                };
+                assert_eq!(stopped.diagnostics[0].code, code, "{case}");
+                let last = if self.rare > 0 {
+                    "kind-fieldset"
+                } else {
+                    "fieldset"
+                };
+                assert_eq!(kinds.last(), Some(&last), "{case}");
+                assert!(!kinds.contains(&"population"), "{case}");
+                assert!(
+                    percent == 97 || self.sources < 3 || listings < self.sources,
+                    "{case}"
+                );
+                assert_eq!(optional_bytes(&run.pack).unwrap(), before, "{case}");
+                assert!(!run.receipt.exists(), "{case}");
+                assert_eq!(self.finish(&run).answered, kinds.len(), "{case}");
+            }
+        }
+    }
+
+    /// The API side of a run: answers the search that the run just reserved.
+    struct WideApi<'a>(&'a Path, Wide);
+    impl SearchBackend for WideApi<'_> {
+        fn start(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            Ok(format!("job-{}", sha256_hex(&fs::read(self.0).unwrap())))
+        }
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            let state = read_state(self.0)?;
+            let probe = &state
+                .session
+                .as_ref()
+                .unwrap()
+                .attempts
+                .last()
+                .unwrap()
+                .probe;
+            let rows = self.1.rows(&serde_json::to_value(probe).unwrap());
+            Ok(json!({"done": true, "cancelled": false, "metaData": {}, "events": rows}))
+        }
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_too_large_to_save_stops_at_a_field_listing() {
+        use Transport::{Mcp, Native};
+        std::thread::scope(|scope| {
+            for (sources, cap, rare, held, transport) in [
+                (2, None, 0, 0, Mcp),
+                (2, None, 0, 0, Native),
+                (3, Some(20), 0, 0, Mcp),
+                (1, None, 0, 0, Mcp),
+                (1, Some(20), 0, 900, Mcp),
+                (1, Some(20), 0, 900, Native),
+                (1, Some(20), 300, 0, Mcp),
+            ] {
+                let run = Wide {
+                    sources,
+                    cap,
+                    rare,
+                    held,
+                    transport,
+                };
+                scope.spawn(move || run.stops_when_too_large());
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_that_would_overfill_the_map_stops_at_a_field_listing() {
+        std::thread::scope(|scope| {
+            for (sources, held, transport, code) in [
+                (1, 900, Transport::Mcp, "DISCOVERY_MAP_FULL"),
+                (1, 900, Transport::Native, "DISCOVERY_MAP_FULL"),
+                (2, 0, Transport::Mcp, "DISCOVERY_RUN_SIZE"),
+            ] {
+                let wide = Wide {
+                    sources,
+                    cap: None,
+                    rare: 0,
+                    held,
+                    transport,
+                };
+                scope.spawn(move || {
+                    let set_limit = |records| environment::RECORD_LIMIT.with(|l| l.set(records));
+                    let run = wide.prepare();
+                    assert_eq!(wide.finish(&run).status, "complete", "{wide:?}");
+                    let map = storage::read_pack(&run.pack).unwrap().data;
+                    let records = map.sources.len()
+                        + map.fields.len()
+                        + map.values.len()
+                        + map.provenance.len()
+                        + map.annotations.len();
+
+                    // The estimate counts every tag that the run looks for.
+                    set_limit(records + sources * 30);
+                    let run = wide.prepare();
+                    assert_eq!(wide.finish(&run).status, "complete", "{wide:?}");
+
+                    set_limit(records - 1);
+                    let run = wide.prepare();
+                    let before = optional_bytes(&run.pack).unwrap();
+                    let stopped = wide.finish(&run);
+                    let session = read_state(&run.state).unwrap().session.unwrap();
+                    let kinds = session.attempts.iter().map(|a| a.probe.kind.as_str());
+                    let kinds = kinds.collect::<Vec<_>>();
+                    assert_eq!(stopped.status, "failed", "{wide:?}: {kinds:?}");
+                    assert_eq!(stopped.diagnostics[0].code, code, "{wide:?}");
+                    assert_eq!(kinds.last(), Some(&"fieldset"), "{wide:?}: {kinds:?}");
+                    assert_eq!(optional_bytes(&run.pack).unwrap(), before, "{wide:?}");
+                    assert!(!run.receipt.exists(), "{wide:?}");
+                });
+            }
+        });
+    }
+
     #[test]
     fn complete_state_size_is_preflighted_before_activation_side_effects() {
         let run = ready(true);
         let before = fs::read(&run.pack).unwrap();
         let state_before = fs::read(&run.state).unwrap();
-        STATE_BYTE_LIMIT.with(|limit| limit.set(state_before.len() as u64 + 256));
-        assert_eq!(step(&run.state, &[]).unwrap_err().code, "LOCAL_SIZE");
+        STATE_BYTE_LIMIT.with(|limit| limit.set(state_before.len() as u64 + 1000));
+        let output = step(&run.state, &[]).unwrap();
+        assert_eq!(output.status, "failed");
+        assert!(output.terminal_failure);
+        assert_eq!(output.diagnostics[0].code, "DISCOVERY_MAP_FULL");
         assert_eq!(fs::read(&run.pack).unwrap(), before);
-        assert_eq!(fs::read(&run.state).unwrap(), state_before);
+        assert!(read_state(&run.state).unwrap().activation.is_none());
         assert!(!run.receipt.exists());
     }
 
@@ -4387,13 +5583,10 @@ mod recovery_tests {
         let mut state = read_state(&run.state).unwrap();
         let writer = storage::Writer::acquire(&run.state).unwrap();
         STATE_BYTE_LIMIT.with(|limit| limit.set(intent_limit));
-        assert_eq!(
-            activate(&writer, &mut state, candidate, report)
-                .unwrap_err()
-                .code,
-            "LOCAL_SIZE"
-        );
-        assert_eq!(fs::read(&run.state).unwrap(), before);
+        let output = activate(&writer, &mut state, candidate, report).unwrap();
+        assert_eq!(output.status, "failed");
+        assert_eq!(output.diagnostics[0].code, "DISCOVERY_MAP_FULL");
+        assert!(read_state(&run.state).unwrap().activation.is_none());
         assert!(!run.pack.exists());
         assert!(!run.receipt.exists());
     }
@@ -4406,7 +5599,8 @@ mod recovery_tests {
         let state = read_state(&run.state).unwrap();
         let intent_limit = state_bytes(&state).unwrap().len() as u64 + 1;
         STATE_BYTE_LIMIT.with(|limit| limit.set(intent_limit));
-        assert_eq!(step(&run.state, &[]).unwrap_err().code, "LOCAL_SIZE");
+        let error = step(&run.state, &[]).unwrap_err();
+        assert_eq!(error.code, "DISCOVERY_RUN_SIZE");
         assert_eq!(fs::read(&run.state).unwrap(), before);
         assert!(!run.pack.exists());
         assert!(!run.receipt.exists());

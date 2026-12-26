@@ -441,14 +441,11 @@ fn conflicting_or_fieldset_only_input_cannot_fold_a_duplicate() {
     newer["coverage"]["observed"] = json!(false);
     let old = pack(5, 2, vec![tag(LEGACY, "#event.dataset", 2), newer], vec![]);
     let mut fresh = pack(6, 4, vec![tag(DISCOVERED, "#event.dataset", 4)], vec![]);
-    let error = environment::merge(&old, &fresh).unwrap_err();
-    assert_eq!(error.code, "PACK_INTEGRITY");
-    assert!(
-        error
-            .message
-            .contains("older or tied contradictory measurement"),
-        "{error:?}"
-    );
+    let (merged, notices) = environment::merge_with_notices(&old, &fresh).unwrap();
+    assert_eq!(merged.data.fields, old.data.fields);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, "FIELD_MEASUREMENT_NOT_APPLIED");
+    assert!(notices[0].message.contains("#event.dataset"));
     fresh.data.fields[0]["observation_window"] = Value::Null;
     fresh.data.fields[0]["coverage"] = Value::Null;
     seal(&mut fresh);

@@ -22,7 +22,8 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
-        diagnostics: super::parser::lexical_diagnostics(query),
+        diagnostics: Vec::new(),
+        stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
         dropped: BTreeSet::new(),
@@ -352,6 +353,7 @@ struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
+    stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
     dropped: BTreeSet<String>,
@@ -379,14 +381,23 @@ struct Checker<'a> {
     in_branch: bool,
 }
 impl Checker<'_> {
+    fn location(&self, call: Option<&Call>) -> Option<Box<Span>> {
+        call.filter(|c| c.start < c.end)
+            .map(|c| (c.start, c.end))
+            .or(self.stage_range)
+            .map(|(start, end)| Box::new(span(self.query, start, end)))
+    }
+
     fn emit(&mut self, code: &str, message: impl Into<String>, call: Option<&Call>, warning: bool) {
         let mut d = if warning {
             Diagnostic::warning(code, message)
         } else {
             Diagnostic::error(code, message)
         };
+        if code != "CQL_UNSUPPORTED_BUDGET" {
+            d.span = self.location(call);
+        }
         if let Some(c) = call {
-            d.span = Some(Box::new(span(self.query, c.start, c.end)));
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
@@ -657,7 +668,13 @@ impl Checker<'_> {
             && self.enclosed_queries == 0
             && self.aggregate_parents.is_empty();
         let mut order = own_stages.then(StageOrder::default);
+        let enclosing_range = self.stage_range;
         for (index, original_step) in p.steps.iter().enumerate() {
+            self.stage_range = p
+                .step_ranges
+                .get(index)
+                .filter(|range| !range.is_empty())
+                .map(|range| (range.start, range.end));
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
                     && matches!(
@@ -677,7 +694,8 @@ impl Checker<'_> {
                 diagnostic.span = advice
                     .range
                     .as_ref()
-                    .map(|range| Box::new(span(self.query, range.start, range.end)));
+                    .map(|range| Box::new(span(self.query, range.start, range.end)))
+                    .or_else(|| self.location(None));
                 self.diagnostics.push(diagnostic);
             }
             let transformed;
@@ -929,7 +947,11 @@ impl Checker<'_> {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
                     }
                     let previous = std::mem::take(&mut self.fields);
-                    self.field(field);
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.field(field);
+                    }
                     if !narrowed
                         && field == "@rawstring"
                         && arms.iter().any(|(pattern, _)| costly_raw_pattern(pattern))
@@ -949,7 +971,11 @@ impl Checker<'_> {
                         );
                     }
                     for (pattern, _) in arms {
-                        self.pattern(pattern);
+                        if let Pattern::Predicate { call, negated } = pattern {
+                            self.function(call, tables, false, *negated, false, None);
+                        } else {
+                            self.pattern(pattern, false);
+                        }
                     }
                     self.projected_reads(
                         previous,
@@ -961,10 +987,14 @@ impl Checker<'_> {
                     let merged = self.branches(
                         arms.iter()
                             .map(|(pattern, p)| {
-                                (
-                                    p,
-                                    (!matches!(pattern, Pattern::Any)).then_some(field.as_str()),
-                                )
+                                let proven = match pattern {
+                                    Pattern::Any => false,
+                                    Pattern::Predicate { call, negated } => {
+                                        !negated && call_fields_proven_present(call).contains(field)
+                                    }
+                                    _ => true,
+                                };
+                                (p, proven.then_some(field.as_str()))
                             })
                             .collect(),
                         context,
@@ -1099,6 +1129,11 @@ impl Checker<'_> {
                         index.checked_sub(1).map(|previous| &p.steps[previous]),
                     );
                     self.strict_default(c, spec.name, &args);
+                    if spec.name == "sort"
+                        && args.get("limit").and_then(|v| v.text()) == Some("max")
+                    {
+                        self.info("CQL_SORT_LIMIT", "sort(limit=max) keeps at most the target's configured StateRowLimit. Check the result for a row cap.", Some(c));
+                    }
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -1464,6 +1499,7 @@ impl Checker<'_> {
             }
         }
         self.nesting -= 1;
+        self.stage_range = enclosing_range;
         self.narrowed = enclosing_narrowed;
         (
             self.aggregate_input,
@@ -1601,7 +1637,7 @@ impl Checker<'_> {
         match f {
             Filter::Compare { field, op, value } => {
                 self.field(field);
-                self.pattern(value);
+                self.pattern(value, matches!(op.as_str(), "=" | "!=" | "like"));
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
                     && !matches!(value,Pattern::Text(s) if s.parse::<serde_json::Number>().is_ok())
@@ -1664,16 +1700,28 @@ impl Checker<'_> {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
                     self.free_text(None);
                 }
-                self.pattern(p);
+                self.pattern(p, true);
             }
             Filter::Bool(_) => {}
         }
     }
-    fn pattern(&mut self, p: &Pattern) {
-        match p{
-        Pattern::Regex{pattern,flags}=>self.regex(pattern,flags,None),
-        Pattern::Parameter(_)=>self.unsupported("CQL_UNSUPPORTED_PARAMETER","Bind parameters through a semantic plan; unresolved saved-query parameters are outside this profile.",None,false),_=>{}
+    fn pattern(&mut self, p: &Pattern, text_filter: bool) {
+        match p {
+            Pattern::Regex { pattern, flags } => self.regex(pattern, flags, None),
+            Pattern::Parameter(name) => self.unsupported_parameter(name, text_filter),
+            _ => {}
+        }
     }
+    fn unsupported_parameter(&mut self, name: &str, text_filter: bool) {
+        let name = parameter_name(name);
+        let message = if text_filter {
+            format!("Give the parameter a value to check the query, such as ?{{{name}=\"*\"}}.")
+        } else {
+            format!(
+                "Use ?{{{name}=VALUE}} to supply the parameter and replace VALUE with a value that fits here."
+            )
+        };
+        self.unsupported("CQL_UNSUPPORTED_PARAMETER", message, None, false);
     }
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
@@ -1693,12 +1741,7 @@ impl Checker<'_> {
                 self.value(right, tables);
             }
             Value::Unary { value, .. } => self.value(value, tables),
-            Value::Parameter(_) => self.unsupported(
-                "CQL_UNSUPPORTED_PARAMETER",
-                "An unresolved query parameter cannot be validated by this profile.",
-                None,
-                false,
-            ),
+            Value::Parameter(name) => self.unsupported_parameter(name, false),
             _ => {}
         }
     }
@@ -1821,7 +1864,7 @@ impl Checker<'_> {
             }
         }
         for mut diagnostic in resolved.diagnostics {
-            diagnostic.span = Some(Box::new(span(self.query, c.start, c.end)));
+            diagnostic.span = self.location(Some(c));
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
         }
@@ -1884,6 +1927,20 @@ impl Checker<'_> {
             "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
         ) {
             for name in ["start", "end"] {
+                if spec.name != "join"
+                    && known_args
+                        .get(name)
+                        .and_then(|value| value.text())
+                        .is_some_and(|text| text.trim_start().starts_with('+'))
+                {
+                    self.unsupported(
+                        "CQL_UNSUPPORTED_DURATION",
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write a lookback such as 5m, or epoch milliseconds.", spec.name),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
                 if let Some(value) = known_args.get(name)
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                     && interval_value(value).is_none()
@@ -2581,6 +2638,9 @@ impl Checker<'_> {
             let Some(kind) = spec.argument_kind(name) else {
                 continue;
             };
+            if spec.name == "split" && name == "field" && value.text() == Some("") {
+                continue;
+            }
             if matches!(value, Value::Parameter(_)) {
                 self.value(value, tables);
                 continue;
@@ -2671,10 +2731,7 @@ impl Checker<'_> {
                     && args.contains_key("timezone"))
             {
                 for f in arg_fields(Some(value)) {
-                    if matches!(spec.name, "select" | "table")
-                        && name == "fields"
-                        && f.contains(['*', '?'])
-                    {
+                    if spec.field_pattern_argument(name) && f.contains(['*', '?']) {
                         continue;
                     }
                     if spec.name.starts_with("array:") && name == "array" {
@@ -3450,6 +3507,7 @@ impl Checker<'_> {
             Value::Call(call) => {
                 let pipeline = Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(call.clone())],
                 };
                 self.nonaggregate(&pipeline);
@@ -4135,12 +4193,19 @@ impl<'a> LiteralScan<'a> {
                 }
                 Step::Match { field, arms } => {
                     events.clear();
-                    self.reads_by_query[query].insert(field.clone());
+                    if arms.iter().any(|(pattern, _)| {
+                        !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
+                    }) {
+                        self.reads_by_query[query].insert(field.clone());
+                    }
                     if !arms.is_empty() {
                         let before = live.clone();
                         let mut outcomes = Vec::with_capacity(arms.len());
-                        for (_, arm) in arms {
+                        for (pattern, arm) in arms {
                             let mut local = before.clone();
+                            if let Pattern::Predicate { call, .. } = pattern {
+                                self.call(call, query, &local);
+                            }
                             self.pipeline(arm, query, &mut local);
                             outcomes.push(local);
                         }
@@ -4212,7 +4277,9 @@ impl<'a> LiteralScan<'a> {
         for (name, value) in &resolved.ordered {
             match spec.argument_role(name) {
                 catalog::ArgumentRole::InputField => {
-                    self.reads_by_query[query].extend(catalog::fields(value));
+                    self.reads_by_query[query].extend(catalog::fields(value).into_iter().filter(
+                        |field| !spec.field_pattern_argument(name) || !field.contains(['*', '?']),
+                    ));
                 }
                 catalog::ArgumentRole::Renames => self.reads_by_query[query].extend(
                     catalog::rename_bindings(&resolved.arguments)
@@ -4338,7 +4405,7 @@ fn kv_token(text: &str) -> (&str, &str) {
 // Check spelling before conversion: floating point can hide fractions or cross long bounds.
 fn long_literal(value: &Value) -> Option<i64> {
     let (number, negative) = match value {
-        Value::Number(number) => (number.as_str(), false),
+        Value::Number(number) => (number.strip_prefix('+').unwrap_or(number), false),
         Value::Unary { op, value } if matches!(op.as_str(), "-" | "+") => {
             let Value::Number(number) = value.as_ref() else {
                 return None;
@@ -4492,6 +4559,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
         Value::Call(call) => bounded_single(
             &Pipeline {
                 advisories: vec![],
+                step_ranges: vec![],
                 steps: vec![Step::Call(call.clone())],
             },
             false,
@@ -4503,6 +4571,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
             bounded_single(
                 &Pipeline {
                     advisories: vec![],
+                    step_ranges: vec![],
                     steps: vec![Step::Call(Call::new(name, vec![]))],
                 },
                 false,
@@ -5123,7 +5192,7 @@ fn finite_number_literals(value: &Value) -> bool {
     }
 }
 
-fn numeric_expression(value: &Value) -> bool {
+pub(super) fn numeric_expression(value: &Value) -> bool {
     match value {
         Value::Number(_) => numeric_literal(value).is_some(),
         Value::Word(_) => true,
@@ -5152,7 +5221,7 @@ fn filters_events(call: &Call) -> bool {
         .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
 }
 
-fn retains_every_row(p: &Pipeline) -> bool {
+pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
     p.steps.iter().all(|step| match step {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
@@ -5456,6 +5525,7 @@ fn narrowing_filter(filter: &Filter) -> bool {
                 && matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=")
                 && match value {
                     Pattern::Text(text) => text.chars().any(|character| character != '*'),
+                    Pattern::Predicate { .. } => true,
                     Pattern::Regex { pattern, .. } => !matches!(pattern.as_str(), "" | ".*" | ".+"),
                     _ => false,
                 }
@@ -5931,7 +6001,8 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
             if class_start.is_none()
                 && let Some(&next) = chars.get(i + 1)
                 && REGEX_ESCAPE_LETTERS.contains(next)
-                && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic)
+                && let Some(&letter) = chars.get(i + 2).filter(|c| c.is_ascii_alphabetic())
+                && !(next == 's' && letter.is_ascii_uppercase())
             {
                 let path_segment = is_path_segment_prefix(&chars, i);
                 let drive = !path_segment
@@ -6181,6 +6252,16 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 }))
             } else if "Az".contains(c) {
                 Ok(Escape::Anchor)
+            } else if c == 'u'
+                && let Some(digits) = self.xs.get(self.at..self.at + 4)
+                && let Some(ch) = digits
+                    .iter()
+                    .try_fold(0, |code, digit| Some(code * 16 + digit.to_digit(16)?))
+                    .and_then(char::from_u32)
+                && needs_escape(ch)
+            {
+                self.at += 4;
+                Ok(Escape::Literal(ch))
             } else {
                 self.err(true, "Escape is outside the conservative regex profile.")
             }

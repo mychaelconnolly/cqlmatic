@@ -121,6 +121,7 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"path="C:\temp""#,
         r#"path="C:\\temp""#,
     ),
+    ("CQL_UNARY_PLUS", "x := +score", "x := score"),
     ("CQL_NEGATION_NO_EFFECT", "!lower(user)", "lower(user)"),
     (
         "CQL_SOURCE_DISCARDS_INPUT",
@@ -151,11 +152,6 @@ const CASES: &[(&str, &str, &str)] = &[
         "CQL_FILTER_GLUED_TEXT",
         r#"UserName="admin"i"#,
         r#"UserName="admin" i"#,
-    ),
-    (
-        "CQL_REGEX_TAIL",
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded/[^]+/i"#,
-        r#"#repo="edr" | CommandLine=/^[a-z]+-encoded\/[a-z]+/i"#,
     ),
     (
         "CQL_BARE_FUNCTION_NAME",
@@ -232,6 +228,65 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
             "{accepted}: {result:?}"
         );
         assert_eq!(result.exit_code(true), 0, "{accepted}");
+    }
+}
+
+#[test]
+fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
+    for (query, field) in [
+        ("score := 3 | x := +score", "+score"),
+        ("x := a ++b", "+b"),
+        ("x := a * +b", "+b"),
+        ("x := a *\n +#type", "+#type"),
+        ("test(a == +b)", "+b"),
+        ("x := +5m", "+5m"),
+        ("x := lower(+b)", "+b"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_UNARY_PLUS")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{query}: {result:?}");
+        let span = warnings[0].span.as_ref().unwrap();
+        assert_eq!(&query[span.start..span.end], field);
+        assert!(warnings[0].message.contains(field), "{result:?}");
+    }
+    for query in [
+        "x := +(score)",
+        "x := + score",
+        r#"x := +"score""#,
+        "x := +now()",
+        "x := +a[0]",
+        "x := a + + 1",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SYNTAX"));
+    }
+    for query in [
+        "x := +1.25",
+        "x := +.5",
+        "x := +1.25e-4",
+        "x := a+b",
+        "x := a +b",
+        "x := a + b",
+        "x := a + 1",
+        "x := a ++1",
+        r#"score = "+score" | x := a+b // +score"#,
+        "in(a, values=[+b, +1])",
+        "default(field=a, value=+b)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNARY_PLUS")
+        );
     }
 }
 
@@ -592,6 +647,7 @@ fn only_a_line_comment_can_accept_a_warning() {
     let directive = "// cqlmatic accept CQL_SORT_HEAD: hidden inside a literal";
     for query in [
         format!(r#"kind=a | note := "{directive}" | sort(score) | head(3)"#),
+        format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)"),
         format!(r#"kind=a | regex("{directive}", field=message) | sort(score) | head(3)"#),
         format!("kind=a | sort(score) | head(3) /* {directive} */"),
         format!("kind=a | sort(score) | head(3) /*\n{directive}\n*/"),
@@ -605,9 +661,6 @@ fn only_a_line_comment_can_accept_a_warning() {
             "{query}: {result:?}"
         );
     }
-    // A string cannot span lines, so a line break inside quotes cannot start a comment.
-    let split = format!("kind=a | note := \"x\n{directive}\" | sort(score) | head(3)");
-    assert_eq!(check(&split).outcome, Outcome::Invalid);
     // A line comment inside a subquery is still a comment of the query.
     let nested =
         format!("kind=a | join({{kind=b {directive}\n}}, field=k) | sort(score) | head(3)");
