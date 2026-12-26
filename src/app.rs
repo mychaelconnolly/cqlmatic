@@ -7348,7 +7348,7 @@ fn parse_time_or_date(value: &str) -> Option<time::OffsetDateTime> {
     })
 }
 
-fn provenance_time_key(
+pub(crate) fn provenance_time_key(
     proof: &serde_json::Value,
 ) -> (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) {
     let window_end = proof["observation_window"]

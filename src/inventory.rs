@@ -1707,7 +1707,7 @@ pub struct InventoryStatus {
     pub default_inventory: Option<DefaultInventory>,
     /// The retained discovery run that blocks another search, when the caller checked it.
     #[serde(skip)]
-    pub(crate) retained_run_blocker: Option<RetainedRun>,
+    pub retained_run_blocker: Option<RetainedRun>,
     /// The failed runs whose work is done or no longer wanted, by index.
     #[serde(skip)]
     pub(crate) settled_failures: BTreeSet<usize>,
@@ -1750,6 +1750,10 @@ pub enum RetainedRun {
     Settle(usize),
     /// Its checkpoint is missing or cannot be read.
     Unreadable(usize),
+    /// Its checkpoint is there, but the pack that it saved is missing or changed.
+    LostPack(usize),
+    /// Its checkpoint is there, but the receipt that it saved is missing or changed.
+    LostReceipt(usize),
     /// Its checkpoint was written by a different release, which alone can settle it.
     ProducerMismatch(usize),
     /// Its checkpoint belongs to a different inventory, so this inventory cannot change it.
@@ -2590,6 +2594,8 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
                     status.retained_run_blocker,
                     Some(
                         RetainedRun::Unreadable(_)
+                            | RetainedRun::LostPack(_)
+                            | RetainedRun::LostReceipt(_)
                             | RetainedRun::ProducerMismatch(_)
                             | RetainedRun::OwnerMismatch(_)
                     )
@@ -7904,6 +7910,16 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
 
 const UNLISTED_SOURCE: &str = "Pending work names a source that this inventory does not list. If the source exists, add it to expected_sources with confirm-target. If it does not, for example because of a wrong spelling in a query, remove its entry with exclude-inventory-work. pending_inventory in the JSON status holds its id and revision.";
 
+pub fn lost_pack_step(index: usize) -> String {
+    lost_run_file_step("pack", index)
+}
+
+fn lost_run_file_step(file: &str, index: usize) -> String {
+    format!(
+        "The {file} of discovery run_index {index} is missing, unreadable or changed. Restore the original at the {file}_path shown in full status before another search. If it is lost, confirm the target in a separate inventory and import the last good pack."
+    )
+}
+
 /// Status and reconcile settle blockers and guide initial scouting before asking for
 /// the expected sources. Full review informs field selection. While a blocker is open
 /// only blockers are listed, so no step prepares or runs another search. Steps are fixed text;
@@ -7970,6 +7986,8 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     match retained {
         Some(RetainedRun::Settle(index)) => steps.push(format!("Discovery run_index {index} must be continued or paused before another search. Use discovery-step with run_index {index} (probe in the menu) for its saved answer, or pause-discovery with run_index {index} and settle any outstanding attempt.")),
         Some(RetainedRun::Unreadable(index)) => steps.push(format!("The checkpoint of discovery run_index {index} is missing or cannot be read, so the run cannot be continued or paused. Restore that file at the state_path shown in full status, then reconcile again.")),
+        Some(RetainedRun::LostPack(index)) => steps.push(lost_pack_step(index)),
+        Some(RetainedRun::LostReceipt(index)) => steps.push(lost_run_file_step("receipt", index)),
         Some(RetainedRun::ProducerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} was written by a different CQLmatic release, so this executable cannot continue or pause it. Preserve the inventory and checkpoint files and settle the run with its producing release before another search.")),
         Some(RetainedRun::OwnerMismatch(index)) => steps.push(format!("The checkpoint of discovery run_index {index} belongs to a different inventory, so this inventory cannot continue, pause or settle it. Restore the inventory at its original path, or start a fresh inventory and import a supported pack.")),
         Some(RetainedRun::OutOfTime(_)) | None => {}

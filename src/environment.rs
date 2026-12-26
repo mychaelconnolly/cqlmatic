@@ -1162,6 +1162,50 @@ fn sync_source_boundaries(
     Ok(())
 }
 
+/// The proofs that discovery wrote and that nothing uses any more: no record names them, and they
+/// are not the latest field listing of their source, which a check reads by its ID.
+fn unused_discovery_proofs(data: &PackData) -> BTreeSet<String> {
+    let named: BTreeSet<_> = [&data.sources, &data.fields, &data.values]
+        .into_iter()
+        .flatten()
+        .flat_map(|record| record["provenance_ids"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let mut unused = BTreeSet::new();
+    let mut listings = BTreeMap::new();
+    for proof in &data.provenance {
+        let proof_id = id(proof);
+        if named.contains(proof_id)
+            || !matches!(
+                (discovery_proof_class(proof), proof["source_type"].as_str()),
+                (Some("prov:mcp"), Some("mcp-observation"))
+                    | (Some("prov:api"), Some("ngsiem-api"))
+            )
+        {
+            continue;
+        }
+        unused.insert(proof_id.to_owned());
+        if let [_, _, _, source, kind @ ("fieldset" | "kind-fieldset"), _] =
+            proof_id.split(':').collect::<Vec<_>>()[..]
+        {
+            let (coverage, origin) = (&proof["coverage_status"], &proof["source_type"]);
+            let listing = (source, kind, coverage.as_str(), origin.as_str());
+            let latest = (crate::app::provenance_time_key(proof), proof_id);
+            let kept = listings.entry(listing).or_insert(latest);
+            *kept = latest.max(*kept);
+        }
+    }
+    for (_, latest) in listings.into_values() {
+        unused.remove(latest);
+    }
+    unused
+}
+
+fn drop_unused_discovery_proofs(data: &mut PackData) {
+    let unused = unused_discovery_proofs(data);
+    data.provenance.retain(|proof| !unused.contains(id(proof)));
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Formatting a structured source-boundary notice needs retained source context and incoming window."
@@ -1704,6 +1748,7 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
         return Ok(old.clone());
     }
     let mut data = old.data.clone();
+    let mut selectors: BTreeSet<_> = old.data.sources.iter().filter_map(selector_key).collect();
     for (collection, retained, imported, key) in [
         ("sources", &mut data.sources, &candidate.data.sources, "id"),
         ("fields", &mut data.fields, &candidate.data.fields, "id"),
@@ -1721,11 +1766,10 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
             "source_id",
         ),
     ] {
+        let by_key: BTreeMap<_, _> = retained.iter().map(|v| (v[key].as_str(), v)).collect();
+        let mut added = Vec::new();
         for record in imported {
-            if let Some(previous) = retained
-                .iter()
-                .find(|previous| previous[key] == record[key])
-            {
+            if let Some(&previous) = by_key.get(&record[key].as_str()) {
                 if previous != record {
                     return Err(invalid(&format!(
                         "Imported {collection} {key} {} conflicts with retained evidence. Submit import-pack with mode: \"update\" to update matching records.",
@@ -1734,22 +1778,35 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
                 }
             } else {
                 if collection == "sources"
-                    && let Some(selectors) = selector_key(record)
-                    && retained
-                        .iter()
-                        .any(|prior| selector_key(prior) == Some(selectors))
+                    && let Some(selector) = selector_key(record)
+                    && !selectors.insert(selector)
                 {
                     return Err(invalid(&format!(
                         "Imported sources have duplicate source selectors (repo: {:?}, type: {:?}). Submit import-pack with mode: \"update\" to update matching records.",
-                        selectors.0, selectors.1,
+                        selector.0, selector.1,
                     )));
                 }
-                retained.push(record.clone());
+                added.push(record.clone());
             }
         }
+        retained.extend(added);
     }
+    // The map can have dropped proofs of this pack that nothing uses. They are nothing new.
     if data == old.data {
         return Ok(old.clone());
+    }
+    if data.sources.len() == old.data.sources.len()
+        && data.fields.len() == old.data.fields.len()
+        && data.values.len() == old.data.values.len()
+        && data.annotations.len() == old.data.annotations.len()
+    {
+        let unused = unused_discovery_proofs(&data);
+        if data.provenance[old.data.provenance.len()..]
+            .iter()
+            .all(|proof| unused.contains(id(proof)))
+        {
+            return Ok(old.clone());
+        }
     }
     let old_clock = parse_time(&old.created_at)?;
     let cand_clock = parse_time(&candidate.created_at)?;
@@ -3233,6 +3290,7 @@ pub fn import_update(
             }
         }
         sync_source_boundaries(&mut data, clock, &preserved_boundaries)?;
+        drop_unused_discovery_proofs(&mut data);
         let created_at = if clock == old_clock {
             old.created_at.clone()
         } else {
@@ -4766,6 +4824,7 @@ fn merge_fields(
             }
         }
         sync_source_boundaries(&mut data, cand_clock, &preserved_boundaries)?;
+        drop_unused_discovery_proofs(&mut data);
     }
     let pack = Pack::with_writer(
         old.environment.clone(),

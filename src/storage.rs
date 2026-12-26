@@ -48,6 +48,20 @@ pub fn remove_in(directory: &Path, file: &Path) -> std::io::Result<()> {
     fs::remove_file(file)
 }
 
+/// Creates a file or directory under a numbered name that is still free. A stopped command can
+/// leave its own behind, and a later command can get the same process number.
+pub fn create_numbered<T>(
+    next: &AtomicU64,
+    mut create: impl FnMut(u64) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    loop {
+        match create(next.fetch_add(1, Ordering::Relaxed)) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            created => return created,
+        }
+    }
+}
+
 fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
 }
@@ -268,6 +282,7 @@ fn snapshot_durability_error(path: &Path, error: std::io::Error) -> Diagnostic {
 pub struct Writer {
     _lock: File,
     path: PathBuf,
+    candidate_prefix: String,
     parent: PathBuf,
 }
 impl Drop for Writer {
@@ -304,7 +319,23 @@ pub fn is_fd_exhausted(error: &std::io::Error) -> bool {
     }
 }
 
+pub fn bound_candidate_prefix(identity: &str) -> String {
+    format!(
+        ".cqlmatic-{}-",
+        &crate::sha256_hex(identity.as_bytes())[..12]
+    )
+}
+
 impl Writer {
+    pub fn with_bound_candidates(mut self) -> Result<Self, Diagnostic> {
+        let identity = self.identity()?;
+        let identity = identity
+            .to_str()
+            .ok_or_else(|| Diagnostic::error("LOCAL_PATH", "State path must be UTF-8."))?;
+        self.candidate_prefix = bound_candidate_prefix(identity);
+        Ok(self)
+    }
+
     pub fn identity(&self) -> Result<PathBuf, Diagnostic> {
         path_identity(&self.path)
     }
@@ -417,6 +448,7 @@ impl Writer {
         Ok(Self {
             _lock: lock,
             path: path.to_path_buf(),
+            candidate_prefix: ".cqlmatic-".into(),
             parent: parent.to_path_buf(),
         })
     }
@@ -548,17 +580,19 @@ impl Writer {
         sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), Diagnostic> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = self
-            .parent
-            .join(format!(".cqlmatic-{}-{n}.tmp", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut file = opts
-            .open(&temp)
-            .map_err(|e| snapshot_write_error(&self.path, "Cannot stage snapshot", e))?;
+        let (temp, mut file) = create_numbered(&NEXT, |n| {
+            let temp = self.parent.join(format!(
+                "{}{}-{n}.tmp",
+                self.candidate_prefix,
+                std::process::id()
+            ));
+            opts.open(&temp).map(|file| (temp, file))
+        })
+        .map_err(|e| snapshot_write_error(&self.path, "Cannot stage snapshot", e))?;
         let result = (|| {
             file.write_all(bytes).map_err(|e| {
                 snapshot_write_error(&self.path, "Cannot write candidate for snapshot", e)
@@ -688,11 +722,6 @@ pub(super) fn publish_import_directory(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let staging = parent.join(format!(
-        ".cqlmatic-import-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(not(unix))]
@@ -702,9 +731,11 @@ pub(super) fn publish_import_directory(
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder
-        .create(&staging)
-        .map_err(|error| io("Cannot stage import copy", error))?;
+    let staging = create_numbered(&NEXT, |n| {
+        let staging = parent.join(format!(".cqlmatic-import-{}-{n}.tmp", std::process::id()));
+        builder.create(&staging).map(|()| staging)
+    })
+    .map_err(|error| io("Cannot stage import copy", error))?;
     let result = (|| {
         for (name, bytes) in files {
             if Path::new(name).components().count() != 1 || name == "." || name == ".." {

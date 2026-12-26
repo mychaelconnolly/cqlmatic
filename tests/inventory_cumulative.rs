@@ -1809,3 +1809,25 @@ fn a_follow_up_is_optional_once_four_thousand_fields_are_measured() {
         assert_eq!(follow_up(), (true, false), "{partial}");
     }
 }
+
+#[test]
+fn repeated_runs_do_not_fill_the_map_with_old_proofs() {
+    let workspace = Workspace::new("repeated-runs");
+    workspace.confirm_full_selected();
+    let mut proofs = Vec::new();
+    for run in 1..=5 {
+        let result = workspace.finish_relay_full(run, run + 1, &["user", "action"]);
+        let active = result["status"]["active_pack"]["path"].as_str().unwrap();
+        let records = read_json(Path::new(active))["data"]["provenance"].take();
+        let records = records.as_array().unwrap().iter();
+        proofs.push(
+            records
+                .filter(|proof| proof["source_type"] == "mcp-observation")
+                .count(),
+        );
+        workspace.assert_typo_blocked_unmapped();
+        let (code, result) = workspace.check_json("#repo=synthetic #type=events | user=*");
+        assert_eq!(code, 0, "{result}");
+    }
+    assert_eq!(proofs[1..], [proofs[1]; 4], "{proofs:?}");
+}

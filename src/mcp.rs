@@ -1352,6 +1352,21 @@ fn tampered() -> Diagnostic {
         "MCP state identity or saved probe does not match the discovery request.",
     )
 }
+
+pub const RUN_PACK_PROBLEM: &str = "Cannot use the pack that this discovery run saved";
+pub const RUN_RECEIPT_PROBLEM: &str = "Cannot use the receipt that this discovery run saved";
+
+/// The checkpoint itself is fine. A file that it committed is not the one it wrote.
+fn lost_run_file(problem: &str, path: &Path) -> Diagnostic {
+    Diagnostic::error(
+        "MCP_STATE_TAMPERED",
+        format!(
+            "{problem} at {}. It is missing, unreadable or changed. Restore the original file.",
+            path.display()
+        ),
+    )
+}
+
 fn raw_hex(raw: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(raw.len() * 2);
@@ -1524,7 +1539,7 @@ fn too_large(sources: Option<usize>) -> Diagnostic {
     if sources == Some(1) {
         return Diagnostic::error(
             "DISCOVERY_MAP_FULL",
-            "The map has no room for this source. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map the source in a separate inventory or pack.",
+            "The map has no room for this source. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map the source in a separate inventory, and name that inventory with --inventory-state FILE to check queries on it.",
         );
     }
     Diagnostic::error(
@@ -1831,36 +1846,34 @@ fn inspect_checkpoint(
     }
     distinct_paths(&[path, &state.pack, &state.receipt])?;
     if state.status == "activated" {
-        if let Some(intent) = state.activation.as_ref() {
-            let expected = state.pack_sha256.as_deref().ok_or_else(tampered)?;
-            let (pack, receipt) = match leftovers {
-                Some((pack, receipt)) => (optional_bytes(pack)?, optional_bytes(receipt)?),
-                None => (
-                    Some(storage::read_bytes(&state.pack, MAX_PACK_BYTES).map_err(|_| tampered())?),
-                    Some(
-                        storage::read_bytes(&state.receipt, MAX_PACK_BYTES)
-                            .map_err(|_| tampered())?,
-                    ),
-                ),
-            };
-            if pack.is_some_and(|committed| expected != sha256_hex(&committed))
-                || receipt.is_some_and(|committed| committed != intent.receipt_bytes.as_bytes())
-            {
-                return Err(tampered());
-            }
-        } else if let Some(intent) = state.no_change.as_ref() {
-            let receipt = match leftovers {
-                Some((_, receipt)) => optional_bytes(receipt)?,
+        let (pack, receipt) = leftovers.unwrap_or((&state.pack, &state.receipt));
+        let committed = |problem, path: &Path, intact: &dyn Fn(&[u8]) -> bool| {
+            let bytes = match leftovers {
+                Some(_) => optional_bytes(path)?,
                 None => Some(
-                    storage::read_bytes(&state.receipt, MAX_PACK_BYTES).map_err(|_| tampered())?,
+                    storage::read_bytes(path, MAX_PACK_BYTES)
+                        .map_err(|_| lost_run_file(problem, path))?,
                 ),
             };
-            if receipt.is_some_and(|committed| committed != intent.receipt_bytes.as_bytes()) {
-                return Err(tampered());
+            if bytes.is_some_and(|bytes| !intact(&bytes)) {
+                return Err(lost_run_file(problem, path));
             }
+            Ok(())
+        };
+        let receipt_bytes = if let Some(intent) = state.activation.as_ref() {
+            let expected = state.pack_sha256.as_deref().ok_or_else(tampered)?;
+            committed(RUN_PACK_PROBLEM, pack, &|bytes| {
+                expected == sha256_hex(bytes)
+            })?;
+            &intent.receipt_bytes
+        } else if let Some(intent) = state.no_change.as_ref() {
+            &intent.receipt_bytes
         } else {
             return Err(tampered());
-        }
+        };
+        committed(RUN_RECEIPT_PROBLEM, receipt, &|bytes| {
+            bytes == receipt_bytes.as_bytes()
+        })?;
     }
     Ok(state)
 }
