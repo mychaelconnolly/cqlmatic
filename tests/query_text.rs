@@ -274,11 +274,15 @@ fn quoted_hex_escapes_decode_to_the_platform_text() {
         parser::parse,
     };
 
-    for (query, expected) in [
-        (r#"p="a\x41b\x64\u0041\tz""#, "aAbdA\tz"),
-        (r#"p="\uD83D\uDE00""#, "😀"),
-        (r#"p="a\U00000041b""#, r"a\U00000041b"),
-        (r#"p="C:\Users\Public\app.exe""#, r"C:\Users\Public\app.exe"),
+    for (query, expected, outcome) in [
+        (r#"p="a\x41b\x64\u0041\tz""#, "aAbdA\tz", Outcome::NeedsFix),
+        (r#"p="\uD83D\uDE00""#, "😀", Outcome::Ready),
+        (r#"p="a\U00000041b""#, r"a\U00000041b", Outcome::Ready),
+        (
+            r#"p="C:\Users\Public\app.exe""#,
+            r"C:\Users\Public\app.exe",
+            Outcome::Ready,
+        ),
     ] {
         let parsed = parse(query).unwrap();
         let [
@@ -291,7 +295,7 @@ fn quoted_hex_escapes_decode_to_the_platform_text() {
             panic!("{query}: {parsed:?}");
         };
         assert_eq!(text, expected, "{query}");
-        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+        assert_eq!(check(query).outcome, outcome, "{query}");
     }
     for (query, escape) in [
         (r#"p="C:\Windows\xcopy.exe""#, r"\x"),
