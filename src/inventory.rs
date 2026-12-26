@@ -28,8 +28,8 @@ mod field_coverage;
 pub use field_coverage::{
     FIELD_COVERAGE_OVERLAP_NOTE, FieldCoverageCounts, FieldListingStatus, InventoryFieldCoverage,
     ResidualEvidence, ResidualFieldEvidence, ResidualSourceFields, SourceFieldCoverage,
-    canonical_field_name, render_overall_field_coverage, render_source_field_coverage,
-    residual_listed_only_fields, residual_unmeasured_fields,
+    canonical_field_name, pending_values, pending_values_step, render_overall_field_coverage,
+    render_source_field_coverage, residual_listed_only_fields, residual_unmeasured_fields,
 };
 mod parsers;
 pub use parsers::{
@@ -8660,6 +8660,12 @@ fn assess_source(
         next_actions.push(CONFIRM_SOURCE.into());
     } else if let Some(residual) = &field_coverage.residual_action {
         next_actions.push(residual.clone());
+    } else if !measured
+        && quiet_step.is_none()
+        && let names = field_coverage::pending_values(&fields_vec)
+        && !names.is_empty()
+    {
+        next_actions.push(field_coverage::pending_values_step(&names));
     } else if !measured && quiet_step.is_none() {
         next_actions.push("Complete a finite discovery run for this source; imported pack history alone is unknown.".into());
     }
