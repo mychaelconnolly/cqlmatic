@@ -6346,7 +6346,7 @@ fn unmapped_type_advice(
         .map(|query| format!(" `{query}` shows which types the repository holds now."))
         .unwrap_or_default();
     format!(
-        "{type_advice}{elsewhere}{spelling} #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it{selector}.{types_now} To add the new type to the map, scout again and then run discovery for the new source."
+        "{type_advice}{elsewhere}{spelling} #type is the name of the parser, so a parser change after the last observation looks exactly like this. If the parser changed, use a selector that does not name it{selector}.{types_now} To add the new type to the map, scout again, submit confirm-target with expected_sources that holds the new source and every source to keep, and then submit prepare-discovery."
     )
 }
 
