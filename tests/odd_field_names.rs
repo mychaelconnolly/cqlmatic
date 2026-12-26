@@ -1,5 +1,8 @@
 //! Field names that a parser took from the data itself: with a tab, an escape sequence, an
 //! invisible character or no text. Such a name never costs the source its other names.
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use cqlmatic::{
     app,
     contracts::*,
@@ -8,7 +11,7 @@ use cqlmatic::{
     network::SearchBackend,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, fs, time::Instant};
 
 const VIEW: &str = "synthetic_view";
 const START: &str = "2026-01-01T00:00:00Z";
@@ -351,4 +354,50 @@ fn a_new_request_for_such_a_name_is_refused_before_the_first_search() {
         json!({"population_fields":[{"source":source,"fields":["user","\u{feff}Timestamp"]}]}),
     );
     discovery::admit(&r, None, "2026-02-01T00:00:00Z").unwrap();
+}
+
+#[test]
+fn a_run_without_an_inventory_refuses_such_a_name_before_it_begins() {
+    let profile = cli_support::IsolatedProfile::new("odd-names");
+    let dir = profile.path();
+    let source = json!({"repo":"synthetic"});
+    let start = |extra: Value, mode: &[&str]| {
+        let request = serde_json::to_vec(&request(&["synthetic"], extra)).unwrap();
+        fs::write(dir.join("request.json"), request).unwrap();
+        cli_support::command_in(dir)
+            .current_dir(dir)
+            .args(["env", "discover", "--request", "request.json"])
+            .args(["--pack", "pack.json", "--receipt", "receipt.json"])
+            .args(mode)
+            .output()
+            .unwrap()
+    };
+    let contract = json!({"source":"synthetic","parser":"example-parser","declared_fields":["req\tid"],
+        "fields_to_tag":[],"array_fields":[],"retrieved_at":END,"source_hash":"0".repeat(64)});
+    for extra in [
+        json!({"population_fields":[{"source":source,"fields":["user","req\tid"]}]}),
+        json!({"contracts":[{"source":source,"contract":contract}]}),
+    ] {
+        for mode in [
+            &["--mcp", "--state", "state.json"][..],
+            &["--execute", "--state", "state.json"],
+            &["--execute"],
+        ] {
+            let refused = start(extra.clone(), mode);
+            let message = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{mode:?}: {message}");
+            // The message is inside JSON, so its quotes and backslashes are doubled.
+            assert!(
+                message.contains(r#"\"req\\u0009id\" (control character)"#),
+                "{mode:?}: {message}"
+            );
+            for file in ["state.json", "receipt.json", "pack.json"] {
+                assert!(!dir.join(file).exists(), "{mode:?} left {file}");
+            }
+        }
+    }
+    let held =
+        json!({"population_fields":[{"source":source,"fields":["user","\u{feff}Timestamp"]}]});
+    let begun = start(held, &["--mcp", "--state", "state.json"]);
+    assert_eq!(begun.status.code(), Some(3), "{begun:?}");
 }
