@@ -2063,3 +2063,34 @@ fn lookup_modes_count_keys_and_check_case_options() {
         r#"match(file="lookup.csv", field=[ip,host], mode=string, ignoreCase=true, strict=true)"#,
     );
 }
+
+#[test]
+fn lookup_names_and_table_usage_are_checked() {
+    for query in [
+        r#"match(file="hosts", field=host, strict=true)"#,
+        r#"matchAsArray(file="hosts.txt", field=host, nrows=2)"#,
+        r#"cidr(ip, file="networks.txt", column=network)"#,
+        r#"readFile("hosts.json")"#,
+        r#"readFile("hosts.csv", "other.txt")"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    let definition = "defineTable({host=*}, name=hosts, include=host)";
+    invalid(&format!("{definition} | count()"), "CQL_TABLE_UNUSED");
+    for query in [
+        "match(file=hosts, field=host, strict=true)",
+        "match(table=hosts, field=host, strict=true)",
+        "matchAsArray(file=hosts, field=host, nrows=2)",
+        "cidr(ip, file=hosts, column=host)",
+        "case {* | match(file=hosts, field=host, strict=true)}",
+        r#"readFile(["others.CSV", hosts])"#,
+        r#"readFile("others.CSV", hosts)"#,
+        "defineTable({readFile(hosts)}, name=derived, include=host) | readFile(derived)",
+        "match(file=?lookup, field=host, strict=true)",
+    ] {
+        ready(&format!("{definition} | {query}"));
+    }
+    ready("defineTable({host=*}, name=?lookup, include=host) | readFile(hosts)");
+    ready(r#"match(file="hosts.JSON", field=host, strict=true)"#);
+    ready(r#"readFile("hosts.CSV")"#);
+}
