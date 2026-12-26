@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SERVER: &str = "synthetic-server";
@@ -438,22 +438,16 @@ fn status_distinguishes_unavailable_telemetry_from_zero_counts_and_not_started_h
     );
 }
 
-#[test]
-fn tally_deltas_cover_concurrent_writers_unchanged_invalid_and_failed_saves() {
-    let dir = Temp::new();
-    dir.confirm();
-
-    // 6 concurrent writers (all distinct fields so writes contend on state.json & tally.json).
-    let fixed_start = hours_ago(2);
-    let fixed_end = hours_ago(1);
+/// Starts 6 captures at once (all distinct fields so writes contend on state.json & tally.json)
+/// and returns how long the slowest one ran.
+fn six_writers_at_once(dir: &Temp, start: &str, end: &str) -> Duration {
     let barrier = Arc::new(Barrier::new(6));
     let mut handles = Vec::new();
     for i in 0..6 {
         let home = dir.0.clone();
         let state = dir.state();
         let gate = Arc::clone(&barrier);
-        let start = fixed_start.clone();
-        let end = fixed_end.clone();
+        let (start, end) = (start.to_owned(), end.to_owned());
         handles.push(thread::spawn(move || {
             let payload = post_search_window(
                 "#type=synthetic | head(5)",
@@ -463,6 +457,7 @@ fn tally_deltas_cover_concurrent_writers_unchanged_invalid_and_failed_saves() {
             )
             .to_string();
             gate.wait();
+            let began = Instant::now();
             let mut child = cli_support::command_in(&home)
                 .args([
                     "env",
@@ -488,21 +483,36 @@ fn tally_deltas_cover_concurrent_writers_unchanged_invalid_and_failed_saves() {
             let out = child.wait_with_output().unwrap();
             assert_eq!(out.status.code(), Some(0), "{out:?}");
             assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+            began.elapsed()
         }));
     }
-    for handle in handles {
-        handle.join().unwrap();
-    }
+    let times = handles.into_iter().map(|handle| handle.join().unwrap());
+    times.max().unwrap()
+}
 
-    let after_concurrent = dir.status_json(&[]);
-    assert_eq!(after_concurrent["capture"]["telemetry_status"], "available");
-    let recorded = after_concurrent["capture"]["counts"]["recorded"]
-        .as_u64()
-        .unwrap();
-    let unchanged = after_concurrent["capture"]["counts"]["unchanged"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(recorded + unchanged, 6, "{after_concurrent}");
+#[test]
+fn tally_deltas_cover_concurrent_writers_unchanged_invalid_and_failed_saves() {
+    let fixed_start = hours_ago(2);
+    let fixed_end = hours_ago(1);
+
+    // A writer that waited five seconds for the others gives up and counts as failed. On a busy
+    // machine that can happen: repeat the round in a new folder then, but in no other case.
+    let (dir, unchanged) = (0..10)
+        .find_map(|_| {
+            let dir = Temp::new();
+            dir.confirm();
+            let slowest = six_writers_at_once(&dir, &fixed_start, &fixed_end);
+            let status = dir.status_json(&[]);
+            assert_eq!(status["capture"]["telemetry_status"], "available");
+            let count = |name: &str| status["capture"]["counts"][name].as_u64().unwrap();
+            if count("failed") > 0 && slowest >= Duration::from_secs(5) {
+                return None;
+            }
+            let unchanged = count("unchanged");
+            assert_eq!(count("recorded") + unchanged, 6, "{slowest:?} {status}");
+            Some((dir, unchanged))
+        })
+        .expect("a writer gave up waiting in every round");
 
     // A capture starting earlier than the covering observation increments unchanged.
     dir.capture_silent(post_search_window(

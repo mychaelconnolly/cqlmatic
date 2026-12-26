@@ -1155,12 +1155,6 @@ fn write_new_copilot_config(
             "Copilot configuration needs a parent directory.",
         )
     })?;
-    // Stage beside the setup state, which setup has already created.
-    let temp = private_dir.join(format!(
-        ".cqlmatic-setup-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1168,7 +1162,12 @@ fn write_new_copilot_config(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp).map_err(|_| {
+    // Stage beside the setup state, which setup has already created.
+    let (temp, mut file) = storage::create_numbered(&NEXT, |n| {
+        let temp = private_dir.join(format!(".cqlmatic-setup-{}-{n}.tmp", std::process::id()));
+        options.open(&temp).map(|file| (temp, file))
+    })
+    .map_err(|_| {
         err(
             "SETUP_NATIVE_CONFIG",
             "Cannot create a private Copilot configuration candidate.",
@@ -5502,6 +5501,21 @@ mod tests {
         verify_private_file(&path).unwrap();
         assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&host).unwrap().count(), 2); // config and its writer lock
+    }
+    #[test]
+    fn setup_copilot_new_file_passes_leftover_candidates() {
+        let temp = Temp::new();
+        let path = temp.0.join("mcp-config.json");
+        let private = temp.0.join("private");
+        fs::create_dir(&private).unwrap();
+        for n in 0..100 {
+            let name = format!(".cqlmatic-setup-{}-{n}.tmp", std::process::id());
+            fs::write(private.join(name), b"half").unwrap();
+        }
+        let bytes = b"reviewed cqlmatic config\n";
+        write_new_copilot_config(&path, bytes, &private).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 100);
     }
     #[test]
     fn setup_copilot_rejects_collision_and_stale_preview_without_write() {

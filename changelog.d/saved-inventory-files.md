@@ -1,0 +1,5 @@
+- Status stays available when an unused historical map is missing or damaged. Full output names the affected file and gives recovery steps. `prepare-discovery` names a lost pack or receipt of an earlier run instead of reporting a checkpoint that does not match.
+- Discovery refreshes and update imports leave out superseded discovery proofs when the current map no longer uses them. Earlier snapshots keep their own proofs.
+- Snapshot writes skip leftover temporary names. Inventory prune can preview and remove temporary state files and unfinished import folders that interrupted commands of that inventory left behind. It keeps a complete map that no state file in the directory names and lists it, because a moved inventory or a backup can still need it.
+- Appending a pack to a large map looks up retained records by ID instead of repeatedly scanning the map.
+- Parser catalog imports that exceed the inventory state's 256 MiB limit name that limit and leave the existing state in place.

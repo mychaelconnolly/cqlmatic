@@ -1,10 +1,11 @@
 //! Installs the bundled agent skill where a supported client discovers user-level skills.
 use clap::{Args, Subcommand, ValueEnum};
-use cqlmatic::contracts::Diagnostic;
+use cqlmatic::{contracts::Diagnostic, storage};
 use std::{
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::AtomicU64,
 };
 
 /// Skill folder name; clients require it to equal the `name` in `SKILL.md`.
@@ -183,20 +184,25 @@ fn write(path: &Path, text: &str, written: &mut Written) -> Result<(), Diagnosti
     }
     let failed = || err("SKILL_WRITE", format!("Cannot write {}.", path.display()));
     // A complete file replaces the old one in a single step.
-    let temporary = path.with_extension(format!("md.tmp-{}", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = storage::create_numbered(&NEXT, |n| {
+        let temporary = path.with_extension(format!("md.tmp-{}-{n}", std::process::id()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map(|file| (temporary, file))
+    })
+    .map_err(|_| failed())?;
+    let synced = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
     #[expect(
         clippy::disallowed_methods,
         reason = "The skill installer replaces its managed skill file with the fully written and synced candidate."
     )]
-    let result = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
+    let result = synced.and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
         #[expect(
             clippy::disallowed_methods,
