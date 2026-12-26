@@ -262,6 +262,23 @@
         "scout_awaiting_capture"
       ]
     },
+    "DefaultInventory": {
+      "description": "The state file chosen as the default inventory and the default location it stands in for.",
+      "type": "object",
+      "properties": {
+        "replaces": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "replaces"
+      ]
+    },
     "Diagnostic": {
       "type": "object",
       "properties": {
@@ -335,6 +352,13 @@
         "end": {
           "type": "string"
         },
+        "events_source_ids": {
+          "description": "Selected sources whose accepted volume answer showed events, while the run is incomplete.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "max_queries": {
           "type": "integer",
           "format": "uint32",
@@ -345,8 +369,16 @@
           "format": "uint64",
           "minimum": 0
         },
+        "measured_at": {
+          "description": "When the measurements of `measured_fields` were retrieved. Later measurements of the same\nfields have other times. Earlier releases saved none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
         "measured_fields": {
-          "description": "Exact field names covered by this Full relay, retained across pack replacement and pruning.",
+          "description": "Exact field names this relay measured, retained across pack replacement and pruning.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -439,6 +471,50 @@
         "cloud",
         "tenant",
         "view"
+      ]
+    },
+    "EventsEvidence": {
+      "type": "string",
+      "enum": [
+        "census",
+        "refresh",
+        "discovery-run",
+        "native-run",
+        "query-result",
+        "pack"
+      ]
+    },
+    "EventsSeen": {
+      "description": "Saved evidence that a source had events.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "description": "The count, when the evidence is a census or a refresh.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "evidence": {
+          "$ref": "#/$defs/EventsEvidence"
+        },
+        "start": {
+          "description": "Absent when an imported pack gives a retrieval time but no window.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "end"
       ]
     },
     "FieldCoverageCounts": {
@@ -553,6 +629,11 @@
           "description": "The retained field listing is partial or capped; omitted field names\nare not proven absent.",
           "type": "string",
           "const": "partial"
+        },
+        {
+          "description": "The retained field listing covers a shorter window than the source was measured over.\nFields that occur only outside it are not in it.",
+          "type": "string",
+          "const": "sampled"
         },
         {
           "description": "A complete field listing was retained for the source's discovery window.",
@@ -753,6 +834,13 @@
             "null"
           ]
         },
+        "sampled_listing_sources": {
+          "description": "Sources whose field listing covers a shorter window than their measurement.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
         "sources_with_unmeasured_fields": {
           "type": "integer",
           "format": "uint",
@@ -802,6 +890,10 @@
         "capability_blocked": {
           "type": "boolean"
         },
+        "capture": {
+          "description": "What the capture hook recorded for this inventory. Action replies leave it out.",
+          "type": "object"
+        },
         "captured_observation_count": {
           "type": "integer",
           "format": "uint",
@@ -818,6 +910,11 @@
           "items": {
             "$ref": "#/$defs/CarriedParserReview"
           }
+        },
+        "complete_except_known_quiet": {
+          "description": "Everything the confirmed scope and mode need is done, except that one or more expected\nsources are known quiet. The completion flags above stay false.",
+          "type": "boolean",
+          "default": false
         },
         "completion_detail": {
           "anyOf": [
@@ -837,6 +934,17 @@
         },
         "covered_queries_usable": {
           "type": "boolean"
+        },
+        "default_inventory": {
+          "description": "Present only for an inventory that was chosen as the default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DefaultInventory"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "discovery_mode": {
           "$ref": "#/$defs/DiscoveryMode"
@@ -884,6 +992,7 @@
             },
             "overlap_note": "observed and measured_zero are disjoint subsets of measured; declared can overlap measured, observed, and listed_only; field listing completeness is tracked separately from population measurement coverage.",
             "partial_listing_sources": 0,
+            "sampled_listing_sources": 0,
             "sources_with_unmeasured_fields": 0,
             "unknown_listing_sources": 0
           }
@@ -891,9 +1000,20 @@
         "full_map_complete": {
           "type": "boolean"
         },
+        "guard_health": {
+          "description": "Added by `status --guard-events FILE`.",
+          "type": "object"
+        },
         "inventory_notification_count": {
           "type": "integer",
           "format": "uint",
+          "minimum": 0
+        },
+        "known_quiet_source_count": {
+          "description": "Expected sources recorded as known quiet whose measurement is not done.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
           "minimum": 0
         },
         "message": {
@@ -1120,6 +1240,95 @@
         "fields"
       ]
     },
+    "KnownQuietStatus": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "False once later evidence shows events; `events_since` then holds that evidence.",
+          "type": "boolean"
+        },
+        "end": {
+          "type": "string"
+        },
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "events_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventsSeen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reviewed_at": {
+          "type": "string"
+        },
+        "run_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "start": {
+          "type": "string"
+        },
+        "view": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "reason",
+        "reviewed_at",
+        "events",
+        "start",
+        "end",
+        "view",
+        "note"
+      ]
+    },
+    "LastEventStatus": {
+      "description": "The newest event of a source, as status and `env inspect` show it.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "before_window_end": {
+          "description": "How long before the end of the window the event was, in whole units.",
+          "type": "string"
+        },
+        "window_end": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "window_end",
+        "before_window_end"
+      ]
+    },
     "NativeMeasurementStatus": {
       "type": "object",
       "properties": {
@@ -1186,7 +1395,7 @@
       ]
     },
     "OpenSourceCounts": {
-      "description": "Expected sources whose work in each category is not done.",
+      "description": "Expected sources whose work in each category is not done. `measurements` leaves out a known\nquiet source, unless a run for it is open or the run with its zero failed for another reason.",
       "type": "object",
       "properties": {
         "interpretation_review": {
@@ -1641,6 +1850,12 @@
           "format": "uint64",
           "minimum": 0
         },
+        "native_run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "note": {
           "type": "string"
         },
@@ -1664,7 +1879,11 @@
           ]
         },
         "run_index": {
-          "type": "integer",
+          "description": "The inventory's own run; absent for a zero from an imported native run.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
           "minimum": 0
         },
@@ -1677,7 +1896,6 @@
       },
       "additionalProperties": false,
       "required": [
-        "run_index",
         "events",
         "start",
         "end",
@@ -2020,6 +2238,13 @@
         "listing": {
           "$ref": "#/$defs/FieldListingStatus"
         },
+        "listing_window": {
+          "description": "The window of a `sampled` listing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "residual_action": {
           "description": "Precise residual action for unmeasured fields or a partial listing on this source, if any.",
           "type": [
@@ -2127,6 +2352,27 @@
         },
         "interpretation": {
           "$ref": "#/$defs/Progress"
+        },
+        "known_quiet": {
+          "description": "The user's record that this source is known to be quiet, with the zero it rests on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownQuietStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastEventStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "measurements": {
           "$ref": "#/$defs/Progress"

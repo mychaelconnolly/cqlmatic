@@ -6,7 +6,10 @@ use cqlmatic::{
     contracts::*,
     discovery::{self, DiscoverRequest},
     environment::{self, Pack, PackData},
-    language,
+    language::{
+        self,
+        ast::{Filter, Pattern, Step},
+    },
     network::{JobPolicy, SearchBackend, run_job},
     storage,
 };
@@ -142,11 +145,11 @@ fn kind_fake(field: &str, facet_rows: Vec<Value>) -> Fake {
         vec![json!({"field":field})],
         tag_batch_row(&[field]),
     ];
+    rows.push(facet_rows);
     // A listed tag candidate reuses its tag batch count; any other field is counted separately.
     if !TAGS.contains(&field) {
         rows.push(vec![json!({"total":"3","c0":"3"})]);
     }
-    rows.push(facet_rows);
     // A listed data field is sampled after the facets.
     if !field.starts_with('#') {
         rows.push(vec![json!({field:"sampled"})]);
@@ -469,8 +472,8 @@ fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
         ],
     ];
     rows.push(tag_batch_row(&["#event_simpleName"]));
-    rows.push(vec![json!({"total":"3","c0":"0","c1":"3","c2":"2"})]);
     rows.push(vec![json!({"#event_simpleName":"synthetic","events":"3"})]);
+    rows.push(vec![json!({"total":"3","c0":"0","c1":"3","c2":"2"})]);
     // The value sample precedes the requested facets.
     rows.push(vec![json!({"user":"SYNTH\\analyst","peer":"192.0.2.9:22"})]);
     rows.push(vec![json!({"peer":"same","events":"3"})]);
@@ -769,7 +772,7 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
             answered.insert(discovery::probe_id(view, probe), rows);
         }
     }
-    // The tag batch answers alone, before population and any kind facet.
+    // The tag batch answers alone, before any kind facet and the population.
     let tags = discovery::frontier(&request, &answered).unwrap();
     assert_eq!(tags.len(), 1);
     assert_eq!(tags[0].kind, "tag-batch");
@@ -778,19 +781,17 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
         discovery::probe_id(view, &tags[0]),
         tag_batch_row(&["#event.module"]),
     );
-    let dependent = discovery::frontier(&request, &answered).unwrap();
-    assert_eq!(
-        dependent.iter().filter(|p| p.kind == "population").count(),
-        1
-    );
-    for probe in &dependent {
-        let rows = match probe.kind.as_str() {
-            "population" => vec![json!({"total":"3","c0":"3"})],
-            "record-kind-facet" => vec![json!({"#event.module":"synthetic","events":"3"})],
-            _ => panic!("unexpected dependent probe"),
-        };
+    let kinds = discovery::frontier(&request, &answered).unwrap();
+    for probe in &kinds {
+        assert_eq!(probe.kind, "record-kind-facet");
+        let rows = vec![json!({"#event.module":"synthetic","events":"3"})];
         answered.insert(discovery::probe_id(view, probe), rows);
     }
+    let population = discovery::frontier(&request, &answered).unwrap();
+    assert_eq!(population.len(), 1);
+    assert_eq!(population[0].kind, "population");
+    let rows = vec![json!({"total":"3","c0":"3"})];
+    answered.insert(discovery::probe_id(view, &population[0]), rows);
     let final_batch = discovery::frontier(&request, &answered).unwrap();
     assert_eq!(
         final_batch
@@ -799,10 +800,6 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
             .count(),
         2
     );
-    let kinds = dependent
-        .iter()
-        .filter(|probe| probe.kind == "record-kind-facet")
-        .collect::<Vec<_>>();
     assert_eq!(kinds.len(), 1);
     assert_eq!(kinds[0].field.as_deref(), Some("#event.module"));
     assert_eq!(kinds[0].start, request.start);
@@ -944,7 +941,7 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     for query in [
         "x := count() + 1",
         "x := createEvents([\"injected\"]) + 1",
-        "eval(x=readFile(\"file\"))",
+        "eval(x=readFile(\"file.csv\"))",
         "groupBy([user], function=unknownAggregate())",
     ] {
         let result = app::check(
@@ -960,8 +957,8 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     }
     for query in [
         "count(field=\"\\u0000\")",
-        "eval(\"#type\"=\"changed\")",
-        "count(as=\"#tag\")",
+        "eval(\"\"=\"changed\")",
+        "count(as=\"\")",
         "split(field=items,by=\",\")",
     ] {
         let result = app::check(
@@ -1089,19 +1086,30 @@ fn identity_is_offline_and_bound_to_the_client_cloud_and_view() {
     assert!(cqlmatic::network::Credentials::load(Some(&path), &other).is_err());
 }
 
+/// Any text that a request can carry. The second part draws often what a query cannot hold as it is.
+const REQUEST_TEXT: &str = concat!(
+    "([^\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]",
+    "|[\\t\\n\\r\u{a0}\u{ad}\u{200b}\u{2028}\u{e000}\u{feff}*\\\\/\"A-Z:]){0,120}"
+);
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
-    fn literal_data_cannot_add_pipeline_stages(s in "[^\\x00-\\x1f]{0,120}") {
+    fn literal_data_cannot_add_pipeline_stages(s in REQUEST_TEXT) {
         let request: GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{},"filters":[{"op":"eq","field":"user","value":s}],"steps":[{"op":"count"}]}}})).unwrap();
         let result=app::generate(request,None);
-        if s.chars().any(char::is_control) {
+        if s.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\n'|'\r')) {
             prop_assert_eq!(result.outcome,Outcome::Invalid);
             prop_assert!(result.query.is_none());
         } else {
             prop_assert_eq!(result.outcome,Outcome::Ready);
             let parsed=language::parser::parse(result.query.as_ref().unwrap()).unwrap();
             prop_assert_eq!(parsed.steps.len(),2);
+            if let Step::Filter(Filter::Compare{value:Pattern::Text(text),..})=&parsed.steps[0] {
+                prop_assert_eq!(text,&s);
+            } else {
+                prop_assert!(s.contains('*'));
+            }
         }
     }
     #[test]

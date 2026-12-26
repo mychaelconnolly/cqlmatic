@@ -734,6 +734,8 @@ fn brief_with_every_notice_and_the_largest_counts_stays_within_the_bound() {
     for retained in [
         RetainedRun::Settle(usize::MAX),
         RetainedRun::Unreadable(usize::MAX),
+        RetainedRun::LostPack(usize::MAX),
+        RetainedRun::LostReceipt(usize::MAX),
         RetainedRun::ProducerMismatch(usize::MAX),
     ] {
         let mut advised = assess_at(&state, &[], NOW).unwrap();
@@ -2152,7 +2154,7 @@ fn retried_scout_blocks_refresh_and_keeps_reviewed_evidence_current() {
     );
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("pending scouting"), "{stderr}");
+    assert!(stderr.contains("import-scout"), "{stderr}");
 
     // Re-importing the identical reply clears the pending flag while keeping evidence current.
     let imported = call(&dir.0, scout_import(&dir.0, &retry, census(1)));

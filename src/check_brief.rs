@@ -4,6 +4,7 @@
 //! and grounding requirements while omitting tenant identifiers, lifting invariant inventory
 //! context once, and sharing bounded record-kind summaries across diagnostics and grounding.
 
+use crate::inventory_cli::default_inventory;
 use cqlmatic::contracts::{Analysis, Diagnostic, Severity};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,6 +131,15 @@ impl BriefStream {
         grounding.insert("missing".into(), json!(missing));
         grounding.insert("conflicting".into(), json!(&analysis.grounding.conflicting));
         grounding.insert("stale".into(), json!(&analysis.grounding.stale));
+        if !analysis.grounding.values_not_compared.is_empty() {
+            grounding.insert(
+                "values_not_compared".into(),
+                json!(&analysis.grounding.values_not_compared),
+            );
+        }
+        if let Some(line) = cqlmatic::app::map_dates(&analysis.grounding) {
+            grounding.insert("map_dates".into(), json!(line));
+        }
         grounding.insert("basis".into(), Value::Object(basis));
         if omitted_basis_count > 0 {
             grounding.insert("omitted_basis_count".into(), json!(omitted_basis_count));
@@ -214,7 +224,7 @@ fn render_diagnostic(d: &Diagnostic) -> Value {
     let message = if d.code == "CQL_TARGET_REQUIREMENT" && d.severity == Severity::Info {
         format_version_requirement(&d.message).unwrap_or_else(|| d.message.clone())
     } else {
-        d.message.clone()
+        default_inventory::brief_message(d).unwrap_or_else(|| d.message.clone())
     };
     let mut obj = Map::new();
     obj.insert("code".into(), json!(&d.code));
@@ -539,7 +549,7 @@ impl RecordKindRegistry {
             let mut detail = format!(
                 "{heading} on {} across {} source(s) ({} visible",
                 entry.field,
-                sources.len(),
+                source_count(sources),
                 entry.visible_count
             );
             if entry.truncated {
@@ -568,7 +578,7 @@ impl RecordKindRegistry {
         };
         format!(
             "{heading} across {} source(s) ({summary}). See record_kinds[{}].",
-            sources.len(),
+            source_count(sources),
             ids.join(", ")
         )
     }
@@ -594,6 +604,20 @@ impl RecordKindRegistry {
             })
             .collect()
     }
+}
+
+/// One entry can stand for several sources, such as `example:* (12 sources)`.
+fn source_count(sources: &[String]) -> usize {
+    sources
+        .iter()
+        .map(|source| {
+            source
+                .strip_suffix(" sources)")
+                .and_then(|source| source.rsplit_once(" ("))
+                .and_then(|(_, count)| count.parse().ok())
+                .unwrap_or(1)
+        })
+        .sum()
 }
 
 struct ParsedRecordKind {
@@ -727,6 +751,8 @@ mod tests {
                 missing: vec![],
                 conflicting: vec![],
                 stale: vec![],
+                values_not_compared: vec![],
+                mapped_sources: vec![],
             },
             interpretation: Interpretation {
                 path: "raw-cql".into(),

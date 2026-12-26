@@ -45,15 +45,17 @@ CLI_REMOVED_OVERRIDE_VARS = (
     "COPILOT_HOME",
     "VSCODE_PORTABLE",
 )
+# The whole test suite takes 10 to over 15 minutes on a hosted runner, depending on the machine.
+STEP_SECONDS = 1800
 
 
 def execute(command, out, name, accepted=(0,), env=None):
     start = time.perf_counter()
     try:
-        proc = subprocess.run(command, cwd=REPO, capture_output=True, timeout=900, env=env)
+        proc = subprocess.run(command, cwd=REPO, capture_output=True, timeout=STEP_SECONDS, env=env)
         log, code = proc.stdout + proc.stderr, proc.returncode
     except subprocess.TimeoutExpired as expired:
-        log, code = (expired.stdout or b"") + (expired.stderr or b""), "none after 900 seconds"
+        log, code = (expired.stdout or b"") + (expired.stderr or b""), f"none after {STEP_SECONDS} seconds"
     (out / (name + ".log")).write_bytes(log)
     if code not in accepted:
         sys.stderr.write(log.decode("utf-8", "replace"))
@@ -123,7 +125,7 @@ def synthetic_replay(binary, out):
     rounds = 0
     while step.get("status") == "needs-probes":
         rounds += 1
-        if rounds > 5:
+        if rounds > 6:
             raise RuntimeError("Replay round bound exceeded")
         answers = [(probe, fixture(probe)) for probe in step["probes"]]
         if not answers:
@@ -158,9 +160,11 @@ def synthetic_replay(binary, out):
     query.write_text(generated["query"], encoding="utf-8", newline="\n")
     assessed, _ = cli(binary, ["assess", "--query-file", str(query), "--result", str(REPO / "examples/mcp/value.json"),
                               "--pack", str(pack), "--json"], out, "assess", (1,))
+    # value.json answers another search: its count column is not an output of this query.
     findings = {(f["code"], f["severity"]) for f in assessed["findings"]}
-    if assessed["outcome"] != "advisory" or assessed["rows"] != 1 or not findings >= {
-            ("RESULT_COMPLETENESS_UNATTESTED", "info"), ("RESULT_KEY_COVERAGE", "warning")}:
+    if assessed["outcome"] != "inconclusive" or assessed["rows"] != 1 or not findings >= {
+            ("RESULT_COMPLETENESS_UNATTESTED", "info"), ("RESULT_UNEXPECTED_COLUMNS", "warning"),
+            ("RESULT_KEY_COVERAGE", "info")}:
         raise RuntimeError("Synthetic assessment changed")
     return {"rounds": rounds, "status": step["status"], "assess": assessed["outcome"]}
 

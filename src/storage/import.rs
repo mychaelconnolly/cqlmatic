@@ -242,7 +242,7 @@ impl Input {
                             "IMPORT_FILE"
                         },
                         if error.code == "LOCAL_SIZE" {
-                            "combined input no larger than 64 MiB"
+                            "combined input no larger than 256 MiB"
                         } else {
                             "a readable regular UTF-8 JSONL file"
                         },
@@ -256,7 +256,16 @@ impl Input {
                 }
             };
             remaining -= bytes.len() as u64;
-            for (offset, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let Ok(lines) = super::text_input(&bytes) else {
+                input.file_error(
+                    &file,
+                    "PACK_UTF8",
+                    "UTF-8 JSONL",
+                    "Save the original data as UTF-8 and retry.",
+                );
+                continue;
+            };
+            for (offset, line) in lines.split(|byte| *byte == b'\n').enumerate() {
                 let text = match std::str::from_utf8(line) {
                     Ok(text) => text,
                     Err(_) => {
@@ -292,7 +301,7 @@ impl Input {
 
     pub fn native(path: &Path) -> Result<Self, Diagnostic> {
         let bytes = super::read_bytes(path, MAX_PACK_BYTES)?;
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(super::text_input(&bytes)?)
             .map_err(|_| Diagnostic::error("PACK_UTF8", "Pack JSON must be UTF-8."))?;
         let mut input = Self::empty(path.parent().unwrap_or(Path::new(".")));
         input.pack_validated();
@@ -395,7 +404,7 @@ impl Input {
         input.originals.push(OriginalFile {
             file,
             sha256: sha256_hex(&bytes),
-            bytes: text.into(),
+            bytes: String::from_utf8(bytes).expect("checked as UTF-8"),
         });
         input.finish();
         pack.data = input.data.clone();
@@ -572,7 +581,7 @@ impl Input {
                 &self.data,
                 MAX_PACK_BYTES,
                 "PACK_SIZE",
-                "Normalized records exceed the 64 MiB serialized budget.",
+                "Normalized records exceed the 256 MiB serialized budget.",
             )
         {
             self.pack_error(&error);
@@ -771,10 +780,10 @@ impl Input {
                 let mut output = LimitedBytes::new(MAX_PACK_BYTES);
                 for row in self.rows.iter().filter(|row| row.component == component) {
                     serde_json::to_writer(&mut output, &row.value).map_err(|_| {
-                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 64 MiB.")
+                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 256 MiB.")
                     })?;
                     output.write_all(b"\n").map_err(|_| {
-                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 64 MiB.")
+                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 256 MiB.")
                     })?;
                 }
                 files.push((name, output.bytes));
@@ -808,7 +817,7 @@ impl Input {
             &manifest,
             receipt_limit,
             "IMPORT_RECEIPT_SIZE",
-            "Import manifest exceeds its 64 MiB byte budget.",
+            "Import manifest exceeds its 256 MiB byte budget.",
         )?;
         files.push((
             if preserve {
@@ -882,7 +891,7 @@ pub fn pack_bytes(pack: &Pack) -> Result<Vec<u8>, Diagnostic> {
         pack,
         MAX_PACK_BYTES,
         "PACK_SIZE",
-        "Pack exceeds the 64 MiB storage budget.",
+        "Pack exceeds the 256 MiB storage budget.",
     )
 }
 
