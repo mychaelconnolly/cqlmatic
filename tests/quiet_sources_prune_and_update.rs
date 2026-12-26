@@ -176,7 +176,7 @@ impl World {
             }
             json!([row])
         };
-        if query.ends_with("fieldset()") {
+        if query.contains("| fieldset()") {
             json!([{"field":"user"},{"field":format!("{source}_field")}])
         } else if query.contains("groupBy([#event.dataset]") {
             // A field run's volume search also lists datasets; these sources have none.

@@ -165,6 +165,24 @@ fn save_pack(path: &Path, pack: &Pack) {
 }
 
 #[test]
+fn env_inspect_field_filter_ignores_ascii_case_in_both_formats() {
+    let temp = Temp::new();
+    let path = temp.0.join("pack.json");
+    save_pack(&path, &build_pack(2, false, "case"));
+
+    for (format, pointer) in [(&[][..], "/fields"), (&["--full"][..], "/data/fields")] {
+        for filter in ["field_0001", "FIELD_0001", "Ld_0001"] {
+            let mut args = vec!["env", "inspect", path.to_str().unwrap(), "--field", filter];
+            args.extend_from_slice(format);
+            let result = temp.ok_json(&args);
+            let fields = result.pointer(pointer).unwrap().as_array().unwrap();
+            assert_eq!(fields.len(), 1, "{filter}: {result}");
+            assert_eq!(fields[0]["path"], "field_0001");
+        }
+    }
+}
+
+#[test]
 fn env_inspect_limit_200_teaches_working_full_and_offset_commands() {
     let temp = Temp::new();
     let pack = build_pack(121, false, "a");

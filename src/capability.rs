@@ -349,7 +349,7 @@ impl CapabilityAttempt {
                 report
                     .as_ref()
                     .and_then(|report| report.result_sha256.as_ref())
-                    != Some(&capture.sha256)
+                    .is_none_or(|sha256| !sha256.eq_ignore_ascii_case(&capture.sha256))
             })
         {
             return Err(fail(
@@ -1064,7 +1064,7 @@ impl DispatchRefusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::Unresolved => {
-                "An earlier attempt in this capability checkpoint is unresolved. Reconcile it with submit-capability and its terminal settlement before another dispatch."
+                "An earlier attempt in this capability checkpoint is unresolved. Settle it with submit-capability and its terminal settlement before another dispatch."
             }
             Self::OtherContext => {
                 "The execution_context_id differs from the one this capability checkpoint was prepared with. Dispatch with that context; its cases cannot be prepared again under another context while this checkpoint can still dispatch them."
