@@ -1654,6 +1654,37 @@ fn next_probe_reports_a_run_with_a_cut_off_listing_as_completed() {
 }
 
 #[test]
+fn next_probe_completes_when_a_listing_holds_a_name_that_a_map_cannot_hold() {
+    for odd in ["req\tid", "\u{1b}[0mlevel", ""] {
+        let dir = Temp::new();
+        confirm_two_sources(&dir.0, "sources-and-fields");
+        call(&dir.0, source_run_request(20));
+        let mut reply = call(&dir.0, json!({"kind":"next-probe"}));
+        while reply["action"]["state"] == "probe" {
+            let query = &reply["action"]["probe"]["arguments"]["query_string"];
+            let rows = rows_for(query.as_str().unwrap(), &["user", odd]);
+            let result = fixture(&dir.0, "answer.json", json!({"result":rows}));
+            reply = submit_next_answer(&dir.0, &reply, Path::new(&result));
+        }
+        assert_eq!(reply["action"]["state"], "complete", "{odd:?} {reply}");
+        let notices = reply["action"]["diagnostics"].as_array().unwrap();
+        assert_eq!(notices[0]["code"], "DISCOVERY_NAMES_NOT_APPLIED", "{reply}");
+        let message = notices[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("Discovery completed."), "{message}");
+        // The full step output names the field.
+        let step = call(&dir.0, json!({"kind":"discovery-step","run_index":0}));
+        let details = step["action"]["relay"]["diagnostics"].as_array().unwrap();
+        assert_eq!(details.len(), 2, "{step}");
+        assert!(
+            details[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 field name")
+        );
+    }
+}
+
+#[test]
 fn next_probe_explains_a_run_that_ran_out_of_searches() {
     let dir = Temp::new();
     call(
