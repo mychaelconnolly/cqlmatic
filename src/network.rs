@@ -386,11 +386,17 @@ fn response_json(response: Response) -> Result<Value, Diagnostic> {
     let content_length = response.content_length();
     response_body(response, content_length, ResponseKind::Other)
 }
+/// Whether this status proves that no search was started. Others, such as 408 or 500, can come
+/// after the provider accepted it.
+pub(crate) fn refuses_start(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429)
+}
 fn http_status_error(method: &Method, status: reqwest::StatusCode, detail: &str) -> Diagnostic {
     let code = if *method == Method::POST {
-        match status.as_u16() {
-            400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429 => "HTTP_START_REJECTED",
-            _ => "HTTP_START_AMBIGUOUS",
+        if refuses_start(status.as_u16()) {
+            "HTTP_START_REJECTED"
+        } else {
+            "HTTP_START_AMBIGUOUS"
         }
     } else {
         "HTTP_STATUS"

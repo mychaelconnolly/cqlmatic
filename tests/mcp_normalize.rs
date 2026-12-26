@@ -785,6 +785,26 @@ fn exact_hosted_endings_accept_envelopes_and_repeats() {
     }
 }
 
+/// Earlier releases saved this text for a failed run, and a saved run is checked against it.
+#[test]
+fn a_refused_start_with_an_http_status_keeps_the_text_of_earlier_releases() {
+    for text in [
+        "Failed to start NGSIEM search: Request failed with status code 403",
+        "Failed to start NGSIEM search: Access denied",
+    ] {
+        let body = json!({"result":{"error":text,"details":{"body":{},"status_code":403}}});
+        let raw = body.to_string();
+        assert_eq!(
+            mcp::hosted_attempt_ending(raw.as_bytes()),
+            Some("not-started")
+        );
+        assert_eq!(
+            mcp::normalize(raw.as_bytes()).unwrap_err().message,
+            format!("MCP search tool error: {text}")
+        );
+    }
+}
+
 #[test]
 fn hosted_ending_near_misses_remain_unrecognized() {
     let timeout: Value =
