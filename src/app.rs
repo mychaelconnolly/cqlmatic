@@ -5903,7 +5903,7 @@ fn ground(
         unmapped.push(warning_at(
             "CQL_INCOMPLETE_MAP",
             format!(
-                "{} {verb} last observed during {} ({}). A newer complete field listing, during {}, brought no new sighting of {pronoun}. If events no longer carry {pronoun}, a search of newer events finds nothing. {next}",
+                "{} {verb} last observed during {} ({}). A newer run with a complete field listing, during {}, brought no new measurement of {pronoun}. Either that run did not measure {pronoun}, or newer events no longer carry {pronoun} and a search of them finds nothing. {next}",
                 names(&fields), seen.window, seen.selector, seen.listing
             ),
             field_location(&fields),

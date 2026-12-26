@@ -146,6 +146,9 @@ fn a_retired_field_without_another_form_is_reported_with_a_search_that_tells() {
     assert!(!notes[0].contains("#event.outcome"), "{}", notes[0]);
     let search = "`#repo=synthetic_fw #type=example-firewall event.outcome=* | count()`";
     assert!(notes[0].contains(search), "{}", notes[0]);
+    // A refresh of chosen fields leaves the same map, so the note must not call the field missing.
+    let both = "Either that run did not measure it, or newer events no longer carry it";
+    assert!(notes[0].contains(both), "{}", notes[0]);
 }
 
 #[test]
