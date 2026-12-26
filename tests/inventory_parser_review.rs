@@ -512,10 +512,9 @@ fn large_multi_parser_workload_fits_state_budget_and_survives_suspend_restore_an
         0
     );
 
-    // Check serialized state size against MAX_STATE_BYTES (64 MiB).
     let raw_state = fs::read(dir.state()).unwrap();
     assert!(
-        (raw_state.len() as u64) < MAX_STATE_BYTES / 4,
+        raw_state.len() < 16 * 1024 * 1024,
         "large multi-parser workload state unexpectedly large: {} bytes",
         raw_state.len()
     );

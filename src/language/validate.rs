@@ -1099,6 +1099,11 @@ impl Checker<'_> {
                         index.checked_sub(1).map(|previous| &p.steps[previous]),
                     );
                     self.strict_default(c, spec.name, &args);
+                    if spec.name == "sort"
+                        && args.get("limit").and_then(|v| v.text()) == Some("max")
+                    {
+                        self.info("CQL_SORT_LIMIT", "sort(limit=max) keeps at most the target's configured StateRowLimit. Check the result for a row cap.", Some(c));
+                    }
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -1884,6 +1889,20 @@ impl Checker<'_> {
             "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
         ) {
             for name in ["start", "end"] {
+                if spec.name != "join"
+                    && known_args
+                        .get(name)
+                        .and_then(|value| value.text())
+                        .is_some_and(|text| text.trim_start().starts_with('+'))
+                {
+                    self.unsupported(
+                        "CQL_UNSUPPORTED_DURATION",
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write a lookback such as 5m, or epoch milliseconds.", spec.name),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
                 if let Some(value) = known_args.get(name)
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                     && interval_value(value).is_none()
@@ -4338,7 +4357,7 @@ fn kv_token(text: &str) -> (&str, &str) {
 // Check spelling before conversion: floating point can hide fractions or cross long bounds.
 fn long_literal(value: &Value) -> Option<i64> {
     let (number, negative) = match value {
-        Value::Number(number) => (number.as_str(), false),
+        Value::Number(number) => (number.strip_prefix('+').unwrap_or(number), false),
         Value::Unary { op, value } if matches!(op.as_str(), "-" | "+") => {
             let Value::Number(number) = value.as_ref() else {
                 return None;
@@ -5123,7 +5142,7 @@ fn finite_number_literals(value: &Value) -> bool {
     }
 }
 
-fn numeric_expression(value: &Value) -> bool {
+pub(super) fn numeric_expression(value: &Value) -> bool {
     match value {
         Value::Number(_) => numeric_literal(value).is_some(),
         Value::Word(_) => true,
@@ -5152,7 +5171,7 @@ fn filters_events(call: &Call) -> bool {
         .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter)
 }
 
-fn retains_every_row(p: &Pipeline) -> bool {
+pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
     p.steps.iter().all(|step| match step {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
@@ -5931,7 +5950,8 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
             if class_start.is_none()
                 && let Some(&next) = chars.get(i + 1)
                 && REGEX_ESCAPE_LETTERS.contains(next)
-                && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic)
+                && let Some(&letter) = chars.get(i + 2).filter(|c| c.is_ascii_alphabetic())
+                && !(next == 's' && letter.is_ascii_uppercase())
             {
                 let path_segment = is_path_segment_prefix(&chars, i);
                 let drive = !path_segment
@@ -6181,6 +6201,16 @@ pub fn regex_analysis(pattern: &str) -> std::result::Result<RegexAnalysis, (bool
                 }))
             } else if "Az".contains(c) {
                 Ok(Escape::Anchor)
+            } else if c == 'u'
+                && let Some(digits) = self.xs.get(self.at..self.at + 4)
+                && let Some(ch) = digits
+                    .iter()
+                    .try_fold(0, |code, digit| Some(code * 16 + digit.to_digit(16)?))
+                    .and_then(char::from_u32)
+                && needs_escape(ch)
+            {
+                self.at += 4;
+                Ok(Escape::Literal(ch))
             } else {
                 self.err(true, "Escape is outside the conservative regex profile.")
             }

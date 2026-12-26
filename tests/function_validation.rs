@@ -1046,6 +1046,65 @@ fn time_intervals_reject_provably_reversed_endpoints() {
 }
 
 #[test]
+fn a_plus_sign_in_an_interval_endpoint_is_an_offset_and_not_a_field() {
+    for (start, end) in [
+        ("1h", "+5m"),
+        ("1h", r#""+5m""#),
+        ("+1400000000000", "+1500000000000"),
+    ] {
+        ready(&format!(
+            "join({{kind=b}}, field=user, start={start}, end={end})"
+        ));
+        for query in [
+            format!("setTimeInterval(start={start}, end={end}) | count()"),
+            format!(
+                "defineTable(name=t, query={{kind=b}}, include=[user], start={start}, end={end}) | match(t, field=user)"
+            ),
+        ] {
+            unsupported(&query, "CQL_UNSUPPORTED_DURATION");
+        }
+    }
+    for query in [
+        "setTimeInterval(start=1h, end=+5m)",
+        "setTimeInterval(start=+now)",
+        "join({kind=b}, field=user, start=-5m, end=+5m)",
+        "join({kind=b}, field=user, end=+now)",
+        "bucket(span=+5m)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNARY_PLUS"),
+            "{query}: {result:?}"
+        );
+    }
+    invalid("setTimeInterval(start=1h, end=+ 5m)", "CQL_SYNTAX");
+}
+
+#[test]
+fn signed_numbers_are_read_like_unsigned_numbers() {
+    for query in [
+        r#"x := formatTime("%Y", field=+1400000000000, unit=milliseconds)"#,
+        "bitfield:extractFlags(field=a, output=[[+0,b]])",
+    ] {
+        ready(query);
+    }
+    let result = check("x := +5 | groupBy(x)");
+    assert_eq!(result.grounding.basis["*:*:x"], "query-produced");
+    let result = check("x := math:mod(a, divisor=+2)");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_MATH_PARAMETER_CONTRACT"),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn interval_end_rejects_malformed_values() {
     unsupported(
         r#"setTimeInterval(start="7d",end="garbage")"#,

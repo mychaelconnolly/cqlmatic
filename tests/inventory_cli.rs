@@ -616,6 +616,57 @@ fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
 }
 
 #[test]
+fn brief_failures_keep_the_code_of_the_full_output() {
+    let dir = Temp::new();
+    let private = dir.0.join("private-界-input.json");
+    let private = private.to_str().unwrap();
+    let run = |action: &Value, brief: bool| -> Value {
+        let mut command = inventory_command(&dir.0, action.clone());
+        let output = command.args(brief.then_some("--brief")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{action}: {output:?}");
+        assert!(output.stdout.is_empty(), "{action}: {output:?}");
+        serde_json::from_slice(&output.stderr).unwrap()
+    };
+    let mut codes = std::collections::BTreeSet::new();
+    let mut compare = |action: Value| {
+        let full = run(&action, false);
+        let brief = run(&action, true);
+        assert_eq!(brief["code"], full["code"], "{action}: {brief}");
+        assert_eq!(brief["severity"], full["severity"]);
+        let message = brief["message"].as_str().unwrap();
+        assert!(message.contains("Read "), "{brief}");
+        for text in [private, "synthetic-private", dir.0.to_str().unwrap()] {
+            assert!(!brief.to_string().contains(text), "{brief}");
+        }
+        codes.insert(full["code"].as_str().unwrap().to_owned());
+    };
+    compare(
+        json!({"kind":"import-scout","result_file":private,"retrieved_at":"2026-01-02T00:00:00Z"}),
+    );
+    compare(
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+        "context":"synthetic-private","expected_sources":[]}),
+    );
+    compare(
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+        "context":"Synthetic target","expected_sources":[{"repo":"synthetic-private\u{7}"}]}),
+    );
+    confirm_quick_source(&dir.0, "synthetic-private");
+    compare(
+        json!({"kind":"review-source","source_id":"synthetic-private","purpose":"Synthetic",
+        "data_model":"Synthetic","reviewed_at":"2026-01-02T00:00:00Z","evidence":"Synthetic"}),
+    );
+    compare(
+        json!({"kind":"fetch-parsers","credentials_file":private,"max_pages":1,
+        "max_parsers":1,"max_seconds":1}),
+    );
+    let mut capability = capability_request(&dir.0);
+    capability["case_ids"] = json!(["synthetic-private"]);
+    compare(capability);
+    assert!(codes.len() > 2, "{codes:?}");
+}
+
+#[test]
 fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
@@ -1558,6 +1609,50 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
     assert_eq!(call(&dir.0, request)["action"]["run_index"], 1);
 }
 
+/// The rows of a source with 10 events that has none of the tags.
+fn rows_for(query: &str, listed: &[&str]) -> Value {
+    if query.contains("groupBy([#event.dataset]") {
+        json!([{"total":10}])
+    } else if query.contains("| fieldset()") {
+        listed.iter().map(|name| json!({"field":name})).collect()
+    } else if query.contains("stats([count(as=total)") {
+        let mut row = json!({"total":10});
+        for index in 0..query.matches(", as=c").count() {
+            row[format!("c{index}")] = json!(0);
+        }
+        json!([row])
+    } else {
+        json!([])
+    }
+}
+
+#[test]
+fn next_probe_reports_a_run_with_a_cut_off_listing_as_completed() {
+    let dir = Temp::new();
+    call(
+        &dir.0,
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-and-fields"}),
+    );
+    call(
+        &dir.0,
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources","context":"Synthetic discovery target","expected_sources":[{"type":"synthetic"}]}),
+    );
+    call(&dir.0, source_run_request(20));
+    let mut reply = call(&dir.0, json!({"kind":"next-probe"}));
+    while reply["action"]["state"] == "probe" {
+        let query = &reply["action"]["probe"]["arguments"]["query_string"];
+        let rows = rows_for(query.as_str().unwrap(), &["user"; 10_000]);
+        let result = fixture(&dir.0, "answer.json", json!({"result":rows}));
+        reply = submit_next_answer(&dir.0, &reply, Path::new(&result));
+    }
+    assert_eq!(reply["action"]["state"], "complete", "{reply}");
+    let notices = reply["action"]["diagnostics"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{reply}");
+    assert_eq!(notices[0]["code"], "DISCOVERY_PARTIAL_LISTING");
+    let message = notices[0]["message"].as_str().unwrap();
+    assert!(message.starts_with("Discovery completed."), "{message}");
+}
+
 #[test]
 fn next_probe_explains_a_run_that_ran_out_of_searches() {
     let dir = Temp::new();
@@ -1571,21 +1666,6 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
     );
     // Six searches complete both sources when each lists only a counted tag; an ordinary
     // field needs one more search per source than the limit leaves.
-    let rows_for = |query: &str, listed: &str| {
-        if query.contains("groupBy([#event.dataset]") {
-            json!([{"total":10}])
-        } else if query.ends_with("fieldset()") {
-            json!([{"field":listed}])
-        } else if query.contains("stats([count(as=total)") {
-            let mut row = json!({"total":10});
-            for index in 0..query.matches(", as=c").count() {
-                row[format!("c{index}")] = json!(0);
-            }
-            json!([row])
-        } else {
-            json!([])
-        }
-    };
     call(&dir.0, source_run_request(6));
     let first = call(&dir.0, json!({"kind":"next-probe"}));
     let mut next = first.clone();
@@ -1595,7 +1675,7 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
             .as_str()
             .unwrap()
             .to_string();
-        let rows = rows_for(&query, "user");
+        let rows = rows_for(&query, &["user"]);
         let result = fixture(
             &dir.0,
             &format!("answer-{step}.json"),
@@ -1683,7 +1763,7 @@ fn next_probe_explains_a_run_that_ran_out_of_searches() {
         let result = fixture(
             &dir.0,
             &format!("fresh-{step}.json"),
-            json!({"result":rows_for(&query, "#Vendor")}),
+            json!({"result":rows_for(&query, &["#Vendor"])}),
         );
         next = call(
             &dir.0,
@@ -2356,14 +2436,17 @@ fn large_valid_discovery_artifacts_save_completion_and_resolve_source_work() {
         saved["pending_inventory"][0]["resolution"]["kind"],
         "inventoried"
     );
+    // The run's files pass the 64 MiB of answers that the search for finished work may read, but
+    // its answers do not.
+    let evidence_budget = 64 * 1024 * 1024;
     let run = &saved["discovery_runs"][0];
     let mut total = 0;
     for name in ["state_path", "pack_path", "receipt_path"] {
         let length = fs::metadata(run[name].as_str().unwrap()).unwrap().len();
-        assert!(length < cqlmatic::inventory::MAX_STATE_BYTES);
+        assert!(length < evidence_budget);
         total += length;
     }
-    assert!(total > cqlmatic::inventory::MAX_STATE_BYTES);
+    assert!(total > evidence_budget);
     let (checkpoint, report) =
         cqlmatic::mcp::inspect_completed_report(Path::new(run["state_path"].as_str().unwrap()))
             .unwrap();
@@ -2883,6 +2966,9 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
+        binding.extend_from_slice(b"\0bounded-discovery-v7");
+    }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");
     }
@@ -3024,10 +3110,10 @@ fn non_discovery_search_blockers_do_not_point_to_a_discovery_run() {
                     "{blocker}: {diagnostic}"
                 );
                 if flag == Some("--brief") {
-                    assert_eq!(diagnostic["code"], "INVENTORY_BRIEF_FAILED");
+                    assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
                     assert_eq!(
                         diagnostic["message"],
-                        "Inventory brief command failed. Read the full command output."
+                        "Brief output leaves out the details. Read the full command output."
                     );
                 } else {
                     assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
@@ -4213,16 +4299,7 @@ fn all_run_preflight_errors_point_to_the_blocking_retained_run() {
                     "{problem}: {diagnostic}"
                 );
                 if flag == Some("--brief") {
-                    assert_eq!(
-                        diagnostic["code"],
-                        match problem {
-                            "corrupt" => "MCP_STATE_TAMPERED",
-                            "locked" => "PACK_BUSY",
-                            "reference" => "INVENTORY_INPUT",
-                            _ => "INVENTORY_BRIEF_FAILED",
-                        },
-                        "{problem}: {diagnostic}"
-                    );
+                    assert_eq!(diagnostic["code"], expected_code, "{problem}: {diagnostic}");
                     assert!(output.stderr.len() <= 4096);
                     assert!(
                         !String::from_utf8_lossy(&output.stderr).contains(dir.0.to_str().unwrap())
@@ -4571,16 +4648,7 @@ fn completed_run_evidence_errors_point_to_the_blocking_run() {
                 "{problem}: {diagnostic}"
             );
             if flag == Some("--brief") {
-                assert_eq!(
-                    diagnostic["code"],
-                    match problem {
-                        "locked" => "PACK_BUSY",
-                        "corrupt-receipt" => "MCP_STATE_TAMPERED",
-                        "reference" => "INVENTORY_INPUT",
-                        _ => "INVENTORY_BRIEF_FAILED",
-                    },
-                    "{problem}: {diagnostic}"
-                );
+                assert_eq!(diagnostic["code"], expected_code, "{problem}: {diagnostic}");
                 assert!(output.stderr.len() <= 4096);
                 assert!(!String::from_utf8_lossy(&output.stderr).contains(dir.0.to_str().unwrap()));
             } else {
@@ -6884,7 +6952,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                 reply["action"]["probe"]["arguments"]["query_string"]
                     .as_str()
                     .unwrap()
-                    .ends_with("fieldset()")
+                    .ends_with("| fieldset() | head(20000)")
             );
             reply = submit(&reply, &original);
             assert_eq!(reply["action"]["state"], "paused", "{reply}");
@@ -7570,7 +7638,7 @@ fn identified_reuse_cannot_end_an_incompatible_or_capped_attempt() {
                     second["action"]["probe"]["arguments"]["query_string"]
                         .as_str()
                         .unwrap()
-                        .ends_with("fieldset()")
+                        .ends_with("| fieldset() | head(20000)")
                 );
             }
             let wrapped = fixture(

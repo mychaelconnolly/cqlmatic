@@ -66,7 +66,11 @@ fn field_like_identifier(text: &str) -> bool {
 }
 
 fn bare_pattern_delimiter(c: char) -> bool {
-    c.is_whitespace() || "|(){},;<>!=\"".contains(c)
+    query_space(c) || "|(){},;<>!=\"".contains(c)
+}
+
+fn query_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
 pub(super) fn valid_literal_regex_flags(flags: &str) -> bool {
@@ -183,14 +187,19 @@ type Parsed = (
 );
 
 fn parse_all(input: &str) -> Result<Parsed> {
-    if input.contains('\0') || input.encode_utf16().count() > MAX_QUERY_UTF16 {
+    if input.len() > MAX_QUERY_UTF16
+        && input.encode_utf16().take(MAX_QUERY_UTF16 + 1).count() > MAX_QUERY_UTF16
+    {
         return Err(Failure {
             diagnostic: Diagnostic::error(
                 "CQL_INPUT_LIMIT",
-                "CQL must contain no NUL and at most 66,000 UTF-16 units.",
+                "CQL must contain at most 66,000 UTF-16 units.",
             ),
             unsupported: false,
         });
+    }
+    if let Some(failure) = unreadable_query_text(input) {
+        return Err(failure);
     }
     // Recognize function composition only when the complete query can be parsed.
     parse_pipeline(input, false).or_else(|failure| {
@@ -208,6 +217,25 @@ fn parse_all(input: &str) -> Result<Parsed> {
         } else {
             Err(failure)
         }
+    })
+}
+
+fn unreadable_query_text(input: &str) -> Option<Failure> {
+    let start = input
+        .bytes()
+        .position(|b| !b.is_ascii_graphic() && !query_space(char::from(b)))?;
+    let (offset, c, name) = input[start..]
+        .char_indices()
+        .find_map(|(offset, c)| unreadable_character(c).map(|name| (start + offset, c, name)))?;
+    let code = c as u32;
+    let message = format!(
+        r"A query cannot contain U+{code:04X} ({name}) anywhere, including in quotes or comments. Replace it with a space or remove it. If a quoted value or a regex needs it, write \u{code:04X}."
+    );
+    let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+    diagnostic.span = Some(Box::new(span(input, offset, offset + c.len_utf8())));
+    Some(Failure {
+        diagnostic,
+        unsupported: false,
     })
 }
 
@@ -256,18 +284,25 @@ struct Parser<'a> {
     strings: Vec<QuotedString>,
 }
 
-/// A double-quoted token: its byte range including the quotes, and whether it is the
-/// regular expression argument of a function.
 struct QuotedString {
     range: Range<usize>,
-    regex: bool,
+    usage: StringUse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringUse {
+    Text,
+    Compared,
+    Regex,
 }
 
 #[derive(Clone, Copy)]
 enum ExpressionContext {
     Field,
     Value,
+    Compared,
     Aggregate,
+    Text,
 }
 
 impl Parser<'_> {
@@ -345,8 +380,8 @@ impl Parser<'_> {
     }
     fn space(&mut self) {
         loop {
-            while let Some(c) = self.rest().chars().next().filter(|c| c.is_whitespace()) {
-                self.pos += c.len_utf8();
+            while self.rest().starts_with(query_space) {
+                self.pos += 1;
             }
             if self.rest().starts_with("//") {
                 let start = self.pos;
@@ -401,36 +436,89 @@ impl Parser<'_> {
         self.rest().is_empty() || self.rest().starts_with(FILTER_END)
     }
     fn string(&mut self) -> Result<String> {
+        self.string_used_as(StringUse::Text)
+    }
+    fn string_used_as(&mut self, usage: StringUse) -> Result<String> {
         self.space();
         let start = self.pos;
         self.expect("\"")?;
-        let mut escaped = false;
+        let mut text = String::new();
         while let Some(c) = self.rest().chars().next() {
             self.pos += c.len_utf8();
-            if c == '"' && !escaped {
-                let text = decode_string(&self.input[start..self.pos]).map_err(|_| Failure {
-                    diagnostic: Diagnostic::error(
-                        "CQL_STRING_ESCAPE",
-                        "Invalid hexadecimal string escape; use four or eight hexadecimal digits.",
-                    ),
-                    unsupported: false,
-                })?;
+            if c == '"' {
                 self.strings.push(QuotedString {
                     range: start..self.pos,
-                    regex: false,
+                    usage,
                 });
                 return Ok(text);
             }
-            if c == '\n' || c == '\r' {
-                return self.fail("A quoted CQL string cannot span lines.", false);
-            }
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
+            if c == '\\' {
+                let escaped = self.string_escape(&mut text)?;
+                text.push(escaped);
+            } else {
+                text.push(c);
             }
         }
         self.fail("Unterminated string.", false)
+    }
+    fn string_escape(&mut self, text: &mut String) -> Result<char> {
+        let start = self.pos - 1;
+        let Some(c) = self.rest().chars().next() else {
+            return self.fail("Unterminated string.", false);
+        };
+        if c == '\n' || c == '\r' {
+            return self.fail(
+                "A backslash cannot escape a line break in a quoted string.",
+                false,
+            );
+        }
+        self.pos += c.len_utf8();
+        Ok(match c {
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            'b' => '\x08',
+            'f' => '\x0c',
+            '\\' | '"' => c,
+            'x' | 'u' => self.hex_escape(start, c)?,
+            _ => {
+                text.push('\\');
+                c
+            }
+        })
+    }
+    fn hex_escape(&mut self, start: usize, escape: char) -> Result<char> {
+        let width = if escape == 'x' { 2 } else { 4 };
+        let Some(code) = hex_prefix(self.rest(), width) else {
+            let mut diagnostic = Diagnostic::error(
+                "CQL_STRING_ESCAPE",
+                format!(
+                    r"Write {width} hexadecimal digits after \{escape}, or \\ for a literal backslash."
+                ),
+            );
+            diagnostic.span = Some(Box::new(span(self.input, start, self.pos)));
+            return Err(Failure {
+                diagnostic,
+                unsupported: false,
+            });
+        };
+        self.pos += width;
+        if let Some(c) = char::from_u32(u32::from(code)) {
+            return Ok(c);
+        }
+        if (0xd800..=0xdbff).contains(&code)
+            && let Some(tail) = self.rest().strip_prefix(r"\u")
+            && let Some(low) = hex_prefix(tail, 4)
+            && let Some(Ok(c)) = char::decode_utf16([code, low]).next()
+        {
+            self.pos += 6;
+            return Ok(c);
+        }
+        self.rewind(start);
+        self.fail(
+            "A lone UTF-16 surrogate is outside the supported string syntax.",
+            true,
+        )
     }
     fn identifier(&mut self) -> Result<String> {
         self.space();
@@ -520,7 +608,7 @@ impl Parser<'_> {
                 let step = p.step()?;
                 for string in p.strings.split_off(earlier_strings) {
                     let raw = &p.input[string.range.start + 1..string.range.end - 1];
-                    if let Some(message) = control_escape_advice(raw, string.regex) {
+                    if let Some(message) = control_escape_advice(raw, string.usage) {
                         p.advisories.push(Advisory {
                             code: "CQL_STRING_ESCAPE_CONTROL",
                             message,
@@ -569,6 +657,7 @@ impl Parser<'_> {
         }
         self.rewind(start);
         if let Ok(name) = self.identifier() {
+            let adjacent_call = self.rest().starts_with('(');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
                 return Ok(Step::Assign {
@@ -616,7 +705,7 @@ impl Parser<'_> {
                 loop {
                     self.space();
                     let unquoted = self.rest().starts_with('*');
-                    let mut pat = self.pattern()?;
+                    let mut pat = self.pattern(true)?;
                     if unquoted && pat == Pattern::Text("*".into()) {
                         pat = Pattern::Any;
                     }
@@ -634,7 +723,7 @@ impl Parser<'_> {
             }
             if !name.eq_ignore_ascii_case("not")
                 && !self.input[start..].starts_with('"')
-                && self.eat("(")
+                && adjacent_call
             {
                 self.rewind(start);
                 let name = self.unquoted_identifier()?;
@@ -892,7 +981,6 @@ impl Parser<'_> {
             }
             let start = p.pos;
             if let Ok(name) = p.identifier() {
-                p.space();
                 if !p.input[start..].starts_with('"') && p.rest().starts_with('(') {
                     return Ok(Filter::Call(p.call(name, start)?));
                 }
@@ -901,7 +989,7 @@ impl Parser<'_> {
                         p.check_field_name(start, &name)?;
                         p.space();
                         let value_start = p.pos;
-                        let value = p.comparison_pattern(&name)?;
+                        let value = p.comparison_pattern(&name, true)?;
                         let bare = match &value {
                             Pattern::Text(word)
                                 if matches!(op, "=" | "!=")
@@ -931,7 +1019,7 @@ impl Parser<'_> {
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
-                    let value = p.comparison_pattern(&name)?;
+                    let value = p.comparison_pattern(&name, false)?;
                     p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
                         field: name.clone(),
@@ -948,7 +1036,7 @@ impl Parser<'_> {
                 return Ok(Filter::Bool(false));
             }
             let quoted = p.rest().starts_with('"');
-            let pattern = p.pattern()?;
+            let pattern = p.pattern(true)?;
             if !quoted && let Pattern::Text(word) = &pattern
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())
             {
@@ -969,17 +1057,26 @@ impl Parser<'_> {
             }))
         })
     }
-    fn comparison_pattern(&mut self, field: &str) -> Result<Pattern> {
+    fn comparison_pattern(&mut self, field: &str, allow_regex: bool) -> Result<Pattern> {
         self.space();
         let quoted = self.rest().starts_with('"');
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
-        let pattern = self.pattern()?;
+        let pattern = self.pattern(allow_regex)?;
+        if self.rest().starts_with(']')
+            && let Pattern::Regex { pattern, .. } = &pattern
+            && pattern.rfind('[') > pattern.rfind(']')
+        {
+            return self.fail(
+                r"Escape a slash inside the regex character class as \/.",
+                true,
+            );
+        }
         if quoted
             || (regex
                 && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
         {
-            self.advise_literal_tail(regex);
+            self.advise_literal_tail(regex)?;
         }
         if !quoted && !regex && matches!(&pattern, Pattern::Text(_)) && self.rest().starts_with('(')
         {
@@ -998,22 +1095,22 @@ impl Parser<'_> {
         }
         Ok(pattern)
     }
-    fn advise_literal_tail(&mut self, regex: bool) {
-        let (token, code, message) = if regex && self.rest().starts_with('[') {
+    fn advise_literal_tail(&mut self, regex: bool) -> Result<()> {
+        if regex && self.rest().starts_with('[') {
             let token = self
                 .rest()
                 .split(bare_pattern_delimiter)
                 .next()
                 .unwrap_or_default();
-            if !regex_class_tail(token) {
-                return;
+            if regex_class_tail(token) {
+                return self.fail(
+                    r"An unescaped slash ended the regex before this bracket. Escape a slash inside the pattern as \/.",
+                    false,
+                );
             }
-            (
-                token,
-                "CQL_REGEX_TAIL",
-                r"An unescaped slash ended this regex. The following text is a separate filter. Escape a slash inside the pattern as `\/`.",
-            )
-        } else {
+            return Ok(());
+        }
+        let token = {
             let token = self
                 .rest()
                 .split(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c))
@@ -1029,13 +1126,9 @@ impl Parser<'_> {
                     .iter()
                     .any(|keyword| head.eq_ignore_ascii_case(keyword))
             {
-                return;
+                return Ok(());
             }
-            (
-                token,
-                "CQL_FILTER_GLUED_TEXT",
-                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
-            )
+            token
         };
         let end = self.pos;
         self.pos += token.len();
@@ -1045,16 +1138,27 @@ impl Parser<'_> {
             || self.keyword("like");
         self.rewind(end);
         if !operator_or_call {
-            self.advise(code, message, false);
+            self.advise(
+                "CQL_FILTER_GLUED_TEXT",
+                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
+                false,
+            );
         }
+        Ok(())
     }
-    fn pattern(&mut self) -> Result<Pattern> {
+    fn pattern(&mut self, allow_regex: bool) -> Result<Pattern> {
         self.space();
         self.saved_call()?;
         if self.rest().starts_with('"') {
-            return Ok(Pattern::Text(self.string()?));
+            return Ok(Pattern::Text(self.string_used_as(StringUse::Compared)?));
         }
         if self.rest().starts_with('/') {
+            if !allow_regex {
+                return self.fail(
+                    "Use field=/pattern/ to match a regex. For a text pattern with like, use double quotes.",
+                    false,
+                );
+            }
             self.pos += 1;
             let start = self.pos;
             let mut escaped = false;
@@ -1094,7 +1198,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     self.identifier()?;
                     self.expect("=")?;
-                    let value = self.nested(|p| p.pattern())?;
+                    let value = self.nested(|p| p.pattern(allow_regex))?;
                     self.expect("}")?;
                     match value {
                         Pattern::Text(default) => text.push_str(&default),
@@ -1120,6 +1224,12 @@ impl Parser<'_> {
             }
             if bare_pattern_delimiter(c) {
                 break;
+            }
+            if matches!(c, '[' | ']') {
+                return self.fail(
+                    "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.",
+                    false,
+                );
             }
             if "'`".contains(c) || (text.is_empty() && "‘’“”".contains(c)) {
                 return self.fail(
@@ -1173,7 +1283,14 @@ impl Parser<'_> {
     }
     fn call(&mut self, name: String, start: usize) -> Result<Call> {
         self.nested(|p| {
-            p.expect("(")?;
+            if !p.rest().starts_with('(') {
+                p.space();
+                return p.fail(
+                    "A function name must be followed immediately by '('.",
+                    false,
+                );
+            }
+            p.pos += 1;
             let mut args = Vec::new();
             let mut positional = 0;
             if !p.eat(")") {
@@ -1204,13 +1321,15 @@ impl Parser<'_> {
                         })
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
+                        Some("values") if spec.name == "in" => ExpressionContext::Compared,
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
                         Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
                             ExpressionContext::Field
                         }
-                        _ => ExpressionContext::Value,
+                        Some(_) => ExpressionContext::Text,
+                        None => ExpressionContext::Value,
                     });
                     let value_start = p.pos;
                     let mut value = if name.eq_ignore_ascii_case("defineTable")
@@ -1251,7 +1370,21 @@ impl Parser<'_> {
                             .last_mut()
                             .filter(|string| string.range.start >= value_start)
                     {
-                        string.regex = true;
+                        string.usage = StringUse::Regex;
+                    } else if matches!(
+                        spec.zip(parameter)
+                            .map(|(spec, parameter)| (spec.name, parameter)),
+                        Some(
+                            ("wildcard", "pattern")
+                                | ("array:contains", "value")
+                                | (
+                                    "text:contains" | "text:endsWith" | "text:startsWith",
+                                    "substring"
+                                )
+                                | ("text:positionOf", "character")
+                        )
+                    ) {
+                        p.mark_compared_string(&value, value_start);
                     }
                     positional += usize::from(argname.is_none());
                     args.push(Arg {
@@ -1343,6 +1476,49 @@ impl Parser<'_> {
         }
         Some(Value::Number(self.input[start..self.pos].into()))
     }
+    fn positive_atom(&mut self, context: ExpressionContext) -> Result<Value> {
+        let start = self.pos;
+        self.pos += 1;
+        if self
+            .rest()
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+            && let Some(Value::Number(mut number)) = self.number_atom()
+        {
+            number.insert(0, '+');
+            return Ok(Value::Number(number));
+        }
+        while self.rest().starts_with(['+', '-']) {
+            self.pos += 1;
+        }
+        if let Ok(name) = self.unquoted_identifier()
+            && !name.contains('[')
+        {
+            let end = self.pos;
+            self.space();
+            if !self.rest().starts_with('(') {
+                let field = &self.input[start..end];
+                if !matches!(
+                    context,
+                    ExpressionContext::Text | ExpressionContext::Compared
+                ) {
+                    self.advisories.push(Advisory {
+                        code: "CQL_UNARY_PLUS",
+                        message: format!(
+                            "The platform reads {field} as a field name. Leave out the plus sign, or add 0 to the intended field to use its numeric value."
+                        ),
+                        informational: false,
+                        range: Some(start..end),
+                    });
+                }
+                return Ok(Value::Word(field.into()));
+            }
+        }
+        self.rewind(start);
+        self.fail(
+            "Put '+' between two expressions or directly before a number.",
+            false,
+        )
+    }
     fn query_attributes(&mut self) -> Result<Vec<Arg>> {
         let mut attributes: Vec<Arg> = Vec::new();
         loop {
@@ -1401,9 +1577,7 @@ impl Parser<'_> {
         {
             self.check_assignment_target(start, &alias)?;
             self.saved_call()?;
-            let name = self.unquoted_identifier();
-            self.space();
-            if let Ok(name) = name
+            if let Ok(name) = self.unquoted_identifier()
                 && self.rest().starts_with('(')
             {
                 let mut call = self.call(name, start)?;
@@ -1413,6 +1587,7 @@ impl Parser<'_> {
                 });
                 return Ok(Value::Call(call));
             }
+            self.space();
             return self.fail(
                 "Expected a function call after ':=' in the aggregate list.",
                 false,
@@ -1420,6 +1595,13 @@ impl Parser<'_> {
         }
         self.rewind(start);
         self.expression(0)
+    }
+    fn mark_compared_string(&mut self, value: &Value, start: usize) {
+        if matches!(value, Value::String(_))
+            && let Some(string) = self.strings.last_mut().filter(|s| s.range.start >= start)
+        {
+            string.usage = StringUse::Compared;
+        }
     }
     fn expression(&mut self, min: u8) -> Result<Value> {
         self.expression_in_context(min, ExpressionContext::Field)
@@ -1434,6 +1616,7 @@ impl Parser<'_> {
             if p.pos == p.input.len() || p.rest().starts_with([',', ')', ']', '}', ';', '|']) {
                 return p.fail("Expected an expression.", false);
             }
+            let start = p.pos;
             let mut left = if p.eat("!") {
                 Value::Unary {
                     op: "!".into(),
@@ -1444,11 +1627,8 @@ impl Parser<'_> {
                     op: "-".into(),
                     value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
-            } else if p.eat("+") {
-                Value::Unary {
-                    op: "+".into(),
-                    value: Box::new(p.expression_in_context(9, inner_context)?),
-                }
+            } else if p.rest().starts_with('+') {
+                p.positive_atom(context)?
             } else if p.eat("(") {
                 let v = p.expression_in_context(0, inner_context)?;
                 p.expect(")")?;
@@ -1478,7 +1658,12 @@ impl Parser<'_> {
                     attributes: p.query_attributes()?,
                 }
             } else if p.rest().starts_with('"') {
-                Value::String(p.string()?)
+                let usage = if matches!(context, ExpressionContext::Compared) {
+                    StringUse::Compared
+                } else {
+                    StringUse::Text
+                };
+                Value::String(p.string_used_as(usage)?)
             } else if p.eat("?") {
                 if p.eat("{") {
                     p.identifier()?;
@@ -1495,6 +1680,7 @@ impl Parser<'_> {
                 p.space();
                 let before = p.pos;
                 let word = p.unquoted_identifier()?;
+                let adjacent_call = p.rest().starts_with('(');
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
@@ -1506,8 +1692,13 @@ impl Parser<'_> {
                         pipeline: q,
                         attributes: p.query_attributes()?,
                     }
-                } else if p.rest().trim_start().starts_with('(') {
+                } else if adjacent_call {
                     Value::Call(p.call(word, before)?)
+                } else if p.rest().starts_with('(') {
+                    return p.fail(
+                        "A function name must be followed immediately by '('.",
+                        false,
+                    );
                 } else if word == "true" || word == "false" {
                     Value::Bool(word == "true")
                 } else if word.parse::<serde_json::Number>().is_ok() {
@@ -1547,8 +1738,16 @@ impl Parser<'_> {
                 let Some((op, prec)) = found else {
                     break;
                 };
+                let comparison = matches!(op, "==" | "!=" | "<=" | ">=" | "<" | ">");
+                if comparison {
+                    p.mark_compared_string(&left, start);
+                }
                 p.pos += op.len();
+                let right_start = p.pos;
                 let right = p.expression_in_context(prec + 1, inner_context)?;
+                if comparison {
+                    p.mark_compared_string(&right, right_start);
+                }
                 if p.depth + 1 + value_depth(&left).max(value_depth(&right)) > MAX_DEPTH {
                     return p.fail("CQL nesting or node budget exceeded.", true);
                 }
@@ -1636,56 +1835,60 @@ fn pipeline_depth(pipeline: &Pipeline) -> usize {
         .unwrap_or(0)
 }
 
-fn decode_string(raw: &str) -> std::result::Result<String, ()> {
-    let mut json = String::from("\"");
-    let mut chars = raw[1..raw.len() - 1].chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            json.push(c);
-            continue;
-        }
-        let next = chars.next().ok_or(())?;
-        if next == 'U' {
-            let digits: String = chars.by_ref().take(8).collect();
-            if digits.len() != 8 {
-                return Err(());
-            }
-            let ch = u32::from_str_radix(&digits, 16)
-                .ok()
-                .and_then(char::from_u32)
-                .ok_or(())?;
-            let encoded = serde_json::to_string(&ch.to_string()).map_err(|_| ())?;
-            json.push_str(&encoded[1..encoded.len() - 1]);
-        } else if "tnrbf\\\"u".contains(next) {
-            json.push('\\');
-            json.push(next);
-        } else {
-            json.push_str("\\\\");
-            json.push(next);
-        }
+fn hex_prefix(text: &str, width: usize) -> Option<u16> {
+    let digits = text.get(..width)?;
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
     }
-    json.push('"');
-    serde_json::from_str(&json).map_err(|_| ())
+    u16::from_str_radix(digits, 16).ok()
 }
 
-/// The warning for the first control escape in the quoted text `raw` that probably stands for
-/// something else. A regular expression matches a decoded tab, newline, carriage return or
-/// form feed as it matches the escape, so a regex argument reports those only in a Windows
-/// path. A decoded `\b` is a backspace and never a word boundary.
-fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
+fn control_escape_advice(raw: &str, usage: StringUse) -> Option<String> {
+    let regex = usage == StringUse::Regex;
+    if !raw.contains(['\\', '\n', '\r']) {
+        return None;
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i + 1 < chars.len() {
+        if usage == StringUse::Compared && matches!(chars[i], '\n' | '\r') {
+            let after = i + if chars[i] == '\r' && chars[i + 1] == '\n' {
+                2
+            } else {
+                1
+            };
+            if chars.get(after).is_some_and(char::is_ascii_alphanumeric) {
+                return Some(
+                    "This line break is part of the comparison value. To continue the query on a new line, put the line break after the closing quote."
+                        .into(),
+                );
+            }
+        }
         if chars[i] != '\\' {
             i += 1;
             continue;
         }
         let escape = chars[i + 1];
+        let path_prefix = || {
+            super::validate::is_drive_prefix(&chars, i)
+                || super::validate::is_path_segment_prefix(&chars, i)
+        };
+        let backslash = if regex { r"\\\\" } else { r"\\" };
+        if escape == 'x'
+            && let (Some(high), Some(low)) = (chars.get(i + 2), chars.get(i + 3))
+            && let (Some(high), Some(low)) = (high.to_digit(16), low.to_digit(16))
+            && (path_prefix()
+                || (chars.get(i + 4) == Some(&'\\')
+                    && matches!(chars.get(i + 5), Some('*' | '\\'))))
+        {
+            return Some(format!(
+                "The escape writes U+{:04X} in this Windows path. Write {backslash} for a backslash.",
+                high * 16 + low
+            ));
+        }
         if "tnrbf".contains(escape) {
             let path = chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric)
-                && (!regex
-                    || super::validate::is_drive_prefix(&chars, i)
-                    || super::validate::is_path_segment_prefix(&chars, i));
+                && (usage == StringUse::Compared || path_prefix());
             if path {
                 let name = match escape {
                     't' => "tab",
@@ -1694,9 +1897,8 @@ fn control_escape_advice(raw: &str, regex: bool) -> Option<String> {
                     'b' => "backspace",
                     _ => "form feed",
                 };
-                let backslash = if regex { r"\\\\" } else { r"\\" };
                 return Some(format!(
-                    "The escape is a {name} control character and will not match a literal backslash; write {backslash} for a backslash."
+                    "The escape writes a {name} control character. If you meant a path separator, write {backslash} for a backslash."
                 ));
             }
             if regex && escape == 'b' {
@@ -1740,7 +1942,7 @@ pub(super) fn lexical_diagnostics(input: &str) -> Vec<Diagnostic> {
             previous = Some('v');
         } else {
             let c = chars[i];
-            if !c.is_whitespace() {
+            if !query_space(c) {
                 if (c == '|' && matches!(previous, None | Some('{' | ';')))
                     || (matches!(c, '}' | ';') && previous == Some('|'))
                 {
@@ -1793,11 +1995,11 @@ mod tests {
         };
         // An unnamed argument is first read as a possible argument name, then as a value.
         assert_eq!(advice(r#"regex("a\tb")"#), 0);
-        assert_eq!(advice(r#"format("a\tb")"#), 1);
+        assert_eq!(advice(r#"format("a\tb")"#), 0);
         assert_eq!(advice(r#"in(p, values=["C:\temp"])"#), 1);
         assert_eq!(advice(r#"regex(?{re="a\tb"})"#), 0);
         // A string inside another expression is not itself the regular expression.
-        assert_eq!(advice(r#"regex(lower("a\tb"))"#), 1);
+        assert_eq!(advice(r#"regex(lower("a\bb"))"#), 0);
     }
     #[test]
     fn nested_queries_and_links() {
