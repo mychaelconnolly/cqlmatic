@@ -67,6 +67,106 @@ fn field_like_identifier(text: &str) -> bool {
 
 const PARAMETER_DEFAULT: &str = "A parameter default is one word, number or quoted text. For a list, put the brackets around the parameter, as in values=[?{name=\"a\"}].";
 
+fn only_whitespace(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(char::is_whitespace)
+}
+
+/// What follows `target` in `source`, which starts with it, or with `not` and it when `negated`.
+fn after_bare_text<'a>(source: &'a str, target: &str, negated: bool) -> Option<&'a str> {
+    let source = if negated {
+        let (_, tail) = source.split_at_checked(3).filter(|(head, tail)| {
+            head.eq_ignore_ascii_case("not") && tail.starts_with(char::is_whitespace)
+        })?;
+        tail.trim_start()
+    } else {
+        source
+    };
+    source.strip_prefix(target)
+}
+
+/// Windows variables that are usually not written in capitals.
+const WINDOWS_VARIABLES: [&str; 25] = [
+    "AllUsersProfile",
+    "AppData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "ComputerName",
+    "ComSpec",
+    "HomeDrive",
+    "HomePath",
+    "LocalAppData",
+    "LogonServer",
+    "Path",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PSModulePath",
+    "Public",
+    "SystemDrive",
+    "SystemRoot",
+    "Temp",
+    "Tmp",
+    "UserName",
+    "UserProfile",
+    "WinDir",
+];
+
+/// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
+/// such as `%APPDATA%`.
+fn literal_percent(text: &str) -> bool {
+    text.match_indices('%').any(|(at, _)| {
+        let rest = &text[at + 1..];
+        if let [a, b, tail @ ..] = rest.as_bytes()
+            && a.is_ascii_hexdigit()
+            && b.is_ascii_hexdigit()
+        {
+            // In `%admin%` the two letters start a word.
+            let word = a.is_ascii_alphabetic()
+                && b.is_ascii_alphabetic()
+                && tail.first().is_some_and(u8::is_ascii_alphabetic);
+            if !word {
+                return true;
+            }
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "_()".contains(c)))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        (after.starts_with('%') || after.starts_with(":~"))
+            && (name.contains(|c: char| c.is_ascii_uppercase())
+                && !name.contains(|c: char| c.is_ascii_lowercase())
+                || WINDOWS_VARIABLES
+                    .iter()
+                    .any(|variable| variable.eq_ignore_ascii_case(name)))
+    })
+}
+
+/// The value of a filter that finds `text` where `op` says. Quotes do not stop a star from matching
+/// anything, so a `literal` text with a star becomes a regex.
+pub(super) fn text_at(op: &str, text: &str, literal: bool) -> Option<String> {
+    if literal && text.contains('*') {
+        let whole = super::plan::regex_literal(text);
+        let part = &whole[2..whole.len() - 2];
+        return Some(match op {
+            "contains" => format!("/{part}/i"),
+            "startswith" => format!(r"/\A{part}/i"),
+            "endswith" => format!(r"/{part}\z/i"),
+            "equals" => format!("/{whole}/"),
+            _ => return None,
+        });
+    }
+    let glob = match op {
+        "contains" => format!("*{text}*"),
+        "startswith" => format!("{text}*"),
+        "endswith" => format!("*{text}"),
+        "equals" => text.to_owned(),
+        _ => return None,
+    };
+    Some(quote(&glob))
+}
+
 fn bare_pattern_delimiter(c: char) -> bool {
     query_space(c) || "|(){},;<>!=\"".contains(c)
 }
@@ -273,7 +373,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
         function_composition,
         advisories: vec![],
         bare_text_terms: vec![],
-        last_or: false,
+        or_starts: vec![],
         line_comments: Vec::new(),
         comparisons: Vec::new(),
         strings: Vec::new(),
@@ -301,7 +401,8 @@ struct Parser<'a> {
     function_composition: bool,
     advisories: Vec<Advisory>,
     bare_text_terms: Vec<Range<usize>>,
-    last_or: bool,
+    /// Where the alternatives after the first start in the last `or`; empty when it had one term.
+    or_starts: Vec<usize>,
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
@@ -759,7 +860,7 @@ impl Parser<'_> {
                             false,
                         );
                     }
-                    let value = self.comparison_pattern(&name, true)?;
+                    let value = self.comparison_pattern(&name, "=")?;
                     if !self.ending() {
                         return self.fail("Use a pipe after a bound regex literal.", false);
                     }
@@ -802,8 +903,14 @@ impl Parser<'_> {
             if self.keyword("match") && self.eat("{") {
                 self.check_field_name(start, &name)?;
                 let mut arms = Vec::new();
+                let mut unquoted_true = None;
                 loop {
+                    self.space();
+                    let spelling = self.pos;
                     let pat = self.match_pattern(&name)?;
+                    if self.input[spelling..self.pos] == *"true" {
+                        unquoted_true.get_or_insert((arms.len(), spelling..self.pos));
+                    }
                     self.expect("=>")?;
                     arms.push((pat, self.pipeline(PipelineKind::Arm)?));
                     if self.eat("}") {
@@ -813,6 +920,12 @@ impl Parser<'_> {
                     if self.eat("}") {
                         break;
                     }
+                }
+                if let Some((index, spelling)) = unquoted_true
+                    && index + 1 < arms.len()
+                    && arms.iter().position(super::validate::catch_all_arm) == Some(index)
+                {
+                    self.advise("CQL_UNREACHABLE_BRANCH", "In match, an unquoted true keeps every event, like *, so the branches after it never run. To match the text, write \"true\".", false, Some(spelling));
                 }
                 return Ok(Step::Match { field: name, arms });
             }
@@ -830,7 +943,7 @@ impl Parser<'_> {
                 if composition {
                     return self.nested(|p| {
                         let first = p.or_tail(Filter::Call(call), p.bare_text_terms.len())?;
-                        let filter = p.and_tail(first)?;
+                        let filter = p.and_tail(first, start)?;
                         p.advise_field_exists_text(&filter);
                         Ok(Step::Filter(filter))
                     });
@@ -1056,23 +1169,39 @@ impl Parser<'_> {
     }
     fn and(&mut self) -> Result<Filter> {
         self.nested(|p| {
+            p.space();
+            let start = p.pos;
             let first = p.or()?;
-            p.and_tail(first)
+            p.and_tail(first, start)
         })
     }
-    fn and_tail(&mut self, first: Filter) -> Result<Filter> {
-        let mut direct_or = self.last_or;
+    fn and_tail(&mut self, first: Filter, start: usize) -> Result<Filter> {
         let mut xs = vec![first];
+        let mut starts = vec![(start, std::mem::take(&mut self.or_starts))];
         loop {
-            if self.keyword("AND") {
-                xs.push(self.or()?);
-                direct_or |= self.last_or;
-            } else if self.ending() {
+            if !self.keyword("AND") && self.ending() {
                 break;
-            } else {
-                xs.push(self.or()?);
-                direct_or |= self.last_or;
             }
+            self.space();
+            let start = self.pos;
+            xs.push(self.or()?);
+            starts.push((start, std::mem::take(&mut self.or_starts)));
+        }
+        let direct_or = starts.iter().any(|(_, others)| !others.is_empty());
+        if xs.len() > 1 {
+            // `or` binds tighter, so it takes the first or last word of a phrase beside it.
+            let mut words = Vec::with_capacity(xs.len());
+            let mut word_starts = Vec::with_capacity(xs.len());
+            for (term, (start, others)) in xs.iter().zip(&starts) {
+                match term {
+                    Filter::Or(alternatives) if !others.is_empty() => words.extend(alternatives),
+                    _ => words.push(term),
+                }
+                word_starts.push(*start);
+                word_starts.extend(others);
+            }
+            self.advise_foreign_filters(&words, &word_starts);
+            self.advise_filter_arithmetic(&words, &word_starts);
         }
         let filter = if xs.len() == 1 {
             xs.remove(0)
@@ -1084,6 +1213,244 @@ impl Parser<'_> {
         }
         Ok(filter)
     }
+    fn advise_filter_arithmetic(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (index, triple) in terms.windows(3).enumerate() {
+            let [
+                Filter::Compare {
+                    field: name,
+                    op,
+                    value: Pattern::Text(left),
+                },
+                Filter::Text(Pattern::Text(arithmetic)),
+                Filter::Text(Pattern::Text(right)),
+            ] = triple
+            else {
+                continue;
+            };
+            let (start, sign, rhs) = (starts[index], starts[index + 1], starts[index + 2]);
+            if op == "="
+                && matches!(arithmetic.as_str(), "+" | "-")
+                && simple_identifier(name)
+                && [left, right].into_iter().all(|value| {
+                    simple_identifier(value.strip_prefix('@').unwrap_or(value))
+                        || value.parse::<serde_json::Number>().is_ok()
+                })
+                && self.input[start..sign]
+                    .strip_prefix(name)
+                    .and_then(|raw| raw.trim_start().strip_prefix('='))
+                    .and_then(|raw| raw.trim_start().strip_prefix(left))
+                    .is_some_and(only_whitespace)
+                && self.input[sign..rhs]
+                    .strip_prefix(arithmetic)
+                    .is_some_and(only_whitespace)
+                && self.input[rhs..].starts_with(right.as_str())
+            {
+                self.advisories.push(Advisory {
+                    code: "CQL_FILTER_GLUED_TEXT",
+                    message: format!("This compares {name} and searches the arithmetic as text. To calculate a field, write {name} := {left} {arithmetic} {right}."),
+                    informational: false,
+                    range: Some(start..rhs + right.len()),
+                });
+            }
+        }
+    }
+    fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (index, pair) in terms.windows(2).enumerate() {
+            let (name, negated_name) = match pair[0] {
+                Filter::Text(Pattern::Text(name)) => (name, false),
+                Filter::Not(inner) => match inner.as_ref() {
+                    Filter::Text(Pattern::Text(name)) => (name, true),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let start = starts[index];
+            let op_start = starts[index + 1];
+            if !simple_identifier(name.strip_prefix('#').unwrap_or(name))
+                || !after_bare_text(&self.input[start..op_start], name, negated_name)
+                    .is_some_and(only_whitespace)
+            {
+                continue;
+            }
+            let next = terms.get(index + 2);
+            let op_end = starts.get(index + 2).copied().unwrap_or(self.pos);
+            let spelling = &self.input[op_start..op_end];
+            let tested = name.as_str();
+            let field_name = field_like_identifier(tested);
+            let (code, reason, hint) = match pair[1] {
+                Filter::Not(inner)
+                    if field_name
+                        && matches!(inner.as_ref(), Filter::Text(Pattern::Text(w))
+                        if w.eq_ignore_ascii_case("exists") && after_bare_text(spelling, w, true).is_some()) =>
+                {
+                    (
+                        "CQL_NULL_TEXT",
+                        "This searches event text. To require an absent field, write",
+                        format!("not {tested}=*"),
+                    )
+                }
+                Filter::Text(Pattern::Text(word))
+                    if field_name && word.eq_ignore_ascii_case("is") =>
+                {
+                    let (target, negated) = match next {
+                        Some(Filter::Text(Pattern::Text(target))) => (target, false),
+                        Some(Filter::Not(inner)) => match inner.as_ref() {
+                            Filter::Text(Pattern::Text(target)) => (target, true),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let source = &self.input[op_end..];
+                    if !spelling.strip_prefix(word).is_some_and(only_whitespace)
+                        || after_bare_text(source, target, negated).is_none()
+                    {
+                        continue;
+                    }
+                    let hint = if target.eq_ignore_ascii_case("null") {
+                        if negated {
+                            format!("{tested}=*")
+                        } else {
+                            format!("not {tested}=*")
+                        }
+                    } else if target.eq_ignore_ascii_case("empty") {
+                        if negated {
+                            format!("({tested}=* {tested}!=\"\")")
+                        } else {
+                            format!("{tested}=\"\"")
+                        }
+                    } else {
+                        continue;
+                    };
+                    ("CQL_NULL_TEXT", "This searches event text. Write", hint)
+                }
+                _ => {
+                    let Some(hint) = self.foreign_operator_hint(
+                        &terms[index + 1..],
+                        &starts[index + 1..],
+                        tested,
+                    ) else {
+                        continue;
+                    };
+                    (
+                        "CQL_OPERATOR_TEXT",
+                        "This operator is searched as event text. Write",
+                        hint,
+                    )
+                }
+            };
+            let hint = match hint.strip_prefix("not ") {
+                Some(positive) if negated_name => positive.into(),
+                None if negated_name => format!("not {hint}"),
+                _ => hint,
+            };
+            self.advisories.push(Advisory {
+                code,
+                message: format!(
+                    "{reason} {hint}. To search for the phrase, put it in double quotes."
+                ),
+                informational: false,
+                range: Some(start..op_start + spelling.trim_end().len()),
+            });
+        }
+        if let [
+            Filter::Text(Pattern::Text(command)),
+            Filter::Compare {
+                field: option,
+                op,
+                value: Pattern::Text(value),
+            },
+            Filter::Text(Pattern::Text(target)),
+        ] = terms
+            && command.eq_ignore_ascii_case("fillnull")
+            && self.input[starts[0]..starts[1]]
+                .strip_prefix(command)
+                .is_some_and(only_whitespace)
+            && option.eq_ignore_ascii_case("value")
+            && op == "="
+            && simple_identifier(target)
+            && self.input[starts[2]..].starts_with(target)
+        {
+            self.advise("CQL_BARE_COMMAND_WORD", format!(
+                "{command} is searched as text. To fill a missing field, write default(field={}, value={}).",
+                field(target), quote(value)
+            ), false, Some(starts[0]..starts[2] + target.len()));
+        }
+    }
+    fn foreign_operator_hint(
+        &self,
+        terms: &[&Filter],
+        starts: &[usize],
+        tested: &str,
+    ) -> Option<String> {
+        let [operator, Filter::Text(value), ..] = terms else {
+            return None;
+        };
+        let value_start = starts[1];
+        let spelling = &self.input[starts[0]..value_start];
+        let source = &self.input[value_start..];
+        let (op, negated) = match operator {
+            Filter::Text(Pattern::Text(op)) => (op.as_str(), false),
+            Filter::Not(inner) if matches!(inner.as_ref(), Filter::Text(Pattern::Text(w)) if w == "~") => {
+                ("!~", true)
+            }
+            _ => return None,
+        };
+        if !spelling.strip_prefix(op).is_some_and(only_whitespace) {
+            return None;
+        }
+        match op.to_ascii_lowercase().as_str() {
+            "~" | "!~" | "matches"
+                if source.starts_with('/') && matches!(value, Pattern::Regex { .. }) =>
+            {
+                let cql = if negated { "!=" } else { "=" };
+                Some(format!("{tested}{cql}{}", value.render()))
+            }
+            "!~" if source.starts_with('"')
+                && let Pattern::Text(text) = value
+                && !text.contains('*') =>
+            {
+                Some(format!("{tested}!=/{}/i", super::plan::regex_literal(text)))
+            }
+            "between" => {
+                let Pattern::Text(low) = value else {
+                    return None;
+                };
+                let Filter::Text(Pattern::Text(high)) = terms.get(2)? else {
+                    return None;
+                };
+                let high_start = starts[2];
+                let gap = self.input[value_start..high_start]
+                    .strip_prefix(low)?
+                    .trim();
+                if gap.eq_ignore_ascii_case("and")
+                    && self.input[high_start..].starts_with(high.as_str())
+                    && [low, high]
+                        .into_iter()
+                        .all(|n| n.parse::<serde_json::Number>().is_ok())
+                {
+                    Some(format!("({tested}>={low} {tested}<={high})"))
+                } else {
+                    None
+                }
+            }
+            op @ ("contains" | "startswith" | "endswith" | "equals") => {
+                let Pattern::Text(text) = value else {
+                    return None;
+                };
+                if text.is_empty()
+                    || (!source.starts_with('"')
+                        && !(field_like_identifier(tested)
+                            && !spelling.contains(['\n', '\r'])
+                            && source.starts_with(text.as_str())))
+                {
+                    return None;
+                }
+                let value = text_at(op, text, source.starts_with('"'))?;
+                Some(format!("{tested}={value}"))
+            }
+            _ => None,
+        }
+    }
     fn or(&mut self) -> Result<Filter> {
         let bare_terms_before = self.bare_text_terms.len();
         let first = self.primary_filter()?;
@@ -1091,13 +1458,16 @@ impl Parser<'_> {
     }
     fn or_tail(&mut self, first: Filter, bare_terms_before: usize) -> Result<Filter> {
         let mut xs = vec![first];
+        let mut starts = Vec::new();
         while self.keyword("OR") {
+            self.space();
+            starts.push(self.pos);
             xs.push(self.primary_filter()?);
         }
-        self.last_or = xs.len() > 1;
-        if self.last_or {
+        if !starts.is_empty() {
             self.bare_text_terms.truncate(bare_terms_before);
         }
+        self.or_starts = starts;
         Ok(if xs.len() == 1 {
             xs.remove(0)
         } else {
@@ -1135,7 +1505,7 @@ impl Parser<'_> {
                         p.check_field_name(start, &name)?;
                         p.space();
                         let value_start = p.pos;
-                        let value = p.comparison_pattern(&name, true)?;
+                        let value = p.comparison_pattern(&name, op)?;
                         let bare = match &value {
                             Pattern::Text(word)
                                 if matches!(op, "=" | "!=")
@@ -1165,7 +1535,25 @@ impl Parser<'_> {
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
-                    let value = p.comparison_pattern(&name, false)?;
+                    let value = p.comparison_pattern(&name, "like")?;
+                    if let Pattern::Text(text) = &value
+                        && (text.starts_with('%')
+                            || text.strip_suffix('%').is_some_and(|prefix| {
+                                !prefix.ends_with(|c: char| c.is_ascii_digit())
+                            }))
+                        && text.chars().any(|c| c.is_alphanumeric())
+                        && !text.contains('*')
+                        && !literal_percent(text)
+                    {
+                        let tested = field(&name);
+                        let inner = text.trim_matches('%');
+                        let hint = if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
+                            format!("like already finds the text anywhere in the field: write {tested} like {}.", quote(inner))
+                        } else {
+                            format!("For a wildcard, write {tested}={}.", quote(&text.replace('%', "*")))
+                        };
+                        p.advise("CQL_OPERATOR_TEXT", format!("In a like filter, % is an ordinary character. {hint}"), false, Some(start..p.pos));
+                    }
                     p.comparisons.push((start, None));
                     return Ok(Filter::Compare {
                         field: name.clone(),
@@ -1203,13 +1591,13 @@ impl Parser<'_> {
             }))
         })
     }
-    fn comparison_pattern(&mut self, field: &str, allow_regex: bool) -> Result<Pattern> {
+    fn comparison_pattern(&mut self, field: &str, op: &str) -> Result<Pattern> {
         self.space();
         let start = self.pos;
         let quoted = self.rest().starts_with('"');
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
-        let pattern = self.pattern(allow_regex)?;
+        let pattern = self.pattern(op != "like")?;
         if self.rest().starts_with(']')
             && let Pattern::Regex { pattern, .. } = &pattern
             && pattern.rfind('[') > pattern.rfind(']')
@@ -1237,9 +1625,12 @@ impl Parser<'_> {
             );
         }
         if bare_start
+            && matches!(op, "=" | "!=")
             && matches!(&pattern, Pattern::Text(word) if word.eq_ignore_ascii_case("null"))
         {
-            self.advise("CQL_NULL_TEXT", format!("The value is the text \"null\"; use {}=* for has the field and not {}=* for does not have the field.", field, field), false, Some(start..self.pos));
+            let tested = super::ast::field(field);
+            let literal = pattern.render();
+            self.advise("CQL_NULL_TEXT", format!("This compares the text {literal}. For a literal comparison, write {tested}{op}{literal}. For presence, write {tested}=*. For absence, write not {tested}=*."), false, Some(start..self.pos));
         }
         Ok(pattern)
     }

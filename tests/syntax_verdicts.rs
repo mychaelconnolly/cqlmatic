@@ -217,7 +217,7 @@ fn bare_field_name_comparison_warning() {
                 literal,
             ),
             ("#repo=x | rename(field=y, as=b) | a = b", literal),
-            ("#repo=x | case { b := 1; * } | a = b", literal),
+            ("#repo=x | case { k=x | b := 1; b := 2 } | a = b", literal),
             (
                 "UserName = TargetUserName | groupBy([TargetUserName], limit=max)",
                 literal,
@@ -1101,6 +1101,265 @@ fn advisory_code(code: &str) -> bool {
 }
 
 #[test]
+fn arithmetic_with_filter_equals_suggests_assignment() {
+    for (query, hint) in [
+        ("total = bytesIn + bytesOut", "total := bytesIn + bytesOut"),
+        (
+            "source=demo elapsed = endTime - startTime | count()",
+            "elapsed := endTime - startTime",
+        ),
+        (
+            "seconds = @timestamp - startTime",
+            "seconds := @timestamp - startTime",
+        ),
+        ("total = bytesIn + 1", "total := bytesIn + 1"),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FILTER_GLUED_TEXT" && d.message.contains(hint)),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "total := bytesIn + bytesOut",
+        r#"total="bytesIn + bytesOut""#,
+        r#"total="bytesIn" + bytesOut"#,
+        r#"total=bytesIn "+" bytesOut"#,
+        r#"total=bytesIn + "bytesOut""#,
+        "total=bytesIn AND + bytesOut",
+        "total!=bytesIn - bytesOut",
+        "total=bytesIn +",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
+    for (query, code, hint) in [
+        ("user.name IS NULL", "CQL_NULL_TEXT", "not user.name=*"),
+        (
+            "source=demo user.name IS NOT NULL",
+            "CQL_NULL_TEXT",
+            "user.name=*",
+        ),
+        ("user.name is empty", "CQL_NULL_TEXT", r#"user.name="""#),
+        ("user.name not exists", "CQL_NULL_TEXT", "not user.name=*"),
+        ("user = null", "CQL_NULL_TEXT", r#"user="null""#),
+        (r#"user.name contains "adm""#, "CQL_OPERATOR_TEXT", "*adm*"),
+        (r#"user.name startswith "adm""#, "CQL_OPERATOR_TEXT", "adm*"),
+        (r#"user.name endswith "adm""#, "CQL_OPERATOR_TEXT", "*adm"),
+        (
+            r#"user.name equals "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r#"user.name="adm""#,
+        ),
+        (
+            r#"CommandLine contains "rm *""#,
+            "CQL_OPERATOR_TEXT",
+            r"CommandLine=/rm \*/i",
+        ),
+        (
+            r#"CommandLine startswith "rm *""#,
+            "CQL_OPERATOR_TEXT",
+            r"CommandLine=/\Arm \*/i",
+        ),
+        (
+            r#"CommandLine endswith "rm *""#,
+            "CQL_OPERATOR_TEXT",
+            r"CommandLine=/rm \*\z/i",
+        ),
+        (
+            r#"CommandLine equals "rm *""#,
+            "CQL_OPERATOR_TEXT",
+            r"CommandLine=/\Arm \*\z/",
+        ),
+        (
+            "CommandLine matches /enc/i",
+            "CQL_OPERATOR_TEXT",
+            "CommandLine=/enc/i",
+        ),
+        (
+            "CommandLine !~ /enc/i",
+            "CQL_OPERATOR_TEXT",
+            "CommandLine!=/enc/i",
+        ),
+        (
+            r#"CommandLine !~ "enc""#,
+            "CQL_OPERATOR_TEXT",
+            r"CommandLine!=/\Aenc\z/i",
+        ),
+        (
+            "CommandLine ~ /enc/i",
+            "CQL_OPERATOR_TEXT",
+            "CommandLine=/enc/i",
+        ),
+        (
+            "status between 400 and 499",
+            "CQL_OPERATOR_TEXT",
+            "(status>=400 status<=499)",
+        ),
+        (
+            r#"CommandLine like "%cmd%""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write CommandLine like "cmd"."#,
+        ),
+        (
+            r#"user.name like "%adm%""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write user.name like "adm"."#,
+        ),
+        (
+            r#"user.name like "%backup%""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write user.name like "backup"."#,
+        ),
+        (
+            r#"CommandLine like "cmd%""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write CommandLine="cmd*"."#,
+        ),
+        (
+            r#"CommandLine like "%cmd""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write CommandLine="*cmd"."#,
+        ),
+        (
+            r#"CommandLine like "%cmd%exe%""#,
+            "CQL_OPERATOR_TEXT",
+            r#"write CommandLine="*cmd*exe*"."#,
+        ),
+        ("a=1 && b=2", "CQL_OPERATOR_TEXT", "use and"),
+        (
+            r#"fillnull value="unknown" user.name"#,
+            "CQL_BARE_COMMAND_WORD",
+            r#"default(field=user.name, value="unknown")"#,
+        ),
+        // The same phrases beside "or" and after "not".
+        (
+            r#"user.name is null or user.name="""#,
+            "CQL_NULL_TEXT",
+            "Write not user.name=*.",
+        ),
+        (
+            r#"user.name="" or user.name is null"#,
+            "CQL_NULL_TEXT",
+            "Write not user.name=*.",
+        ),
+        (
+            "a=1 or user.name is not empty or b=2",
+            "CQL_NULL_TEXT",
+            r#"Write (user.name=* user.name!="")."#,
+        ),
+        (
+            "b=2 (user.name not exists or a=1)",
+            "CQL_NULL_TEXT",
+            "write not user.name=*.",
+        ),
+        (
+            "not user.name is null",
+            "CQL_NULL_TEXT",
+            "Write user.name=*.",
+        ),
+        (
+            "a=1 or not user.name is not null",
+            "CQL_NULL_TEXT",
+            "Write not user.name=*.",
+        ),
+        (
+            r#"user.name contains "x" or user.name contains "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r#"Write user.name="*x*"."#,
+        ),
+        (
+            r#"user.name contains "x" or user.name contains "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r#"Write user.name="*adm*"."#,
+        ),
+        (
+            "user.name contains adm OR denied",
+            "CQL_OPERATOR_TEXT",
+            r#"Write user.name="*adm*"."#,
+        ),
+        (
+            r#"not user.name contains "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r#"Write not user.name="*adm*"."#,
+        ),
+        (
+            "a=1 or status between 400 and 499",
+            "CQL_OPERATOR_TEXT",
+            "Write (status>=400 status<=499).",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains(hint)),
+            "{query}: {result:?}"
+        );
+    }
+    // These messages also say how to keep a search for the words.
+    for query in [
+        "user.name is null",
+        "user.name not exists",
+        r#"message contains "adm""#,
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("in double quotes")),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        r#""error contains details""#,
+        r#""is null""#,
+        r#""user.name" "is" "null""#,
+        "(a=1 or user.name) is null",
+        "user.name or is null",
+        "user.name is or null",
+        r#"user.name is "null""#,
+        r#"user.name "contains" "adm""#,
+        "user.name contains",
+        "user.name contains other=adm",
+        "user.name contains and adm",
+        "user.name and contains adm",
+        "Filters events where\nevent_type equals\nauth.",
+        r#"user="null""#,
+        r#"message="&&""#,
+        r#"user.name=*"#,
+        r#"user.name like "adm""#,
+        r#"cpu like "90%""#,
+        r#""fillnull" value="unknown" user.name"#,
+        r#"default(field=user.name, value="unknown")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
 fn bare_command_word_warnings_suggest_cql_alternatives() {
     let cases = [
         ("x=1 | limit 20", "head() or tail()"),
@@ -1229,6 +1488,134 @@ fn quote_boundaries_follow_expression_context() {
         assert!(
             check(q).diagnostics.iter().any(|d| d.code == "CQL_QUOTE"),
             "{q}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_filter_constants_require_a_fix() {
+    for (query, code, hint) in [
+        (
+            r#"FileName=cmd.exe AND FileName=powershell.exe"#,
+            "CQL_FILTER_CONTRADICTION",
+            r#"in(FileName, values=["cmd.exe", "powershell.exe"])"#,
+        ),
+        (
+            "#event_simpleName=ProcessRollup2 | #event_simpleName=DnsRequest | count()",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "user.name!=* user.name!=\"\" user.name=*",
+            "CQL_FILTER_CONTRADICTION",
+            "absent",
+        ),
+        (
+            "not user.name=* | user.name=*",
+            "CQL_FILTER_CONTRADICTION",
+            "absent",
+        ),
+        (
+            "user.name=* | user.name!=*",
+            "CQL_FILTER_CONTRADICTION",
+            "absent",
+        ),
+        (
+            "a=x | b:=1 | a=y",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "a=x | test(b>1) | a=y",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "a=x | !in(b, values=[y]) | a=z",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "case { a=x a=y; * }",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "a=cmd a=CMD",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "a=0 (b=x a=1)",
+            "CQL_FILTER_CONTRADICTION",
+            "cannot both match",
+        ),
+        (
+            "a!=x OR a!=y",
+            "CQL_FILTER_NO_EFFECT",
+            r#"not in(a, values=["x", "y"])"#,
+        ),
+        (
+            "not a=x or (not a=y or b!=z)",
+            "CQL_FILTER_NO_EFFECT",
+            "always matches",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains(hint)),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "a=x* a=*y",
+        "a=/x/ a=y",
+        "a=x OR a=y",
+        "a!=x a!=y",
+        "a=x (b=y OR a=z)",
+        "a!=* OR a=*",
+        "a=1 a=1.0",
+        "a!=1 OR a!=1.0",
+        "a=x | a:=\"y\" | a=y",
+        "a=x | x=/(?<a>y)/ | a=y",
+        "a=x | !rename(b, as=a) | a=y",
+        "a=x | count(as=a) | a=1",
+        "a=x A=y",
+        "a[0]=x a[0]=y",
+        "user.name=* user.name!=\"\"",
+    ] {
+        let result = check(query);
+        assert!(
+            !result.diagnostics.iter().any(|d| matches!(
+                d.code.as_str(),
+                "CQL_FILTER_CONTRADICTION" | "CQL_FILTER_NO_EFFECT"
+            )),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "user.name!=* user.name!=\"\"",
+        "user.name!=* | user.name!=\"\"",
+    ] {
+        let result = check(query);
+        let message = &result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_EMPTY_STRING_NEGATION")
+            .unwrap()
+            .message;
+        assert!(
+            message.contains("Replace") && !message.contains("add"),
+            "{query}: {message}"
         );
     }
 }

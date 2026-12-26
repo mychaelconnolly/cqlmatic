@@ -86,7 +86,7 @@ fn scalar(v: &Scalar) -> Result<Value> {
     })
 }
 
-fn regex_literal(s: &str) -> String {
+pub(super) fn regex_literal(s: &str) -> String {
     let mut out = String::from("\\A");
     for c in s.chars() {
         match c {

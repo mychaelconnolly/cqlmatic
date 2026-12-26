@@ -6,7 +6,7 @@ use crate::{
     language::{self, ast::*},
 };
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -660,6 +660,12 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_SYNTHETIC_FIELD_BEFORE_PARSE",
     "CQL_SQL_STATEMENT",
     "CQL_FIELD_EXISTS_TEXT",
+    "CQL_OPERATOR_TEXT",
+    "CQL_NULL_TEXT",
+    "CQL_FILTER_CONTRADICTION",
+    "CQL_FILTER_NO_EFFECT",
+    "CQL_UNREACHABLE_BRANCH",
+    "CQL_PATTERN_AS_TEXT",
     "CQL_FIELD_COMPARE_LITERAL",
     "CQL_FILTER_GLUED_TEXT",
     "CQL_BARE_FUNCTION_NAME",
@@ -830,12 +836,30 @@ fn finish(
     evidence: Option<GroundingEvidence<'_>>,
     prevalidated: Option<&[Vec<environment::LegacyField>]>,
 ) -> Analysis {
-    let report = language::validate::validate(pipeline, query);
-    result.validation.status = report.status.clone();
-    result.diagnostics = report.diagnostics;
     let (dropped, unmapped);
     (result.grounding, dropped, unmapped) =
         ground(pipeline, query, context, pack, evidence, prevalidated);
+    let samples = OnceCell::new();
+    let bound_pack = pack.filter(|_| result.grounding.conflicting.is_empty());
+    let observed = |field: &str, pattern, any_source| {
+        samples
+            .get_or_init(|| {
+                bound_pack
+                    .map(|pack| sampled_text_patterns(pack, pipeline))
+                    .unwrap_or_default()
+            })
+            .get(field)
+            .is_some_and(|kinds| {
+                kinds.contains(&(pattern, true)) || any_source && kinds.contains(&(pattern, false))
+            })
+    };
+    let report = if result.interpretation.path == "check" {
+        language::validate::validate_with_pattern_samples(pipeline, query, Some(&observed))
+    } else {
+        language::validate::validate(pipeline, query)
+    };
+    result.validation.status = report.status.clone();
+    result.diagnostics = report.diagnostics;
     let capability_evidence = evidence.and_then(|e| e.capabilities).filter(|e| {
         report.status == Acceptance::Accepted
             && evidence.is_some_and(|outer| outer.environment == e.environment)
@@ -3950,6 +3974,66 @@ fn common_stage(
     locations
         .all(|location| location == Some(first))
         .then_some(first)
+}
+
+/// The patterns that the sampled values of each field have. The flag marks those from a source
+/// that the query's own source filters can select.
+fn sampled_text_patterns(
+    pack: &Pack,
+    pipeline: &Pipeline,
+) -> HashMap<String, HashSet<(language::validate::TextPattern, bool)>> {
+    let mut own = Flow::default();
+    let filters = pipeline
+        .steps
+        .iter()
+        .position(|step| matches!(step.semantic().as_ref(), Step::Filter(_)))
+        .unwrap_or_default();
+    constrain(&mut own, &pipeline.steps[filters..], false);
+    let others: HashSet<_> = pack
+        .data
+        .sources
+        .iter()
+        .filter_map(|source| {
+            <environment::LegacySource as serde::Deserialize>::deserialize(source).ok()
+        })
+        .filter(|source| {
+            source_has_repo_or_type(source) && !source_overlaps_scope(source, &own.scope)
+        })
+        .map(|source| source.id)
+        .collect();
+    let paths: HashMap<_, _> = pack
+        .data
+        .fields
+        .iter()
+        .filter_map(|field| {
+            Some((
+                field["id"].as_str()?,
+                (
+                    field["path"].as_str()?,
+                    field["is_tag"].as_bool(),
+                    !field["source_id"]
+                        .as_str()
+                        .is_some_and(|id| others.contains(id)),
+                ),
+            ))
+        })
+        .collect();
+    let mut patterns = HashMap::<_, HashSet<_>>::new();
+    for value in &pack.data.values {
+        if value["evidence_kind"] != "observed" || value["sanitized"].as_bool() == Some(true) {
+            continue;
+        }
+        if let Some(id) = value["field_id"].as_str()
+            && let Some(&(path, tagged, selected)) = paths.get(id)
+            && let Some(kind) = value["value"]
+                .as_str()
+                .and_then(language::validate::text_pattern)
+        {
+            let path = map_path(path, tagged == Some(true) || path.starts_with('#'));
+            patterns.entry(path).or_default().insert((kind, selected));
+        }
+    }
+    patterns
 }
 
 fn ground(
