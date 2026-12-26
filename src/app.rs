@@ -5526,14 +5526,15 @@ fn ground(
         .into_iter()
         .map(|(source, fields)| {
             let location = unexported_locations.get(&source).copied().flatten();
-            let listed = fields.iter().cloned().collect::<Vec<_>>().join(", ");
+            let name = crate::language::ast::field;
+            let listed = fields.iter().map(|f| name(f)).collect::<Vec<_>>().join(", ");
             let verb = if fields.len() == 1 { "is" } else { "are" };
             let message = match source {
                 Exporter::QueryExport(label) => {
                     let prefix = format!("{label}.");
                     let example = fields
                         .iter()
-                        .map(|f| f.strip_prefix(&prefix).unwrap_or(f.as_str()))
+                        .map(|f| name(f.strip_prefix(&prefix).unwrap_or(f.as_str())))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!(

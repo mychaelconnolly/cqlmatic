@@ -6,7 +6,10 @@ mod cli_support;
 use cli_support::IsolatedProfile;
 use cqlmatic::{contracts::*, environment::*, storage::Writer};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 const SOURCE: &str = "#repo=synthetic_repo #type=example-parser";
 const WINDOW: &str = "2026-01-01T00:00:00Z/2026-01-08T00:00:00Z";
@@ -70,6 +73,30 @@ fn run(profile: &IsolatedProfile, args: &[&str]) -> (String, String) {
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+/// The text that the hook before a search gives the agent about `query`.
+fn search_hook(profile: &IsolatedProfile, query: &str) -> String {
+    let call = json!({"hook_event_name":"PreToolUse",
+        "tool_name":"mcp__synthetic-server__falcon_search_ngsiem",
+        "tool_input":{"repository":"search-all","query_string":query}});
+    let mut hook = profile
+        .command()
+        .args(["env", "capture", "--client", "claude-code"])
+        .args(["--server", "synthetic-server"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = hook.stdin.take().unwrap();
+    serde_json::to_writer(input, &call).unwrap();
+    let answer = hook.wait_with_output().unwrap().stdout;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    let answer = &answer["hookSpecificOutput"];
+    let text = answer["permissionDecisionReason"].as_str();
+    let text = text.or(answer["additionalContext"].as_str()).unwrap();
+    assert!(text.contains("CQL_UNEXPORTED_FIELD"), "{text}");
+    text.to_owned()
 }
 
 fn assert_visible(text: &str) {
@@ -148,12 +175,13 @@ fn a_name_in_a_message_can_be_pasted_into_a_query() {
 #[test]
 fn a_field_to_export_is_named_as_an_include_list_takes_it() {
     let profile = IsolatedProfile::new("invisible-export");
-    let correlate = |include: &str, field: &str| {
-        let query = format!(
+    let query = |include: &str, field: &str| {
+        format!(
             r#"correlate(first: {{ #type=example-parser }} include: [{include}], second: {{ #type=other-parser | b <=> first.b }} include: [b], within=1h) | groupBy(["first.{field}"], limit=max)"#
-        );
-        run(&profile, &["check", &query]).1
+        )
     };
+    let correlate =
+        |include: &str, field: &str| run(&profile, &["check", &query(include, field)]).1;
     for name in [r"user\u00A0name", "user name"] {
         let text = correlate("b", name);
         assert!(
@@ -163,6 +191,7 @@ fn a_field_to_export_is_named_as_an_include_list_takes_it() {
         let include = format!(r#"include: ["{name}"]"#);
         assert!(text.contains(&include), "{text}");
         assert!(!text.contains('\u{a0}'), "{text}");
+        assert!(!search_hook(&profile, &query("b", name)).contains('\u{a0}'));
         let text = correlate(&format!(r#"b, "{name}""#), name);
         assert!(!text.contains("not exported"), "{text}");
     }
