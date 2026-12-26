@@ -638,10 +638,12 @@ fn alternatives_cannot_promote_a_single_source_specific_observation() {
                 Outcome::NeedsContext,
                 "{selector}: {result:?}"
             );
-            assert_eq!(
-                result.grounding.basis["scope_example:*:aid"],
-                "query-supplied; not measured in selected pack"
-            );
+            let basis = &result.grounding.basis["scope_example:*:aid"];
+            if selector == "type" && filter.contains("OR") {
+                assert!(basis.contains("source-specific observation"), "{basis}");
+            } else {
+                assert_eq!(basis, "query-supplied; not measured in selected pack");
+            }
         }
     }
 }
@@ -1599,18 +1601,29 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
     }
     let membership = r#"in(#event_simpleName,values=["File"])"#;
-    for boundary in [
-        r##"select([item,"#event_simpleName"])"##,
-        "x:=1",
-        r#"aid=/(?<capture>.*)/"#,
-        "case { aid=*; * }",
+    for (boundary, admits) in [
+        (r##"select([item,"#event_simpleName"])"##, false),
+        ("x:=1", false),
+        (r#"aid=/(?<capture>.*)/"#, false),
+        ("case { aid=*; * }", true),
     ] {
         for result in check_both(
             &format!("#repo=scope_example | item=* | {boundary} | {membership}"),
             &pack,
         ) {
-            assert_ready(&result);
-            assert_eq!(result.grounding.basis["scope_example:*:item"], OBSERVED);
+            assert_eq!(
+                result.outcome,
+                if admits {
+                    Outcome::Ready
+                } else {
+                    Outcome::NeedsContext
+                },
+                "{result:?}"
+            );
+            assert_eq!(
+                result.grounding.basis["scope_example:*:item"] == OBSERVED,
+                admits
+            );
         }
     }
     for result in check_both(
@@ -1642,6 +1655,46 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
         &pack,
     );
     assert_eq!(unbound.outcome, Outcome::Unsupported, "{unbound:?}");
+}
+
+#[test]
+fn strict_membership_can_follow_steps_that_preserve_the_source_tag() {
+    let mut data = data();
+    data.sources[0]["selectors"]["type"] = json!("example-parser");
+    let pack = pack(data);
+    for (selector, admitted) in [
+        (r#"in(#repo, values=["scope_example"])"#, true),
+        (r#"in(#repo, values=["other_repo"])"#, false),
+        (r#"!in(#repo, values=["scope_example"])"#, false),
+        (r#"in(#type, values=["other-parser"])"#, false),
+    ] {
+        for prefix in ["x := 1", "head(10) | x := 1", "select([#repo,#type,aid])"] {
+            let query = format!("{prefix} | {selector} | aid=*");
+            let result = check(&query, &pack);
+            assert_eq!(
+                result.outcome,
+                if admitted {
+                    Outcome::Ready
+                } else {
+                    Outcome::NeedsContext
+                },
+                "{query}: {:?}",
+                result.grounding
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_membership_cannot_filter_earlier_reads_after_removing_the_tag() {
+    let pack = pack(data());
+    let query = r#"aid=* | select(aid) | in(#repo, values=["other_repo"])"#;
+    let result = check(query, &pack);
+    assert_eq!(
+        result.grounding.basis.get("*:*:aid").map(String::as_str),
+        Some(OBSERVED),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -2068,10 +2121,10 @@ fn a_case_or_match_lets_through_the_events_of_its_arms() {
             "case { in(EVENT, values=[EventA]); * | false }",
             [true, false, false],
         ),
-        // Only the filters at the start of an arm count.
+        // The assignment preserves the event tag, so the later filter still applies.
         (
             r#"case { in(EVENT, values=[EventA]); kind := "b" | in(EVENT, values=[EventB]) }"#,
-            [true, true, true],
+            [true, true, false],
         ),
     ] {
         let step = step.replace("EVENT", "#event_simpleName");
@@ -2127,7 +2180,10 @@ fn a_strict_check_counts_the_result_saved_from_the_same_query() {
         ("| in(#event_simpleName, values=[?{name=EventB}])", false),
     ] {
         let saved = saved_result(&format!("{filters} | host=*"), "host");
-        assert_eq!(saved.event_family, None, "{filters}");
+        let family = filters
+            .starts_with("#event_simpleName=EventA")
+            .then_some("EventA");
+        assert_eq!(saved.event_family.as_deref(), family, "{filters}");
         // Another query on the same events cannot tell which of them had the field.
         for (tail, admitted) in [("", own), (" | aid=*", false)] {
             let query = format!("#repo={REPO} {filters} | host=*{tail}");

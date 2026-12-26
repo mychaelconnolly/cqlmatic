@@ -102,6 +102,33 @@ fn assert_no_ambiguity(result: &Analysis) {
 }
 
 #[test]
+fn bucket_keys_and_time_chart_series_resolve_their_record_kind() {
+    let pack = datasets(&["traffic", "event"]);
+    for steps in [
+        "groupBy(#event.dataset)",
+        "bucket(field=[#event.dataset], span=1d, function=count())",
+        "timeChart(series=#event.dataset, span=1d, function=count())",
+    ] {
+        let query = format!("#repo=fw_repo | {steps}");
+        for strict in [false, true] {
+            let result = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: query.clone(),
+                    context: Context {
+                        require_observed: strict,
+                        ..Context::default()
+                    },
+                },
+                Some(&pack),
+            );
+            assert_no_ambiguity(&result);
+        }
+    }
+}
+
+#[test]
 fn multi_dataset_top_proceeds_with_a_notice_without_strict_observation() {
     let pack = datasets(&["traffic", "event"]);
     let result = check("#repo=fw_repo | top(dst)", Some(&pack), false);
