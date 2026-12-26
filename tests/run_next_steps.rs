@@ -667,3 +667,138 @@ fn refusals_name_the_action_that_settles_the_search() {
     fs::rename(&kept, &checkpoint).unwrap();
     assert_eq!(dir.finish(dir.poll())["state"], "complete");
 }
+
+/// `env discover --mcp` on its own checkpoint, without an inventory.
+struct Standalone(Temp);
+impl Standalone {
+    fn run(&self, arguments: &[&str]) -> Value {
+        let output = cli_support::command_in(&self.0.0)
+            .args(["env", "discover", "--mcp", "--state"])
+            .arg(self.0.0.join("relay.json"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{arguments:?}: {output:?}"
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+    fn start(sources: usize) -> (Self, Value) {
+        let dir = Temp::new();
+        let sources: Vec<_> = (0..sources)
+            .map(|index| json!({"type":format!("synthetic-{index:02}")}))
+            .collect();
+        let request = dir.file(
+            "discover.json",
+            &json!({"schema_version":1,"environment":environment(),
+                "start":"2026-01-01T00:00:00Z","end":HOUR,"sources":sources,
+                "depth":"sources-only","max_queries":40,"max_seconds":300}),
+        );
+        let (pack, receipt) = (dir.0.join("pack.json"), dir.0.join("receipt.json"));
+        let relay = Self(dir);
+        let reply = relay.run(&[
+            "--request",
+            request.to_str().unwrap(),
+            "--pack",
+            pack.to_str().unwrap(),
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ]);
+        (relay, reply)
+    }
+    fn answer(&self, probe: &Value, result: &Value) -> Value {
+        let file = self.0.file("answer.json", result);
+        let id = probe["probe_id"].as_str().unwrap();
+        self.run(&["--answer", &format!("{id}={}", file.to_str().unwrap())])
+    }
+}
+
+#[test]
+fn a_standalone_relay_shows_its_reserved_search_until_it_is_settled() {
+    let (relay, first) = Standalone::start(2);
+    let probe = first["probes"][0].clone();
+    let id = probe["probe_id"].as_str().unwrap();
+    let reserved = relay.run(&["--dispatch", id]);
+    let step = next(&reserved).to_owned();
+    assert_names(
+        &step,
+        "--answer",
+        &["PROBE_ID=FILE", "only if it never ran"],
+    );
+    for arguments in [&[][..], &["--cancel"], &[]] {
+        let reply = relay.run(arguments);
+        assert_eq!(reply["outstanding_probe"], probe, "{arguments:?}: {reply}");
+        assert_eq!(reply["probes"], json!([]), "{reply}");
+        assert_eq!(reply["cost"]["searches"]["used"], 1, "{reply}");
+    }
+    // An error that proves nothing keeps the same search on show.
+    let stuck = relay.answer(&probe, &tool_error("Bad gateway", 502));
+    assert_eq!(stuck["outstanding_probe"], probe, "{stuck}");
+    assert!(next(&stuck).contains("once more"), "{stuck}");
+
+    let paused = relay.answer(&probe, &json!({"result":[{"events":10}]}));
+    assert!(paused.get("outstanding_probe").is_none(), "{paused}");
+    assert_eq!(paused["status"], "paused");
+    assert!(next(&paused).contains("--resume"), "{paused}");
+    let ready = relay.run(&["--resume"]);
+    let last = ready["probes"][0].clone();
+    relay.run(&["--dispatch", last["probe_id"].as_str().unwrap()]);
+    let done = relay.answer(
+        &last,
+        &json!({"result":[{"events":10}],"trace_id":"second"}),
+    );
+    assert_eq!(done["status"], "complete", "{done}");
+}
+
+/// `--dispatch` and `--resume` refuse such a run, so the reply must not name them.
+#[test]
+fn a_run_of_an_inventory_points_back_to_it() {
+    let dir = Temp::new();
+    dir.quick("sources-only", &["synthetic"]);
+    let prepared = dir.call(prepare(HOUR, 10));
+    let run = prepared["status"]["discovery_runs"][0]["state_path"].clone();
+    let output = cli_support::command_in(&dir.0)
+        .args(["env", "discover", "--mcp", "--state", run.as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_names(
+        next(&reply),
+        "next-probe",
+        &["env inventory", "--state FILE"],
+    );
+    assert!(!next(&reply).contains("--dispatch"), "{reply}");
+}
+
+#[test]
+fn a_standalone_relay_prints_at_most_five_ready_searches() {
+    let (relay, first) = Standalone::start(12);
+    let shown = first["probes"].as_array().unwrap();
+    assert_eq!(shown.len(), 5);
+    assert_eq!(first["cost"]["searches"]["ready"], 12);
+    assert!(next(&first).contains("7 more"), "{first}");
+    // The library still returns every one, in the same order.
+    let all = cqlmatic::mcp::step(&relay.0.0.join("relay.json"), &[]).unwrap();
+    assert_eq!(all.probes.len(), 12);
+    assert_eq!(&all.probes[..5], shown);
+    let hidden = all.probes[11].clone();
+    let reserved = relay.run(&["--dispatch", hidden["probe_id"].as_str().unwrap()]);
+    assert_eq!(reserved["outstanding_probe"], hidden);
+    let mut reply = relay.answer(
+        &hidden,
+        &json!({"result":[{"events":10}],"trace_id":"hidden"}),
+    );
+    assert_eq!(reply["cost"]["searches"]["ready"], 11);
+    for round in 0..11 {
+        let probe = reply["probes"][0].clone();
+        relay.run(&["--dispatch", probe["probe_id"].as_str().unwrap()]);
+        reply = relay.answer(
+            &probe,
+            &json!({"result":[{"events":10}],"trace_id":format!("round-{round}")}),
+        );
+    }
+    assert_eq!(reply["status"], "complete", "{reply}");
+    assert!(reply.get("next_action").is_none(), "{reply}");
+}
