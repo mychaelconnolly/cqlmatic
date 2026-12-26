@@ -317,7 +317,7 @@ Refresh is manual. Open `cqlmatic env inventory` and choose **More options → R
 
 Refresh emits one fixed census, `groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)`, against the exact confirmed view. `last_event` is the time of each source's newest event. Saved scouts and refreshes of earlier releases, whose census counts events only, stay valid. Full mode does not widen a continuing refresh to `search-all`. Confirm the target, window, authorization and finite search lifetime before dispatch. A grouped response can be small while searching a substantial window; the result size is not a cost guarantee.
 
-**Before preparing a refresh or function checks**, ask the host operator for the provider-enforced maximum search lifetime and how they verified it for this session. Obtain the session ID and target from that host. Record the actual verification time, reference and evidence in a private file matching `refresh_host_evidence` from `cqlmatic --schema inventory`. A local timeout, a successful search or the example below cannot supply this proof. If the host cannot verify it, leave the operation pending and keep using the existing map.
+**Before preparing a refresh or function checks**, ask the host operator for the provider-enforced maximum search lifetime and how they verified it for this session. Obtain the session ID and target from that host. Record the actual verification time, reference and evidence in a private file matching `refresh_host_evidence` from `cqlmatic --schema inventory`. A local timeout, a successful search or the example below cannot supply this proof. If the host cannot verify it, leave the operation pending and keep using the existing map. You can still [renew the map or add a source](#renew-a-map-or-add-a-source), which needs no such proof.
 
 The protected host evidence for `prepare-refresh` is a strict object:
 
@@ -338,6 +338,59 @@ Source identity remains the exact `(repo,type)` selector pair: a new type under 
 Query-only field hints remain unverified suggestions. Status and acknowledgements use the same list of open fields. When an import or a qualifying capture covers part of an older request, the original request stays on file. A discovery run for that exact source must supply eligible measurements to resolve the work. An earlier measurement or an unfinished source review can keep it open even if the field appears in the pack. For separate pending inventory work, each new revision stays visible until acknowledged or resolved. Choosing **later** persists the work and the **More options \* → Settings \*** markers across later processes. Settings lists the exact selectors, fields and revisions; review continues through target confirmation and bounded discovery. Acknowledgement, mode changes and successful shallow refresh do not complete that work. An applicable successful inventory run after detection, or an explicit reasoned exclusion of the exact revision, resolves it. If source review or parser binding finishes after measurement, that evidence update resolves applicable work immediately; reconciliation also reevaluates coverage before recording its fingerprint. New fields or metadata reopen the notice with a new revision. Deferred work is never silently removed. Pending work holds up to 1,000 sources. A map with more sources that the inventory does not confirm is refused: name all of them in `expected_sources` with `confirm-target`, import the map, and send `confirm-target` again with the shorter list.
 
 Refresh reminders and pending inventory-work notices are separate. Preference changes and notice deferral do not invalidate reconciliation; actual new source evidence does. JSON and JSONL integrations receive structured status/diagnostics instead of terminal prompts. Compact status includes refresh settings/phases, `automatic_refresh_available: false`, `refresh_reminder`, pending work, notification counts and `settings_attention`.
+
+### Renew a map or add a source
+
+To renew a finished map, or to add a source to it, you do not start again. The actions that built the map do both. They need only your authorized search tool, not the host evidence for `prepare-refresh`. A refresh counts events per source and measures no fields, so it does not replace them. Queries can use the present map meanwhile.
+
+Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples.
+
+**Renew the map of the same sources**
+
+1. Count the events of all sources in the new window. Run the search in `action.arguments` once, save its whole result, and import it with the time you got it.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":"/private/inventory/census.json","retrieved_at":"2026-02-11T00:05:00Z"}}
+   ```
+
+   This census moves the [30-day reminder](#30-day-reminder) and shows new sources. It does not change which sources you selected. You can leave this step out, but then the reminder does not move.
+
+2. Measure the selected sources again.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-discovery","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_queries":200,"max_seconds":3600}}
+   ```
+
+   Read `action.cost.searches` in the reply before the first search. Then [relay one probe at a time](#relay-one-probe-at-a-time) until the run reports `complete`.
+
+3. Record the review.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"reconcile","reviewed_at":"2026-02-11T01:00:00Z"}}
+   ```
+
+   `quick_scope_complete` in status is then `true` again. A source without events in the new window keeps its earlier fields, and `quick_scope_complete` stays `false`. Measure that source in another window, or [record it as known quiet](#record-a-known-quiet-source): `complete_except_known_quiet` is then `true`.
+
+**Add one source**
+
+1. Find the exact `#repo` and `#type` of the source. If you do not know them, do step 1 above. `status --json --summary` then lists the source with `expected: false`.
+2. Confirm the target with the present sources and the new one. `expected_sources` replaces the whole selection, so copy the `selectors` of every source with `expected: true`. A source that you leave out is no longer part of the selection.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"confirm-target","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"scope":"selected-sources","context":"Synthetic map","expected_sources":[{"repo":"edge","type":"web"},{"repo":"edge","type":"vpn"}]}}
+   ```
+
+   In a terminal, **More options → Sources → Add a source** does this step and keeps your selection.
+3. Measure only the new source. `status --json --summary` now gives its `source_id`. Without `source_ids`, the run measures every selected source again.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-discovery","source_ids":["SOURCE_ID"],"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_queries":50,"max_seconds":3600}}
+   ```
+
+4. Relay the run and send `reconcile`, as in steps 2 and 3 above.
+
+In Full mode the census searches `search-all`, which needs its own authorization. A new source there also needs its [review and parser steps](#full-inventory-steps) before you measure it. Read `selected_scope_complete` or `full_map_complete` instead of `quick_scope_complete`.
 
 ### 30-day reminder
 
