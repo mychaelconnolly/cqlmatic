@@ -11,7 +11,7 @@ cqlmatic generate --request examples/generate.request.json --json
 cqlmatic generate --plan examples/process-count.plan.json --json
 cqlmatic generate --recipe threshold --params examples/threshold.params.json --json
 cqlmatic generate --intent 'count events by ComputerName from "example_endpoint" event ProcessRollup2' --json
-cqlmatic check --file .local/query.cql --json
+cqlmatic check --file examples/query-reference/aggregation-rate.cql --json
 cqlmatic check '#repo=example_endpoint | count()' --json
 ```
 
