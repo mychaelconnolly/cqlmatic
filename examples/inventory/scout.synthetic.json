@@ -1,1 +1,1 @@
-{"result":[{"#repo":"synthetic","#type":"synthetic-type","@sourcetype":"synthetic","events":"10"}],"trace_id":"synthetic-inventory-census"}
+{"result":[{"#repo":"synthetic","#type":"synthetic-type","@sourcetype":"synthetic","events":"10","last_event":"1767308400000"}],"trace_id":"synthetic-inventory-census"}

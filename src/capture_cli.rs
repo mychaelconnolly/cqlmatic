@@ -8,13 +8,17 @@
 pub(crate) mod feedback;
 pub(crate) mod health;
 mod install;
+pub(crate) use install::{same_state_file, shell_flag, shell_word};
 
-use crate::{inventory_cli, setup_cli};
+use crate::{
+    inventory_cli::{self, default_inventory::Selected},
+    setup_cli,
+};
 use clap::{Args, ValueEnum};
 use cqlmatic::{
     app,
     contracts::{Analysis, Diagnostic, EnvironmentId, Outcome, Severity},
-    discovery,
+    discovery, environment,
     inventory::{
         self, InventoryAction, InventoryHint, InventoryState, QueryObservation,
         QueryResultAssertion, UnverifiedFieldLead,
@@ -37,6 +41,7 @@ use std::{
 const DEFAULT_REPOSITORY: &str = "search-all";
 const MAX_PAYLOAD_BYTES: u64 = 2 * mcp::MAX_RESULT_BYTES as u64;
 const MAX_TALLY_BYTES: u64 = 65_536;
+const MAX_HOOK_NOTE_BYTES: u64 = 65_536;
 const MAX_AUDIT_BYTES: u64 = 1_048_576;
 /// A file no saved observation refers to may be removed once it is this old. A running capture
 /// finishes well within it.
@@ -137,6 +142,7 @@ struct Search {
     body: Option<Vec<u8>>,
     /// The search tool's whole arguments, when the call passed nothing besides them.
     arguments: Option<Value>,
+    answered_at: String,
 }
 
 pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
@@ -149,6 +155,8 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
     if args.install {
         return install::run(&args);
     }
+    // One lookup for the whole hook, so a failure is counted where the search would be recorded.
+    let state = inventory_cli::state_path(args.state.clone()).ok();
     let mut payload = Vec::new();
     if std::io::stdin()
         .take(MAX_PAYLOAD_BYTES + 1)
@@ -159,29 +167,28 @@ pub fn run(args: CaptureArgs) -> Result<i32, Diagnostic> {
         && hook.is_object()
     {
         if hook["hook_event_name"] == GUARD_EVENT && guards(args.client) {
-            if let Some(answer) = guard(&args, &hook) {
+            if let Some(answer) = guard(&args, state.as_deref(), &hook) {
                 let _ = crate::line(&answer);
             }
-        } else if capture(&args, &hook, &payload).is_err() {
-            count_failure(args.state, "hook-not-saved");
+        } else if let Some(state) = &state
+            && capture(&args, state, &hook, &payload).is_err()
+        {
+            count_failure(state, "hook-not-saved");
         }
-    } else {
-        count_failure(args.state, "hook-input-unreadable");
+    } else if let Some(state) = &state {
+        count_failure(state, "hook-input-unreadable");
     }
     Ok(0)
 }
 
 /// Counts a failure of the hook itself in the state's tally, still printing nothing: a hook's
 /// output can reach the model. Nothing is counted for a state file that does not exist.
-fn count_failure(state: Option<PathBuf>, reason: &str) {
-    let Ok(path) = inventory_cli::state_path(state) else {
-        return;
-    };
+fn count_failure(path: &Path, reason: &str) {
     if path.is_file()
-        && let Some(directory) = captures_directory(&path)
+        && let Some(directory) = captures_directory(path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(&path, &directory, reason);
+        let _ = tally(path, &directory, reason);
     }
 }
 
@@ -235,9 +242,6 @@ fn search_on_other_server(hook: &Value, client: Client) -> bool {
 
 const GUARD_EVENT: &str = "PreToolUse";
 const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard.";
-const GUARD_MAP_UNAVAILABLE_NOTICE: &str = "CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
-const GUARD_MAP_UNAVAILABLE_LINE: &str = "- Configured inventory map could not be loaded; only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
-const GUARD_MAP_UNAVAILABLE_DENY_NOTE: &str = "Note: the configured inventory map could not be loaded, so only static checks ran and source/field grounding was skipped. Run cqlmatic status or cqlmatic env capture --check to inspect the map.";
 
 thread_local! {
     static SUPPRESS_GUARD_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -278,8 +282,11 @@ fn guards(client: Client) -> bool {
 /// failure. Once a recognized pre-search call reaches this function, check errors and unwinds
 /// surface as one fixed, redacted `additionalContext` notice with no permission decision, and a
 /// configured map that cannot load still runs static checks while noting lost map coverage.
-fn guard(args: &CaptureArgs, hook: &Value) -> Option<String> {
-    guard_with(args, hook, default_guard_check)
+fn guard(args: &CaptureArgs, state: Option<&Path>, hook: &Value) -> Option<String> {
+    let state = state.filter(|path| path.file_name().is_some() && !path.is_dir());
+    guard_with(args, hook, |_, query, repository| {
+        crate::guard_check(query, state, repository)
+    })
 }
 
 fn guard_with<F>(args: &CaptureArgs, hook: &Value, check: F) -> Option<String>
@@ -301,17 +308,6 @@ where
     }
 }
 
-fn default_guard_check(
-    args: &CaptureArgs,
-    query: String,
-    repository: &str,
-) -> (Analysis, Option<InventoryState>, bool) {
-    let state = inventory_cli::state_path(args.state.clone())
-        .ok()
-        .filter(|path| path.file_name().is_some() && !path.is_dir());
-    crate::guard_check(query, state.as_deref(), repository)
-}
-
 fn evaluate_guard<F>(
     args: &CaptureArgs,
     arguments: &Value,
@@ -326,6 +322,7 @@ where
     if analysis.outcome == Outcome::Error {
         return Some(guard_failure_answer());
     }
+    let inspect = map_unavailable.then(|| how_to_inspect(args));
     // CQLmatic's own discovery probes run as issued, whatever an older map says of them.
     let is_discovery_probe = saved
         .as_ref()
@@ -334,9 +331,22 @@ where
         if is_discovery_probe {
             return None;
         }
-        return Some(deny(&analysis, map_unavailable));
+        return Some(deny(&analysis, inspect));
     }
-    note(&analysis, map_unavailable && !is_discovery_probe).map(answer)
+    note(&analysis, inspect.filter(|_| !is_discovery_probe)).map(answer)
+}
+
+/// The command that gives the reason. The agent reads this, so it never shows the path.
+fn how_to_inspect(args: &CaptureArgs) -> &'static str {
+    let is_default = args.state.as_deref().is_none_or(|state| {
+        inventory_cli::state_location(None)
+            .is_ok_and(|default| install::same_state_file(state, &default))
+    });
+    if is_default {
+        "`cqlmatic status`"
+    } else {
+        "`cqlmatic status --state FILE`, where FILE is the --state value of this hook's command in the client's hook settings"
+    }
 }
 
 fn guard_failure_answer() -> String {
@@ -355,15 +365,16 @@ fn listed(diagnostic: &Diagnostic) -> String {
 }
 
 /// Stops a search whose query still has a blocking warning it neither fixed nor accepted.
-fn deny(analysis: &Analysis, map_unavailable: bool) -> String {
+/// `inspect` says how to find out why the map is unavailable, if it is.
+fn deny(analysis: &Analysis, inspect: Option<&str>) -> String {
     let mut lines: Vec<String> = analysis
         .diagnostics
         .iter()
         .filter(|d| app::is_unanswered_blocking(d))
         .map(listed)
         .collect();
-    if map_unavailable {
-        lines.push(GUARD_MAP_UNAVAILABLE_DENY_NOTE.to_owned());
+    if let Some(inspect) = inspect {
+        lines.push(format!("Note: the configured inventory map could not be loaded, so only static checks ran and source/field grounding was skipped. To see why, run {inspect}."));
     }
     let reason = fit(
         "CQLmatic check blocked this search: the query has the blocking warnings below, which usually mean wrong or empty results. Fix each one and search again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right to it, naming that warning's code and at least 8 non-space characters explaining why.",
@@ -385,7 +396,7 @@ fn silent_cap(diagnostic: &Diagnostic) -> bool {
                 && diagnostic.message == validate::GROUPBY_DEFAULT_LIMIT)
 }
 
-fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
+fn note(analysis: &Analysis, inspect: Option<&str>) -> Option<String> {
     if analysis.outcome == Outcome::Error {
         return Some(GUARD_FAILURE_NOTICE.to_owned());
     }
@@ -407,7 +418,7 @@ fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
         .map(|d| d.code.as_str())
         .collect();
     if issues.is_empty() && accepted.is_empty() {
-        return map_unavailable.then(|| GUARD_MAP_UNAVAILABLE_NOTICE.to_owned());
+        return inspect.map(|inspect| format!("CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. To see why, run {inspect}."));
     }
     let heading = if analysis.outcome == Outcome::Invalid {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
@@ -425,8 +436,8 @@ fn note(analysis: &Analysis, map_unavailable: bool) -> Option<String> {
         })
         .into_iter()
         .collect();
-    if map_unavailable {
-        lines.push(GUARD_MAP_UNAVAILABLE_LINE.to_owned());
+    if let Some(inspect) = inspect {
+        lines.push(format!("- Configured inventory map could not be loaded; only static checks ran and source/field grounding was skipped. To see why, run {inspect}."));
     }
     lines.extend(issues);
     Some(fit(heading, lines, (200, 8_000)))
@@ -439,8 +450,12 @@ fn answer(context: String) -> String {
 
 /// JSON text with every character outside ASCII written as a `\u` escape.
 fn ascii_json(value: Value) -> String {
+    ascii_text(&value.to_string())
+}
+
+pub(crate) fn ascii_text(json: &str) -> String {
     let mut text = String::new();
-    for c in value.to_string().chars() {
+    for c in json.chars() {
         if c.is_ascii() {
             text.push(c);
         } else {
@@ -452,26 +467,67 @@ fn ascii_json(value: Value) -> String {
     text
 }
 
+/// The heading and the lines within the limits. The longest lines are shortened first. Only when
+/// there are too many for that are lines left out, from the end.
 fn fit(heading: &str, lines: Vec<String>, (most_lines, most_characters): (usize, usize)) -> String {
-    let total = lines.len();
-    let mut kept = lines;
-    loop {
-        let mut text = vec![heading.to_owned()];
-        text.extend(kept.iter().cloned());
-        if kept.len() < total {
-            text.push(format!(
-                "- and {} more. Run cqlmatic check on the query to see all.",
-                total - kept.len()
-            ));
-        }
-        let joined = text.join("\n");
-        if kept.is_empty()
-            || text.len() <= most_lines && joined.encode_utf16().count() <= most_characters
-        {
-            return joined;
-        }
-        kept.pop();
+    const SHORTEST: usize = 120;
+    const LAST_LINE: usize = 100;
+    let size = |text: &str| text.encode_utf16().count();
+    let all: Vec<&str> = std::iter::once(heading)
+        .chain(lines.iter().map(String::as_str))
+        .collect();
+    let joined = all.join("\n");
+    if all.len() <= most_lines && size(&joined) <= most_characters {
+        return joined;
     }
+    let accepted = lines
+        .first()
+        .is_some_and(|line| line.starts_with("- Accepted blocking warnings in this query: "));
+    let (fixed, lines) = lines.split_at(usize::from(accepted));
+    let fixed_size: usize = fixed.iter().map(|line| size(line) + 1).sum();
+    let room = most_characters.saturating_sub(size(heading) + fixed_size + LAST_LINE);
+    let kept = lines
+        .len()
+        .min(most_lines.saturating_sub(2 + fixed.len()))
+        .min(room / (SHORTEST + 1));
+    // The most characters a line may have so that all kept lines fit.
+    let mut sizes: Vec<_> = lines[..kept].iter().map(|line| size(line)).collect();
+    sizes.sort_unstable();
+    let (mut left, mut most) = (room.saturating_sub(kept), usize::MAX);
+    for (done, size) in sizes.iter().enumerate() {
+        let share = left / (kept - done);
+        if *size > share {
+            most = share;
+            break;
+        }
+        left -= size;
+    }
+    let mut text = vec![heading.to_owned()];
+    text.extend_from_slice(fixed);
+    text.extend(lines[..kept].iter().map(|line| shortened(line, most)));
+    text.push(if kept < lines.len() {
+        format!(
+            "- and {} more. Run cqlmatic check on the query to see all.",
+            lines.len() - kept
+        )
+    } else {
+        "- A line that ends in ... is shortened. Run cqlmatic check on the query to see all.".into()
+    });
+    text.join("\n")
+}
+
+/// The line, cut so that it has at most `most` UTF-16 units with the three dots that show the cut.
+fn shortened(line: &str, most: usize) -> String {
+    if line.encode_utf16().count() <= most {
+        return line.to_owned();
+    }
+    let mut left = most.saturating_sub(3);
+    let fits = |c: &char| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
+    };
+    line.chars().take_while(fits).collect::<String>() + "..."
 }
 
 #[cfg(test)]
@@ -570,8 +626,11 @@ mod guard_tests {
     #[test]
     fn note_returns_fixed_failure_notice_on_outcome_error() {
         let failed = Analysis::failed(None, Diagnostic::error("INTERNAL", "secret details"));
-        assert_eq!(note(&failed, false).as_deref(), Some(GUARD_FAILURE_NOTICE));
-        assert_eq!(note(&failed, true).as_deref(), Some(GUARD_FAILURE_NOTICE));
+        assert_eq!(note(&failed, None).as_deref(), Some(GUARD_FAILURE_NOTICE));
+        assert_eq!(
+            note(&failed, Some("`cqlmatic status`")).as_deref(),
+            Some(GUARD_FAILURE_NOTICE)
+        );
     }
 
     #[test]
@@ -598,50 +657,72 @@ mod guard_tests {
     }
 }
 
-fn capture(args: &CaptureArgs, hook: &Value, payload: &[u8]) -> Result<(), Diagnostic> {
+fn capture(
+    args: &CaptureArgs,
+    state: &Path,
+    hook: &Value,
+    payload: &[u8],
+) -> Result<(), Diagnostic> {
     match call(hook, Some(payload), &args.server, args.client) {
-        Some(call) if search_arguments(&call).is_some() => record(args.state.clone(), call),
+        Some(call) if search_arguments(&call).is_some() => record(state, call),
         _ => {
-            if search_on_other_server(hook, args.client) {
-                count_failure(args.state.clone(), "hook-server-not-matched");
+            if search_on_other_server(hook, args.client) && !has_own_hook(args, hook) {
+                count_failure(state, "hook-server-not-matched");
             }
             Ok(())
         }
     }
 }
 
+/// Whether the hook note names a server whose own hook sees this search too.
+fn has_own_hook(args: &CaptureArgs, hook: &Value) -> bool {
+    let note = inventory_cli::state_location(args.state.clone())
+        .ok()
+        .and_then(|state| Some(captures_directory(&state)?.join("hooks.json")))
+        .and_then(|note| storage::read_bytes(&note, MAX_HOOK_NOTE_BYTES).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let others = note["others"].as_array().into_iter().flatten();
+    others.chain([&note]).any(|noted| {
+        install::same_client(noted, args.client)
+            && noted["server"].as_str().is_some_and(|server| {
+                let call = call(hook, None, server, args.client);
+                call.as_ref().and_then(search_arguments).is_some()
+            })
+    })
+}
+
 /// Records a finished tool call when it is a search of the confirmed inventory's target.
-pub(crate) fn record(state: Option<PathBuf>, call: Call) -> Result<(), Diagnostic> {
+pub(crate) fn record(path: &Path, call: Call) -> Result<(), Diagnostic> {
     let Some(search) = search(call) else {
         return Ok(());
     };
-    let path = inventory_cli::state_path(state)?;
-    let Some(state) = inventory_cli::load_existing(&path)? else {
+    let Some(state) = inventory_cli::load_existing(path)? else {
         return Ok(());
     };
     let Some(environment) = state.target.as_ref().map(|target| &target.environment) else {
         return Ok(());
     };
-    let Some(directory) = captures_directory(&path) else {
+    let Some(directory) = captures_directory(path) else {
         return Ok(());
     };
     setup_cli::protect_directory(&directory)?;
-    let _in_flight = feedback::begin_capture(&path, &state, &search);
-    let accepted = feedback::evaluate_accepted_fields(&path, &state, environment, &search);
-    let outcome = match answer_probe(&path, &directory, &state, &search) {
+    let _in_flight = feedback::begin_capture(path, &state, &search);
+    let accepted = feedback::evaluate_accepted_fields(path, &state, environment, &search);
+    let outcome = match answer_probe(path, &directory, &state, &search) {
         Some(outcome) => outcome,
-        None => observe(&path, &directory, &state, environment, search),
+        None => observe(path, &directory, &state, environment, search),
     };
     if let Some(mut accepted) = accepted {
         accepted.capture_outcome = outcome.to_owned();
-        feedback::store_accepted_outcome(&path, accepted);
+        feedback::store_accepted_outcome(path, accepted);
     }
-    let counted = tally(&path, &directory, outcome);
+    let counted = tally(path, &directory, outcome);
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
     ) {
-        tidy(&path, &directory);
+        tidy(path, &directory);
     }
     counted
 }
@@ -690,6 +771,19 @@ fn answer_probe(
     }
 }
 
+/// Whether a value of a result is neither empty nor zero.
+fn has_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text.parse::<f64>() != Ok(0.0)
+        }
+        _ => true,
+    }
+}
+
 fn observe(
     path: &Path,
     directory: &Path,
@@ -703,11 +797,13 @@ fn observe(
     let Some(body) = search.body else {
         return "search-failed";
     };
-    match mcp::normalize(&body) {
+    let rows = match mcp::normalize(&body) {
         Ok(result) if result.rows.is_empty() => return "no-rows",
-        Ok(_) => {}
+        Ok(result) => result.rows,
         Err(_) => return "search-failed",
-    }
+    };
+    // A count that found nothing is a row too, but it shows no event of a new source.
+    let shows_events = rows.iter().flat_map(|row| row.values()).any(has_value);
     let Ok(hints) = app::inventory_hints(&search.query) else {
         return "query-not-read";
     };
@@ -722,7 +818,10 @@ fn observe(
     }) {
         return "not-creditable";
     }
-    let disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    let mut disjunctive = inventory::disjunctive_type_source_hints(&search.query);
+    if !shows_events {
+        disjunctive.clear();
+    }
     if hints.is_empty() {
         if !disjunctive.is_empty() {
             return match record_capture_hints(path, environment, disjunctive, Vec::new()) {
@@ -752,6 +851,9 @@ fn observe(
     let repo_covered = !exact_source && state.allows_observation_scope(&source);
     let type_covered = !exact_source && !repo_covered && state.is_type_represented(&source);
     if !exact_source && !repo_covered && !type_covered {
+        if !shows_events {
+            return "no-rows";
+        }
         let source_hints = vec![InventoryHint {
             source,
             fields: Vec::new(),
@@ -768,9 +870,17 @@ fn observe(
         }
         return "not-creditable";
     }
-    let retrieved_at = discovery::timestamp();
-    // A call without `end` searched up to the moment it ran.
-    let end = search.end.unwrap_or_else(|| retrieved_at.clone());
+    let retrieved_at = search.answered_at;
+    // A call without `end`, or with one that is still ahead, searched up to the moment it ran.
+    // An `end` that no search accepts is left for the check below to refuse.
+    let is_ahead = |end: &String| {
+        let time = |text: &str| environment::parse_time(text).ok();
+        environment::normalize_request_time(end).is_ok() && time(end) > time(&retrieved_at)
+    };
+    let end = search
+        .end
+        .filter(|end| !is_ahead(end))
+        .unwrap_or_else(|| retrieved_at.clone());
     // Judge the search before anything is written; most that fail here are aggregates.
     let Ok(observation) = QueryObservation::from_result(
         search.query.as_bytes(),
@@ -1050,6 +1160,16 @@ fn captures_directory(state: &Path) -> Option<PathBuf> {
     Some(state.with_file_name(name))
 }
 
+/// The note of the installed hooks that serve this inventory. Hooks leave it beside the state
+/// file they were installed for, whichever inventory is chosen in its place now.
+fn hook_note(selected: &Selected) -> Option<PathBuf> {
+    [Some(&selected.path), selected.replaces.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| Some(captures_directory(state)?.join("hooks.json")))
+        .find(|note| note.is_file())
+}
+
 fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {
     let path = directory.join("tally.json");
     let writer = patiently(|| storage::Writer::acquire(&path))?;
@@ -1089,6 +1209,8 @@ pub(crate) struct Call {
     /// The result as the client handed it over; absent when the call failed.
     pub(crate) response: Option<Box<RawValue>>,
     saved: Option<Saved>,
+    /// When the answer arrived here; recording it can wait for another search.
+    answered_at: String,
 }
 
 impl Call {
@@ -1109,6 +1231,7 @@ impl Call {
             arguments,
             response: result,
             saved: None,
+            answered_at: discovery::timestamp(),
         }
     }
 }
@@ -1166,6 +1289,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             .and_then(|text| serde_json::from_str::<Box<RawValue>>(&text).ok());
         Some(nested.unwrap_or(value))
     };
+    let answered_at = discovery::timestamp();
     // The tool's own name, when `name` places it on this server.
     let on_server = |name: &str, before: &str, after: &str| {
         name.strip_prefix(before)?
@@ -1193,6 +1317,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                         .join("tool-results"),
                     name: "",
                 }),
+            answered_at,
         },
         Client::Cline => {
             // The command-line client sends `tool_result`; the editor extension `postToolUse`.
@@ -1222,6 +1347,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     parsed_response(&output)
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::CopilotApp | Client::CopilotCli | Client::CopilotVscode => Call {
@@ -1237,6 +1363,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                 directory: std::env::temp_dir(),
                 name: "-copilot-tool-output-",
             }),
+            answered_at,
         },
         Client::Cursor => Call {
             tool: text("tool_name")
@@ -1245,6 +1372,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             arguments: parsed(&hook["tool_input"]),
             response: parsed_response(&["result_json"]),
             saved: None,
+            answered_at,
         },
         Client::GeminiCli => {
             let context = &hook["mcp_context"];
@@ -1261,6 +1389,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     None
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::Kiro => {
@@ -1276,6 +1405,7 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
                     response(&["tool_response", "result", "0"])
                 },
                 saved: None,
+                answered_at,
             }
         }
         Client::QwenCode => Call {
@@ -1284,11 +1414,24 @@ fn call(hook: &Value, payload: Option<&[u8]>, server: &str, client: Client) -> O
             response: if text("hook_event_name") == Some("PostToolUseFailure") {
                 None
             } else {
-                response(&["tool_response", "returnDisplay"])
+                response(&["tool_response", "returnDisplay"]).map(without_saved_note)
             },
             saved: None,
+            answered_at,
         },
     })
+}
+
+/// Qwen Code hands over a long result in full and adds where it also saved it. A line break
+/// inside a JSON result is escaped, so the note cannot be part of one.
+fn without_saved_note(display: Box<RawValue>) -> Box<RawValue> {
+    let result = serde_json::from_str::<String>(display.get())
+        .ok()
+        .and_then(|text| {
+            let (result, _) = text.rsplit_once("\nOutput too long and was saved to:\n")?;
+            serde_json::value::to_raw_value(result).ok()
+        });
+    result.unwrap_or(display)
 }
 
 fn search_arguments(call: &Call) -> Option<&Value> {
@@ -1311,6 +1454,7 @@ fn search(call: Call) -> Option<Search> {
         start: text("start")?,
         end: text("end"),
         body: body(&call),
+        answered_at: call.answered_at.clone(),
         // A gateway call that passes anything else is not the search a probe asked for.
         arguments: (call.tool == SEARCH_TOOL
             || call
@@ -1398,6 +1542,7 @@ mod tests {
             end: Some("2026-01-01T01:00:00Z".into()),
             body: Some(br#"{"result":[{"user":"ann"}]}"#.to_vec()),
             arguments: None,
+            answered_at: discovery::timestamp(),
         };
         assert_eq!(
             observe(&path, &directory, &state, &environment, search),

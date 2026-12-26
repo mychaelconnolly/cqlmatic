@@ -31,6 +31,9 @@ fn request(fields: &[&str]) -> DiscoverRequest {
     })).unwrap()
 }
 
+/// More events than one listing of the whole window reads, so the listing is a sample.
+const LARGE: u64 = 100_000;
+
 struct Scenario {
     sampled: Vec<String>,
     counts: BTreeMap<String, u64>,
@@ -46,8 +49,8 @@ impl Default for Scenario {
 impl Scenario {
     fn rows(&self, probe: &Probe) -> Vec<Value> {
         match probe.kind.as_str() {
-            "volume" => vec![json!({"events":1000})],
-            "volume-dataset" => vec![json!({"total":1000})],
+            "volume" => vec![json!({"events":LARGE})],
+            "volume-dataset" => vec![json!({"total":LARGE})],
             "record-kind-facet" => vec![],
             "fieldset" => self
                 .sampled
@@ -759,7 +762,7 @@ fn source_only_discovery_requires_a_completed_window_and_retains_the_capture() {
         assert_eq!(capture.retrieved_at, retrieved_at);
         assert_eq!(capture.receipt.completion, "complete");
         assert_eq!(capture.receipt.cleanup, "confirmed");
-        assert_eq!(capture.receipt.events, [json!({"events":1000})]);
+        assert_eq!(capture.receipt.events, [json!({"events":LARGE})]);
         if let Some(pack) = pack {
             assert_eq!(report.status, "complete");
             assert_eq!(pack.data.sources[0]["evidence"]["observed"], true);
@@ -881,7 +884,7 @@ fn a_narrower_tag_batch_zero_keeps_the_selected_full_window_population() {
 }
 
 #[test]
-fn heterogeneous_empty_value_facets_succeed_but_nonempty_unknown_fields_are_rejected() {
+fn empty_value_facets_succeed_and_values_of_unknown_fields_are_left_out() {
     let mut r = request(&["first"]);
     r.contracts.clear();
     r.value_fields = vec!["absent".into()];
@@ -900,13 +903,12 @@ fn heterogeneous_empty_value_facets_succeed_but_nonempty_unknown_fields_are_reje
         retrievals: BTreeMap::new(),
     };
     let (pack, report) = discovery::execute(&r, &mut backend);
-    assert!(pack.is_none());
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("value field"))
-    );
+    let pack = pack.unwrap();
+    assert!(pack.data.values.is_empty());
+    assert!(pack.data.fields.iter().all(|f| f["path"] != "absent"));
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "DISCOVERY_VALUES_NOT_APPLIED" && diagnostic.message.contains("absent")
+    }));
 }
 
 #[test]

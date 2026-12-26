@@ -1,10 +1,11 @@
 //! Installs the bundled agent skill where a supported client discovers user-level skills.
 use clap::{Args, Subcommand, ValueEnum};
-use cqlmatic::contracts::Diagnostic;
+use cqlmatic::{contracts::Diagnostic, storage};
 use std::{
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::AtomicU64,
 };
 
 /// Skill folder name; clients require it to equal the `name` in `SKILL.md`.
@@ -52,7 +53,7 @@ pub struct InstallArgs {
     #[arg(
         long,
         value_name = "DIR",
-        help = "Skill directory of another client; the skill is written to DIR/cqlmatic-companion"
+        help = "Another client's skills directory or the cqlmatic-companion folder itself"
     )]
     dir: Option<PathBuf>,
 }
@@ -76,6 +77,7 @@ struct Written {
 
 pub fn run(command: SkillCommand) -> Result<i32, Diagnostic> {
     let SkillCommand::Install(args) = command;
+    let explicit = args.dir.is_some();
     let root = match (args.client, args.dir) {
         (Some(client), _) => client_root(client, |name| env::var_os(name).map(PathBuf::from))?,
         (None, Some(dir)) => dir,
@@ -83,7 +85,13 @@ pub fn run(command: SkillCommand) -> Result<i32, Diagnostic> {
     };
     let root = std::path::absolute(root)
         .map_err(|_| err("SKILL_TARGET", "Cannot resolve the skill directory."))?;
-    let written = install(&root)?;
+    let root = if explicit && root.file_name().is_some_and(|name| name == NAME) {
+        root.parent()
+            .expect("An absolute path with a name has a parent")
+    } else {
+        &root
+    };
+    let written = install(root)?;
     println!(
         "Installed agent skill {NAME} at {}\n{} created, {} updated, {} unchanged.\nRead SKILL.md in that folder now. Reload skills or start a new session for automatic use.\nNo search permission granted.",
         root.join(NAME).display(),
@@ -99,6 +107,7 @@ fn client_root(
     client: Client,
     var: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<PathBuf, Diagnostic> {
+    let var = |name| var(name).filter(|path| !path.as_os_str().is_empty());
     let home = || {
         var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or_else(|| {
             err(
@@ -139,10 +148,10 @@ fn install(root: &Path) -> Result<Written, Diagnostic> {
                     ),
                 ));
             }
-            Err(_) => fs::create_dir_all(directory).map_err(|_| {
+            Err(_) => fs::create_dir_all(directory).map_err(|error| {
                 err(
                     "SKILL_WRITE",
-                    format!("Cannot create {}.", directory.display()),
+                    format!("Cannot create {}. {error}", directory.display()),
                 )
             })?,
         }
@@ -154,11 +163,16 @@ fn install(root: &Path) -> Result<Written, Diagnostic> {
         &mut written,
     )?;
     for (name, text) in REFERENCES {
-        write(
+        if let Err(mut error) = write(
             &references.join(name),
             &installed(REFERENCES_SOURCE, text),
             &mut written,
-        )?;
+        ) {
+            if written.created + written.updated > 0 {
+                error.message.push_str(" Some files already changed. Restore access and run the same install command again.");
+            }
+            return Err(error);
+        }
     }
     Ok(written)
 }
@@ -181,29 +195,35 @@ fn write(path: &Path, text: &str, written: &mut Written) -> Result<(), Diagnosti
         written.unchanged += 1;
         return Ok(());
     }
-    let failed = || err("SKILL_WRITE", format!("Cannot write {}.", path.display()));
+    let failed = |error| {
+        err(
+            "SKILL_WRITE",
+            format!("Cannot write {}. {error}", path.display()),
+        )
+    };
     // A complete file replaces the old one in a single step.
-    let temporary = path.with_extension(format!("md.tmp-{}", std::process::id()));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "The skill installer replaces its managed skill file with the fully written and synced candidate."
-    )]
-    let result = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = storage::create_numbered(&NEXT, |n| {
+        let temporary = path.with_extension(format!("md.tmp-{}-{n}", std::process::id()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map(|file| (temporary, file))
+    })
+    .map_err(failed)?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| storage::replace_file(&temporary, path));
+    if let Err(error) = result {
         #[expect(
             clippy::disallowed_methods,
             reason = "The skill installer cleans up its process-specific candidate path after a failed write."
         )]
         let _ = fs::remove_file(&temporary);
-        return Err(failed());
+        return Err(failed(error));
     }
     if exists {
         written.updated += 1;
