@@ -1,4 +1,5 @@
 //! Versioned data contracts. Network and filesystem capabilities never enter a plan.
+use crate::inventory::LastEventStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -643,7 +644,7 @@ pub struct Grounding {
     /// Mapped fields whose case-sensitive text comparisons had no sampled string values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values_not_compared: Vec<String>,
-    /// Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.
+    /// Mapped sources that the query selects by `#repo` or `#type`, oldest date first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mapped_sources: Vec<MappedSource>,
 }
@@ -652,8 +653,12 @@ pub struct Grounding {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MappedSource {
     pub selector: String,
-    /// When the map last observed the source, or null without a dated observation.
-    pub last_observed: Option<String>,
+    /// The newest event of the source, when a census of the map or its inventory gave the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<LastEventStatus>,
+    /// Until when the map searched the source, or null without a dated observation. The source may
+    /// have sent its last event long before.
+    pub searched_until: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

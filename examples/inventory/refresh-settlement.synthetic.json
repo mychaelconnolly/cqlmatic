@@ -9,7 +9,7 @@
   "session_id": "synthetic-session",
   "arguments": {
     "repository": "synthetic-view",
-    "query_string": "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)",
+    "query_string": "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)",
     "start": "2026-01-01T00:00:00Z",
     "end": "2026-01-02T00:00:00Z"
   },

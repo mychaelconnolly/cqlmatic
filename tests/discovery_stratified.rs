@@ -219,14 +219,14 @@ fn bounded_mode_is_opt_in_and_checks_the_population_cap() {
             .get("max_population_fields_per_source")
             .is_none()
     );
-    let (probes, _) = Scenario::default().graph(&old);
-    assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
-    assert!(
-        probes
-            .iter()
-            .filter(|p| p.kind == "population")
-            .all(|p| p.start == "2026-01-01T00:45:00Z")
-    );
+    // Without the cap a run lists the same rare kinds.
+    let rare = |r: &DiscoverRequest| {
+        let (probes, _) = Scenario::default().graph(r);
+        let rare = probes.into_iter().filter(|p| p.kind == "kind-fieldset");
+        rare.map(|p| p.query).collect::<Vec<_>>()
+    };
+    assert_eq!(rare(&old), rare(&r));
+    assert_eq!(rare(&old).len(), 1);
 }
 
 #[test]
@@ -674,11 +674,9 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
         } else {
             (name.clone(), quoted.clone())
         };
-        let facet = |limit| {
-            format!(
-                "groupBy([{quoted_field}], function=count(as=events), limit=max) | sort(events, order=desc, limit={limit})"
-            )
-        };
+        let facet = format!(
+            "groupBy([{quoted_field}], function=count(as=events), limit=max) | sort(events, order=desc, limit=50)"
+        );
         let mut r = request();
         r.sources[0].repo = Some(name.clone());
         r.kind_fields = vec![field.clone()];
@@ -711,12 +709,12 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
                         r##"count(field="#type", as=c7), count(field="#event.kind", as=c8)])"##,
                     ).into(),
                 ),
-                ("record-kind-facet", facet(50)),
+                ("record-kind-facet", facet.clone()),
                 ("kind-fieldset", format!("{quoted_field} = {quoted} | {listing}")),
                 ("population", format!("stats([count(as=total), count(field={quoted_field}, as=c0)])")),
                 ("population", r#"stats([count(as=total), count(field="rare.new", as=c0), count(field="recent", as=c1)])"#.into()),
-                ("value-sample", format!(r#"head(10) | select([{quoted_field}, "rare.new", "recent"])"#)),
-                ("value-facet", facet(25)),
+                ("value-sample", format!("head(10) | select([{quoted_field}])")),
+                ("value-sample", r#"(rare.new = "*" OR recent = "*") | head(10) | select(["rare.new", "recent"])"#.into()),
             ];
             assert_eq!(probes.len(), expected.len(), "{name:?}: {probes:?}");
             for (probe, (kind, suffix)) in probes.iter().zip(expected) {
@@ -1013,30 +1011,31 @@ fn malformed_facets_budgets_and_timeouts_leave_the_active_pack_untouched() {
 fn expected_searches_follow_the_request_shape() {
     let capped = request();
     // Two base searches and one tag batch at least; at most five facets, ten rare-kind
-    // listings, 128 fields split between the sample and the full window, and a value sample.
+    // listings, and 128 fields split between the sample and the full window, each with a value
+    // sample.
     let expected = discovery::expected_searches(&capped).unwrap();
     assert_eq!(
         (expected.low, expected.minimum_all_live, expected.high),
-        (3, 3, 27)
+        (3, 3, 28)
     );
     let plan = discovery::initial_plan(&capped).unwrap();
     assert_eq!(
         plan["searches"],
-        json!({"expected_low":3,"minimum_all_live":3,"expected_high":27,"limit":capped.max_queries,"below_expected_high":false})
+        json!({"expected_low":3,"minimum_all_live":3,"expected_high":28,"limit":capped.max_queries,"below_expected_high":false})
     );
     let mut two = capped.clone();
     two.sources
         .push(serde_json::from_value(json!({"repo":"second"})).unwrap());
     let two = discovery::expected_searches(&two).unwrap();
-    assert_eq!((two.low, two.minimum_all_live, two.high), (4, 6, 54));
+    assert_eq!((two.low, two.minimum_all_live, two.high), (4, 6, 56));
     let mut valued = capped.clone();
     valued.value_fields = vec!["user".into()];
     assert_eq!(discovery::expected_searches(&valued).unwrap().low, 4);
-    // An uncapped field run measures at most 4000 listed fields and samples their values.
+    // An uncapped field run measures at most 4000 listed fields.
     let mut uncapped = capped.clone();
     uncapped.max_population_fields_per_source = None;
     let full = discovery::expected_searches(&uncapped).unwrap();
-    assert_eq!((full.low, full.high), (3, 210));
+    assert_eq!((full.low, full.high), (3, 221));
     // A census names its own sources.
     let mut census = uncapped.clone();
     census.census = true;
@@ -1074,12 +1073,12 @@ fn expected_searches_follow_the_request_shape() {
 fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() {
     let r = request();
     let scenario = Scenario {
-        volume: 10_000,
+        volume: 68_000,
         sampled: vec!["recent".into()],
         facets: BTreeMap::new(),
         datasets: vec![
-            json!({"#event.dataset":"ds.a","events":5_000}),
-            json!({"#event.dataset":"ds.b","events":2_000}),
+            json!({"#event.dataset":"ds.a","events":45_000}),
+            json!({"#event.dataset":"ds.b","events":20_000}),
             json!({"#event.dataset":"ds.c","events":500}),
         ],
         rare_fields: vec!["rare.value.field".into()],
@@ -1102,7 +1101,7 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
         "#repo = \"synthetic\" | #event.dataset = \"ds.c\" | fieldset() | head(20000)"
     );
     let missing_field = field(&pack, "missing.only.field");
-    assert_eq!(missing_field["coverage"]["rate"], 10.0 / 10_000.0);
+    assert_eq!(missing_field["coverage"]["rate"], 10.0 / 68_000.0);
     assert_eq!(
         missing_field["observation_window"],
         format!("{}/{}", r.start, r.end)
@@ -1147,7 +1146,7 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
 
     // Exact coverage (missing == 0) emits no absence probe.
     let covered = Scenario {
-        volume: 7_500,
+        volume: 65_500,
         ..scenario
     };
     let (probes, _) = covered.graph(&r);
@@ -1161,14 +1160,14 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
     // Boundary: missing == 50,000 is listed; missing == 50,001 is skipped.
     for (missing, expect_missing) in [(50_000_u64, true), (50_001, false)] {
         let bound = Scenario {
-            volume: 7_500 + missing,
+            volume: 65_500 + missing,
             ..Scenario {
                 volume: 0,
                 sampled: vec!["recent".into()],
                 facets: BTreeMap::new(),
                 datasets: vec![
-                    json!({"#event.dataset":"ds.a","events":5_000}),
-                    json!({"#event.dataset":"ds.b","events":2_000}),
+                    json!({"#event.dataset":"ds.a","events":45_000}),
+                    json!({"#event.dataset":"ds.b","events":20_000}),
                     json!({"#event.dataset":"ds.c","events":500}),
                 ],
                 rare_fields: vec!["rare.value.field".into()],
@@ -1185,7 +1184,7 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
     // Eleven eligible values plus missing events still stop at ten probes: the absence probe
     // takes the first slot and the nine rarest values fill the rest.
     let crowded = Scenario {
-        volume: 500,
+        volume: 50_100,
         sampled: vec!["#type".into(), "recent".into()],
         facets: BTreeMap::from([(
             "#type".into(),
@@ -1228,7 +1227,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     let r = request();
     // Single positive value + missing events <= 50,000 lists both strata.
     let both_rare = Scenario {
-        volume: 1_000,
+        volume: 50_200,
         sampled: vec!["recent".into()],
         facets: BTreeMap::new(),
         datasets: vec![json!({"#event.dataset":"only.ds","events":200})],
@@ -1249,11 +1248,11 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     );
     assert_eq!(
         field(&pack, "missing.field")["coverage"]["rate"],
-        10.0 / 1_000.0
+        10.0 / 50_200.0
     );
     assert_eq!(
         field(&pack, "only.field")["coverage"]["rate"],
-        10.0 / 1_000.0
+        10.0 / 50_200.0
     );
 
     // Single rare value + large missing stratum (> 50,000) lists only the rare value.
@@ -1292,10 +1291,10 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
 
     // Single value covering every event (missing == 0) emits zero kind-fieldset probes.
     let full_single = Scenario {
-        volume: 200,
+        volume: 50_001,
         sampled: vec!["recent".into()],
         facets: BTreeMap::new(),
-        datasets: vec![json!({"#event.dataset":"only.ds","events":200})],
+        datasets: vec![json!({"#event.dataset":"only.ds","events":50_001})],
         rare_fields: vec![],
         missing_fields: None,
     };
@@ -1304,12 +1303,12 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
 
     // Multi-valued candidate always beats an earlier single-value-plus-missing candidate.
     let prefer_multi = Scenario {
-        volume: 1_000,
+        volume: 50_200,
         sampled: vec!["#type".into(), "recent".into()],
         facets: BTreeMap::from([("#type".into(), vec![json!({"#type":"only","events":200})])]),
         datasets: vec![
             json!({"#event.dataset":"ds.a","events":400}),
-            json!({"#event.dataset":"ds.b","events":600}),
+            json!({"#event.dataset":"ds.b","events":49_800}),
         ],
         rare_fields: vec!["rare.ds".into()],
         missing_fields: None,
@@ -1329,7 +1328,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     let mut spaced_request = r;
     spaced_request.kind_fields = vec!["custom kind".into()];
     let spaced = Scenario {
-        volume: 1_000,
+        volume: 50_200,
         sampled: vec!["custom kind".into(), "recent".into()],
         facets: BTreeMap::from([(
             "custom kind".into(),
@@ -1371,7 +1370,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     ]))
     .unwrap();
     let zero_datasets = Scenario {
-        volume: 100,
+        volume: 50_001,
         sampled: vec!["user".into()],
         facets: BTreeMap::new(),
         datasets: vec![
@@ -1383,12 +1382,12 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     };
     let (_, probes) = execute(&explicit, &zero_datasets);
     assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
-    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 11);
-    assert_eq!(probes.len(), 6);
+    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 12);
+    assert_eq!(probes.len(), 7);
 
     // One positive value plus a zero-count row does not beat a later multi-valued candidate.
     let one_positive_plus_zero = Scenario {
-        volume: 1_000,
+        volume: 50_200,
         sampled: vec!["#type".into(), "recent".into()],
         facets: BTreeMap::from([(
             "#type".into(),
@@ -1399,7 +1398,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
         )]),
         datasets: vec![
             json!({"#event.dataset":"ds.a","events":400}),
-            json!({"#event.dataset":"ds.b","events":600}),
+            json!({"#event.dataset":"ds.b","events":49_800}),
         ],
         rare_fields: vec!["rare.ds".into()],
         missing_fields: None,

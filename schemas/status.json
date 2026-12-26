@@ -623,6 +623,11 @@
           "const": "partial"
         },
         {
+          "description": "The retained field listing covers a shorter window than the source was measured over.\nFields that occur only outside it are not in it.",
+          "type": "string",
+          "const": "sampled"
+        },
+        {
           "description": "A complete field listing was retained for the source's discovery window.",
           "type": "string",
           "const": "complete"
@@ -821,6 +826,13 @@
             "null"
           ]
         },
+        "sampled_listing_sources": {
+          "description": "Sources whose field listing covers a shorter window than their measurement.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
         "sources_with_unmeasured_fields": {
           "type": "integer",
           "format": "uint",
@@ -972,6 +984,7 @@
             },
             "overlap_note": "observed and measured_zero are disjoint subsets of measured; declared can overlap measured, observed, and listed_only; field listing completeness is tracked separately from population measurement coverage.",
             "partial_listing_sources": 0,
+            "sampled_listing_sources": 0,
             "sources_with_unmeasured_fields": 0,
             "unknown_listing_sources": 0
           }
@@ -1284,6 +1297,28 @@
         "end",
         "view",
         "note"
+      ]
+    },
+    "LastEventStatus": {
+      "description": "The newest event of a source, as status and `env inspect` show it.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "before_window_end": {
+          "description": "How long before the end of the window the event was, in whole units.",
+          "type": "string"
+        },
+        "window_end": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "window_end",
+        "before_window_end"
       ]
     },
     "NativeMeasurementStatus": {
@@ -2195,6 +2230,13 @@
         "listing": {
           "$ref": "#/$defs/FieldListingStatus"
         },
+        "listing_window": {
+          "description": "The window of a `sampled` listing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "residual_action": {
           "description": "Precise residual action for unmeasured fields or a partial listing on this source, if any.",
           "type": [
@@ -2308,6 +2350,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/KnownQuietStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastEventStatus"
             },
             {
               "type": "null"

@@ -97,7 +97,8 @@ struct WideSource {
 impl Default for WideSource {
     fn default() -> Self {
         Self {
-            volume: 1000,
+            // Too many events for one listing of the whole window.
+            volume: 100_000,
             datasets: vec![],
             sample_fields: wide_names("f", 4000),
             full_fields: None,
@@ -633,7 +634,6 @@ fn sparse_empty_recent_listing_falls_back_to_bounded_full_window_listing() {
         "value_fields": ["z_sparse_out"]
     }));
     let mut source = WideSource {
-        volume: 500,
         sample_fields: vec![],
         full_fields: Some(wide_names("sp", CUT_OFF)),
         ..WideSource::default()
@@ -1051,6 +1051,7 @@ fn oversized_rows_bytes_invalid_shapes_and_incomplete_transports_are_rejected() 
 
     // 4. Incomplete native transport (metaData.partial=true or failed cleanup) rejected.
     let world = World::single(WideSource {
+        volume: 100,
         sample_fields: wide_names("f", 40),
         ..WideSource::default()
     });

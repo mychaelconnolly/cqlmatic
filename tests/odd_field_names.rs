@@ -53,7 +53,7 @@ fn request(sources: &[&str], extra: Value) -> DiscoverRequest {
     serde_json::from_value(value).unwrap()
 }
 
-/// Each source lists its own names. `kinds` gives one source a rare dataset with more names.
+/// Each source lists its own names. `rare` gives a busy source a rare dataset with more names.
 #[derive(Default)]
 struct World {
     listed: BTreeMap<String, Vec<String>>,
@@ -75,8 +75,8 @@ impl World {
         match p.kind.as_str() {
             "volume-dataset" if self.rare.is_empty() => vec![json!({"total":100})],
             "volume-dataset" => vec![
-                json!({"#event.dataset":"common","events":99,"total":100}),
-                json!({"#event.dataset":"rare","events":1,"total":100}),
+                json!({"#event.dataset":"common","events":59_999,"total":60_000}),
+                json!({"#event.dataset":"rare","events":1,"total":60_000}),
             ],
             "fieldset" => names(&self.listed[p.source.repo.as_deref().unwrap()]),
             "kind-fieldset" => names(&self.rare),

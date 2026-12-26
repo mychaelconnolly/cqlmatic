@@ -48,8 +48,12 @@ pub use batch_perf::{
 
 pub const COMPLETION_MESSAGE: &str = "Complete full discovery + parser inventory to validate whether your environment has any remaining quiet or inaccessible sources.";
 pub const DISCOVERY_WARNING: &str = "Initial environment discovery is extensive. It examines your selected sources through multiple searches and may take substantial time. Agent-assisted discovery can also consume significant model tokens. Review the scope and limits before starting. Completed discovery is saved and reused for future query writing.";
-pub const SCOUT_QUERY: &str =
+/// The census: the events of each source and the time of the newest one.
+pub const SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
+/// The census of 0.1.20 and earlier, without the time. Saved scouts and refreshes keep it.
+pub const COUNT_SCOUT_QUERY: &str =
     "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)";
+const SCOUT_QUERIES: [&str; 2] = [SCOUT_QUERY, COUNT_SCOUT_QUERY];
 /// An inventory keeps copies of whole maps, so its limit is theirs.
 pub const MAX_STATE_BYTES: u64 = environment::MAX_PACK_BYTES;
 pub const STATE_VERSION: u32 = 4;
@@ -1230,6 +1234,118 @@ pub enum ParserBinding {
     },
 }
 
+/// The newest event that a census found for a source, and the end of the window of that census.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LastEvent {
+    pub at: String,
+    pub window_end: String,
+}
+
+/// The newest event of a source, as status and `env inspect` show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LastEventStatus {
+    pub at: String,
+    pub window_end: String,
+    /// How long before the end of the window the event was, in whole units.
+    pub before_window_end: String,
+}
+
+impl LastEvent {
+    pub fn status(&self) -> Option<LastEventStatus> {
+        let time = |text: &str| environment::parse_time(text).ok();
+        let gap = time(&self.window_end)? - time(&self.at)?;
+        let (count, unit) = match gap.whole_minutes() {
+            minutes @ ..120 => (minutes.max(0), "minute"),
+            minutes @ 120..4320 => (minutes / 60, "hour"),
+            minutes => (minutes / 1440, "day"),
+        };
+        let before_window_end = match count {
+            0 => "less than 1 minute".into(),
+            1 => format!("1 {unit}"),
+            _ => format!("{count} {unit}s"),
+        };
+        Some(LastEventStatus {
+            at: self.at.clone(),
+            window_end: self.window_end.clone(),
+            before_window_end,
+        })
+    }
+
+    /// Replace `saved` when this census is not older than the one that it came from.
+    fn save_to(self, saved: &mut Option<Self>) {
+        let end = |event: &Self| environment::parse_time(&event.window_end).ok();
+        if saved.as_ref().is_none_or(|saved| end(saved) <= end(&self)) {
+            *saved = Some(self);
+        }
+    }
+}
+
+/// The newest known event of a source: from the census of the run that made the map or from a census
+/// of the inventory, whichever window ended last.
+fn newest_event(
+    mapped: Option<&environment::LegacySource>,
+    scouted: Option<&LastEvent>,
+) -> Option<LastEventStatus> {
+    let measured = mapped
+        .and_then(|source| source.evidence.as_ref())
+        .and_then(|evidence| {
+            let (_, end) = evidence.observation_window.as_deref()?.split_once('/')?;
+            Some(LastEvent {
+                at: evidence.last_event.clone()?,
+                window_end: end.into(),
+            })
+        });
+    let events = [scouted, measured.as_ref()].into_iter().flatten();
+    events
+        .max_by_key(|last| environment::parse_time(&last.window_end).ok())?
+        .status()
+}
+
+/// What `newest_event` gives for each source in a map, by the source's ID there.
+pub fn last_events(
+    pack: &Pack,
+    state: Option<&InventoryState>,
+) -> BTreeMap<String, LastEventStatus> {
+    let sources = state.into_iter().flat_map(|state| &state.sources);
+    let scouted: BTreeMap<_, _> = sources
+        .filter_map(|source| Some((source.id.clone(), source.last_event.as_ref()?)))
+        .collect();
+    let sources = pack.data.sources.iter();
+    let events = sources.filter_map(|record| {
+        let scouted = source_id(&record["selectors"]).and_then(|id| scouted.get(&id).copied());
+        let source = environment::source(record).ok()?;
+        let newest = newest_event(Some(&source), scouted)?;
+        Some((source.id, newest))
+    });
+    events.collect()
+}
+
+/// The inventory source a pack source's selectors stand for: exact repository and type, with no
+/// narrower event family or differing source type.
+pub fn source_id(selectors: &Value) -> Option<String> {
+    let repo = selectors["repo"].as_str();
+    let type_ = selectors["type"].as_str();
+    ((repo.is_some() || type_.is_some())
+        && selectors["event_family"].is_null()
+        && selectors["sourcetype"]
+            .as_str()
+            .is_none_or(|value| Some(value) == type_)
+        && repo.into_iter().chain(type_).all(|value| {
+            !value.trim().is_empty() && crate::language::plan::checked_text(value).is_ok()
+        }))
+    .then(|| {
+        discovery::source_id(&Scope {
+            repo: repo.map(str::to_owned),
+            type_: type_.map(str::to_owned),
+            event: None,
+        })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1237,6 +1353,8 @@ pub struct InventorySource {
     pub id: String,
     pub selectors: Scope,
     pub scouted_events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<LastEvent>,
     pub expected: bool,
     pub review: Option<SourceReview>,
     pub binding: Option<ParserBinding>,
@@ -1520,6 +1638,8 @@ pub struct SourceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_restrictions: Option<SourceRestrictions>,
     pub scouted_events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<LastEventStatus>,
     pub review: Option<SourceReview>,
     pub binding: Option<ParserBinding>,
     pub status: Progress,
@@ -2494,6 +2614,12 @@ pub fn summary(status: &InventoryStatus) -> Value {
             "fields":source.field_coverage.counts,
             "field_listing":source.field_coverage.listing,
             "next_actions":source.next_actions});
+            if let Some(window) = &source.field_coverage.listing_window {
+                row["field_listing_window"] = json!(window);
+            }
+            if let Some(last) = &source.last_event {
+                row["last_event"] = json!(last);
+            }
             if let Some(residual) = &source.field_coverage.residual_action {
                 row["residual_action"] = json!(residual);
             }
@@ -3671,7 +3797,7 @@ impl InventoryState {
                 .as_ref()
                 .is_none_or(|t| t.environment != attempt.environment)
                 || attempt.arguments.repository != attempt.environment.view
-                || attempt.arguments.query_string != SCOUT_QUERY
+                || !SCOUT_QUERIES.contains(&attempt.arguments.query_string.as_str())
                 || attempt.id != refresh_id(attempt, index)?
                 || !attempt_ids.insert(&attempt.id)
             {
@@ -5071,7 +5197,7 @@ impl InventoryState {
         let census_end = environment::parse_time(&attempt.arguments.end)?;
         let mut census = None;
         let mut changed = 0;
-        for (source, source_types, events) in rows {
+        for (source, source_types, events, last_events) in rows {
             let id = discovery::source_id(&source);
             let new_source = !candidate.sources.iter().any(|s| s.id == id);
             if new_source {
@@ -5079,10 +5205,21 @@ impl InventoryState {
                     id: id.clone(),
                     selectors: source.clone(),
                     scouted_events: Some(events),
+                    last_event: None,
                     expected: false,
                     review: None,
                     binding: None,
                 });
+            }
+            let window = &candidate.refresh_attempts[index].arguments;
+            let times = last_events.iter();
+            let times =
+                times.filter_map(|at| discovery::last_event(at, &window.start, &window.end));
+            if let Some(at) = times.max()
+                && let Some(known) = candidate.sources.iter_mut().find(|s| s.id == id)
+            {
+                let window_end = window.end.clone();
+                LastEvent { at, window_end }.save_to(&mut known.last_event);
             }
             let novel = if let Some(existing) = candidate
                 .source_metadata
@@ -5497,6 +5634,10 @@ impl InventoryState {
             scope_ok(&source.selectors)?;
             if source.id != discovery::source_id(&source.selectors) || !ids.insert(&source.id) {
                 return Err(fail("Inconsistent or duplicate source identity."));
+            }
+            if let Some(last) = &source.last_event {
+                environment::parse_time(&last.at)?;
+                environment::parse_time(&last.window_end)?;
             }
             if let Some(review) = &source.review {
                 validate_source_review(review)?;
@@ -5944,7 +6085,7 @@ impl InventoryState {
             return Err(fail("Scout retrieval time cannot precede its window end."));
         }
         let result = mcp::normalize(raw)?;
-        let mut observations = BTreeMap::<String, (Scope, u64)>::new();
+        let mut observations = BTreeMap::<String, (Scope, u64, Option<String>)>::new();
         for row in &result.rows {
             let selectors = Scope {
                 repo: row
@@ -5966,11 +6107,15 @@ impl InventoryState {
                 .ok_or_else(|| fail("Census rows require nonnegative events counts."))?;
             let entry = observations
                 .entry(discovery::source_id(&selectors))
-                .or_insert((selectors, 0));
+                .or_insert((selectors, 0, None));
             entry.1 = entry
                 .1
                 .checked_add(events)
                 .ok_or_else(|| fail("Census count overflow."))?;
+            let census = &plan.arguments;
+            let at = row.get("last_event");
+            let at = at.and_then(|at| discovery::last_event(at, &census.start, &census.end));
+            entry.2 = entry.2.take().max(at);
         }
         let evidence = ScoutEvidence {
             plan: plan.clone(),
@@ -5998,17 +6143,25 @@ impl InventoryState {
                 source.scouted_events = None;
             }
         }
-        for (id, (selectors, events)) in observations {
+        for (id, (selectors, events, last_event)) in observations {
             let events = newest.then_some(events);
+            let last_event = last_event.map(|at| LastEvent {
+                at,
+                window_end: plan.arguments.end.clone(),
+            });
             if let Some(source) = candidate.sources.iter_mut().find(|s| s.id == id) {
                 if newest {
                     source.scouted_events = events;
+                }
+                if let Some(last_event) = last_event {
+                    last_event.save_to(&mut source.last_event);
                 }
             } else {
                 candidate.sources.push(InventorySource {
                     id,
                     selectors: selectors.clone(),
                     scouted_events: events,
+                    last_event,
                     expected: self
                         .target
                         .as_ref()
@@ -6099,6 +6252,7 @@ impl InventoryState {
                 id,
                 selectors,
                 scouted_events: None,
+                last_event: None,
                 expected: true,
                 review: None,
                 binding: None,
@@ -6185,6 +6339,7 @@ impl InventoryState {
                     id,
                     selectors: selectors.clone(),
                     scouted_events: None,
+                    last_event: None,
                     expected: false,
                     review: None,
                     binding: None,
@@ -7055,7 +7210,7 @@ fn census_source_types(
         else {
             continue;
         };
-        for (source, types, _) in rows {
+        for (source, types, ..) in rows {
             labels
                 .entry(discovery::source_id(&source))
                 .or_default()
@@ -7065,7 +7220,8 @@ fn census_source_types(
     labels
 }
 
-type RefreshRows = Vec<(Scope, Vec<String>, u64)>;
+/// Each source with its `@sourcetype` labels, its events and the `last_event` of each of its rows.
+type RefreshRows = Vec<(Scope, Vec<String>, u64, Vec<Value>)>;
 fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
     let result = mcp::normalize_framed(raw, extended)?;
     if result.rows.len() >= 10_000 {
@@ -7073,7 +7229,7 @@ fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
             "Cap-sized refresh results cannot establish a complete metadata capture.",
         ));
     }
-    let mut sources = BTreeMap::<String, (Scope, BTreeSet<String>, u64)>::new();
+    let mut sources = BTreeMap::<String, (Scope, BTreeSet<String>, u64, Vec<Value>)>::new();
     for row in result.rows {
         let source = Scope {
             repo: census_tag(&row, "#repo")?,
@@ -7084,10 +7240,12 @@ fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
         let source_type = census_tag(&row, "@sourcetype")?;
         let events = census_events(&row)
             .ok_or_else(|| fail("Census rows require nonnegative events counts."))?;
-        let entry =
-            sources
-                .entry(discovery::source_id(&source))
-                .or_insert((source, BTreeSet::new(), 0));
+        let entry = sources.entry(discovery::source_id(&source)).or_insert((
+            source,
+            BTreeSet::new(),
+            0,
+            Vec::new(),
+        ));
         if let Some(value) = source_type {
             text(&value)?;
             entry.1.insert(value);
@@ -7096,10 +7254,11 @@ fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
             .2
             .checked_add(events)
             .ok_or_else(|| fail("Census count overflow."))?;
+        entry.3.extend(row.get("last_event").cloned());
     }
     Ok(sources
         .into_values()
-        .map(|(source, types, count)| (source, types.into_iter().collect(), count))
+        .map(|(source, types, count, times)| (source, types.into_iter().collect(), count, times))
         .collect())
 }
 
@@ -7112,7 +7271,7 @@ fn validate_scout_plan(plan: &ScoutPlan) -> Result<(), Diagnostic> {
         return Err(fail("Scout host budgets must be 1..600 seconds."));
     }
     if !["search-all", plan.environment.view.as_str()].contains(&plan.arguments.repository.as_str())
-        || plan.arguments.query_string != SCOUT_QUERY
+        || !SCOUT_QUERIES.contains(&plan.arguments.query_string.as_str())
         || plan.query_sha256 != sha256_hex(plan.arguments.query_string.as_bytes())
     {
         return Err(fail(
@@ -8448,6 +8607,8 @@ fn assess_source(
     let prior_listing = state.latest_field_listing(&source.id);
     let mut pack_listing = FieldListingStatus::Unknown;
     let mut short_listing = false;
+    let mut sampled_listing = None;
+    let mut mapped = None;
     for indexed_pack in packs.ordered() {
         let Some(indexed_source) = indexed_pack.source(&source.selectors) else {
             continue;
@@ -8491,6 +8652,8 @@ fn assess_source(
             &mut fields,
         );
         short_listing = discovery::has_short_listing(pack, &pack_source.provenance_ids);
+        sampled_listing = indexed_source.sampled_listing.clone();
+        mapped = Some(pack_source);
     }
     let indexed: Vec<_> = state
         .discovery_runs
@@ -8697,10 +8860,16 @@ fn assess_source(
     }) {
         next_actions.push(SUSPENDED_SOURCE_BINDING.into());
     }
+    // A listing of the sample window finishes the source like one of the whole window.
+    let listing_window = sampled_listing.filter(|_| listing == FieldListingStatus::Complete);
+    if listing_window.is_some() {
+        listing = FieldListingStatus::Sampled;
+    }
     let fields_vec: Vec<FieldStatus> = fields.into_values().collect();
     let field_coverage = field_coverage::summarize_source_coverage(
         &fields_vec,
         listing,
+        listing_window,
         short_listing,
         state.discovery_mode,
         attempted,
@@ -8734,6 +8903,7 @@ fn assess_source(
         selectors: source.selectors.clone(),
         retained_restrictions,
         scouted_events: source.scouted_events,
+        last_event: newest_event(mapped, source.last_event.as_ref()),
         review: source.review.clone(),
         binding: source.binding.clone(),
         status,

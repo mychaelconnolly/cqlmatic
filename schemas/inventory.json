@@ -3294,6 +3294,16 @@
         "id": {
           "type": "string"
         },
+        "last_event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastEvent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "review": {
           "anyOf": [
             {
@@ -3639,6 +3649,23 @@
         "source_id",
         "reason",
         "reviewed_at"
+      ]
+    },
+    "LastEvent": {
+      "description": "The newest event that a census found for a source, and the end of the window of that census.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "window_end": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "window_end"
       ]
     },
     "NativeCoverage": {

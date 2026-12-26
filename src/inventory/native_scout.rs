@@ -89,7 +89,7 @@ impl VerifiedNativeScout {
             .ok_or_else(|| fail("Native proof has no completed census capture."))?;
         if censuses.next().is_some()
             || capture.probe.source != Scope::default()
-            || capture.probe.query != SCOUT_QUERY
+            || !SCOUT_QUERIES.contains(&capture.probe.query.as_str())
             || !capture.probe.fields.is_empty()
             || capture.probe.field.is_some()
             || environment::exact_time_key(&capture.probe.start)?
@@ -261,8 +261,13 @@ impl InventoryState {
             .scout_awaiting_capture()
             .then(|| self.scout_plan.clone())
             .flatten();
+        // A scout that an earlier release prepared can name the census of that release.
         let matches_pending = pending.as_ref().is_some_and(|plan| {
-            plan.environment == verified.request.environment && plan.arguments == arguments
+            let prepared = SearchArguments {
+                query_string: arguments.query_string.clone(),
+                ..plan.arguments.clone()
+            };
+            plan.environment == verified.request.environment && prepared == arguments
         });
         if let Some(scout) = self.scouting.iter().find(|scout| {
             scout
@@ -285,17 +290,13 @@ impl InventoryState {
         let mut candidate = self.clone();
         // Retained native evidence also answers a future expansion to the full environment.
         candidate.discovery_mode = DiscoveryMode::Full;
-        let plan = if matches_pending {
-            pending.clone().expect("matching pending plan")
-        } else {
-            ScoutPlan {
-                environment: verified.request.environment.clone(),
-                arguments: arguments.clone(),
-                query_sha256: sha256_hex(SCOUT_QUERY.as_bytes()),
-                max_seconds: None,
-            }
-        };
-        candidate.scout_plan = Some(plan);
+        let budget = pending.as_ref().filter(|_| matches_pending);
+        candidate.scout_plan = Some(ScoutPlan {
+            environment: verified.request.environment.clone(),
+            arguments: arguments.clone(),
+            query_sha256: sha256_hex(arguments.query_string.as_bytes()),
+            max_seconds: budget.and_then(|plan| plan.max_seconds),
+        });
         candidate.import_scout(arguments, &verified.raw, &verified.capture.retrieved_at)?;
         let digest = sha256_hex(&verified.raw);
         let arguments = verified.arguments();

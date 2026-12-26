@@ -145,11 +145,11 @@ fn kind_fake(field: &str, facet_rows: Vec<Value>) -> Fake {
         vec![json!({"field":field})],
         tag_batch_row(&[field]),
     ];
+    rows.push(facet_rows);
     // A listed tag candidate reuses its tag batch count; any other field is counted separately.
     if !TAGS.contains(&field) {
         rows.push(vec![json!({"total":"3","c0":"3"})]);
     }
-    rows.push(facet_rows);
     // A listed data field is sampled after the facets.
     if !field.starts_with('#') {
         rows.push(vec![json!({field:"sampled"})]);
@@ -472,8 +472,8 @@ fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
         ],
     ];
     rows.push(tag_batch_row(&["#event_simpleName"]));
-    rows.push(vec![json!({"total":"3","c0":"0","c1":"3","c2":"2"})]);
     rows.push(vec![json!({"#event_simpleName":"synthetic","events":"3"})]);
+    rows.push(vec![json!({"total":"3","c0":"0","c1":"3","c2":"2"})]);
     // The value sample precedes the requested facets.
     rows.push(vec![json!({"user":"SYNTH\\analyst","peer":"192.0.2.9:22"})]);
     rows.push(vec![json!({"peer":"same","events":"3"})]);
@@ -772,7 +772,7 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
             answered.insert(discovery::probe_id(view, probe), rows);
         }
     }
-    // The tag batch answers alone, before population and any kind facet.
+    // The tag batch answers alone, before any kind facet and the population.
     let tags = discovery::frontier(&request, &answered).unwrap();
     assert_eq!(tags.len(), 1);
     assert_eq!(tags[0].kind, "tag-batch");
@@ -781,19 +781,17 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
         discovery::probe_id(view, &tags[0]),
         tag_batch_row(&["#event.module"]),
     );
-    let dependent = discovery::frontier(&request, &answered).unwrap();
-    assert_eq!(
-        dependent.iter().filter(|p| p.kind == "population").count(),
-        1
-    );
-    for probe in &dependent {
-        let rows = match probe.kind.as_str() {
-            "population" => vec![json!({"total":"3","c0":"3"})],
-            "record-kind-facet" => vec![json!({"#event.module":"synthetic","events":"3"})],
-            _ => panic!("unexpected dependent probe"),
-        };
+    let kinds = discovery::frontier(&request, &answered).unwrap();
+    for probe in &kinds {
+        assert_eq!(probe.kind, "record-kind-facet");
+        let rows = vec![json!({"#event.module":"synthetic","events":"3"})];
         answered.insert(discovery::probe_id(view, probe), rows);
     }
+    let population = discovery::frontier(&request, &answered).unwrap();
+    assert_eq!(population.len(), 1);
+    assert_eq!(population[0].kind, "population");
+    let rows = vec![json!({"total":"3","c0":"3"})];
+    answered.insert(discovery::probe_id(view, &population[0]), rows);
     let final_batch = discovery::frontier(&request, &answered).unwrap();
     assert_eq!(
         final_batch
@@ -802,10 +800,6 @@ fn frontier_skips_absent_kinds_and_emits_tag_kinds_with_value_probes() {
             .count(),
         2
     );
-    let kinds = dependent
-        .iter()
-        .filter(|probe| probe.kind == "record-kind-facet")
-        .collect::<Vec<_>>();
     assert_eq!(kinds.len(), 1);
     assert_eq!(kinds[0].field.as_deref(), Some("#event.module"));
     assert_eq!(kinds[0].start, request.start);
