@@ -314,6 +314,8 @@ fn capture_analysis_tracks_nonempty_guarantees_on_every_successful_path() {
         ("(?<x>a*)", vec![]),
         ("(?<outer>(?<inner>a)|b)", vec!["outer"]),
         ("(?<outer>(?<inner>a))", vec!["inner", "outer"]),
+        // The language accepts a name twice; which of the groups fills it is not known.
+        ("(?<x>a)(?<x>b)", vec![]),
     ] {
         let info = validate::regex_analysis(pattern).unwrap();
         assert_eq!(
@@ -330,7 +332,7 @@ fn capture_analysis_tracks_nonempty_guarantees_on_every_successful_path() {
     ] {
         assert!(validate::regex_syntax(pattern).is_ok(), "{pattern}");
     }
-    for pattern in ["(?i-)", "[z-a]", "a\\", "(?<x>a)(?<x>b)"] {
+    for pattern in ["(?i-)", "[z-a]", "a\\"] {
         assert!(validate::regex_analysis(pattern).is_err(), "{pattern}");
     }
     assert!(validate::regex_analysis("(?=a)").unwrap_err().0);

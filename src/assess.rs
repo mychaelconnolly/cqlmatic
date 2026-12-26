@@ -1136,12 +1136,12 @@ fn inspect_pipeline(
     state
 }
 
-/// Stages that cannot add rows: filters without function calls, projection (`select`, `drop`),
+/// Stages that cannot add rows: non-repeating filters without calls, projection (`select`, `drop`),
 /// `rename`, the row selectors `head`, `tail` and `sort` (which pass events through), and
 /// per-event assignments of call-free expressions. Every other stage leaves a bound unproven.
 fn keeps_row_bound(step: &Step) -> bool {
     match step {
-        Step::Filter(filter) => call_free_filter(filter),
+        Step::Filter(filter) => filter_keeps_row_bound(filter),
         Step::Call(call) => plain_call(call, &["select", "drop", "rename", "head", "tail", "sort"]),
         // The assigned form of `rename` is the same rename.
         Step::Assign { field, value } => {
@@ -1153,12 +1153,15 @@ fn keeps_row_bound(step: &Step) -> bool {
     }
 }
 
-/// A filter without function calls; it can remove rows but never add them.
-fn call_free_filter(filter: &Filter) -> bool {
+fn filter_keeps_row_bound(filter: &Filter) -> bool {
     match filter {
-        Filter::And(filters) | Filter::Or(filters) => filters.iter().all(call_free_filter),
-        Filter::Not(filter) => call_free_filter(filter),
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().all(filter_keeps_row_bound),
+        Filter::Not(filter) => filter_keeps_row_bound(filter),
         Filter::Call(_) => false,
+        Filter::Compare {
+            value: Pattern::Regex { flags, .. },
+            ..
+        } => !flags.contains('g'),
         Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => true,
     }
 }
@@ -1931,7 +1934,7 @@ fn inspect_filter(
                 .iter()
                 .filter(|cap| {
                     cap.row_bound == RowBound::Holds
-                        && filters.iter().all(call_free_filter)
+                        && filters.iter().all(filter_keeps_row_bound)
                         && branches.iter().all(|branch| {
                             branch.caps.iter().any(|copy| {
                                 copy.start == cap.start
@@ -2294,11 +2297,12 @@ fn read_only_condition(filter: &Filter) -> bool {
         Filter::And(filters) | Filter::Or(filters) => filters.iter().all(read_only_condition),
         Filter::Not(filter) => read_only_condition(filter),
         Filter::Compare {
-            value: Pattern::Regex { pattern, .. },
+            value: Pattern::Regex { pattern, flags },
             ..
         }
-        | Filter::Text(Pattern::Regex { pattern, .. }) => {
-            validate::regex_analysis(pattern).is_ok_and(|regex| regex.captures.is_empty())
+        | Filter::Text(Pattern::Regex { pattern, flags }) => {
+            !flags.contains('g')
+                && validate::regex_analysis(pattern).is_ok_and(|regex| regex.captures.is_empty())
         }
         Filter::Call(call) => read_only_predicate(call),
         _ => comparison_only(filter),
