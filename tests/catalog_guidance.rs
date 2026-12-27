@@ -137,7 +137,16 @@ fn marked_catalog_examples_agree_with_check() {
             );
             let mismatch = if valid {
                 examples += 1;
-                analysis.outcome != Outcome::Ready
+                if record.id == "cql:function:concat" && line == "Example (valid, with a pitfall):"
+                {
+                    analysis.outcome != Outcome::NeedsFix
+                        || !analysis.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.code == "CQL_CONCAT_SEPARATOR"
+                                && app::is_unanswered_blocking(diagnostic)
+                        })
+                } else {
+                    analysis.outcome != Outcome::Ready
+                }
             } else {
                 anti_patterns += 1;
                 analysis.outcome == Outcome::Ready && analysis.diagnostics.is_empty()
