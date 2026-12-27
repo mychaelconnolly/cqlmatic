@@ -1185,7 +1185,19 @@ impl StepOutput {
     pub fn for_relay(mut self) -> Self {
         let more = self.probes.len().saturating_sub(PRINTED_PROBES);
         self.probes.truncate(PRINTED_PROBES);
-        self.next_action = self.relay_step(more);
+        self.next_action = if let Some(message) = discovery::account_advice(&self.diagnostics) {
+            Some(if self.active_pack_updated {
+                format!(
+                    "{message} If the account is wrong, the map has already changed. Sign in to the right account and measure the sources again."
+                )
+            } else {
+                format!(
+                    "{message} If confirmed, use --dispatch PROBE_ID for the next search. Otherwise sign in to the right account, pause with --cancel and prepare a new run."
+                )
+            })
+        } else {
+            self.relay_step(more)
+        };
         self
     }
 
@@ -2492,16 +2504,17 @@ fn merge_discovery(
     skip_conflicts: bool,
     report: &mut DiscoverReport,
 ) -> Result<census_conflicts::MergePlan, Diagnostic> {
-    // Only the writer has the previous map. A client fingerprint alone cannot identify its owners.
-    if old.is_some() && discovery::account_advice(&report.diagnostics).is_none() {
-        let (owners, warning) = discovery::EventOwners::measured(report, old);
-        if let Some(notice) = warning {
-            let mut candidate = candidate.clone();
-            owners.record(&mut candidate.data, Some(&notice));
-            candidate.content_digest = candidate.digest()?;
-            report.diagnostics.push(notice);
-            return census_conflicts::plan_merge(old, &candidate, skip_conflicts);
-        }
+    // Only the writer has the previous map and knows which members were already saved.
+    let (owners, warning) = discovery::EventOwners::measured(report, old);
+    report
+        .diagnostics
+        .retain(|d| d.code != discovery::ACCOUNT_NOTICE);
+    if let Some(notice) = warning {
+        let mut candidate = candidate.clone();
+        owners.record(&mut candidate.data, Some(&notice));
+        candidate.content_digest = candidate.digest()?;
+        report.diagnostics.push(notice);
+        return census_conflicts::plan_merge(old, &candidate, skip_conflicts);
     }
     census_conflicts::plan_merge(old, candidate, skip_conflicts)
 }
@@ -3103,13 +3116,17 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
             matches!(
                 diagnostic.code.as_str(),
                 "FIELD_MEASUREMENT_NOT_APPLIED"
-                    | discovery::ACCOUNT_NOTICE
                     | "SOURCE_MEASUREMENT_NOT_APPLIED"
                     | "DISCOVERY_VALUES_NOT_APPLIED"
                     | "DISCOVERY_NAMES_NOT_APPLIED"
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)
+                || diagnostic.code == discovery::ACCOUNT_NOTICE
+                    && state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.transport == Transport::Native)
         })
         .collect()
 }
@@ -3323,20 +3340,7 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
                 }
                 state.status = "needs-probes".into();
                 store(writer, state)?;
-                let mut notices = Vec::new();
-                if let Some(owners) = report
-                    .captures
-                    .iter()
-                    .rev()
-                    .find(|c| c.receipt.completion == "complete")
-                    .and_then(discovery::EventOwners::in_answer)
-                {
-                    let previous = optional_bytes(&state.pack)?
-                        .map(|bytes| storage::decode_pack(&bytes))
-                        .transpose()?;
-                    notices.extend(owners.warning(&state.request.environment, previous.as_ref()));
-                }
-                return Ok(progress(state, "needs-probes", probes, false, notices));
+                return Ok(progress(state, "needs-probes", probes, false, vec![]));
             }
             Ok(_) => {}
             Err(d) => return fail_state(writer, state, d),

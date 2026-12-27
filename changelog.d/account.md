@@ -1,1 +1,1 @@
-- Scouting, refresh and discovery now ask you to check the account when no event owner matches the confirmed CID or when none appeared in the previous map. Previously, signing in to a different account could change the map without a warning.
+- Scouting, refresh and discovery now ask you to check the account when unfamiliar owners appear without the confirmed CID. The check remembers members in the saved map and runs during field counts as well as source counts. Previously, signing in to a different account could change the map without a warning.

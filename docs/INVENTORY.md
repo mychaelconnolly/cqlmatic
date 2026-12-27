@@ -345,7 +345,9 @@ To renew a finished map, or to add a source to it, you do not start again. The a
 
 Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples. For a map in Full mode, read [the differences](#in-full-mode) first.
 
-If `DISCOVERY_ACCOUNT` appears, ask the user to confirm the event owners before running another search or using the map, even if the run has already saved it.
+If `DISCOVERY_ACCOUNT` appears, ask the user whether the sign-in selected the wrong account or the events belong to a member account. To continue with a confirmed member, submit `next-probe` with no answer. For the wrong account, sign in to the right one, submit `pause-discovery` and start a new run with `prepare-discovery`. After `complete` the map has changed, so measure it again before use.
+
+The census, volume, tag and population counts check event owners. Field lists and event samples do not. A missing or full owner list cannot establish an account change. The check stays quiet when the confirmed CID appears or all the owners are in the saved map. Each new set prompts once per run. Saving the map remembers those owners, even if the account was wrong. An API client identified only by its fingerprint has no previous owners to compare on its first run.
 
 **Renew the map of the same sources**
 
@@ -353,7 +355,7 @@ If `DISCOVERY_ACCOUNT` appears, ask the user to confirm the event owners before 
 
    ```json
    {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
-   {"schema_version":1,"action":{"kind":"import-scout","result_file":"census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event), collect([#repo.cid], limit=1000)], limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":".local/private-query/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event), collect([#repo.cid], limit=1000)], limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
    ```
 
    A reply with `retained: true` means that this census is already saved: there is nothing to run and nothing to import. If the user authorized a repeat, send `prepare-scout` again with `"rerun":true`.

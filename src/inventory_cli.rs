@@ -2342,11 +2342,6 @@ fn next_probe(
         })
     };
     let submitted = answer.is_some();
-    let answered_before = run
-        .relay
-        .answers
-        .values()
-        .any(|answer| answer.outcome == "complete");
     let complete = |relay: &mcp::State, probe_id: &str| {
         relay
             .answers
@@ -2520,8 +2515,7 @@ fn next_probe(
         }
     }
     let phase = if probe.is_some() { "probe" } else { &phase };
-    // A new probe after an answer this call did not settle: something else is delivering.
-    let delivered_elsewhere = probe.is_some() && dispatched && !settled && answered_before;
+    let delivered_elsewhere = probe.is_some() && dispatched && ignored;
     let next_action = next_probe_guidance(
         index,
         if delivered_elsewhere {
@@ -2589,13 +2583,7 @@ fn next_probe(
         .find(|d| d["code"] == discovery::ACCOUNT_NOTICE)
         .and_then(|d| d["message"].as_str())
     {
-        if phase == "needs-probes" {
-            format!(
-                "{message} If confirmed, submit next-probe with run_index={index} and no answer."
-            )
-        } else {
-            message.to_owned()
-        }
+        account_guidance(message, phase, true, index)
     } else if ignored && !delivered_elsewhere {
         format!("This probe already has an answer; the submitted file was ignored. {next_action}")
     } else {
@@ -2726,6 +2714,22 @@ pub(crate) fn answer_outstanding_probe(
             .get(&probe_id)
             .is_some_and(|answer| answer.outcome == "complete"),
     ))
+}
+
+fn account_guidance(message: &str, phase: &str, next_probe: bool, index: usize) -> String {
+    if phase == "complete" {
+        return format!(
+            "{message} The map has changed. If the account is wrong, sign in to the right account and measure the sources again."
+        );
+    }
+    let yes = if next_probe {
+        format!("submit next-probe with run_index={index} and no answer")
+    } else {
+        format!("submit dispatch-discovery with run_index={index} and a probe_id from this reply")
+    };
+    format!(
+        "{message} If confirmed, {yes}. Otherwise sign in to the right account, submit pause-discovery and start a new run with prepare-discovery."
+    )
 }
 
 fn next_probe_guidance(
@@ -6591,7 +6595,15 @@ fn action_brief(action: &Value) -> Value {
         .iter()
         .find(|d| d["code"] == discovery::ACCOUNT_NOTICE)
     {
-        compact["next_action"] = notice["message"].clone();
+        compact["next_action"] = if let (Some(message), Some(status), Some(index)) = (
+            notice["message"].as_str(),
+            action["relay"]["status"].as_str(),
+            action["run_index"].as_u64(),
+        ) {
+            json!(account_guidance(message, status, false, index as usize))
+        } else {
+            notice["message"].clone()
+        };
     }
     compact
 }
@@ -8638,7 +8650,7 @@ fn apply(
                             let advice = if let Some(message) =
                                 discovery::account_advice(&output.diagnostics)
                             {
-                                Some(message.to_owned())
+                                Some(account_guidance(message, output.status, false, run_index))
                             } else if limited {
                                 Some(
                                     (relay.status == "paused")

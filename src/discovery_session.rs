@@ -2275,6 +2275,38 @@ fn step_legacy_locked(
     advance(writer, state)
 }
 
+// Replay visits sources in plan order. Check the answer just accepted, even if it came first.
+fn new_owner_notice(
+    state: &State,
+    owners: &discovery::EventOwners,
+) -> Result<Option<Diagnostic>, Diagnostic> {
+    let previous = optional_bytes(&state.pack)?
+        .map(|bytes| storage::decode_pack(&bytes))
+        .transpose()?;
+    let Some(notice) = owners.warning(&state.request.environment, previous.as_ref()) else {
+        return Ok(None);
+    };
+    let session = state.session.as_ref().expect("resumable session");
+    for attempt in session.attempts.iter().rev().skip(1) {
+        if attempt.outcome != "complete" || !attempt.probe.query.contains("collect([#repo.cid]") {
+            continue;
+        }
+        let id = discovery::probe_id(state.request.repository(), &attempt.probe);
+        let earlier = normalized_answer(state.answers.get(&id).ok_or_else(tampered)?)?
+            .map_err(|_| tampered())?;
+        if discovery::EventOwners::collected(
+            &attempt.probe,
+            earlier.rows.iter().filter_map(|row| row.get("#repo.cid")),
+        )
+        .as_ref()
+            == Some(owners)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(notice))
+}
+
 fn step_resumable_locked(
     writer: &storage::Writer,
     state: &mut State,
@@ -2298,6 +2330,7 @@ fn step_resumable_locked(
             "A resumable run settles one explicitly dispatched attempt at a time.",
         ));
     }
+    let mut notice = None;
     if let Some((id, file)) = answers.first() {
         if !matches!(
             state.status.as_str(),
@@ -2427,6 +2460,10 @@ fn step_resumable_locked(
             .expect("attempt checked")
             .probe
             .clone();
+        let owners = discovery::EventOwners::collected(
+            &probe,
+            result.rows.iter().filter_map(|row| row.get("#repo.cid")),
+        );
         state.answers.insert(
             id.clone(),
             Answer {
@@ -2469,6 +2506,9 @@ fn step_resumable_locked(
             }
         }
         store(writer, state)?;
+        if let Some(owners) = owners {
+            notice = new_owner_notice(state, &owners)?;
+        }
     }
     if matches!(
         state.status.as_str(),
@@ -2478,7 +2518,12 @@ fn step_resumable_locked(
         return current_output(state);
     }
     ensure_predecessor(state)?;
-    advance(writer, state)
+    let mut output = advance(writer, state)?;
+    if let Some(notice) = notice {
+        output.next_action = Some(notice.message.clone());
+        output.diagnostics.push(notice);
+    }
+    Ok(output)
 }
 
 #[derive(Deserialize)]

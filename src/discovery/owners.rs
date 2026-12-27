@@ -38,7 +38,7 @@ pub(crate) fn mask_owners(rows: &mut [Value]) {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct EventOwners(BTreeSet<String>);
 
 impl EventOwners {
@@ -53,21 +53,18 @@ impl EventOwners {
         result
     }
 
-    pub(crate) fn in_answer(capture: &Capture) -> Option<Self> {
+    pub(crate) fn collected<'a>(
+        probe: &Probe,
+        rows: impl Iterator<Item = &'a Value>,
+    ) -> Option<Self> {
         if !matches!(
-            capture.probe.kind.as_str(),
+            probe.kind.as_str(),
             "census" | "volume" | "volume-dataset" | "tag-batch" | "population"
-        ) || !capture.probe.query.contains("#repo.cid")
+        ) || !probe.query.contains("collect([#repo.cid]")
         {
             return None;
         }
-        let owners = Self::from_rows(
-            capture
-                .receipt
-                .events
-                .iter()
-                .filter_map(|r| r.get("#repo.cid")),
-        );
+        let owners = Self::from_rows(rows);
         (!owners.0.is_empty()).then_some(owners)
     }
 
@@ -78,7 +75,12 @@ impl EventOwners {
     ) -> (Self, Option<Diagnostic>) {
         let mut owners = Self::default();
         let mut warning = None;
-        for answer in report.captures.iter().filter_map(Self::in_answer) {
+        for answer in report.captures.iter().filter_map(|c| {
+            Self::collected(
+                &c.probe,
+                c.receipt.events.iter().filter_map(|r| r.get("#repo.cid")),
+            )
+        }) {
             warning = warning.or_else(|| answer.warning(&report.environment, old));
             owners.0.extend(answer.0);
         }
@@ -86,25 +88,18 @@ impl EventOwners {
     }
 
     pub fn warning(&self, env: &EnvironmentId, old: Option<&Pack>) -> Option<Diagnostic> {
-        if self.0.is_empty() {
+        let confirmed = fingerprint(&env.tenant);
+        if self.0.is_empty() || confirmed.as_ref().is_some_and(|id| self.0.contains(id)) {
             return None;
         }
-        let mismatch = fingerprint(&env.tenant).is_some_and(|id| !self.0.contains(&id));
-        let previous = old.and_then(|pack| {
-            pack.data
-                .provenance
-                .iter()
-                .rev()
-                .find_map(|p| p["event_owners"].as_array())
-        });
-        let changed = previous.is_some_and(|ids| {
-            !ids.is_empty()
-                && ids
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .all(|id| !self.0.contains(id))
-        });
-        if !mismatch && !changed {
+        let previous: BTreeSet<_> = old
+            .into_iter()
+            .flat_map(|pack| &pack.data.provenance)
+            .filter_map(|p| p["event_owners"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if self.0.iter().all(|id| previous.contains(id.as_str())) {
             return None;
         }
         let mut suffixes = self
@@ -117,15 +112,27 @@ impl EventOwners {
         if self.0.len() > 5 {
             suffixes.push_str(", …");
         }
+        let message = if let Some(id) = confirmed {
+            let (account, ending) = if self.0.len() == 1 {
+                ("another CrowdStrike account", "CID ending")
+            } else {
+                ("other CrowdStrike accounts", "CID endings")
+            };
+            format!(
+                "These events belong to {account} ({ending} {suffixes}) than the one you confirmed (ending {}).",
+                &id[65..]
+            )
+        } else if !previous.is_empty() && self.0.iter().all(|id| !previous.contains(id.as_str())) {
+            format!(
+                "These event owners (CID endings {suffixes}) differ from every owner in the previous map."
+            )
+        } else {
+            return None;
+        };
         Some(Diagnostic::warning(
             ACCOUNT_NOTICE,
             format!(
-                "{} Ask the user to confirm the event owners (CID endings {suffixes}) before continuing or using this map.",
-                if mismatch {
-                    "None of the event owners matches the confirmed CID."
-                } else {
-                    "The event owners differ from every owner in the previous map."
-                }
+                "{message} Did the last sign-in choose another account, or is this a member account? Ask the user before continuing or using this map."
             ),
         ))
     }

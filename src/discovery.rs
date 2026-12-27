@@ -4368,7 +4368,7 @@ impl<B: SearchBackend> Run<'_, B> {
             timestamp()
         };
         let (owners, warning) = EventOwners::measured(&self.report, None);
-        owners.record(&mut data, warning.as_ref());
+        owners.record(&mut data, None);
         self.report.diagnostics.extend(warning);
         let pack = Pack::new(self.request.environment.clone(), created_at, data)?;
         if pack
