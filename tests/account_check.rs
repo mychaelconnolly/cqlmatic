@@ -9,7 +9,7 @@ const OWN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BLUE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb1234";
 const GREEN: &str = "cccccccccccccccccccccccccccc5678";
 
-fn run(dir: &IsolatedProfile, action: Value, brief: bool) -> Value {
+fn invoke(dir: &IsolatedProfile, action: Value, brief: bool) -> std::process::Output {
     let request = dir.path().join("request.json");
     fs::write(
         &request,
@@ -25,7 +25,11 @@ fn run(dir: &IsolatedProfile, action: Value, brief: bool) -> Value {
     if brief {
         command.arg("--brief");
     }
-    let output = command.output().unwrap();
+    command.output().unwrap()
+}
+
+fn run(dir: &IsolatedProfile, action: Value, brief: bool) -> Value {
+    let output = invoke(dir, action, brief);
     assert!(
         output.status.success(),
         "{}",
@@ -133,14 +137,14 @@ fn prepare_sources(dir: &IsolatedProfile, tenant: &str, depth: &str, sources: Va
     );
 }
 
+fn request(day: usize) -> Value {
+    json!({"kind":"prepare-discovery",
+    "start":"2026-01-01T00:00:00Z","end":format!("2026-01-0{day}T00:00:00Z"),
+    "max_queries":12,"max_seconds":120})
+}
+
 fn start(dir: &IsolatedProfile, day: usize) -> Value {
-    run(
-        dir,
-        json!({"kind":"prepare-discovery",
-        "start":"2026-01-01T00:00:00Z","end":format!("2026-01-0{day}T00:00:00Z"),
-        "max_queries":12,"max_seconds":120}),
-        false,
-    )
+    run(dir, request(day), false)
 }
 
 fn discover(dir: &IsolatedProfile, day: usize, rows: Value) -> (Value, Value) {
@@ -355,6 +359,44 @@ fn returning_to_the_confirmed_account_silences_a_change_of_owners() {
     );
 }
 
+fn count_source(dir: &IsolatedProfile, id: &Value, owner: &str) -> Value {
+    run(dir, json!({"kind":"dispatch-discovery","probe_id":id}), false);
+    let file = dir.path().join("one.json");
+    fs::write(
+        &file,
+        json!({"result":[{"events":3,"#repo.cid":owner}]}).to_string(),
+    )
+    .unwrap();
+    run(
+        dir,
+        json!({"kind":"discovery-step","answers":[{"probe_id":id,"result_file":file}]}),
+        false,
+    )
+}
+
+#[test]
+fn pausing_after_an_answer_without_a_question_still_requires_resume() {
+    for owner in [OWN, BLUE] {
+        let dir = IsolatedProfile::new("ordinary-pause");
+        prepare_sources(
+            &dir,
+            OWN,
+            "sources-only",
+            json!([{"type":"pine"},{"type":"lake"},{"type":"ash"}]),
+        );
+        let prepared = start(&dir, 2);
+        let probes = &prepared["action"]["relay"]["probes"];
+        let first = count_source(&dir, &probes[1]["probe_id"], BLUE);
+        assert!(first["action"].to_string().contains("DISCOVERY_ACCOUNT"));
+        let next = count_source(&dir, &probes[0]["probe_id"], owner);
+        assert!(!next["action"].to_string().contains("DISCOVERY_ACCOUNT"));
+        run(&dir, json!({"kind":"pause-discovery"}), false);
+        let duplicate = invoke(&dir, request(2), false);
+        assert!(!duplicate.status.success());
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("resume-discovery"));
+    }
+}
+
 #[test]
 fn each_new_owner_set_asks_once_in_arrival_order_and_is_known_next_run() {
     let dir = IsolatedProfile::new("new-owner-sets");
@@ -374,23 +416,7 @@ fn each_new_owner_set_asks_once_in_arrival_order_and_is_known_next_run() {
             (1, GREEN, true),
             (2, GREEN, false),
         ] {
-            let id = &probes[i]["probe_id"];
-            run(
-                &dir,
-                json!({"kind":"dispatch-discovery","probe_id":id}),
-                false,
-            );
-            let file = dir.path().join("one.json");
-            fs::write(
-                &file,
-                json!({"result":[{"events":3,"#repo.cid":owner}]}).to_string(),
-            )
-            .unwrap();
-            let reply = run(
-                &dir,
-                json!({"kind":"discovery-step","answers":[{"probe_id":id,"result_file":file}]}),
-                false,
-            );
+            let reply = count_source(&dir, &probes[i]["probe_id"], owner);
             let action = &reply["action"];
             let expected = ask && day == 2;
             assert_eq!(
@@ -411,43 +437,90 @@ fn each_new_owner_set_asks_once_in_arrival_order_and_is_known_next_run() {
     }
 }
 
+fn measure_fields(
+    dir: &IsolatedProfile,
+    total: u64,
+    field: &str,
+    switch: Option<&str>,
+) -> (Value, Value) {
+    let (paths, mut step) = discover(
+        dir,
+        2,
+        json!([{"total":total,"events":total,"#type":"pine","#repo.cid":OWN}]),
+    );
+    for _ in 0..4 {
+        let probe = &step["probe"];
+        let query = probe["arguments"]["query_string"].as_str().unwrap();
+        let rows = if query.contains("fieldset()") {
+            json!([{"field":field}])
+        } else {
+            let tag = query.contains("#event_simpleName");
+            let kind = if tag { "tag-batch" } else { "population" };
+            let mut row = json!({"total":total,"#repo.cid":if Some(kind)==switch {BLUE}else{OWN}});
+            for i in 0..query.matches(", as=c").count() {
+                row[format!("c{i}")] = json!(if tag { 0 } else { total });
+            }
+            json!([row])
+        };
+        let file = dir.path().join("counts.json");
+        fs::write(&file, json!({"result":rows}).to_string()).unwrap();
+        step = run(
+            dir,
+            json!({"kind":"next-probe","answer":{"probe_id":probe["probe_id"],"result_file":file}}),
+            true,
+        )["action"]
+            .clone();
+        if step["dispatched"] != true {
+            break;
+        }
+    }
+    (paths, step)
+}
+
 #[test]
 fn a_change_during_field_counts_reaches_the_next_action() {
     for switch in ["tag-batch", "population"] {
         let dir = IsolatedProfile::new("field-counts");
         prepare(&dir, OWN, "sources-and-fields");
-        let (_, mut step) = discover(
-            &dir,
-            2,
-            json!([{"total":3,"events":3,"#type":"pine","#repo.cid":OWN}]),
-        );
-        for _ in 0..4 {
-            let probe = &step["probe"];
-            let query = probe["arguments"]["query_string"].as_str().unwrap();
-            let (kind, rows) = if query.contains("fieldset()") {
-                ("fieldset", json!([{"field":"browser"}]))
-            } else {
-                let tag = query.contains("#event_simpleName");
-                let kind = if tag { "tag-batch" } else { "population" };
-                let mut row = json!({"total":3,"#repo.cid":if kind==switch {BLUE}else{OWN}});
-                for i in 0..query.matches(", as=c").count() {
-                    row[format!("c{i}")] = json!(if tag { 0 } else { 3 });
-                }
-                (kind, json!([row]))
-            };
-            let file = dir.path().join("counts.json");
-            fs::write(&file, json!({"result":rows}).to_string()).unwrap();
-            step=run(&dir,json!({"kind":"next-probe","answer":{"probe_id":probe["probe_id"],"result_file":file}}),true)["action"].clone();
-            if kind == switch {
-                break;
-            }
-        }
+        let (_, step) = measure_fields(&dir, 3, "browser", Some(switch));
         assert_eq!(
             step["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
             "{switch} {step}"
         );
         assert!(step["next_action"].as_str().unwrap().contains("1234"));
     }
+}
+
+#[test]
+fn a_fresh_run_for_the_same_window_leaves_wrong_account_answers_out_of_the_map() {
+    let dir = IsolatedProfile::new("restart-account");
+    prepare(&dir, OWN, "sources-and-fields");
+    let (old, question) = measure_fields(&dir, 47, "wrong_field", Some("tag-batch"));
+    assert_eq!(
+        question["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{question}"
+    );
+    let paused = run(&dir, json!({"kind":"pause-discovery","run_index":0}), false);
+    assert_eq!(paused["action"]["relay"]["status"], "paused");
+    let (new, done) = measure_fields(&dir, 3, "correct_field", None);
+    assert_ne!(old["state_path"], new["state_path"]);
+    assert_eq!(done["state"], "complete", "{done}");
+    let read = |key: &str| -> Value {
+        serde_json::from_slice(&fs::read(new[key].as_str().unwrap()).unwrap()).unwrap()
+    };
+    let pack = read("pack_path");
+    let receipt = read("receipt_path");
+    assert!(
+        pack["data"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "correct_field")
+    );
+    assert!(!pack.to_string().contains("wrong_field"));
+    assert!(!receipt.to_string().contains("wrong_field"));
+    assert_eq!(receipt["captures"][0]["receipt"]["events"][0]["total"], 3);
+    assert!(!receipt.to_string().contains("DISCOVERY_ACCOUNT"));
 }
 
 #[test]
