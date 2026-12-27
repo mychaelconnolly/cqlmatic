@@ -760,9 +760,8 @@ mod tests {
         })).unwrap()
     }
 
-    // Before owner grouping, the only query of this run was a count.
-    const OWNER_COUNT: &str =
-        "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])";
+    // Before owner collection, the only query of this run was a count.
+    const OWNER_COUNT: &str = "stats([count(as=events), collect([#repo.cid], limit=1000)])";
 
     fn request_without_census() -> DiscoverRequest {
         let mut request = request();

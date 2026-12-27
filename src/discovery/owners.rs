@@ -18,13 +18,22 @@ pub(crate) fn valid_owner(value: &str) -> bool {
     })
 }
 
+// A full collection can omit members. It cannot identify the account reliably.
+fn owners(value: &Value) -> Option<Vec<String>> {
+    let ids = value
+        .as_str()?
+        .lines()
+        .take(1000)
+        .map(|v| fingerprint(v).or_else(|| valid_owner(v).then(|| v.to_owned())))
+        .collect::<Option<Vec<_>>>()?;
+    (!ids.is_empty() && ids.len() < 1000).then_some(ids)
+}
+
 // Native checkpoints replay the receipt, so its projection must be idempotent.
 pub(crate) fn mask_owners(rows: &mut [Value]) {
     for row in rows {
-        if let Some(value) = row.get_mut("#repo.cid")
-            && !value.as_str().is_some_and(valid_owner)
-        {
-            *value = json!(value.as_str().and_then(fingerprint));
+        if let Some(value) = row.get_mut("#repo.cid") {
+            *value = json!(owners(value).map(|ids| ids.join("\n")));
         }
     }
 }
@@ -34,17 +43,20 @@ pub struct EventOwners(BTreeSet<String>);
 
 impl EventOwners {
     pub(crate) fn from_rows<'a>(rows: impl Iterator<Item = &'a Value>) -> Self {
-        Self(
-            rows.filter_map(Value::as_str)
-                .filter_map(|v| fingerprint(v).or_else(|| valid_owner(v).then(|| v.to_owned())))
-                .collect(),
-        )
+        let mut result = Self::default();
+        for row in rows {
+            let Some(ids) = owners(row) else {
+                return Self::default();
+            };
+            result.0.extend(ids);
+        }
+        result
     }
 
     pub(crate) fn in_answer(capture: &Capture) -> Option<Self> {
         if !matches!(
             capture.probe.kind.as_str(),
-            "census" | "volume" | "volume-dataset"
+            "census" | "volume" | "volume-dataset" | "tag-batch" | "population"
         ) || !capture.probe.query.contains("#repo.cid")
         {
             return None;

@@ -49,7 +49,7 @@ pub use batch_perf::{
 pub const COMPLETION_MESSAGE: &str = "Complete full discovery + parser inventory to validate whether your environment has any remaining quiet or inaccessible sources.";
 pub const DISCOVERY_WARNING: &str = "Initial environment discovery is extensive. It examines your selected sources through multiple searches and may take substantial time. Agent-assisted discovery can also consume significant model tokens. Review the scope and limits before starting. Completed discovery is saved and reused for future query writing.";
 /// The census: the events of each source and the time of the newest one.
-pub const SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype, #repo.cid], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
+pub const SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event), collect([#repo.cid], limit=1000)], limit=max)";
 const TIMED_SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
 /// The census of 0.1.20 and earlier, without the time. Saved scouts and refreshes keep it.
 pub const COUNT_SCOUT_QUERY: &str =

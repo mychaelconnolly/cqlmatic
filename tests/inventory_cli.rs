@@ -1829,7 +1829,7 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
 
 /// The rows of a source with 10 events that has none of the tags.
 fn rows_for(query: &str, listed: &[&str]) -> Value {
-    if query.contains("#event.dataset], function=count(as=events)") {
+    if query.contains("#event.dataset], function=[count(as=events)") {
         json!([{"total":10}])
     } else if query.contains("| fieldset()") {
         listed.iter().map(|name| json!({"field":name})).collect()

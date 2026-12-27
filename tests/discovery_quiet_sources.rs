@@ -227,7 +227,7 @@ impl World {
                 json!([{"field":"user"},{"field":format!("{source}_field")}])
             };
             ("fieldset", rows)
-        } else if query.contains("#event.dataset], function=count(as=events)") {
+        } else if query.contains("#event.dataset], function=[count(as=events)") {
             // A field run's volume search also lists datasets; these sources have none.
             ("volume", json!([{"total":self.volume[&source]}]))
         } else if query.contains("count(field=\"#event_simpleName\"") {

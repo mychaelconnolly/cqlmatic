@@ -81,7 +81,7 @@ fn answer(query: &str) -> Value {
     if query.contains("| fieldset()") {
         return json!([{"field":"user"}]);
     }
-    if query.contains("#event.dataset], function=count(as=events)") {
+    if query.contains("#event.dataset], function=[count(as=events)") {
         return json!([{"total":10}]);
     }
     if query.contains("stats([count(as=total)") {

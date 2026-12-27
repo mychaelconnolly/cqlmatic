@@ -11707,7 +11707,7 @@ mod tests {
         // Restore the count-only query and its proof bindings from the earlier plan.
         let capture = &mut report.captures[0];
         capture.probe.query = capture.probe.query.replace(
-            "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])",
+            "stats([count(as=events), collect([#repo.cid], limit=1000)])",
             "count(as=events)",
         );
         capture.receipt.query.clone_from(&capture.probe.query);
