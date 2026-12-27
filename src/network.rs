@@ -2282,6 +2282,124 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_poll_reports_the_reset_when_it_exceeds_the_deadline() {
+        let reset = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
+            429,
+            reset.unix_timestamp().to_string(),
+            "",
+        )]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(failure.code, "HTTP_DEADLINE");
+        assert!(
+            failure.message.contains(
+                &reset
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()[..19]
+            )
+        );
+    }
+
+    #[test]
+    fn rate_limited_poll_waits_for_the_provider_reset() {
+        let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let (base, requests, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, reset.to_string(), ""),
+            MockReply::Json(200, json!({"done":true})),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let snapshot = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(snapshot["done"], true);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(time::OffsetDateTime::now_utc().unix_timestamp() >= reset);
+    }
+
+    #[test]
+    fn rate_limit_reset_is_a_fallback_for_429_only() {
+        let future = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
+        let (base, requests, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, future.clone(), "Retry-After: 0\r\n"),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(429, "yesterday".into(), ""),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(429, "1".into(), ""),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(503, future, ""),
+            MockReply::Json(200, json!({})),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        for _ in 0..4 {
+            client
+                .poll(
+                    "search-all",
+                    "example-job",
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap();
+        }
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn rate_limit_reset_reaches_sign_in_and_cleanup_backoff() {
+        let reset = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
+        let (base, _, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, reset.clone(), ""),
+            MockReply::Retry(429, reset, ""),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        let failure = client.sign_in().unwrap_err();
+        assert!(failure.retry_after.unwrap() > CLEANUP_WINDOW);
+        assert!(failure.diagnostic.message.contains("Retry at or after"));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .try_stop(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(failure.retry_after.unwrap() > CLEANUP_WINDOW);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn cleanup_retries_oauth_and_honors_only_valid_retry_delays() {
         struct CleanupClient {
             client: FalconClient,
@@ -2794,6 +2912,7 @@ mod tests {
         DropConnection,
         Raw(&'static [u8]),
         Json(u16, Value),
+        Retry(u16, String, &'static str),
     }
 
     fn run_loopback_mock(
@@ -2836,6 +2955,12 @@ mod tests {
                     MockReply::Raw(bytes) => {
                         let _ = stream.write_all(bytes);
                         let _ = stream.flush();
+                    }
+                    MockReply::Retry(status, reset, extra_headers) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} Mock\r\nX-RateLimit-RetryAfter: {reset}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
                     }
                 }
             }
