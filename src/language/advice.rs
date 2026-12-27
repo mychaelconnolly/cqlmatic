@@ -1556,11 +1556,7 @@ pub(super) fn concat_separator(
     } else {
         "the quoted text".into()
     };
-    let suggestion = if passes(&suggestion) {
-        &suggestion
-    } else {
-        "format()"
-    };
+    let suggestion = passing(suggestion, r#"format("%s-%s", field=[account, region])"#);
     Some(format!(
         "concat() reads {first} as a field name. To insert it as literal text, use {suggestion}."
     ))

@@ -105,6 +105,17 @@ fn concat_names_literal_separators_as_fields_in_both_forms() {
             .iter()
             .all(|d| d.code != "CQL_CONCAT_SEPARATOR")
     );
+    let separator = "-".repeat(121);
+    let long = expect(
+        &format!("concat(account, \"{separator}\", region)"),
+        Outcome::NeedsFix,
+    );
+    assert!(long.diagnostics.iter().any(|d| {
+        d.code == "CQL_CONCAT_SEPARATOR"
+            && d.message
+                .contains("a form such as format(\"%s-%s\", field=[account, region])")
+            && !d.message.contains(&separator)
+    }));
 }
 
 #[test]
