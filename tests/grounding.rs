@@ -830,8 +830,11 @@ fn jsonl_early_failures_keep_effective_flags_and_recover() {
     let mut input = b"{bad}\n".to_vec();
     input.extend(vec![b'x'; MAX_REQUEST_BYTES + 1]);
     input.extend(b"\n{\"schema_version\":2,\"query\":\"count()\",\"context\":{\"require_observed\":true}}\n{\"schema_version\":1,\"query\":\"count()\"}\n");
-    child.stdin.take().unwrap().write_all(&input).unwrap();
+    // The child can emit an error before consuming the oversized request.
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
     let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
     let results = out
         .stdout
         .split(|byte| *byte == b'\n')
