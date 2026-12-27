@@ -286,8 +286,8 @@ fn colon_filters_and_literal_colons() {
             r#"in(user.name, values=["bob", "alice"])"#,
         ),
         ("user.name:*", "user.name=*"),
-        ("source.port:443", r#"source.port="443""#),
-        ("EventID:4688", r#"EventID="4688""#),
+        ("source.port:443", "source.port=443"),
+        ("EventID:4688", "EventID=4688"),
         ("source.ip:192.0.2.1", r#"source.ip="192.0.2.1""#),
         ("event_id: 4624", r#"event_id="4624""#),
         // Rules for Elastic put spaces around the colon.
