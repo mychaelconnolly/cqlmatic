@@ -31,7 +31,7 @@ fn leading_plain_values_work_like_a_bracketed_list() {
     for query in [
         "groupBy(account, region, function=max(size), limit=max)",
         "select(account, region) | region=*",
-        "concat(account, \"-\", region, as=key) | key=*",
+        "concat(account, \"zone\", region, as=key) | key=*",
         "output := coalesce(lower(primary_key), spare_key + 1, \"missing\")",
         "value := coalesce(primary_key, 42)",
         "kvParse(left_payload, right_payload)",
@@ -41,6 +41,70 @@ fn leading_plain_values_work_like_a_bracketed_list() {
     ] {
         expect(query, Outcome::Ready);
     }
+}
+
+#[test]
+fn concat_names_literal_separators_as_fields_in_both_forms() {
+    for (arguments, replacement) in [
+        (
+            "account, \"-\", region",
+            "format(\"%s-%s\", field=[account, region])",
+        ),
+        (
+            "account, \", \", region",
+            "format(\"%s, %s\", field=[account, region])",
+        ),
+        (
+            "account, \" / \", region",
+            "format(\"%s / %s\", field=[account, region])",
+        ),
+        (
+            "account, \" to \", region",
+            "format(\"%s to %s\", field=[account, region])",
+        ),
+        (
+            "account, \"%\", region",
+            "format(\"%s%%%s\", field=[account, region])",
+        ),
+    ] {
+        for query in [
+            format!("joined := concat({arguments})"),
+            format!("joined := concat([{arguments}])"),
+        ] {
+            let result = expect(&query, Outcome::NeedsFix);
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "CQL_CONCAT_SEPARATOR")
+                .unwrap();
+            assert!(
+                diagnostic.message.contains("as a field name"),
+                "{diagnostic:?}"
+            );
+            assert!(
+                diagnostic
+                    .message
+                    .contains(&format!("joined := {replacement}")),
+                "{diagnostic:?}"
+            );
+        }
+        expect(&format!("joined := {replacement}"), Outcome::Ready);
+    }
+    let result = expect("concat([account, \"-\", region])", Outcome::NeedsFix);
+    assert!(result.diagnostics.iter().any(|d| {
+        d.message
+            .contains("_concat := format(\"%s-%s\", field=[account, region])")
+    }));
+    let known = expect(
+        r#""region label" := "west" | concat(account, "region label", region)"#,
+        Outcome::Ready,
+    );
+    assert!(
+        known
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_CONCAT_SEPARATOR")
+    );
 }
 
 #[test]
