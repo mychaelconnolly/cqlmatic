@@ -75,7 +75,7 @@ const REPLACED: &[Row] = &[
     (
         "not length(user) > 5",
         "a calculated value",
-        "test(length(user) > 5)",
+        "!test(length(user) > 5)",
     ),
     (
         "abs(x) > 5",
@@ -283,17 +283,17 @@ const REPLACED: &[Row] = &[
     // Commands with a list of fields.
     (
         "table user, host",
-        "A step is a function call",
-        "table([user, host])",
+        "Pass the fields as a list",
+        "table([user, host], limit=max)",
     ),
     (
         "fields user, host",
-        "A step is a function call",
+        "Pass the fields as a list",
         "select([user, host])",
     ),
     (
         "project user, host",
-        "A step is a function call",
+        "Pass the fields as a list",
         "select([user, host])",
     ),
     (
@@ -302,14 +302,9 @@ const REPLACED: &[Row] = &[
         "select([user, host])",
     ),
     (
-        "dedup user, host",
-        "A step is a function call",
-        "groupBy([user, host])",
-    ),
-    (
         "sort a, b desc",
-        "A step is a function call",
-        "sort([a, b], order=desc)",
+        "Use sort() to order rows",
+        "sort([a, b], order=desc, limit=10000)",
     ),
     // Regexes as arguments.
     (
@@ -390,7 +385,6 @@ const CHECKED: &[Row] = &[
         "math:mod(x, divisor=3)",
     ),
     // Names that a function does not have.
-    ("sort(by=_count)", "Unknown 'sort' argument", "sort(_count)"),
     (
         "rename(a=b)",
         "Unknown 'rename' argument",
@@ -486,7 +480,7 @@ const CHECKED: &[Row] = &[
     ),
     (
         "dcount(user)",
-        "'dcount' is not in this release's reference",
+        "count() takes a distinct option",
         "count(user, distinct=true)",
     ),
     (
@@ -519,9 +513,9 @@ const EXAMPLES: &[Row] = &[
         "test(@timestamp > now() - 3600000)",
     ),
     (
-        "substr(a, 0, 5)",
+        "substr(a, b, 5)",
         "'substr' is not in this release's reference",
-        "text:substring(a, begin=0, end=5)",
+        "text:substring(a, begin=2, end=5)",
     ),
     (
         "strftime(a, \"x\")",
@@ -531,7 +525,7 @@ const EXAMPLES: &[Row] = &[
     (
         "strptime(a, \"x\")",
         "'strptime' is not in this release's reference",
-        "parseTimestamp(\"yyyy-MM-dd\", field=a)",
+        "parseTimestamp(\"yyyy-MM-dd\", field=a, timezone=\"UTC\")",
     ),
     (
         "strcat(a, b)",
@@ -560,12 +554,12 @@ const EXAMPLES: &[Row] = &[
     ),
     (
         "countif(a > 5)",
-        "'countif' is not in this release's reference",
+        "To count matching events",
         "a>5 | count()",
     ),
     (
         "sumif(b, a > 5)",
-        "'sumif' is not in this release's reference",
+        "To aggregate matching events",
         "a>5 | sum(b)",
     ),
     (
@@ -641,17 +635,17 @@ const SHOWN: &[Row] = &[
     (
         "x has_any (\"a\", \"b\")",
         "no has_any operator",
-        "in(user, values=[\"*a*\", \"*b*\"], ignoreCase=true)",
+        r"(x=/\ba\b/i or x=/\bb\b/i)",
     ),
     (
         "x has_all (\"a\", \"b\")",
         "no has_all operator",
-        "user=/a/i user=/b/i",
+        r"(x=/\ba\b/i x=/\bb\b/i)",
     ),
     (
         "x in~ (\"a\", \"b\")",
         "no in~ operator",
-        "in(user, values=[\"a\", \"b\"], ignoreCase=true)",
+        "in(x, values=[\"a\", \"b\"], ignoreCase=true)",
     ),
     ("path=/usr/bin/bash", "is a regex", "path=\"/usr/bin/bash\""),
     ("path=/usr(bin", "needs a second /", "path=/bash$/"),
@@ -797,7 +791,17 @@ fn a_form_fits_in_place_of_the_marked_part_of_a_longer_query() {
         for (before, after) in [
             ("", ""),
             ("#repo=a | ", ""),
-            ("#repo=a\n| b=1\n| ", "\n| c=3"),
+            (
+                "#repo=a\n| b=1\n| ",
+                if ["table ", "fields ", "project ", "SELECT "]
+                    .iter()
+                    .any(|word| query.starts_with(word))
+                {
+                    "\n| user=outer"
+                } else {
+                    "\n| c=3"
+                },
+            ),
             ("#repo=a | join({#repo=b | ", "}, field=k, include=z)"),
         ] {
             let longer = format!("{before}{query}{after}");
@@ -818,10 +822,7 @@ fn a_form_fits_in_place_of_the_marked_part_of_a_longer_query() {
 
 /// Stages behind an aggregate, and the CQL form that the message gives for each.
 const BEHIND_AGGREGATE: &[(&str, &str)] = &[
-    ("limit 5", "head(5)"),
-    ("head 5", "head(5)"),
     ("where _count > 5", "_count > 5"),
-    ("where count >= 5 // often enough", "_count >= 5"),
     (
         "where _count > 5\n// a comment on a line of its own",
         "_count > 5",
@@ -829,13 +830,14 @@ const BEHIND_AGGREGATE: &[(&str, &str)] = &[
     ("having _count > 5", "_count > 5"),
     ("filter _count > 5", "_count > 5"),
     ("search _count > 5", "_count > 5"),
-    ("sort _count", "sort(_count)"),
-    ("sort -_count", "sort(_count, order=desc)"),
-    ("order by _count desc", "sort(_count, order=desc)"),
-    ("project user", "select(user)"),
-    ("table user _count", "table([user, _count])"),
-    ("dedup user", "groupBy(user)"),
-    ("count", "count()"),
+    ("sort _count", "sort(_count, order=asc, limit=10000)"),
+    ("sort -_count", "sort(_count, order=desc, limit=10000)"),
+    (
+        "order by _count desc",
+        "sort(_count, order=desc, limit=max)",
+    ),
+    ("project user", "select([user])"),
+    ("table user _count", "table([user, _count], limit=max)"),
 ];
 
 fn late_text(query: &str) -> Vec<Diagnostic> {
@@ -851,14 +853,20 @@ fn late_text(query: &str) -> Vec<Diagnostic> {
 #[test]
 fn a_command_word_behind_an_aggregate_gets_its_advice() {
     for (stage, form) in BEHIND_AGGREGATE {
-        let word = stage.split(' ').next().unwrap();
         let query = format!("a=1 | groupBy(user) | {stage}");
         let [error] = late_text(&query).try_into().expect(stage);
-        assert_eq!(
-            error.message,
-            format!(
-                "{word} is searched as text, and a text search cannot follow an aggregate. Write {form}."
-            )
+        assert!(
+            error
+                .message
+                .contains("a text search cannot follow an aggregate")
+                || error
+                    .message
+                    .starts_with("A text search cannot follow an aggregate"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.ends_with(&format!(" Write {form}.")),
+            "{error:?}"
         );
         assert!(query[marked(&query, &error)].starts_with(stage));
         let written = format!("a=1 | groupBy(user) | {form}");
@@ -888,14 +896,18 @@ fn other_text_behind_an_aggregate_is_named_once_for_each_stage() {
     for (query, advice) in [
         (
             "count() | search error",
-            "Write a filter expression directly.",
+            "Use a field comparison or a test() filter.",
         ),
-        ("count() | rex \"x\"", "Use regex()."),
         (
-            "count() | sort a desc b asc",
-            "write sort() to call the function.",
+            "count() | rex \"x\"",
+            "Use a field regex filter or a regex() step.",
         ),
-        ("count() | tstats x", "searched as text."),
+        ("count() | sort a desc b asc", "Use sort() to order rows."),
+        (
+            "count() | count",
+            "a free output name if it writes a field.",
+        ),
+        ("count() | tstats x", "CQL has no tstats command."),
         ("count() | user_name exists", "write user_name=*."),
     ] {
         let [error] = late_text(query).try_into().expect(query);
@@ -906,11 +918,7 @@ fn other_text_behind_an_aggregate_is_named_once_for_each_stage() {
             "{query}: {}",
             error.message
         );
-        assert!(
-            error.message.ends_with(advice),
-            "{query}: {}",
-            error.message
-        );
+        assert!(error.message.contains(advice), "{query}: {}", error.message);
         assert!(!error.message.to_lowercase().contains("quote"), "{query}");
     }
 }

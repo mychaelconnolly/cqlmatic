@@ -22,6 +22,8 @@ pub(super) struct Stop {
     pub failure: Failure,
     /// The first byte that it did not read.
     pub pos: usize,
+    /// The end of what it read, without the space and the comments behind it.
+    pub end: usize,
     /// Where the innermost unfinished stage starts.
     pub stage: usize,
     /// Where the filter terms of that stage start.
@@ -34,6 +36,10 @@ pub(super) const UNREAD: &str = "The checker cannot read the query from here on.
 pub(super) const NO_VALUE: &str = "Expected a filter value.";
 pub(super) const NO_NAME: &str = "Expected an identifier.";
 pub(super) const EMPTY_STAGE: &str = "An interior pipeline stage cannot be empty.";
+pub(super) const PAREN_FILTER_CALL: &str =
+    "Filter functions cannot be parenthesized as Boolean expressions; use a pipeline stage.";
+pub(super) const COLON_CALL: &str =
+    "A colon before the opening parenthesis becomes part of the function name.";
 pub(super) const OPEN_REGEX: &str = "Unterminated regular expression. A value that begins with / is a regex and needs a second / at its end, as in path=/bash$/.";
 pub(super) const REGEX_LINES: &str = "A regex literal cannot span lines.";
 pub(super) const BRACKETS: &str = "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.";
@@ -57,25 +63,58 @@ pub(super) fn bare_command_word_hint(word: &str) -> Option<&'static str> {
             " Use groupBy() or count(field=..., distinct=true), or quote it to search for the text.",
         ),
         "where" | "search" => {
-            Some(" Write a filter expression directly, or quote it to search for the text.")
+            Some(" Use a field comparison or a test() filter, or quote it to search for the text.")
         }
         "dedup" => Some(" Use groupBy() or selfJoinFilter(), or quote it to search for the text."),
         "fields" => Some(" Use select() or drop(), or quote it to search for the text."),
         "rex" => Some(" Use regex(), or quote it to search for the text."),
         "spath" => Some(" Use parseJson(), or quote it to search for the text."),
         "lookup" => Some(" Use match(), or quote it to search for the text."),
-        "tstats" => Some(" Quote it if you meant to search for the text."),
-        "eventstats" => {
-            Some(" Use groupBy() to calculate per-group statistics and join them back with join().")
+        "tstats" => {
+            Some(" CQL has no tstats command. Quote it if you meant to search for the text.")
+        }
+        "eventstats" | "inlinestats" => {
+            Some(" Use stats() or groupBy() to combine a total with a row selector.")
         }
         "streamstats" => Some(" Use accumulate() for a running aggregate."),
-        "mvexpand" | "mv-expand" => {
+        "mvexpand" | "mv-expand" | "mv_expand" => {
             Some(" Use split() on the array to emit one event per element.")
         }
         "makeresults" => Some(" Use createEvents() to create temporary events."),
         "inputlookup" => Some(" Use readFile() to read a lookup as events."),
         "appendcols" => Some(" Use join() on a shared field to combine columns."),
         "group_by" => Some(" Use groupBy() to aggregate by field."),
+        "filldown" => Some(
+            " Sort the rows and use accumulate() with selectLast() to carry the last value forward.",
+        ),
+        "fieldsummary" | "getschema" => {
+            Some(" Use fieldstats() to list the fields and how many events have them.")
+        }
+        "addtotals" => Some(" Use an assignment to add the fields."),
+        "addcoltotals" | "appendpipe" => {
+            Some(" Use appendAggregation() to add a row with a total.")
+        }
+        "autoregress" => Some(" Use neighbor() to read values of the row before."),
+        "accum" => Some(" Use accumulate() for a running total."),
+        "trendline" => Some(" Use slidingWindow() for a moving average."),
+        "makecontinuous" | "timeslice" => {
+            Some(" Use bucket() or timeChart() to group events by time.")
+        }
+        "inputcsv" => Some(" Use readFile() to read a lookup as events."),
+        "outputcsv" | "outputlookup" => {
+            Some(" A query returns its result and cannot write a file.")
+        }
+        "makemv" => Some(" Use splitString() to split a text into an array."),
+        "nomv" => Some(" Use concatArray() to join the elements of an array."),
+        "mvcombine" => Some(" Use groupBy() with collect() to gather the values of several rows."),
+        "strcat" => Some(" Use format() or concat() to join values."),
+        "rangemap" => Some(" Use case { ... } to name ranges of values."),
+        "xmlkv" => Some(" Use parseXml() to extract fields from XML."),
+        "parse-kv" => Some(" Use kvParse() to extract key=value pairs."),
+        "erex" => Some(" Use regex() with named groups to extract fields."),
+        "untable" | "xyseries" => Some(" Use transpose() to exchange rows and columns."),
+        "geostats" => Some(" Use worldMap() to show events by location."),
+        "project-keep" | "project-reorder" => Some(" Use select() or table() to choose fields."),
         _ => None,
     }
 }
@@ -413,12 +452,19 @@ fn parse_all(input: &str) -> Result<Parsed> {
             }
             Err(alternative) => {
                 if let Some(failure) = super::advice::explain(input, &alternative) {
-                    return Err(failure);
+                    return Err(super::advice::amend_step_failure(
+                        input,
+                        alternative.stage,
+                        failure,
+                    ));
                 }
             }
         }
     }
-    Err(super::advice::explain(input, &stop).unwrap_or(stop.failure))
+    let failure = super::advice::explain(input, &stop).unwrap_or(stop.failure);
+    Err(super::advice::amend_step_failure(
+        input, stop.stage, failure,
+    ))
 }
 
 /// Reads a complete query without advice, so that advice can try what it is about to suggest.
@@ -445,7 +491,7 @@ pub(super) fn read_value(input: &str, start: usize) -> Option<(Pattern, usize)> 
 pub(super) fn read_expression(input: &str, start: usize, min: u8) -> Option<(Value, usize)> {
     let mut p = Parser::new(input, start, false);
     let value = p.expression(min).ok()?;
-    Some((value, input[..p.pos].trim_end().len()))
+    Some((value, p.end()))
 }
 
 fn unreadable_query_text(input: &str) -> Option<Failure> {
@@ -479,6 +525,7 @@ fn parse_pipeline(
         Err(failure) => {
             return Err(Box::new(Stop {
                 failure,
+                end: p.end(),
                 pos: p.pos,
                 stage: p.stage,
                 terms: p.terms,
@@ -488,7 +535,10 @@ fn parse_pipeline(
     };
     Ok((
         result,
-        p.line_comments,
+        p.comments
+            .into_iter()
+            .filter(|range| input[range.start..].starts_with("//"))
+            .collect(),
         p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
         !p.parameters.is_empty(),
     ))
@@ -507,8 +557,8 @@ struct Parser<'a> {
     /// Where the alternatives after the first start in the last `or`; empty when it had one term.
     or_starts: Vec<usize>,
     mixed_groups: precedence::MixedGroups,
-    /// Byte ranges of skipped `//` comments along the committed parse.
-    line_comments: Vec<std::ops::Range<usize>>,
+    /// Byte ranges of skipped comments along the committed parse.
+    comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
@@ -595,7 +645,7 @@ impl<'a> Parser<'a> {
             bare_text_terms: vec![],
             or_starts: vec![],
             mixed_groups: precedence::MixedGroups::new(),
-            line_comments: Vec::new(),
+            comments: Vec::new(),
             comparisons: Vec::new(),
             strings: Vec::new(),
             parameters: Vec::new(),
@@ -676,21 +726,21 @@ impl Parser<'_> {
     }
     fn rewind(&mut self, pos: usize) {
         self.pos = pos;
-        self.line_comments.retain(|range| range.start < pos);
+        self.comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
         self.parameters.retain(|start| *start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
-        let saved_comments = self.line_comments.len();
+        let saved_comments = self.comments.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
         let saved_parameters = self.parameters.len();
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
-        self.line_comments.truncate(saved_comments);
+        self.comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
         self.parameters.truncate(saved_parameters);
@@ -704,9 +754,10 @@ impl Parser<'_> {
             if self.rest().starts_with("//") {
                 let start = self.pos;
                 self.pos += self.rest().find('\n').unwrap_or(self.rest().len());
-                self.line_comments.push(start..self.pos);
+                self.comments.push(start..self.pos);
             } else if self.rest().starts_with("/*") {
                 if let Some(n) = self.rest()[2..].find("*/") {
+                    self.comments.push(self.pos..self.pos + n + 4);
                     self.pos += n + 4;
                 } else {
                     break;
@@ -715,6 +766,17 @@ impl Parser<'_> {
                 break;
             }
         }
+    }
+    /// The end of what was read, without the space and the comments behind it.
+    fn end(&self) -> usize {
+        let mut end = self.input[..self.pos].trim_end().len();
+        for comment in self.comments.iter().rev() {
+            if comment.end < end {
+                break;
+            }
+            end = self.input[..comment.start].trim_end().len();
+        }
+        end
     }
     fn eat(&mut self, s: &str) -> bool {
         self.space();
@@ -1375,6 +1437,15 @@ impl Parser<'_> {
                 && self.input[first..].starts_with(word)
                 && !word.starts_with('"')
             {
+                let lower = word.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "stats" | "summarize" | "count" | "chart" | "timechart" | "aggregate"
+                ) && !matches!(filter, Filter::Text(_))
+                    && !super::advice::aggregate_phrase(word, &self.input[first..self.pos])
+                {
+                    return Ok(Some(Step::Filter(filter)));
+                }
                 if let Some(function) = crate::catalog::FUNCTIONS
                     .iter()
                     .find(|f| f.name.eq_ignore_ascii_case(word))
@@ -1713,6 +1784,69 @@ impl Parser<'_> {
         }
         Ok(Some(Filter::And(xs)))
     }
+    fn advise_null_phrase(
+        &mut self,
+        terms: &[&Filter],
+        starts: &[usize],
+        index: usize,
+        name: &str,
+    ) -> bool {
+        use super::advice::filter_scope::{source_filter, surrounding_filter};
+
+        let tail = &terms[index..];
+        if !name.chars().any(|c| c.is_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            || !matches!(
+                terms[..index],
+                [] | [Filter::Compare { .. }] | [Filter::Text(Pattern::Any)]
+            )
+        {
+            return false;
+        }
+        let [_, Filter::Text(Pattern::Text(is)), target] = tail else {
+            return false;
+        };
+        let target = match target {
+            Filter::Text(Pattern::Text(word)) => (word, false),
+            Filter::Not(term) => match term.as_ref() {
+                Filter::Text(Pattern::Text(word)) => (word, true),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let op = starts[index + 1];
+        let value = starts[index + 2];
+        let target_source = self.input[value..self.pos].trim_end();
+        if !is.eq_ignore_ascii_case("is")
+            || !target.0.eq_ignore_ascii_case("null")
+            || !self.input[op..value]
+                .strip_prefix(is)
+                .is_some_and(only_whitespace)
+            || after_bare_text(target_source, target.0, target.1) != Some("")
+        {
+            return false;
+        }
+        let start = starts[index] + self.input[starts[index]..op].trim_end().len() - name.len();
+        let end = value + target_source.len();
+        let Some(scope) = surrounding_filter(self.input, self.stage, start..end) else {
+            return false;
+        };
+        let before = &self.input[self.stage..scope.range.start];
+        let after_pipe =
+            before.trim().is_empty() && self.input[..self.stage].trim_end().ends_with('|');
+        if !after_pipe && !source_filter(before) {
+            return false;
+        }
+        let op = if scope.negated != target.1 { "=" } else { "!=" };
+        self.advise(
+            "CQL_OPERATOR_TEXT",
+            format!("This searches event text. Write {}{op}*. To search for the phrase, put it in double quotes.", field(name)),
+            false,
+            Some(scope.range),
+        );
+        true
+    }
+
     fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
         for (index, pair) in terms.windows(2).enumerate() {
             let (name, negated_name) = match pair[0] {
@@ -1736,7 +1870,9 @@ impl Parser<'_> {
             let spelling = &self.input[op_start..op_end];
             let tested = name.as_str();
             let field_name = field_like_identifier(tested);
-            if self.advise_borrowed_words(start, tested, op_start, negated_name) {
+            if self.advise_null_phrase(terms, starts, index, tested)
+                || self.advise_borrowed_words(start, tested, op_start, negated_name)
+            {
                 continue;
             }
             let (code, reason, hint) = match pair[1] {
@@ -1904,8 +2040,12 @@ impl Parser<'_> {
                 {
                     return None;
                 }
-                let value = text_at(op, text, source.starts_with('"'))?;
-                Some(format!("{tested}={value}"))
+                if op == "equals" {
+                    let value = text_at(op, text, source.starts_with('"'))?;
+                    Some(format!("{tested}={value}"))
+                } else {
+                    super::advice::filter_scope::text_operator(tested, op, text, false)
+                }
             }
             _ => None,
         }
@@ -1950,6 +2090,18 @@ impl Parser<'_> {
         self.bare_text_terms.truncate(bare_terms_before);
         Ok(Some(Filter::Or(terms)))
     }
+    fn colon_call(&self) -> bool {
+        let source = self.rest();
+        let end = source.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'));
+        end.is_some_and(|end| {
+            source[end..].starts_with('(')
+                && source[..end].ends_with(':')
+                && source[..end]
+                    .chars()
+                    .any(|c| c.is_alphanumeric() || c == '_')
+        })
+    }
+
     fn primary_filter(&mut self, suffix: &mut LinkSuffix) -> Result<Option<Filter>> {
         self.nested(|p| {
             p.space();
@@ -1982,11 +2134,14 @@ impl Parser<'_> {
                     if let Some((_, range)) = suffix.steps.get(links_before) {
                         return Err(p.link_and_function(suffix, range.clone()));
                     }
-                    return p.fail("Filter functions cannot be parenthesized as Boolean expressions; use a pipeline stage.", false);
+                    return p.fail(PAREN_FILTER_CALL, false);
                 }
                 return Ok(f);
             }
             let start = p.pos;
+            if p.colon_call() {
+                return p.fail(COLON_CALL, false);
+            }
             if let Ok(name) = p.identifier() {
                 if p.rest().starts_with(":'")
                     && p.input[start..p.pos] == name
@@ -2121,6 +2276,7 @@ impl Parser<'_> {
                 return Ok(Some(Filter::Bool(false)));
             }
             let quoted = p.rest().starts_with('"');
+            p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
             if !quoted && let Pattern::Text(word) = &pattern
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())

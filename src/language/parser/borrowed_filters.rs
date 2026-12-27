@@ -245,6 +245,11 @@ fn borrowed_word_hint(
         return None;
     }
     let tested = field(tested);
+    if let Some(form) =
+        super::super::advice::filter_scope::text_operator(&tested, op, text, negated)
+    {
+        return Some(form);
+    }
     let eq = if negated { "!=" } else { "=" };
     let sign = match op {
         "gt" => ">",
@@ -267,7 +272,7 @@ fn borrowed_word_hint(
         };
     }
     // The older table of the parser has these without a negation.
-    if matches!(op, "contains" | "startswith" | "endswith" | "equals") && !negated {
+    if op == "equals" && !negated {
         return None;
     }
     let unequal = matches!(op, "ne" | "is not") != negated;
@@ -301,12 +306,10 @@ fn borrowed_word_hint(
         "has_cs" => (first, last, ""),
         "hasprefix" => (first, "", "i"),
         "hassuffix" => ("", last, "i"),
-        "contains" | "contain" | "icontains" => ("", "", "i"),
+        "contain" | "icontains" => ("", "", "i"),
         "contains_cs" => ("", "", ""),
-        "startswith" => (r"\A", "", "i"),
         "startswith_cs" | "starts with" | "start with" | "beginswith" | "begins with"
         | "begin with" => (r"\A", "", ""),
-        "endswith" => ("", r"\z", "i"),
         "endswith_cs" | "ends with" | "end with" => ("", r"\z", ""),
         "matches" | "matches regex" | "rlike" | "regexp" if quoted => {
             let pattern = regex_text(text).unwrap_or_else(|| "pattern".into());
@@ -414,7 +417,11 @@ impl Parser<'_> {
             .and(&mut LinkSuffix::new(PipelineKind::TopLevel))
             .ok()??;
         // Trimming a line break can extend a comment across a proposed pipe.
-        if !reader.line_comments.is_empty() {
+        if reader
+            .comments
+            .iter()
+            .any(|comment| text[comment.start..].starts_with("//"))
+        {
             return None;
         }
         let after = text
@@ -567,8 +574,17 @@ impl Parser<'_> {
                     let needed = function.required;
                     needed.is_empty() || needed == [*first] && !arg.is_empty()
                 });
+            let scope = super::super::advice::filter_scope::surrounding_filter(
+                self.input,
+                self.stage,
+                start..expression_end,
+            );
             let hint = if !gives_value {
                 format!("Call {}() in its own stage.", function.name)
+            } else if scope.is_none() {
+                "Use test() for this condition. The negation applies to the whole group.".into()
+            } else if scope.as_ref().is_some_and(|scope| scope.negated) {
+                format!("Write !{use_test} to compare.")
             } else if op == "=" {
                 format!(
                     "To calculate the value, write {tested} := {expression}. To compare, use {use_test} in its own stage."
@@ -610,12 +626,30 @@ impl Parser<'_> {
             let hint = arithmetic_hint(source).or_else(|| self.text_arithmetic(source, start));
             if let Some((len, hint)) = hint {
                 covered = start + len;
-                let (from, hint) = if hint.starts_with("test(") {
-                    let not = if negated { "not " } else { "" };
-                    let place = self.step_place(offset..covered, &hint);
-                    (offset, format!("{not}{hint}{place}"))
+                let (range, hint) = if hint.starts_with("test(") {
+                    let scope = super::super::advice::filter_scope::surrounding_filter(
+                        self.input,
+                        self.stage,
+                        start..covered,
+                    );
+                    let Some(scope) = scope else {
+                        self.advise(ARITHMETIC, "This runs a field comparison and searches the rest as event text. Use test() for this condition. The negation applies to the whole group.", false, Some(offset..covered));
+                        continue;
+                    };
+                    let filter = if scope.negated {
+                        format!("not {hint}")
+                    } else {
+                        hint
+                    };
+                    let place = self.step_place(scope.range.clone(), &filter);
+                    let range = if scope.negated {
+                        scope.range
+                    } else {
+                        offset..covered
+                    };
+                    (range, format!("{filter}{place}"))
                 } else {
-                    (start, hint)
+                    (start..covered, hint)
                 };
                 self.advise(
                     ARITHMETIC,
@@ -623,7 +657,7 @@ impl Parser<'_> {
                         "This runs a field comparison and searches the rest as event text. Write {hint}."
                     ),
                     false,
-                    Some(from..covered),
+                    Some(range),
                 );
             }
         }
@@ -772,14 +806,33 @@ impl Parser<'_> {
         if end > self.pos || continues_operand(&self.input[end..]) {
             return false;
         }
-        let Some(hint) = borrowed_word_hint(name, op, &text, quoted, negate) else {
+        let name_end = offset + self.input[offset..next].trim_end().len();
+        let name_start = name_end.saturating_sub(name.len());
+        let Some(scope) = crate::language::advice::filter_scope::surrounding_filter(
+            self.input,
+            self.stage,
+            name_start..end,
+        ) else {
+            self.advise(OPERATOR, "This operator is searched as event text. Use a field comparison. The negation applies to the whole group.", false, Some(offset..end));
+            return true;
+        };
+        let case_insensitive = matches!(op, "contains" | "startswith" | "endswith");
+        let Some(mut hint) = borrowed_word_hint(
+            name,
+            op,
+            &text,
+            quoted,
+            if case_insensitive {
+                scope.negated != negate
+            } else {
+                negate
+            },
+        ) else {
             return false;
         };
-        let hint = if negated_name {
-            format!("not ({hint})")
-        } else {
-            hint
-        };
+        if scope.negated && !case_insensitive {
+            hint = format!("not ({hint})");
+        }
         self.advise(OPERATOR, format!(
             "This operator is searched as event text. Write {hint}. To search for the phrase, put it in double quotes."
         ), false, Some(offset..end));
@@ -943,8 +996,59 @@ impl Parser<'_> {
         })
     }
 
+    pub(super) fn advise_explicit_colon(&mut self, start: usize) {
+        use super::super::advice::filter_scope::{
+            ColonFilter, colon_filter, colon_list_can_be_stage, negate_filter, surrounding_filter,
+        };
+
+        let Some(ColonFilter {
+            range,
+            mut form,
+            inline,
+        }) = colon_filter(self.input, start)
+        else {
+            return;
+        };
+        let Some(scope) = surrounding_filter(self.input, self.stage, range.clone()) else {
+            self.advise(OPERATOR, "A colon here searches event text. Use a field comparison. The negation applies to the whole group.", false, Some(range));
+            return;
+        };
+        let mut separate = false;
+        if let Some(inline) = inline {
+            if colon_list_can_be_stage(self.input, self.stage, &scope.range) {
+                separate = scope.range.end > range.end
+                    || !self.input[self.stage..scope.range.start].trim().is_empty();
+            } else {
+                form = inline;
+            }
+        }
+        if scope.negated {
+            let Some(negated) = negate_filter(&form) else {
+                return;
+            };
+            form = negated;
+        }
+        if separate {
+            form.push_str(" as a step of its own, behind a pipe");
+        }
+        self.advise_colon_hint(
+            if scope.negated { scope.range } else { range },
+            false,
+            &form,
+        );
+    }
+
     /// `name:value`, `name: value` or `name : value`, where `value` starts behind the colon.
     fn advise_colon(&mut self, start: usize, name: &str, value: usize, negated: bool) -> bool {
+        use super::super::advice::filter_scope::colon_filter;
+
+        let name_start = self.input[..value - 1]
+            .trim_end()
+            .len()
+            .saturating_sub(name.len());
+        if colon_filter(self.input, name_start).is_some() {
+            return true;
+        }
         let tested = field(name);
         let named = field_like_identifier(name);
         let tail = self.input[value..self.pos].trim_start();
@@ -1219,10 +1323,76 @@ impl Parser<'_> {
         command: &str,
         filter: &Filter,
     ) -> bool {
-        let Filter::And(terms) = filter else {
-            return false;
+        let terms = match filter {
+            Filter::And(terms) => terms.as_slice(),
+            single => std::slice::from_ref(single),
         };
-        let hint = match (command.to_ascii_lowercase().as_str(), terms.as_slice()) {
+        let hint = match (command.to_ascii_lowercase().as_str(), terms) {
+            ("reverse", [_]) => "Use sort() with order=asc or order=desc to order the rows.".into(),
+            ("uniq", [_]) => "Use groupBy() to keep one row for each value.".into(),
+            ("rare", _) if super::super::advice::rare_phrase(&self.input[start..self.pos]) => {
+                "Use groupBy() and sort() to rank values by count.".into()
+            }
+            ("delta", _) if super::super::advice::delta_phrase(&self.input[start..self.pos]) => {
+                "Use neighbor() after sorting by the field that defines row order.".into()
+            }
+            ("flatten" | "unwind" | "unroll", [_, Filter::Text(Pattern::Text(name))])
+                if expression_name(name) =>
+            {
+                "Use split() on the array to emit one event per element.".into()
+            }
+            ("grok" | "dissect", [_, .., Filter::Text(Pattern::Text(pattern))])
+                if pattern.contains("%{") =>
+            {
+                "Use regex() with named groups to extract fields.".into()
+            }
+            ("parse", _)
+                if self.input[start..self.pos]
+                    .split_whitespace()
+                    .skip(1)
+                    .skip_while(|word| !word.eq_ignore_ascii_case("with"))
+                    .nth(1)
+                    .is_some_and(|pattern| pattern.starts_with(['*', '"'])) =>
+            {
+                "Use regex() with named groups to extract fields.".into()
+            }
+            (
+                "enrich",
+                [
+                    _,
+                    Filter::Text(Pattern::Text(_)),
+                    Filter::Text(Pattern::Text(on)),
+                    Filter::Text(Pattern::Text(name)),
+                    ..,
+                ],
+            ) if on.eq_ignore_ascii_case("on") && expression_name(name) => {
+                format!("Use match() with field={name} to add columns of a lookup file.")
+            }
+            ("kv" | "extract", [_, Filter::Compare { field: option, .. }, ..])
+                if option.eq_ignore_ascii_case("pairdelim")
+                    || option.eq_ignore_ascii_case("kvdelim") =>
+            {
+                "Use kvParse() to extract key=value pairs.".into()
+            }
+            (
+                "bin",
+                [
+                    _,
+                    Filter::Compare {
+                        field: option,
+                        op,
+                        value: Pattern::Text(value),
+                        ..
+                    },
+                    Filter::Text(Pattern::Text(name)),
+                ],
+            ) if option.eq_ignore_ascii_case("span")
+                && op == "="
+                && duration(value)
+                && expression_name(name) =>
+            {
+                "Use bucket() for time buckets, or math:floor() to bin a numeric field.".into()
+            }
             (
                 "group",
                 [
@@ -1234,10 +1404,13 @@ impl Parser<'_> {
                 && expression_name(name)
                 && self.bare_prefix_end(start, &[command, by, name]).is_some() =>
             {
-                format!("Use groupBy({name}) to aggregate rows by field.")
+                "Use groupBy() to aggregate rows by field.".into()
+            }
+            ("chart" | "aggregate", _) if super::super::advice::aggregate_phrase(command, &self.input[start..self.pos]) => {
+                "Use groupBy() with an aggregate function.".into()
             }
             (
-                "chart",
+                "facet",
                 [
                     _,
                     ..,
@@ -1245,11 +1418,13 @@ impl Parser<'_> {
                     Filter::Text(Pattern::Text(name)),
                 ],
             ) if by.eq_ignore_ascii_case("by") && expression_name(name) => {
-                format!(
-                    "Use groupBy({name}) with an aggregate function, or timeChart() for a series over time."
-                )
+                "Use groupBy() with an aggregate function, or timeChart() for a series over time.".into()
             }
-            ("render", [_, Filter::Text(Pattern::Text(kind))]) => {
+            ("render", [_, Filter::Text(Pattern::Text(kind)), rest @ ..])
+                if rest.first().is_none_or(
+                    |term| matches!(term, Filter::Text(Pattern::Text(word)) if word.eq_ignore_ascii_case("with")),
+                ) =>
+            {
                 match kind.to_ascii_lowercase().as_str() {
                     "timechart" | "linechart" | "areachart" => {
                         "Use timeChart() to draw a series over time.".into()
@@ -1277,46 +1452,12 @@ impl Parser<'_> {
                     .starts_with(name.as_str()) =>
             {
                 if command.eq_ignore_ascii_case("let") || command.eq_ignore_ascii_case("set") {
-                    let Pattern::Text(text) = value else {
-                        return false;
-                    };
-                    if op != "=" {
+                    if op != "=" || !matches!(value, Pattern::Text(_)) {
                         return false;
                     }
-                    let source = self.input[start + command.len()..self.pos].trim_start();
-                    let Some(raw) = source
-                        .strip_prefix(name.as_str())
-                        .and_then(|tail| tail.trim_start().strip_prefix('='))
-                        .map(str::trim)
-                    else {
-                        return false;
-                    };
-                    let value = if raw.starts_with('"') {
-                        quote(text)
-                    } else if is_number(text)
-                        || matches!(text.as_str(), "true" | "false")
-                        || expression_name(text)
-                    {
-                        text.clone()
-                    } else {
-                        quote(text)
-                    };
-                    format!("Write {} := {value} to assign a field.", field(name))
+                    "Use an assignment to set a field.".into()
                 } else {
-                    let rhs = match value {
-                        Pattern::Text(text)
-                            if is_number(text) && !matches!(op.as_str(), "=" | "!=") =>
-                        {
-                            text.clone()
-                        }
-                        other => other.render(),
-                    };
-                    let target = if command.eq_ignore_ascii_case("having") && name == "count" {
-                        "_count"
-                    } else {
-                        name
-                    };
-                    format!("Write {}{op}{rhs} directly as a filter.", field(target))
+                    "Use a field comparison or a test() filter.".into()
                 }
             }
             (
@@ -1339,9 +1480,7 @@ impl Parser<'_> {
                     .is_some() =>
             {
                 if command.eq_ignore_ascii_case("bin") && option.eq_ignore_ascii_case("span") {
-                    format!(
-                        "Write bucket(span={value}) for time buckets, or math:floor() to bin a numeric field."
-                    )
+                    "Use bucket() for time buckets, or math:floor() to bin a numeric field.".into()
                 } else if command.eq_ignore_ascii_case("transaction")
                     && option.eq_ignore_ascii_case("maxspan")
                 {

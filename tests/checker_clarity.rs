@@ -344,15 +344,9 @@ fn correlate_export_hint_edge_cases() {
     assert_eq!(qe.len(), 1);
     assert!(qe[0].1.contains("include: [qname]"), "{}", qe[0].1);
 
-    // 6. CQL_DROPPED_FIELD after correlate names correlate (not select/groupBy/bucket),
-    //    and post-correlate rebuild + rename blames the rename (not correlate).
+    // 6. The export warning describes qname. A separate rebuild and rename still reports the drop.
     let cd = diags_by_code(&qexp, "CQL_DROPPED_FIELD");
-    assert_eq!(cd.len(), 1);
-    assert!(
-        cd[0].1.contains("correlate") && !cd[0].1.contains("bucket("),
-        "{}",
-        cd[0].1
-    );
+    assert!(cd.is_empty(), "{cd:?}");
 
     let rebuilt_rename = check(
         r#"correlate(A:{drop(@id)},B:{@timestamp <=> A.@timestamp}) | A.@id:="rebuilt" | rename(A.@id,as=event_id) | A.@id=*"#,
@@ -383,11 +377,11 @@ fn correlate_export_hint_edge_cases() {
     assert_eq!(ia.len(), 1, "{:?}", in_arr.diagnostics);
     assert!(ia[0].1.contains("inside first's pipeline"), "{}", ia[0].1);
 
-    // 8. validate.rs and app.rs agree on drop([@id]) inside branch even after an intervening assignment or under --require-observed.
+    // 8. A later assignment keeps one export warning. Strict mode still reports the drop on its own.
     let after_assign = check(
         "correlate(dns: { kind=dns | drop([@id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | x := 1 | groupBy([dns.@id, x], function=count(), limit=max)",
     );
-    assert_eq!(diags_by_code(&after_assign, "CQL_DROPPED_FIELD").len(), 1);
+    assert!(diags_by_code(&after_assign, "CQL_DROPPED_FIELD").is_empty());
     assert_eq!(
         diags_by_code(&after_assign, "CQL_UNEXPORTED_FIELD").len(),
         1

@@ -657,6 +657,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | limit 20",
         "kind=a | head(20)",
     ),
+    (
+        "CQL_FOREIGN_STEP",
+        "kind=a | fillnull value=0",
+        "kind=a | default(field=[cost, tax], value=0)",
+    ),
     ("CQL_EMPTY_STAGE", "|", "*"),
     (
         "CQL_UNMAPPED_FIELD",

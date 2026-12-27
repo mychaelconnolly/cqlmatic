@@ -3208,7 +3208,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
             assert_eq!(
                 denial(dir.ask(client, gateway, "third-party", "#type=synthetic | limit 20")),
                 format!(
-                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD at line 1, column 19: limit is not a query-language command here and is searched as text. Use head() or tail() to limit rows, or quote it to search for the text."
+                    "{DENY_HEADING}\n- CQL_BARE_COMMAND_WORD at line 1, column 19: Use a row limit. Write head(20). To search for the words, put them in double quotes."
                 )
             );
             assert_eq!(
@@ -3334,7 +3334,6 @@ fn guard_names_reference_gaps_without_predicting_rejection() {
         for (query, advice) in [
             ("head(limt=2)", "Did you mean 'limit'?"),
             ("haed(2)", "Did you mean 'head()'?"),
-            ("md5(address)", "Use 'crypto:md5()'"),
             ("lookup(file=\"sample.csv\")", "See match()"),
         ] {
             let context = note(dir.ask(client, true, "third-party", query));
@@ -3349,6 +3348,16 @@ fn guard_names_reference_gaps_without_predicting_rejection() {
                 assert!(context.contains("Known arguments: limit."), "{context}");
             }
         }
+        let context = note(dir.ask(client, true, "third-party", "md5(address)"));
+        assert!(context.starts_with(NOTE_HEADING), "{context}");
+        assert!(
+            context
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("Write crypto:md5(address)."),
+            "{context}"
+        );
         let mixed = note(dir.ask(client, true, "third-party", "head(limt=2, limit=0)"));
         assert!(mixed.starts_with(REJECT_HEADING), "{mixed}");
         for (query, advice) in [
@@ -3378,6 +3387,21 @@ fn guard_predicts_refusal_for_confirmed_platform_rules() {
         let context = note(dir.ask("codex", true, "third-party", query));
         assert!(context.starts_with(REJECT_HEADING), "{query}: {context}");
     }
+    let context = note(dir.ask(
+        "codex",
+        true,
+        "third-party",
+        "sort(@timestamp, limit=max) | stats([sort(@timestamp), neighbor(depth)])",
+    ));
+    assert!(context.starts_with(REJECT_HEADING), "{context}");
+    assert!(
+        context
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("{sort(@timestamp, order=asc, limit=max) | neighbor(depth)}"),
+        "{context}"
+    );
     assert!(
         dir.ask(
             "codex",

@@ -4,6 +4,7 @@ use crate::{
     contracts::*,
 };
 use std::{
+    cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
@@ -20,6 +21,13 @@ pub struct Report {
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
 pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
+
+pub(crate) fn correlate_drop_message(field: &str) -> String {
+    let shown = named_field(field);
+    format!(
+        "{shown} is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
+    )
+}
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     validate_with_evidence(pipeline, query, Evidence::default())
@@ -71,16 +79,16 @@ pub(crate) fn validate_with_evidence(
     query: &str,
     evidence: Evidence<'_>,
 ) -> Report {
-    check(pipeline, query, evidence, true)
+    check(pipeline, query, evidence, true, None)
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
 pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
-    check(pipeline, query, Evidence::default(), false).status == Acceptance::Accepted
+    check(pipeline, query, Evidence::default(), false, None).status == Acceptance::Accepted
 }
 
-pub(super) fn accepts_ordering_advice(pipeline: &Pipeline, query: &str) -> bool {
-    let report = check(pipeline, query, Evidence::default(), false);
+pub(super) fn ready_for_advice(pipeline: &Pipeline, query: &str) -> bool {
+    let report = check(pipeline, query, Evidence::default(), false, None);
     report.status == Acceptance::Accepted
         && !report
             .diagnostics
@@ -88,7 +96,49 @@ pub(super) fn accepts_ordering_advice(pipeline: &Pipeline, query: &str) -> bool 
             .any(crate::app::is_unanswered_blocking)
 }
 
-fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool) -> Report {
+pub(super) struct CommandInput<'a> {
+    pub start: usize,
+    pub writes: &'a BTreeSet<String>,
+    pub reads: &'a BTreeSet<String>,
+}
+
+struct CommandProbe<'a> {
+    inputs: &'a [CommandInput<'a>],
+    fits: &'a Cell<usize>,
+    foreign: &'a Cell<bool>,
+}
+
+pub(super) fn ready_for_commands(
+    pipeline: &Pipeline,
+    query: &str,
+    inputs: &[CommandInput<'_>],
+) -> bool {
+    let fits = Cell::new(0);
+    let foreign = Cell::new(false);
+    let probe = CommandProbe {
+        inputs,
+        fits: &fits,
+        foreign: &foreign,
+    };
+    let report = check(pipeline, query, Evidence::default(), false, Some(probe));
+    fits.get() == inputs.len()
+        && !foreign.get()
+        && report.status == Acceptance::Accepted
+        && !report.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "CQL_DROPPED_FIELD" | "CQL_UNEXPORTED_FIELD"
+            ) || crate::app::is_unanswered_blocking(diagnostic)
+        })
+}
+
+fn check(
+    pipeline: &Pipeline,
+    query: &str,
+    evidence: Evidence<'_>,
+    advises: bool,
+    command_probe: Option<CommandProbe<'_>>,
+) -> Report {
     let Evidence {
         pattern_samples,
         mapped_field,
@@ -158,6 +208,8 @@ fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool
         listed_reads,
         known_stars,
         advises,
+        command_probe,
+        command_repairs: advice::CommandRepairs::new(&pipeline.step_ranges),
         written: BTreeSet::new(),
     };
     let mut state = PipelineState::default();
@@ -242,6 +294,11 @@ fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool
             "A standard event search can display only the newest 200 events by default. Append count() to count all matches or use tail(limit=N) with a larger limit.",
             None,
         );
+    }
+    if advises && status != Acceptance::Accepted {
+        checker
+            .diagnostics
+            .sort_by_key(|d| d.severity != Severity::Error);
     }
     Report {
         status,
@@ -645,6 +702,8 @@ struct Checker<'a> {
     known_stars: Option<&'a BTreeSet<StarField>>,
     /// Whether messages name the CQL form to write instead.
     advises: bool,
+    command_probe: Option<CommandProbe<'a>>,
+    command_repairs: advice::CommandRepairs<'a>,
     /// Fields that the query wrote itself so far, in any of its pipelines.
     written: BTreeSet<String>,
 }
@@ -670,12 +729,39 @@ impl Checker<'_> {
         }
         self.diagnostics.push(d);
     }
-    /// What to write instead of a function that CQL does not have, as the end of a message.
-    fn foreign_function(&self, c: &Call, scalar: bool) -> String {
-        self.advises
-            .then(|| advice::foreign_function(self.query, c, scalar))
-            .flatten()
-            .unwrap_or_default()
+    fn direct_aggregate_argument(&self, call: &Call) -> bool {
+        !self.aggregate_parents.is_empty()
+            && self.stage_range.is_none_or(|(start, _)| start < call.start)
+    }
+
+    fn assignment_target(&self, call: &Call) -> Option<&str> {
+        let (start, end) = self.stage_range?;
+        (end == call.end).then_some(())?;
+        let before = self.query.get(start..call.start)?.trim_end();
+        before.strip_suffix(":=").map(str::trim)
+    }
+
+    fn unknown_function(&self, call: &Call, scalar: bool) -> String {
+        let suffix = if self.advises {
+            let nested = self.direct_aggregate_argument(call);
+            if let Some(message) = advice::foreign_repair(
+                self.query,
+                call,
+                scalar,
+                nested,
+                self.assignment_target(call),
+            ) {
+                return message;
+            }
+            advice::foreign_function(self.query, call, scalar, nested).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        catalog::unknown_function(
+            &call.name,
+            &suffix,
+            !advice::is_foreign_function(&call.name),
+        )
     }
     fn ordering_advice(&self, before: &[Step], consumer: &Call, kind: &str) -> Option<String> {
         if !self.advises {
@@ -773,13 +859,179 @@ impl Checker<'_> {
                 .stage_range
                 .filter(|_| self.advises)
                 .and_then(|(start, end)| {
-                    let stage = &self.query[start..end];
-                    advice::late_text(stage, &advice, self.projected_input.as_ref())
+                    advice::late_text(self.query, start..end, &advice, self.projected_input.as_ref())
                 })
                 .unwrap_or_else(|| {
                     "Free-text filters must precede the first aggregate; use a field comparison after aggregation.".into()
                 });
             self.emit("CQL_FREE_TEXT_AFTER_AGGREGATE", message, call, false);
+        }
+    }
+    fn show_step_command(&mut self, first_diagnostic: usize) {
+        if !self.advises {
+            return;
+        }
+        let Some((start, end)) = self.stage_range else {
+            return;
+        };
+        let stage = &self.query[start..end];
+        let command = if self.after_aggregate && stage.trim().eq_ignore_ascii_case("count") {
+            None
+        } else {
+            advice::step_command(
+                self.query,
+                start..end,
+                self.projected_input.as_ref(),
+                Some(&self.command_repairs),
+            )
+        };
+        let recognized = command.is_some();
+        let preserve_bare_warning =
+            stage
+                .split_once(char::is_whitespace)
+                .is_some_and(|(command, body)| {
+                    command.eq_ignore_ascii_case("where")
+                        && !body.contains(['=', '<', '>'])
+                        && !body
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("isnotempty(")
+                });
+        let exact = command.as_ref().is_some_and(|message| {
+            message.contains(" Write ") || message.starts_with("Leave out ")
+        });
+        if let Some(message) = command {
+            self.replace_step_message(first_diagnostic, message, preserve_bare_warning);
+        }
+        let diagnostics = &mut self.diagnostics[first_diagnostic..];
+        if !recognized && diagnostics.iter().any(|d| d.message.contains(" Write ")) {
+            return;
+        }
+        for diagnostic in diagnostics {
+            if recognized
+                && matches!(
+                    diagnostic.code.as_str(),
+                    "CQL_FILTER_GLUED_TEXT" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
+                )
+                && let Some((reason, _)) = diagnostic.message.split_once(" Write ")
+            {
+                diagnostic.message = reason.to_owned();
+            }
+            if recognized
+                && diagnostic.code == "CQL_UNSUPPORTED_FUNCTION"
+                && let Some((reason, form)) = diagnostic
+                    .message
+                    .split_once(" In CQL, write ")
+                    .or_else(|| diagnostic.message.split_once(" Write "))
+            {
+                let mut message = reason.to_owned();
+                if !exact {
+                    if let Some((function, _)) = form.split_once('(')
+                        && bare_field(function)
+                        && !reason.contains(&format!("{function}()"))
+                    {
+                        message.push_str(&format!(" Use {function}()."));
+                    }
+                    advice::add_example(stage, &mut message);
+                }
+                diagnostic.message = message;
+            }
+            if exact {
+                continue;
+            }
+            if matches!(
+                diagnostic.code.as_str(),
+                "CQL_BARE_COMMAND_WORD"
+                    | "CQL_BARE_FUNCTION_NAME"
+                    | "CQL_FOREIGN_STEP"
+                    | "CQL_FREE_TEXT_AFTER_AGGREGATE"
+                    | "CQL_SQL_STATEMENT"
+            ) || recognized
+                && matches!(
+                    diagnostic.code.as_str(),
+                    "CQL_FUNCTION_FILTER_COMPOSITION" | "CQL_NUMERIC_FILTER"
+                )
+            {
+                let suffix = diagnostic.message.ends_with(advice::QUOTE_COMMAND);
+                if suffix {
+                    diagnostic
+                        .message
+                        .truncate(diagnostic.message.len() - advice::QUOTE_COMMAND.len());
+                }
+                advice::add_example(stage, &mut diagnostic.message);
+                if suffix {
+                    diagnostic.message.push_str(advice::QUOTE_COMMAND);
+                }
+            }
+        }
+    }
+
+    fn replace_step_message(
+        &mut self,
+        first_diagnostic: usize,
+        mut message: String,
+        preserve_bare_warning: bool,
+    ) {
+        let replacement_codes = [
+            "CQL_FUNCTION_FILTER_COMPOSITION",
+            "CQL_NUMERIC_FILTER",
+            "CQL_FREE_TEXT_AFTER_AGGREGATE",
+            "CQL_SQL_STATEMENT",
+            "CQL_BARE_COMMAND_WORD",
+            "CQL_BARE_FUNCTION_NAME",
+        ];
+        let diagnostics = &self.diagnostics[first_diagnostic..];
+        let replace = replacement_codes.iter().find_map(|code| {
+            diagnostics
+                .iter()
+                .position(|diagnostic| diagnostic.code == *code)
+        });
+        let Some(replace) = replace else {
+            if !self.after_aggregate {
+                message.push_str(advice::QUOTE_COMMAND);
+            }
+            self.emit("CQL_FOREIGN_STEP", message, None, true);
+            return;
+        };
+        let primary = &diagnostics[replace];
+        if primary.code == "CQL_FREE_TEXT_AFTER_AGGREGATE" {
+            message = format!("A text search cannot follow an aggregate. {message}");
+        } else if primary.code == "CQL_BARE_COMMAND_WORD"
+            && !self.after_aggregate
+            && !message.starts_with("Leave out ")
+            && !message.starts_with("Use quoted text to search event contents.")
+        {
+            message.push_str(advice::QUOTE_COMMAND);
+        }
+        if diagnostics[replace].severity == Severity::Error {
+            let stage = self.diagnostics.split_off(first_diagnostic);
+            self.diagnostics
+                .extend(
+                    stage
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, mut diagnostic)| {
+                            if i == replace {
+                                diagnostic.message.clone_from(&message);
+                                Some(diagnostic)
+                            } else if diagnostic.code == "CQL_BARE_COMMAND_WORD"
+                                && preserve_bare_warning
+                            {
+                                Some(diagnostic)
+                            } else if matches!(
+                                diagnostic.code.as_str(),
+                                "CQL_BARE_FUNCTION_NAME"
+                                    | "CQL_BARE_COMMAND_WORD"
+                                    | "CQL_FILTER_FUNCTION"
+                            ) {
+                                None
+                            } else {
+                                Some(diagnostic)
+                            }
+                        }),
+                );
+        } else {
+            self.diagnostics[first_diagnostic + replace].message = message;
         }
     }
     fn unsupported(
@@ -952,9 +1204,7 @@ impl Checker<'_> {
                             "createEvents emits raw strings, so {shown} does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
                         )
                     }
-                    ProjectionOrigin::Correlate => format!(
-                        "{shown} is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
-                    ),
+                    ProjectionOrigin::Correlate => correlate_drop_message(field),
                     ProjectionOrigin::ReadFile => format!(
                         "{shown} is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
                     ),
@@ -1119,6 +1369,7 @@ impl Checker<'_> {
             held.retain(|field| !absent.contains(field));
             absent.clear();
             earlier.extend(named);
+            let first_diagnostic = self.diagnostics.len();
             self.stage_range = p
                 .step_ranges
                 .get(index)
@@ -1228,6 +1479,22 @@ impl Checker<'_> {
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
             self.timestamp_written = timestamp_written;
+            if let Some(probe) = &self.command_probe
+                && let Some((start, _)) = self.stage_range
+                && let Some(input) = probe.inputs.iter().find(|input| start == input.start)
+            {
+                let missing_input = input.reads.iter().any(|field| self.known_absent(field));
+                let occupied_output = input.writes.iter().any(|field| {
+                    self.written.contains(field)
+                        || projected
+                            .as_ref()
+                            .is_some_and(|fields| fields.contains(field))
+                        || self.local_binding(field).is_some()
+                });
+                if !missing_input && !occupied_output {
+                    probe.fits.set(probe.fits.get() + 1);
+                }
+            }
             if linked && !matches!(step, Step::Link { .. }) {
                 if context == QueryContext::Mandatory {
                     self.emit("CQL_LINK_ORDER", LINK_ORDER, None, false);
@@ -1315,7 +1582,15 @@ impl Checker<'_> {
             match step {
                 Step::Filter(f) => {
                     let previous = std::mem::take(&mut self.fields);
-                    self.filter(f, tables, true, false, false);
+                    self.filter(f, tables, true, false, None, false);
+                    self.show_step_command(first_diagnostic);
+                    if let Some(probe) = &self.command_probe
+                        && !probe.foreign.get()
+                        && let Some((start, end)) = self.stage_range
+                        && advice::recognizes_step(self.query, start..end)
+                    {
+                        probe.foreign.set(true);
+                    }
                     if !after_aggregate {
                         self.check_or_free_text(f);
                     }
@@ -1354,9 +1629,35 @@ impl Checker<'_> {
                             resolved.function.name != "eval"
                                 && resolved.function.argument_kind("as").is_none()
                         }) {
+                            let repair = self
+                                .advises
+                                .then(|| {
+                                    let spec = catalog::function(&call.name)?;
+                                    if spec.name == "neighbor" {
+                                        let mut corrected = call.clone();
+                                        corrected.args.push(Arg {
+                                            name: Some("as".into()),
+                                            value: Value::String(field.clone()),
+                                        });
+                                        advice::neighbor_repair(
+                                            &corrected,
+                                            false,
+                                            self.aggregate_input,
+                                        )
+                                    } else {
+                                        advice::borrowed_call(
+                                            spec,
+                                            self.query,
+                                            call,
+                                            true,
+                                            self.aggregate_input,
+                                        )
+                                    }
+                                })
+                                .flatten();
                             self.emit(
                                 "CQL_ASSIGN_ALIAS",
-                                "Direct assignment requires a function with an as parameter.",
+                                repair.unwrap_or_else(|| "Direct assignment requires a function with an as parameter.".into()),
                                 Some(call),
                                 false,
                             );
@@ -1609,14 +1910,9 @@ impl Checker<'_> {
                 Step::Call(c) => {
                     let Some(spec) = catalog::function(&c.name) else {
                         lower = None;
-                        let advice = self.foreign_function(c, false);
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
-                            catalog::unknown_function(
-                                &c.name,
-                                &advice,
-                                !advice::is_foreign_function(&c.name),
-                            ),
+                            self.unknown_function(c, false),
                             Some(c),
                             false,
                         );
@@ -2632,6 +2928,23 @@ impl Checker<'_> {
                         true,
                     );
                 }
+                if let Some(field) = alternatives.iter().find_map(|x| match x {
+                    Filter::Compare { field, .. } => Some(field.as_str()),
+                    _ => None,
+                }) && let Some(regex) = alternatives.iter().find_map(|x| match x {
+                    Filter::Text(pattern @ Pattern::Regex { .. }) => Some(pattern.render()),
+                    _ => None,
+                }) {
+                    self.emit(
+                        "CQL_OR_FREE_TEXT",
+                        format!(
+                            "In an or expression, {regex} searches the whole event. Repeat the field name ({}={regex}) to search that field.",
+                            super::ast::field(field)
+                        ),
+                        None,
+                        true,
+                    );
+                }
                 for alt in alternatives {
                     if !matches!(alt, Filter::Compare { .. } | Filter::Text(_)) {
                         self.check_or_free_text(alt);
@@ -2905,7 +3218,8 @@ impl Checker<'_> {
         tables: &mut BTreeSet<String>,
         allows_global: bool,
         negated: bool,
-        in_or: bool,
+        alternatives: Option<(&[Filter], bool)>,
+        rewritten: bool,
     ) {
         if !self.narrowed
             && match f {
@@ -2927,13 +3241,20 @@ impl Checker<'_> {
                     value,
                     matches!(op.as_str(), "=" | "!=" | "like"),
                     allows_global && op == "=",
-                    !in_or && (negated || op == "!="),
+                    alternatives.is_none() && (negated || op == "!="),
                 );
                 if let Pattern::Text(text) = value
                     && matches!(op.as_str(), "=" | "!=")
                 {
                     let values = std::slice::from_ref(text);
-                    self.check_text_patterns(field, values, (op == "!=") != negated, false, None);
+                    self.check_text_patterns(
+                        field,
+                        values,
+                        (op == "!=") != negated,
+                        false,
+                        None,
+                        alternatives.and_then(|(arms, positive)| positive.then_some(arms)),
+                    );
                 }
                 if let Pattern::Text(literal) = value {
                     if matches!(field.as_str(), "@timestamp" | "@ingesttimestamp") {
@@ -2977,17 +3298,27 @@ impl Checker<'_> {
                         false,
                     );
                 }
-                if xs.iter().any(Filter::has_call) {
+                let mut rewritten = rewritten;
+                if !rewritten && xs.iter().any(Filter::has_call) {
+                    let repair = (self.advises && !negated)
+                        .then(|| advice::filter_composition(f))
+                        .flatten();
+                    rewritten = repair.is_some();
                     self.emit(
                         "CQL_FUNCTION_FILTER_COMPOSITION",
-                        "AND and OR cannot combine function calls; use a pipe for conjunctions or case for alternatives.",
+                        repair.unwrap_or_else(|| "AND and OR cannot combine function calls. Use a pipe for conjunctions or case for alternatives.".into()),
                         None,
                         false,
                     );
                 }
                 let allows_global = allows_global && !is_or;
                 for x in xs {
-                    self.filter(x, tables, allows_global, negated, in_or || is_or)
+                    let alternatives = if is_or {
+                        Some((xs.as_slice(), !negated))
+                    } else {
+                        alternatives
+                    };
+                    self.filter(x, tables, allows_global, negated, alternatives, rewritten)
                 }
             }
             Filter::Not(x) => {
@@ -3000,7 +3331,7 @@ impl Checker<'_> {
                         false,
                     );
                 }
-                self.filter(x, tables, false, true, in_or)
+                self.filter(x, tables, false, true, alternatives, rewritten)
             }
             Filter::Call(c) => {
                 if let Some(resolved) = catalog::resolve(c)
@@ -3016,7 +3347,7 @@ impl Checker<'_> {
                             Some(c),
                             false,
                         );
-                    } else {
+                    } else if !rewritten {
                         self.emit(
                             "CQL_FILTER_FUNCTION",
                             "This function cannot be used as a boolean filter.",
@@ -3025,13 +3356,30 @@ impl Checker<'_> {
                         );
                     }
                 }
+                let before = self.diagnostics.len();
                 self.function(c, tables, false, negated, false);
+                if self.advises
+                    && let Some((start, _)) = self.stage_range
+                    && advice::filter_scope::foreign_predicate(&c.name)
+                {
+                    for diagnostic in &mut self.diagnostics[before..] {
+                        if diagnostic.code == "CQL_UNSUPPORTED_FUNCTION" {
+                            advice::filter_scope::predicate_message(
+                                self.query,
+                                start,
+                                c.start..c.end,
+                                c,
+                                &mut diagnostic.message,
+                            );
+                        }
+                    }
+                }
             }
             Filter::Text(p) => {
                 if matches!(p, Pattern::Text(_)) || matches!(p, Pattern::Regex { .. }) {
                     self.free_text(None);
                 }
-                self.pattern(p, true, false, negated && !in_or);
+                self.pattern(p, true, false, negated && alternatives.is_none());
             }
             Filter::Bool(_) => {}
         }
@@ -3045,6 +3393,7 @@ impl Checker<'_> {
         negative: bool,
         ignore_case: bool,
         call: Option<&Call>,
+        alternatives: Option<&[Filter]>,
     ) {
         let Some(observed) = self.pattern_samples else {
             return;
@@ -3111,6 +3460,12 @@ impl Checker<'_> {
         let calls = !parts.is_empty();
         parts.append(&mut terms);
         let form = match parts.as_slice() {
+            [one] if networks && let Some(alternatives) = alternatives => {
+                network_case(alternatives, &name, values, one, negative).map_or_else(
+                    || format!("one branch per alternative, for example case {{ a=1; {one} }}"),
+                    |case| format!("the stage {case}"),
+                )
+            }
             [one] if calls => format!("the stage {one}"),
             [one] => one.clone(),
             all if calls && negative => format!("the stages {}", all.join(" | ")),
@@ -3379,20 +3734,10 @@ impl Checker<'_> {
                 }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {
-                    let mut format = String::new();
-                    let mut fields = Vec::new();
-                    let message = if append_format_parts(v, &mut format, &mut fields)
-                        && !fields.is_empty()
-                    {
-                        format!(
-                            "Arithmetic with text produces no value. To join the text, use format({}, field=[{}]).",
-                            quote(&format),
-                            fields.join(", ")
-                        )
-                    } else {
-                        "Arithmetic with text produces no value. Use format() to join text.".into()
-                    };
-                    Some(message)
+                    let call = joined_text(v).unwrap_or_else(|| "format()".into());
+                    Some(format!(
+                        "Arithmetic with text produces no value. To join the text, use {call}."
+                    ))
                 } else if matches!(op.as_str(), "-" | "*" | "/" | "%")
                     && (nonnumeric_text(left) || nonnumeric_text(right))
                 {
@@ -3580,10 +3925,9 @@ impl Checker<'_> {
     ) -> BTreeMap<String, &'a Value> {
         let Some(resolved) = catalog::resolve(c) else {
             self.opaque_reads = true;
-            let advice = self.foreign_function(c, scalar);
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
-                catalog::unknown_function(&c.name, &advice, !advice::is_foreign_function(&c.name)),
+                self.unknown_function(c, scalar),
                 Some(c),
                 false,
             );
@@ -3599,19 +3943,123 @@ impl Checker<'_> {
             );
         }
         let mut counted = false;
+        let mut repaired_count = false;
+        let nested = self.direct_aggregate_argument(c);
+        let borrowed = if self.advises
+            && !nested
+            && resolved.diagnostics.iter().any(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "CQL_ARGUMENT_COUNT" | "CQL_ARGUMENT_UNKNOWN"
+                )
+            }) {
+            advice::borrowed_call(
+                spec,
+                self.query,
+                c,
+                self.assignment_target(c).is_some(),
+                self.aggregate_input,
+            )
+        } else {
+            None
+        };
+        let mut borrowed_shown = false;
+        let neighbor = if self.advises
+            && spec.name == "neighbor"
+            && resolved
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_UNKNOWN")
+        {
+            advice::neighbor_repair(c, nested, self.aggregate_input)
+        } else {
+            None
+        };
+        let mut neighbor_shown = false;
+        let mut repaired = BTreeSet::new();
+        let mut repaired_names = false;
+        let mut unknown = resolved.ordered.iter().filter_map(|(name, value)| {
+            spec.argument_kind(name)
+                .is_none()
+                .then_some((name.as_str(), *value))
+        });
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {
+                "CQL_ARGUMENT_UNKNOWN" | "CQL_ARGUMENT_COUNT" if borrowed.is_some() => {
+                    if std::mem::replace(&mut borrowed_shown, true) {
+                        continue;
+                    }
+                    diagnostic
+                        .message
+                        .clone_from(borrowed.as_ref().expect("a rewrite"));
+                }
+                "CQL_ARGUMENT_REQUIRED" if borrowed_shown => continue,
+                "CQL_ARGUMENT_COUNT" if repaired_count => continue,
                 "CQL_ARGUMENT_COUNT" if self.advises => {
                     // One message covers all the arguments of the call.
                     if std::mem::replace(&mut counted, true) {
                         continue;
                     }
-                    diagnostic.message = advice::unnamed_arguments(spec, self.query, c, false);
+                    (diagnostic.message, repaired_count) =
+                        advice::unnamed_arguments(spec, self.query, c, false);
                 }
                 "CQL_ARGUMENT_UNKNOWN" if self.advises => {
-                    diagnostic.message +=
-                        &advice::unknown_argument(spec, self.query, c, &resolved.arguments)
-                            .unwrap_or_default();
+                    if repaired_names {
+                        continue;
+                    }
+                    if let Some(message) = &neighbor {
+                        if std::mem::replace(&mut neighbor_shown, true) {
+                            continue;
+                        }
+                        diagnostic.message.clone_from(message);
+                    } else if let Some((name, value)) = unknown.next() {
+                        let conditional = matches!(spec.name, "count" | "sum")
+                            .then(|| c.args.iter().find(|arg| std::ptr::eq(&arg.value, value)))
+                            .flatten()
+                            .and_then(|arg| {
+                                advice::conditional_aggregate(
+                                    self.query,
+                                    c,
+                                    arg,
+                                    nested,
+                                    self.assignment_target(c),
+                                )
+                            });
+                        if let Some(message) = conditional {
+                            diagnostic.message = message;
+                            repaired.insert("field");
+                        } else if let Some((message, arguments)) =
+                            advice::argument_repair(spec, self.query, c, name, self.stage_range)
+                        {
+                            diagnostic.message = message;
+                            repaired_count |=
+                                matches!(spec.name, "if" | "test") && !arguments.is_empty();
+                            repaired_names = arguments.len() > 1;
+                            repaired.extend(arguments);
+                        } else if matches!(
+                            (spec.name, name),
+                            ("partition", "by") | ("accumulate", "groupBy")
+                        ) {
+                            diagnostic.message = format!(
+                                "{}() has no '{name}' argument. Put the function in a groupBy() pipeline and sort by the field that orders the rows.",
+                                spec.name
+                            );
+                        } else {
+                            diagnostic.message +=
+                                &advice::unknown_argument(spec, self.query, c, &resolved.arguments)
+                                    .unwrap_or_default();
+                        }
+                    }
+                }
+                "CQL_ARGUMENT_REQUIRED"
+                    if repaired_count
+                        || (neighbor_shown && !resolved.arguments.contains_key("include"))
+                        || repaired.iter().any(|argument| {
+                            diagnostic.message
+                                == format!("'{}' requires argument '{argument}'.", spec.name)
+                        }) =>
+                {
+                    continue;
                 }
                 _ => {}
             }
@@ -3647,7 +4095,7 @@ impl Checker<'_> {
             let values: Vec<_> = values.iter().filter_map(Value::string_value).collect();
             let ignore_case =
                 args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
-            self.check_text_patterns(name, &values, negated, ignore_case, Some(c));
+            self.check_text_patterns(name, &values, negated, ignore_case, Some(c), None);
         }
         if spec.name == "test"
             && let Some(Value::Binary {
@@ -3958,16 +4406,18 @@ impl Checker<'_> {
                 );
             }
         }
-        if spec.name == "neighbor" {
+        if spec.name == "neighbor" && !neighbor_shown {
             if !self.aggregate_input && !self.synthetic_input {
-                self.emit(
-                    "CQL_NEIGHBOR_ORDER",
-                    "neighbor requires a preceding aggregate; supply an explicit sort/head order for reproducible comparisons.",
-                    Some(c),
-                    false,
-                );
-            }
-            if !self.ordered_input {
+                let message = self
+                    .advises
+                    .then(|| advice::ordered_sequence(c, nested))
+                    .flatten()
+                    .map_or_else(
+                        || "neighbor() needs a preceding aggregate that orders the events.".into(),
+                        |form| format!("neighbor() needs ordered events. Write {form}."),
+                    );
+                self.emit("CQL_NEIGHBOR_ORDER", message, Some(c), false);
+            } else if !self.ordered_input {
                 let message = if self.synthetic_input && !self.aggregate_input {
                     "createEvents output has no qualified row order. Sort explicitly when the neighbor relationship depends on order."
                 } else {
@@ -3984,12 +4434,27 @@ impl Checker<'_> {
                 false,
             );
         }
-        if matches!(
-            spec.name,
-            "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
-        ) {
+        if !borrowed_shown
+            && matches!(
+                spec.name,
+                "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
+            )
+        {
             if !self.aggregate_input && !self.synthetic_input {
-                self.emit("CQL_SEQUENCE_PLACEMENT", "Sequence functions require a preceding aggregation that establishes the input stream order.", Some(c), false);
+                let message = self
+                    .advises
+                    .then(|| advice::ordered_sequence(c, nested))
+                    .flatten()
+                    .map_or_else(
+                        || {
+                            format!(
+                                "{}() needs a preceding aggregate that orders the events.",
+                                spec.name
+                            )
+                        },
+                        |form| format!("{}() needs ordered events. Write {form}.", spec.name),
+                    );
+                self.emit("CQL_SEQUENCE_PLACEMENT", message, Some(c), false);
             } else if !self.ordered_input {
                 let message = if self.synthetic_input && !self.aggregate_input {
                     "createEvents output has no statically established row order; verify ordering before sequence analysis."
@@ -4036,23 +4501,6 @@ impl Checker<'_> {
                 Some(c),
                 false,
             );
-        }
-        if spec.name == "stats"
-            && let Some(value) = known_args.get("function")
-        {
-            let functions = match *value {
-                Value::Array(xs) => xs.as_slice(),
-                value => std::slice::from_ref(value),
-            };
-            if functions.iter().enumerate().any(|(i, function)| {
-                contains_sequence(function)
-                    && functions
-                        .iter()
-                        .enumerate()
-                        .any(|(j, sibling)| i != j && !single_aggregate(sibling))
-            }) {
-                self.emit("CQL_SEQUENCE_STATS", "A sequence function cannot share stats with another function that can output multiple events.", Some(c), false);
-            }
         }
         let events = function_list::Events {
             hold: &|field| self.holds(field),
@@ -4408,20 +4856,26 @@ impl Checker<'_> {
             "neighbor" => &[("distance", 10000)][..],
             _ => &[],
         } {
-            if let Some(value) = args.get(*key)
-                && !has_parameter(value)
-                && value
-                    .unsigned_integer()
-                    .is_some_and(|n| n == 0 || n > *maximum)
+            if let Some(n) = known_args
+                .get(*key)
+                .and_then(|value| value.unsigned_integer())
+                && (n == 0 || n > *maximum)
             {
-                self.emit(
-                    "CQL_ARGUMENT_RANGE",
+                let message = if *key == "limit" && matches!(spec.name, "bucket" | "timeChart") {
+                    let correction = if n == 0 {
+                        ""
+                    } else {
+                        " Write limit=500 for the maximum."
+                    };
+                    format!(
+                        "limit counts series and must be between 1 and 500.{correction} Set span to change the time bucket width."
+                    )
+                } else {
                     format!(
                         "'{key}' must be in 1..={maximum}, or its explicitly supported sentinel."
-                    ),
-                    Some(c),
-                    false,
-                );
+                    )
+                };
+                self.emit("CQL_ARGUMENT_RANGE", message, Some(c), false);
             }
         }
         if matches!(spec.name, "bucket" | "timeChart") {
@@ -4750,9 +5204,13 @@ impl Checker<'_> {
                 )
                 && numeric_literal(value).is_none()
             {
+                let advice = self
+                    .stage_range
+                    .filter(|_| self.advises)
+                    .and_then(|stage| advice::computed_field(self.query, stage, c, value, nested));
                 self.unsupported(
                     "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION",
-                    "formatTime takes a field name or a number. Assign the computed value first, then pass that field to formatTime.",
+                    advice.unwrap_or_else(|| "formatTime takes a field name or a number. Assign the value to a field first.".into()),
                     Some(c),
                     false,
                 );
@@ -4765,6 +5223,12 @@ impl Checker<'_> {
                 && !text.strip_suffix("[]").unwrap_or(text).contains("[]")
                 && !super::ast::bare_array_path(text)
             {
+                if suffixed_array_argument(spec.name) == Some(name)
+                    && !text.ends_with("[]")
+                    && array_path_spelling(text).is_some()
+                {
+                    continue;
+                }
                 let message = super::ast::quote_array_members(text).map_or_else(
                     || format!("Use a quoted array path for '{name}', such as \"items[0].labels[]\". Put backticks around special members."),
                     |path| format!("Put backticks around special array members. Write {name}={}.", quote(&path)),
@@ -4831,7 +5295,51 @@ impl Checker<'_> {
                 };
                 let advice = (self.advises && spec.name == "sort" && name == "field")
                     .then(|| advice::sort_order(value))
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        if !self.advises || !matches!(spec.name, "sum" | "count") || name != "field"
+                        {
+                            return None;
+                        }
+                        let arg = c.args.iter().find(|arg| std::ptr::eq(&arg.value, *value))?;
+                        advice::conditional_aggregate(
+                            self.query, c, arg, nested, self.assignment_target(c),
+                        )
+                    })
+                    .or_else(|| {
+                        (self.advises
+                            && name == "field"
+                            && matches!(spec.name, "lower" | "groupBy"))
+                        .then(|| advice::field_argument(spec, c, value))
+                        .flatten()
+                    })
+                    .or_else(|| {
+                        if !self.advises { return None; }
+                        if spec.name == "sankey" && name == "weight" {
+                            let weight = field(catalog::static_field_name(value)?);
+                            return Some(format!("sankey() takes an aggregate for weight. Write weight=sum({weight})."));
+                        }
+                        if matches!(spec.name, "bucket" | "timeChart") && name == "limit" && value.text() == Some("max") {
+                            return Some("limit counts series and must be between 1 and 500. Write limit=500 for the maximum. Set span to change the time bucket width.".into());
+                        }
+                        if matches!(kind, "f" | "F") &&
+                            (complex || spec.name == "communityId" && name == "proto" && numeric_literal(value).is_some())
+                        {
+                            if spec.effect == Effect::Aggregate
+                                && matches!(value, Value::Binary { op, .. } if advice::comparison_operator(op))
+                            {
+                                return None;
+                            }
+                            let stage = self.stage_range?;
+                            let repair = advice::computed_field(self.query, stage, c, value, nested)?;
+                            return Some(if spec.name == "communityId" && name == "proto" {
+                                format!("Argument 'proto' names a field that holds the value. {repair}")
+                            } else {
+                                repair
+                            });
+                        }
+                        None
+                    });
                 emit(
                     self,
                     if complex {
@@ -4839,9 +5347,7 @@ impl Checker<'_> {
                     } else {
                         "CQL_ARGUMENT_TYPE"
                     },
-                    advice.unwrap_or_else(|| {
-                        format!("Argument '{name}' does not match profile type '{kind}'.")
-                    }),
+                    advice.unwrap_or_else(|| argument_type_message(name, kind, value)),
                     Some(c),
                     false,
                 );
@@ -5147,6 +5653,7 @@ impl Checker<'_> {
                 );
             }
             if matches!(spec.name, "array:eval" | "objectArray:eval")
+                && !repaired.contains("asArray")
                 && let (Some(output), Some(function)) = (
                     args.get("asArray")
                         .or_else(|| args.get("array"))
@@ -5178,9 +5685,18 @@ impl Checker<'_> {
             }
         }
         for rule in catalog::parameter_rules(spec.name) {
+            if neighbor_shown && rule.name == "direction" {
+                continue;
+            }
             let Some(value) = args.get(&rule.name) else {
                 continue;
             };
+            if rule.name == "limit"
+                && matches!(spec.name, "bucket" | "timeChart")
+                && value.unsigned_integer().is_some()
+            {
+                continue;
+            }
             let kind = spec.argument_kind(&rule.name).unwrap_or("");
             let values = value.items();
             if !rule.choices.is_empty()
@@ -5378,23 +5894,31 @@ impl Checker<'_> {
         args
     }
     fn array_name_values(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
-        let name = match function {
-            "array:contains" | "array:length" | "array:regex" => "array",
-            "array:sort"
-            | "array:dedup"
-            | "array:rename"
-            | "matchAsArray"
-            | "bitfield:extractFlagsAsArray" => "asArray",
-            _ => return,
+        let Some(name) = suffixed_array_argument(function) else {
+            return;
         };
         if let Some(spelling) = args.get(name).and_then(|value| match value {
             Value::ArrayPath { spelling, .. } => Some(spelling.as_str()),
             other => catalog::static_field_name(other),
         }) && !spelling.ends_with("[]")
         {
+            let own = array_path_spelling(spelling);
+            if own.is_none() && !spelling.contains("[]") {
+                // The check of the argument types names what is wrong with this path.
+                return;
+            }
+            let form = own.map_or_else(String::new, |own| {
+                let form = if self.advises && function == "array:length" {
+                    advice::array_name_repair(self.query, call, &own)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| quote(&format!("{own}[]")));
+                format!(" Write {form}.")
+            });
             self.emit(
                 "CQL_ARGUMENT_TYPE",
-                format!("Argument '{name}' requires a quoted array name ending in [], such as \"tags[]\"."),
+                format!("Argument '{name}' requires a quoted array name ending in [].{form}"),
                 Some(call),
                 false,
             );
@@ -5777,6 +6301,21 @@ impl Checker<'_> {
             },
             ("formatTime", Some(format)) => match time_format_conversion(format) {
                 None => {
+                    if let Some(mut message) = advice::time_conversion(format) {
+                        if self.advises
+                            && format == "%w"
+                            && let Some((start, end)) = self.stage_range
+                            && end == call.end
+                            && (start == call.start || self.assignment_target(call).is_some())
+                            && let Some(form) =
+                                advice::sunday_zero(args, self.assignment_target(call))
+                            && advice::replacement_ready(self.query, start..end, &form)
+                        {
+                            message.push_str(&format!(" Write {form}."));
+                        }
+                        self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
+                        return;
+                    }
                     "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
                 }
                 Some(_) => {
@@ -6381,6 +6920,16 @@ impl Checker<'_> {
                 .get("globalConstraints")
                 .is_none_or(|value| !has_parameter(value) && catalog::fields(value).is_empty())
             && !connected_correlation(&names, &graph)
+            && !(self.advises
+                && ["field", "on", "by", "key", "keys", "join"]
+                    .into_iter()
+                    .any(|name| {
+                        args.contains_key(name)
+                            && catalog::function("correlate").is_some_and(|spec| {
+                                advice::argument_repair(spec, self.query, call, name, None)
+                                    .is_some()
+                            })
+                    }))
         {
             self.emit("CQL_CORRELATION_UNLINKED", "Connect all mandatory queries with equality links (<=>) or shared globalConstraints.", Some(call), false);
         }
@@ -6506,6 +7055,33 @@ impl Checker<'_> {
         match v {
             Value::Parameter(_) => self.value(v, tables),
             Value::Array(xs) => {
+                let conflict = sequence_list_conflict(xs);
+                let stats = self.aggregate_parents.last() == Some(&"stats");
+                if conflict {
+                    let message = if self.advises {
+                        advice::sequence_list_repair(xs)
+                    } else {
+                        "A sequence function cannot share a list with another multirow result."
+                            .into()
+                    };
+                    let code = if stats {
+                        "CQL_SEQUENCE_STATS"
+                    } else {
+                        "CQL_SEQUENCE_AGGREGATE_LIST"
+                    };
+                    self.emit(code, message, Some(c), false);
+                } else if stats
+                    && xs.iter().enumerate().any(|(i, value)| {
+                        contains_holt_winters(value)
+                            && xs
+                                .iter()
+                                .enumerate()
+                                .any(|(j, other)| i != j && !single_aggregate(other))
+                    })
+                {
+                    self.emit("CQL_SEQUENCE_STATS", "A sequence function cannot share stats with another function that can output multiple events.", Some(c), false);
+                }
+                let children_start = self.diagnostics.len();
                 for x in xs {
                     if matches!(x, Value::Array(_)) {
                         self.emit(
@@ -6516,6 +7092,20 @@ impl Checker<'_> {
                         );
                     }
                     self.aggregates(x, c, tables)
+                }
+                if conflict {
+                    let mut children = self.diagnostics.split_off(children_start);
+                    children.retain(|d| {
+                        !matches!(
+                            d.code.as_str(),
+                            "CQL_NEIGHBOR_ORDER" | "CQL_NEIGHBOR_UNORDERED"
+                                | "CQL_SEQUENCE_PLACEMENT" | "CQL_SEQUENCE_ORDER"
+                        ) || !d.span.as_ref().is_some_and(|span| xs.iter().any(|v| {
+                            matches!(v, Value::Call(call) if call.start == span.start && call.end == span.end
+                                && catalog::function(&call.name).is_some_and(|f| list_sequence(f.name)))
+                        }))
+                    });
+                    self.diagnostics.extend(children);
                 }
             }
             Value::Call(f)
@@ -6641,12 +7231,17 @@ impl Checker<'_> {
         } else if flags.chars().any(|flag| !"imdF".contains(flag))
             || flags.chars().collect::<BTreeSet<_>>().len() != flags.len()
         {
-            self.unsupported(
-                "CQL_UNSUPPORTED_REGEX_FLAGS",
-                "Function regex flags must be distinct i, m, d or F.",
-                c,
-                false,
-            );
+            let replacement = flags.replace('s', "d");
+            let message = if self.advises
+                && replacement != flags
+                && replacement.bytes().all(|flag| b"imdF".contains(&flag))
+                && replacement.bytes().collect::<BTreeSet<_>>().len() == replacement.len()
+            {
+                format!("d is the flag for dot matching line breaks. Write flags={replacement}.")
+            } else {
+                "Function regex flags must be distinct i, m, d or F.".into()
+            };
+            self.unsupported("CQL_UNSUPPORTED_REGEX_FLAGS", message, c, false);
         }
         let analysis = regex_analysis_with_case(pattern, flags.contains('i'));
         if reject_capture
@@ -6848,13 +7443,20 @@ fn nonnumeric_text(value: &Value) -> bool {
     matches!(value, Value::String(text) if text.trim().parse::<f64>().is_err())
 }
 
-fn sum_has_text(value: &Value) -> bool {
+pub(super) fn sum_has_text(value: &Value) -> bool {
     match value {
         Value::Binary {
             left, op, right, ..
         } if op == "+" => sum_has_text(left) || sum_has_text(right),
         value => nonnumeric_text(value),
     }
+}
+
+/// The `format()` call that joins the parts of `user + "@" + host`.
+pub(super) fn joined_text(value: &Value) -> Option<String> {
+    let (mut format, mut fields) = (String::new(), Vec::new());
+    (append_format_parts(value, &mut format, &mut fields) && !fields.is_empty())
+        .then(|| format!("format({}, field=[{}])", quote(&format), fields.join(", ")))
 }
 
 fn append_format_parts(value: &Value, format: &mut String, fields: &mut Vec<String>) -> bool {
@@ -8187,38 +8789,126 @@ fn time_anchor(value: &Value) -> Option<(&str, i128)> {
     ))
 }
 
+pub(super) fn list_sequence(name: &str) -> bool {
+    matches!(
+        name,
+        "neighbor" | "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
+    )
+}
+
+fn sequence_list_conflict(items: &[Value]) -> bool {
+    if items.len() < 2 {
+        return false;
+    }
+    let (mut sequence, mut multirow) = (false, false);
+    for item in items {
+        let (next_sequence, next_multirow) = aggregate_list_member(item);
+        if sequence && next_multirow || multirow && next_sequence {
+            return true;
+        }
+        sequence |= next_sequence;
+        multirow |= next_multirow;
+    }
+    false
+}
+
+// A composite member can contain a multirow stage even if a later reducer keeps one row.
+fn aggregate_list_member(value: &Value) -> (bool, bool) {
+    match value {
+        Value::Call(call) => aggregate_list_call(call),
+        Value::Array(items) => items
+            .iter()
+            .map(aggregate_list_member)
+            .fold((false, false), |(a, b), (c, d)| (a || c, b || d)),
+        Value::Query { pipeline, .. } => pipeline
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Call(call) => Some(aggregate_list_call(call)),
+                Step::Assign { value, .. } => Some(aggregate_list_member(value)),
+                _ => None,
+            })
+            .fold((false, false), |(a, b), (c, d)| (a || c, b || d)),
+        _ => (false, false),
+    }
+}
+
+fn aggregate_list_call(call: &Call) -> (bool, bool) {
+    let Some(spec) = catalog::function(&call.name) else {
+        return (false, false);
+    };
+    if list_sequence(spec.name) {
+        return (true, true);
+    }
+    match spec.name {
+        "bucket" | "timeChart" | "session" | "series" | "transpose" | "fieldstats" | "worldMap"
+        | "sankey" | "window" | "appendAggregation" | "split" => (false, true),
+        "head" | "tail" | "sort" | "table" | "top" => {
+            (false, row_cap(call, Some(2)).is_some_and(|limit| limit > 1))
+        }
+        "match" => (
+            false,
+            catalog::resolve(call)
+                .and_then(|r| r.arguments.get("nrows").copied())
+                .is_some_and(|n| {
+                    n.text() == Some("max") || n.unsigned_integer().is_some_and(|n| n > 1)
+                }),
+        ),
+        "stats" | "groupBy" | "array:reduceAll" | "collect" => {
+            let Some(resolved) = catalog::resolve(call) else {
+                return (false, false);
+            };
+            let (sequence, multirow) = resolved
+                .arguments
+                .get("function")
+                .map_or((false, false), |value| aggregate_list_member(value));
+            let rows = match spec.name {
+                "groupBy" => resolved.arguments.get("limit").is_none_or(|limit| {
+                    limit.text() == Some("max") || limit.unsigned_integer().is_some_and(|n| n > 1)
+                }),
+                "collect" => {
+                    resolved.arguments.get("multival").and_then(|v| v.boolean()) == Some(false)
+                }
+                _ => false,
+            };
+            (sequence, multirow || rows)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Whether a member of a function list reads the order of its events.
 pub(super) fn contains_sequence(value: &Value) -> bool {
+    aggregate_list_member(value).0 || contains_holt_winters(value)
+}
+
+fn contains_holt_winters(value: &Value) -> bool {
     match value {
         Value::Call(call) => {
-            catalog::function(&call.name).is_some_and(|function| {
-                matches!(
-                    function.name,
-                    "accumulate"
-                        | "neighbor"
-                        | "partition"
-                        | "slidingWindow"
-                        | "slidingTimeWindow"
-                        | "statistics:holtWinters"
-                )
-            }) || call.args.iter().any(|arg| contains_sequence(&arg.value))
+            catalog::function(&call.name)
+                .is_some_and(|function| function.name == "statistics:holtWinters")
+                || call
+                    .args
+                    .iter()
+                    .any(|arg| contains_holt_winters(&arg.value))
         }
-        Value::Array(values) => values.iter().any(contains_sequence),
+        Value::Array(values) => values.iter().any(contains_holt_winters),
         Value::Query { pipeline, .. } => {
             pipeline
                 .steps
                 .iter()
                 .any(|step| match step.semantic().as_ref() {
-                    Step::Call(call) => contains_sequence(&Value::Call(call.clone())),
-                    Step::Assign { value, .. } => contains_sequence(value),
+                    Step::Call(call) => contains_holt_winters(&Value::Call(call.clone())),
+                    Step::Assign { value, .. } => contains_holt_winters(value),
                     Step::Case(branches) => branches.iter().any(|pipeline| {
-                        contains_sequence(&Value::Query {
+                        contains_holt_winters(&Value::Query {
                             label: None,
                             pipeline: pipeline.clone(),
                             attributes: vec![],
                         })
                     }),
                     Step::Match { arms, .. } => arms.iter().any(|(_, pipeline)| {
-                        contains_sequence(&Value::Query {
+                        contains_holt_winters(&Value::Query {
                             label: None,
                             pipeline: pipeline.clone(),
                             attributes: vec![],
@@ -9536,7 +10226,7 @@ fn connected_correlation<'a>(
     reached.len() == names.len()
 }
 
-const TIME_FORMAT_MODIFIERS: &[u8] = b"ABCDFHILMNQRSTYZabcdehjklmprsyz";
+pub(super) const TIME_FORMAT_MODIFIERS: &[u8] = b"ABCDFHILMNQRSTYZabcdehjklmprsyz";
 
 fn uri_base_shape(base: &str) -> bool {
     base == "//"
@@ -9772,6 +10462,10 @@ fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<
         }
     }
     None
+}
+
+pub(super) fn valid_time_format(format: &str) -> bool {
+    time_format_conversion(format).is_some()
 }
 
 fn time_format_conversion(mut format: &str) -> Option<bool> {
@@ -10194,10 +10888,71 @@ fn timezone_name(zone: &str) -> bool {
         })
 }
 
+/// The argument that takes an array name ending in `[]`.
+fn suffixed_array_argument(function: &str) -> Option<&'static str> {
+    match function {
+        "array:contains" | "array:length" | "array:regex" => Some("array"),
+        "array:sort"
+        | "array:dedup"
+        | "array:rename"
+        | "matchAsArray"
+        | "bitfield:extractFlagsAsArray" => Some("asArray"),
+        _ => None,
+    }
+}
+
+/// An array path as a query writes it, with backticks around special members.
+fn array_path_spelling(path: &str) -> Option<String> {
+    if path.contains('`') || super::ast::bare_array_path(path) {
+        Some(path.to_owned())
+    } else {
+        super::ast::quote_array_members(path)
+    }
+}
+
 pub(crate) fn valid_duration_literal(duration: &str) -> bool {
     duration.trim_end() == duration
         && super::plan::duration_millis(duration)
             .is_some_and(|millis| i64::try_from(millis).is_ok())
+}
+
+fn network_case(
+    alternatives: &[Filter],
+    field_name: &str,
+    values: &[String],
+    call: &str,
+    negative: bool,
+) -> Option<String> {
+    let [value] = values else {
+        return None;
+    };
+    let mut replaced = false;
+    let branches = alternatives
+        .iter()
+        .map(|branch| {
+            let (term, negated) = match branch {
+                Filter::Not(term) => (term.as_ref(), true),
+                other => (other, false),
+            };
+            if let Filter::Compare {
+                field: name,
+                op,
+                value: Pattern::Text(text),
+                ..
+            } = term
+                && field(name) == field_name
+                && text == value
+                && ((op == "!=") != negated) == negative
+            {
+                replaced = true;
+                call.into()
+            } else {
+                branch.render()
+            }
+        })
+        .collect::<Vec<_>>();
+    (replaced && !alternatives.iter().any(Filter::has_call))
+        .then(|| format!("case {{ {} }}", branches.join("; ")))
 }
 
 pub(super) fn valid_cidr_subnet(subnet: &str) -> bool {
@@ -10230,6 +10985,48 @@ pub(super) fn valid_cidr_subnet(subnet: &str) -> bool {
             .parse::<i32>()
             .is_ok_and(|bits| (0..=maximum).contains(&bits))
     })
+}
+
+fn argument_type_message(name: &str, kind: &str, value: &Value) -> String {
+    if matches!(kind, "f" | "F") && numeric_literal(value).is_some() {
+        return format!(
+            "Argument '{name}' names a field that holds the value. Pass the field name."
+        );
+    }
+    let expected = match kind {
+        "f" => "one field name",
+        "F" => "a field name or a list of field names",
+        "A" => "a list of field names",
+        "s" => "one text or numeric value",
+        "S" | "s[]" => "a value or a list of values",
+        "e" => "an expression",
+        "p" => "a comparison or another expression that returns true or false",
+        "e[]" => "an expression or a list of expressions",
+        "d" => "a time span such as 5m",
+        "v" => "a text, numeric, or true/false value",
+        "P" => "a field name or a list of old and new field name pairs",
+        "j" => "a whole number",
+        "r" => "a regular expression in double quotes",
+        "b" => "true or false",
+        "n" => "a number",
+        "i" => "a nonnegative whole number",
+        "l" => "a nonnegative whole number or max",
+        "a" => "a list",
+        "y" => "a quoted array name ending in []",
+        "z" => "a field or array name",
+        "N" => "a number or a list of numbers",
+        "B" => "a list of bit numbers and labels, such as [[0, \"enabled\"]]",
+        "t" => "a time value",
+        "R" => "a resource name or a query in braces",
+        "u" => "a function call or a query in braces",
+        "q" => "a query in braces",
+        "Q" => "a named query",
+        "Q[]" => "a list of named queries",
+        "q[]" => "a list of queries in braces",
+        "g" => "an aggregate call, an aggregate pipeline in braces, or a list of either",
+        _ => "a different kind of value",
+    };
+    format!("Argument '{name}' requires {expected}.")
 }
 
 fn argument_type(v: &Value, kind: &str) -> bool {

@@ -775,6 +775,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_UNNAMED_LIST_OPTION",
     "CQL_CONCAT_SEPARATOR",
     "CQL_BARE_COMMAND_WORD",
+    "CQL_FOREIGN_STEP",
     "CQL_EMPTY_STAGE",
     "CQL_UNMAPPED_FIELD",
     "CQL_UNMAPPED_SOURCE",
@@ -946,9 +947,15 @@ fn finish(
     evidence: Option<GroundingEvidence<'_>>,
     options: CheckOptions<'_>,
 ) -> Analysis {
-    let (dropped, unmapped, known_stars);
+    let (dropped, unmapped, known_stars, explained_exports);
     let mut listed_reads = language::validate::ListedReads::new();
-    (result.grounding, dropped, unmapped, known_stars) = ground(
+    (
+        result.grounding,
+        dropped,
+        unmapped,
+        known_stars,
+        explained_exports,
+    ) = ground(
         pipeline,
         query,
         context,
@@ -1017,6 +1024,26 @@ fn finish(
     );
     result.validation.status = report.status.clone();
     result.diagnostics = report.diagnostics;
+    if !explained_exports.is_empty() {
+        let messages: BTreeMap<_, _> = explained_exports
+            .into_iter()
+            .map(|(field, start)| (language::validate::correlate_drop_message(&field), start))
+            .fold(
+                BTreeMap::<String, BTreeSet<usize>>::new(),
+                |mut seen, (message, start)| {
+                    seen.entry(message).or_default().insert(start);
+                    seen
+                },
+            );
+        result.diagnostics.retain(|diagnostic| {
+            diagnostic.code != "CQL_DROPPED_FIELD"
+                || diagnostic.span.as_ref().is_none_or(|span| {
+                    messages
+                        .get(&diagnostic.message)
+                        .is_none_or(|starts| !starts.contains(&span.start))
+                })
+        });
+    }
     let capability_evidence = evidence.and_then(|e| e.capabilities).filter(|e| {
         report.status == Acceptance::Accepted
             && evidence.is_some_and(|outer| outer.environment == e.environment)
@@ -1124,14 +1151,22 @@ fn finish(
         });
     }
     for (field, diagnostic) in dropped {
-        if !report.dropped.contains(&field)
-            && !diagnostic.span.as_ref().is_some_and(|span| {
-                report
-                    .option_reads
-                    .get(&(span.start, span.end))
-                    .is_some_and(|fields| fields.contains(&field))
-            })
-        {
+        if report.dropped.contains(&field) {
+            // One message per field: this one names the cause.
+            let shown = language::ast::named_field(&field);
+            if let Some(general) = result
+                .diagnostics
+                .iter_mut()
+                .find(|d| d.code == diagnostic.code && d.message.starts_with(&shown))
+            {
+                general.message = diagnostic.message;
+            }
+        } else if !diagnostic.span.as_ref().is_some_and(|span| {
+            report
+                .option_reads
+                .get(&(span.start, span.end))
+                .is_some_and(|fields| fields.contains(&field))
+        }) {
             result.diagnostics.push(diagnostic);
         }
     }
@@ -5397,6 +5432,14 @@ fn numeric_field(field: &str) -> bool {
         && field.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
+type GroundingResult = (
+    Grounding,
+    BTreeMap<String, Diagnostic>,
+    Vec<Diagnostic>,
+    BTreeSet<language::validate::StarField>,
+    BTreeSet<(String, usize)>,
+);
+
 fn ground(
     pipeline: &Pipeline,
     query: &str,
@@ -5405,12 +5448,7 @@ fn ground(
     evidence: Option<GroundingEvidence<'_>>,
     prevalidated: Option<&[Vec<environment::LegacyField>]>,
     listed_reads: &mut language::validate::ListedReads,
-) -> (
-    Grounding,
-    BTreeMap<String, Diagnostic>,
-    Vec<Diagnostic>,
-    BTreeSet<language::validate::StarField>,
-) {
+) -> GroundingResult {
     let mut g = Grounding {
         policy: context.into(),
         ..Grounding::default()
@@ -5425,7 +5463,13 @@ fn ground(
         if prevalidated.is_none() && p.validate().is_err() {
             g.conflicting
                 .push("Pack integrity or version validation failed.".into());
-            return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+            return (
+                g,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
         if context
             .environment
@@ -5434,7 +5478,13 @@ fn ground(
         {
             g.conflicting
                 .push("Cloud, tenant or searchable target conflicts with selected pack.".into());
-            return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+            return (
+                g,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
     }
     let mut kind_packs = pack.into_iter().collect::<Vec<_>>();
@@ -5448,7 +5498,13 @@ fn ground(
         {
             g.conflicting
                 .push("Query evidence conflicts with the selected environment identity.".into());
-            return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+            return (
+                g,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
         if evidence.query_observations.len() > 1000
             || evidence.captured_observations.len() > 1000
@@ -5463,7 +5519,13 @@ fn ground(
         {
             g.conflicting
                 .push("Query observation integrity, identity or budget validation failed.".into());
-            return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+            return (
+                g,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
         if let Some(active) = evidence.active_pack {
             let same_pack = pack.is_some_and(|p| std::ptr::eq(p, active));
@@ -5472,7 +5534,13 @@ fn ground(
             {
                 g.conflicting
                     .push("Active pack integrity or environment validation failed.".into());
-                return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+                return (
+                    g,
+                    BTreeMap::new(),
+                    Vec::new(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                );
             }
             if !kind_packs
                 .iter()
@@ -5489,7 +5557,13 @@ fn ground(
         {
             g.conflicting
                 .push("Inventory state conflicts with the selected environment identity.".into());
-            return (g, BTreeMap::new(), Vec::new(), BTreeSet::new());
+            return (
+                g,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
         }
     }
     let primary_target = pack
@@ -5786,6 +5860,7 @@ fn ground(
     let mut dropped = BTreeMap::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unexported_locations = BTreeMap::new();
+    let mut explained_exports = BTreeSet::new();
     let mut field_locations = BTreeMap::new();
     let mut source_locations = BTreeMap::new();
     let warning_at = |code, message, location: Option<(usize, usize)>| {
@@ -5817,6 +5892,7 @@ fn ground(
     let mut read_warnings = Vec::new();
     let mut warned = BTreeSet::new();
     let mut quoted_fields: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    let mut lookup_members = BTreeMap::new();
     for r in &reads {
         let Some(advice) = &r.advice else { continue };
         if *advice != ReadAdvice::LookupMember
@@ -5882,12 +5958,19 @@ fn ground(
                     "communityId() reads {quoted} as a field name. Assign the protocol with p := {quoted}, then pass proto=p."
                 ),
             ),
-            ReadAdvice::LookupMember => (
-                "CQL_DROPPED_FIELD",
-                format!(
-                    "{quoted} is outside the columns or row limit of matchAsArray(). Check include and nrows, or keep the field from an earlier step."
-                ),
-            ),
+            ReadAdvice::LookupMember => {
+                lookup_members.entry(r.field.clone()).or_insert_with(|| {
+                    warning_at(
+                        "CQL_DROPPED_FIELD",
+                        format!(
+                            "{} is outside the columns or row limit of matchAsArray(). Check include and nrows, or keep the field from an earlier step.",
+                            language::ast::named_field(&r.field)
+                        ),
+                        r.stage_range,
+                    )
+                });
+                continue;
+            }
         };
         read_warnings.push(warning_at(code, message, r.stage_range));
     }
@@ -6051,6 +6134,14 @@ fn ground(
                 record_stage(&mut dropped, r.field.clone(), r.stage_range);
             }
             if lenient && let Some(source) = r.unexported_by {
+                if !matches!(source, Exporter::ForeignColumns(_))
+                    && let Some((start, _)) = r.stage_range
+                {
+                    explained_exports.insert((
+                        r.field.clone(),
+                        language::ast::span(query, start, start).start,
+                    ));
+                }
                 record_stage(&mut unexported_locations, source.clone(), r.stage_range);
                 unexported.entry(source).or_default().insert(r.field);
             }
@@ -7015,7 +7106,7 @@ fn ground(
             let accepted = |query: &str| {
                 language::parser::parse(query).is_ok_and(|pipeline| {
                     let checked = Some(prevalidated.unwrap_or_default());
-                    let (g, _, warnings, _) = ground(
+                    let (g, _, warnings, ..) = ground(
                         &pipeline,
                         query,
                         context,
@@ -7468,8 +7559,8 @@ fn ground(
             location,
         );
         (field, diagnostic)
-    }).collect();
-    (g, dropped, warnings, known_stars)
+    }).chain(lookup_members).collect();
+    (g, dropped, warnings, known_stars, explained_exports)
 }
 
 fn counted_source_advice(
@@ -8624,6 +8715,8 @@ pub fn is_known_platform_rejection(diagnostic: &Diagnostic) -> bool {
                 | "CQL_DUPLICATE_ARGUMENT"
                 | "CQL_FREE_TEXT_AFTER_AGGREGATE"
                 | "CQL_FUNCTION_FILTER_COMPOSITION"
+                | "CQL_SEQUENCE_AGGREGATE_LIST"
+                | "CQL_SEQUENCE_STATS"
                 | "CQL_FILTER_FUNCTION"
                 | "CQL_NUMERIC_FILTER"
                 | "CQL_JOIN_PLACEMENT"

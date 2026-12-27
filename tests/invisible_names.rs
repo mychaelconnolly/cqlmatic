@@ -184,10 +184,8 @@ fn a_field_to_export_is_named_as_an_include_list_takes_it() {
         |include: &str, field: &str| run(&profile, &["check", &query(include, field)]).1;
     for name in [r"user\u00A0name", "user name"] {
         let text = correlate("b", name);
-        for problem in ["exported", "among the known correlate outputs"] {
-            let message = format!(r#""first.{name}" is not {problem}"#);
-            assert!(text.contains(&message), "{message}: {text}");
-        }
+        let message = format!(r#""first.{name}" is not exported"#);
+        assert!(text.contains(&message), "{message}: {text}");
         let include = format!(r#"include: ["{name}"]"#);
         assert!(text.contains(&include), "{text}");
         assert!(!text.contains('\u{a0}'), "{text}");
