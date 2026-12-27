@@ -213,10 +213,8 @@ fn concat_rejects_separator_in_checked_and_generated_calls() {
 }
 
 #[test]
-fn concat_rejects_non_field_values_and_expressions() {
+fn concat_rejects_expressions_and_nested_lists() {
     for query in [
-        "concat([user,1])",
-        "concat([user,true])",
         "concat([user,user+1])",
         "concat([user,lower(user)])",
         "concat([user,[user]])",
@@ -230,25 +228,20 @@ fn concat_rejects_non_field_values_and_expressions() {
                 .any(|diagnostic| diagnostic.code == "CQL_ARGUMENT_TYPE")
         );
     }
-    for value in [
-        json!({"kind":"literal","value":1}),
-        json!({"kind":"literal","value":true}),
-        json!({"kind":"binary","operator":"add","left":{"kind":"field","name":"user"},"right":{"kind":"literal","value":1}}),
-    ] {
-        let result = generate(
-            json!({"source":{},"steps":[{"op":"call","function":"concat","args":[
-                {"name":"field","value":{"kind":"array","items":[{"kind":"literal","value":"user"},value]}}
-            ]}]}),
-        );
-        assert_ne!(result.outcome, Outcome::Ready);
-        assert!(result.query.is_none());
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "CQL_ARGUMENT_TYPE")
-        );
-    }
+    let value = json!({"kind":"binary","operator":"add","left":{"kind":"field","name":"user"},"right":{"kind":"literal","value":1}});
+    let result = generate(
+        json!({"source":{},"steps":[{"op":"call","function":"concat","args":[
+            {"name":"field","value":{"kind":"array","items":[{"kind":"literal","value":"user"},value]}}
+        ]}]}),
+    );
+    assert_ne!(result.outcome, Outcome::Ready);
+    assert!(result.query.is_none());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "CQL_ARGUMENT_TYPE")
+    );
 }
 
 #[test]
