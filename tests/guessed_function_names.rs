@@ -429,3 +429,57 @@ fn event_filters_and_array_operations_stay_separate() {
     no_form("select([port]) | union({item=low})", "item=low or");
     no_form("x := unheard_of_call(load)", "Write ");
 }
+
+#[test]
+fn the_literal_decides_which_argument_is_the_field() {
+    let regex = r#"Write regex("^late", field=route)."#;
+    for name in ["matches", "regex_match", "regexp_like", "rlike"] {
+        form(&format!(r#"{name}(route, "^late")"#), regex);
+        form(&format!(r#"{name}("^late", route)"#), regex);
+        no_form(&format!("{name}(route, wanted)"), "Write regex(");
+    }
+    let subnet = r#"rite cidr(pier_ip, subnet="198.51.100.0/24")."#;
+    for name in ["cidrMatch", "cidr_match", "ipv4_is_in_range"] {
+        form(&format!(r#"{name}(pier_ip, "198.51.100.0/24")"#), subnet);
+        form(&format!(r#"{name}("198.51.100.0/24", pier_ip)"#), subnet);
+    }
+    let list = r#"Write in(route, values=["north", "south"])."#;
+    form(r#"in_list(route, ["north", "south"])"#, list);
+    form(r#"in_list(["north", "south"], route)"#, list);
+}
+
+#[test]
+fn the_row_with_the_extreme_value() {
+    form(
+        "arg_max(tide, route)",
+        "Write selectFromMax(field=tide, include=[route]).",
+    );
+    form(
+        "groupBy(pier, function=arg_min(tide, route), limit=max)",
+        "Write selectFromMin(field=tide, include=[route]).",
+    );
+    form(
+        "max_by(route, tide)",
+        "Write selectFromMax(field=tide, include=[route]).",
+    );
+    // Without the underscore the same two arguments are also written the other way round.
+    for query in ["argMax(route, tide)", "x := argMin(tide, route)"] {
+        no_form(query, "field=tide");
+        no_form(query, "field=route");
+        form(query, "keeps the event with the ");
+    }
+}
+
+#[test]
+fn an_order_names_its_direction_and_its_limit() {
+    for name in ["order_by", "orderBy", "sortBy", "sort_by"] {
+        form(
+            &format!("{name}(tide, desc)"),
+            "Write sort(tide, order=desc, limit=max).",
+        );
+        form(
+            &format!("{name}(tide)"),
+            "Write sort(tide, order=asc, limit=max).",
+        );
+    }
+}

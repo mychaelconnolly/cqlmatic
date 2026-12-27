@@ -391,6 +391,19 @@ fn template(
     {
         return None;
     }
+    // Languages disagree on which argument comes first. The literal is the pattern, subnet or list.
+    if matches!(placement, Placement::Filter)
+        && let [first, second] = call.args.as_slice()
+    {
+        let literal = |arg: &Arg| matches!(arg.value, Value::String(_) | Value::Array(_));
+        let first_is_literal = pattern.contains("({1}") && !pattern.starts_with("regex(");
+        match (literal(first), literal(second)) {
+            (true, false) if !first_is_literal => args.swap(0, 1),
+            (false, true) if first_is_literal => args.swap(0, 1),
+            (false, false) => return None,
+            _ => {}
+        }
+    }
 
     let mut form = String::new();
     let mut rest = *pattern;
@@ -444,6 +457,7 @@ fn template(
                 value_form(site, call, call_form, why)
             })
         }
+        Placement::Step if site.nested => site.call(call, &form, why),
         Placement::Step => site.step(call, &form, why),
     }?;
     if matches!(
@@ -718,6 +732,21 @@ fn borrowed(site: &FunctionSite<'_>, call: &Call, name: &str, method: bool) -> O
     if matches!(name, "len" | "size" | "length") && first_array(call) {
         return rename(site, call, catalog::function("array:length")?, None);
     }
+    // Kusto writes arg_max(key, value), ClickHouse argMax(value, key).
+    if matches!(name, "argmax" | "argmin") && !call.name.contains('_') {
+        let (function, end) = if name == "argmax" {
+            ("selectFromMax", "highest")
+        } else {
+            ("selectFromMin", "lowest")
+        };
+        return Some(catalog::unknown_function(
+            &call.name,
+            &format!(
+                " {function}() keeps the event with the {end} value of field= and the fields in include=. Write a form such as {function}(field=score, include=[player])."
+            ),
+            false,
+        ));
+    }
     if let Some(row) = row_named(name) {
         return template(site, call, row).or_else(|| {
             if method {
@@ -757,8 +786,8 @@ fn borrowed(site: &FunctionSite<'_>, call: &Call, name: &str, method: bool) -> O
                     _ => return None,
                 };
                 step(
-                    format!("sort({}, order={order})", key.render()),
-                    "Use sort() with an explicit order.",
+                    format!("sort({}, order={order}, limit=max)", key.render()),
+                    "Use sort() with an explicit order. Without a limit it keeps 200 rows.",
                 )
             }
             _ => None,
