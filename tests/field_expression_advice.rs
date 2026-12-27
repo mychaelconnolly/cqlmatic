@@ -266,7 +266,7 @@ fn arithmetic_diagnostics_locate_the_expression() {
 #[test]
 fn lowercase_advice_allows_reads_that_the_checker_cannot_resolve() {
     for query in [
-        r#"lower(h) | h="bob" | rdns(_lower, as=r) | select([r])"#,
+        r#"lower(h) | h="bob" | mystery(_lower, as=r) | select([r])"#,
         r#"lower(h) | h="bob" | r := mystery(_lower) | select([r])"#,
     ] {
         let result = check(query);
