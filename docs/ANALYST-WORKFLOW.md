@@ -21,6 +21,8 @@ At session entry, inspect brief status once for pending attempts, `refresh_remin
 
 A documented CPS/ECS field name, parser declaration or hand-confirmed mapping is not an observed tenant field. Fieldset listing also does not establish populated-field coverage: inspect `coverage.observed`, the rate when measured, namespace and provenance window. Use source-bound [population batches](ENVIRONMENT.md#explicit-population-batches-and-targeted-refresh) to measure specific fields, and `kind_fields`/`value_fields` to sample missing discriminator/value evidence. A pack observation also does not guarantee presence on every event. Ask a precise question when the required source, meaning, matching behavior or environment evidence is missing. Do not repair uncertainty by inventing names or dropping constraints.
 
+CPS parsers use a module-prefixed dataset tag such as `windows.security` under `windows`. Verify stored tags for the selected source, including first-party datasets such as `falcon.cloud` under `falcon`. Use `Parser.version` to distinguish parser versions and `@ingesttimestamp` for ingestion time.
+
 Capped refreshes retain fields they did not measure and preserve original evidence dates. A listed field with null observation/rate is unmeasured; an actual zero remains current negative evidence and does not mark a parser review complete. Inspect each field's own measurement window and proof. A newer snapshot wrapper cannot repair backdated, tied or unorderable contradictory field measurements.
 
 ## Consult the reference and construct the query
@@ -32,6 +34,8 @@ cqlmatic --schema generate
 ```
 
 Catalog entries explain syntax and caveats. Function lookup exposes executable argument contracts; a reference example alone does not establish local checker coverage or runtime correctness.
+
+For first-seen searches, use `cql:pattern:first-seen` to build a baseline that ends before the main search starts. For Falcon sensor activity, `cql:pattern:event-to-process` shows how to pair process IDs with `aid`. Choose subquery windows that include the events needed for the comparison and check for truncated tables.
 
 Use a recipe when its semantics match, otherwise compose a typed plan with function calls, expressions, queries, branches and links. Inspect the returned interpretation. The English adapter supports its documented small grammar; unrestricted analyst prose is interpreted by the caller, not silently delegated to that adapter.
 

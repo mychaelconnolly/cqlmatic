@@ -79,6 +79,7 @@ fn catalog_reports_timestamp_case_and_top_bounds() {
     let scope = catalog::scope_entry("top").unwrap();
     assert!(!scope.to_string().contains("2,147,483,647"), "{scope}");
     let body = &record("cql:function:top").body;
+    assert!(body.contains("1 through 24,576"));
     assert!(body.contains("24,576 distinct items"));
 }
 
@@ -235,7 +236,7 @@ fn catalog_reference_points_to_its_first_public_source() {
     {
         assert_eq!(
             record.sources.first(),
-            Some(&record.reference),
+            (!record.reference.is_empty()).then_some(&record.reference),
             "{}",
             record.id
         );

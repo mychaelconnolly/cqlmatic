@@ -2732,7 +2732,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": null,
+          "default": "_row[]",
           "omittable_name": false
         },
         {
@@ -6461,7 +6461,7 @@
           "name": "limit",
           "choices": [],
           "minimum": 1,
-          "maximum": 2147483647,
+          "maximum": 24576,
           "default": "10",
           "omittable_name": false
         },

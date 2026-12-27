@@ -2068,14 +2068,14 @@
         },
         {
           "id": "omitted_argument_name",
+          "signature": "coalesce(expression1, expression2, ..., [as], [ignoreEmpty])",
           "conditions": [],
           "constraints": [
-            "The documented argument name may be omitted: expressions.",
-            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+            "Use a list or consecutive unnamed expressions first, then supply any named arguments."
           ],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "qualification": "The linked case checks name omission with a list. See cql:syntax:unnamed-lists for the consecutive-value form.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -9220,7 +9220,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "remoteTable(connection, [end], include, name, [start])",
+          "signature": "remoteTable(connection, [end], include, name, query, [start])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -9252,7 +9252,6 @@
           "constraints": [
             "connection, include, name, and query are required.",
             "query is a CQL subquery body; start and end delimit its time interval.",
-            "The page summary omits query; the explicit operation form and examples require it.",
             "Results are limited to 200 MB per table; compression overhead can consume the table limit."
           ],
           "assessment_status": "offline_tested",
@@ -9303,7 +9302,7 @@
       ],
       "catalog_id": "cql:function:remoteTable",
       "parameter_fact_limitations": [
-        "query: Required by both explicit connection-specific operation forms although absent from the summary parameter table; argument kind depends on connection type."
+        "query: Required by both operation forms. Its argument kind depends on the connection type."
       ]
     },
     {
