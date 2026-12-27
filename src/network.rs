@@ -2412,6 +2412,31 @@ mod tests {
     }
 
     #[test]
+    fn an_over_budget_retry_after_is_still_seconds() {
+        let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
+            429,
+            "1".into(),
+            "Retry-After: 1500\r\n",
+        )]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(failure.code, "HTTP_DEADLINE");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn rate_limit_reset_reaches_sign_in_and_cleanup_backoff() {
         let reset = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
         let (base, _, server) = run_loopback_mock(vec![
