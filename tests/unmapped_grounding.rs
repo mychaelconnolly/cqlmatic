@@ -2445,26 +2445,26 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
         rename_single.diagnostics
     );
 
-    let repeated_if = check(
-        r#"x := if((a == "1"), then="y", else="n") | join({ z := if((b == "2"), then="y", else="n") }, field=a, view=other, max=10)"#,
+    let repeated_wildcard = check(
+        r#"x := wildcard("a*", field=a) | join({ z := wildcard("b*", field=b) }, field=a, view=other, max=10)"#,
         None,
         false,
     );
-    let if_reqs: Vec<_> = repeated_if
+    let wildcard_reqs: Vec<_> = repeated_wildcard
         .diagnostics
         .iter()
         .filter(|d| d.code == "CQL_TARGET_REQUIREMENT")
         .collect();
     assert_eq!(
-        if_reqs.len(),
+        wildcard_reqs.len(),
         1,
-        "identical version notices across branches must deduplicate: {if_reqs:?}"
+        "identical version notices across branches must deduplicate: {wildcard_reqs:?}"
     );
     assert!(
-        if_reqs[0].message.contains("unverified")
-            && if_reqs[0].message.contains("no mismatch is known"),
+        wildcard_reqs[0].message.contains("unverified")
+            && wildcard_reqs[0].message.contains("no mismatch is known"),
         "{}",
-        if_reqs[0].message
+        wildcard_reqs[0].message
     );
 }
 
