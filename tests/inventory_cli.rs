@@ -5905,7 +5905,7 @@ fn an_invalid_scout_request_is_refused_even_when_its_census_is_saved() {
     bad_time["start"] = json!("2026-01-01T00:00:00");
     let saved = fs::read(&state).unwrap();
     for (invalid, reason) in [
-        (over_budget, "Scout host budgets must be 1..600 seconds."),
+        (over_budget, "The census takes max_seconds from 1 to 600."),
         (
             other_tenant,
             "Start a new state for a different environment.",

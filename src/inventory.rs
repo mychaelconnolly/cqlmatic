@@ -7393,7 +7393,9 @@ fn validate_scout_plan(plan: &ScoutPlan) -> Result<(), Diagnostic> {
         .max_seconds
         .is_some_and(|seconds| !(1..=600).contains(&seconds))
     {
-        return Err(fail("Scout host budgets must be 1..600 seconds."));
+        return Err(fail(
+            "The census takes max_seconds from 1 to 600. The time for the whole discovery run is set in prepare-discovery.",
+        ));
     }
     if !["search-all", plan.environment.view.as_str()].contains(&plan.arguments.repository.as_str())
         || !SCOUT_QUERIES.contains(&plan.arguments.query_string.as_str())
