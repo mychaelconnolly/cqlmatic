@@ -8172,7 +8172,15 @@ fn ground(
             .and_then(|e| e.active_pack)
             .zip(pack)
             .is_some_and(|(active, pack)| active.content_digest == pack.content_digest);
-        let advice = field_name_advice(field_names, &group, from_inventory);
+        let mut rest = group.fields.clone();
+        let mut advice = written_names(pipeline, &mut rest, &field_locations);
+        if !rest.is_empty() {
+            let rest = AdviceGroup {
+                sources: group.sources,
+                fields: rest,
+            };
+            advice.push_str(&field_name_advice(field_names, &rest, from_inventory));
+        }
         unmapped.push(warning_at(
             "CQL_UNMAPPED_FIELD",
             format!(
@@ -8227,12 +8235,10 @@ fn ground(
     }
     for ((sources, kind), group) in incomplete_fields {
         let sources = few(&sources);
+        let mut rest = group.fields.clone();
+        let written = written_names(pipeline, &mut rest, &field_locations);
         let verb = if group.fields.len() == 1 { "is" } else { "are" };
-        let pronoun = if group.fields.len() == 1 {
-            "it"
-        } else {
-            "them"
-        };
+        let pronoun = if rest.len() == 1 { "it" } else { "them" };
         let head = match kind {
             IncompleteKind::Partial => format!(
                 "{} {verb} not listed in the map for {sources}; the map is incomplete (partial field listing).",
@@ -8259,7 +8265,8 @@ fn ground(
                 names(&group.fields),
             ),
         };
-        let action = match population_fields_hint(group.sources, &group.fields) {
+        let action = match population_fields_hint(group.sources, &rest) {
+            _ if rest.is_empty() => String::new(),
             Some(hint) => format!(" Measure {pronoun} directly with population_fields: {hint}."),
             None => format!(
                 " Measure {pronoun} directly with a targeted population_fields discovery run."
@@ -8267,7 +8274,7 @@ fn ground(
         };
         unmapped.push(Diagnostic::warning(
             "CQL_INCOMPLETE_MAP",
-            format!("{head}{action}"),
+            format!("{head}{written}{action}"),
         ));
     }
     for (
@@ -9415,6 +9422,38 @@ fn listed_names<'a>(map: &'a DecodedPack<'_>) -> BTreeMap<&'a str, Vec<(&'a str,
         }
     }
     names
+}
+
+/// Says what an earlier step writes for a field that is read under another name, such as
+/// `url.original.host` for `url.host` after `parseUrl(field=url.original)`, and takes these
+/// fields out of the set.
+fn written_names(
+    pipeline: &Pipeline,
+    fields: &mut BTreeSet<String>,
+    locations: &BTreeMap<String, Option<(usize, usize)>>,
+) -> String {
+    let last = |name: &str| name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+    let mut said = String::new();
+    fields.retain(|field| {
+        let read = locations.get(field).copied().flatten();
+        let found = pipeline.steps.iter().rev().find_map(|step| {
+            let Step::Call(call) = step else { return None };
+            if read.is_some_and(|(start, _)| call.start >= start) {
+                return None;
+            }
+            let writes = crate::catalog::output_writes(call)?;
+            let mut names = writes.fields.into_iter().chain(writes.required);
+            Some((&call.name, names.find(|name| last(name) == last(field))?))
+        });
+        if let Some((function, name)) = &found {
+            said.push_str(&format!(
+                " {function}() writes `{}`: read that name.",
+                language::ast::field(name)
+            ));
+        }
+        found.is_none()
+    });
+    said
 }
 
 fn field_name_advice(

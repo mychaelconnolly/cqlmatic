@@ -501,6 +501,71 @@ fn tag_form_advice_replaces_unmapped_and_incomplete_advice() {
 }
 
 #[test]
+fn a_field_that_an_earlier_step_writes_under_another_name_is_named() {
+    for partial in [false, true] {
+        let pack = tag_form_pack(partial, Vec::new());
+        let advice = |query: &str| {
+            let checked = check_query(&format!("{ALPHA_LABEL} {query}"), Some(&pack), None, false);
+            let code = ["CQL_UNMAPPED_FIELD", "CQL_INCOMPLETE_MAP"][usize::from(partial)];
+            warnings(&checked, code).concat()
+        };
+        for (step, read, written) in [
+            (
+                "parseUrl(field=user.name)",
+                "url.host",
+                "parseUrl() writes `user.name.host`",
+            ),
+            (
+                "ipLocation(field=user.name)",
+                "ip.country",
+                "ipLocation() writes `user.name.country`",
+            ),
+            ("asn(user.name)", "as.org", "asn() writes `user.name.org`"),
+            (
+                r#"regex("(?<Domain>.+)", field=user.name)"#,
+                "url.domain",
+                "regex() writes `Domain`",
+            ),
+        ] {
+            let said = advice(&format!("| {step} | groupBy([{read}], limit=max)"));
+            assert!(
+                said.ends_with(&format!(". {written}: read that name.")),
+                "{said}"
+            );
+            // The step comes too late, or writes nothing of this name.
+            for query in [
+                format!("| {read}=* | {step} | count()"),
+                format!("| {step} | groupBy([{read}s], limit=max)"),
+            ] {
+                let said = advice(&query);
+                assert!(
+                    !said.is_empty() && !said.contains(" writes "),
+                    "{query}: {said}"
+                );
+            }
+        }
+        // The other fields keep their advice.
+        let said =
+            advice("| parseUrl(field=user.name) | groupBy([url.host, missing.field], limit=max)");
+        assert!(
+            said.starts_with("missing.field, url.host are not "),
+            "{said}"
+        );
+        assert!(
+            said.contains(" parseUrl() writes `user.name.host`: read that name. "),
+            "{said}"
+        );
+        let next = if partial {
+            r#""fields":["missing.field"]}]."#.to_owned()
+        } else {
+            format!("--source {}`.", alpha_id())
+        };
+        assert!(said.ends_with(&next), "{said}");
+        assert!(!partial || said.contains(" Measure it directly "), "{said}");
+    }
+}
+
+#[test]
 fn tag_form_advice_applies_to_reads_and_preserves_strict_grounding() {
     let pack = tag_form_pack(true, Vec::new());
     for read in [
