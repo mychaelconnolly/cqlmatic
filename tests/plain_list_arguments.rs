@@ -355,14 +355,16 @@ fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
             .find(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
             .unwrap();
         assert!(warning.message.contains(rewrite), "{query}: {warning:?}");
-        assert!(warning.message.contains("Quote"), "{query}: {warning:?}");
+        assert!(
+            warning.message.contains("bracketed field list"),
+            "{query}: {warning:?}"
+        );
         expect(rewrite, Outcome::Ready);
     }
 
     for query in [
         "sort(account, desc, 10, 20)",
         "sort(account, desc, asc)",
-        "sort(account, \"asc\", 10)",
         "select(account, 10)",
     ] {
         let result = expect(query, Outcome::NeedsFix);
@@ -384,6 +386,57 @@ fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
     let pack = pack_with_fields(&["known", "max"]);
     let mapped = check("#repo=synthetic | table(known, max)", Some(&pack));
     assert_eq!(mapped.outcome, Outcome::Ready, "{:?}", mapped.diagnostics);
+}
+
+#[test]
+fn quoted_sort_order_advice_preserves_real_field_reads() {
+    let result = expect(r#"sort(account, "ASC", 10)"#, Outcome::NeedsFix);
+    assert!(
+        result.diagnostics.iter().any(|d| {
+            d.code == "CQL_UNNAMED_LIST_OPTION"
+                && d.message
+                    .contains(r#"sort(account, order="ASC", limit=10)"#)
+        }),
+        "{:?}",
+        result.diagnostics
+    );
+    for query in [
+        r#"select(account, asc) | sort(account, "asc")"#,
+        r#"sort(account, "asc", order=desc)"#,
+        r#"sort(account, "number", "hex", "string")"#,
+        r#"table(account, "asc", "number", "hex")"#,
+    ] {
+        expect(query, Outcome::Ready);
+    }
+    let pack = pack_with_fields(&["known", "asc"]);
+    let mapped = check(r#"#repo=synthetic | sort(known, "asc")"#, Some(&pack));
+    assert_eq!(mapped.outcome, Outcome::Ready, "{:?}", mapped.diagnostics);
+
+    for (query, missing) in [
+        (
+            r#"groupBy(account) | sort(account, missing, "asc")"#,
+            "missing",
+        ),
+        (r#"drop(asc) | sort(account, "asc") | asc=*"#, "asc"),
+    ] {
+        let result = expect(query, Outcome::NeedsFix);
+        let drops: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_DROPPED_FIELD")
+            .collect();
+        assert_eq!(drops.len(), 1, "{query}: {:?}", result.diagnostics);
+        assert!(drops[0].message.contains(missing), "{query}: {drops:?}");
+    }
+    let result = expect(r#"drop(asc) | sort(account, "asc")"#, Outcome::NeedsFix);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_DROPPED_FIELD"),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]

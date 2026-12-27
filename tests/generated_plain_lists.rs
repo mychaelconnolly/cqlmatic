@@ -421,3 +421,52 @@ fn malformed_plain_lists_are_refused() {
         );
     }
 }
+
+#[test]
+fn order_spellings_get_advice_only_in_plain_sort_arguments() {
+    for direction in ["ascending", "descending"] {
+        for end in 1..=direction.len() {
+            let lower = &direction[..end];
+            let upper = lower.to_ascii_uppercase();
+            let mixed = format!("{}{}", lower[..1].to_ascii_uppercase(), &lower[1..]);
+            for order in [lower, &upper, &mixed] {
+                for option in [order.to_owned(), format!("\"{order}\"")] {
+                    let query = format!("groupBy(sample_a) | sort(sample_a, {option})");
+                    let checked = check(&query, None, false);
+                    assert_eq!(
+                        checked.outcome,
+                        Outcome::NeedsFix,
+                        "{query}: {:?}",
+                        checked.diagnostics
+                    );
+                    let warnings: Vec<_> = checked
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.severity == Severity::Warning)
+                        .collect();
+                    assert_eq!(warnings.len(), 1, "{query}: {warnings:?}");
+                    let warning = warnings[0];
+                    assert_eq!(warning.code, "CQL_UNNAMED_LIST_OPTION");
+                    assert!(
+                        warning.message.contains(&format!("order={option}")),
+                        "{query}: {warning:?}"
+                    );
+                    assert!(
+                        warning.message.contains("bracketed field list"),
+                        "{query}: {warning:?}"
+                    );
+                    let span = warning.span.as_ref().unwrap();
+                    assert_eq!(&query[span.start..span.end], option);
+                    let bracketed = format!("sort([sample_a, {option}])");
+                    let checked = check(&bracketed, None, false);
+                    assert_eq!(
+                        checked.outcome,
+                        Outcome::Ready,
+                        "{bracketed}: {:?}",
+                        checked.diagnostics
+                    );
+                }
+            }
+        }
+    }
+}
