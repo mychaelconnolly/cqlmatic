@@ -21,30 +21,32 @@ pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
-    validate_with_pattern_samples(pipeline, query, None)
+    validate_with_evidence(pipeline, query, None, None)
 }
 
 /// Whether sampled values of a field have a pattern. The flag asks for the samples of every
 /// source, for a filter inside a branch or a nested query.
 type PatternSamples<'a> = Option<&'a dyn Fn(&str, TextPattern, bool) -> bool>;
 
-pub(crate) fn validate_with_pattern_samples(
+pub(crate) fn validate_with_evidence(
     pipeline: &Pipeline,
     query: &str,
     pattern_samples: PatternSamples<'_>,
+    mapped_field: Option<&dyn Fn(&str) -> bool>,
 ) -> Report {
-    check(pipeline, query, pattern_samples, true)
+    check(pipeline, query, pattern_samples, mapped_field, true)
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
 pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
-    check(pipeline, query, None, false).status == Acceptance::Accepted
+    check(pipeline, query, None, None, false).status == Acceptance::Accepted
 }
 
 fn check(
     pipeline: &Pipeline,
     query: &str,
     pattern_samples: PatternSamples<'_>,
+    mapped_field: Option<&dyn Fn(&str) -> bool>,
     advises: bool,
 ) -> Report {
     let mut checker = Checker {
@@ -86,6 +88,7 @@ fn check(
         time_interval_seen: false,
         in_branch: false,
         pattern_samples,
+        mapped_field,
         advises,
         written: BTreeSet::new(),
     };
@@ -475,6 +478,7 @@ struct Checker<'a> {
     time_interval_seen: bool,
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
+    mapped_field: Option<&'a dyn Fn(&str) -> bool>,
     /// Whether messages name the CQL form to write instead.
     advises: bool,
     /// Fields that the query wrote itself so far, in any of its pipelines.
@@ -597,6 +601,14 @@ impl Checker<'_> {
             || self.projected_input.as_ref().is_some_and(|available| {
                 !available.contains(field) && !available.iter().any(|f| f.contains('*'))
             })
+    }
+    fn known_field(&self, field: &str) -> bool {
+        self.written.contains(field)
+            || self
+                .projected_input
+                .as_ref()
+                .is_some_and(|fields| fields.contains(field))
+            || self.mapped_field.is_some_and(|mapped| mapped(field))
     }
     fn local_binding(&self, field: &str) -> Option<&(String, bool)> {
         let contains = |binding: &str, structured: bool, field: &str| {
@@ -2552,7 +2564,7 @@ impl Checker<'_> {
                     if std::mem::replace(&mut counted, true) {
                         continue;
                     }
-                    diagnostic.message = advice::unnamed_arguments(spec, self.query, c);
+                    diagnostic.message = advice::unnamed_arguments(spec, self.query, c, false);
                 }
                 "CQL_ARGUMENT_UNKNOWN" if self.advises => {
                     diagnostic.message +=
@@ -2566,6 +2578,15 @@ impl Checker<'_> {
         }
         let ordered = resolved.ordered;
         let args = resolved.arguments;
+        if self.advises
+            && let Some((range, message)) =
+                advice::unnamed_list_option(spec, c, |name| self.known_field(name))
+        {
+            self.emit("CQL_UNNAMED_LIST_OPTION", message, Some(c), true);
+            if let Some(diagnostic) = self.diagnostics.last_mut() {
+                diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
+            }
+        }
         if self.pattern_samples.is_some()
             && spec.name == "in"
             && !args.values().any(|value| has_parameter(value))
@@ -2608,12 +2629,11 @@ impl Checker<'_> {
         if spec.name == "concat"
             && let Some(Value::Array(fields)) = args.get("field")
             && let Some(message) =
-                advice::concat_separator(fields, args.get("as").copied(), scalar, |name| {
-                    self.written.contains(name)
-                        || self
-                            .projected_input
+                advice::concat_separator(fields, args.get("as").copied(), scalar, |index, name| {
+                    self.known_field(name)
+                        || c.plain_fields
                             .as_ref()
-                            .is_some_and(|fields| fields.contains(name))
+                            .is_some_and(|plain| plain.bare.get(index).is_some_and(Option::is_some))
                 })
         {
             self.emit("CQL_CONCAT_SEPARATOR", message, Some(c), true);
@@ -3625,6 +3645,14 @@ impl Checker<'_> {
             let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
                 && matches!(value.items(), [key] if key.text() == Some(""));
             let expected_type = argument_type(value, kind);
+            let concat_blank = spec.name == "concat"
+                && name == "field"
+                && matches!(value, Value::Array(items) if items.iter().all(|item| {
+                    argument_type(item, "f")
+                        || matches!(item, Value::String(text)
+                            if !text.is_empty() && text.trim().is_empty()
+                                && super::plan::checked_text(text).is_ok())
+                }));
             // Compare signed numbers with their documented bounds below.
             let bounded_number = !expected_type
                 && kind == "n"
@@ -3633,6 +3661,7 @@ impl Checker<'_> {
                     .iter()
                     .any(|rule| rule.name == *name && rule.minimum.is_some());
             if !(expected_type
+                || concat_blank
                 || bounded_number
                 || boolean_string
                 || sample_number

@@ -1418,7 +1418,7 @@ pub(super) fn unequal(query: &str, stage: Range<usize>, name: &str, value: &str)
 }
 
 /// The advice for a call with more unnamed arguments than the function takes.
-pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call) -> String {
+pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call, typed: bool) -> String {
     let allowed = match spec.positional {
         [] => format!("Every argument of {}() needs its name.", spec.name),
         names => format!(
@@ -1430,11 +1430,28 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call) -> St
     if let Some(own) = named_arguments(spec, query, call).filter(|own| passes(own)) {
         return format!("{allowed} Write {own}.");
     }
-    if let Some((name, _)) = spec.unnamed_list() {
-        return format!(
-            "{allowed} Pass {name} as one list, or put all its individual values before the named arguments."
-        );
+    if let Some((name, "F" | "A")) = spec.unnamed_list()
+        && call
+            .args
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .enumerate()
+            .all(|(index, arg)| {
+                matches!(&arg.value, Value::Word(value) | Value::String(value)
+                if plan::checked_field(value).is_ok()
+                    && (index == 0 || list_option(spec, value, &BTreeSet::new()).is_none()))
+            })
+    {
+        return if typed {
+            format!("{allowed} Pass {name} as one array in a typed plan.")
+        } else {
+            format!("{allowed} Pass {name} as one bracketed list.")
+        };
     }
+    format!("{allowed}{}", other_arguments(spec))
+}
+
+fn other_arguments(spec: &Function) -> String {
     let others: Vec<_> = spec
         .arguments
         .iter()
@@ -1442,121 +1459,181 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call) -> St
         .filter(|name| !spec.positional.contains(name))
         .collect();
     match others.as_slice() {
-        [] => format!("{allowed} It has no other argument."),
-        others => format!("{allowed} Its other arguments are {}.", others.join(", ")),
+        [] => " It has no other argument.".into(),
+        others => format!(" Its other arguments are {}.", others.join(", ")),
     }
 }
 
-/// An unquoted field that looks like a named option in an unnamed list.
-pub(super) fn unnamed_list_option<'a>(
+/// A possible option, with a name only when the field has one unambiguous destination.
+fn list_option(
     spec: &Function,
-    args: &'a [Arg],
-    count: usize,
-) -> Option<(usize, &'a str, String)> {
-    let given: BTreeSet<&str> = args[count..]
-        .iter()
-        .filter_map(|arg| arg.name.as_deref())
-        .collect();
-    let rules = catalog::parameter_rules(spec.name);
-    let (index, value, option) = args[..count].iter().enumerate().find_map(|(index, arg)| {
-        let value = match &arg.value {
-            Value::Number(value) => {
-                let limit = (matches!(spec.argument_kind("limit"), Some("i" | "l"))
-                    && !given.contains("limit"))
-                .then_some("limit");
-                return Some((index, value.as_str(), limit));
-            }
-            Value::Word(value) => value,
-            Value::Bool(true) => "true",
-            Value::Bool(false) => "false",
-            _ => return None,
+    value: &str,
+    given: &BTreeSet<&str>,
+) -> Option<Option<&'static str>> {
+    if value.starts_with(|ch: char| ch.is_ascii_digit() || "+-.".contains(ch))
+        && value.parse::<f64>().is_ok()
+    {
+        return if matches!(spec.argument_kind("limit"), Some("i" | "l")) {
+            (!given.contains("limit")).then_some(Some("limit"))
+        } else {
+            Some(None)
         };
-        rules
-            .iter()
-            .find(|rule| {
-                !given.contains(rule.name.as_str())
-                    && (rule.choices.iter().any(|choice| choice == value)
-                        || rule.name == "order"
-                            && ["asc", "desc", "ascending", "descending"]
-                                .iter()
-                                .any(|choice| choice.eq_ignore_ascii_case(value)))
-            })
-            .map(|rule| (index, value, Some(rule.name.as_str())))
-    })?;
-    let shown = if value.len() <= LONGEST {
-        value
-    } else {
-        "this number"
+    }
+    let mut choices = catalog::parameter_rules(spec.name).iter().filter(|rule| {
+        !given.contains(rule.name.as_str())
+            && (rule.choices.iter().any(|choice| choice == value)
+                || rule.name == "order"
+                    && ["asc", "desc", "ascending", "descending"]
+                        .iter()
+                        .any(|choice| choice.eq_ignore_ascii_case(value)))
+    });
+    let name = choices.next()?.name.as_str();
+    Some(choices.next().is_none().then_some(name))
+}
+
+/// A bare field after the first key can be mistaken for a named option.
+pub(super) fn unnamed_list_option(
+    spec: &Function,
+    call: &Call,
+    known_field: impl Fn(&str) -> bool,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let plain = call.plain_fields.as_ref()?;
+    let Value::Array(fields) = &call.args.first()?.value else {
+        return None;
     };
-    let mut message = format!("{}() reads {shown} as a field name.", spec.name);
-    if let Some(option) = option {
-        let fields: Vec<_> = args[..count]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != index)
-            .map(|(_, arg)| arg.value.render())
-            .collect();
-        let fields = if let [field] = fields.as_slice() {
+    let named = call.args.get(1..1 + plain.named_count)?;
+    let given: BTreeSet<_> = named.iter().filter_map(|arg| arg.name.as_deref()).collect();
+
+    let mut kept = vec![fields.first()?.render()];
+    let mut options = Vec::new();
+    let mut shown = Vec::new();
+    let mut first = None;
+    let mut destinations = BTreeSet::new();
+    let mut can_rewrite = true;
+    for (field, range) in fields.iter().zip(&plain.bare).skip(1) {
+        let Some((text, option)) = field
+            .text()
+            .and_then(|text| list_option(spec, text, &given).map(|option| (text, option)))
+            .filter(|(text, _)| !known_field(text))
+        else {
+            kept.push(field.render());
+            continue;
+        };
+        let Some(range) = range else {
+            // A quoted option spelling may be intentional. Do not guess if we also move other items.
+            if matches!(field, Value::String(_)) {
+                can_rewrite = false;
+            }
+            kept.push(field.render());
+            continue;
+        };
+        first.get_or_insert_with(|| range.clone());
+        if shown.len() < 3 {
+            shown.push(if text.len() <= LONGEST {
+                text
+            } else {
+                "this number"
+            });
+        }
+        if let Some(name) = option
+            && destinations.insert(name)
+        {
+            options.push(format!("{name}={text}"));
+        } else {
+            can_rewrite = false;
+        }
+    }
+
+    let range = first?;
+    let mut message = if let [only] = shown.as_slice() {
+        format!("{}() reads {only} as a field name.", spec.name)
+    } else {
+        format!("{}() reads {} as field names.", spec.name, shown.join(", "))
+    };
+    if can_rewrite {
+        let fields = if let [field] = kept.as_slice() {
             field.clone()
         } else {
-            format!("[{}]", fields.join(", "))
+            format!("[{}]", kept.join(", "))
         };
-        let mut parts = vec![fields, format!("{option}={value}")];
-        parts.extend(args[count..].iter().map(|arg| {
-            let name = arg.name.as_deref().unwrap_or_default();
-            format!("{}={}", field(name), arg.value.render())
+        let mut parts = vec![fields];
+        parts.extend(options);
+        parts.extend(named.iter().filter_map(|arg| {
+            let name = arg.name.as_deref()?;
+            Some(format!("{}={}", field(name), arg.value.render()))
         }));
         let suggestion = format!("{}({})", spec.name, parts.join(", "));
         if passes(&suggestion) {
-            message += &format!(" To set {option}, write {suggestion}.");
-            return Some((index, value, message));
+            message += &format!(" To set the options, write {suggestion}.");
+        } else {
+            can_rewrite = false;
         }
     }
-    message += " Quote it if you meant to read that field.";
-    Some((index, value, message))
+    if !can_rewrite {
+        message += &other_arguments(spec);
+    }
+    message += " Quote any value you meant to read as a field name.";
+    Some((range, message))
 }
 
 pub(super) fn concat_separator(
     fields: &[Value],
     output: Option<&Value>,
     scalar: bool,
-    known_field: impl Fn(&str) -> bool,
+    known_field: impl Fn(usize, &str) -> bool,
 ) -> Option<String> {
-    let separator = |value: &Value| {
-        matches!(value, Value::String(text)
-            if !text.is_empty()
-                && (text.contains(' ') || !text.chars().any(char::is_alphanumeric))
-                && !known_field(text))
+    let field_edge = |ch: char| ch.is_alphanumeric() || "_#@[]()".contains(ch);
+    let separator = |index: usize, text: &str| {
+        (text.starts_with(|ch| !field_edge(ch)) || text.ends_with(|ch| !field_edge(ch)))
+            && !known_field(index, text)
     };
-    let first = fields.iter().find(|value| separator(value))?.text()?;
-    let mut pattern = String::new();
-    let mut inputs = Vec::new();
-    for value in fields {
-        if separator(value) {
-            pattern.push_str(&value.text()?.replace('%', "%%"));
-        } else {
-            pattern.push_str("%s");
-            inputs.push(value.render());
-        }
-    }
-    let arguments = format!("{}, field=[{}]", quote(&pattern), inputs.join(", "));
-    let format = format!("format({arguments})");
-    let suggestion = match (scalar, output) {
-        (true, _) => format,
-        (false, Some(output @ Value::Parameter(_))) => {
-            format!("format({arguments}, as={})", output.render())
-        }
-        (false, output) => {
-            let name = output.and_then(Value::text).unwrap_or("_concat");
-            format!("{} := {format}", field(name))
-        }
-    };
+    let first = fields
+        .iter()
+        .enumerate()
+        .find_map(|(index, value)| match value {
+            Value::String(text) if separator(index, text) => Some(text),
+            _ => None,
+        })?;
     let first = if first.len() <= LONGEST {
         quote(first)
     } else {
         "the quoted text".into()
     };
-    let suggestion = passing(suggestion, r#"format("%s-%s", field=[account, region])"#);
+    let mut pattern = String::new();
+    let mut inputs = Vec::new();
+    let mut can_rewrite = true;
+    for (index, value) in fields.iter().enumerate() {
+        match value {
+            Value::String(text) if separator(index, text) => {
+                pattern.push_str(&text.replace('%', "%%"));
+            }
+            value => {
+                if matches!(value, Value::String(text) if !known_field(index, text)) {
+                    can_rewrite = false;
+                }
+                pattern.push_str("%s");
+                inputs.push(value.render());
+            }
+        }
+    }
+    let general = r#"format("%s-%s", field=[account, region])"#;
+    let suggestion = if can_rewrite && !inputs.is_empty() {
+        let arguments = format!("{}, field=[{}]", quote(&pattern), inputs.join(", "));
+        let format = format!("format({arguments})");
+        let own = match (scalar, output) {
+            (true, _) => format,
+            (false, Some(output @ Value::Parameter(_))) => {
+                format!("format({arguments}, as={})", output.render())
+            }
+            (false, output) => {
+                let name = output.and_then(Value::text).unwrap_or("_concat");
+                format!("{} := {format}", field(name))
+            }
+        };
+        passing(own, general)
+    } else {
+        format!("{SUCH}{general}")
+    };
     Some(format!(
         "concat() reads {first} as a field name. To insert it as literal text, use {suggestion}."
     ))

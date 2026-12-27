@@ -37,6 +37,13 @@ pub struct Call {
     pub start: usize,
     pub end: usize,
     pub field_binding: Option<usize>,
+    pub(crate) plain_fields: Option<Box<PlainFields>>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlainFields {
+    /// The source spans of bare items, including numbers normalized to field names.
+    pub bare: Vec<Option<std::ops::Range<usize>>>,
+    pub named_count: usize,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
@@ -373,6 +380,7 @@ impl Call {
             start: 0,
             end: 0,
             field_binding: None,
+            plain_fields: None,
         }
     }
     pub fn render(&self) -> String {

@@ -1242,6 +1242,7 @@ impl Parser<'_> {
                 start,
                 end: self.pos,
                 field_binding: None,
+                plain_fields: None,
             }));
         }
         self.rewind(start);
@@ -2116,7 +2117,9 @@ impl Parser<'_> {
             let spec = catalog::function(&name);
             let list = spec.and_then(catalog::Function::unnamed_list);
             let mut field_ranges = Vec::new();
+            let mut plain_fields = None;
             let mut list_alias = None;
+            let mut aliases = 0;
             if !p.eat(")") {
                 loop {
                     p.space();
@@ -2182,6 +2185,7 @@ impl Parser<'_> {
                         Value::Word(format)
                     } else if let Some(alias) = alias {
                         list_alias.get_or_insert(value_start);
+                        aliases += 1;
                         alias
                     } else {
                         p.expression_in_context(0, context)?
@@ -2227,10 +2231,6 @@ impl Parser<'_> {
                         p.mark_compared_string(&value, value_start);
                     }
                     if unnamed && matches!(list, Some((_, "F" | "A"))) {
-                        let width = p.input[value_start..p.pos]
-                            .trim_end_matches(query_space)
-                            .len();
-                        field_ranges.push(value_start..value_start + width);
                         if let Value::Unary { op, value: operand } = &value
                             && op == "-"
                             && let Value::Number(number) = operand.as_ref()
@@ -2240,6 +2240,22 @@ impl Parser<'_> {
                         {
                             value = Value::Number(format!("-{number}"));
                         }
+                        let token = match &value {
+                            Value::Word(text) | Value::Number(text) => Some(text.as_str()),
+                            Value::Bool(true) => Some("true"),
+                            Value::Bool(false) => Some("false"),
+                            _ => None,
+                        };
+                        let text = p.input[value_start..p.pos].trim_end_matches(query_space);
+                        let range = token.filter(|_| !text.starts_with('?')).map(|token| {
+                            let end = if text.starts_with(token) {
+                                token.len()
+                            } else {
+                                text.len()
+                            };
+                            value_start..value_start + end
+                        });
+                        field_ranges.push(range);
                     }
                     for _ in 0..parentheses {
                         p.expect(")")?;
@@ -2255,22 +2271,26 @@ impl Parser<'_> {
                     p.expect(",")?;
                 }
             }
+            if let Some(alias) = list_alias
+                && (aliases > 1 || positional == 1 && !name.eq_ignore_ascii_case("stats"))
+            {
+                p.pos = alias;
+                return p.fail(
+                    "Use brackets around the aggregate list when assigning output names with ':='.",
+                    false,
+                );
+            }
             if positional > 1
-                && let Some((spec, (_, kind))) = spec.zip(list)
+                && let Some((_, kind)) = list
                 && args[..positional]
                     .iter()
                     .all(|arg| arg.name.is_none() && plain_list_item(&arg.value, kind))
             {
                 if matches!(kind, "F" | "A") {
-                    if let Some((index, token, message)) =
-                        super::advice::unnamed_list_option(spec, &args, positional)
-                    {
-                        let mut range = field_ranges[index].clone();
-                        if p.input[range.clone()].starts_with(token) {
-                            range.end = range.start + token.len();
-                        }
-                        p.advise("CQL_UNNAMED_LIST_OPTION", message, false, Some(range));
-                    }
+                    plain_fields = Some(Box::new(PlainFields {
+                        bare: field_ranges,
+                        named_count: args.len() - positional,
+                    }));
                     for arg in &mut args[..positional] {
                         arg.value = match &mut arg.value {
                             Value::Number(number) => Value::String(std::mem::take(number)),
@@ -2288,9 +2308,6 @@ impl Parser<'_> {
                     Ok(())
                 })?;
                 args.insert(0, Arg { name: None, value });
-            } else if let Some(start) = list_alias {
-                p.pos = start;
-                return p.fail("Use ':=' aliases inside an aggregate function list.", false);
             }
             p.last_call = start..p.pos;
             Ok(Call {
@@ -2299,6 +2316,7 @@ impl Parser<'_> {
                 start,
                 end: p.pos,
                 field_binding: None,
+                plain_fields,
             })
         })
     }

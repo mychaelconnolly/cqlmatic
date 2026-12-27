@@ -504,17 +504,15 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
         })
         .collect::<Result<_>>()?;
     let unnamed_count = args.iter().filter(|arg| arg.name.is_none()).count();
-    if unnamed_count > 1
-        && let Some((parameter, _)) = f.unnamed_list()
-    {
+    if unnamed_count > 1 && f.unnamed_list().is_some() {
         // Older plans could supply multiple resources and all-unnamed projections.
         if f.name != "readFile" && !(f.name == "select" && unnamed_count == args.len()) {
+            let mut call = Call::new(f.name, args);
+            let query = call.render();
+            call.end = query.len();
             return Err(Diagnostic::error(
                 "CQL_ARGUMENT_COUNT",
-                format!(
-                    "Pass {parameter} to {}() as one array in a typed plan.",
-                    f.name
-                ),
+                super::advice::unnamed_arguments(f, &query, &call, true),
             ));
         }
         let mut values = Vec::with_capacity(unnamed_count);

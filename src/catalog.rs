@@ -532,8 +532,11 @@ impl Function {
     pub(crate) fn unnamed_list(&self) -> Option<(&'static str, &'static str)> {
         let [name] = self.positional else { return None };
         let kind = self.argument_kind(name)?;
-        // appendAggregation takes one aggregate, and selfJoinFilter needs brackets for several keys.
-        if matches!(self.name, "appendAggregation" | "selfJoinFilter") {
+        // appendAggregation takes one aggregate, and the self-joins need brackets for several keys.
+        if matches!(
+            self.name,
+            "appendAggregation" | "selfJoin" | "selfJoinFilter"
+        ) {
             return None;
         }
         matches!(kind, "F" | "A" | "S" | "s[]" | "e[]" | "g").then_some((name, kind))
