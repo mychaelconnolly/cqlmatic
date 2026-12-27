@@ -2342,6 +2342,7 @@ fn next_probe(
         })
     };
     let submitted = answer.is_some();
+    let answered_before = run.relay.answers.values().any(|a| a.outcome == "complete");
     let complete = |relay: &mcp::State, probe_id: &str| {
         relay
             .answers
@@ -2520,6 +2521,8 @@ fn next_probe(
         index,
         if delivered_elsewhere {
             "probe-after-delivery"
+        } else if probe.is_some() && dispatched && !submitted && answered_before {
+            "probe-after-poll"
         } else {
             phase
         },
@@ -2744,6 +2747,9 @@ fn next_probe_guidance(
     match phase {
         "probe-after-delivery" => format!(
             "Run the tool once with these exact arguments. The previous probe was answered before this call, so a capture hook or pass-through may be delivering results: after the search, submit next-probe with run_index={index} and no answer, and save and submit the result only if the same probe comes back."
+        ),
+        "probe-after-poll" => format!(
+            "Run the tool once with these exact arguments, save the whole result unedited, and submit next-probe with run_index={index} and answer. If the host delivers results automatically, submit next-probe with run_index={index} and no answer instead."
         ),
         "probe" if dispatched => format!(
             "Run the tool once with these exact arguments, save the whole result unedited, and submit next-probe with run_index={index} and answer."
