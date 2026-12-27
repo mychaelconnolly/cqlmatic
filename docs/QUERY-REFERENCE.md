@@ -35,6 +35,20 @@ If the map lists only the tag or only the plain field, the warning names that fo
 
 Generation and checking reuse matching active inventory in Full or Quick mode; `--inventory-state FILE` selects another protected state, and an explicit `--pack FILE` stays primary with matching active/ledger safeguards. An inventory can fill otherwise unspecified target context but cannot replace explicit identities. Ordinary mixed or incompletely sampled kinds produce informational `CQL_RECORD_KIND_NOTICE`, including nested queries. Strict observed mode instead requires kind context or explicit mixed-kind acceptance, retaining `CQL_RECORD_KIND_AMBIGUOUS` as an error or accepted warning. An informational notice alone does not trigger `--fail-on-warning`.
 
+## Queries for rules, schedules and workflows
+
+`check` judges the query as a search. Before reusing it, check the destination in the console.
+
+- **Real-time correlation rule.** Use filters only. An aggregate such as `groupBy` needs a different rule mode. Check the maximum window in the rule form. Narrow the filters to the few events that warrant action. A rule that triggers too often can be disabled.
+- **Grouped rule.** Keep a field each for host, user and IP address so the detection can show those details. Use them as `groupBy` keys only if they belong in the grouping. Otherwise use `collect()` to keep them without splitting the count.
+- **Scheduled search.** Set the window in the schedule. Reserve [`setTimeInterval()`](https://library.humio.com/crowdstrike-query-language/functions-settimeinterval.html) for interactive searches and dashboards.
+- **LogScale alerts and live queries.** Filter alerts and aggregate alerts exclude [`join()`](https://library.humio.com/crowdstrike-query-language/functions-join.html) and [`defineTable()`](https://library.humio.com/crowdstrike-query-language/functions-definetable.html). [`selfJoinFilter()`](https://library.humio.com/crowdstrike-query-language/functions-selfjoinfilter.html) needs two passes. Leave it out of both alert types. A live query needs `beta:repeating()` to use it.
+- **Workflow action.** Give `@` and `#` fields plain names, convert lists to text and choose a row limit that fits the action. Check the output names in the workflow. Here `tail` still has the timestamp it needs before the final `select`.
+
+```cql
+#repo=orchid | whenSeen := @timestamp | origin := #repo | tail(25) | select([whenSeen, origin])
+```
+
 ## Typed plans
 
 A plan requires `source: SCOPE`; `filters` and `steps` default to empty arrays. Scope has optional `repo`, `type`, and `event` strings. They lower, in that order, to literal equality filters on `#repo`, `#type`, and `#event_simpleName`. No scope value is interpolated as CQL. An empty plan lowers to `true`; it is match-all, not restrictive scope. A nested plan uses the same shape; its context depends on the receiving function argument.
