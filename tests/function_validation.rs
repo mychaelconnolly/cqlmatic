@@ -337,6 +337,7 @@ fn regex_character_classes_follow_bracket_and_hyphen_rules() {
         "/[a-c-0]/",
         "/[a-c--z]/",
         r"/[]\-0]/",
+        r"/[a--\d]/",
     ] {
         ready(query);
     }
@@ -367,11 +368,6 @@ fn regex_character_classes_follow_bracket_and_hyphen_rules() {
             r#"regex("[a--")"#,
             "CQL_REGEX_SYNTAX",
             "Unclosed regex character class.",
-        ),
-        (
-            r"/[a--\d]/",
-            "CQL_UNSUPPORTED_REGEX",
-            r"Escape \d is outside the supported class range endpoints.",
         ),
     ] {
         let result = check(query);

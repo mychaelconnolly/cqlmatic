@@ -1184,7 +1184,7 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
             if let Some(pattern) = args.get("regex").and_then(|v| v.text())
                 && let Ok(info) = crate::language::validate::regex_analysis(pattern)
             {
-                writes.fields.extend(info.captures);
+                writes.fields.extend(info.capture_outputs().cloned());
                 if spec.resolved_effect(args) == Effect::Filter {
                     writes.required.extend(info.guaranteed);
                 }

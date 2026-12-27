@@ -217,7 +217,7 @@ At most one of `--functions`, `--recipes`, `--profile`, and `--standard` may be 
 
 The current source profile is `cqlmatic-ngsiem-core-v3`: 199 Query candidate names, comprising 198 current candidates and deprecated `lowercase`. The [official-page ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. The contracts cover specific argument and composition forms for each name. `catalog --profile` reports the actual binary's profile and knowledge revision; pack compatibility uses their explicit metadata binding.
 
-Raw checking accepts the conservative regex subset with distinct `i/m/d/F` flags; `F` requests the vendor engine without proving its runtime behavior. `g` remains unsupported; qualified repeated capture uses `regex(repeat=true)`. Saved calls and unresolved parameters have no substitution interface. Lookup, typed lowering, raw parsing, static acceptance, grounding and saved-result assessment remain distinct from live execution.
+Raw checking accepts distinct `i/m/d/F` flags in regex functions. The literal `g` flag requires a positive field comparison outside OR and NOT. Use `regex(repeat=true)` for repeated extraction with the function. See [regex syntax and flags](docs/QUERY-REFERENCE.md#regex-syntax-and-flags). Saved calls and unresolved parameters have no substitution interface. Lookup, typed lowering, raw parsing, static acceptance, grounding and saved-result assessment remain distinct from live execution.
 
 ## Environment commands
 

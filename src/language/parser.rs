@@ -1046,6 +1046,17 @@ impl Parser<'_> {
                             informational: false,
                             range: Some(string.range),
                         });
+                    } else if string.usage == StringUse::Regex
+                        && let Some(escape) = quoted_regex_escape(raw)
+                    {
+                        p.advisories.push(Advisory {
+                            code: "CQL_REGEX_QUOTED_ESCAPE",
+                            message: format!(
+                                r"The regex receives \{escape}. Write \\{escape} in the quoted argument to express it without an unknown string escape."
+                            ),
+                            informational: true,
+                            range: Some(string.range),
+                        });
                     }
                 }
                 p.bare_text_terms = enclosing_text;
@@ -3044,6 +3055,17 @@ fn hex_prefix(text: &str, width: usize) -> Option<u16> {
         return None;
     }
     u16::from_str_radix(digits, 16).ok()
+}
+
+fn quoted_regex_escape(raw: &str) -> Option<char> {
+    let mut chars = raw.chars();
+    while chars.find(|&ch| ch == '\\').is_some() {
+        let escape = chars.next()?;
+        if !"tnrbf\\\"xu".contains(escape) {
+            return Some(escape);
+        }
+    }
+    None
 }
 
 fn control_escape_advice(raw: &str, usage: StringUse) -> Option<String> {

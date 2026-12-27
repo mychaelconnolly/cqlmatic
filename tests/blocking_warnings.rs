@@ -471,6 +471,26 @@ const CASES: &[(&str, &str, &str)] = &[
         r"ImageFileName=/C:\\Windows\\system32/",
     ),
     (
+        "CQL_REGEX_POSIX_CLASS",
+        r"sample=/key[[:digit:]]/",
+        r"sample=/key\d/",
+    ),
+    (
+        "CQL_REGEX_CAPTURE_TEXT",
+        r#"regex("(?:<shade>blue)", field=sample, strict=true) | table([shade])"#,
+        r#"regex("(?<shade>blue)", field=sample, strict=true) | table([shade])"#,
+    ),
+    (
+        "CQL_REGEX_REPETITION_BOUNDS",
+        r"sample=/x{4,2}/",
+        r"sample=/x{2,4}/",
+    ),
+    (
+        "CQL_REGEX_CAPTURE_COMPATIBILITY",
+        r"sample=/(?<=red-)(?<shade>blue)/",
+        r"sample=/red-(?<shade>blue)/",
+    ),
+    (
         "CQL_STRING_ESCAPE_CONTROL",
         r#"path="C:\temp""#,
         r#"path="C:\\temp""#,
