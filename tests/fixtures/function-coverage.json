@@ -1236,6 +1236,43 @@
       "inputs": []
     },
     {
+      "id": "fieldstats-grouped",
+      "function": "fieldstats",
+      "forms": [
+        "explicit_groups"
+      ],
+      "placement": "pipeline",
+      "query": "fieldstats(groupBy=[station, shift], limit=10)",
+      "canonical": "fieldstats(groupBy=[\"station\", \"shift\"], limit=10)",
+      "inputs": [
+        "station",
+        "shift"
+      ],
+      "outputs": [
+        "station",
+        "shift",
+        "field",
+        "_count",
+        "distinct"
+      ]
+    },
+    {
+      "id": "fieldstats-ungrouped",
+      "function": "fieldstats",
+      "forms": [
+        "explicit_groups"
+      ],
+      "placement": "pipeline",
+      "query": "fieldstats(groupBy=[])",
+      "canonical": "fieldstats(groupBy=[])",
+      "inputs": [],
+      "outputs": [
+        "field",
+        "_count",
+        "distinct"
+      ]
+    },
+    {
       "id": "findTimestamp",
       "function": "findTimestamp",
       "primary": true,
