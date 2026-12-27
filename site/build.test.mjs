@@ -98,7 +98,7 @@ test('only agent-skill frontmatter is omitted, while source bytes are untouched'
 });
 
 test('the table of common mistakes keeps every row and shows the pipes of its queries', () => {
-  const heading = 'Common mistakes in first drafts';
+  const heading = 'CQL is not SQL or SPL';
   const unescape = html => html.replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[name]);
   for (const source of ['docs/QUERY-REFERENCE.md', 'integrations/agent/SKILL.md']) {
     const markdown = readFileSync(new URL(`../${source}`, import.meta.url), 'utf8');

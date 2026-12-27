@@ -324,7 +324,7 @@ fn both_modes_save_field_names_from_checks_as_the_guide_says() {
 }
 
 const GUIDE: &str = "docs/QUERY-REFERENCE.md";
-const MISTAKES: &str = "## Common mistakes in first drafts";
+const MISTAKES: &str = "## CQL is not SQL or SPL";
 
 /// Full queries for the forms that leave something out or read the result of another step.
 const FRAMES: [(&str, &str); 3] = [

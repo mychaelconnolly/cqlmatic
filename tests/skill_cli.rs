@@ -160,7 +160,7 @@ fn the_installed_skill_and_guide_hold_the_whole_table_of_mistakes() {
     let section = |path: PathBuf| {
         let text = fs::read_to_string(&path).unwrap();
         let (_, rest) = text
-            .split_once("\n## Common mistakes in first drafts\n")
+            .split_once("\n## CQL is not SQL or SPL\n")
             .unwrap_or_else(|| panic!("{path:?}"));
         rest.split("\n## ").next().unwrap().to_string()
     };
