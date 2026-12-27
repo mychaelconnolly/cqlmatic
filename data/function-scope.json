@@ -2071,6 +2071,7 @@
           "signature": "coalesce(expression1, expression2, ..., [as], [ignoreEmpty])",
           "conditions": [],
           "constraints": [
+            "The documented argument name may be omitted: expressions.",
             "Use a list or consecutive unnamed expressions first, then supply any named arguments."
           ],
           "assessment_status": "offline_tested",
