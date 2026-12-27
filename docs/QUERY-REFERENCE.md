@@ -468,6 +468,8 @@ A duration can have spaces between its number and unit, as in `"1 hr"`. Keep the
 
 Use a positive duration with a unit for `bucket` and `timeChart` spans. `window(buckets=...)` takes 1 through 1,500 buckets, `selfJoin(limit=...)` takes 1 through 1,000,000 rows, and `regex(limit=...)` takes 0 through 500 matches. Each `parseFixedWidth` column width is at least 1. The columns of `parseCsv` and `parseFixedWidth` need distinct names. `formatDuration(precision=...)` takes 0 through 7 units. When both `concatArray` indices are given, `from` must be at or below `to`. For `format()`, use at most 19 in the precision part of conversions such as `%.19f`. The `%s` conversion can use higher precision.
 
+If the requested `span` would produce more than 1,500 time buckets, `timeChart` uses a longer span without a warning in the rows. For example, `span=1m` over three days would need 4,320 buckets. Check the interval between consecutive `_bucket` values before reporting counts per minute.
+
 In `xml:prettyPrint()`, use `step` from 0 through 20 and `width` of at least 1. In `json:prettyPrint()`, use `step` of at least 2.
 
 `formatTime()` takes a field name or numeric literal for `field`. Assign a computed timestamp first, then pass the new field to `formatTime()`.
