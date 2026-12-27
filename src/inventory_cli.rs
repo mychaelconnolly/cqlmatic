@@ -9881,10 +9881,12 @@ fn source_list(
         return Err(fail("Choose your sources first."));
     }
     for (index, source) in sources.iter().enumerate() {
+        let open = source.expected && source.review.is_none();
         notice(&format!(
-            "  {}  {}",
+            "  {}  {}{}",
             index + 1,
-            source_label(&source.selectors)
+            source_label(&source.selectors),
+            if open { "   no description yet" } else { "" }
         ))?;
     }
     Ok(sources)
@@ -11410,7 +11412,7 @@ fn interactive(
             source_id: source_choice(&state)?,
             purpose: description_prompt("What does this source hold? One sentence")?,
             data_model: description_prompt(
-                "Which field tells its kinds of records apart? List its values with their meaning.",
+                "Which field tells its kinds of records apart? List its values and their meaning",
             )?,
             reviewed_at: discovery::timestamp(),
             evidence: prompt("What supports this view?")?,
