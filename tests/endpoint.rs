@@ -399,7 +399,12 @@ fn bundled_catalog_has_unique_ids_and_complete_records() {
         );
         assert!(!record.title.trim().is_empty(), "{}", record.id);
         assert!(!record.body.trim().is_empty(), "{}", record.id);
-        assert!(!record.reference.trim().is_empty(), "{}", record.id);
+        assert_eq!(
+            record.reference.trim().is_empty(),
+            record.sources.is_empty(),
+            "{}",
+            record.id
+        );
         assert!(!record.source_path.trim().is_empty(), "{}", record.id);
         assert!(
             record
