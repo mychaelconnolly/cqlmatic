@@ -470,3 +470,50 @@ fn order_spellings_get_advice_only_in_plain_sort_arguments() {
         }
     }
 }
+
+#[test]
+fn sort_type_and_limit_spellings_get_one_named_rewrite() {
+    for kind in ["string", "number", "hex"] {
+        for kind in [kind.to_owned(), format!("\"{kind}\"")] {
+            for order in ["desc", r#""desc""#] {
+                for limit in ["10", r#""10""#] {
+                    let query =
+                        format!("groupBy(sample_a) | sort(sample_a, {kind}, {order}, {limit})");
+                    let checked = check(&query, None, false);
+                    assert_eq!(
+                        checked.outcome,
+                        Outcome::NeedsFix,
+                        "{query}: {:?}",
+                        checked.diagnostics
+                    );
+                    let warnings: Vec<_> = checked
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.severity == Severity::Warning)
+                        .collect();
+                    assert_eq!(warnings.len(), 1, "{query}: {warnings:?}");
+                    let warning = warnings[0];
+                    assert_eq!(warning.code, "CQL_UNNAMED_LIST_OPTION");
+                    let span = warning.span.as_ref().unwrap();
+                    assert_eq!(&query[span.start..span.end], kind);
+                    let named =
+                        format!("sort(sample_a, type={kind}, order={order}, limit={limit})");
+                    assert!(warning.message.contains(&named), "{query}: {warning:?}");
+                    assert!(
+                        warning.message.contains("bracketed field list"),
+                        "{query}: {warning:?}"
+                    );
+                    for explicit in [named, format!("sort([sample_a, {kind}, {order}, {limit}])")] {
+                        let checked = check(&explicit, None, false);
+                        assert_eq!(
+                            checked.outcome,
+                            Outcome::Ready,
+                            "{explicit}: {:?}",
+                            checked.diagnostics
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

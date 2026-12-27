@@ -296,8 +296,23 @@ fn every_list_item_is_checked() {
 fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
     for (query, value, rewrite) in [
         ("top(account, 10)", "10", "top(account, limit=10)"),
+        (
+            r#"top(account, "10")"#,
+            r#""10""#,
+            r#"top(account, limit="10")"#,
+        ),
+        (
+            r#"collect(account, "12")"#,
+            r#""12""#,
+            r#"collect(account, limit="12")"#,
+        ),
         ("sort(account, DESC)", "DESC", "sort(account, order=DESC)"),
         ("sort(account, true)", "true", "sort(account, reverse=true)"),
+        (
+            r#"sort(account, "100")"#,
+            r#""100""#,
+            r#"sort(account, limit="100")"#,
+        ),
         (
             "sort(account, region, desc)",
             "desc",
@@ -326,7 +341,8 @@ fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
         expect(rewrite, Outcome::Ready);
     }
     expect("sort([account, desc])", Outcome::Ready);
-    expect("top(account, \"10\")", Outcome::Ready);
+    expect(r#"top([account, "10"])"#, Outcome::Ready);
+    expect(r#"select(account, "10")"#, Outcome::Ready);
     let signed = expect("table(account, -10)", Outcome::NeedsFix);
     assert!(signed.diagnostics.iter().any(|d| {
         d.code == "CQL_UNNAMED_LIST_OPTION" && d.message.contains("reads -10 as a field name")
@@ -343,17 +359,27 @@ fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
         ("sort(total, desc, 10)", "sort(total, order=desc, limit=10)"),
         ("sort(total, 10, asc)", "sort(total, limit=10, order=asc)"),
         (
+            r#"sort(total, "10", asc, "hex")"#,
+            r#"sort(total, limit="10", order=asc, type="hex")"#,
+        ),
+        (
+            r#"table(account, region, "a", "number", "10")"#,
+            r#"table([account, region], order="a", type="number", limit="10")"#,
+        ),
+        (
             "groupBy(region, function=max(size, as=max)) | sort(max, desc)",
             "sort(max, order=desc)",
         ),
         ("sort(max, desc)", "sort(max, order=desc)"),
     ] {
         let result = expect(query, Outcome::NeedsFix);
-        let warning = result
+        let warnings: Vec<_> = result
             .diagnostics
             .iter()
-            .find(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
-            .unwrap();
+            .filter(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{query}: {warnings:?}");
+        let warning = warnings[0];
         assert!(warning.message.contains(rewrite), "{query}: {warning:?}");
         assert!(
             warning.message.contains("bracketed field list"),
@@ -389,7 +415,27 @@ fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
 }
 
 #[test]
-fn quoted_sort_order_advice_preserves_real_field_reads() {
+fn sort_advice_names_the_supported_types_for_any() {
+    for value in ["any", r#""any""#] {
+        let query = format!("sort(account, {value})");
+        let result = expect(&query, Outcome::NeedsFix);
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
+            .unwrap();
+        assert!(
+            warning.message.contains("hex, number, string"),
+            "{warning:?}"
+        );
+        assert!(!warning.message.contains("type=any"), "{warning:?}");
+        expect(&format!("sort(account, type={value})"), Outcome::Invalid);
+        expect(&format!("sort([account, {value}])"), Outcome::Ready);
+    }
+}
+
+#[test]
+fn quoted_list_option_advice_preserves_real_field_reads() {
     let result = expect(r#"sort(account, "ASC", 10)"#, Outcome::NeedsFix);
     assert!(
         result.diagnostics.iter().any(|d| {
@@ -403,14 +449,27 @@ fn quoted_sort_order_advice_preserves_real_field_reads() {
     for query in [
         r#"select(account, asc) | sort(account, "asc")"#,
         r#"sort(account, "asc", order=desc)"#,
-        r#"sort(account, "number", "hex", "string")"#,
-        r#"table(account, "asc", "number", "hex")"#,
+        r#"sort([account, "number", "hex", "string"])"#,
+        r#"table([account, "asc", "number", "hex"])"#,
+        r#"number := 4 | sort(account, "number")"#,
+        r#"select(account, "10") | top(account, "10")"#,
+        r#"sort(account, any, type=hex)"#,
     ] {
         expect(query, Outcome::Ready);
     }
-    let pack = pack_with_fields(&["known", "asc"]);
-    let mapped = check(r#"#repo=synthetic | sort(known, "asc")"#, Some(&pack));
-    assert_eq!(mapped.outcome, Outcome::Ready, "{:?}", mapped.diagnostics);
+    let pack = pack_with_fields(&["known", "asc", "any", "10"]);
+    for query in [
+        r#"#repo=synthetic | sort(known, "asc", "any")"#,
+        r#"#repo=synthetic | top(known, "10")"#,
+    ] {
+        let mapped = check(query, Some(&pack));
+        assert_eq!(
+            mapped.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            mapped.diagnostics
+        );
+    }
 
     for (query, missing) in [
         (
