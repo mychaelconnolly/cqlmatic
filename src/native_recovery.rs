@@ -224,6 +224,7 @@ fn lookup_instructions(repository: &str, resume_unavailable: Option<&str>) -> Ve
             "Locate the exact provider search or request record for repository '{repository}' using the protected lookup file's dispatch timestamp, exact query, and window. An unrelated identical query from another time or run does not match."
         ),
         "In Falcon Audit Query Activity (audit_view), if available, match dispatched_query including its comment, or query if dispatched_query is absent. Verify the initiating account and the exact window. Keep the original query_sha256 for settlement.".into(),
+        "You need permission to read Next-Gen SIEM audit logs. Open the account (CID) that ran the search. A parent account sees only its own searches. For a query sent with an attempt comment, use the audit filter in the protected lookup file.".into(),
         "If the lookup contains audit_key, verify that key in the provider record. Use it as provider_correlation.correlation_id for every correlation kind. If the provider omitted it, leave cleanup pending.".into(),
         "A dataspace.query event confirms receipt only. Match queryId to externalQueryId on a separate terminal record that confirms the outcome for this job. An empty audit search cannot prove non-start.".into(),
         format!(
@@ -1026,6 +1027,16 @@ pub fn write_native_lookup(
         predecessor_error.as_ref().map(|d| d.code.as_str()),
     );
     let instructions = lookup_instructions(&repository, resume_unavailable);
+    let tagged_key = attempt
+        .audit_query_prefix
+        .then(|| attempt.audit_key.as_deref().ok_or_else(tampered))
+        .transpose()?;
+    let mut protected_instructions = instructions.clone();
+    if let Some(key) = tagged_key {
+        protected_instructions.push(format!(
+            r"To locate this tagged attempt, search audit_view around the dispatch time with `query.queryString=/^\/\/ cqlmatic-attempt {key}\n/`."
+        ));
+    }
 
     let record = NativeLookupRecord {
         format: "cqlmatic-native-lookup".into(),
@@ -1045,12 +1056,9 @@ pub fn write_native_lookup(
         outcome: attempt.outcome.clone(),
         diagnostic: attempt.receipt.as_ref().and_then(|r| r.diagnostic.clone()),
         query: attempt.probe.query.clone(),
-        dispatched_query: if attempt.audit_query_prefix {
-            let key = attempt.audit_key.as_deref().ok_or_else(tampered)?;
-            Some(crate::network::audit_query(&attempt.probe.query, key)?)
-        } else {
-            None
-        },
+        dispatched_query: tagged_key
+            .map(|key| crate::network::audit_query(&attempt.probe.query, key))
+            .transpose()?,
         query_sha256: query_sha256.clone(),
         window: NativeLookupWindow {
             start: attempt.probe.start.clone(),
@@ -1070,7 +1078,7 @@ pub fn write_native_lookup(
             end: attempt.probe.end.clone(),
             dispatched_at: attempt.dispatched_at.clone(),
         },
-        instructions: instructions.clone(),
+        instructions: protected_instructions,
     };
 
     let bytes = serde_json::to_vec_pretty(&record)
