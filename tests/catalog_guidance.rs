@@ -74,6 +74,8 @@ fn catalog_finds_reference_records_by_analyst_phrases() {
         ("percent of total", "cql:function:top"),
         ("join limits", "cql:function:join"),
         ("unique counts", "cql:function:count"),
+        ("baseline", "cql:function:bucket"),
+        ("average per hour", "cql:function:bucket"),
         ("time zone", "cql:function:formatTime"),
         ("time zone", "cql:function:parseTimestamp"),
     ] {
