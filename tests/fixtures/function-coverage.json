@@ -1244,7 +1244,7 @@
       ],
       "placement": "pipeline",
       "query": "fieldstats(groupBy=[station, shift], limit=10)",
-      "canonical": "fieldstats(groupBy=[\"station\", \"shift\"], limit=10)",
+      "canonical": "fieldstats(groupBy=[station, shift], limit=10)",
       "inputs": [
         "station",
         "shift"
