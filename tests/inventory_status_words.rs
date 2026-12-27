@@ -1150,7 +1150,7 @@ fn quick_scope_qualifies_full_discovery_advice_and_excludes_unexpected_sources()
     advice(&dir.0, "next-probe");
     let progress = call(&dir.0, discovery_request(false));
     complete_discovery(&dir.0, progress, None);
-    assert!(advice(&dir.0, "review-source").starts_with("Full discovery: "));
+    assert!(advice(&dir.0, "review-source").starts_with("Describe each selected source"));
     review(&dir.0, source);
     assert!(advice(&dir.0, "import-parsers").starts_with("Full discovery: "));
     empty_catalog(&dir.0);
@@ -1844,16 +1844,14 @@ fn reconcile_comes_before_optional_broader_work_in_quick_and_selected_scopes() {
     };
 
     let dir = Temp::new();
-    confirm(&dir.0, "selected-sources", json!([{"repo":"synthetic"}]));
+    let confirmed = confirm(&dir.0, "selected-sources", json!([{"repo":"synthetic"}]));
     call(&dir.0, json!({"kind":"set-discovery-mode","mode":"quick"}));
     let progress = call(&dir.0, discovery_request(false));
     complete_discovery(&dir.0, progress, None);
+    let source = &confirmed["status"]["sources"][0]["source_id"];
+    review(&dir.0, source);
     let all = reconcile_first(&dir.0);
-    for optional in [
-        "interpretation review",
-        "parser catalog",
-        "parser-not-applicable",
-    ] {
+    for optional in ["parser catalog", "parser-not-applicable"] {
         let action = all.iter().find(|a| a.contains(optional)).unwrap();
         assert!(action.starts_with("Full discovery: "), "{all:?}");
     }

@@ -2081,6 +2081,19 @@ fn source_notes(
             .or_default()
             .insert("last_event".into(), json!(last));
     }
+    // The inventory can hold a newer text than the map, which the next reconcile updates.
+    let recorded = state.map(InventoryState::descriptions).unwrap_or_default();
+    for source in &pack.data.sources {
+        let text = inventory::source_id(&source["selectors"])
+            .and_then(|id| recorded.get(id.as_str()).map(String::as_str))
+            .or(source["description"].as_str());
+        if let (Some(id), Some(text)) = (source["id"].as_str(), text) {
+            notes
+                .entry(id.into())
+                .or_default()
+                .insert("description".into(), json!(text));
+        }
+    }
     notes
 }
 fn add_source_notes(row: &mut Value, notes: &BTreeMap<String, Map<String, Value>>) {

@@ -21,6 +21,11 @@ type World<'a> = &'a [(&'a str, u64, &'a [&'a str])];
 const ALPHA: World = &[("alpha", 100, &["user", "action"])];
 const NO_ALPHA: World = &[("alpha", 0, &[])];
 
+fn describe(source_id: &Value) -> Value {
+    json!({"kind":"review-source","source_id":source_id,"purpose":"Synthetic events.",
+        "data_model":"One kind of record.","reviewed_at":day(20),"evidence":"Synthetic review"})
+}
+
 struct Map(PathBuf);
 
 impl Map {
@@ -68,17 +73,44 @@ impl Map {
         path
     }
 
-    fn act(&self, action: Value) -> Value {
+    fn send(&self, action: &Value) -> std::process::Output {
         let request = self.file("request.json", &json!({"schema_version":1,"action":action}));
-        let output = cli_support::command_in(&self.0)
+        cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
             .arg(request)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn act(&self, action: Value) -> Value {
+        let output = self.send(&action);
         assert!(output.status.success(), "{action}: {output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn inspect(&self, args: &[&str]) -> Value {
+        let output = cli_support::command_in(&self.0)
+            .args(["env", "inspect"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// What three lists say about the first source: status, the inventory's map and its file.
+    fn descriptions(&self) -> [Value; 3] {
+        let state = self.state();
+        let saved = self.saved();
+        let file = saved["active_pack"]["path"].as_str().unwrap();
+        [
+            serde_json::from_str(&self.status_output(&["--json", "--summary"])).unwrap(),
+            self.inspect(&["--summary", "--state", state.to_str().unwrap()]),
+            self.inspect(&["--summary", file]),
+        ]
+        .map(|list| list["sources"][0]["description"].clone())
     }
 
     fn status_output(&self, flags: &[&str]) -> String {
@@ -129,18 +161,26 @@ impl Map {
     }
 
     fn review(&self, type_: &str) {
-        self.act(
-            json!({"kind":"review-source","source_id":id(type_),"purpose":"Synthetic events",
-            "data_model":"Synthetic model","reviewed_at":day(20),"evidence":"Synthetic review"}),
-        );
+        self.act(describe(&json!(id(type_))));
         self.act(
             json!({"kind":"parser-not-applicable","source_id":id(type_),"reviewed_at":day(20),
             "reason":"falcon-sensor-native","evidence":"Synthetic native source"}),
         );
     }
 
+    /// Describes the measured sources of a Quick map that have no description, then reconciles.
     fn reconcile(&self) {
-        self.act(json!({"kind":"reconcile","reviewed_at":day(20)}));
+        let status = self.status();
+        let mut actions: Vec<_> = status["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|source| status["discovery_mode"] == "quick" && source["status"] == "done")
+            .filter(|source| source["interpretation"] != "done")
+            .map(|source| describe(&source["source_id"]))
+            .collect();
+        actions.push(json!({"kind":"reconcile","reviewed_at":day(20)}));
+        self.act(json!({"kind":"batch","actions":actions}));
     }
 
     fn census(&self, window: (&str, &str), rows: &[(&str, u64)]) {
@@ -176,6 +216,10 @@ impl Map {
             "max_queries":max_queries,"max_seconds":3600,
             "source_ids":types.iter().map(|type_| id(type_)).collect::<Vec<_>>()}),
         );
+        self.relay(world)
+    }
+
+    fn relay(&self, world: World) -> String {
         let mut reply = self.act(json!({"kind":"next-probe"}));
         loop {
             let action = &reply["action"];
@@ -518,6 +562,9 @@ fn a_full_list_of_suggestions_still_takes_new_names_and_new_sources() {
 fn a_measured_map_names_reconcile_as_its_one_missing_step() {
     let map = Map::new(quick("sources-and-fields"), &["alpha"]);
     assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    let step = next_action(&map.brief()).to_owned();
+    assert!(step.starts_with("Describe each selected source"), "{step}");
+    map.act(describe(&json!(id("alpha"))));
     let brief = map.brief();
     assert_eq!(
         next_action(&brief),
@@ -540,7 +587,7 @@ fn a_measured_map_names_reconcile_as_its_one_missing_step() {
     let steps: Vec<_> = status["next_actions"].as_array().unwrap().iter().collect();
     let reconcile = steps
         .iter()
-        .position(|step| step.as_str().unwrap().contains("reconcile"));
+        .position(|step| step.as_str().unwrap().contains("reconcile with"));
     assert!(reconcile.is_some_and(|index| index > 0), "{status}");
     assert!(
         steps[reconcile.unwrap()]
@@ -888,14 +935,14 @@ fn a_full_run_also_satisfies_quick_discovery() {
         let brief = map.brief();
         assert_eq!(brief["quick_scope_complete"], true, "{depth}: {brief}");
     }
-    // Full discovery still asks for its reviews.
+    // Full discovery still asks for its parser review.
     map.act(full());
     map.reconcile();
     let brief = map.brief();
     assert_eq!(brief["selected_scope_complete"], false, "{brief}");
     assert_eq!(
         brief["completion_detail"]["expected_sources_open"],
-        json!({"interpretation_review":1,"measurements":0,"parser_review_or_binding":1})
+        json!({"interpretation_review":0,"measurements":0,"parser_review_or_binding":1})
     );
 }
 
@@ -923,4 +970,116 @@ fn a_complete_map_that_becomes_the_default_has_nothing_open() {
         message.contains("complete except 1 known quiet source"),
         "{message}"
     );
+}
+
+const DESCRIBED: &str = "Synthetic events. One kind of record.";
+
+#[test]
+fn a_quick_map_needs_a_description_of_every_source_and_shows_it_in_every_list() {
+    let map = Map::new(quick("sources-and-fields"), &["alpha"]);
+    assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
+    // A map that an earlier release finished: all of it still works.
+    let reconcile = json!({"kind":"reconcile","reviewed_at":day(20)});
+    map.act(reconcile.clone());
+    let query = "#repo=synthetic_repo #type=alpha | user=* | count()";
+    let checked = map.check(query, &["--require-observed"]);
+    assert_eq!(checked["outcome"], "ready", "{checked}");
+    let brief = map.brief();
+    assert_eq!(brief["quick_scope_complete"], false, "{brief}");
+    assert!(
+        next_action(&brief).starts_with("Describe each selected source"),
+        "{brief}"
+    );
+    assert_eq!(map.descriptions(), [Value::Null, Value::Null, Value::Null]);
+
+    // The inventory shows the text at once, and the next reconcile writes it into the map.
+    let alpha = json!(id("alpha"));
+    map.act(describe(&alpha));
+    let described = json!(DESCRIBED);
+    assert_eq!(
+        map.descriptions(),
+        [described.clone(), described.clone(), Value::Null]
+    );
+    let packs = |map: &Map| map.saved()["packs"].as_array().unwrap().len();
+    let before = packs(&map);
+    for _ in 0..2 {
+        map.act(reconcile.clone());
+        assert_eq!(map.brief()["quick_scope_complete"], true);
+        assert_eq!(map.descriptions(), [(); 3].map(|()| described.clone()));
+        assert_eq!(packs(&map), before + 1);
+    }
+
+    let state = map.state();
+    let page = ["--state", state.to_str().unwrap()];
+    for detail in [
+        &["--source", "synthetic_repo"][..],
+        &["--field", "user"],
+        &["--source", "synthetic_repo", "--full"],
+        &[],
+    ] {
+        let view = map.inspect(&[&page, detail].concat());
+        let sources = view.get("sources").unwrap_or(&view["data"]["sources"]);
+        assert_eq!(sources[0]["description"], described, "{view}");
+    }
+    let checked = map.check(query, &["--require-observed"]);
+    assert_eq!(checked["outcome"], "ready", "{checked}");
+}
+
+#[test]
+fn a_new_run_keeps_the_description_and_a_new_text_replaces_it() {
+    let map = Map::finished(quick("sources-and-fields"));
+    assert_eq!(map.run(2, &["alpha"], ALPHA), "complete");
+    assert_eq!(map.descriptions(), [(); 3].map(|()| json!(DESCRIBED)));
+
+    // An unfinished run builds on the present map, so a reconcile leaves that map alone.
+    map.act(
+        json!({"kind":"prepare-discovery","start":day(3),"end":day(4),"max_queries":300,
+        "max_seconds":3600}),
+    );
+    let mut review = describe(&json!(id("alpha")));
+    review["purpose"] = json!("Sign-ins.");
+    let active = map.saved()["active_pack"].clone();
+    map.act(json!({"kind":"batch","actions":
+        [review,{"kind":"reconcile","reviewed_at":day(20)}]}));
+    assert_eq!(map.saved()["active_pack"], active);
+    let replaced = json!("Sign-ins. One kind of record.");
+    assert_eq!(
+        map.descriptions(),
+        [replaced.clone(), replaced.clone(), json!(DESCRIBED)]
+    );
+    assert_eq!(map.relay(ALPHA), "complete");
+    map.reconcile();
+    assert_eq!(map.descriptions(), [(); 3].map(|()| replaced.clone()));
+    assert!(complete(&map.brief()), "{}", map.brief());
+}
+
+#[test]
+fn a_new_description_is_short_and_a_longer_one_of_an_earlier_release_is_cut() {
+    let map = Map::finished(quick("sources-and-fields"));
+    let before = map.saved();
+    let mut review = describe(&json!(id("alpha")));
+    review["data_model"] = json!("é".repeat(241));
+    for action in [
+        review.clone(),
+        json!({"kind":"batch","actions":[review.clone()]}),
+    ] {
+        let output = map.send(&action);
+        let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(!output.status.success(), "{said}");
+        assert!(
+            said.contains("data_model has 241 characters. Use at most 240"),
+            "{said}"
+        );
+        assert_eq!(map.saved()["sources"], before["sources"]);
+    }
+    review["data_model"] = json!("é".repeat(240));
+    map.act(review);
+
+    let mut saved = map.saved();
+    saved["sources"][0]["review"]["purpose"] = json!("x".repeat(3_000));
+    fs::write(map.state(), saved.to_string()).unwrap();
+    let cut = format!("{}… {}", "x".repeat(240), "é".repeat(240));
+    assert_eq!(map.descriptions()[0], cut);
+    map.reconcile();
+    assert_eq!(map.descriptions(), [(); 3].map(|()| json!(cut)));
 }
