@@ -770,7 +770,7 @@ fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
 #[test]
 fn a_filter_is_no_advice_where_a_value_is_needed() {
     for name in ["isnull", "cidrmatch", "limit", "unheard_of"] {
-        let message = first_error(&format!("x := {name}(a)")).message;
+        let message = first_error(&format!("x := if({name}(a), then=1, else=0)")).message;
         assert!(
             message.starts_with(&format!(
                 "Function '{name}' is not in this release's reference"

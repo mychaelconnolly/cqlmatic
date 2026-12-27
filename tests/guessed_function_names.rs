@@ -394,6 +394,20 @@ fn case_uses_ordered_arms_and_keeps_unmatched_rows() {
 #[test]
 fn event_filters_and_array_operations_stay_separate() {
     form("filter(load > 7)", "load > 7");
+    form(
+        "selected := exists(parcel)",
+        "filter the event stream. Write parcel=*",
+    );
+    form(
+        r#"selected := rlike(parcel, "fragile.*")"#,
+        r#"Write regex("fragile.*", field=parcel)"#,
+    );
+    no_form("filter(count())", "Write count()");
+    no_form(
+        "select([parcel]) | selected := exists(parcel) | select([selected])",
+        "Write parcel=*",
+    );
+    no_form("x := 1 + exists(parcel)", "Write parcel=*");
     form("array:count(\"cargo[]\")", "array:length(\"cargo[]\")");
     form("x := array:get(\"cargo[]\", 3)", "x := cargo[3]");
     no_form("x := array:get(\"cargo[]\", -1)", "cargo[-1]");

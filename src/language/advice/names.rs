@@ -344,7 +344,7 @@ const ROWS: &[Row] = &[
     (&["inlist"], 2, "in({0}, values={1})", Placement::Filter, "Use in() to match a list of values."),
     (&["between"], 3, "({0}>={1} {0}<={2})", Placement::Filter, "Use both inclusive bounds."),
     (&["limit", "take"], 1, "head({0})", Placement::Step, "Use head() to keep the first rows."),
-    (&["where", "filter", "search"], 1, "{0}", Placement::Step, "Write the filter as its own step."),
+    (&["where", "filter", "search"], 1, "{0}", Placement::Filter, "Write the filter as its own step."),
     (&["argmax"], 2, "selectFromMax(field={0}, include=[{1}])", Placement::Step, "Select the fields from the event with the maximum value."),
     (&["argmin"], 2, "selectFromMin(field={0}, include=[{1}])", Placement::Step, "Select the fields from the event with the minimum value."),
     (&["maxby"], 2, "selectFromMax(field={1}, include=[{0}])", Placement::Step, "Select the field from the event with the maximum value."),
@@ -386,7 +386,7 @@ fn template(
     }
     if args.len() != *count
         || (site.assigned.is_some()
-            && matches!(placement, Placement::Step | Placement::Filter)
+            && matches!(placement, Placement::Step)
             && !pattern.contains("{target}"))
     {
         return None;
@@ -414,6 +414,25 @@ fn template(
         }
         let form = format!("({form})");
         return site.scalar.then(|| site.call(call, &form, why)).flatten();
+    }
+    if *pattern == "{0}" {
+        let pipeline = parser::read_query(&form)?;
+        if !matches!(pipeline.steps.as_slice(), [Step::Filter(_)])
+            && !matches!(pipeline.steps.as_slice(), [Step::Call(predicate)]
+                if catalog::resolve(predicate).is_some_and(|resolved|
+                    resolved.function.resolved_effect(&resolved.arguments) == Effect::Filter))
+        {
+            return None;
+        }
+    }
+    if matches!(placement, Placement::Filter)
+        && let Some(target) = site.assigned
+    {
+        return site.step(
+            call,
+            &form,
+            &format!("Remove the assignment to {target} to filter the event stream."),
+        );
     }
     let message = match placement {
         Placement::Call => value_form(site, call, &form, why),
