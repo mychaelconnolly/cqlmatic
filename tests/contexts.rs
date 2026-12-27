@@ -478,14 +478,15 @@ fn later_and_conflicting_selectors_never_borrow_another_repositorys_evidence() {
         "observed in a bounded sample"
     );
     assert!(later.grounding.missing.iter().any(|m| m.contains("other")));
-    for q in [
-        "#repo=example #repo=other user=*",
-        "(#repo=example OR #repo=other) user=*",
-    ] {
-        let r = check(q, true);
-        assert_eq!(r.outcome, Outcome::NeedsContext);
-        assert!(r.grounding.basis["*:*:user"].contains("unverified"));
-    }
+    let conflict = check("#repo=example #repo=other user=*", true);
+    assert_eq!(conflict.outcome, Outcome::NeedsContext);
+    assert!(conflict.grounding.basis["*:*:user"].contains("unverified"));
+
+    // Only the first alternative selects a source in this map.
+    let either = check("(#repo=example OR #repo=other) user=*", true);
+    assert_eq!(either.outcome, Outcome::Ready);
+    assert_eq!(either.grounding.mapped_sources.len(), 1);
+    assert_eq!(either.grounding.mapped_sources[0].selector, "#repo=example");
 }
 
 #[test]

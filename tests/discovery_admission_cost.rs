@@ -1056,7 +1056,13 @@ fn exact_facets() {
         let (probes, pack, _) = witness(&r, &world(&named));
         assert_eq!(count(&probes, "record-kind-facet"), 0, "{rows} rows");
         if rows == 0 {
-            assert!(record_kinds(&pack).is_null());
+            assert!(
+                record_kinds(&pack)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|k| k["values"] == json!([]))
+            );
             continue;
         }
         let kind = record_kind(&pack, "#event.dataset");
@@ -1080,11 +1086,15 @@ fn exact_facets() {
     let plain_full = request(&["synthetic"], json!({}));
     let (probes, pack, _) = witness(&plain_full, &world(&unsorted));
     assert_eq!(count(&probes, "record-kind-facet"), 0);
-    assert!(
-        pack.data.sources[0]["relationship"]
-            .get("record_kinds")
-            .is_none()
-    );
+    // Only the two absent tags of the full-window listing have empty facets.
+    // Zeros in the 15-minute tag batch say nothing about earlier events.
+    assert_eq!(record_kinds(&pack).as_array().unwrap().len(), 2);
+    for field in ["#Vendor", "#event.module"] {
+        assert_eq!(
+            record_kind(&pack, field),
+            &json!({"field":field,"values":[], "truncated":false})
+        );
+    }
 
     // A literal type selector is its own #type facet, counted by the volume over the full
     // window; a selector lowered to an anchored regular expression keeps the facet search.
@@ -1136,7 +1146,13 @@ fn exact_facets() {
     let record = field(&pack, "#type");
     assert_eq!(record["coverage"]["observed"], false);
     assert_eq!(proof(&report, record).probe.kind, "tag-batch");
-    assert!(record_kinds(&pack).is_null());
+    assert!(
+        record_kinds(&pack)
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["values"] == json!([]) && k["field"] != "#type")
+    );
 
     // Its proof is the volume answer: a #type hint queued before the run resolves with it; one
     // queued after the last search that measures #type stays open, with no later facet search.
@@ -1737,7 +1753,7 @@ fn world_with_tags() -> World {
 /// Answer each next-probe search: `quiet` sources have no events; a live source lists only a
 /// counted tag, its cheapest path.
 fn rows_for(query: &str, quiet: &[&str]) -> Value {
-    if query.contains("groupBy([#event.dataset]") {
+    if query.contains("#event.dataset], function=count(as=events)") {
         let total = if quiet.iter().any(|name| query.contains(name)) {
             0
         } else {
@@ -2340,7 +2356,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
         let query = reply["probe"]["arguments"]["query_string"]
             .as_str()
             .unwrap();
-        let rows = if query.contains("groupBy([#event.dataset]") {
+        let rows = if query.contains("#event.dataset], function=count(as=events)") {
             json!({"result":[{"total":1000}]})
         } else if query.contains("groupBy(") {
             json!({"result":[]})

@@ -117,6 +117,15 @@ impl SearchBackend for Fake {
         }
     }
 }
+fn populated_kinds(pack: &Pack) -> Value {
+    let mut kinds = pack.data.sources[0]["relationship"]["record_kinds"].clone();
+    kinds
+        .as_array_mut()
+        .unwrap()
+        .retain(|k| k["values"] != json!([]) || k["truncated"] != false);
+    kinds
+}
+
 fn discovery_request() -> DiscoverRequest {
     serde_json::from_value(json!({"schema_version":1,"environment":identity(),"start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z","sources":[{"repo":"selected"}],"value_fields":["peer","user"]})).unwrap()
 }
@@ -199,6 +208,9 @@ fn combined_volume_and_dataset_answers_reject_malformed_rows_in_execution_and_fr
         vec![dataset(json!("bad\u{0000}value"), json!(3))],
         vec![dataset(json!("x".repeat(MAX_QUERY_UTF16 + 1)), json!(3))],
         vec![good.clone(), good.clone()],
+        vec![json!({"#repo":"other","#Vendor":"fern","events":3,"total":3})],
+        vec![json!({"#event.module":false,"events":3,"total":3})],
+        vec![json!({"#Vendor":"fern","events":1,"total":3}); 2],
         // The datasets hold no more events than the source, and a source with none lists none.
         vec![
             dataset(json!("first"), json!(2)),
@@ -244,7 +256,7 @@ fn combined_volume_and_dataset_answers_decide_live_quiet_and_listed_datasets() {
     let first = discovery::frontier(&request, &BTreeMap::new()).unwrap();
     assert_eq!(first.len(), 1);
     assert!(first[0].query.ends_with(
-        "| stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])"
+        "| stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])"
     ));
     let after = |rows: Vec<Value>| {
         let answered = BTreeMap::from([(discovery::probe_id(view, &first[0]), rows)]);
@@ -522,7 +534,7 @@ fn discovery_keeps_namespaces_unknown_shapes_and_duplicate_values_distinct() {
             .any(|f| f["path"] == "event_simpleName" && f["is_tag"] == true)
     );
     assert_eq!(
-        p.data.sources[0]["relationship"]["record_kinds"],
+        populated_kinds(&p),
         json!([{"field":"#event_simpleName","values":["synthetic"],"truncated":false}])
     );
     assert!(!report.active_pack_updated);
@@ -557,7 +569,7 @@ fn discovered_type_kinds_require_context_for_strict_generated_counts() {
     ));
     let pack = candidate.unwrap();
     assert_eq!(
-        pack.data.sources[0]["relationship"]["record_kinds"],
+        populated_kinds(&pack),
         json!([{"field":"#type","values":["a","b"],"truncated":false}])
     );
     for (type_, expected) in [(None, Outcome::NeedsContext), (Some("a"), Outcome::Ready)] {
@@ -658,7 +670,7 @@ fn kind_fields_adds_custom_discriminators_and_rejects_invalid_fields() {
     assert!(fake.rows.is_empty());
     let pack = candidate.unwrap();
     assert_eq!(
-        pack.data.sources[0]["relationship"]["record_kinds"],
+        populated_kinds(&pack),
         json!([{"field":"custom.kind","values":["","first","second"],"truncated":false}])
     );
     request.kind_fields = vec!["".into()];
@@ -1161,4 +1173,81 @@ fn exact_catalog_ids_precede_cross_references_and_workflow_is_bundled() {
             .unwrap()
             .contains("Execute and inspect the exact query")
     );
+}
+
+#[test]
+fn one_volume_listing_measures_vendor_module_and_dataset_without_duplicate_counts() {
+    let mut request = discovery_request();
+    request.value_fields.clear();
+    let mut fake = kind_fake("#type", vec![json!({"#type":"flow","events":3})]);
+    fake.rows[2] = tag_batch_row(&["#type", "#Vendor", "#event.module", "#event.dataset"]);
+    fake.rows[0] = vec![
+        json!({"#repo":"selected","#type":"flow","#Vendor":"fern","#event.module":"stream","#event.dataset":"open","events":1,"total":3}),
+        json!({"#repo":"selected","#type":"flow","#Vendor":"reed","#event.module":"lake","#event.dataset":"open","events":1,"total":3}),
+        json!({"#repo":"selected","#type":"flow","events":1,"total":3}),
+    ];
+    let (candidate, report) = discovery::execute(&request, &mut fake);
+    assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+    assert_eq!(fake.starts, 4);
+    let pack = candidate.unwrap();
+    let relationship = &pack.data.sources[0]["relationship"];
+    assert_eq!(relationship["datasets"], json!(["open"]));
+    let kinds = relationship["record_kinds"].as_array().unwrap();
+    for (tag, expected) in [
+        ("#Vendor", ["fern", "reed"]),
+        ("#event.module", ["lake", "stream"]),
+    ] {
+        let facet = kinds.iter().find(|k| k["field"] == tag).unwrap();
+        assert_eq!(facet["values"], json!(expected));
+        assert_eq!(facet["truncated"], false);
+    }
+}
+
+#[test]
+fn a_full_window_zero_is_a_complete_empty_tag_list() {
+    let mut request = discovery_request();
+    request.value_fields.clear();
+    let mut fake = kind_fake("#type", vec![json!({"#type":"flow","events":3})]);
+    fake.rows[0] = vec![json!({"#repo":"selected","#type":"flow","events":3,"total":3})];
+    let (candidate, report) = discovery::execute(&request, &mut fake);
+    assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+    assert_eq!(fake.starts, 4);
+    let pack = candidate.unwrap();
+    let kinds = pack.data.sources[0]["relationship"]["record_kinds"]
+        .as_array()
+        .unwrap();
+    for tag in [
+        "#Vendor",
+        "#event.module",
+        "#event.dataset",
+        "#event_simpleName",
+        "#event.kind",
+    ] {
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k["field"] == tag && k["values"] == json!([]) && k["truncated"] == false),
+            "{tag} {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn the_event_facet_keeps_more_than_fifty_names_in_one_search() {
+    let mut request = discovery_request();
+    request.value_fields.clear();
+    let events = (0..80)
+        .map(|i| json!({"#event_simpleName":format!("Paper{i}"),"events":1}))
+        .collect();
+    let mut fake = kind_fake("#event_simpleName", events);
+    fake.rows[0] = vec![json!({"total":80})];
+    fake.rows[2][0]["total"] = json!(80);
+    fake.rows[2][0]["c0"] = json!(80);
+    let (candidate, report) = discovery::execute(&request, &mut fake);
+    assert_eq!(report.status, "complete", "{:?}", report.diagnostics);
+    assert_eq!(fake.starts, 4);
+    let pack = candidate.unwrap();
+    let facet = &pack.data.sources[0]["relationship"]["record_kinds"][0];
+    assert_eq!(facet["values"].as_array().unwrap().len(), 80);
+    assert_eq!(facet["truncated"], false);
 }

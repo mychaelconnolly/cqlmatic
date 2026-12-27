@@ -19,7 +19,7 @@ use time::{Duration, format_description::well_known::Rfc3339};
 /// The searches of the request below, each known by a part of its query, and their answers.
 const SEARCHES: [(&str, &str); 4] = [
     (
-        "groupBy([#event.dataset]",
+        "#event.dataset], function=count(as=events)",
         r##"{"#event.dataset": "synthetic", "events": "3", "total": "3"}"##,
     ),
     (

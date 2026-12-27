@@ -255,23 +255,39 @@ fn nested_boolean_filters_preserve_only_the_conjunctive_repo_anchor() {
 }
 
 #[test]
-fn source_or_negation_globs_and_conflicts_remain_unresolved() {
+fn identity_filters_resolve_when_the_map_has_the_value() {
     let pack = pack(data());
     for query in [
         "(#repo=scope_example OR #repo=other) | aid=*",
-        "#repo=scope_example | (#repo=scope_example OR #repo=other) | aid=*",
+        "#repo=scope_example | (#repo=scope_example OR #repo=other) // cqlmatic accept CQL_OR_NO_EFFECT: only the first filter matters here\n | aid=*",
         "(#repo=scope_example OR #type=KindA) | aid=*",
         "#repo=* | aid=*",
         "#repo=scope* | aid=*",
         "#repo!=other | aid=*",
         "!#repo=other | aid=*",
+    ] {
+        assert_ready(&check(query, &pack));
+    }
+    for query in [
         "#type=* | aid=*",
         "(#type=KindA OR #type=KindB) | aid=*",
-        "#event_simpleName=* | aid=*",
         "#repo=scope_example | #type!=KindA | aid=*",
-        "#repo=scope_example | !#event_simpleName=KindA | aid=*",
         "#repo=scope_example | #type=Kind* | aid=*",
         "#repo=scope_example | (#type=KindA OR #type=Kind*) | aid=*",
+    ] {
+        let result = check(query, &pack);
+        assert_eq!(result.outcome, Outcome::NeedsContext, "{query}");
+        assert!(
+            result
+                .grounding
+                .basis
+                .values()
+                .any(|basis| basis.contains("scope_example"))
+        );
+    }
+    for query in [
+        "#event_simpleName=* | aid=*",
+        "#repo=scope_example | !#event_simpleName=KindA | aid=*",
         "#repo=scope_example #repo=other #type=* | aid=*",
         "#repo=scope_example #type=KindA #type=KindB | aid=*",
         "#repo=scope_example #event_simpleName=KindA #event_simpleName=KindB | aid=*",
@@ -373,7 +389,7 @@ fn an_event_filter_never_discards_a_field_saved_for_the_repository() {
 }
 
 #[test]
-fn only_groups_that_name_a_source_can_leave_it_unresolved() {
+fn negative_and_open_filters_keep_the_repository_field_check() {
     let pack = pack(data());
     for (filter, resolved) in [
         ("(#type=KindA OR #event_simpleName=EventB)", true),
@@ -381,15 +397,15 @@ fn only_groups_that_name_a_source_can_leave_it_unresolved() {
             "((#type=KindA #event_simpleName=EventA) OR (#type=KindB #event_simpleName=EventB))",
             true,
         ),
-        ("#type!=KindA", false),
-        ("#type!=KindA #event_simpleName!=EventA", false),
+        ("#type!=KindA", true),
+        ("#type!=KindA #event_simpleName!=EventA", true),
         ("(#type=KindA OR #event_simpleName!=EventB)", true),
         (
             "((#type=KindA #event_simpleName!=EventA) OR (#type=KindB #event_simpleName!=EventA))",
             true,
         ),
-        ("(#type!=KindA OR #event_simpleName=EventB)", false),
-        ("(#repo=scope_example OR #event_simpleName=EventB)", false),
+        ("(#type!=KindA OR #event_simpleName=EventB)", true),
+        ("(#repo=scope_example OR #event_simpleName=EventB)", true),
     ] {
         let query = format!("#repo={REPO} {filter} | misspelled=* | count()");
         let result = check_ordinary(&query, &pack, &[]);
@@ -502,7 +518,7 @@ fn a_source_that_every_branch_repeats_counts_as_written_once() {
 }
 
 #[test]
-fn an_or_is_compared_with_the_map_when_every_branch_names_the_same_repository() {
+fn an_or_keeps_unknown_fields_visible_across_branches() {
     let pack = pack(data());
     for (branches, compared) in [
         (
@@ -511,14 +527,14 @@ fn an_or_is_compared_with_the_map_when_every_branch_names_the_same_repository() 
         ),
         (
             "(#repo=scope_example EVENT_A) or (#repo=elsewhere aid=x)",
-            false,
+            true,
         ),
         (
             "(#repo=scope_example EVENT_A) or (#repo=scope_example aid=x) or aid=y",
-            false,
+            true,
         ),
-        ("(#repo=scope_example EVENT_A) or aid=x", false),
-        ("aid=x or (aid=x #repo=scope_example)", false),
+        ("(#repo=scope_example EVENT_A) or aid=x", true),
+        ("aid=x or (aid=x #repo=scope_example)", true),
         (
             "(#repo=scope_example EVENT_A) or (#repo!=scope_example aid=x)",
             false,
@@ -847,9 +863,19 @@ fn exact_repo_and_type_observations_resolve_overlapping_dataset_records() {
     data.fields.push(observation(SOURCE, "#event.dataset"));
     add_scoped_field(&mut data, "logs", "#event.dataset");
     data.fields.push(observation("env:source:logs", "user"));
+    for result in check_both("#repo=scope_example user=* | count()", &pack(data.clone())) {
+        assert_ready(&result);
+    }
+    for result in check_both(
+        "#repo=scope_example #event.dataset=example user=* | count()",
+        &pack(data.clone()),
+    ) {
+        assert_eq!(result.outcome, Outcome::NeedsContext);
+    }
+    data.sources[0]["relationship"] = json!({"datasets":["archive"]});
+    data.sources[1]["relationship"] = json!({"datasets":["example"]});
     let pack = pack(data);
     for query in [
-        "#repo=scope_example user=* | count()",
         "#repo=scope_example #event.dataset=example user=* | count()",
         "#repo=scope_example #type=logs #event.dataset=example user=* | count()",
     ] {

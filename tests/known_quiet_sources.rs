@@ -195,7 +195,7 @@ impl World {
             } else {
                 json!([{"field":"user"}])
             }
-        } else if query.contains("groupBy([#event.dataset]") {
+        } else if query.contains("#event.dataset], function=count(as=events)") {
             json!([{"total":self.volumes[name]}])
         } else if query.contains("count(field=\"#event_simpleName\"") {
             counts(0)

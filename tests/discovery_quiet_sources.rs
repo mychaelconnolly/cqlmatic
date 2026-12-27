@@ -227,7 +227,7 @@ impl World {
                 json!([{"field":"user"},{"field":format!("{source}_field")}])
             };
             ("fieldset", rows)
-        } else if query.contains("groupBy([#event.dataset]") {
+        } else if query.contains("#event.dataset], function=count(as=events)") {
             // A field run's volume search also lists datasets; these sources have none.
             ("volume", json!([{"total":self.volume[&source]}]))
         } else if query.contains("count(field=\"#event_simpleName\"") {
@@ -903,6 +903,21 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     let mut saved = read(&checkpoint);
     saved["discovery_algorithm"] = json!("bounded-discovery-v5");
     saved["producer_version"] = json!("0.1.16");
+    // A v5 field run grouped by dataset alone. Its probe IDs bind that query text.
+    let mut answers = saved["answers"].take();
+    let mut earlier = BTreeMap::new();
+    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
+        let mut probe: discovery::Probe = serde_json::from_value(attempt["probe"].take()).unwrap();
+        let mut answer = answers[discovery::probe_id(VIEW, &probe)].take();
+        probe.query = probe.query.replace(
+            "[#repo, #type, #Vendor, #event.module, #event.dataset]",
+            "[#event.dataset]",
+        );
+        answer["query"] = json!(probe.query);
+        earlier.insert(discovery::probe_id(VIEW, &probe), answer);
+        attempt["probe"] = json!(probe);
+    }
+    saved["answers"] = json!(earlier);
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let v5 = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();

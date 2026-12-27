@@ -375,8 +375,9 @@ fn the_target_view_name_used_as_a_repository_is_called_the_view() {
             "{}",
             found[0]
         );
-        assert!(
-            warnings(&result, "CQL_UNMAPPED_FIELD").is_empty(),
+        assert_eq!(
+            !warnings(&result, "CQL_UNMAPPED_FIELD").is_empty(),
+            query.contains("dest.made_up"),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -659,55 +660,77 @@ fn a_field_that_one_branch_still_has_is_not_called_removed() {
 }
 
 #[test]
-fn membership_filters_skip_field_comparison() {
-    for query in [
+fn membership_filters_compare_fields_with_the_selected_sources() {
+    let result = check(
         r##"in(field="#repo", values=["alpha_repo"]) | host.name=*"##,
-        r#"#repo=~in(values=["alpha_repo"]) | count()"#,
+        Some(&pack()),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsFix);
+    let note = one_warning(&result, "CQL_UNMAPPED_FIELD");
+    assert!(
+        note.contains("alpha_repo") && note.contains("host.name"),
+        "{note}"
+    );
+    for query in [
         r##"in(field="#repo", values=["alpha_repo"]) | made.up=*"##,
         r##"made.up=* | in(field="#type", values=["alpha-json"])"##,
-        r##"in(field="#repo", values=["gamma_repo"], ignoreCase=true) | count()"##,
         r##"in(field="#repo", values=["alpha_repo", "beta_repo"]) | made.up=*"##,
-        r##"#repo=alpha_repo | in(field="#type", values=["alpha-json", "gamma-json"]) | made.up=*"##,
     ] {
-        assert_no_warning(query, &pack());
+        let result = check(query, Some(&pack()), false);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+        assert!(one_warning(&result, "CQL_UNMAPPED_FIELD").contains("made.up"));
     }
+    assert_no_warning(r#"#repo=~in(values=["alpha_repo"]) | count()"#, &pack());
+    let result = check(
+        r##"#repo=alpha_repo | in(field="#type", values=["alpha-json", "gamma-json"]) | made.up=*"##,
+        Some(&pack()),
+        false,
+    );
+    assert!(one_warning(&result, "CQL_UNMAPPED_FIELD").contains("made.up"));
 }
 
 #[test]
-fn membership_selectors_only_skip_fields_in_their_own_query() {
+fn only_wildcard_membership_relaxes_fields_listed_elsewhere_in_its_own_query() {
     let pack = pack();
-    for (query, expected, skipped) in [
+    for (query, expected) in [
         (
-            r#"#repo=alpha_repo outer.missing=* | join({inner.missing=* | in(#repo, values=["alpha_repo"])}, field=src.ip, max=10)"#,
-            "outer.missing",
-            "inner.missing",
-        ),
-        (
-            r##"#repo=alpha_repo outer.missing=* | join({in(field="#repo", values=["alpha_repo"]) | inner.missing=*}, field=src.ip, max=10)"##,
-            "outer.missing",
-            "inner.missing",
-        ),
-        (
-            r##"defineTable(name="local_table", query={inner.missing=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=* | match(file=local_table, field=src.ip, strict=true)"##,
-            "outer.missing",
-            "inner.missing",
-        ),
-        (
-            r#"in(#repo, values=["alpha_repo"]) | outer.missing=* | join({#repo=alpha_repo inner.missing=*}, field=src.ip, max=10)"#,
-            "inner.missing",
+            r#"#repo=alpha_repo outer.missing=* | join({host.name=* | in(#repo, values=["alpha_repo"])}, field=src.ip, max=10)"#,
             "outer.missing",
         ),
         (
-            r#"correlate(A:{in(#repo, values=["alpha_repo"]) | a.missing=*}, B:{#repo=alpha_repo b.missing=* | src.ip <=> A.src.ip}, within=5m)"#,
+            r##"#repo=alpha_repo outer.missing=* | join({in(field="#repo", values=["alpha_repo"]) | host.name=*}, field=src.ip, max=10)"##,
+            "outer.missing",
+        ),
+        (
+            r##"defineTable(name="local_table", query={host.name=* | in(field="#repo", values=["alpha_repo"])}, include=[src.ip]) | #repo=alpha_repo outer.missing=* | match(file=local_table, field=src.ip, strict=true)"##,
+            "outer.missing",
+        ),
+        (
+            r#"in(#repo, values=["alpha_repo"]) | host.name=* | join({#repo=alpha_repo inner.missing=*}, field=src.ip, max=10)"#,
+            "inner.missing",
+        ),
+        (
+            r#"correlate(A:{in(#repo, values=["alpha_repo"]) | host.name=*}, B:{#repo=alpha_repo b.missing=* | src.ip <=> A.src.ip}, within=5m)"#,
             "b.missing",
-            "a.missing",
         ),
     ] {
         let result = check(query, Some(&pack), false);
         let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
         assert!(
-            message.contains(expected) && !message.contains(skipped),
+            message.contains(expected) && message.contains("host.name"),
             "{query}: {message}"
+        );
+        let query = query.replace("\"alpha_repo\"", "\"alpha_*\"");
+        let result = check(&query, Some(&pack), false);
+        let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
+        assert!(
+            message.contains(expected) && !message.contains("host.name"),
+            "{query}: {message}"
+        );
+        assert!(
+            one_warning(&result, "CQL_INCOMPLETE_MAP").contains("host.name"),
+            "{query}"
         );
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
     }
@@ -893,8 +916,12 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         Some(&pack),
         false,
     );
-    let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
-    assert!(message.starts_with("#event.dataset "), "{message}");
+    no_warning(&result, "CQL_UNMAPPED_FIELD");
+    let message = one_warning(&result, "CQL_INCOMPLETE_MAP");
+    assert!(
+        message.contains("cannot confirm #event.dataset"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -1248,12 +1275,8 @@ fn field_comparison_matches_named_selectors_and_prefers_fielded_exact_pairs() {
         message.contains("#repo=alpha_repo") && !message.contains("beta-syslog"),
         "{message}"
     );
-    assert_quiet(
-        "#repo=unknown | missing=*",
-        &pack,
-        "unknown:*:missing",
-        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: no mapped source matched selection",
-    );
+    let unknown = check("#repo=unknown | missing=*", Some(&pack), false);
+    assert!(one_warning(&unknown, "CQL_UNMAPPED_FIELD").contains("missing"));
 
     let type_pack = pack_from(
         sources.clone(),
@@ -1317,12 +1340,17 @@ fn fieldless_sources_only_veto_comparison_when_their_scope_lacks_field_evidence(
 }
 
 #[test]
-fn source_membership_explains_why_an_unlisted_field_was_not_compared() {
-    assert_quiet(
+fn source_membership_names_the_source_that_lacks_the_field() {
+    let result = check(
         r##"in(field="#repo", values=["alpha_repo"]) | missing=*"##,
-        &pack(),
-        "*:*:missing",
-        "query-supplied; not measured in selected pack; CQL_UNMAPPED_FIELD skipped: in() source selector",
+        Some(&pack()),
+        false,
+    );
+    let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
+    assert!(
+        message.contains("missing")
+            && message.contains("alpha_repo")
+            && !message.contains("beta_repo")
     );
 }
 
@@ -1475,7 +1503,7 @@ fn membership_selectors_preserve_case_and_unmapped_warnings_in_the_parent_query(
         );
         let unmapped = one_warning(&result, "CQL_UNMAPPED_FIELD");
         assert!(
-            unmapped.contains("outer.missing") && !unmapped.contains("inner.missing"),
+            unmapped.contains("outer.missing") && unmapped.contains("inner.missing"),
             "{query}: {unmapped}"
         );
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
@@ -2723,8 +2751,8 @@ fn strict_checks_only_credit_sources_admitted_by_literal_membership() {
     for (restrict, admitted) in [
         (r#"in(#repo, values=["beta_repo"])"#, false),
         (r#"!in(#repo, values=["alpha_repo"])"#, false),
-        (r#"in(#repo, values=["alpha_repo"])"#, true),
-        (r#"in(#repo, values=["alpha_repo", "beta_repo"])"#, true),
+        (r#"in(#repo, values=["alpha_repo"])"#, false),
+        (r#"in(#repo, values=["alpha_repo", "beta_repo"])"#, false),
         (r#"#repo=alpha_repo | in(#type, values=["other"])"#, false),
         (
             r#"#repo=alpha_repo | !in(#type, values=["alpha-json"])"#,
@@ -2996,11 +3024,12 @@ fn explicit_type_alternatives_keep_their_field_observations() {
             );
         }
         let strict = check(&query, Some(&pack), true);
-        assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
-        assert!(
-            strict.grounding.basis[&format!("alpha_repo:*:{field}")].contains("source-specific"),
-            "{strict:?}"
-        );
+        if field == "common.field" {
+            assert_eq!(strict.outcome, Outcome::Ready, "{strict:?}");
+        } else {
+            assert_eq!(strict.outcome, Outcome::NeedsContext, "{strict:?}");
+            assert!(strict.grounding.basis["alpha_repo:*:alpha.field"].contains("beta-syslog"));
+        }
     }
 }
 

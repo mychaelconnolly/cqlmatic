@@ -697,7 +697,7 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
             r.partial_listing = partial;
             let (probes, _) = scenario.graph(&r);
             let expected = [
-                ("volume-dataset", "stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])".into()),
+                ("volume-dataset", "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])".into()),
                 ("fieldset", listing.into()),
                 (
                     "tag-batch",
