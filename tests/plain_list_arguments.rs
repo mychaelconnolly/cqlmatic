@@ -435,6 +435,36 @@ fn sort_advice_names_the_supported_types_for_any() {
 }
 
 #[test]
+fn numeric_and_boolean_names_are_fields_in_explicit_lists() {
+    for query in [
+        "top(10)",
+        "top([account, 10, -5, true])",
+        "top(field=[account, (-5), 10, false])",
+        "sort([account, true, 10])",
+        "concat([account, -5])",
+    ] {
+        expect(query, Outcome::Ready);
+    }
+    for query in [
+        "top([account, - 5])",
+        "top([account, -(5)])",
+        "top([account, 5+1])",
+    ] {
+        expect(query, Outcome::Invalid);
+    }
+    let pack = pack_with_fields(&["known"]);
+    let result = check("#repo=synthetic | top([known, -5])", Some(&pack));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "CQL_UNMAPPED_FIELD" && d.message.contains("-5") }),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn quoted_list_option_advice_preserves_real_field_reads() {
     let result = expect(r#"sort(account, "ASC", 10)"#, Outcome::NeedsFix);
     assert!(
