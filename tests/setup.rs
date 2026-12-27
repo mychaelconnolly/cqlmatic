@@ -167,13 +167,29 @@ fn vscode_cimd_requires_the_documented_stable_minimum() {
     assert!(!vscode_supports_cimd("unknown"));
 }
 #[test]
-fn cimd_needs_exact_reviewed_identity_and_allowlist_confirmation() {
+fn cimd_validates_native_identity_without_requiring_legacy_confirmation() {
+    for (client, metadata_url) in [
+        ("codex", "https://chatgpt.com/oauth/codex/client.json"),
+        ("vs-code", "https://vscode.dev/oauth/client-metadata.json"),
+        (
+            "claude-code",
+            "https://claude.ai/oauth/claude-code-client-metadata",
+        ),
+    ] {
+        let mut json = json!({
+            "client":client, "cloud":"us1", "server_name":"synthetic-mcp",
+            "registration":{"mode":"cimd", "metadata_url":metadata_url}
+        });
+        let default: Selection = serde_json::from_value(json.clone()).unwrap();
+        default.validate().unwrap();
+        json["registration"]["allowlist_confirmed"] = json!(true);
+        let legacy: Selection = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy, default);
+        json["registration"]["allowlist_confirmed"] = json!(false);
+        let legacy: Selection = serde_json::from_value(json).unwrap();
+        legacy.validate().unwrap();
+    }
     let mut value = selection(ClientKind::Codex);
-    value.registration = RegistrationMode::Cimd {
-        metadata_url: "https://chatgpt.com/oauth/codex/client.json".into(),
-        allowlist_confirmed: false,
-    };
-    assert_eq!(value.validate().unwrap_err().code, "SETUP_ALLOWLIST");
     for url in [
         "https://evil.example/client.json",
         "https://chatgpt.com/oauth/codex/../../evil/client.json",

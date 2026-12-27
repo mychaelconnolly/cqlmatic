@@ -592,6 +592,81 @@ fn copilot_adoption_inspects_disabled_and_search_excluding_entries() {
     }
 }
 
+#[test]
+fn vscode_local_finds_a_workspace_server_from_a_nested_directory() {
+    let temp = Temp::new();
+    let config = temp.0.join(".vscode/mcp.json");
+    fs::create_dir(config.parent().unwrap()).unwrap();
+    let project = br#"{
+        // Shared workspace connection
+        "servers": {
+            "synthetic-mcp": {"type":"http","url":"https://mcp.crowdstrike.com/v1",},
+        },
+    }"#;
+    fs::write(&config, project).unwrap();
+    let nested = temp.0.join("src");
+    fs::create_dir(&nested).unwrap();
+    let request = temp.0.join("request.json");
+    fs::write(
+        &request,
+        json!({"schema_version":1,"action":{"type":"select","selection":{
+            "client":"vs-code","cloud":"us1","server_name":"synthetic-mcp",
+            "registration":{"mode":"host-managed"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli_support::command_in(&temp.0)
+        .env("APPDATA", temp.0.join("synthetic-appdata"))
+        .current_dir(nested)
+        .args(["setup", "--json", "--state"])
+        .arg(temp.state())
+        .arg("--request")
+        .arg(request)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let notice = response["state"]["last_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        notice.contains("'synthetic-mcp' already points"),
+        "{response}"
+    );
+    assert_eq!(fs::read(&config).unwrap(), project);
+}
+
+#[test]
+fn setup_points_to_its_guide_and_describes_service_search_permission() {
+    let temp = Temp::new();
+    let output = temp.run(Some(
+        json!({"schema_version":1,"action":{"type":"select","selection":{
+            "client":"codex","cloud":"us1","server_name":"synthetic-mcp",
+            "registration":{"mode":"api-client","credentials_file":temp.0.join("service.json")}
+        }}}),
+    ));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response["next_actions"]
+            .to_string()
+            .contains("a role or scope that may start searches")
+    );
+    let sources = response["sources"].as_array().unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|source| source["url"] == "https://docs.cqlmatic.dev/setup/")
+    );
+    assert!(sources.iter().all(|source| {
+        !source["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://falcon.")
+    }));
+}
+
 #[cfg(unix)]
 impl Temp {
     /// Drive `cqlmatic setup` in a real PTY, feeding one line per `> ` prompt and
@@ -704,6 +779,28 @@ sys.stdout.write(json.dumps({'rc': rc, 'chunks': chunks}))
             .collect();
         (rc, chunks)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_vscode_cimd_needs_no_admin_confirmation() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let code = temp.0.join("code");
+    fs::write(&code, "#!/bin/sh\ncase \"$1\" in --version) echo 1.106.0;; --help) echo --add-mcp;; *) exit 1;; esac\n").unwrap();
+    fs::set_permissions(&code, fs::Permissions::from_mode(0o700)).unwrap();
+    let (rc, chunks) = temp.run_pty(&["2", "vs-code", "us1", "cimd", "", "q"]);
+    assert_eq!(rc, 1, "{chunks:?}");
+    assert!(chunks[3].contains("recommended"), "{chunks:?}");
+    assert!(
+        !chunks.join("\n").contains("Type allowlisted"),
+        "{chunks:?}"
+    );
+    let result: Value = serde_json::from_slice(&temp.run(None).stdout).unwrap();
+    assert_eq!(
+        result["state"]["selection"]["registration"]["metadata_url"],
+        "https://vscode.dev/oauth/client-metadata.json"
+    );
 }
 
 #[cfg(unix)]
