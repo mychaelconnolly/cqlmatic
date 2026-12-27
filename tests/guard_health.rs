@@ -856,7 +856,12 @@ fn status_guard_events_is_opt_in_read_only_and_bounded_across_all_views() {
     fs::create_dir_all(&captures_dir).unwrap();
     fs::write(
         captures_dir.join("tally.json"),
-        json!({"recorded": 2, "not-creditable": 5}).to_string(),
+        json!({
+            "recorded": 2,
+            "not-creditable": 5,
+            "check-disagreement:CQL_UNSUPPORTED_FUNCTION synthetic.privateName": 1
+        })
+        .to_string(),
     )
     .unwrap();
 
@@ -884,6 +889,10 @@ fn status_guard_events_is_opt_in_read_only_and_bounded_across_all_views() {
     assert_eq!(
         full["guard_health"]["capture"]["state_tally"],
         json!({"recorded": 2, "not-creditable": 5})
+    );
+    assert_eq!(
+        full["capture"]["check_disagreements"]["diagnostics"],
+        json!({"CQL_UNSUPPORTED_FUNCTION": 1})
     );
     assert_eq!(snapshot_tree(&dir.0), before);
 

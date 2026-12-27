@@ -327,7 +327,7 @@ The guard uses the inventory's map only when the call's `repository` is the map'
 
 A redundant valid accept is advisory. A malformed or duplicate directive blocks the search. Explain the choice in at least eight non-space characters.
 
-When a captured search of the selected target returns rows despite a static refusal, `cqlmatic status` reports the count by diagnostic code and function name when available. The count records the first checker error for each such search. It contains no query text and leaves later checker verdicts unchanged.
+When a captured search of the selected target returns rows despite a static refusal, `cqlmatic status` counts the first checker error by diagnostic code. It includes the function name only for cataloged functions and recognized legacy names. The counts are stored separately from the capture outcomes and leave later checker verdicts unchanged.
 
 To see whether the installed guard runs, check it with the `--client`, `--server` and `--state` you installed it with:
 

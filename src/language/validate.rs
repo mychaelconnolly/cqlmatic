@@ -1486,7 +1486,11 @@ impl Checker<'_> {
                         let advice = self.foreign_function(c, false);
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
-                            catalog::unknown_function(&c.name, &advice),
+                            catalog::unknown_function(
+                                &c.name,
+                                &advice,
+                                !advice::is_foreign_function(&c.name),
+                            ),
                             Some(c),
                             false,
                         );
@@ -3220,13 +3224,21 @@ impl Checker<'_> {
             let advice = self.foreign_function(c, scalar);
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
-                catalog::unknown_function(&c.name, &advice),
+                catalog::unknown_function(&c.name, &advice, !advice::is_foreign_function(&c.name)),
                 Some(c),
                 false,
             );
             return BTreeMap::new();
         };
         let spec = resolved.function;
+        let legacy = catalog::legacy_function(&c.name);
+        if let Some((old, current)) = legacy {
+            self.info(
+                "CQL_LEGACY_FUNCTION",
+                format!("{old}() is an older name. Use {current}() in new queries."),
+                Some(c),
+            );
+        }
         let mut counted = false;
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {
@@ -3239,7 +3251,8 @@ impl Checker<'_> {
                 }
                 "CQL_ARGUMENT_UNKNOWN" if self.advises => {
                     diagnostic.message +=
-                        &advice::unknown_argument(spec, self.query, c).unwrap_or_default();
+                        &advice::unknown_argument(spec, self.query, c, &resolved.arguments)
+                            .unwrap_or_default();
                 }
                 _ => {}
             }
@@ -3409,7 +3422,7 @@ impl Checker<'_> {
         }
         if spec.name == "reverseDns"
             && (self.nesting != 1
-                || (!self.aggregate_input && !self.synthetic_input)
+                || (!self.aggregate_input && !self.synthetic_input && legacy.is_none())
                 || !self.aggregate_parents.is_empty())
         {
             self.emit(
@@ -5328,7 +5341,7 @@ impl Checker<'_> {
                 .find(|field| matches!(*field, "@timestamp" | "@id" | "_duration"))
         {
             self.emit(
-                "CQL_ARGUMENT_VALUE",
+                "CQL_SERIES_RESERVED_FIELD",
                 format!("series cannot collect '{field}'. Leave it out of the collection fields or use collect()."),
                 Some(call),
                 false,
@@ -5505,7 +5518,7 @@ impl Checker<'_> {
                 && !matches!(first, "@timestamp" | "@ingesttimestamp")
             {
                 self.emit(
-                    "CQL_ARGUMENT_VALUE",
+                    "CQL_JITTER_SEQUENCE_FIELD",
                     "When using jitterTolerance, start sequenceBy with @timestamp or @ingesttimestamp, or omit sequenceBy.",
                     Some(call),
                     false,

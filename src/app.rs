@@ -7872,27 +7872,42 @@ fn version_key(version: &str) -> [u32; 3] {
 pub(crate) fn closest_reference_name<'a>(
     name: &str,
     known: impl Iterator<Item = &'a str> + Clone,
+    min_letters: usize,
 ) -> Option<&'a str> {
     if let Some(exact) = known.clone().find(|known| name.eq_ignore_ascii_case(known)) {
         return Some(exact);
     }
     let mut matches = known.filter(|known| {
-        if name_distance(name, known, false) == Some(1) {
-            return true;
+        let ordinary_edit = || {
+            name.len().min(known.len()) >= 3
+                && known.rsplit(':').next().is_some_and(|word| {
+                    word.bytes().filter(u8::is_ascii_alphabetic).count() >= min_letters
+                })
+        };
+        let (left, right) = (name.as_bytes(), known.as_bytes());
+        let prefix = left
+            .iter()
+            .zip(right)
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        let (left, right) = (&left[prefix..], &right[prefix..]);
+        let suffix = left
+            .iter()
+            .rev()
+            .zip(right.iter().rev())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        match (&left[..left.len() - suffix], &right[..right.len() - suffix]) {
+            ([a, b], [c, d]) => {
+                a.is_ascii_alphabetic()
+                    && b.is_ascii_alphabetic()
+                    && a.eq_ignore_ascii_case(d)
+                    && b.eq_ignore_ascii_case(c)
+            }
+            ([a], []) | ([], [a]) => a.is_ascii_alphabetic() && ordinary_edit(),
+            ([a], [b]) => a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && ordinary_edit(),
+            _ => false,
         }
-        if name.len() != known.len() || name.len() < 3 {
-            return false;
-        }
-        let mut differences = name
-            .bytes()
-            .zip(known.bytes())
-            .enumerate()
-            .filter(|(_, (a, b))| !a.eq_ignore_ascii_case(b));
-        matches!(
-            (differences.next(), differences.next(), differences.next()),
-            (Some((i, (a, b))), Some((j, (c, d))), None)
-                if i + 1 == j && a.eq_ignore_ascii_case(&d) && b.eq_ignore_ascii_case(&c)
-        )
     });
     let closest = matches.next()?;
     matches.next().is_none().then_some(closest)
@@ -7911,6 +7926,11 @@ pub fn is_known_platform_rejection(diagnostic: &Diagnostic) -> bool {
                 | "CQL_DUPLICATE_ARGUMENT"
                 | "CQL_FREE_TEXT_AFTER_AGGREGATE"
                 | "CQL_FUNCTION_FILTER_COMPOSITION"
+                | "CQL_FILTER_FUNCTION"
+                | "CQL_NUMERIC_FILTER"
+                | "CQL_JOIN_PLACEMENT"
+                | "CQL_SERIES_RESERVED_FIELD"
+                | "CQL_JITTER_SEQUENCE_FIELD"
                 | "CQL_QUOTE"
                 | "CQL_RESERVED_WORD"
                 | "CQL_SYNTAX"

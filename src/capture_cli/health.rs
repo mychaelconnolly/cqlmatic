@@ -1755,7 +1755,10 @@ fn read_state_capture_info(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, u64>>(&bytes).ok())
         {
-            Some(counts) => Some(counts),
+            Some(mut counts) => {
+                counts.retain(|key, _| !key.starts_with(super::CHECK_DISAGREEMENT));
+                Some(counts)
+            }
             None => {
                 warning = Some("Capture tally beside state could not be read; omitted.".into());
                 None

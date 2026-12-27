@@ -90,6 +90,27 @@ fn legacy_function_names_keep_their_semantics_and_offer_current_spellings() {
     }
     assert_eq!(check("result := pow(metric)").outcome, Outcome::Invalid);
     assert_eq!(check("reverseDns(address)").outcome, Outcome::Invalid);
+    let request = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "input": {
+            "mode": "plan",
+            "plan": {
+                "source": {},
+                "steps": [{
+                    "op": "call",
+                    "function": "pow",
+                    "args": [
+                        {"name": "field", "value": {"kind": "field", "name": "metric"}},
+                        {"name": "exponent", "value": {"kind": "literal", "value": 2}}
+                    ]
+                }]
+            }
+        }
+    }))
+    .unwrap();
+    let generated = app::generate(request, None);
+    assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
+    assert!(generated.query.unwrap().contains("math:pow("));
 }
 
 #[test]

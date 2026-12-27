@@ -45,25 +45,49 @@ pub(crate) const VERSIONED_FORMS: &[(&str, &str, VersionChange)] = &[
     ),
 ];
 
-pub(crate) fn unknown_function(name: &str, advice: &str) -> String {
+pub(crate) fn unknown_function(name: &str, advice: &str, allow_spelling_guess: bool) -> String {
     let mut message = format!(
         "Function '{name}' {REFERENCE_GAP} (read through {REFERENCE_COVERAGE}). Check the spelling, or your platform may be newer. List known names with cqlmatic catalog --functions --limit 250."
     );
     match name.to_ascii_lowercase().as_str() {
-        "rdns" => message.push_str(
-            " Use reverseDns() at the top level after an aggregate that retains the address field.",
-        ),
         "lookup" => message.push_str(" See match() for a supported lookup form."),
         _ if !advice.is_empty() => message.push_str(advice),
         _ => {
-            if let Some(nearby) =
-                crate::app::closest_reference_name(name, FUNCTIONS.iter().map(|f| f.name))
+            let mut qualified = FUNCTIONS.iter().filter(|function| {
+                function
+                    .name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(name))
+            });
+            if let Some(first) = qualified.next() {
+                if qualified.next().is_none() {
+                    message.push_str(&format!(" Use '{}()'.", first.name));
+                }
+            } else if allow_spelling_guess
+                && let Some(nearby) =
+                    crate::app::closest_reference_name(name, FUNCTIONS.iter().map(|f| f.name), 6)
             {
                 message.push_str(&format!(" Did you mean '{nearby}()'?"));
             }
         }
     }
     message
+}
+
+pub fn legacy_function(name: &str) -> Option<(&'static str, &'static str)> {
+    [
+        ("rdns", "reverseDns"),
+        ("pow", "math:pow"),
+        ("mod", "math:mod"),
+        ("shannon_entropy", "shannonEntropy"),
+        ("to_radix_10", "parseInt"),
+    ]
+    .into_iter()
+    .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn argument_spelling(function: &Function, name: &str) -> Option<&'static str> {
+    crate::app::closest_reference_name(name, function.arguments.iter().map(|(key, _)| *key), 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +147,7 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         Array,
     }
     let mut position = 0;
+    let mut corrections = BTreeSet::new();
     let mut query_form = QueryForm::None;
     for arg in &call.args {
         if function.name == "correlate" {
@@ -224,8 +249,9 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
             } else {
                 message.push_str(&format!(" Known arguments: {}.", names.join(", ")));
             }
-            if let Some(nearby) = crate::app::closest_reference_name(name, names.into_iter()) {
+            if let Some(nearby) = argument_spelling(function, name) {
                 message.push_str(&format!(" Did you mean '{nearby}'?"));
+                corrections.insert(nearby);
             }
             resolved
                 .diagnostics
@@ -234,6 +260,7 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
     }
     for required in function.required {
         if !resolved.arguments.contains_key(*required)
+            && !corrections.contains(required)
             && !(function.name == "correlate"
                 && *required == "query"
                 && !resolved.queries.is_empty())
@@ -416,8 +443,26 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
 pub fn function_scope() -> &'static serde_json::Value {
     static SCOPE: OnceLock<serde_json::Value> = OnceLock::new();
     SCOPE.get_or_init(|| {
-        serde_json::from_str(include_str!("../data/function-scope.json"))
-            .expect("bundled function scope is verified")
+        let mut scope: serde_json::Value =
+            serde_json::from_str(include_str!("../data/function-scope.json"))
+                .expect("bundled function scope is verified");
+        if let Some(top) = scope["functions"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["canonical_name"] == "top")
+        {
+            for form in top["forms"].as_array_mut().into_iter().flatten() {
+                if let Some(qualification) = form["qualification"].as_str()
+                    && let Some(rest) = qualification
+                        .strip_prefix("The limit is an integer from 1 through 2,147,483,647. ")
+                {
+                    form["qualification"] =
+                        format!("The limit is an integer from 1 through 24,576. {rest}").into();
+                }
+            }
+        }
+        scope
     })
 }
 
@@ -2537,6 +2582,7 @@ pub static FUNCTIONS: &[Function] = &[
 ];
 
 pub fn function(name: &str) -> Option<&'static Function> {
+    let name = legacy_function(name).map_or(name, |(_, canonical)| canonical);
     FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
 }
 

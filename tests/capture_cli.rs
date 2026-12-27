@@ -3457,6 +3457,38 @@ fn capture_counts_static_refusals_once_per_search_with_rows() {
 }
 
 #[test]
+fn capture_migrates_earlier_breakdown_keys_without_inflating_outcomes() {
+    let dir = Temp::new();
+    dir.confirm();
+    let rows = || json!(body(json!([{"label":"sample"}])));
+    dir.capture(search("* | head(3)", rows()));
+    let tally_path = dir.0.join("workflow/state.json.captures/tally.json");
+    let mut old = dir.tally();
+    old["query-not-read"] = json!(2);
+    old["check-disagreement:CQL_UNSUPPORTED_FUNCTION synthetic.privateName"] = json!(1);
+    old["check-disagreement:CQL_UNSUPPORTED_FUNCTION rdns"] = json!(1);
+    fs::write(tally_path, old.to_string()).unwrap();
+    dir.capture(search("synthetic.otherName(label)", rows()));
+    assert_eq!(
+        dir.tally(),
+        json!({"no-single-source":1, "query-not-read":3})
+    );
+    let status = cli_support::command_in(&dir.0)
+        .args(["status", "--json", "--state"])
+        .arg(dir.state())
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["capture"]["counts"]["ineligible"], 4, "{json}");
+    assert_eq!(
+        json["capture"]["check_disagreements"],
+        json!({"searches":3, "diagnostics":{"CQL_UNSUPPORTED_FUNCTION":2,"CQL_UNSUPPORTED_FUNCTION rdns":1}})
+    );
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("privateName"));
+}
+
+#[test]
 fn guard_lets_what_it_cannot_judge_pass_silently() {
     let dir = Temp::new();
     let edited = |change: fn(&mut Value)| {

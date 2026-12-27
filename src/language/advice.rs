@@ -1791,7 +1791,12 @@ fn named_arguments(spec: &Function, query: &str, call: &Call) -> Option<String> 
 }
 
 /// The advice for an argument name that the function does not have, as the end of a message.
-pub(super) fn unknown_argument(spec: &Function, query: &str, call: &Call) -> Option<String> {
+pub(super) fn unknown_argument(
+    spec: &Function,
+    query: &str,
+    call: &Call,
+    arguments: &std::collections::BTreeMap<String, &Value>,
+) -> Option<String> {
     let text = query.get(call.start..call.end)?;
     let unknown = |arg: &&Arg| {
         let name = arg.name.as_deref();
@@ -1799,6 +1804,11 @@ pub(super) fn unknown_argument(spec: &Function, query: &str, call: &Call) -> Opt
     };
     let arg = call.args.iter().find(unknown)?;
     let name = arg.name.as_deref()?;
+    if catalog::argument_spelling(spec, name).is_some_and(|correction| {
+        spec.required.contains(&correction) && !arguments.contains_key(correction)
+    }) {
+        return None;
+    }
     let (own, general) = match spec.name {
         "sort" if name.eq_ignore_ascii_case("by") => {
             (text.replacen("by=", "", 1), "sort(_count, order=desc)")
@@ -1879,6 +1889,10 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
         "sumif" => ("", "a>5 | sum(b)"),
         _ => return None,
     })
+}
+
+pub(super) fn is_foreign_function(name: &str) -> bool {
+    counterpart(&name.to_ascii_lowercase(), false).is_some()
 }
 
 /// The advice for a function that CQL does not have, as the end of a message.
