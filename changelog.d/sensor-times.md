@@ -1,0 +1,2 @@
+- Check flags mixed seconds and milliseconds in Falcon sensor timestamp comparisons, subtraction and formatting. It uses measured field shapes when available.
+- Check flags epoch-second cutoffs for `@ingesttimestamp` just as it does for `@timestamp`.

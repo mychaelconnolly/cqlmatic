@@ -426,6 +426,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "@timestamp > 1735084800000",
     ),
     (
+        "CQL_SENSOR_TIME_UNITS",
+        "test(LogonTime > start())",
+        "test(LogonTime * 1000 > start())",
+    ),
+    (
         "CQL_UNUSED_LOWER",
         "lower(user) | groupBy(user, limit=max)",
         "user := lower(user) | groupBy(user, limit=max)",
