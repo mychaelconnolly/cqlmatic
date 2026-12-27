@@ -28,7 +28,7 @@ If an argument or a function is missing from this release's reference, check its
 | `CQL_INTENT_UNRESOLVED`, `CQL_UNSUPPORTED_INTENT` | Supply explicit names, quote text with JSON escaping, state missing policy, parenthesize mixed Boolean operators, or use a typed plan for grammar limits. |
 | `CQL_SYNTAX`, `CQL_EMPTY_STAGE`, `CQL_STRING_ESCAPE`, `CQL_SEPARATOR`, `CQL_REGEX_SYNTAX` | Inspect the exact span and full query; fix recognized syntax without changing intent. Where the text is a form that CQL does not have, the message names the CQL form, such as `test(length(CommandLine) > 100)` for `length(CommandLine) > 100`. UTF-8 byte spans differ from character indices. |
 | `CQL_SYNTAX` naming a Unicode code point | Replace the character with an ordinary space or remove it, including in comments. If a quoted value needs that character, use the escape shown in the message. |
-| `CQL_SYNTAX` or `CQL_ARGUMENT_VALUE` naming an interval minus sign | Put the minus sign directly before the number, as in `start=-5m` or `start="-5m"`. |
+| `CQL_FUTURE_TIME`, or `CQL_SYNTAX` naming a minus sign in a time | Remove the minus sign. `start=1d` is one day before the end of the interval and `start=-1d` one day after it, so that the search does not run. |
 | `CQL_INPUT_LIMIT`, `CQL_TEXT_LIMIT`, `CQL_DEPTH`, `CQL_UNSUPPORTED_BUDGET` | Narrow input/nesting within [budgets](COVERAGE.md); do not truncate query text and assess a different query. |
 | `CQL_NUMBER_PRECISION` | For numeric comparisons, use a number from -9223372036854775808 through 18446744073709551615. For equality and literal match values, text in quotes can preserve an exact identifier. |
 | `CQL_UNSUPPORTED_UNARY_POSITIVE` | Supply a numeric literal, a field or an expression that supports addition. |

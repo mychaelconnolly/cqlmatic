@@ -1,6 +1,5 @@
 - Report named captures in negated regex literals as errors. These filters previously passed the check even though events that pass them have no match to capture.
 - Report invalid numeric spans, bucket counts, join limits, reversed array indices, and format precision values that previously passed the check.
-- Report a separated minus sign in time interval endpoints that previously passed the check. Write a relative time as `-5m`, with the minus sign next to the number.
 - Require quotes around bare function argument values with colons, such as `"10.0.0.1:443"`. Show the full quoted value for timestamps.
 - Report `appendAggregation()` without preceding result rows, and a list of aggregates in `appendAggregation()`, in the weight of `sankey()` and in the magnitude of `worldMap()`, which take one.
 - Report an index behind the closing quote of a field name, a doubled negation of a filter function and a list inside a list of aggregates. Write `"user roles[0]"="admin"`, with the index inside the quotes.

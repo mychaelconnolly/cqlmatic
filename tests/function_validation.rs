@@ -1041,11 +1041,12 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
 fn time_intervals_reject_provably_reversed_endpoints() {
     for query in [
         "setTimeInterval(start=1h, end=2h)",
-        r#"setTimeInterval(start="-1h", end="-2h")"#,
-        "setTimeInterval(start=+1h)",
+        r#"setTimeInterval(start="-2h", end="-1h")"#,
+        "setTimeInterval(start=-1h)",
+        r#"setTimeInterval(start="-24h", end="now")"#,
+        "setTimeInterval(start=-5m,end=1m)",
         "setTimeInterval(start=2000,end=1000)",
         r#"setTimeInterval(start="1767312000000",end="1767225600000")"#,
-        "setTimeInterval(start=+2h,end=+1h)",
         "setTimeInterval(start=now,end=1h)",
         r#"setTimeInterval(start=1767225600001,end="1767225600000")"#,
     ] {
@@ -1058,7 +1059,7 @@ fn time_intervals_reject_provably_reversed_endpoints() {
         "setTimeInterval(start=1000,end=2000)",
         r#"setTimeInterval(start="1767225600000",end=now)"#,
         r#"setTimeInterval(start=1767225600000,end="1767225600000")"#,
-        "setTimeInterval(start=-5m,end=-1m)",
+        "setTimeInterval(start=5m,end=1m)",
     ] {
         ready(query);
     }
@@ -1073,17 +1074,15 @@ fn time_intervals_reject_provably_reversed_endpoints() {
 }
 
 #[test]
-fn a_plus_sign_in_an_interval_endpoint_is_an_offset_and_not_a_field() {
+fn a_plus_sign_in_an_interval_endpoint_is_refused_and_not_read_as_a_field() {
     for (start, end) in [
         ("1h", "+5m"),
         ("1h", r#""+5m""#),
-        ("-5m", "+5m"),
+        ("5m", "+5m"),
         ("+1400000000000", "+1500000000000"),
     ] {
-        ready(&format!(
-            "join({{kind=b}}, field=user, start={start}, end={end})"
-        ));
         for query in [
+            format!("join({{kind=b}}, field=user, start={start}, end={end})"),
             format!("setTimeInterval(start={start}, end={end}) | count()"),
             format!(
                 "defineTable(name=t, query={{kind=b}}, include=[user], start={start}, end={end}) | match(t, field=user)"
@@ -1143,12 +1142,12 @@ fn interval_end_rejects_malformed_values() {
 fn interval_endpoints_keep_relative_absolute_and_epoch_forms() {
     for query in [
         r#"setTimeInterval(start="7d")"#,
-        r#"setTimeInterval(start="-7d",end=now)"#,
+        r#"setTimeInterval(start="7d",end=now)"#,
         "setTimeInterval(start=0,end=1767312000000)",
         r#"setTimeInterval(start="1767225600000",end="1767312000000")"#,
-        "a=b | join({c=d}, field=k, start=-5m, end=-1m)",
+        "a=b | join({c=d}, field=k, start=5m, end=1m)",
         r#"a=b | join({c=d}, field=k, start="1767225600000", end=now)"#,
-        "defineTable(name=t, query={a=b}, include=[c], start=-1d, end=-1h) | match(t, field=c)",
+        "defineTable(name=t, query={a=b}, include=[c], start=1d, end=1h) | match(t, field=c)",
     ] {
         ready(query);
     }
@@ -1455,9 +1454,10 @@ fn anchored_and_calendar_endpoints_leave_the_window_unknown() {
         );
     }
     for query in [
-        "setTimeInterval(start=-1d@d, end=now@d)",
-        r#"setTimeInterval(start="-1d@d", end="now@d")"#,
+        "setTimeInterval(start=-123)",
+        r#"setTimeInterval(start="-123")"#,
         r#"join({color=blue}, field=color, start="2d@d")"#,
+        r#"join({color=blue}, field=color, start="-2d@d")"#,
         r#"join({color=blue}, field=color, start="2d@d-30secs")"#,
         r#"join({color=blue}, field=color, start="calendar: 1 month")"#,
         r#"defineTable(name=t,query={count()},include=*,start="now@d") | readFile(t)"#,
@@ -2820,55 +2820,75 @@ fn argument_limits_for_format_directive_precision() {
 }
 
 #[test]
-fn relative_time_sign_must_touch_an_unquoted_endpoint() {
+fn a_minus_sign_in_a_time_window_points_to_the_future() {
+    for (query, rewrite) in [
+        ("setTimeInterval(start=2d, end=-1d)", "end=1d"),
+        ("setTimeInterval(start=2d, end=(-1d))", "end=1d"),
+        (r#"setTimeInterval(start="2d", end="-1d")"#, r#"end="1d""#),
+        (
+            r#"setTimeInterval(start="2d", end="- 1 d")"#,
+            r#"end="1 d""#,
+        ),
+        ("setTimeInterval(start=-1d@d, end=now@d)", "start=1d@d"),
+        ("join({user=*}, field=user, start=-5m)", "start=5m"),
+        (
+            r#"join({user=*}, field=user, start="2h", end="-1h")"#,
+            r#"end="1h""#,
+        ),
+        (
+            r#"defineTable(query={user=*}, name="users", include=[user], start="-5m") | match(file=users, field=user)"#,
+            r#"start="5m""#,
+        ),
+        (
+            r#"remoteTable(connection=example, name=users, query={user=*}, include=[user], start="-5m") | match(file=users, field=user)"#,
+            r#"start="5m""#,
+        ),
+        (
+            r#"readPersistedAggregation(view=example, tag=example, start="-5m")"#,
+            r#"start="5m""#,
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "CQL_FUTURE_TIME" && d.message.ends_with(&format!("write {rewrite}."))
+            }),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "setTimeInterval(start=-1d)",
+        r#"setTimeInterval(start="-7d", end="-1d")"#,
+        r#"setTimeInterval(start=?{lookback="-5m"})"#,
+    ] {
+        invalid(query, "CQL_FUTURE_TIME");
+        invalid(query, "CQL_TIME_INTERVAL_ORDER");
+    }
     for query in [
         "setTimeInterval(start=- 5m)",
-        "setTimeInterval(start=-1h, end=- 5m)",
+        "setTimeInterval(start=1h, end=- 5m)",
         "setTimeInterval(start=-\t5m)",
         "setTimeInterval(start=(- 5m))",
         "setTimeInterval(start=-/* comment */5m)",
-        "setTimeInterval(start=- 123)",
         "join({user=*}, field=user, start=- 5m)",
-        "join({user=*}, field=user, end=- 5m)",
-        r#"defineTable(query={user=*}, name="users", include=[user], start=- 5m) | match(file=users, field=user)"#,
         r#"defineTable(query={user=*}, name="users", include=[user], end=- 5m) | match(file=users, field=user)"#,
     ] {
-        invalid(query, "CQL_SYNTAX");
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains("and write 5m.")),
+            "{query}: {result:?}"
+        );
     }
+    invalid("setTimeInterval(start=- 123)", "CQL_SYNTAX");
     for query in [
-        "setTimeInterval(start=-5m)",
-        "setTimeInterval(start=(-5m))",
-        "setTimeInterval(start=-1h, end=-5m)",
-        "setTimeInterval(start=-123)",
-        "join({user=*}, field=user, start=-5m)",
-        "join({user=*}, field=user, end=+5m)",
-        r#"join({text="- 5m"}, field=user, start=-5m)"#,
         "eval(n=- 5)",
-    ] {
-        ready(query);
-    }
-}
-
-#[test]
-fn relative_time_sign_in_quoted_endpoints_respects_the_function() {
-    for query in [
-        r#"setTimeInterval(start="- 5m")"#,
-        r#"setTimeInterval(start=-1h, end="-\t5m")"#,
-        r#"setTimeInterval(start=?{lookback="- 5m"})"#,
-        r#"defineTable(query={user=*},name="users",include=[user],start="- 5m") | match(file=users,field=user)"#,
-        r#"defineTable(query={user=*},name="users",include=[user],end="- 5m") | match(file=users,field=user)"#,
-    ] {
-        invalid(query, "CQL_ARGUMENT_VALUE");
-    }
-    for query in [
-        r#"setTimeInterval(start="-5m")"#,
-        r#"setTimeInterval(start="-5 m")"#,
-        r#"join({user=*},field=user,start="- 5m")"#,
-        r#"join({user=*},field=user,end="- 5m")"#,
-        r#"remoteTable(connection=example,name=users,query={user=*},include=[user],start="- 5m") | match(file=users,field=user)"#,
-        r#"readPersistedAggregation(view=example,tag=example,start="- 5m")"#,
-        r#"defineTable(query={user=*},name="users",include=[user],start="-5m") | match(file=users,field=user)"#,
         r#"eval(text="- 5m")"#,
+        r#"join({text="- 5m"}, field=user, start=5m)"#,
     ] {
         ready(query);
     }

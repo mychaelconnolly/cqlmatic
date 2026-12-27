@@ -1,0 +1,2 @@
+- Check warns with the blocking `CQL_FUTURE_TIME` when a time interval has a minus sign. `start=1d` is one day ago and `-1d` is one day from now, so `setTimeInterval(start=-1d)` does not run and `end=-1d` extends the interval until tomorrow. These forms previously passed the check.
+- Report a plus sign in a `join()` time interval and negative epoch milliseconds as `unsupported`.
