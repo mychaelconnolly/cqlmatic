@@ -197,7 +197,8 @@ fn the_next_search_waits_for_an_account_check() {
     );
     let advice = step["next_action"].as_str().unwrap();
     for expected in [
-        "pause-discovery",
+        "pause-discovery with run_index=0",
+        "same window",
         "prepare-discovery",
         "ending aaaa",
         "member account",
@@ -360,7 +361,11 @@ fn returning_to_the_confirmed_account_silences_a_change_of_owners() {
 }
 
 fn count_source(dir: &IsolatedProfile, id: &Value, owner: &str) -> Value {
-    run(dir, json!({"kind":"dispatch-discovery","probe_id":id}), false);
+    run(
+        dir,
+        json!({"kind":"dispatch-discovery","probe_id":id}),
+        false,
+    );
     let file = dir.path().join("one.json");
     fs::write(
         &file,
@@ -448,11 +453,13 @@ fn measure_fields(
         2,
         json!([{"total":total,"events":total,"#type":"pine","#repo.cid":OWN}]),
     );
-    for _ in 0..4 {
+    while step["dispatched"] == true {
         let probe = &step["probe"];
         let query = probe["arguments"]["query_string"].as_str().unwrap();
         let rows = if query.contains("fieldset()") {
             json!([{"field":field}])
+        } else if query.contains("| head(10) | select([") {
+            json!([])
         } else {
             let tag = query.contains("#event_simpleName");
             let kind = if tag { "tag-batch" } else { "population" };
@@ -470,9 +477,6 @@ fn measure_fields(
             true,
         )["action"]
             .clone();
-        if step["dispatched"] != true {
-            break;
-        }
     }
     (paths, step)
 }
@@ -519,7 +523,10 @@ fn a_fresh_run_for_the_same_window_leaves_wrong_account_answers_out_of_the_map()
     );
     assert!(!pack.to_string().contains("wrong_field"));
     assert!(!receipt.to_string().contains("wrong_field"));
-    assert_eq!(receipt["captures"][0]["receipt"]["events"][0]["total"], 3);
+    let volume = &receipt["captures"][0]["receipt"]["events"][0];
+    assert_eq!(volume["events"], 3);
+    assert_eq!(volume["total"], 3);
+    assert!(!pack.to_string().contains("DISCOVERY_ACCOUNT"));
     assert!(!receipt.to_string().contains("DISCOVERY_ACCOUNT"));
 }
 

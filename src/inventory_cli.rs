@@ -2731,7 +2731,7 @@ fn account_guidance(message: &str, phase: &str, next_probe: bool, index: usize) 
         format!("submit dispatch-discovery with run_index={index} and a probe_id from this reply")
     };
     format!(
-        "{message} If confirmed, {yes}. Otherwise sign in to the right account, submit pause-discovery and start a new run with prepare-discovery."
+        "{message} If confirmed, {yes}. Otherwise sign in to the right account, submit pause-discovery with run_index={index} and start a fresh run for the same window with prepare-discovery."
     )
 }
 
@@ -7730,6 +7730,12 @@ fn check_retained_searches_with_prior(
                 .verified_predecessor(&relay.pack)
                 .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
                 .map(str::to_owned);
+            if relay
+                .has_account_question()
+                .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
+            {
+                continue;
+            }
             let needs_more_time = mcp::needs_more_time(&relay);
             identical_paused.push((index, relay.producer_version, predecessor, needs_more_time));
         }

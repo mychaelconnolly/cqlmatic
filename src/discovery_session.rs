@@ -1913,6 +1913,22 @@ pub(super) fn pause_locked(
 }
 
 impl State {
+    /// Did the last relay answer raise an account question?
+    pub fn has_account_question(&self) -> Result<bool, Diagnostic> {
+        let Some(last) = self
+            .session
+            .as_ref()
+            .filter(|s| s.transport == Transport::Mcp)
+            .and_then(|s| s.attempts.last())
+        else {
+            return Ok(false);
+        };
+        let Some(owners) = accepted_owners(self, last)? else {
+            return Ok(false);
+        };
+        Ok(new_owner_notice(self, &owners)?.is_some())
+    }
+
     /// Pause an inventory-owned checkpoint while holding the inventory lock followed by the
     /// checkpoint lock.
     pub fn pause_inventory(
@@ -2275,6 +2291,22 @@ fn step_legacy_locked(
     advance(writer, state)
 }
 
+fn accepted_owners(
+    state: &State,
+    attempt: &Attempt,
+) -> Result<Option<discovery::EventOwners>, Diagnostic> {
+    if attempt.outcome != "complete" || !attempt.probe.query.contains("collect([#repo.cid]") {
+        return Ok(None);
+    }
+    let id = discovery::probe_id(state.request.repository(), &attempt.probe);
+    let answer =
+        normalized_answer(state.answers.get(&id).ok_or_else(tampered)?)?.map_err(|_| tampered())?;
+    Ok(discovery::EventOwners::collected(
+        &attempt.probe,
+        answer.rows.iter().filter_map(|row| row.get("#repo.cid")),
+    ))
+}
+
 // Replay visits sources in plan order. Check the answer just accepted, even if it came first.
 fn new_owner_notice(
     state: &State,
@@ -2288,19 +2320,7 @@ fn new_owner_notice(
     };
     let session = state.session.as_ref().expect("resumable session");
     for attempt in session.attempts.iter().rev().skip(1) {
-        if attempt.outcome != "complete" || !attempt.probe.query.contains("collect([#repo.cid]") {
-            continue;
-        }
-        let id = discovery::probe_id(state.request.repository(), &attempt.probe);
-        let earlier = normalized_answer(state.answers.get(&id).ok_or_else(tampered)?)?
-            .map_err(|_| tampered())?;
-        if discovery::EventOwners::collected(
-            &attempt.probe,
-            earlier.rows.iter().filter_map(|row| row.get("#repo.cid")),
-        )
-        .as_ref()
-            == Some(owners)
-        {
+        if accepted_owners(state, attempt)?.as_ref() == Some(owners) {
             return Ok(None);
         }
     }
