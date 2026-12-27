@@ -89,7 +89,7 @@ CQL is not SQL or SPL: write the form in the middle column, not the one on the l
 | `eventstats sum(n)`, share of a total | `top(k, percent=true)` | It adds the column `percent`. |
 | `concat([user, "@", host])`, `user + "@" + host` | `format("%s@%s", field=[user, host])` | Quoted items in a list are field names, `+` adds numbers, `concat()` has no separator. |
 | `"failed password"/i`, `name =~ "adm.*"` | `/failed password/i`, `name=/adm.*/i` | A regular expression stands between slashes. |
-| `"failed password"`, `user=admin`, for any letter case | `/failed password/i`, `user=/^admin$/i` | Text and values are compared with their letter case. |
+| `"failed password"`, `user=admin`, `groupBy(user)`, for any letter case | `/failed password/i`, `user=/^admin$/i`, `in(user, values=["admin", "root"], ignoreCase=true)`, `user := lower(user) \| groupBy(user)` | Text and values are compared with their letter case, and `groupBy()` counts each spelling apart. |
 | `event.module=zeek`, `groupBy(event.module)` | `#event.module=zeek`, `groupBy(#event.module)` | A tag keeps its `#` everywhere. |
 | `path="C:\temp\new.exe"`, `/C:\temp/` | `path="C:\\temp\\new.exe"`, `/C:\\temp/` | `\t` is a tab and `\n` a line break. Write a backslash twice. |
 | `correlate(a: {...}, b: {...}, field=ip)`, `b: {... \| ip <=> a.ip \| t := @timestamp}` | `correlate(a: {...}, b: {... \| t := @timestamp \| ip <=> a.ip}, within=5m)` | Links between the parts use `<=>` and stand last in their part. `globalConstraints=[ip]` links all parts by one field. |
