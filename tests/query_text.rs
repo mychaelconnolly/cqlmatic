@@ -352,7 +352,7 @@ fn line_breaks_and_tabs_are_valid_output_text() {
         r#"msg := format("User: %s\tHost: %s", field=[user, host])"#,
         r#"replace(regex=";", with="\nnext: ", field=msg)"#,
         r#"replace(";", replacement="\tstop", field=msg)"#,
-        r#"concat(["a", "\tb"], as=c)"#,
+        r#"concat(["a", "b\tc"], as=c)"#,
         r#"c := "Line 1\nLine 2""#,
         r#"default(field=msg, value="\nmissing")"#,
         r#"eval(c="\nnext")"#,
@@ -363,6 +363,7 @@ fn line_breaks_and_tabs_are_valid_output_text() {
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
     }
     for query in [
+        r#"concat(["a", "\tb"], as=c)"#,
         r#"path="C:\temp""#,
         r#"c := "C:\temp""#,
         r#"eval(c="C:\\Users\new.exe")"#,
