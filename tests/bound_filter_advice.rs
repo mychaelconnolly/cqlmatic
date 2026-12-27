@@ -52,6 +52,20 @@ fn bound_call_advice_keeps_the_connective_and_negation() {
 }
 
 #[test]
+fn a_line_comment_cannot_swallow_a_suggested_stage() {
+    let query = "rank=3 // keep this condition\nlabel =~ in(values=[\"mint\"])";
+    let result = check(query, None);
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("Write rank=3")),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn incomplete_or_ambiguous_wildcards_get_no_partial_rewrite() {
     for query in [
         r#"label =~ *"mint tea"*"#,
