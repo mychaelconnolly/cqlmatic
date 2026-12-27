@@ -6048,7 +6048,7 @@ impl DiscoveryStepAdvice {
                 cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error that shows that the search never started, for example an expired sign-in, a rate limit or no connection, correct the cause, save next-probe's cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. After resume-discovery the run hands the search out again and counts it. If the search may have started, the outcome is \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence, or \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\"."
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error that shows that the search never started, for example an expired sign-in, a rate limit or no connection, correct the cause. If you sign in again, choose the same Falcon CID to keep another customer's results out of this map. Then save next-probe's cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. After resume-discovery the run hands the search out again and counts it. If the search may have started, the outcome is \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence, or \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\"."
             ),
             Self::LegacyFrontier => format!(
                 "Read the full discovery-step output for run_index={index} for the exact arguments of the listed probes. Submit their saved results as discovery-step answers."
@@ -9734,7 +9734,7 @@ fn csv(value: &str) -> Vec<String> {
 
 fn parser_setup_guide() -> Result<(), Diagnostic> {
     notice(
-        "In Falcon, open API clients and keys or ask your admin.\n\
+        "Open the page for API clients in the Falcon console or ask your admin.\n\
          Your client needs NGSIEM Parsers: READ for this account.\n\
          Need a member CID? Choose Parser setup > Use an existing key file.\n\
          https://docs.cqlmatic.dev/setup/#parser-inventory-is-a-separate-connection",

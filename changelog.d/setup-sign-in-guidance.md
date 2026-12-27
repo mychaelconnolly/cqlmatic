@@ -1,0 +1,3 @@
+- Setup recommends CIMD for Claude Code, Codex and VS Code Local. CrowdStrike handles application approval, so setup skips the Falcon administrator approval prompt.
+- Setup finds existing VS Code Local servers in a workspace's `.vscode/mcp.json` as well as the user profile.
+- Setup explains which Falcon roles and clouds support discovery, how to keep the same account when signing in again, and where to create or troubleshoot an API client.

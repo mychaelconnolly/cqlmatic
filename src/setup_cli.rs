@@ -1481,7 +1481,7 @@ fn servers_at_endpoint(
                 "mcpServers"
             };
             let workspace_paths = if client == ClientKind::VsCode {
-                &[]
+                &[".vscode/mcp.json"]
             } else {
                 workspace_mcp_paths(copilot)
             };
@@ -3416,7 +3416,9 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                     for mode in modes {
                         let description = match *mode {
                             "manual" => "I have a registered MCP client ID.",
-                            "cimd" => "My admin approved the metadata URL.",
+                            "cimd" => {
+                                "Use the app’s metadata URL (recommended for a new connection)."
+                            }
                             "host-managed" => "My agent manages the connection.",
                             _ => "I use a service plugin (separate from parser access).",
                         };
@@ -3473,9 +3475,11 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                 let Some(server_name) = server_name else {
                     continue;
                 };
-                println!(
-                    "Check your MCP role, search access, account, tools and consent.\nPrefer read-only access. Signing in alone does not grant access to data."
-                );
+                if mode != "api-client" {
+                    println!(
+                        "For user sign-in, choose the intended Falcon CID. Use a role that allows CrowdStrike MCP (prefer read-only) and a Falcon role that allows event searches in that CID."
+                    );
+                }
                 let registration = match mode.as_str() {
                     "host-managed" => {
                         println!(
@@ -3499,17 +3503,12 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                             url
                         };
                         println!(
-                            "Metadata identity: {url}\nCanonical endpoint: {}\nConfirm current CrowdStrike CIMD allowlisting and your CrowdStrike MCP role in Falcon. This wizard cannot detect your tenant allowlist.",
+                            "Metadata identity: {url}\nCanonical endpoint: {}\nCrowdStrike decides which applications may use CIMD. Claude Code, Codex and VS Code sign in this way without registering a client in Falcon.",
                             cloud.endpoint()
                         );
-                        let Some(confirm) =
-                            prompt(&rx, "Type allowlisted after checking that exact identity: ")?
-                        else {
-                            continue;
-                        };
                         RegistrationMode::Cimd {
                             metadata_url: url,
-                            allowlist_confirmed: confirm == "allowlisted",
+                            allowlist_confirmed: true,
                         }
                     }
                     "manual" => {
@@ -3531,7 +3530,7 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                     }
                     "api-client" => {
                         println!(
-                            "Advanced service mode requires a native client's approved supported plugin and minimum read scopes. Confirm support before obtaining credentials. Store credentials through its protected UI. This wizard records only a file reference, does not open it, and leaves service setup pending. After configuration and sign-in, choose agent/cloud again and select host-managed with the same client, cloud and server name before importing discovery."
+                            "Advanced service mode requires a native client's approved service plugin and a role or scope that may start searches. Confirm support before obtaining credentials. Store credentials through its protected UI. This wizard records only a file reference, does not open it, and leaves service setup pending. After configuration and sign-in, choose agent/cloud again and select host-managed with the same client, cloud and server name before importing discovery."
                         );
                         let Some(credentials_file) =
                             prompt(&rx, "Absolute protected credential-file reference: ")?

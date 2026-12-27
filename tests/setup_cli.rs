@@ -789,13 +789,26 @@ fn interactive_vscode_cimd_needs_no_admin_confirmation() {
     let code = temp.0.join("code");
     fs::write(&code, "#!/bin/sh\ncase \"$1\" in --version) echo 1.106.0;; --help) echo --add-mcp;; *) exit 1;; esac\n").unwrap();
     fs::set_permissions(&code, fs::Permissions::from_mode(0o700)).unwrap();
-    let (rc, chunks) = temp.run_pty(&["2", "vs-code", "us1", "cimd", "", "q"]);
-    assert_eq!(rc, 1, "{chunks:?}");
-    assert!(chunks[3].contains("recommended"), "{chunks:?}");
-    assert!(
-        !chunks.join("\n").contains("Type allowlisted"),
-        "{chunks:?}"
+    let mut command = cli_support::command_in(&temp.0);
+    command
+        .args(["setup", "--state"])
+        .arg(temp.state())
+        .env("PATH", &temp.0)
+        .env("TERM", "xterm-256color");
+    let (rc, text) = terminal_input::play(
+        &command,
+        &[
+            ("\n> ", "2\n"),
+            ("Agent [", "vs-code\n"),
+            ("Falcon cloud [US-1/US-2/EU-1]: ", "us1\n"),
+            ("Registration: ", "cimd\n"),
+            ("Server name [cs-mcp]: ", "\n"),
+            ("\n> ", "q\n"),
+        ],
     );
+    assert_eq!(rc, 1, "{text}");
+    assert!(text.contains("recommended for a new connection"), "{text}");
+    assert!(!text.contains("Type allowlisted"), "{text}");
     let result: Value = serde_json::from_slice(&temp.run(None).stdout).unwrap();
     assert_eq!(
         result["state"]["selection"]["registration"]["metadata_url"],
