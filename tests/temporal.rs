@@ -167,7 +167,7 @@ fn correlation_contexts_and_temporal_references_are_checked() {
 fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
     for limit in [1, 10, 11, 15, 20] {
         let query = format!(
-            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, iterationLimit={limit})"
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, iterationLimit={limit})"
         );
         let result = check(&query, false);
         assert_eq!(
@@ -179,7 +179,7 @@ fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
     }
     for limit in [0, 21] {
         let query = format!(
-            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, iterationLimit={limit})"
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, iterationLimit={limit})"
         );
         let result = check(&query, false);
         assert_eq!(
@@ -203,7 +203,7 @@ fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
         ", sequenceBy=[@ingesttimestamp, @timestamp]",
     ] {
         let query = format!(
-            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, sequence=true, within=30s, jitterTolerance=2s{order})"
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, sequence=true, within=30s, jitterTolerance=2s{order})"
         );
         let result = check(&query, false);
         assert_eq!(
@@ -215,7 +215,7 @@ fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
     }
     for order in ["ordinal", "[ordinal, @timestamp]"] {
         let query = format!(
-            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, sequence=true, within=30s, jitterTolerance=2s, sequenceBy={order})"
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, sequence=true, within=30s, jitterTolerance=2s, sequenceBy={order})"
         );
         let result = check(&query, false);
         assert_eq!(
@@ -257,7 +257,7 @@ fn series_collect_rejects_reserved_fields_at_each_call_site() {
         );
     }
     for query in [
-        "series(label)",
+        "series(user)",
         "series(@ingesttimestamp)",
         "series(@rawstring)",
     ] {
