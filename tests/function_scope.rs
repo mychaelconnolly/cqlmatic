@@ -634,8 +634,8 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             }
         }
     }
-    assert_eq!(counts.values().sum::<usize>(), 537);
-    assert_eq!(scope["assessment_summary"]["forms"], 537);
+    assert_eq!(counts.values().sum::<usize>(), 538);
+    assert_eq!(scope["assessment_summary"]["forms"], 538);
     for (status, count) in counts {
         assert_eq!(scope["assessment_summary"][status], count, "{status}");
     }

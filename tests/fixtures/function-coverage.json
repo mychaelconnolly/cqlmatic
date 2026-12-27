@@ -1238,6 +1238,7 @@
     {
       "id": "fieldstats-grouped",
       "function": "fieldstats",
+      "primary": false,
       "forms": [
         "explicit_groups"
       ],
@@ -1259,6 +1260,7 @@
     {
       "id": "fieldstats-ungrouped",
       "function": "fieldstats",
+      "primary": false,
       "forms": [
         "explicit_groups"
       ],
