@@ -64,6 +64,47 @@ fn catalog_supplies_examples_for_common_pipeline_functions() {
 }
 
 #[test]
+fn catalog_finds_reference_records_by_analyst_phrases() {
+    for (term, id) in [
+        ("first seen", "cql:pattern:first-seen"),
+        ("never seen", "cql:pattern:first-seen"),
+        ("new process", "cql:pattern:event-to-process"),
+        ("parent process", "cql:pattern:event-to-process"),
+        ("sensor to process", "cql:pattern:event-to-process"),
+        ("percent of total", "cql:function:top"),
+        ("join limits", "cql:function:join"),
+        ("unique counts", "cql:function:count"),
+        ("time zone", "cql:function:formatTime"),
+        ("time zone", "cql:function:parseTimestamp"),
+    ] {
+        assert!(
+            catalog::search(term, 50, false)
+                .iter()
+                .any(|record| record["id"] == id),
+            "{term}: missing {id}"
+        );
+    }
+    assert_eq!(
+        catalog::search("top 10", 1, false)[0]["id"],
+        "cql:function:top"
+    );
+}
+
+#[test]
+fn catalog_qualifies_row_limits_and_unnamed_lists() {
+    for (id, phrase) in [
+        ("cql:function:head", "`table(limit=N)` after `sort()`"),
+        ("cql:function:tail", "returns no rows"),
+        ("cql:pattern:event-to-process", "up to one hour"),
+        ("cql:syntax:unnamed-lists", "Many functions"),
+        ("cql:syntax:expression-values", "including `!=`"),
+    ] {
+        let record = catalog::search(id, 1, true);
+        assert!(record[0]["body"].as_str().unwrap().contains(phrase), "{id}");
+    }
+}
+
+#[test]
 fn catalog_reports_timestamp_case_and_top_bounds() {
     let window = "slidingTimeWindow";
     let signature = "slidingTimeWindow([current], function, span, [timestampField])";
