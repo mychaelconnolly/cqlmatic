@@ -98,6 +98,7 @@ fn scout_accepts_the_confirmed_cid_or_no_owner_information() {
     for (tenant, owners) in [
         (OWN, vec![OWN]),
         ("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-A1", vec![BLUE, OWN]),
+        (OWN, vec!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]),
         (OWN, vec![""]),
     ] {
         let (_, reply) = scout(tenant, &owners, false);
