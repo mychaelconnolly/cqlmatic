@@ -51,6 +51,8 @@ Use `--json --brief` for routine inventory actions, including acknowledgement an
 
 ## 1. Choose the inventory depth
 
+Confirm the view name for `environment.view` before choosing Quick. The hosted tool takes it as `repository`. Native discovery uses it for API searches. Use `third-party` for third-party data or `search-all` for all accessible repositories, including Falcon data where available. Confirm access and authorization for the chosen view. A user's access scope can also filter events within a repository, so a map reflects what that identity could see.
+
 Use **Change mode** in `cqlmatic env inventory`, or the `set-discovery-mode` request, to choose persistent Quick mode with `sources-only` or `sources-and-fields` depth. Sources only checks presence; sources + fields caps population measurements at 20 fields per source and leaves wider coverage pending. Neither completes the Full parser/source map. Returning to Full retains existing evidence and opens its remaining review/measurement requirements.
 
 Quick scouting requires an explicit chosen view or `search-all`, an authorized UTC window of at most seven days, and `max_seconds: 1..600`. It emits one census query with a separate `search_budget`; configure the MCP host to enforce that deadline before relaying. CQLmatic does not enforce the host's scout elapsed time. `search-all` requires its own authorization and is never a fallback for a missing target. Confirm selected sources before the bounded discovery run and keep quiet/inaccessible expected sources visible. See [the mode and action reference](INVENTORY.md#full-and-quick-discovery).
