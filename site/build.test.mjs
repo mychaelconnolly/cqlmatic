@@ -97,6 +97,23 @@ test('only agent-skill frontmatter is omitted, while source bytes are untouched'
   assert.throws(() => renderMarkdown('integrations/agent/SKILL.md', '---\nname: missing-end'), /Unclosed frontmatter/);
 });
 
+test('the table of common mistakes keeps every row and shows the pipes of its queries', () => {
+  const heading = 'Common mistakes in first drafts';
+  const unescape = html => html.replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[name]);
+  for (const source of ['docs/QUERY-REFERENCE.md', 'integrations/agent/SKILL.md']) {
+    const markdown = readFileSync(new URL(`../${source}`, import.meta.url), 'utf8');
+    const rows = markdown.split(`\n## ${heading}\n`)[1].split('\n## ')[0].split('\n').filter(line => line.startsWith('|')).slice(2);
+    const rendered = renderMarkdown(source, markdown).html.split(`>${heading}</h2>`)[1].split('</table>')[0].split('<tr>').slice(2);
+    assert.ok(rows.length > 0);
+    assert.equal(rendered.length, rows.length);
+    rendered.forEach((html, index) => {
+      assert.equal(html.match(/<td>/g).length, 3);
+      const forms = [...html.matchAll(/<code>(.*?)<\/code>/g)].map(match => unescape(match[1]));
+      assert.deepEqual(forms, [...rows[index].matchAll(/`([^`]*)`/g)].map(match => match[1].replaceAll('\\|', '|')));
+    });
+  }
+});
+
 test('build rebases Markdown and raw HTML, binds GitHub links, and creates deterministic complete checksums', t => {
   const root = fixture(t);
   write(root, 'README.md', `# Project\n\n<a id="project-background"></a>\n\n[Setup](docs/SETUP.md#setup) · [Explicit](#project-background) · [Example](examples/sample.json) · [Schemas](schemas/) · [License](LICENSE) · [Source](src/lib.rs#L1)\n\n<a href="docs/SETUP.md#setup">Raw guide</a>\n<p align="center"><picture><source srcset="site/public/assets/setup-discovery-query.png 1x, site/public/assets/setup-discovery-query.png 2x"><img src="site/public/assets/agentworks-expert-builder-2026.png" width="300" height="300" alt="Synthetic &quot;badge&quot;"></picture><br>Recognition for <strong>the agent</strong>.</p>\n\n[Tagged example](https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.3/examples/sample.json)\n\n| Column | Value |\n| --- | --- |\n| code | value |\n\n\`\`\`sh\necho synthetic\n\`\`\`\n`);

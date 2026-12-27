@@ -147,6 +147,35 @@ fn completed_setup_names_an_install_command_that_works() {
 }
 
 #[test]
+fn the_installed_skill_and_guide_hold_the_whole_table_of_mistakes() {
+    let home = Temp::new();
+    let output = cqlmatic(&home.0)
+        .args(["skill", "install", "--dir"])
+        .arg(&home.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let skill = home.0.join("cqlmatic-companion");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let section = |path: PathBuf| {
+        let text = fs::read_to_string(&path).unwrap();
+        let (_, rest) = text
+            .split_once("\n## Common mistakes in first drafts\n")
+            .unwrap_or_else(|| panic!("{path:?}"));
+        rest.split("\n## ").next().unwrap().to_string()
+    };
+    for (installed, source) in [
+        ("SKILL.md", "integrations/agent/SKILL.md"),
+        ("references/QUERY-REFERENCE.md", "docs/QUERY-REFERENCE.md"),
+    ] {
+        assert_eq!(
+            section(skill.join(installed)),
+            section(checkout.join(source))
+        );
+    }
+}
+
+#[test]
 fn install_honours_relocated_client_homes_and_an_explicit_directory() {
     let home = Temp::new();
     for (variable, client, expected) in [

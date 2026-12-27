@@ -2,6 +2,10 @@
 #[path = "support/cli.rs"]
 mod cli_support;
 
+use cqlmatic::{
+    app,
+    contracts::{CheckRequest, Context, Outcome},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -317,4 +321,77 @@ fn both_modes_save_field_names_from_checks_as_the_guide_says() {
             "{mode}"
         );
     }
+}
+
+const GUIDE: &str = "docs/QUERY-REFERENCE.md";
+const MISTAKES: &str = "## Common mistakes in first drafts";
+
+/// Full queries for the forms that leave something out or read the result of another step.
+const FRAMES: [(&str, &str); 2] = [
+    (
+        "correlate(a: {...}, b: {... | t := @timestamp | ip <=> a.ip}, within=5m)",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | t := @timestamp | ip <=> a.ip}, within=5m)",
+    ),
+    (
+        "prev.x",
+        "sort(@timestamp, order=asc, limit=max) | neighbor(x, prefix=prev) | test(prev.x != x)",
+    ),
+];
+
+/// The cells of a table row. `\|` is a pipe inside a cell.
+fn cells(row: &str) -> Vec<String> {
+    row.trim_matches('|')
+        .replace("\\|", "\0")
+        .split('|')
+        .map(|cell| cell.trim().replace('\0', "|"))
+        .collect()
+}
+
+#[test]
+fn every_form_that_the_table_of_mistakes_recommends_passes_the_check() {
+    let guide = read(GUIDE);
+    let rows: Vec<_> = section(&guide, MISTAKES)
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(cells)
+        .collect();
+    assert_eq!(rows[0][1], "Write");
+    assert!(rows.len() > 2);
+    let mut framed = vec![];
+    for row in &rows[2..] {
+        assert_eq!(row.len(), 3, "{row:?}");
+        let forms: Vec<_> = row[1].split('`').skip(1).step_by(2).collect();
+        assert!(!forms.is_empty(), "{row:?}");
+        for form in forms {
+            let frame = FRAMES.iter().find(|(framed, _)| *framed == form);
+            framed.extend(frame.map(|(form, _)| *form));
+            let query = frame.map_or(form, |(_, query)| query);
+            assert!(!query.contains("..."), "{form} needs a full query");
+            let result = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: query.into(),
+                    context: Context::default(),
+                },
+                None,
+            );
+            assert!(
+                matches!(result.outcome, Outcome::Ready | Outcome::NeedsContext),
+                "{form}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+    assert_eq!(framed, FRAMES.map(|(form, _)| form));
+}
+
+#[test]
+fn the_skill_and_the_guide_hold_the_same_table_of_mistakes() {
+    let [guide, skill] = [GUIDE, "integrations/agent/SKILL.md"].map(|name| {
+        let text = read(name);
+        let section = section(&text, MISTAKES);
+        section[section.find("\n| ").unwrap()..].trim().to_string()
+    });
+    assert_eq!(guide, skill);
 }
