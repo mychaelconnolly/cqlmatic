@@ -120,7 +120,7 @@ fn text_computations_share_typed_raw_and_nested_contexts() {
                 arg(Some("begin"), field("offset")),
             ],
             "text:substring(user, begin=offset)",
-            "_string",
+            "_substring",
         ),
         (
             "text:positionOf",

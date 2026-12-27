@@ -395,6 +395,16 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | select([user, host]) | host=*",
     ),
     (
+        "CQL_ARRAY_NO_OUTPUT",
+        r#"objectArray:eval("samples[]", asArray="picked[]", var=x, function={x.label=main})"#,
+        r#"objectArray:eval("samples[]", asArray="picked[]", var=x, function={x.label=main | picked:=x.label})"#,
+    ),
+    (
+        "CQL_WHERE_CLAUSE_FIELD",
+        "selfJoinFilter(sensor, where=[{label:=lower(sample)}]) | label=*",
+        "selfJoinFilter(sensor, where=[{label:=lower(sample)}], prefilter=true) | label=*",
+    ),
+    (
         "CQL_TEXT_ARITHMETIC",
         r#"full := user + "@" + domain"#,
         r#"full := format("%s@%s", field=[user, domain])"#,
@@ -457,8 +467,13 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_TIME_BUCKET_SERIES_LIMIT",
-        "kind=conn | timeChart(series=src, span=1h, function=count())",
-        "kind=conn | timeChart(series=src, span=1h, limit=500, function=count())",
+        "kind=conn | timeChart(series=src, span=1h, function=count()) | _count > 4",
+        "kind=conn | timeChart(series=src, span=1h, limit=500, function=count()) | _count > 4",
+    ),
+    (
+        "CQL_TIME_BUCKET_SPAN_CHANGED",
+        "timeChart(span=1m) | count()",
+        "timeChart(span=3m) | count()",
     ),
     (
         "CQL_ALIAS_COLLISION",
@@ -583,6 +598,19 @@ const CASES: &[(&str, &str, &str)] = &[
 ];
 
 fn checked(code: &str, query: &str) -> Analysis {
+    if code == "CQL_TIME_BUCKET_SPAN_CHANGED" {
+        return app::check_guard_with_window(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context::default(),
+            },
+            None,
+            None,
+            Some(("3d", Some("now"))),
+        );
+    }
     let mapped = code.starts_with("CQL_UNMAPPED_").then(pack);
     check_with(query, mapped.as_ref(), false)
 }

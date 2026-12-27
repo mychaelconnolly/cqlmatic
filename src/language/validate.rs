@@ -22,7 +22,7 @@ pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
-    validate_with_evidence(pipeline, query, None, None, &ListedReads::new())
+    validate_with_evidence(pipeline, query, None, None, &ListedReads::new(), None)
 }
 
 /// Whether sampled values of a field have a pattern. The flag asks for the samples of every
@@ -37,6 +37,7 @@ pub(crate) fn validate_with_evidence(
     pattern_samples: PatternSamples<'_>,
     mapped_field: Option<&dyn Fn(&str) -> bool>,
     listed_reads: &ListedReads,
+    window_ms: Option<u128>,
 ) -> Report {
     check(
         pipeline,
@@ -45,12 +46,23 @@ pub(crate) fn validate_with_evidence(
         mapped_field,
         listed_reads,
         true,
+        window_ms,
     )
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
 pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
-    check(pipeline, query, None, None, &ListedReads::new(), false).status == Acceptance::Accepted
+    check(
+        pipeline,
+        query,
+        None,
+        None,
+        &ListedReads::new(),
+        false,
+        None,
+    )
+    .status
+        == Acceptance::Accepted
 }
 
 fn check(
@@ -60,7 +72,15 @@ fn check(
     mapped_field: Option<&dyn Fn(&str) -> bool>,
     listed_reads: &ListedReads,
     advises: bool,
+    window_ms: Option<u128>,
 ) -> Report {
+    let window_ms = match pipeline.steps.first() {
+        Some(Step::Call(call)) if call.name.eq_ignore_ascii_case("setTimeInterval") => {
+            catalog::resolve(call)
+                .and_then(|resolved| fixed_query_window(&resolved.arguments, true))
+        }
+        _ => window_ms,
+    };
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
@@ -101,6 +121,7 @@ fn check(
         synthetic_input: false,
         timestamp_written: false,
         time_interval_seen: false,
+        bucket_window_ms: window_ms,
         in_branch: false,
         pattern_samples,
         mapped_field,
@@ -472,7 +493,7 @@ struct Checker<'a> {
     projected_origin_input: ProjectionOrigin,
     removed_input: BTreeSet<String>,
     nodes: usize,
-    bindings: Vec<(String, bool)>,
+    bindings: Vec<(String, bool, Option<String>)>,
     nesting: usize,
     definitions: usize,
     joins: bool,
@@ -497,6 +518,7 @@ struct Checker<'a> {
     synthetic_input: bool,
     timestamp_written: bool,
     time_interval_seen: bool,
+    bucket_window_ms: Option<u128>,
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
     mapped_field: Option<&'a dyn Fn(&str) -> bool>,
@@ -632,7 +654,7 @@ impl Checker<'_> {
                 .is_some_and(|fields| fields.contains(field))
             || self.mapped_field.is_some_and(|mapped| mapped(field))
     }
-    fn local_binding(&self, field: &str) -> Option<&(String, bool)> {
+    fn local_binding(&self, field: &str) -> Option<&(String, bool, Option<String>)> {
         let contains = |binding: &str, structured: bool, field: &str| {
             field == binding
                 || structured
@@ -643,14 +665,14 @@ impl Checker<'_> {
         self.bindings
             .iter()
             .enumerate()
-            .filter(|(index, (binding, structured))| {
+            .filter(|(index, (binding, structured, _))| {
                 contains(binding, *structured, field)
                     && !self.bindings[index + 1..]
                         .iter()
-                        .any(|(later, structured)| contains(later, *structured, binding))
+                        .any(|(later, structured, _)| contains(later, *structured, binding))
             })
             .map(|(_, binding)| binding)
-            .max_by_key(|(binding, _)| binding.len())
+            .max_by_key(|(binding, _, _)| binding.len())
     }
     fn projected_reads(
         &mut self,
@@ -752,7 +774,9 @@ impl Checker<'_> {
                         "'{field}' is absent from the stored fields selected here. Add '{field}' to the include list of readPersistedAggregation."
                     ),
                     ProjectionOrigin::Projected => format!(
-                        "{shown} is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
+                        "{shown} is not among the known projected/aggregate outputs.{} {}",
+                        available_fields(available),
+                        missing_output(field, available, self.query.contains("percentile("))
                     ),
                 }
             };
@@ -880,6 +904,7 @@ impl Checker<'_> {
         let enclosing_range = self.stage_range;
         let mut lower = None::<(&Call, &str, bool)>;
         let mut regex_typos = Vec::<(String, usize)>::new();
+        let mut seen_case = false;
         for (index, original_step) in p.steps.iter().enumerate() {
             self.stage_range = p
                 .step_ranges
@@ -1219,8 +1244,15 @@ impl Checker<'_> {
                     }
                 }
                 Step::Case(branches) => {
-                    self.check_branch_order(branches.iter().map(retains_every_row));
-                    if !branches.iter().any(retains_every_row) && branches.iter().any(sets_fields) {
+                    let first_case = !std::mem::replace(&mut seen_case, true);
+                    self.check_branch_order(branches.iter().map(retains_every_row), Some(branches));
+                    if !branches.iter().any(retains_every_row)
+                        && branches.iter().any(sets_fields)
+                        && !(self.nesting == 1
+                            && own_stages
+                            && first_case
+                            && branches.iter().all(source_dispatch))
+                    {
                         self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
                     }
                     let merged = self.branches(
@@ -1259,7 +1291,7 @@ impl Checker<'_> {
                     if !p.advisories.iter().any(|(stage, advice)| {
                         *stage == index && advice.code == "CQL_UNREACHABLE_BRANCH"
                     }) {
-                        self.check_branch_order(arms.iter().map(catch_all_arm));
+                        self.check_branch_order(arms.iter().map(catch_all_arm), None);
                     }
                     if !arms.iter().any(catch_all_arm) && arms.iter().any(|(_, p)| sets_fields(p)) {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
@@ -1448,10 +1480,40 @@ impl Checker<'_> {
                     }
                     let args = self.function(c, tables, false, false, preamble);
                     self.strict_default(c, spec.name, &args);
+                    if matches!(spec.name, "bucket" | "timeChart") {
+                        self.chart_advice(
+                            c,
+                            spec.name,
+                            &args,
+                            &p.steps[..index],
+                            self.nesting > 1 || p.steps[index + 1..].iter().any(uses_series_rows),
+                        );
+                    }
                     if spec.name == "sort"
                         && args.get("limit").and_then(|v| v.text()) == Some("max")
                     {
                         self.info("CQL_SORT_LIMIT", "sort(limit=max) keeps at most the target's configured StateRowLimit. Check the result for a row cap.", Some(c));
+                    }
+                    if matches!(spec.name, "selfJoin" | "selfJoinFilter")
+                        && args
+                            .get("prefilter")
+                            .is_some_and(|value| value.boolean() != Some(false))
+                        && !self.clauses.is_empty()
+                    {
+                        self.lookup_input = Some(LookupInput {
+                            projected: projected.clone(),
+                            origin: projected_origin,
+                            removed: removed.clone(),
+                            keys: arg_fields(args.get("field").copied()),
+                        });
+                        for clause in std::mem::take(&mut self.clauses) {
+                            removed.retain(|field| clause.removed.contains(field));
+                            projected =
+                                projected.zip(clause.projected).map(|(mut known, columns)| {
+                                    known.extend(columns);
+                                    known
+                                });
+                        }
                     }
                     self.projected_reads(
                         previous,
@@ -1586,21 +1648,6 @@ impl Checker<'_> {
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
                         }
-                        // The events that match a clause pass with the fields that it set.
-                        "selfjoinfilter"
-                            if args
-                                .get("prefilter")
-                                .is_some_and(|value| value.boolean() != Some(false)) =>
-                        {
-                            for clause in std::mem::take(&mut self.clauses) {
-                                removed.retain(|field| clause.removed.contains(field));
-                                projected =
-                                    projected.zip(clause.projected).map(|(mut known, columns)| {
-                                        known.extend(columns);
-                                        known
-                                    });
-                            }
-                        }
                         "definetable" | "remotetable" | "persistedaggregationtable" => {
                             if let Some(name) = args.get("name") {
                                 if has_parameter(name) {
@@ -1659,6 +1706,22 @@ impl Checker<'_> {
                             }
                         }
                         "asn" | "iplocation" | "ioc:lookup" | "findtimestamp" => {}
+                        "matchasarray" => {
+                            if args.get("asArray").is_some_and(|v| has_parameter(v)) {
+                                projected = None;
+                                removed.clear();
+                            }
+                        }
+                        "objectarray:eval" if object_eval_without_mapping(&args) => {}
+                        "setfield" => {
+                            if let Some(Value::String(target)) = args.get("target") {
+                                timestamp_written |= target == "@timestamp";
+                                record_output(&mut projected, &mut removed, target.clone());
+                            } else {
+                                projected = None;
+                                removed.clear();
+                            }
+                        }
                         "correlate" => {
                             projected = self.correlation_columns.get(&c.start).cloned().flatten();
                             projected_origin = ProjectionOrigin::Correlate;
@@ -1754,8 +1817,6 @@ impl Checker<'_> {
                             }
                         }
                         _ => {
-                            timestamp_written |= spec.name == "setField"
-                                && matches!(args.get("target"), Some(Value::String(field)) if field == "@timestamp");
                             if let Some(output) = spec.default_output(&args).or_else(|| {
                                 args.get("as").and_then(|v| v.text()).map(str::to_string)
                             }) {
@@ -1772,7 +1833,31 @@ impl Checker<'_> {
                         }
                     }
                     if let Some((outputs, members)) = spec.named_outputs(&args) {
-                        if !members.is_empty() {
+                        if spec.name == "matchAsArray" {
+                            for array in members {
+                                let base = array.trim_end_matches("[]");
+                                if let Some(columns) = args
+                                    .get("include")
+                                    .filter(|value| !catalog::all_columns(value))
+                                    .and_then(|value| catalog::static_field_list(value))
+                                {
+                                    for column in columns {
+                                        record_output(
+                                            &mut projected,
+                                            &mut removed,
+                                            format!("{array}.{column}"),
+                                        );
+                                    }
+                                } else {
+                                    record_output(
+                                        &mut projected,
+                                        &mut removed,
+                                        format!("{base}[*].*"),
+                                    );
+                                }
+                                record_output(&mut projected, &mut removed, array);
+                            }
+                        } else if !members.is_empty() {
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
@@ -1790,7 +1875,7 @@ impl Checker<'_> {
                         timestamp_written |= outputs.contains("@timestamp")
                             && match spec.name {
                                 "collect" | "table" | "selectLast" | "selectFromMax"
-                                | "selectFromMin" | "selfJoin" | "series" => false,
+                                | "selectFromMin" | "selfJoin" | "series" | "session" => false,
                                 "groupBy" | "bucket" => {
                                     !arg_fields(args.get("field").copied()).contains("@timestamp")
                                 }
@@ -1979,15 +2064,41 @@ impl Checker<'_> {
             timestamp_written,
         };
     }
-    fn check_branch_order(&mut self, mut catches_all: impl ExactSizeIterator<Item = bool>) {
+    fn check_branch_order(
+        &mut self,
+        mut catches_all: impl ExactSizeIterator<Item = bool>,
+        case_branches: Option<&[Pipeline]>,
+    ) {
         let branches = catches_all.len();
         if let Some(index) = catches_all.position(|all| all)
             && index + 1 < branches
         {
-            self.emit("CQL_UNREACHABLE_BRANCH", format!(
-                "The first branch that keeps every event is branch {}. Later branches never run. Move that branch last.",
+            let mut message = format!(
+                "The first branch that keeps every event is branch {}. Later branches never run.",
                 index + 1
-            ), None, true);
+            );
+            let array = case_branches.and_then(|branches| {
+                branches[index].steps.iter().find_map(|step| {
+                    let Step::Call(call) = step else { return None };
+                    if !call.name.eq_ignore_ascii_case("objectArray:eval") {
+                        return None;
+                    }
+                    catalog::resolve(call)?
+                        .arguments
+                        .get("array")?
+                        .text()?
+                        .strip_suffix("[]")
+                })
+            });
+            if let Some(array) = array {
+                let example = quote(&format!("{array}[0].member"));
+                message.push_str(&format!(
+                    " objectArray:eval() keeps events even when the input array is missing. To route events by array, add an existence filter on an input member before the call, for example {example}=*."
+                ));
+            } else {
+                message.push_str(" Move that branch last.");
+            }
+            self.emit("CQL_UNREACHABLE_BRANCH", message, None, true);
         }
     }
     fn check_inequality_disjunctions(&mut self, f: &Filter) {
@@ -2439,7 +2550,7 @@ impl Checker<'_> {
     fn mutation(&mut self, field: &str, call: Option<&Call>) {
         if self
             .local_binding(field)
-            .is_some_and(|(binding, structured)| *structured && field != binding)
+            .is_some_and(|(binding, structured, _)| *structured && field != binding)
         {
             self.unsupported(
                 "CQL_UNSUPPORTED_PSEUDO_WRITE",
@@ -2451,7 +2562,12 @@ impl Checker<'_> {
     }
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
         self.written.insert(field.into());
-        self.mutation(field, call);
+        if !self
+            .local_binding(field)
+            .is_some_and(|(_, _, output)| output.as_deref() == Some(field))
+        {
+            self.mutation(field, call);
+        }
         if super::plan::checked_text(field).is_err() {
             self.emit(
                 "CQL_OUTPUT_FIELD",
@@ -2601,6 +2717,99 @@ impl Checker<'_> {
             _ => self.value(v, tables),
         }
     }
+    fn chart_advice(
+        &mut self,
+        call: &Call,
+        name: &str,
+        args: &BTreeMap<String, &Value>,
+        before: &[Step],
+        consumed: bool,
+    ) {
+        let parameter = if name == "bucket" { "field" } else { "series" };
+        if !args.contains_key("limit")
+            && let Some(value) = args.get(parameter)
+            && !matches!(value, Value::Array(fields) if fields.is_empty())
+            && !series_fit_default(value, before)
+        {
+            let message = format!(
+                "{name} with {parameter} defaults to limit=10 series (maximum 500; limit=max is not supported). Set an explicit integer limit up to 500 when more series are possible."
+            );
+            if consumed {
+                self.emit(
+                    "CQL_TIME_BUCKET_SERIES_LIMIT",
+                    format!(
+                        "{message} Later steps can give a different answer when series are omitted."
+                    ),
+                    Some(call),
+                    true,
+                );
+            } else {
+                self.info("CQL_TIME_BUCKET_SERIES_LIMIT", message, Some(call));
+            }
+        }
+
+        let fixed_span = args
+            .get("span")
+            .and_then(|value| value.text())
+            .and_then(|text| Some((text, bucket_span_millis(text)?)));
+        let Some((span_text, span)) = fixed_span else {
+            self.info("CQL_TIME_BUCKET_LIMIT", "Bucket boundaries depend on the query window and timezone. Trailing data can add a bucket, and series and memory caps can discard groups.", Some(call));
+            return;
+        };
+        let minimum = args
+            .get("minSpan")
+            .and_then(|value| value.text())
+            .and_then(|text| Some((text, bucket_span_millis(text)?)));
+        let (width_text, width) = minimum
+            .filter(|&(_, minimum)| minimum > span)
+            .unwrap_or((span_text, span));
+        let maximum = width * 1500;
+        let outside_window = self
+            .bucket_window_ms
+            .filter(|window| !(width..=maximum).contains(window));
+        let mut message = if let Some(window) = outside_window {
+            let floor = minimum.map_or(1, |(_, duration)| duration);
+            let preferred = usual_bucket_span(window, floor);
+            let mut note = format!(
+                "For a search window of {}, span={width_text} is outside the fixed-width range. Use span={preferred}",
+                chart_duration(window)
+            );
+            if window < floor {
+                note.push_str(&format!(" and lower minSpan to {preferred}"));
+            }
+            note.push_str(" to keep a fixed width.");
+            if span == 60_000 && window > span * 1500 {
+                note.push_str(r#" For counts per minute, use minute := formatTime("%Y-%m-%d %H:%M", field=@timestamp) | groupBy([minute], limit=max)."#);
+            }
+            note
+        } else if width > span {
+            format!("Use span={width_text} to request that width explicitly.")
+        } else {
+            format!(
+                "span={span_text} holds for a search window from {} to {} (at most 1,500 buckets). Outside that range the span changes without notice. The time zone sets bucket boundaries, and trailing data can add a bucket.",
+                chart_duration(span),
+                chart_duration(maximum)
+            )
+        };
+        if width > span {
+            message =
+                format!("minSpan={width_text} raises span={span_text} to {width_text}. {message}");
+        }
+        if args.contains_key("buckets") {
+            message.push_str(" buckets has no effect when span sets a fixed width.");
+        }
+        if outside_window.is_some() || width > span {
+            let code = if consumed {
+                "CQL_TIME_BUCKET_SPAN_CHANGED"
+            } else {
+                "CQL_TIME_BUCKET_LIMIT"
+            };
+            self.emit(code, message, Some(call), true);
+        } else {
+            self.info("CQL_TIME_BUCKET_LIMIT", message, Some(call));
+        }
+    }
+
     fn function<'a>(
         &mut self,
         c: &'a Call,
@@ -3093,12 +3302,10 @@ impl Checker<'_> {
                 true,
             );
         }
-        if spec.name == "setField" && !args.get("target").is_some_and(|v| has_parameter(v)) {
-            match args.get("target") {
-                Some(Value::String(field)) => self.output_field(field, Some(c)),
-                Some(_) => self.unsupported("CQL_UNSUPPORTED_DYNAMIC_OUTPUT", "A computed output name is unknown until execution. Use a literal field target.", Some(c), false),
-                None => {}
-            }
+        if spec.name == "setField"
+            && let Some(Value::String(field)) = args.get("target")
+        {
+            self.output_field(field, Some(c));
         }
         if spec.name == "format"
             && let Some(Value::Word(format)) = known_args.get("format")
@@ -3477,27 +3684,6 @@ impl Checker<'_> {
                     );
                 }
             }
-            let series_param = if spec.name == "bucket" {
-                "field"
-            } else {
-                "series"
-            };
-            if args
-                .get(series_param)
-                .is_some_and(|v| !matches!(v, Value::Array(xs) if xs.is_empty()))
-                && !args.contains_key("limit")
-            {
-                self.emit(
-                    "CQL_TIME_BUCKET_SERIES_LIMIT",
-                    format!(
-                        "{} with {series_param} defaults to limit=10 series (maximum 500; limit=max is not supported) and can drop groups before later filters or counts. Set an explicit integer limit up to 500, or use groupBy(..., limit=max) when more series are possible.",
-                        spec.name
-                    ),
-                    Some(c),
-                    true,
-                );
-            }
-            self.info("CQL_TIME_BUCKET_LIMIT", "Bucket boundaries depend on the query window and timezone; trailing data can add a bucket. Series and memory caps can discard groups. Inspect complete execution results.", Some(c));
         }
         if spec.name == "findTimestamp" {
             self.emit("CQL_TIMESTAMP_DETECTION", "Timestamp detection is bounded and nullable; missing date/year can use the current date/year and timezone/DST can change interpretation. Use fully dated fixtures and verify the resulting epoch value.", Some(c), true);
@@ -3931,7 +4117,7 @@ impl Checker<'_> {
                     .then(|| args.get("var").and_then(|v| v.text()))
                     .flatten();
                 if let Some(binding) = binding {
-                    self.bindings.push((binding.into(), false));
+                    self.bindings.push((binding.into(), false, None));
                 }
                 self.aggregate_parents.push(spec.name);
                 self.aggregates(value, c, tables);
@@ -3948,8 +4134,19 @@ impl Checker<'_> {
                     .and_then(|v| v.text())
                     .map(|s| s.trim_end_matches("[]").to_string());
                 if let Some(binding) = &binding {
-                    self.bindings
-                        .push((binding.clone(), spec.name.starts_with("objectArray:")));
+                    let output = (spec.name == "objectArray:eval")
+                        .then(|| {
+                            args.get("asArray")
+                                .and_then(|v| v.text())
+                                .and_then(|s| s.strip_suffix("[]"))
+                        })
+                        .flatten()
+                        .map(str::to_owned);
+                    self.bindings.push((
+                        binding.clone(),
+                        spec.name.starts_with("objectArray:"),
+                        output,
+                    ));
                 }
                 self.inline(value, tables);
                 if binding.is_some() {
@@ -3979,6 +4176,10 @@ impl Checker<'_> {
                 let opaque_reads = self.opaque_reads;
                 let enclosed = std::mem::take(&mut self.enclosed_queries);
                 let parents = std::mem::take(&mut self.aggregate_parents);
+                let outer_window = self.bucket_window_ms;
+                if args.contains_key("start") || args.contains_key("end") {
+                    self.bucket_window_ms = fixed_query_window(&args, false);
+                }
                 if let Value::Query { pipeline, .. } = value {
                     let mut state = PipelineState::default();
                     self.pipeline_state(
@@ -3998,6 +4199,7 @@ impl Checker<'_> {
                 self.opaque_reads = opaque_reads;
                 self.enclosed_queries = enclosed;
                 self.aggregate_parents = parents;
+                self.bucket_window_ms = outer_window;
             } else {
                 self.value(value, tables);
             }
@@ -4025,17 +4227,14 @@ impl Checker<'_> {
             spec.name,
             "array:eval" | "array:filter" | "objectArray:eval" | "objectArray:exists"
         ) {
-            if spec.name != "objectArray:exists" {
-                if !args.contains_key("asArray")
-                    && let Some(output) = args
-                        .get("asArray")
-                        .or_else(|| args.get("array"))
-                        .and_then(|v| v.text())
-                        .and_then(|s| s.strip_suffix("[]"))
-                {
-                    self.output_field(output, Some(c));
-                }
-                self.emit("CQL_ARRAY_OUTPUT_REUSE", "Use a fresh output-array namespace or verify explicit cleanup. Old indexed fields beyond a gap can survive reuse; no cleanup is inserted.", Some(c), true);
+            if spec.name != "objectArray:exists"
+                && !args.contains_key("asArray")
+                && let Some(output) = args
+                    .get("array")
+                    .and_then(|v| v.text())
+                    .and_then(|s| s.strip_suffix("[]"))
+            {
+                self.output_field(output, Some(c));
             }
             // An empty name binds nothing, for a function that does not read the element.
             if let Some(binding) = known_args.get("var").and_then(|v| v.text())
@@ -4074,7 +4273,11 @@ impl Checker<'_> {
                 )
                 && !inline_writes(function, output, false)
             {
-                self.unsupported("CQL_UNSUPPORTED_INLINE_OUTPUT", format!("The inline function must explicitly write '{output}' on every surviving branch in this profile."),Some(c),false);
+                match (spec.name == "objectArray:eval").then(|| inline_filter_writes(function, output)).flatten() {
+                    Some(false) => self.emit("CQL_ARRAY_NO_OUTPUT", format!("This objectArray:eval() callback only filters or captures fields and writes no new array elements. Assign the result to {} inside the callback to populate the output array.", field(output)), Some(c), true),
+                    Some(true) => {}
+                    None => self.unsupported("CQL_UNSUPPORTED_INLINE_OUTPUT", format!("The inline function must explicitly write '{output}' on every surviving branch in this profile."), Some(c), false),
+                }
             }
         }
         for key in ["limit", "max", "maxPerRoot"] {
@@ -5176,7 +5379,12 @@ impl Checker<'_> {
             Value::Call(f)
                 if catalog::function(&f.name).is_some_and(|s| s.effect == Effect::Aggregate) =>
             {
-                self.function(f, tables, false, false, false);
+                let args = self.function(f, tables, false, false, false);
+                if let Some(spec) = catalog::function(&f.name)
+                    && matches!(spec.name, "bucket" | "timeChart")
+                {
+                    self.chart_advice(f, spec.name, &args, &[], true);
+                }
             }
             Value::Call(f) if catalog::function(&f.name).is_none() => {
                 self.function(f, tables, false, false, false);
@@ -5506,17 +5714,59 @@ fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>
         _ if read.field == "@timestamp" => "Name the timestamp field.",
         _ => "Name the input field.",
     };
-    let mut message = format!("{reason}, which is not available here. {remedy}");
-    if let Some(fields) = available.filter(|fields| {
-        (1..=4).contains(&fields.len())
+    format!(
+        "{reason}, which is not available here. {remedy}{}",
+        available_fields(available)
+    )
+}
+
+fn available_fields(available: Option<&BTreeSet<String>>) -> String {
+    let Some(fields) = available.filter(|fields| {
+        (1..=8).contains(&fields.len())
             && fields
                 .iter()
                 .all(|f| !f.contains(['*', '?']) && f.len() <= 64)
-    }) {
-        let names: Vec<_> = fields.iter().map(|name| super::ast::field(name)).collect();
-        message.push_str(&format!(" Available fields are {}.", names.join(", ")));
+    }) else {
+        return String::new();
+    };
+    let names: Vec<_> = fields.iter().map(|name| super::ast::field(name)).collect();
+    format!(" Available fields are {}.", names.join(", "))
+}
+
+/// The output that a wrong name stands for, or how to keep a field through the earlier step.
+fn missing_output(
+    missing: &str,
+    available: Option<&BTreeSet<String>>,
+    percentiles: bool,
+) -> String {
+    let plain = missing.trim_start_matches('_').to_ascii_lowercase();
+    let digits = plain.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let percentile = match plain[..plain.len() - digits.len()].trim_end_matches('_') {
+        "p" | "pct" | "perc" | "percentile" if !digits.is_empty() => Some(digits),
+        _ => None,
+    };
+    let mut meant = available.into_iter().flatten().filter(|output| {
+        output.trim_start_matches('_').eq_ignore_ascii_case(&plain)
+            || missing == "@timestamp" && *output == "_bucket"
+            || percentiles
+                && output.rsplit_once('_').is_some_and(|(name, number)| {
+                    number.parse::<u8>().is_ok() && (name == missing || percentile == Some(number))
+                })
+    });
+    if let (Some(output), None) = (meant.next(), meant.next()) {
+        return format!("Write {}.", super::ast::field(output));
     }
-    message
+    if catalog::function(&plain).is_some_and(|spec| spec.effect == Effect::Aggregate) {
+        return "An aggregate with as= writes its result to that name only.".into();
+    }
+    let kept = if missing == "@timestamp" {
+        "max(@timestamp, as=last_time)".into()
+    } else {
+        format!("collect({})", super::ast::field(missing))
+    };
+    format!(
+        "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} to the functions of groupBy() or bucket(). A further key changes the groups."
+    )
 }
 
 fn projection_has(fields: &BTreeSet<String>, field: &str) -> bool {
@@ -5676,6 +5926,71 @@ fn inline_writes(value: &Value, output: &str, initial: bool) -> bool {
         _ => false,
     }
 }
+fn inline_filter_writes(value: &Value, output: &str) -> Option<bool> {
+    fn call_writes(call: &Call, output: &str) -> Option<bool> {
+        let resolved = catalog::resolve(call)?;
+        if resolved.function.name == "regex" {
+            return Some(catalog::output_writes(call)?.fields.contains(output));
+        }
+        (resolved.function.resolved_effect(&resolved.arguments) == Effect::Filter
+            && !call_sets_fields(call))
+        .then_some(false)
+    }
+    fn filter_writes(filter: &Filter, output: &str) -> Option<bool> {
+        match filter {
+            Filter::Call(call) => call_writes(call, output),
+            Filter::And(filters) | Filter::Or(filters) => {
+                filters.iter().try_fold(false, |writes, filter| {
+                    Some(writes | filter_writes(filter, output)?)
+                })
+            }
+            Filter::Not(filter) => filter_writes(filter, output).map(|_| false),
+            _ => Some(
+                positive_regexes(filter)
+                    .iter()
+                    .any(|pattern| regex_captures(pattern).iter().any(|name| name == output)),
+            ),
+        }
+    }
+    fn pipeline_writes(pipeline: &Pipeline, output: &str) -> Option<bool> {
+        pipeline.steps.iter().try_fold(false, |writes, step| {
+            let next = match step {
+                Step::Filter(filter) => filter_writes(filter, output)?,
+                Step::Call(call) => call_writes(call, output)?,
+                Step::Case(branches) => branches.iter().try_fold(false, |writes, branch| {
+                    Some(writes | pipeline_writes(branch, output)?)
+                })?,
+                Step::Match { arms, .. } => {
+                    arms.iter().try_fold(false, |writes, (pattern, branch)| {
+                        let pattern_writes = match pattern {
+                            Pattern::Predicate { call, negated } => {
+                                call_writes(call, output)? && !negated
+                            }
+                            _ => false,
+                        };
+                        Some(writes | pattern_writes | pipeline_writes(branch, output)?)
+                    })?
+                }
+                _ => return None,
+            };
+            Some(writes | next)
+        })
+    }
+    match value {
+        Value::Query { pipeline, .. } => pipeline_writes(pipeline, output),
+        Value::Call(call) => call_writes(call, output),
+        _ => None,
+    }
+}
+
+pub(crate) fn object_eval_without_mapping(args: &BTreeMap<String, &Value>) -> bool {
+    args.get("asArray")
+        .and_then(|v| v.text())
+        .and_then(|s| s.strip_suffix("[]"))
+        .zip(args.get("function"))
+        .is_some_and(|(output, function)| inline_filter_writes(function, output) == Some(false))
+}
+
 fn pipeline_writes(pipeline: &Pipeline, output: &str, mut written: bool) -> bool {
     for original_step in &pipeline.steps {
         let semantic_step = original_step.semantic();
@@ -6649,8 +6964,14 @@ fn display_only(step: &Step) -> bool {
         Step::Call(call) if is_call(step, &["sort", "table"]) => {
             row_cap(call, Some(DEFAULT_ROW_LIMIT)).is_some_and(|rows| rows <= DEFAULT_ROW_LIMIT)
         }
-        Step::Assign { value, .. } => catalog::assigned_aggregate(value).is_none(),
-        _ => is_call(step, &["select", "drop", "rename", "format", "eval"]),
+        Step::Call(call) => row_preserving_transform(call),
+        Step::Assign { field, value } => {
+            catalog::assigned_aggregate(value).is_none()
+                && catalog::aliased_call(field, value)
+                    .is_none_or(|call| row_preserving_transform(&call))
+        }
+        Step::Link { .. } => true,
+        _ => false,
     }
 }
 
@@ -7259,6 +7580,41 @@ fn interval_value(value: &Value) -> Option<IntervalValue> {
     }
 }
 
+fn fixed_query_window(args: &BTreeMap<String, &Value>, default_to_now: bool) -> Option<u128> {
+    let start = interval_value(args.get("start")?)?;
+    let end = match args.get("end") {
+        Some(value) => interval_value(value)?,
+        None if default_to_now => IntervalValue::Relative(0),
+        None => return None,
+    };
+    interval_width_ms(start, end)
+}
+
+fn interval_width_ms(start: IntervalValue, end: IntervalValue) -> Option<u128> {
+    match (start, end) {
+        (IntervalValue::Relative(start), IntervalValue::Relative(end))
+        | (IntervalValue::Absolute(start), IntervalValue::Absolute(end))
+            if end > start =>
+        {
+            let millis = (end - start) as u128 / 1_000_000;
+            (millis > 0).then_some(millis)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn search_window_ms(start: &str, end: Option<&str>) -> Option<u128> {
+    fn bound(text: &str) -> Option<IntervalValue> {
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(|value| value.unix_timestamp_nanos())
+            .filter(|nanos| nanos % 1_000_000 == 0)
+            .map(IntervalValue::Absolute)
+            .or_else(|| interval_value(&Value::String(text.into())))
+    }
+    interval_width_ms(bound(start)?, bound(end.unwrap_or("now"))?)
+}
+
 fn finite_number_literals(value: &Value) -> bool {
     match value {
         Value::Number(_) => numeric_literal(value).is_some(),
@@ -7302,25 +7658,42 @@ fn first_aggregate(name: &str, effect: Effect) -> bool {
 }
 
 fn row_preserving_transform(call: &Call) -> bool {
-    catalog::resolve(call).is_some_and(|r| {
-        let removes_invalid = r.function.name == "parseXml"
-            && r.arguments.get("strict").and_then(|v| v.boolean()) == Some(true);
-        r.function.resolved_effect(&r.arguments) == Effect::Transform
-            && r.function.name != "split"
-            && !removes_invalid
-    })
+    let Some(resolved) = catalog::resolve(call) else {
+        return false;
+    };
+    let args = &resolved.arguments;
+    if resolved.function.resolved_effect(args) != Effect::Transform {
+        return false;
+    }
+    match resolved.function.name {
+        "split" | "join" | "beta:repeating" | "array:eval" | "array:filter" => false,
+        "objectArray:eval" => args.get("function").is_some_and(|value| match value {
+            Value::Query { pipeline, .. } => retains_every_row(pipeline),
+            Value::Call(call) => row_preserving_transform(call),
+            _ => false,
+        }),
+        "parseXml" | "json:prettyPrint" | "xml:prettyPrint" => args
+            .get("strict")
+            .is_none_or(|v| v.boolean() == Some(false)),
+        "match" => args
+            .get("nrows")
+            .is_none_or(|v| v.unsigned_integer() == Some(1)),
+        "regex" => !regex_may_repeat(args),
+        _ => true,
+    }
 }
 
 pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
-    p.steps.iter().all(|step| match step {
+    p.steps.iter().all(|step| match step.semantic().as_ref() {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
-        Step::Call(call)
-        | Step::Assign {
-            value: Value::Call(call),
-            ..
-        } => row_preserving_transform(call),
-        Step::Assign { .. } | Step::Link { .. } => true,
+        Step::Call(call) => row_preserving_transform(call),
+        Step::Assign { field, value } => {
+            catalog::assigned_aggregate(value).is_none()
+                && catalog::aliased_call(field, value)
+                    .is_none_or(|call| row_preserving_transform(&call))
+        }
+        Step::Link { .. } => true,
         Step::Case(branches) => branches.iter().any(retains_every_row),
         Step::Match { arms, .. } => arms.iter().any(catch_all_arm),
     })
@@ -7328,6 +7701,103 @@ pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
 
 pub(super) fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
     matches!(pattern, Pattern::Any) && retains_every_row(p)
+}
+
+fn source_dispatch(pipeline: &Pipeline) -> bool {
+    fn source_call(call: &Call) -> bool {
+        catalog::resolve(call).is_some_and(|resolved| {
+            let args = &resolved.arguments;
+            matches!(resolved.function.name, "in" | "wildcard" | "regex")
+                && keeps_fields(call)
+                && !regex_may_repeat(args)
+                && args
+                    .get("field")
+                    .and_then(|value| value.text())
+                    .is_some_and(|field| field.starts_with('#'))
+        })
+    }
+    fn source_tags(filter: &Filter) -> bool {
+        match filter {
+            Filter::Compare { field, value, .. } => {
+                field.starts_with('#')
+                    && !matches!(value, Pattern::Regex { pattern, flags } if flags.contains('g') || !regex_captures(pattern).is_empty())
+            }
+            Filter::And(filters) | Filter::Or(filters) => filters.iter().all(source_tags),
+            Filter::Not(filter) => source_tags(filter),
+            Filter::Call(call) => source_call(call),
+            _ => false,
+        }
+    }
+    let source_filter = |step: &Step| match step {
+        Step::Filter(filter) => source_tags(filter),
+        Step::Call(call) => source_call(call),
+        _ => false,
+    };
+    pipeline.steps.iter().any(source_filter)
+        && pipeline.steps.iter().all(|step| {
+            source_filter(step) || matches!(step, Step::Assign { .. }) && display_only(step)
+        })
+}
+
+fn uses_series_rows(step: &Step) -> bool {
+    match step.semantic().as_ref() {
+        Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => false,
+        Step::Call(call) if is_call(step, &["sort", "table"]) => {
+            catalog::resolve(call).is_some_and(|resolved| resolved.arguments.contains_key("limit"))
+        }
+        Step::Call(call) => !row_preserving_transform(call),
+        Step::Assign { .. } | Step::Link { .. } => !display_only(step),
+        Step::Case(branches) => branches
+            .iter()
+            .any(|branch| branch.steps.iter().any(uses_series_rows)),
+        Step::Filter(_) | Step::Match { .. } => true,
+    }
+}
+
+fn series_fit_default(value: &Value, before: &[Step]) -> bool {
+    const DEFAULT_SERIES_LIMIT: usize = 10;
+    catalog::static_field_list(value).is_some_and(|fields| {
+        fields
+            .into_iter()
+            .try_fold(1usize, |bound, field| {
+                let count = literal_text_outputs(before, field)?.len();
+                let combinations = bound.checked_mul(count)?;
+                (combinations <= DEFAULT_SERIES_LIMIT).then_some(combinations)
+            })
+            .is_some()
+    })
+}
+
+fn literal_text_outputs<'a>(steps: &'a [Step], field: &str) -> Option<BTreeSet<&'a str>> {
+    for step in steps.iter().rev() {
+        match step {
+            Step::Assign {
+                field: output,
+                value,
+            } if output == field => {
+                let Value::String(text) = value else {
+                    return None;
+                };
+                return Some(BTreeSet::from([text.as_str()]));
+            }
+            Step::Assign { value, .. }
+                if !matches!(value, Value::Call(_))
+                    && catalog::expression_lookup_outputs(step)
+                        .is_some_and(|outputs| !outputs.contains(field)) => {}
+            Step::Filter(filter)
+                if filter.negated_transform().is_none() && !filter_sets_fields(filter) => {}
+            Step::Call(_) if is_call(step, &["sort", "head", "tail"]) => {}
+            Step::Case(branches) => {
+                let mut values = BTreeSet::new();
+                for branch in branches {
+                    values.extend(literal_text_outputs(&branch.steps, field)?);
+                }
+                return Some(values);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn sets_fields(p: &Pipeline) -> bool {
@@ -8006,29 +8476,57 @@ fn bare_format_field_count(mut format: &str) -> Option<usize> {
 }
 
 fn fixed_time_span(value: &str) -> bool {
-    if super::plan::duration(value) {
-        return true;
+    bucket_span_millis(value).is_some()
+}
+
+fn bucket_span_millis(value: &str) -> Option<u128> {
+    if let Some(millis) = super::plan::duration_millis(value).filter(|millis| *millis > 0) {
+        return Some(u128::from(millis));
     }
     let value = value.trim();
-    let Some(offset) = value.find(|c: char| !c.is_ascii_digit()) else {
-        return false;
-    };
-    matches!(
-        value[offset..].trim_start(),
-        "mon"
-            | "month"
-            | "months"
-            | "q"
-            | "qtr"
-            | "quarter"
-            | "quarters"
-            | "y"
-            | "yr"
-            | "year"
-            | "years"
-    ) && value[..offset]
+    let offset = value.find(|c: char| !c.is_ascii_digit())?;
+    let number = value[..offset]
         .parse::<u64>()
-        .is_ok_and(|number| number > 0)
+        .ok()
+        .filter(|number| *number > 0)?;
+    let days = match value[offset..].trim_start() {
+        "mon" | "month" | "months" => 30,
+        "q" | "qtr" | "quarter" | "quarters" => 90,
+        "y" | "yr" | "year" | "years" => 365,
+        _ => return None,
+    };
+    Some(u128::from(number) * days * 86_400_000)
+}
+
+fn chart_duration(millis: u128) -> String {
+    for (unit, divisor) in [
+        ("week", 604_800_000),
+        ("day", 86_400_000),
+        ("hour", 3_600_000),
+        ("minute", 60_000),
+        ("second", 1_000),
+        ("millisecond", 1),
+    ] {
+        if millis.is_multiple_of(divisor) {
+            let n = millis / divisor;
+            return format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+        }
+    }
+    unreachable!("milliseconds are always a whole number")
+}
+
+fn usual_bucket_span(window: u128, floor: u128) -> String {
+    let minimum = window
+        .div_ceil(1500)
+        .max(if floor <= window { floor } else { 1 });
+    [
+        "1ms", "5ms", "10ms", "20ms", "50ms", "100ms", "200ms", "500ms", "1s", "2s", "3s", "5s",
+        "10s", "15s", "20s", "30s", "1m", "2m", "3m", "5m", "10m", "15m", "30m", "1h", "2h", "3h",
+        "6h", "12h", "1d", "2d", "1w",
+    ]
+    .into_iter()
+    .find(|span| bucket_span_millis(span).is_some_and(|ms| (minimum..=window).contains(&ms)))
+    .map_or_else(|| format!("{minimum}ms"), str::to_owned)
 }
 
 /// Exact decimal comparison, without floating point, of `[0-9]+(\.[0-9]+)?` and an optional
@@ -8160,10 +8658,21 @@ fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> boo
             _ => BTreeSet::new(),
         }
     }
-    let last =
-        pipeline.steps.iter().rev().find(
-            |step| !matches!(step, Step::Call(call) if call.name.eq_ignore_ascii_case("select")),
-        );
+    let last = pipeline
+        .steps
+        .iter()
+        .rev()
+        .find(|step| match step.semantic().as_ref() {
+            Step::Filter(filter) => repeating_regex_filter(filter) || filter_sets_fields(filter),
+            Step::Call(call) => {
+                !is_call(step, &["select", "head", "tail", "sort", "table"])
+                    && (!keeps_fields(call)
+                        || call.name.eq_ignore_ascii_case("regex")
+                            && catalog::resolve(call)
+                                .is_some_and(|r| regex_may_repeat(&r.arguments)))
+            }
+            _ => true,
+        });
     bounded_single(pipeline, false)
         || matches!(last, Some(Step::Call(call)) if catalog::resolve(call).is_some_and(|resolved| {
             let groups = resolved.arguments.get("field").map(|f| catalog::fields(f));

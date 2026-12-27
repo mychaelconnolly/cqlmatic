@@ -665,16 +665,9 @@ fn source_filters_ignore_query_written_selector_names() {
 }
 
 #[test]
-fn computed_set_field_target_explains_the_output_is_unknown() {
+fn computed_set_field_target_accepts_field_name_expressions() {
     let result = check(r#"setField(target=format("%s", field=a), value=1)"#);
-    assert_eq!(result.outcome, Outcome::Unsupported);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_UNSUPPORTED_DYNAMIC_OUTPUT"
-                && d.message.contains("unknown until execution"))
-    );
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
 }
 
 #[test]

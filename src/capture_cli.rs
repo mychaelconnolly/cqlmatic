@@ -287,14 +287,17 @@ fn guards(client: Client) -> bool {
 /// configured map that cannot load still runs static checks while noting lost map coverage.
 fn guard(args: &CaptureArgs, state: Option<&Path>, hook: &Value) -> Option<String> {
     let state = state.filter(|path| path.file_name().is_some() && !path.is_dir());
-    guard_with(args, hook, |_, query, repository| {
-        crate::guard_check(query, state, repository)
+    guard_with(args, hook, |_, query, repository, arguments| {
+        let window = arguments["start"]
+            .as_str()
+            .map(|start| (start, arguments["end"].as_str()));
+        crate::guard_check(query, state, repository, window)
     })
 }
 
 fn guard_with<F>(args: &CaptureArgs, hook: &Value, check: F) -> Option<String>
 where
-    F: FnOnce(&CaptureArgs, String, &str) -> (Analysis, Option<InventoryState>, bool),
+    F: FnOnce(&CaptureArgs, String, &str, &Value) -> (Analysis, Option<InventoryState>, bool),
 {
     let call = call(hook, None, &args.server, args.client)?;
     let arguments = search_arguments(&call)?;
@@ -319,9 +322,9 @@ fn evaluate_guard<F>(
     check: F,
 ) -> Option<String>
 where
-    F: FnOnce(&CaptureArgs, String, &str) -> (Analysis, Option<InventoryState>, bool),
+    F: FnOnce(&CaptureArgs, String, &str, &Value) -> (Analysis, Option<InventoryState>, bool),
 {
-    let (analysis, saved, map_unavailable) = check(args, query, repository);
+    let (analysis, saved, map_unavailable) = check(args, query, repository, arguments);
     if analysis.outcome == Outcome::Error {
         return Some(guard_failure_answer());
     }
@@ -601,7 +604,7 @@ mod guard_tests {
             for gateway in [false, true] {
                 let args = test_args(client, "my-server");
                 let hook = pre_search_hook(client, "my-server", gateway, "secret_query_text");
-                let reply = guard_with(&args, &hook, |_, _, _| {
+                let reply = guard_with(&args, &hook, |_, _, _, _| {
                     (
                         Analysis::failed(
                             None,
@@ -624,7 +627,7 @@ mod guard_tests {
             let reply = guard_with(
                 &args,
                 &hook,
-                |_, _, _| -> (Analysis, Option<InventoryState>, bool) {
+                |_, _, _, _| -> (Analysis, Option<InventoryState>, bool) {
                     panic!("injected guard unwind with secret /private/state.json");
                 },
             );
@@ -689,7 +692,7 @@ mod guard_tests {
             let reply = guard_with(
                 &args,
                 hook,
-                |_, _, _| -> (Analysis, Option<InventoryState>, bool) {
+                |_, _, _, _| -> (Analysis, Option<InventoryState>, bool) {
                     panic!("checker must not run on unrecognized calls");
                 },
             );

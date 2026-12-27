@@ -1509,6 +1509,7 @@ pub(crate) fn guard_check(
     query: String,
     state: Option<&Path>,
     repository: &str,
+    window: Option<(&str, Option<&str>)>,
 ) -> (Analysis, Option<InventoryState>, bool) {
     let mut request = CheckRequest {
         schema_version: 1,
@@ -1525,7 +1526,7 @@ pub(crate) fn guard_check(
         .as_ref()
         .map(|quick| check_evidence(&quick.state, None, None, &now));
     let primary = quick.as_ref().and_then(|quick| quick.pack.as_ref());
-    let analysis = app::check_with_prevalidated_evidence(request, primary, evidence);
+    let analysis = app::check_guard_with_window(request, primary, evidence, window);
     let saved_state = quick.map(|quick| quick.state).or(fallback_state);
     (analysis, saved_state, map_unavailable)
 }

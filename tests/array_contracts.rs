@@ -271,7 +271,16 @@ fn checked_self_join_accepts_single_or_multiple_unlabeled_clauses() {
 fn a_later_read_of_a_field_that_only_a_self_join_clause_sets_warns() {
     let warned = |q: &str| {
         let r = check(q);
-        assert_eq!(r.outcome, Outcome::Ready, "{q}: {:?}", r.diagnostics);
+        let expected = if r
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_WHERE_CLAUSE_FIELD")
+        {
+            Outcome::NeedsFix
+        } else {
+            Outcome::Ready
+        };
+        assert_eq!(r.outcome, expected, "{q}: {:?}", r.diagnostics);
         r.diagnostics
             .into_iter()
             .filter(|d| d.code == "CQL_WHERE_CLAUSE_FIELD")
@@ -352,8 +361,7 @@ fn a_later_read_of_a_field_that_only_a_self_join_clause_sets_warns() {
         "selfJoinFilter(user, where=[{b := 1}]) | transpose() | select([b, c]) | b=1",
         // An earlier lookup with unknown columns may have added it.
         r#"match(file="map.csv", field=a) | selfJoinFilter(user, where=[{b := 1}]) | b=1"#,
-        // The note is about selfJoinFilter() alone.
-        "selfJoin(user, where=[{b := 1}, {c=1}], collect=[b]) | b=1",
+        "selfJoin(user, where=[{b := 1}, {c=1}], collect=[b], prefilter=true) | b=1",
         "series(collect=[b], startmatch={b := 1}, endmatch={c=1}) | b=1",
     ] {
         assert_eq!(warned(q), Vec::<String>::new(), "{q}");
