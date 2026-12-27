@@ -81,7 +81,7 @@ If the count is zero, the result remains inconclusive. Otherwise, check the orig
 
 Report the requested window and the range you observed. For example, “No matches in visible data. We searched June 1 through 7 UTC. The control returned events only from June 5 through 7. Coverage before June 5 is unknown.”
 
-When splitting a search with inclusive endpoints, end one window one millisecond before the next starts. Otherwise both counts include any event at the shared instant. If you have all the events, count distinct `@id` values across both windows instead of adding the counts.
+Both endpoints of a Falcon event search are inclusive. End one window one millisecond before the next starts. Otherwise both counts include any event at the shared instant. If you have all the events, count distinct `@id` values across both windows instead of adding the counts.
 
 ## Checks and their limits
 
