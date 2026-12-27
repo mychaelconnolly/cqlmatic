@@ -37,7 +37,7 @@ Generation and checking reuse matching active inventory in Full or Quick mode; `
 
 ## CQL is not SQL or SPL
 
-First drafts fail most often on these points. Copy the form on the right.
+Some habits from other query languages fail in CQL, or answer another question. Write the form in the middle column.
 
 | Does not work, or answers something else | Write | Why |
 | --- | --- | --- |
@@ -63,13 +63,13 @@ First drafts fail most often on these points. Copy the form on the right.
 | `event.module=zeek`, `groupBy(event.module)`, for the tag | `#event.module=zeek`, `groupBy(#event.module)` | A tag keeps its `#` everywhere. The name without it is another field. |
 | `path="C:\temp\new.exe"`, `/C:\temp/` | `path="C:\\temp\\new.exe"`, `/C:\\temp/` | `\t` is a tab and `\n` a line break. Write a backslash twice. |
 | `correlate(a: {...}, b: {...}, field=ip)`, `b: {... \| ip <=> a.ip \| t := @timestamp}` | `correlate(a: {...}, b: {... \| t := @timestamp \| ip <=> a.ip}, within=5m)` | Links between the parts use `<=>` and stand last in their part. `globalConstraints=[ip]` links all parts by one field. |
-| `correlate(a: {...}, b: {...}, within=5m) \| table([a.user, b.cmd])` | `correlate(a: {...} include: [user], b: {...} include: [cmd], within=5m) \| table([a.user, b.cmd], limit=max)` | From each part come only `@timestamp`, `@id` and the linked fields. List the others in `include:` behind the part. |
+| `correlate(a: {...}, b: {...}, within=5m) \| table([a.user, b.cmd])` | `correlate(a: {...} include: [user], b: {...} include: [cmd], within=5m) \| table([a.user, b.cmd], limit=max)` | From each part come only its times, its `@id` and the linked fields. List the others in `include:` behind the part. |
 | `neighbor(field=x, as=prev, direction=previous)` | `sort(@timestamp, order=asc, limit=max) \| neighbor(x, prefix=prev)`, then read `prev.x` | It needs an order first and names results by a prefix. |
 | `bucket(span=10m, function=count(), limit=1000)`, to get every time step | `bucket(span=10m, function=count())` | `limit` counts the series of `field=`, 1 to 500. Steps without events come back as 0, unless nothing matched at all. |
 | `array:length(parts)` | `array:length("parts[]")` | It takes the quoted name with `[]`. |
 | `x=1 split(y)`, `x=1 \| reverseDns(ip)` | `x=1 \| split(y)`, `x=1 \| groupBy(ip) \| reverseDns(ip)` | One pipe between a filter and a function. `reverseDns()` needs an aggregate before it. |
 
-`match()` and `join()` drop events without a partner (`strict=false`, `mode=left` keep them) and take one partner per key. Name results with `as=`; without it they are called `_count`, `_sum` and so on. In `test()` and `if()` a comparison with a missing field is never true, not even behind `!`, but the filter `a!="x"` keeps events without `a`.
+`match()` and `join()` drop events without a partner (`strict=false`, `mode=left` keep them) and take one partner per key unless `nrows=` or `max=` allows more. Name results with `as=`; without it they are called `_count`, `_sum` and so on. In `test()` and `if()` a comparison with a missing field is never true, not even behind `!`, but the filter `a!="x"` keeps events without `a`.
 
 ## Queries for rules, schedules and workflows
 
