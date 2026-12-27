@@ -2326,7 +2326,7 @@ mod tests {
         let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
             429,
             reset.unix_timestamp().to_string(),
-            "",
+            String::new(),
         )]);
         let mut client =
             FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
@@ -2357,7 +2357,7 @@ mod tests {
     fn rate_limited_poll_waits_for_the_provider_reset() {
         let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 2;
         let (base, requests, server) = run_loopback_mock(vec![
-            MockReply::Retry(429, reset.to_string(), ""),
+            MockReply::Retry(429, reset.to_string(), String::new()),
             MockReply::Json(200, json!({"done":true})),
         ]);
         let mut client =
@@ -2383,13 +2383,13 @@ mod tests {
     fn rate_limit_reset_is_a_fallback_for_429_only() {
         let future = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
         let (base, requests, server) = run_loopback_mock(vec![
-            MockReply::Retry(429, future.clone(), "Retry-After: 0\r\n"),
+            MockReply::Retry(429, future.clone(), "Retry-After: 0\r\n".into()),
             MockReply::Json(200, json!({})),
-            MockReply::Retry(429, "yesterday".into(), ""),
+            MockReply::Retry(429, "yesterday".into(), String::new()),
             MockReply::Json(200, json!({})),
-            MockReply::Retry(429, "1".into(), ""),
+            MockReply::Retry(429, "1".into(), String::new()),
             MockReply::Json(200, json!({})),
-            MockReply::Retry(503, future, ""),
+            MockReply::Retry(503, future, String::new()),
             MockReply::Json(200, json!({})),
         ]);
         let mut client =
@@ -2416,7 +2416,7 @@ mod tests {
         let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
             429,
             "1".into(),
-            "Retry-After: 1500\r\n",
+            "Retry-After: 1500\r\n".into(),
         )]);
         let mut client =
             FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
@@ -2440,8 +2440,8 @@ mod tests {
     fn rate_limit_reset_reaches_sign_in_and_cleanup_backoff() {
         let reset = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
         let (base, _, server) = run_loopback_mock(vec![
-            MockReply::Retry(429, reset.clone(), ""),
-            MockReply::Retry(429, reset, ""),
+            MockReply::Retry(429, reset.clone(), String::new()),
+            MockReply::Retry(429, reset, String::new()),
         ]);
         let mut client =
             FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
@@ -2976,7 +2976,7 @@ mod tests {
         DropConnection,
         Raw(&'static [u8]),
         Json(u16, Value),
-        Retry(u16, String, &'static str),
+        Retry(u16, String, String),
     }
 
     fn run_loopback_mock(
@@ -3126,6 +3126,37 @@ mod tests {
         let native = crate::mcp::Transport::Native;
         crate::mcp::init_resumable(request, &state, &pack, &receipt, native).unwrap();
         (folder, state)
+    }
+
+    #[test]
+    fn rate_limit_reset_with_server_clock_ahead_finishes_saved_run() {
+        let server_now = OffsetDateTime::now_utc() + time::Duration::seconds(180);
+        let server_date = server_now
+            .format(time::macros::format_description!(
+                "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+            ))
+            .unwrap();
+        let (folder, state) = run_over_two_sources("server-clock-ahead", 2);
+        let mut replies = one_search();
+        replies.extend(one_search().into_iter().skip(1));
+        replies.insert(
+            5,
+            MockReply::Retry(
+                429,
+                (server_now.unix_timestamp() + 1).to_string(),
+                format!("Date: {server_date}\r\n"),
+            ),
+        );
+        let (base, requests, server) = run_loopback_mock(replies);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5));
+        let started = Instant::now();
+        let step = crate::mcp::run_native(&state, &mut client).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", 2), "{step:?}");
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 8);
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]
