@@ -2911,18 +2911,18 @@ mod tests {
         assert!(epoch_millis("2026-10-29T00:00:00.000001Z").is_err());
         let now = time::macros::datetime!(2026-10-29 00:00 UTC);
         assert_eq!(
-            retry_after(Some("3"), now).unwrap(),
-            Some(Duration::from_secs(3))
+            standard_retry_after("3", now).unwrap(),
+            Duration::from_secs(3)
         );
         assert_eq!(
-            retry_after(Some("Thu, 29 Oct 2026 00:00:07 GMT"), now).unwrap(),
-            Some(Duration::from_secs(7))
+            standard_retry_after("Thu, 29 Oct 2026 00:00:07 GMT", now).unwrap(),
+            Duration::from_secs(7)
         );
         assert_eq!(
-            retry_after(Some("Wed, 28 Oct 2026 23:59:59 GMT"), now).unwrap(),
-            Some(Duration::ZERO)
+            standard_retry_after("Wed, 28 Oct 2026 23:59:59 GMT", now).unwrap(),
+            Duration::ZERO
         );
-        assert!(retry_after(Some("eventually"), now).is_err());
+        assert!(standard_retry_after("eventually", now).is_err());
     }
     #[test]
     fn credentials_and_clouds_have_explicit_boundaries() {
