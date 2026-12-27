@@ -37,7 +37,7 @@ fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
                 .iter()
                 .any(|d| d.code == "CQL_APPROXIMATE_TOP"
                     && d.message.contains("24,576")
-                    && d.message.contains("can miss rows and undercount"))
+                    && d.message.contains("can miss rows and overestimate counts"))
         );
     }
     for limit in [
