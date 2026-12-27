@@ -2382,7 +2382,9 @@ fn next_probe(
         // The time limit of the run is reported below.
         .filter(|d| !d.message.starts_with(mcp::TIME_LIMIT_REACHED))
         .map(|d| {
-            if d.code == "MCP_UNKNOWN_PROBE" && !mcp::has_in_flight(&run.relay) {
+            if d.code == discovery::ACCOUNT_NOTICE {
+                json!(d)
+            } else if d.code == "MCP_UNKNOWN_PROBE" && !mcp::has_in_flight(&run.relay) {
                 json!({"code":d.code,"severity":d.severity,"message":
                     "No probe is outstanding."})
             } else {
@@ -2582,7 +2584,19 @@ fn next_probe(
         }
         next_action
     };
-    let next_action = if ignored && !delivered_elsewhere {
+    let next_action = if let Some(message) = diagnostics
+        .iter()
+        .find(|d| d["code"] == discovery::ACCOUNT_NOTICE)
+        .and_then(|d| d["message"].as_str())
+    {
+        if phase == "needs-probes" {
+            format!(
+                "{message} If confirmed, submit next-probe with run_index={index} and no answer."
+            )
+        } else {
+            message.to_owned()
+        }
+    } else if ignored && !delivered_elsewhere {
         format!("This probe already has an answer; the submitted file was ignored. {next_action}")
     } else {
         next_action
@@ -3145,6 +3159,24 @@ pub(crate) fn apply_and_store_capture(
         true,
     )?;
     Ok(extra)
+}
+
+fn census_reply(
+    state: &InventoryState,
+    environment: &cqlmatic::contracts::EnvironmentId,
+    arguments: &SearchArguments,
+    snapshot: &RawSnapshot,
+    mut reply: Value,
+) -> Result<Value, Diagnostic> {
+    if arguments.query_string == SCOUT_QUERY
+        && let Some(notice) = snapshot
+            .event_owners()?
+            .warning(environment, load_active_pack_for_state(state)?.as_ref())
+    {
+        reply["next_action"] = json!(notice.message);
+        reply["diagnostics"] = json!([notice]);
+    }
+    Ok(reply)
 }
 
 fn load_active_pack_for_state(state: &InventoryState) -> Result<Option<Pack>, Diagnostic> {
@@ -6303,6 +6335,7 @@ fn action_brief(action: &Value) -> Value {
             } else if diagnostic.message.starts_with(mcp::TIME_LIMIT_REACHED)
                 || diagnostic.message == mcp::CANCEL_REQUESTED
                 || diagnostic.code == mcp::TIME_ESTIMATE
+                || diagnostic.code == discovery::ACCOUNT_NOTICE
             {
                 // These hold only fixed words and numbers.
                 json!(diagnostic)
@@ -6553,6 +6586,12 @@ fn action_brief(action: &Value) -> Value {
     }
     if !notices.is_empty() {
         compact["notices"] = json!(notices);
+    }
+    if let Some(notice) = diagnostics
+        .iter()
+        .find(|d| d["code"] == discovery::ACCOUNT_NOTICE)
+    {
+        compact["next_action"] = notice["message"].clone();
     }
     compact
 }
@@ -8064,7 +8103,16 @@ fn apply(
             distinct_from_state(path, Path::new(&result_file))?;
             let raw = observation_input(Path::new(&result_file), mcp::MAX_RESULT_BYTES as u64)?;
             let changed = state.import_refresh(&attempt_id, &raw, &retrieved_at)?;
-            Ok(
+            let attempt = state
+                .refresh_attempts
+                .iter()
+                .find(|a| a.id == attempt_id)
+                .expect("imported refresh");
+            census_reply(
+                state,
+                &attempt.environment,
+                &attempt.arguments,
+                attempt.result.as_ref().expect("imported result"),
                 json!({"attempt_id":attempt_id,"phase":"imported","new_work_revisions":changed,
                 "pack_updated":false,"inventory_completed":false,"executes_searches":false}),
             )
@@ -8177,7 +8225,20 @@ fn apply(
                     })?,
             };
             state.import_scout(arguments, &raw, &retrieved_at)?;
-            Ok(Value::Null)
+            let digest = cqlmatic::sha256_hex(&raw);
+            let scout = state
+                .scouting
+                .iter()
+                .rev()
+                .find(|s| Some(&s.plan) == state.scout_plan.as_ref() && s.snapshot.sha256 == digest)
+                .expect("imported scout");
+            census_reply(
+                state,
+                &scout.plan.environment,
+                &scout.plan.arguments,
+                &scout.snapshot,
+                Value::Null,
+            )
         }
         InventoryAction::PrepareNativeScout {
             environment,
@@ -8574,7 +8635,11 @@ fn apply(
                                     Diagnostic::error("SEARCH_ROW_LIMIT", ROW_LIMIT_REASON),
                                 );
                             }
-                            let advice = if limited {
+                            let advice = if let Some(message) =
+                                discovery::account_advice(&output.diagnostics)
+                            {
+                                Some(message.to_owned())
+                            } else if limited {
                                 Some(
                                     (relay.status == "paused")
                                         .then(|| {
@@ -11259,7 +11324,9 @@ fn interactive(
         "sources-only" => notice("Quick saved. Sources only. No search ran.")?,
         "sources-and-fields" => notice("Quick saved. Sources and fields. No search ran.")?,
         "import-scout" => {
-            if report.sources.is_empty() {
+            if let Some(message) = extra["next_action"].as_str() {
+                warning(message)?;
+            } else if report.sources.is_empty() {
                 notice("No sources found. Choose Add a source if you know its name.")?;
             } else {
                 notice("Results saved. Next, choose your sources.")?;
@@ -11637,6 +11704,13 @@ mod tests {
         let proof_file = root.join("input-proof.json");
         fixture_write(&pack_file, &pack);
         fixture_write(&proof_file, &report);
+        // Restore the count-only query and its proof bindings from the earlier plan.
+        let capture = &mut report.captures[0];
+        capture.probe.query = capture.probe.query.replace(
+            "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])",
+            "count(as=events)",
+        );
+        capture.receipt.query.clone_from(&capture.probe.query);
         let mut retained = serde_json::to_value(&report).unwrap();
         let mut receipt = retained
             .as_object_mut()
@@ -11645,6 +11719,11 @@ mod tests {
             .unwrap();
         receipt["producer_version"] = json!("0.1.19");
         receipt["discovery_algorithm"] = json!("bounded-discovery-v6");
+        let capture = &report.captures[0];
+        receipt["attempts"][0]["probe_id"] =
+            json!(discovery::probe_id(request.repository(), &capture.probe));
+        receipt["capture_sha256"][0] =
+            json!(cqlmatic::sha256_hex(&serde_json::to_vec(capture).unwrap()));
         receipt.as_object_mut().unwrap().remove("run_id");
         let binding = serde_json::to_vec(&(&retained, &receipt)).unwrap();
         receipt["run_id"] = json!(cqlmatic::sha256_hex(&binding));

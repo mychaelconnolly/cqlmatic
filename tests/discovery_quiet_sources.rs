@@ -251,6 +251,8 @@ impl World {
                 .and_then(|quoted| serde_json::from_str::<String>(quoted).ok())
                 .unwrap();
             ("value-facet", json!([{field: "synthetic", "events": 3}]))
+        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+            ("volume", json!([{"events":self.volume[&source]}]))
         } else if query.contains("groupBy([") {
             ("record-kind-facet", json!([]))
         } else if query.contains("| head(10) | select([") {
@@ -259,8 +261,6 @@ impl World {
                 "value-sample",
                 json!([{"user": format!("{source}-sampled-user")}]),
             )
-        } else if query.ends_with("count(as=events)") {
-            ("volume", json!([{"events":self.volume[&source]}]))
         } else {
             panic!("unexpected probe {query}")
         };
@@ -778,6 +778,7 @@ fn quiet_reopen() {
     let mut saved = read(&checkpoint);
     saved["discovery_algorithm"] = json!("bounded-discovery-v3");
     saved["producer_version"] = json!("0.1.14");
+    earlier_volume_queries(&mut saved, OWNER_COUNT, "count(as=events)");
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let inspected = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();
@@ -811,11 +812,36 @@ fn quiet_reopen() {
     );
 }
 
+const OWNER_COUNT: &str =
+    "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])";
+
+fn earlier_volume_queries(saved: &mut Value, current: &str, old: &str) {
+    let mut answers = saved["answers"].take();
+    let mut earlier = BTreeMap::new();
+    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
+        let mut probe: discovery::Probe = serde_json::from_value(attempt["probe"].take()).unwrap();
+        let mut answer = answers[discovery::probe_id(VIEW, &probe)].take();
+        probe.query = probe.query.replace(current, old);
+        answer["query"] = json!(probe.query);
+        earlier.insert(discovery::probe_id(VIEW, &probe), answer);
+        attempt["probe"] = json!(probe);
+    }
+    saved["answers"] = json!(earlier);
+    if let Some(bytes) = saved
+        .pointer("/activation/receipt_bytes")
+        .and_then(Value::as_str)
+    {
+        let bytes = bytes.replace(current, old);
+        fs::write(saved["receipt"].as_str().unwrap(), &bytes).unwrap();
+        saved["activation"]["receipt_sha256"] = json!(cqlmatic::sha256_hex(bytes.as_bytes()));
+        saved["activation"]["receipt_bytes"] = json!(bytes);
+    }
+}
+
 #[test]
 fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     // The plan of 0.1.15 counted every source's volume in a search of its own, at field depth
-    // too. A field run in which every source is quiet holds only those searches, so this
-    // build's sources-only run has the same searches and answers.
+    // too. Restore those queries and their IDs around the same no-event answers.
     let dir = Temp::new();
     confirm(&dir, Depth::SourcesOnly, &["alpha", "bravo"]);
     prepare(&dir, 10, &[], &[]);
@@ -838,6 +864,7 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
         saved["request"] = serde_json::to_value(&typed).unwrap();
         saved["discovery_algorithm"] = json!(plan);
         saved["producer_version"] = json!(producer);
+        earlier_volume_queries(&mut saved, OWNER_COUNT, "count(as=events)");
         saved["session"]["binding_sha256"] = json!(binding(&saved));
         write(&checkpoint, &saved);
         cqlmatic::mcp::inspect_state(&checkpoint).unwrap()
@@ -904,20 +931,11 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     saved["discovery_algorithm"] = json!("bounded-discovery-v5");
     saved["producer_version"] = json!("0.1.16");
     // A v5 field run grouped by dataset alone. Its probe IDs bind that query text.
-    let mut answers = saved["answers"].take();
-    let mut earlier = BTreeMap::new();
-    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
-        let mut probe: discovery::Probe = serde_json::from_value(attempt["probe"].take()).unwrap();
-        let mut answer = answers[discovery::probe_id(VIEW, &probe)].take();
-        probe.query = probe.query.replace(
-            "[#repo, #type, #Vendor, #event.module, #event.dataset]",
-            "[#event.dataset]",
-        );
-        answer["query"] = json!(probe.query);
-        earlier.insert(discovery::probe_id(VIEW, &probe), answer);
-        attempt["probe"] = json!(probe);
-    }
-    saved["answers"] = json!(earlier);
+    earlier_volume_queries(
+        &mut saved,
+        "[#repo, #type, #repo.cid, #Vendor, #event.module, #event.dataset]",
+        "[#event.dataset]",
+    );
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let v5 = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();

@@ -49,11 +49,12 @@ pub use batch_perf::{
 pub const COMPLETION_MESSAGE: &str = "Complete full discovery + parser inventory to validate whether your environment has any remaining quiet or inaccessible sources.";
 pub const DISCOVERY_WARNING: &str = "Initial environment discovery is extensive. It examines your selected sources through multiple searches and may take substantial time. Agent-assisted discovery can also consume significant model tokens. Review the scope and limits before starting. Completed discovery is saved and reused for future query writing.";
 /// The census: the events of each source and the time of the newest one.
-pub const SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
+pub const SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype, #repo.cid], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
+const TIMED_SCOUT_QUERY: &str = "groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)";
 /// The census of 0.1.20 and earlier, without the time. Saved scouts and refreshes keep it.
 pub const COUNT_SCOUT_QUERY: &str =
     "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)";
-const SCOUT_QUERIES: [&str; 2] = [SCOUT_QUERY, COUNT_SCOUT_QUERY];
+const SCOUT_QUERIES: [&str; 3] = [SCOUT_QUERY, TIMED_SCOUT_QUERY, COUNT_SCOUT_QUERY];
 /// An inventory keeps copies of whole maps, so its limit is theirs.
 pub const MAX_STATE_BYTES: u64 = environment::MAX_PACK_BYTES;
 pub const STATE_VERSION: u32 = 4;
@@ -1125,6 +1126,13 @@ pub struct RawSnapshot {
 }
 
 impl RawSnapshot {
+    pub fn event_owners(&self) -> Result<discovery::EventOwners, Diagnostic> {
+        let rows = self.normalized_result()?.rows;
+        Ok(discovery::EventOwners::from_rows(
+            rows.iter().filter_map(|row| row.get("#repo.cid")),
+        ))
+    }
+
     pub fn new(raw: &[u8], retrieved_at: &str) -> Result<Self, Diagnostic> {
         environment::parse_time(retrieved_at)?;
         if raw.len() > mcp::MAX_RESULT_BYTES {

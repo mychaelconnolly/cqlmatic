@@ -203,7 +203,7 @@ impl World {
             counts(10)
         } else if query.contains("| head(10) | select([") {
             json!([{"user":format!("{name}-user")}])
-        } else if query.ends_with("count(as=events)") {
+        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
             json!([{"events":self.volumes[name]}])
         } else {
             panic!("unexpected probe {query}")
@@ -746,7 +746,20 @@ fn an_all_quiet_import_refuses_every_other_run_and_changes_nothing() {
 
 /// Rewrite a checkpoint as an earlier release saved it.
 fn as_release(checkpoint: &Path, producer: &str, plan: &str) {
-    let mut saved: Value = serde_json::from_slice(&fs::read(checkpoint).unwrap()).unwrap();
+    // The earlier query counted events without grouping by owner.
+    let bytes = fs::read_to_string(checkpoint).unwrap().replace(
+        "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])",
+        "count(as=events)",
+    );
+    let mut saved: Value = serde_json::from_str(&bytes).unwrap();
+    let captures = saved["session"]["captures"].as_object_mut().unwrap();
+    let capture: discovery::Capture =
+        serde_json::from_value(captures.values().next().unwrap().clone()).unwrap();
+    let id = discovery::probe_id(VIEW, &capture.probe);
+    let digest = cqlmatic::sha256_hex(&serde_json::to_vec(&capture).unwrap());
+    captures.clear();
+    captures.insert(id.clone(), json!(capture));
+    saved["session"]["capture_sha256"] = json!({id: digest});
     earlier_release::relabel(&mut saved, producer, plan);
     if plan < "bounded-discovery-v6" {
         // Releases before 0.1.17 did not save how far a dispatch got.
@@ -767,7 +780,6 @@ fn a_quiet_run_of_an_older_release_is_imported_when_its_plan_is_supported() {
     ] {
         let dir = Temp::new();
         confirm(&dir, "selected-sources", &["idle"]);
-        // At this depth every plan counts a source with the same search.
         let request = json!({"schema_version":1,"environment":environment('0', VIEW),
             "start":day(2),"end":day(3),"sources":[scope("idle")],"depth":"sources-only",
             "max_queries":60,"max_seconds":300});

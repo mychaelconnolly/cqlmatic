@@ -185,13 +185,13 @@ impl World {
             counts(0)
         } else if query.contains("stats([count(as=total)") {
             counts(10)
+        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+            json!([{"events":self.0[source]}])
         } else if query.contains("groupBy([") {
             json!([])
         } else if query.contains("| head(10) | select([") {
             // The value sample of a live source.
             json!([{"user": format!("{source}-sampled-user")}])
-        } else if query.ends_with("count(as=events)") {
-            json!([{"events":self.0[source]}])
         } else {
             panic!("unexpected probe {query}")
         }

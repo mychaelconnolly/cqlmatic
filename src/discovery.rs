@@ -1,4 +1,5 @@
 //! Bounded application use case; pure query planning plus an injected search boundary.
+mod owners;
 use crate::{
     contracts::*,
     environment::{self, Pack, PackData, ParserContract, Selectors},
@@ -6,6 +7,8 @@ use crate::{
     network::{CANCELLED, JobPolicy, JobReceipt, SearchBackend, run_job_with_bounds},
     sha256_hex,
 };
+pub use owners::{ACCOUNT_NOTICE, EventOwners, account_advice};
+pub(crate) use owners::{mask_owners, valid_owner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -1915,12 +1918,13 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
 pub(crate) fn check_answer(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
     check_measurement(probe, rows)?;
     if probe.kind == "volume"
+        && rows[0].get("#repo.cid").is_none()
         && rows[0]
             .as_object()
             .is_none_or(|row| !row.keys().eq(["events"]))
     {
         return Err(fail(
-            "The answer to a volume search is one row with the single column `events`. This result belongs to another search.",
+            "A volume search returns only `events`, or `events` with `#repo.cid` and `owned` per owner. This result belongs to another search.",
         ));
     }
     Ok(())
@@ -2073,7 +2077,11 @@ fn field_captures_for(
                     })
                     .collect::<Vec<_>>()
             }
-            "volume" if type_from_volume => vec![("#type".into(), count_row(rows)? > 0, None)],
+            "volume" if type_from_volume => vec![(
+                "#type".into(),
+                base_measurement("volume", rows)?.0 > 0,
+                None,
+            )],
             "volume-dataset" => {
                 let (volume, datasets) = base_measurement(&probe.kind, rows)?;
                 let mut values = vec![(
@@ -3498,13 +3506,23 @@ fn sparse_fieldset_probe(
         None => probe(r, s, "fieldset", "fieldset()", false, vec![], None),
     }
 }
-/// The first search of a source, over the request window: its event count alone at sources-only
-/// depth, otherwise the count and the source tags in one answer.
+/// One search for the count, owners and, for field runs, source tags.
 fn volume_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     volume_probe_for(r, s, Graph::Current)
 }
 fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Probe, Diagnostic> {
     if r.depth == DiscoveryDepth::SourcesOnly {
+        if graph == Graph::Current {
+            return probe(
+                r,
+                s,
+                "volume",
+                "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])",
+                false,
+                vec![],
+                None,
+            );
+        }
         return count_probe(r, s);
     }
     probe(
@@ -3512,7 +3530,7 @@ fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Prob
         s,
         "volume-dataset",
         if graph == Graph::Current {
-            "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])"
+            "stats([count(as=total), groupBy([#repo, #type, #repo.cid, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])"
         } else {
             "stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])"
         },
@@ -3521,8 +3539,7 @@ fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Prob
         None,
     )
 }
-/// The volume search of a sources-only run, and of every source under the plans before
-/// `bounded-discovery-v5`.
+/// Earlier plans counted events without grouping by owner.
 fn count_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     probe(r, s, "volume", "count(as=events)", false, vec![], None)
 }
@@ -4323,6 +4340,9 @@ impl<B: SearchBackend> Run<'_, B> {
         } else {
             timestamp()
         };
+        let (owners, warning) = EventOwners::measured(&self.report, None);
+        owners.record(&mut data, warning.as_ref());
+        self.report.diagnostics.extend(warning);
         let pack = Pack::new(self.request.environment.clone(), created_at, data)?;
         if pack
             .data
@@ -4474,7 +4494,11 @@ fn execute_graph_with_captures<'a>(
             .and_then(|_| run.execute(census_probe(request, graph)?))
             .and_then(|rows| validate_scout_rows(&rows));
         match result {
-            Ok(()) => run.report.status = "complete".into(),
+            Ok(()) => {
+                run.report.status = "complete".into();
+                let (_, warning) = EventOwners::measured(&run.report, None);
+                run.report.diagnostics.extend(warning);
+            }
             Err(diagnostic) => run.report.diagnostics.push(diagnostic),
         }
         return (None, run.report);
@@ -4619,8 +4643,10 @@ pub(crate) fn base_measurement(
     rows: &[Value],
 ) -> Result<(u64, Vec<(String, u64)>), Diagnostic> {
     match kind {
-        "volume" => return Ok((count_row(rows)?, vec![])),
-        "volume-dataset" => {}
+        "volume" if rows.iter().all(|row| row.get("#repo.cid").is_none()) => {
+            return Ok((count_row(rows)?, vec![]));
+        }
+        "volume" | "volume-dataset" => {}
         _ => return Err(fail("Only a source's first search measures its volume.")),
     }
     let malformed = || fail("Unrecognized combined volume and dataset result shape.");
@@ -4628,13 +4654,19 @@ pub(crate) fn base_measurement(
         .first()
         .and_then(Value::as_object)
         .ok_or_else(malformed)?;
-    let total = number(first.get("total"))?;
+    let (total_field, count_field) = if kind == "volume" {
+        ("events", "owned")
+    } else {
+        ("total", "events")
+    };
+    let total = number(first.get(total_field))?;
     if rows.len() == 1 && first.len() == 1 {
         return Ok((total, vec![]));
     }
-    const TAGS: [&str; 5] = [
+    const TAGS: [&str; 6] = [
         "#repo",
         "#type",
+        "#repo.cid",
         "#Vendor",
         "#event.module",
         "#event.dataset",
@@ -4649,6 +4681,9 @@ pub(crate) fn base_measurement(
         let map = row.as_object().ok_or_else(malformed)?;
         let mut group = Vec::new();
         for field in TAGS {
+            if kind == "volume" && field != "#repo.cid" {
+                continue;
+            }
             if let Some(value) = map.get(field) {
                 let value = value.as_str().ok_or_else(malformed)?;
                 if checked.insert((field, value)) {
@@ -4660,12 +4695,12 @@ pub(crate) fn base_measurement(
         if group.is_empty()
             || map.len() != group.len() + 2
             || !groups.insert(group)
-            || number(row.get("total"))? != total
+            || number(row.get(total_field))? != total
         {
             return Err(malformed());
         }
         listed = listed
-            .checked_add(number(row.get("events"))?)
+            .checked_add(number(row.get(count_field))?)
             .ok_or_else(malformed)?;
     }
     if total == 0 || listed > total {

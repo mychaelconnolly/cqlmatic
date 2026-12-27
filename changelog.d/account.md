@@ -1,0 +1,1 @@
+- Scouting, refresh and discovery now ask you to check the account when no event owner matches the confirmed CID or when none appeared in the previous map. Previously, signing in to a different account could change the map without a warning.

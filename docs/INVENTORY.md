@@ -315,7 +315,7 @@ In either confirmed mode, a checked or generated query that names an unknown sel
 
 Refresh is manual. Open `cqlmatic env inventory` and choose **More options → Refresh**, also available in **More options → Settings**. The menu prepares a manual action; it does not execute MCP calls or scouting. Automatic startup refresh is unavailable, and CQLmatic runs no timer daemon or automatic network work at startup. Existing saved automatic preferences cannot enable new automatic work; retained attempts still require safe settlement and may import completed evidence. The default **24h is the census lookback**, not a refresh cadence. Settings also offers 7d, 14d and 30d shallow lookbacks. Deep source/field discovery still accepts windows of at most seven days.
 
-Refresh emits one fixed census, `groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)`, against the exact confirmed view. `last_event` is the time of each source's newest event. Saved scouts and refreshes of earlier releases, whose census counts events only, stay valid. Full mode does not widen a continuing refresh to `search-all`. Confirm the target, window, authorization and finite search lifetime before dispatch. A grouped response can be small while searching a substantial window; the result size is not a cost guarantee.
+Refresh emits one fixed census, `groupBy([#repo, #type, @sourcetype, #repo.cid], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)`, against the exact confirmed view. The inventory keeps the newest `last_event` across owners for each source. Saved scouts and refreshes of earlier releases, whose census counts events only, stay valid. Full mode does not widen a continuing refresh to `search-all`. Confirm the target, window, authorization and finite search lifetime before dispatch. A grouped response can be small while searching a substantial window; the result size is not a cost guarantee.
 
 **Before preparing a refresh or function checks**, ask the host operator for the provider-enforced maximum search lifetime and how they verified it for this session. Obtain the session ID and target from that host. Record the actual verification time, reference and evidence in a private file matching `refresh_host_evidence` from `cqlmatic --schema inventory`. A local timeout, a successful search or the example below cannot supply this proof. If the host cannot verify it, leave the operation pending and keep using the existing map. You can still [renew the map or add a source](#renew-a-map-or-add-a-source), which needs no such proof.
 
@@ -345,13 +345,15 @@ To renew a finished map, or to add a source to it, you do not start again. The a
 
 Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples. For a map in Full mode, read [the differences](#in-full-mode) first.
 
+If `DISCOVERY_ACCOUNT` appears, ask the user to confirm the event owners before running another search or using the map, even if the run has already saved it.
+
 **Renew the map of the same sources**
 
 1. Count the events of all sources in the new window. Run the search in `action.arguments` once and save its whole result. Import it with those same `arguments` and the time you got it.
 
    ```json
    {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
-   {"schema_version":1,"action":{"kind":"import-scout","result_file":".local/private-query/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":"census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype, #repo.cid], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
    ```
 
    A reply with `retained: true` means that this census is already saved: there is nothing to run and nothing to import. If the user authorized a repeat, send `prepare-scout` again with `"rerun":true`.

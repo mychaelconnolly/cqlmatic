@@ -110,6 +110,10 @@ fn scout_accepts_the_confirmed_cid_or_no_owner_information() {
 }
 
 fn prepare(dir: &IsolatedProfile, tenant: &str, depth: &str) {
+    prepare_sources(dir, tenant, depth, json!([{"type":"pine"}]));
+}
+
+fn prepare_sources(dir: &IsolatedProfile, tenant: &str, depth: &str, sources: Value) {
     run(
         dir,
         json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":depth}),
@@ -119,7 +123,7 @@ fn prepare(dir: &IsolatedProfile, tenant: &str, depth: &str) {
         dir,
         json!({"kind":"confirm-target",
         "environment":{"cloud":"us1","tenant":tenant,"view":"search-all"},
-        "scope":"selected-sources","context":"Example account","expected_sources":[{"type":"pine"}]}),
+        "scope":"selected-sources","context":"Example account","expected_sources":sources}),
         false,
     );
 }
@@ -186,7 +190,12 @@ fn a_change_of_owners_survives_on_the_map_and_receipt() {
         &format!("api-client:{}", "0".repeat(64)),
         "sources-only",
     );
-    for (day, owner, changed) in [(2, BLUE, false), (3, GREEN, true), (4, GREEN, false)] {
+    for (day, owner, changed) in [
+        (2, BLUE, false),
+        (3, GREEN, true),
+        (4, GREEN, false),
+        (5, "dddddddddddddddddddddddddddd5678", true),
+    ] {
         let (paths, step) = discover(&dir, day, json!([{"events":5,"#repo.cid":owner,"owned":5}]));
         assert_eq!(step["state"], "complete", "{step}");
         assert_eq!(
@@ -196,10 +205,81 @@ fn a_change_of_owners_survives_on_the_map_and_receipt() {
         );
         for key in ["receipt_path", "pack_path"] {
             let saved = fs::read_to_string(paths[key].as_str().unwrap()).unwrap();
+            assert!(!saved.contains(owner));
             assert!(!saved.contains(BLUE) && !saved.contains(GREEN));
             if changed {
                 assert!(saved.contains("5678") && saved.contains("Ask"), "{key}");
             }
         }
+    }
+}
+
+#[test]
+fn counts_are_for_the_whole_source_across_member_groups() {
+    let dir = IsolatedProfile::new("member-counts");
+    prepare(&dir, OWN, "sources-only");
+    let (paths, step) = discover(
+        &dir,
+        2,
+        json!([
+            {"events":9,"#repo.cid":BLUE,"owned":5},
+            {"events":9,"#repo.cid":OWN,"owned":4}
+        ]),
+    );
+    assert_eq!(step["state"], "complete", "{step}");
+    assert!(!step.to_string().contains("DISCOVERY_ACCOUNT"));
+    let pack: Value =
+        serde_json::from_slice(&fs::read(paths["pack_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        pack["data"]["provenance"][0]["event_owners"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (_, step) = discover(&dir, 3, json!([{"events":7}]));
+    assert_eq!(step["state"], "complete", "{step}");
+    assert!(!step.to_string().contains("DISCOVERY_ACCOUNT"));
+}
+
+#[test]
+fn a_new_sign_in_between_sources_is_visible_at_completion() {
+    let dir = IsolatedProfile::new("different-second-answer");
+    prepare_sources(
+        &dir,
+        OWN,
+        "sources-only",
+        json!([{"type":"pine"},{"type":"lake"}]),
+    );
+    let (paths, first) = discover(&dir, 2, json!([{"events":1,"#repo.cid":OWN,"owned":1}]));
+    assert_eq!(first["dispatched"], true, "{first}");
+    let file = dir.path().join("other.json");
+    fs::write(
+        &file,
+        json!({"result":[{"events":2,"#repo.cid":GREEN,"owned":2}]}).to_string(),
+    )
+    .unwrap();
+    let reply = run(
+        &dir,
+        json!({"kind":"next-probe","answer":{
+            "probe_id":first["probe"]["probe_id"],"result_file":file
+        }}),
+        false,
+    );
+    assert_eq!(reply["action"]["state"], "complete", "{reply}");
+    assert_eq!(
+        reply["action"]["diagnostics"][0]["code"],
+        "DISCOVERY_ACCOUNT"
+    );
+    assert!(
+        reply["action"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("5678")
+    );
+    for key in ["receipt_path", "pack_path"] {
+        let saved = fs::read_to_string(paths[key].as_str().unwrap()).unwrap();
+        assert!(!saved.contains(GREEN));
+        assert!(saved.contains("5678") && saved.contains("Ask"), "{key}");
     }
 }

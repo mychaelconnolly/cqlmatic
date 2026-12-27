@@ -739,7 +739,7 @@ mod tests {
             Ok("synthetic-job".into())
         }
         fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
-            let events = if self.query.contains("groupBy([#repo, #type, @sourcetype]") {
+            let events = if self.query.contains("groupBy([#repo, #type, @sourcetype") {
                 json!([{"#repo":"synthetic", "events":"10"}])
             } else {
                 json!([{"events":"10"}])
@@ -760,7 +760,10 @@ mod tests {
         })).unwrap()
     }
 
-    /// A run without a census: every plan sends the same searches for it.
+    // Before owner grouping, the only query of this run was a count.
+    const OWNER_COUNT: &str =
+        "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])";
+
     fn request_without_census() -> DiscoverRequest {
         let mut request = request();
         request.census = false;
@@ -912,14 +915,28 @@ mod tests {
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
             state.producer_version = producer.into();
             state.discovery_algorithm = algorithm.into();
+            let session = state.session.as_mut().unwrap();
+            let (_, mut capture) = session.captures.pop_first().unwrap();
+            capture.probe.query = capture.probe.query.replace(OWNER_COUNT, "count(as=events)");
+            capture.receipt.query.clone_from(&capture.probe.query);
+            session.attempts[0].probe = capture.probe.clone();
+            session.attempts[0].receipt = Some(capture.receipt.clone());
+            let id = discovery::probe_id(state.request.repository(), &capture.probe);
+            let digest = sha256_hex(&serde_json::to_vec(&capture).unwrap());
+            session.captures.insert(id.clone(), capture);
             pack.producer_version = producer.into();
             pack.content_digest = pack.digest().unwrap();
             let intent = state.activation.as_mut().unwrap();
+            intent.receipt_bytes = intent
+                .receipt_bytes
+                .replace(OWNER_COUNT, "count(as=events)");
+            intent.receipt_sha256 = sha256_hex(intent.receipt_bytes.as_bytes());
             intent.pack_bytes = frozen_json(&pack).unwrap();
             intent.pack_sha256 = sha256_hex(intent.pack_bytes.as_bytes());
             state.pack_sha256 = Some(intent.pack_sha256.clone());
             let binding = session::binding(&state, state.session.as_ref().unwrap()).unwrap();
             let mut state = serde_json::to_value(&state).unwrap();
+            state["session"]["capture_sha256"] = json!({id: digest});
             state["session"]["binding_sha256"] = json!(binding);
             if producer == PREVIOUS_PRODUCER {
                 for attempt in state["session"]["attempts"].as_array_mut().unwrap() {
@@ -1118,7 +1135,9 @@ mod tests {
 
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
-        let (mut report, pack) = one_shot_receipt_for(&request_without_census());
+        let request = request_without_census();
+        let (mut report, pack) = one_shot_receipt_for(&request);
+        let query = report.captures[0].probe.query.clone();
         let current = env!("CARGO_PKG_VERSION");
         for producer in [
             "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", current, "999.0.0",
@@ -1132,6 +1151,16 @@ mod tests {
                 let mut proof = report.native_proof.take().unwrap();
                 proof.producer_version = producer.into();
                 proof.discovery_algorithm = plan.into();
+                let capture = &mut report.captures[0];
+                capture.probe.query = if plan == DISCOVERY_ALGORITHM {
+                    query.clone()
+                } else {
+                    query.replace(OWNER_COUNT, "count(as=events)")
+                };
+                capture.receipt.query.clone_from(&capture.probe.query);
+                proof.attempts[0].probe_id =
+                    discovery::probe_id(request.repository(), &capture.probe);
+                proof.capture_sha256[0] = sha256_hex(&serde_json::to_vec(capture).unwrap());
                 proof.run_id = receipt_run_id(&report, &proof).unwrap();
                 report.native_proof = Some(proof);
                 let bytes = serde_json::to_vec(&report).unwrap();

@@ -102,7 +102,10 @@ fn answer(query: &str) -> Value {
     if query == cqlmatic::inventory::SCOUT_QUERY {
         return census(&[(REPO, "none", 4200), (REPO, "alert", 10)]);
     }
-    assert!(query.ends_with("count(as=events)"), "{query}");
+    assert!(
+        query.contains("stats([count(as=events), groupBy([#repo.cid]"),
+        "{query}"
+    );
     json!([{"events":10}])
 }
 
