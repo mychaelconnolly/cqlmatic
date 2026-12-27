@@ -64,6 +64,7 @@ fn message_from(pack: &Pack, field: &str) -> String {
     let query = format!("{SOURCE} {field}=* | count()");
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query,

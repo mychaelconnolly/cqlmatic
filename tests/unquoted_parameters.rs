@@ -5,6 +5,7 @@ use cqlmatic::{
 fn check(query: &str) -> cqlmatic::contracts::Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -25,7 +26,6 @@ fn unquoted_dollar_and_question_rules_preserve_literals_and_defaults() {
         "a=x?",
         "a=?",
         "a=x*?",
-        "a=*?*",
     ] {
         let result = check(query);
         assert!(
@@ -38,6 +38,7 @@ fn unquoted_dollar_and_question_rules_preserve_literals_and_defaults() {
         "a=x?y",
         "a=1?2",
         "a=x_?y",
+        "a=*?*",
         "x=1 | foo?bar",
         "u=http://h/p?q",
     ] {

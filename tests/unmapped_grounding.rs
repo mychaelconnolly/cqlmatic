@@ -101,6 +101,7 @@ fn pack_from(sources: Vec<Value>, fields: Vec<Value>, view: &str) -> Pack {
 fn check(query: &str, pack: Option<&Pack>, require_observed: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -2313,6 +2314,7 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
     for strict in [false, true] {
         let known = app::check_with_evidence(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: "#repo=alpha_repo | src.ip=* | count()".into(),
@@ -2341,6 +2343,7 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
     // Querying the stale type directly still sees its stale status and its own datasets.
     let stale_direct = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#type=unrelated-type | src.ip=* | count()".into(),

@@ -240,6 +240,7 @@ fn defaults_and_maxima_for_row_limited_stages_are_recorded() {
 fn assess_accepted(query: &str, payload: Value) -> AssessResult {
     let validation = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -4366,6 +4367,7 @@ fn negated_transforms_have_plain_field_effects() {
         let checked = |q: &str| {
             app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: q.into(),
@@ -4684,6 +4686,7 @@ fn implicit_event_tail_is_reported_at_its_default_boundary() {
     ] {
         let check = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -4725,6 +4728,7 @@ fn implicit_event_tail_is_reported_at_its_default_boundary() {
     for query in ["tail(500)", "count()", "groupBy(user) | select([user])"] {
         let check = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

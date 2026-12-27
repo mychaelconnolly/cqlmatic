@@ -280,6 +280,7 @@ fn declared_unsampled_fields_are_counted_without_promoting_zero_declarations() {
             }));
             let assessment = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=synthetic | #type=\"literal,type\" | zero=*".into(),
@@ -369,6 +370,7 @@ fn native_batches_retain_unmeasured_fieldset_namespaces_without_grounding_them()
             assert!(pending["coverage"]["declared"].is_null());
             let result = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=synthetic | #type=\"literal,type\" | #pair=*".into(),

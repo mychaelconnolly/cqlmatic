@@ -20,6 +20,12 @@
       ],
       "default": null
     },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "query": {
       "type": "string"
     },

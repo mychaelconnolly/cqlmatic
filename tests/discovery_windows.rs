@@ -18,6 +18,7 @@ use tenant::*;
 fn check(pack: &Pack, filter: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: format!("#repo={REPO} #type={TYPE} {filter} | count()"),

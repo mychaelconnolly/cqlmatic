@@ -319,6 +319,7 @@ fn missing_provenance_names_field_source_or_both_in_core_and_cli() {
             assert!(ordinary.grounding.missing.is_empty());
             assert_eq!(ordinary.grounding.basis[key], expected);
             let check_request = CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: ordinary.query.unwrap(),
@@ -410,6 +411,7 @@ fn source_selector_built_in_does_not_ground_unobserved_deployment_fields() {
         assert_eq!(generated.query, None);
         let checked = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query,
@@ -506,6 +508,7 @@ fn partial_observations_require_opt_in_and_warn_with_field_date_and_window() {
         let generated = app::generate(request.clone(), Some(&pack));
         let checked = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: generated.query.clone().unwrap(),
@@ -624,6 +627,7 @@ fn partial_opt_in_preserves_nonobservation_staleness_and_ambiguity_blocks() {
     d.sources[0]["relationship"] = json!({"datasets":["first", "second"]});
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo=example | top(user)".into(),
@@ -661,6 +665,7 @@ fn policy_is_stamped_on_ready_and_early_failure_outcomes() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: version,
                 id: None,
                 query: query.into(),
@@ -721,6 +726,7 @@ fn lenient_grounding_warns_only_for_what_the_map_lacks() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -845,6 +851,7 @@ fn jsonl_early_failures_keep_effective_flags_and_recover() {
 fn unmapped_fields_are_one_warning_after_the_query_diagnostics() {
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo=example | ComputerName=a | groupBy(UserName) | sort(_count)".into(),

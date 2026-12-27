@@ -7,6 +7,7 @@ const NOTE: &str = "CQL_ABSOLUTE_TIME_FILTER";
 fn ready(query: &str) -> Analysis {
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

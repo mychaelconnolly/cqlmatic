@@ -147,7 +147,7 @@ Human generation prints the query only when ready; on other outcomes stdout can 
 
 English is a deterministic adapter, not unrestricted intent interpretation. It does not infer fields, exclusions, source mapping, or time windows. See the [full grammar and examples](docs/QUERY-REFERENCE.md#bounded-english). For requests outside the grammar, use a recipe or typed plan. Matching, missing-field policy, exactness, and Boolean grouping remain explicit.
 
-Typed input also has bounded forms: it does not bind unresolved dashboard/user parameters, saved-query helpers or parser macros. Those remain unsupported rather than being substituted from ambient state.
+Typed generation uses the values in the plan. Saved-query helpers and parser macros require external resolution.
 
 ## Check and lint CQL
 
@@ -156,10 +156,13 @@ Choose exactly one of positional `QUERY`, `--file FILE`, `--request FILE`, or `-
 ```sh
 cqlmatic check --file .local/query.cql --json --brief
 cqlmatic check 'count()' --json
+cqlmatic check 'machine=?machine | count()' --param machine=oak --json
 cqlmatic check --file .local/query.cql --pack .local/pack.json --json
 cqlmatic check --request .local/check.request.json --json
 cqlmatic check --jsonl < examples/checks.jsonl
 ```
+
+Use repeatable `--param NAME=VALUE` with an inline query, stdin query, or `--file`. Names are case-sensitive and each may appear once. Values are text, and `NAME=` supplies an empty string. With `--request` or `--jsonl`, put the values in the request's `parameters` object. A supplied value takes precedence over a query default, and an unused name gets an informational note. The verdict applies to the values you supplied for this check.
 
 Add `--brief` with `--json` or `--jsonl` to emit compact JSON (`brief: true`) without changing default `--json` or `--jsonl` output. Compact check output omits tenant identifiers, lifts invariant inventory target and pending context once into `context` (marking repeated unchanged rows `context_unchanged: true` in `--jsonl --brief`), shares repeated record-kind lists across diagnostics and grounding detail as bounded `record_kinds[]` summaries with counts, examples, and a `full_detail` pointer to re-run without `--brief`, describes unknown platform versions in `CQL_TARGET_REQUIREMENT` as unverified without advising rewriting supported functions, and preserves every query-specific error, warning, blocking warning, acceptance, grounding requirement, and exit code. `--brief` without `--json` or `--jsonl` fails with exit `2`.
 
@@ -217,7 +220,7 @@ At most one of `--functions`, `--recipes`, `--profile`, and `--standard` may be 
 
 The current source profile is `cqlmatic-ngsiem-core-v3`: 199 Query candidate names, comprising 198 current candidates and deprecated `lowercase`. The [official-page ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. The contracts cover specific argument and composition forms for each name. `catalog --profile` reports the actual binary's profile and knowledge revision; pack compatibility uses their explicit metadata binding.
 
-Raw checking accepts distinct `i/m/d/F` flags in regex functions. The literal `g` flag requires a positive field comparison outside OR and NOT. Use `regex(repeat=true)` for repeated extraction with the function. See [regex syntax and flags](docs/QUERY-REFERENCE.md#regex-syntax-and-flags). Saved calls and unresolved parameters have no substitution interface. Lookup, typed lowering, raw parsing, static acceptance, grounding and saved-result assessment remain distinct from live execution.
+Raw checking accepts distinct `i/m/d/F` flags in regex functions. The literal `g` flag requires a positive field comparison outside OR and NOT. Use `regex(repeat=true)` for repeated extraction with the function. See [regex syntax and flags](docs/QUERY-REFERENCE.md#regex-syntax-and-flags). Saved calls require external resolution. Lookup, typed lowering, raw parsing, static acceptance, grounding and saved-result assessment remain distinct from live execution.
 
 ## Environment commands
 

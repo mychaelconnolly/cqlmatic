@@ -599,6 +599,7 @@ fn discovered_type_kinds_require_context_for_strict_generated_counts() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -918,6 +919,7 @@ fn strict_requests_and_unicode_diagnostics_survive_the_cli_boundary() {
     let text = "user=\"é\"\n| count(no_such_arg=1)";
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: text.into(),
@@ -946,6 +948,7 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -958,6 +961,7 @@ fn effects_and_expression_names_cannot_change_the_requested_operation() {
     for query in ["count(field=\"\\u0000\")", "split(field=items,by=\",\")"] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -1109,7 +1113,9 @@ proptest! {
     }
     #[test]
     fn arbitrary_short_cql_never_panics(s in ".{0,300}") {
-        let _=app::check(CheckRequest {schema_version:1,id:None,query:s,context:Context::default()},None);
+        let _=app::check(CheckRequest {
+            schema_version:1,id:None,query:s,context:Context::default(),parameters:Default::default()
+        },None);
     }
 }
 

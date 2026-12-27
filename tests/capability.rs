@@ -126,6 +126,7 @@ fn shipped_cases_have_fixed_queries_and_explicit_oracles() {
         let query = case.query();
         let check = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -778,6 +779,7 @@ fn checked_with_capability(
 ) -> cqlmatic::contracts::Analysis {
     app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -1068,6 +1070,7 @@ fn prerequisite_advice_keeps_the_selected_view_when_capability_evidence_is_unava
                 let checked = if evidence_state == "absent" {
                     app::check(
                         CheckRequest {
+                            parameters: Default::default(),
                             schema_version: 1,
                             id: None,
                             query,
@@ -1136,6 +1139,7 @@ fn prerequisite_advice_offers_automated_checks_only_for_covered_call_forms() {
     ] {
         let checked = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

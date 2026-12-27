@@ -353,6 +353,7 @@ fn check_and_generate(context: Context, pack: Option<&Pack>) -> [cqlmatic::contr
     [
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: QUERY.into(),

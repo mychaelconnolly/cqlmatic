@@ -62,6 +62,7 @@ fn raw_boolean_keyword_assignments_require_quoted_field_names() {
     let check = |query: String| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query,

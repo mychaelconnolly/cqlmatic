@@ -9,6 +9,7 @@ use serde_json::json;
 fn check(q: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: q.into(),

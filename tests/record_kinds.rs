@@ -56,6 +56,7 @@ fn named_kinds(field: &str, values: &[&str], truncated: bool) -> Pack {
 fn check(query: &str, pack: Option<&Pack>, accept_mixed_record_kinds: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -113,6 +114,7 @@ fn bucket_keys_and_time_chart_series_resolve_their_record_kind() {
         for strict in [false, true] {
             let result = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: query.clone(),
@@ -533,6 +535,7 @@ fn strict_observation_does_not_make_overwritten_kind_a_record_kind() {
     pack.validate().unwrap();
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: r#"#repo=fw_repo | regex("^(?<kind>.+)$", field=src) | groupBy([kind])"#.into(),
@@ -819,6 +822,7 @@ fn strict_mode_requires_kind_acceptance_and_keeps_warning_exit_codes() {
         };
         let checked = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: "#repo=fw_repo | count()".into(),
@@ -908,6 +912,7 @@ fn converted_ignore_case_keeps_mixed_kind_safeguard() {
         ambiguity(&result);
         let strict = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: q,

@@ -275,6 +275,7 @@ mod tests {
                     schema_version: 1,
                     id: None,
                     query: format!("#type=alpha | {example}"),
+                    parameters: Default::default(),
                     context: Default::default(),
                 },
                 None,

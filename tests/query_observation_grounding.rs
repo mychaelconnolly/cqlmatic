@@ -82,6 +82,7 @@ fn checked(
 ) -> Analysis {
     app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -195,6 +196,7 @@ fn observation_does_not_qualify_other_fields_sources_targets_or_shapes() {
     other_environment.view = "other-target".into();
     let result = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo=synthetic | user=*".into(),
@@ -803,6 +805,7 @@ fn record_kind_guard_unions_active_and_explicit_evidence_in_both_directions() {
     }
     let result = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo=synthetic | top(user)".into(),
@@ -920,6 +923,7 @@ fn a_captured_search_grounds_a_field_under_its_own_basis_and_warning() {
     .unwrap();
     let result = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo=synthetic | user=* | count()".into(),
@@ -1025,6 +1029,7 @@ fn exact_event_filters_select_saved_field_evidence() {
                 };
                 let check = app::check_with_evidence(
                     CheckRequest {
+                        parameters: Default::default(),
                         schema_version: 1,
                         id: None,
                         query: format!("#repo=synthetic | #event_simpleName={event} | user=*"),
@@ -1076,6 +1081,7 @@ fn exact_event_filters_select_saved_field_evidence() {
             ] {
                 let result = app::check_with_evidence(
                     CheckRequest {
+                        parameters: Default::default(),
                         schema_version: 1,
                         id: None,
                         query: query.into(),
@@ -1361,6 +1367,7 @@ fn active_inventory_negatives_preserve_basis_and_compare_fields_in_lenient_mode(
         let active = pack(data, "2026-01-10T00:00:00Z");
         let result = app::check_with_evidence(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!("#repo=synthetic | {field}=*"),
@@ -1675,6 +1682,7 @@ fn repo_only_and_typed_observations_respect_scope_strictness_and_negatives() {
     let run_check = |query: &str, strict: bool, pack_ref: &Pack, captures: &[QueryObservation]| {
         app::check_with_evidence(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

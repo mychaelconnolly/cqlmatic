@@ -34,6 +34,7 @@ Schemas describe JSON shape. Runtime also checks exact supported versions, finit
 | `id` | Optional caller string; absent/null becomes null in the result. | Same. |
 | `input` | Required tagged generation input below. | Not accepted. |
 | `query` | Not accepted. | Required CQL string, including empty or `*` match-all. |
+| `parameters` | Not accepted. | Optional object mapping case-sensitive parameter names to strings. Defaults to `{}`. |
 | `context` | Optional context, default `{}`. | Same. |
 
 Generation input is exactly one of:
@@ -52,7 +53,19 @@ Generation input is exactly one of:
 {"schema_version":1,"id":"synthetic-check","query":"count()","context":{}}
 ```
 
+For a reusable query, send its original text and its parameter values separately:
+
+```json
+{"schema_version":1,"query":"machine=?machine | count()","parameters":{"machine":"oak"}}
+```
+
+Each supplied string overrides the query's default for that name. Unused names produce an informational `CQL_UNUSED_PARAMETER` diagnostic. A value applies only to its own request, including in JSONL. Check diagnostics use offsets in the original query. Checks with supplied values still use the selected map and skip recording feedback or leads keyed by query text alone.
+
 The CLI shortcut `--plan` takes only a Plan, while `--request` takes the outer request. `--recipe ID --params FILE` supplies the recipe tag separately. Do not wrap a plan twice.
+
+A typed `parameter` expression takes a nonempty `name` and an optional text `default`. When a default is present, generation checks with it and preserves the parameter reference in the emitted CQL. Without a default, generation reports `CQL_UNSUPPORTED_PARAMETER` and withholds the query.
+
+Put table declaration calls at the start of a typed plan's `steps`, after any leading `setTimeInterval` call. Generation emits the declarations before the plan's source selectors and filters.
 
 A typed `sort` with no `limit` emits `limit=max`, using the target's configured row ceiling. A following typed `head` can supply an explicit limit when it can be folded into the sort. Send a positive JSON integer to set the sort's limit directly.
 
@@ -73,7 +86,7 @@ A typed `join` or `join-pivot` recipe with no `limit` emits `limit=200000`, the 
 
 CLI policy flags strengthen/enable the same request flags with logical OR. They cannot turn a true request value off. A process reads one explicit `--pack` for all JSONL records; record contexts can assert matching identity but cannot select another explicit pack. Inventory target selection and active-pack reuse happen separately for each record. Full and Quick can fill an otherwise unspecified environment; foreign inventory is skipped before opening its snapshot. An explicit pack remains primary, and matching active-pack/ledger safeguards still apply. `--inventory-state FILE` is a CLI path selection, not a new request property.
 
-`--execution-context-id` supplies the current generation/checking context and, when present, overrides the request's `context.execution_context_id`. A qualifying capability observation also requires the exact environment/CID/view, current case revision, argument shape and resource binding, and expires exactly 30 days after result retrieval. This is separate from field grounding. Unresolved dashboard/user parameters, saved-query helpers and parser macros have no binding/substitution interface and remain unsupported.
+`--execution-context-id` supplies the current generation/checking context and, when present, overrides the request's `context.execution_context_id`. A qualifying capability observation also requires the exact environment/CID/view, current case revision, argument shape and resource binding, and expires exactly 30 days after result retrieval. This is separate from field grounding. Parameters without a supplied value or default, saved-query helpers, and parser macros remain unsupported.
 
 ### Analysis results
 

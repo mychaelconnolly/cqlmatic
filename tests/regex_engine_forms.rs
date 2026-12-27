@@ -10,6 +10,7 @@ fn check(query: &str) -> Analysis {
             schema_version: 1,
             id: None,
             query: query.into(),
+            parameters: Default::default(),
             context: Context::default(),
         },
         None,

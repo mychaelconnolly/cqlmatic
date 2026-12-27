@@ -161,6 +161,7 @@ fn checker_uses_top_argument_bounds() {
         let query = format!("top(a, limit={limit})");
         let analysis = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),
@@ -241,6 +242,7 @@ fn marked_catalog_examples_agree_with_check() {
             assert!(!query.is_empty(), "{}", record.id);
             let analysis = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: query.clone(),
@@ -356,6 +358,7 @@ fn qualified_catalog_signatures_show_which_arguments_can_be_omitted() {
         );
         let analysis = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

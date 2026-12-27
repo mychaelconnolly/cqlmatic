@@ -3,6 +3,7 @@ use cqlmatic::{app, contracts::*};
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -510,6 +511,148 @@ fn saved_query_calls_require_resource_resolution() {
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn saved_query_steps_keep_independent_diagnostics() {
+    for (query, code) in [
+        (
+            "$decorate(label=blue) | top(key, extra=1)",
+            "CQL_ARGUMENT_UNKNOWN",
+        ),
+        (
+            "top(key, extra=1) | $\"helpers:decorate\"()",
+            "CQL_ARGUMENT_UNKNOWN",
+        ),
+        (
+            "$helpers/decorate:fields() | head(limit=0)",
+            "CQL_ARGUMENT_RANGE",
+        ),
+        (
+            "case { device=oak | $decorate() | sum(); * }",
+            "CQL_ARGUMENT_REQUIRED",
+        ),
+        (
+            "if(array:exists(\"items[]\", condition={ $decorate() | test() }), then=1, else=0)",
+            "CQL_ARGUMENT_REQUIRED",
+        ),
+        (
+            "defineTable(name=\"t\", query={ $decorate() | sum() }, include=[key]) | match(file=\"t\", field=key)",
+            "CQL_ARGUMENT_REQUIRED",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {result:?}"
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "CQL_UNSUPPORTED_SYNTAX")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(check("$decorate(blue) | count()").outcome, Outcome::Invalid);
+}
+
+#[test]
+fn repeated_saved_query_arguments_leave_the_call_unsupported() {
+    for query in [
+        "$decorate(label=blue, label=red)",
+        "$decorate(label=blue, label=blue)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+        assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+        assert_eq!(result.diagnostics[0].code, "CQL_UNSUPPORTED_SYNTAX");
+    }
+}
+
+#[test]
+fn unknown_pipeline_steps_erase_incoming_field_and_row_assumptions() {
+    for (call, code) in [
+        ("$decorate(label=blue)", "CQL_UNSUPPORTED_SYNTAX"),
+        ("newFunction(as=restored)", "CQL_UNSUPPORTED_FUNCTION"),
+    ] {
+        for query in [
+            format!("select([other]) | {call} | restored=oak | tail(limit=5)"),
+            format!("count() | {call} | blue | count()"),
+            format!("{call} | neighbor(key)"),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+            assert!(
+                result.diagnostics.iter().any(|d| d.code == code),
+                "{query}: {result:?}"
+            );
+            for false_diagnostic in [
+                "CQL_DROPPED_FIELD",
+                "CQL_TAIL_WITHOUT_TIMESTAMP",
+                "CQL_FREE_TEXT_AFTER_AGGREGATE",
+                "CQL_NEIGHBOR_ORDER",
+                "CQL_NEIGHBOR_UNORDERED",
+            ] {
+                assert!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .all(|d| d.code != false_diagnostic),
+                    "{query}: {result:?}"
+                );
+            }
+        }
+        let result = check(&format!("{call} | groupBy(key) | restored=oak"));
+        assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD"),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_saved_query_does_not_establish_mapped_fields_or_tables() {
+    let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
+    let request = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "query": "$decorate() | region=oak | match(table=machineOwners, field=machine, strict=true)",
+        "context": {"require_observed": true}
+    })).unwrap();
+    let result = app::check(request, Some(&pack));
+    assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX")
+    );
+    assert!(
+        result.diagnostics.iter().all(|d| !matches!(
+            d.code.as_str(),
+            "CQL_UNMAPPED_FIELD" | "CQL_DROPPED_FIELD" | "CQL_TABLE_NOT_DEFINED"
+        )),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_saved_query_leaves_the_correlation_link_graph_unresolved() {
+    let result = check("correlate(A: { * }, B: { $decorate() })");
+    assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_CORRELATION_UNLINKED"),
+        "{result:?}"
+    );
 }
 
 #[test]

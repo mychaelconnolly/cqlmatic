@@ -403,6 +403,22 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
             }
             scalar(value)
         }
+        Expression::Parameter { name, default } => {
+            checked_text(name)?;
+            if name.is_empty() {
+                return Err(Diagnostic::error(
+                    "CQL_PARAMETER_NAME",
+                    "Parameter names cannot be empty.",
+                ));
+            }
+            if let Some(default) = default {
+                checked_text(default)?;
+            }
+            Ok(Value::Parameter(ast::Parameter {
+                name: name.clone(),
+                default: default.clone(),
+            }))
+        }
         Expression::Array { items } => Ok(Value::Array(
             items
                 .iter()
@@ -707,6 +723,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
     for f in &plan.filters {
         append_filter(&mut q, predicate(f, depth + 1)?)?;
     }
+    let filters_end = q.steps.len();
     let mut folded_heads = BTreeSet::new();
     for (i, stage) in plan.steps.iter().enumerate() {
         if folded_heads.contains(&i) {
@@ -1070,6 +1087,23 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                 "CQL_EMPTY_STAGE",
                 "No query stage was produced.",
             ));
+        }
+    }
+    if depth == 0 && filters_end != 0 {
+        let definitions = q.steps[filters_end..]
+            .iter()
+            .take_while(|step| {
+                matches!(step, Step::Call(call)
+                    if catalog::function(&call.name)
+                        .is_some_and(|spec| spec.effect == catalog::Effect::Definition))
+            })
+            .count();
+        let end = filters_end + definitions;
+        if q.steps[filters_end..end]
+            .iter()
+            .any(|step| matches!(step, Step::Call(call) if call.name != "setTimeInterval"))
+        {
+            q.steps[..end].rotate_left(filters_end);
         }
     }
     if q.steps.is_empty() {

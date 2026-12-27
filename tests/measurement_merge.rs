@@ -838,6 +838,7 @@ fn an_undated_source_negative_requires_qualified_post_snapshot_measurement() {
             assert_eq!(field(&merged), field(&candidate));
             let result = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=events | key=* | count()".into(),
@@ -862,6 +863,7 @@ fn an_undated_source_negative_requires_qualified_post_snapshot_measurement() {
             assert!(notices[0].message.contains("2026-06-01T00:00:01Z"));
             let result = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=events | key=* | count()".into(),
@@ -931,6 +933,7 @@ fn an_unknown_source_observation_cannot_erase_a_negative() {
                 Ok(merged) => {
                     let result = app::check(
                         CheckRequest {
+                            parameters: Default::default(),
                             schema_version: 1,
                             id: None,
                             query: "#repo=events | key=* | count()".into(),
@@ -957,6 +960,7 @@ fn an_unknown_source_observation_cannot_erase_a_negative() {
             assert_eq!(serde_json::to_vec(&old).unwrap(), before);
             let result = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=events | key=* | count()".into(),
@@ -1576,6 +1580,7 @@ fn stale_linked_positive_and_undated_negative_straddling_windows_keep_source_and
             );
             let strict_after_straddle = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=events | key=* | count()".into(),
@@ -1651,6 +1656,7 @@ fn stale_linked_positive_and_undated_negative_straddling_windows_keep_source_and
             assert_eq!(cleared.data.sources[0]["evidence"]["observed"], true);
             let strict_cleared = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: "#repo=events | key=* | count()".into(),
@@ -2040,6 +2046,7 @@ fn check_array_query(
 ) -> cqlmatic::contracts::Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

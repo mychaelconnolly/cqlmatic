@@ -19,6 +19,7 @@ const TIME: &[&str] = &[
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -278,6 +279,7 @@ fn default_dependencies_timezone_precedence_and_output_members_keep_grounding() 
     let strict = |query: &str| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

@@ -6,6 +6,7 @@ use cqlmatic::{
 fn expect_check(query: &str, outcome: Outcome, code: Option<&str>) -> Analysis {
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -144,6 +145,7 @@ fn assigned_format_time_preserves_existing_value_for_grounding() {
     let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: r#"formatted := "unknown" | formatted := formatTime("%H", field=0) | label := formatted | select([label])"#.into(),

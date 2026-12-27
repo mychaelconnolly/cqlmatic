@@ -6,6 +6,7 @@ use cqlmatic::{
 fn check(query: &str) -> cqlmatic::contracts::Analysis {
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -304,6 +305,7 @@ fn correlate_export_hint_edge_cases() {
     ] {
         let res = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!(
@@ -389,6 +391,7 @@ fn correlate_export_hint_edge_cases() {
 
     let strict_drop = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "correlate(dns: { kind=dns | drop([@id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id], function=count(), limit=max)".into(),
@@ -428,6 +431,7 @@ fn correlate_export_hint_edge_cases() {
     );
     let rebuilt_strict = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: rebuilt_query.into(),
@@ -466,6 +470,7 @@ fn correlate_export_hint_edge_cases() {
     );
     let unrebuilt_strict = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: unrebuilt_query.into(),

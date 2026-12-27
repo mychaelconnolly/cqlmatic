@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -264,6 +265,7 @@ fn percentile_outputs_ground_by_numeric_value_under_strict_grounding() {
     let strict = |query: &str| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -917,6 +919,7 @@ fn correlation_aggregation_constraints_read_inputs_before_assigned_reducers() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!(
@@ -944,6 +947,7 @@ fn correlation_constraints_preserve_preaggregate_branch_writes() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!(
@@ -970,6 +974,7 @@ fn correlation_removed_branch_inputs_require_context_control() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!(

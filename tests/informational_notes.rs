@@ -43,6 +43,7 @@ const NOTES: [(&str, &[&str]); 10] = [
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

@@ -172,6 +172,7 @@ fn notices<'a>(report: &'a DiscoverReport, code: &str) -> Vec<&'a str> {
 fn check(query: &str, pack: &Pack) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

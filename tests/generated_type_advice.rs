@@ -63,6 +63,7 @@ fn pack(map: &Map) -> Pack {
 fn check(query: &str, pack: &Pack, strict: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

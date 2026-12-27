@@ -7,6 +7,95 @@ fn generate(input: Value) -> Analysis {
 }
 
 #[test]
+fn typed_table_preamble_precedes_populated_source_and_filters() {
+    let example: Value =
+        serde_json::from_str(include_str!("../examples/machine-owner-match.plan.json")).unwrap();
+    let source =
+        json!({"repo":"synthetic_sessions", "type":"session_events", "event":"SessionOpened"});
+    let definition = example["steps"][0].clone();
+    let lookup = example["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["function"] == "match")
+        .unwrap()
+        .clone();
+    for tables in 1..=2 {
+        let mut steps = vec![definition.clone()];
+        if tables == 2 {
+            let mut second = definition.clone();
+            second["args"][0]["value"]["value"] = json!("backupOwners");
+            steps.push(second);
+        }
+        steps.push(lookup.clone());
+        if tables == 2 {
+            let mut second = lookup.clone();
+            second["args"][0]["value"]["value"] = json!("backupOwners");
+            steps.push(second);
+        }
+        let result = generate(json!({"mode":"plan","plan":{
+            "source":source,"filters":[{"op":"eq","field":"region","value":"west"}],"steps":steps
+        }}));
+        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+        let query = result.query.unwrap();
+        let (preamble, pipeline) = query.split_once(" | #repo").unwrap();
+        assert_eq!(preamble.matches("defineTable(").count(), tables, "{query}");
+        assert!(
+            preamble.starts_with(r#"defineTable(name="machineOwners","#),
+            "{query}"
+        );
+        assert!(pipeline.starts_with(r#" = "synthetic_sessions" | #type = "session_events" | #event_simpleName = "SessionOpened" | region = "west" | match("#), "{query}");
+        let request = serde_json::from_value(json!({"schema_version":1, "query":query})).unwrap();
+        let checked = app::check(request, None);
+        assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+    }
+    let late = generate(json!({"mode":"plan","plan":{
+        "source":source,"steps":[{"op":"count"},definition,lookup]
+    }}));
+    assert_eq!(late.outcome, Outcome::Invalid, "{late:?}");
+    assert!(
+        late.diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TABLE_PLACEMENT"),
+        "{late:?}"
+    );
+}
+
+#[test]
+fn typed_parameter_expressions_keep_the_reference_and_quote_text() {
+    let plan = |expression| {
+        json!({"mode":"plan","plan":{"source":{},"steps":[
+            {"op":"assign","field":"machine","expression":expression},
+            {"op":"count"}
+        ]}})
+    };
+    let result = generate(plan(json!({
+        "kind":"parameter","name":"machine choice","default":"oak \"blue\" | maple"
+    })));
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert_eq!(
+        result.query.as_deref(),
+        Some(r#"machine := ?{"machine choice"="oak \"blue\" | maple"} | count(as="_count")"#)
+    );
+
+    let result = generate(plan(json!({"kind":"parameter","name":"machine"})));
+    assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+    assert!(result.query.is_none());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_PARAMETER")
+    );
+
+    let result = generate(plan(json!({"kind":"literal","value":"?machine"})));
+    assert_eq!(
+        result.query.as_deref(),
+        Some(r#"machine := "?machine" | count(as="_count")"#)
+    );
+}
+
+#[test]
 fn join_defaults_to_the_documented_maximum_and_preserves_explicit_limits() {
     for (limit, expected) in [(None, 200_000), (Some(200), 200)] {
         let mut join = json!({
@@ -217,6 +306,7 @@ fn generated_queries_escape_every_character_that_a_query_cannot_hold() {
             assert_eq!(query, expected.replace("{t}", spelled));
             let checked = app::check(
                 CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query,

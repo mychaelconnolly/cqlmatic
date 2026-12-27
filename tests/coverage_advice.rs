@@ -223,6 +223,7 @@ fn check_query(
 ) -> Analysis {
     app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
