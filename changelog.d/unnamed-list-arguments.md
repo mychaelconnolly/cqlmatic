@@ -1,3 +1,3 @@
 - Check queries with consecutive unnamed list items such as `coalesce(primary, fallback)` and `groupBy(account, region, limit=max)`. Every item receives the same checks as an item in a bracketed list.
-- Report a blocking warning with a named-argument fix when a field in an unnamed list looks like an option, as in `top(account, 10)`.
+- Report one blocking warning with named-argument fixes when bare or quoted fields in an unnamed list look like options, as in `top(account, "10")`. Use brackets for intentional field names, including numbers.
 - When `concat()` reads a quoted separator as a field, show how to insert it literally with `format()`. The warning blocks readiness in both list forms.

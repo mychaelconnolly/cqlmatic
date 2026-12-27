@@ -511,6 +511,7 @@ enum ExpressionContext {
     Field,
     /// A position that takes a field name and no calculation.
     Name,
+    ListField,
     Value,
     Compared,
     Aggregate,
@@ -2164,6 +2165,9 @@ impl Parser<'_> {
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
+                        Some(arg) if matches!(list, Some((name, "F" | "A")) if name == arg) => {
+                            ExpressionContext::ListField
+                        }
                         Some(arg) => match spec.argument_role(arg) {
                             ArgumentRole::Value => ExpressionContext::Text,
                             ArgumentRole::Expression => ExpressionContext::Field,
@@ -2230,16 +2234,10 @@ impl Parser<'_> {
                     ) {
                         p.mark_compared_string(&value, value_start);
                     }
-                    if unnamed && matches!(list, Some((_, "F" | "A"))) {
-                        if let Value::Unary { op, value: operand } = &value
-                            && op == "-"
-                            && let Value::Number(number) = operand.as_ref()
-                            && p.input[value_start..p.pos]
-                                .strip_prefix('-')
-                                .is_some_and(|text| text.starts_with(number))
-                        {
-                            value = Value::Number(format!("-{number}"));
-                        }
+                    if matches!(context, ExpressionContext::ListField) {
+                        p.join_signed_field_number(value_start, &mut value);
+                    }
+                    if unnamed && matches!(context, ExpressionContext::ListField) {
                         let token = match &value {
                             Value::Word(text) | Value::Number(text) => Some(text.as_str()),
                             Value::Bool(true) => Some("true"),
@@ -2269,6 +2267,9 @@ impl Parser<'_> {
                             PlainField::Other
                         };
                         field_items.push(item);
+                    }
+                    if matches!(context, ExpressionContext::ListField) {
+                        normalize_list_field(&mut value);
                     }
                     for _ in 0..parentheses {
                         p.expect(")")?;
@@ -2304,13 +2305,6 @@ impl Parser<'_> {
                         items: field_items,
                         named_count: args.len() - positional,
                     }));
-                    for arg in &mut args[..positional] {
-                        arg.value = match &mut arg.value {
-                            Value::Number(number) => Value::String(std::mem::take(number)),
-                            Value::Bool(value) => Value::String(value.to_string()),
-                            _ => continue,
-                        };
-                    }
                 }
                 let items = args.drain(..positional).map(|arg| arg.value).collect();
                 let value = Value::Array(items);
@@ -2540,6 +2534,23 @@ impl Parser<'_> {
         self.expression_with_word_negation(min, context)
             .map(|(value, _)| value)
     }
+    fn join_signed_field_number(&mut self, start: usize, value: &mut Value) {
+        if let Value::Unary { op, value: operand } = &*value
+            && op == "-"
+            && let Value::Number(number) = operand.as_ref()
+        {
+            let start = self.probe(start, |p| {
+                while p.eat("(") {}
+                p.pos
+            });
+            if self.input[start..self.pos]
+                .strip_prefix('-')
+                .is_some_and(|text| text.starts_with(number))
+            {
+                *value = Value::Number(format!("-{number}"));
+            }
+        }
+    }
     fn expression_not(&mut self) -> bool {
         let start = self.pos;
         if !self.keyword("NOT") {
@@ -2566,6 +2577,7 @@ impl Parser<'_> {
             ExpressionContext::Aggregate | ExpressionContext::InlineCondition => {
                 ExpressionContext::Value
             }
+            ExpressionContext::ListField => ExpressionContext::Name,
             _ => context,
         };
         self.nested(|p| {
@@ -2627,7 +2639,7 @@ impl Parser<'_> {
             } else if p.rest().starts_with('+') {
                 p.positive_atom(context)?
             } else if p.eat("(") {
-                let paren_context = if matches!(context, ExpressionContext::InlineCondition) {
+                let paren_context = if matches!(context, ExpressionContext::InlineCondition | ExpressionContext::ListField) {
                     context
                 } else {
                     inner_context
@@ -2640,11 +2652,17 @@ impl Parser<'_> {
                 let mut xs = Vec::new();
                 if !p.eat("]") {
                     loop {
-                        xs.push(if matches!(context, ExpressionContext::Aggregate) {
+                        let start = p.pos;
+                        let mut item = if matches!(context, ExpressionContext::Aggregate) {
                             p.aggregate_list_item()?
                         } else {
                             p.expression_in_context(0, inner_context)?
-                        });
+                        };
+                        if matches!(context, ExpressionContext::ListField) {
+                            p.join_signed_field_number(start, &mut item);
+                            normalize_list_field(&mut item);
+                        }
+                        xs.push(item);
                         if p.eat("]") {
                             break;
                         }
@@ -2731,6 +2749,7 @@ impl Parser<'_> {
                     context,
                     ExpressionContext::Field
                         | ExpressionContext::Name
+                        | ExpressionContext::ListField
                         | ExpressionContext::Value
                 ) && word.contains('%')
                 {
@@ -2748,7 +2767,7 @@ impl Parser<'_> {
                     p.advise_modulo_name(
                         before,
                         &word,
-                        !matches!(context, ExpressionContext::Name),
+                        !matches!(context, ExpressionContext::Name | ExpressionContext::ListField),
                     );
                 }
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
@@ -2841,14 +2860,18 @@ fn plain_list_item(value: &Value, kind: &str) -> bool {
     match kind {
         "F" | "A" => matches!(
             value,
-            Value::Word(_)
-                | Value::String(_)
-                | Value::Number(_)
-                | Value::Bool(_)
-                | Value::Parameter(_)
+            Value::Word(_) | Value::String(_) | Value::Parameter(_)
         ),
         _ => !matches!(value, Value::Array(_)),
     }
+}
+
+fn normalize_list_field(value: &mut Value) {
+    *value = match value {
+        Value::Number(number) => Value::Word(std::mem::take(number)),
+        Value::Bool(value) => Value::Word(value.to_string()),
+        _ => return,
+    };
 }
 
 fn coerce_quoted_number(value: &mut Value) {

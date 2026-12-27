@@ -1439,7 +1439,7 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call, typed
             .all(|(index, arg)| {
                 matches!(&arg.value, Value::Word(value) | Value::String(value)
                 if plan::checked_field(value).is_ok()
-                    && (index == 0 || list_option(spec, value, &BTreeSet::new()).is_none()))
+                    && (index == 0 || list_option(spec, value, &BTreeSet::new(), false).is_none()))
             })
     {
         return if typed {
@@ -1464,35 +1464,43 @@ fn other_arguments(spec: &Function) -> String {
     }
 }
 
-/// A possible option, with a name only when the field has one unambiguous destination.
+enum ListOption {
+    Named(&'static str),
+    Unassignable,
+    UnsupportedSortType(&'static [String]),
+}
+
 fn list_option(
     spec: &Function,
     value: &str,
     given: &BTreeSet<&str>,
-) -> Option<Option<&'static str>> {
+    quoted: bool,
+) -> Option<ListOption> {
     if value.starts_with(|ch: char| ch.is_ascii_digit() || "+-.".contains(ch))
         && value.parse::<f64>().is_ok()
     {
         return if matches!(spec.argument_kind("limit"), Some("i" | "l")) {
-            (!given.contains("limit")).then_some(Some("limit"))
+            (!given.contains("limit")).then_some(ListOption::Named("limit"))
         } else {
-            Some(None)
+            (!quoted).then_some(ListOption::Unassignable)
         };
     }
-    let mut choices = catalog::parameter_rules(spec.name).iter().filter(|rule| {
+    let rules = catalog::parameter_rules(spec.name);
+    if spec.name == "sort" && value == "any" && !given.contains("type") {
+        let rule = rules.iter().find(|rule| rule.name == "type")?;
+        return Some(ListOption::UnsupportedSortType(&rule.choices));
+    }
+    let mut choices = rules.iter().filter(|rule| {
         !given.contains(rule.name.as_str())
             && (rule.choices.iter().any(|choice| choice == value)
-                || rule.name == "order"
-                    && if spec.name == "sort" {
-                        order_spelling(value)
-                    } else {
-                        ["asc", "desc", "ascending", "descending"]
-                            .iter()
-                            .any(|choice| choice.eq_ignore_ascii_case(value))
-                    })
+                || rule.name == "order" && order_spelling(value))
     });
     let name = choices.next()?.name.as_str();
-    Some(choices.next().is_none().then_some(name))
+    Some(if choices.next().is_none() {
+        ListOption::Named(name)
+    } else {
+        ListOption::Unassignable
+    })
 }
 
 pub(super) fn order_spelling(value: &str) -> bool {
@@ -1528,33 +1536,27 @@ pub(super) fn unnamed_list_option<'a>(
     let mut first = None;
     let mut destinations = BTreeSet::new();
     let mut advised_fields = BTreeSet::new();
-    let mut sort_order = false;
+    let mut supported_types = None;
     let mut can_rewrite = true;
     for (field, item) in fields.iter().zip(&plain.items).skip(1) {
+        let (range, quoted) = match item {
+            PlainField::Bare(range) => (range, false),
+            PlainField::Quoted(range) => (range, true),
+            PlainField::Other => {
+                kept.push(field);
+                continue;
+            }
+        };
         let Some((text, option)) = field
             .text()
-            .and_then(|text| list_option(spec, text, &given).map(|option| (text, option)))
+            .and_then(|text| list_option(spec, text, &given, quoted).map(|option| (text, option)))
             .filter(|(text, _)| !known_field(text))
         else {
             kept.push(field);
             continue;
         };
-        let order = spec.name == "sort" && option == Some("order");
-        let range = match item {
-            PlainField::Bare(range) => range,
-            PlainField::Quoted(range) if order => range,
-            _ => {
-                // A quoted option spelling can name a field. Leave ambiguous rewrites to the user.
-                if matches!(field, Value::String(_)) {
-                    can_rewrite = false;
-                }
-                kept.push(field);
-                continue;
-            }
-        };
         first.get_or_insert_with(|| range.clone());
         advised_fields.insert(text);
-        sort_order |= order;
         if shown.len() < 3 {
             shown.push(if text.len() <= LONGEST {
                 text
@@ -1562,16 +1564,19 @@ pub(super) fn unnamed_list_option<'a>(
                 "this number"
             });
         }
-        if let Some(name) = option
-            && destinations.insert(name)
-        {
-            options.push(if matches!(item, PlainField::Quoted(_)) {
-                format!("{name}={}", field.render())
-            } else {
-                format!("{name}={text}")
-            });
-        } else {
-            can_rewrite = false;
+        match option {
+            ListOption::Named(name) if destinations.insert(name) => {
+                options.push(if quoted {
+                    format!("{name}={}", field.render())
+                } else {
+                    format!("{name}={text}")
+                });
+            }
+            ListOption::UnsupportedSortType(types) => {
+                supported_types = Some(types);
+                can_rewrite = false;
+            }
+            _ => can_rewrite = false,
         }
     }
 
@@ -1611,14 +1616,12 @@ pub(super) fn unnamed_list_option<'a>(
             can_rewrite = false;
         }
     }
-    if !can_rewrite {
+    if let Some(types) = supported_types {
+        message += &format!(" Set type to one of {}.", types.join(", "));
+    } else if !can_rewrite {
         message += &other_arguments(spec);
     }
-    message += if sort_order {
-        " Use a bracketed field list to read an order word as a field."
-    } else {
-        " Quote any value you meant to read as a field name."
-    };
+    message += " Use a bracketed field list for intentional field names.";
     Some(UnnamedOptionAdvice {
         range,
         message,
