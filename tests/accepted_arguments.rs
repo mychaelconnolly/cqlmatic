@@ -27,9 +27,9 @@ fn ready(query: &str) -> Analysis {
 }
 
 #[test]
-fn top_limit_is_independent_of_sketch_precision() {
+fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
     ready("top(value, limit=1)");
-    for limit in [24576, 24577, 30000, 2147483647] {
+    for limit in [10, 24576] {
         let result = ready(&format!("top(value, limit={limit})"));
         assert!(
             result
@@ -38,7 +38,15 @@ fn top_limit_is_independent_of_sketch_precision() {
                 .any(|d| d.code == "CQL_APPROXIMATE_TOP" && d.message.contains("24,576"))
         );
     }
-    for limit in ["0", "max", "1.5", "2147483648", "9999999999999999"] {
+    for limit in [
+        "0",
+        "max",
+        "1.5",
+        "24577",
+        "30000",
+        "2147483647",
+        "2147483648",
+    ] {
         assert_eq!(
             check(&format!("top(value, limit={limit})")).outcome,
             Outcome::Invalid

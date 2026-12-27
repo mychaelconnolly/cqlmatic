@@ -22,7 +22,7 @@ fn has(result: &Analysis, code: &str) -> bool {
     result.diagnostics.iter().any(|d| d.code == code)
 }
 
-fn ready(query: &str) {
+fn ready(query: &str) -> Analysis {
     let result = check(query);
     assert_eq!(
         result.outcome,
@@ -30,6 +30,7 @@ fn ready(query: &str) {
         "{query}: {:?}",
         result.diagnostics
     );
+    result
 }
 
 fn refused(query: &str, code: &str) {
@@ -513,6 +514,65 @@ fn the_error_of_top_is_a_percentage() {
         "top(host, error=-1)",
         "top(host, error=-0.5)",
     ] {
-        refused(query, "CQL_ARGUMENT_RANGE");
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Warning
+                    && d.message.contains("top(error=...)")
+                    && d.message.contains("version 1.269 and newer")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
     }
+}
+
+#[test]
+fn check_warns_about_recent_functions_and_keeps_old_requirements_quiet() {
+    for (query, function, version) in [
+        (
+            "math:rangeOutliers(metric, low=0, high=3)",
+            "math:rangeOutliers",
+            "1.268",
+        ),
+        ("math:iqrOutliers(metric)", "math:iqrOutliers", "1.268"),
+        (
+            "math:stdDevOutliers(metric)",
+            "math:stdDevOutliers",
+            "1.268",
+        ),
+        (
+            "timeChart(span=1h, function=count(as=total)) | statistics:holtWinters(total, cycleLength=4)",
+            "statistics:holtWinters",
+            "1.269",
+        ),
+        (
+            r#"persistedAggregationTable("daily", view="sample", name=t) | readFile(t)"#,
+            "persistedAggregationTable",
+            "1.270",
+        ),
+    ] {
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Warning
+                    && d.message.contains(function)
+                    && d.message
+                        .contains(&format!("needs version {version} or newer"))),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result = ready(r#"label := coalesce([primary, "unknown"])"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_TARGET_REQUIREMENT"),
+        "{:?}",
+        result.diagnostics
+    );
 }
