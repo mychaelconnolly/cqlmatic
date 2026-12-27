@@ -3,3 +3,4 @@
 - Add reference examples for first-seen searches, process attribution and common pipeline functions.
 - Accept `fieldstats(groupBy=...)` and track the group columns it returns.
 - Explain row ordering after aggregations and use the oldest visible event when assessing a zero-result search.
+- Explain in the function records which unit prefixes `unit:convert()` reads, that `unit` in `timeChart()` and `bucket()` converts values, that `percentile()` counts from 0 to 100, and that `formatTime("%H")` writes two digits. Correct the default output names of `callFunction()` and `text:substring()`.

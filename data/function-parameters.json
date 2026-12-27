@@ -816,7 +816,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "_function",
+          "default": "_sum for sum, _avg for avg and so on",
           "omittable_name": false
         },
         {
@@ -5826,7 +5826,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "_string",
+          "default": "_substring",
           "omittable_name": false
         },
         {
