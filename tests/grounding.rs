@@ -9,9 +9,8 @@ use cqlmatic::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::Output,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -272,19 +271,7 @@ fn cli(command: &str, request: &Value, pack: &Path, json_output: bool, flags: &[
     if json_output {
         cmd.arg("--json");
     }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(request).unwrap())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    cli_support::run_with_input(&mut cmd, &serde_json::to_vec(request).unwrap())
 }
 
 #[test]
@@ -815,26 +802,16 @@ fn cli_merges_partial_policy_and_preserves_fail_on_warning() {
 #[test]
 fn jsonl_early_failures_keep_effective_flags_and_recover() {
     let mut command = cli_support::isolated_command();
-    let mut child = command
-        .args([
-            "check",
-            "--jsonl",
-            "--accept-partial-coverage",
-            "--accept-mixed-record-kinds",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    command.args([
+        "check",
+        "--jsonl",
+        "--accept-partial-coverage",
+        "--accept-mixed-record-kinds",
+    ]);
     let mut input = b"{bad}\n".to_vec();
     input.extend(vec![b'x'; MAX_REQUEST_BYTES + 1]);
     input.extend(b"\n{\"schema_version\":2,\"query\":\"count()\",\"context\":{\"require_observed\":true}}\n{\"schema_version\":1,\"query\":\"count()\"}\n");
-    // The child can emit an error before consuming the oversized request.
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().unwrap();
-    writer.join().unwrap().unwrap();
+    let out = cli_support::run_with_input(&mut command, &input);
     let results = out
         .stdout
         .split(|byte| *byte == b'\n')

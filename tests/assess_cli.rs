@@ -9,9 +9,8 @@ use cqlmatic::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -46,14 +45,7 @@ fn binary() -> cli_support::IsolatedCommand {
     cli_support::isolated_command()
 }
 fn run(mut command: cli_support::IsolatedCommand, input: &[u8]) -> Output {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
+    cli_support::run_with_input(&mut command, input)
 }
 fn result(out: &Output, code: i32) -> Value {
     assert_eq!(
