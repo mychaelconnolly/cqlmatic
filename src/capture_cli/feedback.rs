@@ -1903,77 +1903,21 @@ pub(crate) struct CaptureStatus {
     pub(crate) note: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct CheckDisagreements {
     searches: u64,
     diagnostics: BTreeMap<String, u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct DisagreementTally {
-    legacy: BTreeMap<String, u64>,
-    counts: BTreeMap<String, u64>,
-}
-
 const MAX_DISAGREEMENT_KEYS: usize = 128;
-
-pub(crate) fn legacy_check_disagreements(
-    outcomes: &mut BTreeMap<String, u64>,
-) -> BTreeMap<String, u64> {
-    let mut legacy = BTreeMap::<String, u64>::new();
-    outcomes.retain(|outcome, count| {
-        let Some(label) = outcome.strip_prefix(super::CHECK_DISAGREEMENT) else {
-            return true;
-        };
-        let (code, function) = label.split_once(' ').unwrap_or((label, ""));
-        let key = if code.starts_with("CQL_")
-            && code.len() <= 64
-            && code
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-        {
-            let name = catalog::legacy_function(function)
-                .map(|(alias, _)| alias)
-                .or_else(|| catalog::function(function).map(|function| function.name));
-            name.map_or_else(|| code.to_owned(), |name| format!("{code} {name}"))
-        } else {
-            "other diagnostics".into()
-        };
-        let total = legacy.entry(key).or_default();
-        *total = total.saturating_add(*count);
-        false
-    });
-    legacy
-}
-
-impl DisagreementTally {
-    fn merge_legacy(&mut self, legacy: BTreeMap<String, u64>) {
-        // The old keys can still be present if a writer stopped before replacing the outcome map.
-        for (label, count) in legacy {
-            let entry = self.legacy.entry(label).or_default();
-            *entry = (*entry).max(count);
-        }
-    }
-
-    fn report(mut self) -> CheckDisagreements {
-        for (label, count) in self.counts {
-            let total = self.legacy.entry(label).or_default();
-            *total = total.saturating_add(count);
-        }
-        CheckDisagreements {
-            searches: self.legacy.values().copied().fold(0, u64::saturating_add),
-            diagnostics: self.legacy,
-        }
-    }
-}
 
 fn disagreements_path(directory: &Path) -> PathBuf {
     directory.join("check-disagreements.json")
 }
 
-fn read_disagreements(path: &Path) -> Result<DisagreementTally, Diagnostic> {
+fn read_disagreements(path: &Path) -> Result<BTreeMap<String, u64>, Diagnostic> {
     if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return Ok(DisagreementTally::default());
+        return Ok(BTreeMap::new());
     }
     let bytes = storage::read_bytes(path, super::MAX_TALLY_BYTES)?;
     serde_json::from_slice(&bytes).map_err(|_| {
@@ -1981,12 +1925,7 @@ fn read_disagreements(path: &Path) -> Result<DisagreementTally, Diagnostic> {
     })
 }
 
-/// The outcome-map writer lock serializes both migration and capture updates.
-pub(crate) fn store_check_disagreements(
-    state: &Path,
-    legacy: BTreeMap<String, u64>,
-    label: Option<&str>,
-) -> Result<(), Diagnostic> {
+pub(crate) fn store_check_disagreement(state: &Path, label: &str) -> Result<(), Diagnostic> {
     let directory = feedback_directory(state).ok_or_else(|| {
         Diagnostic::error(
             "CAPTURE_TALLY",
@@ -1996,20 +1935,15 @@ pub(crate) fn store_check_disagreements(
     setup_cli::protect_directory(&directory)?;
     let path = disagreements_path(&directory);
     let writer = super::patiently(|| storage::Writer::acquire(&path))?;
-    let mut tally = read_disagreements(&path)?;
-    tally.merge_legacy(legacy);
-    if let Some(label) = label {
-        let label = if tally.counts.len() >= MAX_DISAGREEMENT_KEYS - 1
-            && !tally.counts.contains_key(label)
-        {
-            "other diagnostics"
-        } else {
-            label
-        };
-        let count = tally.counts.entry(label.into()).or_default();
-        *count = count.saturating_add(1);
-    }
-    let bytes = serde_json::to_vec_pretty(&tally).expect("Check disagreement tally serializes");
+    let mut counts = read_disagreements(&path)?;
+    let label = if counts.len() >= MAX_DISAGREEMENT_KEYS - 1 && !counts.contains_key(label) {
+        "other diagnostics"
+    } else {
+        label
+    };
+    let count = counts.entry(label.into()).or_default();
+    *count = count.saturating_add(1);
+    let bytes = serde_json::to_vec_pretty(&counts).expect("Check disagreement tally serializes");
     writer.commit_bytes(&bytes, super::MAX_TALLY_BYTES)
 }
 
@@ -2087,7 +2021,6 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         })
         .collect();
 
-    let mut legacy_disagreements = BTreeMap::new();
     let (telemetry_status, unavailable_reason, counts, outcomes, counting_period) =
         match tally_file.as_deref() {
             None => (
@@ -2106,12 +2039,11 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
                     Err(_) => ("unavailable", Some("tally-unreadable"), None, None, None),
                     Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, u64>>(&bytes) {
                         Err(_) => ("unavailable", Some("tally-invalid"), None, None, None),
-                        Ok(mut raw_counts) => {
+                        Ok(raw_counts) => {
                             let mut recorded = 0u64;
                             let mut unchanged = 0u64;
                             let mut ineligible = 0u64;
                             let mut failed = 0u64;
-                            legacy_disagreements = legacy_check_disagreements(&mut raw_counts);
                             for (key, value) in &raw_counts {
                                 match classify_outcome(key) {
                                     OutcomeCategory::Recorded => {
@@ -2198,12 +2130,16 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         )
     };
 
-    let mut disagreement_tally = feedback_dir
+    let check_disagreements = feedback_dir
         .as_deref()
         .and_then(|dir| read_disagreements(&disagreements_path(dir)).ok())
-        .unwrap_or_default();
-    disagreement_tally.merge_legacy(legacy_disagreements);
-    let check_disagreements = disagreement_tally.report();
+        .and_then(|diagnostics| {
+            let searches = diagnostics.values().copied().fold(0, u64::saturating_add);
+            (searches > 0).then_some(CheckDisagreements {
+                searches,
+                diagnostics,
+            })
+        });
     CaptureStatus {
         telemetry_status,
         unavailable_reason,
@@ -2212,7 +2148,7 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         counting_period,
         counts,
         outcomes,
-        check_disagreements: (check_disagreements.searches > 0).then_some(check_disagreements),
+        check_disagreements,
         last_outcome: meta.as_ref().and_then(|m| m.last_outcome.clone()),
         last_category: meta.as_ref().and_then(|m| m.last_category.clone()),
         in_flight: InFlightStatus {

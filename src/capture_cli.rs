@@ -41,7 +41,6 @@ use std::{
 const DEFAULT_REPOSITORY: &str = "search-all";
 const MAX_PAYLOAD_BYTES: u64 = 2 * mcp::MAX_RESULT_BYTES as u64;
 const MAX_TALLY_BYTES: u64 = 65_536;
-const CHECK_DISAGREEMENT: &str = "check-disagreement:";
 const MAX_HOOK_NOTE_BYTES: u64 = 65_536;
 const MAX_AUDIT_BYTES: u64 = 1_048_576;
 /// A file no saved observation refers to may be removed once it is this old. A running capture
@@ -1284,16 +1283,12 @@ fn tally(
             (true, counts)
         }
     };
-    let legacy = feedback::legacy_check_disagreements(&mut counts);
-    if !legacy.is_empty() {
-        feedback::store_check_disagreements(state_path, legacy, None)?;
-    }
     let count = counts.entry(outcome.into()).or_default();
     *count = count.saturating_add(1);
     let bytes = serde_json::to_vec_pretty(&counts).expect("A string-keyed count map serializes");
     writer.commit_bytes(&bytes, MAX_TALLY_BYTES)?;
-    if disagreement.is_some() {
-        let _ = feedback::store_check_disagreements(state_path, BTreeMap::new(), disagreement);
+    if let Some(label) = disagreement {
+        let _ = feedback::store_check_disagreement(state_path, label);
     }
     feedback::record_tally_metadata(state_path, outcome, existed);
     Ok(())
