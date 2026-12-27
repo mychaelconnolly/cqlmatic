@@ -984,6 +984,15 @@ impl Checker<'_> {
         let Some((start, end)) = self.stage_range else {
             return;
         };
+        if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
+            .iter_mut()
+            .find(|d| d.code == "CQL_FILTER_GLUED_TEXT")
+            && let Some(form) = advice::aggregate_stage_alias(&self.query[start..end])
+            && advice::slips::checked_replacement(self.query, start..end, &form)
+        {
+            diagnostic.message = format!("Use as= to name an aggregate result. Write {form}.");
+            return;
+        }
         let stage = &self.query[start..end];
         let command = if self.after_aggregate && stage.trim().eq_ignore_ascii_case("count") {
             None
@@ -993,6 +1002,7 @@ impl Checker<'_> {
                 start..end,
                 self.projected_input.as_ref(),
                 Some(&self.command_repairs),
+                self.after_aggregate,
             )
         };
         let recognized = command.is_some();
@@ -1699,6 +1709,18 @@ impl Checker<'_> {
                     let previous = std::mem::take(&mut self.fields);
                     self.filter(f, tables, true, false, None, false);
                     self.show_step_command(first_diagnostic);
+                    if self.advises
+                        && after_aggregate
+                        && matches!(f, Filter::Compare { op, value: Pattern::Text(_), .. } if op == "=")
+                        && let Some((start, end)) = self.stage_range
+                        && let Some(projected) = projected.as_ref()
+                        && let Some(form) =
+                            advice::aggregate_division(self.query, start..end, projected)
+                    {
+                        self.emit("CQL_FOREIGN_STEP", format!(
+                            "This step compares a field with text. To divide the aggregate results, write {form}."
+                        ), None, true);
+                    }
                     if let Some(probe) = &self.command_probe
                         && !probe.foreign.get()
                         && let Some((start, end)) = self.stage_range
@@ -1735,6 +1757,20 @@ impl Checker<'_> {
                     }
                 }
                 Step::Assign { field, value } => {
+                    if self.advises
+                        && let Value::String(text) = value
+                        && let Some(form) = advice::slips::template_format(text)
+                        && let Some((start, end)) = self.stage_range
+                    {
+                        let replacement =
+                            format!("{} := {form}", crate::language::ast::field(field));
+                        if advice::slips::checked_replacement(self.query, start..end, &replacement)
+                        {
+                            self.emit("CQL_TEXT_TEMPLATE", format!(
+                                "This assignment keeps the braces as text. To insert field values, write {form}."
+                            ), None, true);
+                        }
+                    }
                     self.output_field(field, None);
                     let previous = std::mem::take(&mut self.fields);
                     if let Value::Call(call) = value {
@@ -1870,6 +1906,30 @@ impl Checker<'_> {
                 Step::Case(branches) => {
                     let first_case = !std::mem::replace(&mut seen_case, true);
                     self.check_branch_order(branches.iter().map(retains_every_row), Some(branches));
+                    let fallback = branches
+                        .last()
+                        .and_then(|branch| advice::slips::last_case_branch(self.query, branch));
+                    if let Some((word, branch)) = &fallback {
+                        let mut message = format!(
+                            "The last branch searches event text for {}.",
+                            quote(&self.query[word.clone()])
+                        );
+                        if self.advises
+                            && let Some((start, end)) = self.stage_range
+                            && advice::slips::checked_replacement(self.query, word.clone(), "*")
+                        {
+                            message.push_str(&format!(
+                                " Write * for all other events. Write {}*{}.",
+                                &self.query[start..word.start],
+                                &self.query[word.end..end],
+                            ));
+                        } else {
+                            message.push_str(" A bare * matches all remaining events.");
+                        }
+                        self.emit(advice::slips::FALLBACK, message, None, true);
+                        self.diagnostics.last_mut().expect("just emitted").span =
+                            Some(Box::new(span(self.query, branch.start, branch.end)));
+                    }
                     let merged = self.branches(
                         branches.iter().map(|p| (p, BTreeSet::new())).collect(),
                         context,
@@ -1892,7 +1952,8 @@ impl Checker<'_> {
                             ..PipelineState::default()
                         },
                     );
-                    if !merged.unknown_rows
+                    if fallback.is_none()
+                        && !merged.unknown_rows
                         && !branches.iter().any(retains_every_row)
                         && branches.iter().any(sets_fields)
                         && !(self.nesting == 1

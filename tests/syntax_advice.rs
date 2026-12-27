@@ -266,7 +266,7 @@ const REPLACED: &[Row] = &[
     (
         "x := case { a > 5 => \"x\"; * => \"y\" }",
         "case is a step",
-        "case { a>5 | x := \"x\"; * | x := \"y\" }",
+        "case { a > 5 | x := \"x\"; * | x := \"y\" }",
     ),
     ("x += 1", "no += sign", "x := x + 1"),
     ("x := a ** 2", "no ** operator", "math:pow(a, exponent=2)"),
@@ -673,7 +673,7 @@ const SHOWN: &[Row] = &[
     (
         "x := if(a > 5) then 1 else 2",
         "takes both results",
-        "if(a > 5, then=\"x\", else=\"y\")",
+        "if(a > 5, then=1, else=2)",
     ),
     (
         "x := a > 1 and b > 2",
@@ -833,8 +833,8 @@ const BEHIND_AGGREGATE: &[(&str, &str)] = &[
     ("having _count > 5", "_count > 5"),
     ("filter _count > 5", "_count > 5"),
     ("search _count > 5", "_count > 5"),
-    ("sort _count", "sort(_count, order=asc, limit=10000)"),
-    ("sort -_count", "sort(_count, order=desc, limit=10000)"),
+    ("sort _count", "sort(_count, order=asc, limit=max)"),
+    ("sort -_count", "sort(_count, order=desc, limit=max)"),
     (
         "order by _count desc",
         "sort(_count, order=desc, limit=max)",
@@ -871,7 +871,8 @@ fn a_command_word_behind_an_aggregate_gets_its_advice() {
             error.message.ends_with(&format!(" Write {form}.")),
             "{error:?}"
         );
-        assert!(query[marked(&query, &error)].starts_with(stage));
+        let code = stage.lines().next().unwrap();
+        assert_eq!(&query[marked(&query, &error)], code);
         let written = format!("a=1 | groupBy(user) | {form}");
         assert!(!refused(&check(&written)), "{written}");
     }

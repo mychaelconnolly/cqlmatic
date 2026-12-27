@@ -554,6 +554,16 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"UserName contains "adm""#,
         r#"UserName="*adm*""#,
     ),
+    (
+        "CQL_COMMENT_TEXT",
+        "fruit=pear # count ripe fruit\n| count()",
+        "fruit=pear // count ripe fruit\n| count()",
+    ),
+    (
+        "CQL_CASE_FALLBACK",
+        "case { fruit=pear; otherwise | grade := 2 }",
+        "case { fruit=pear; * | grade := 2 }",
+    ),
     ("CQL_NULL_TEXT", "user.name is null", "not user.name=*"),
     (
         "CQL_EXPRESSION_UNIT",

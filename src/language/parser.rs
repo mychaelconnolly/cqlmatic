@@ -1,5 +1,5 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
-use super::ast::*;
+use super::{advice::slips, ast::*};
 use crate::catalog::{self, ArgumentRole};
 use crate::contracts::{
     Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16, MAX_REQUEST_BYTES, Severity,
@@ -39,6 +39,7 @@ pub(super) struct Stop {
 
 pub(super) const UNREAD: &str = "The checker cannot read the query from here on.";
 pub(super) const NO_VALUE: &str = "Expected a filter value.";
+pub(super) const AGGREGATE_ALIAS_LIST: &str = "Use ':=' aliases inside an aggregate function list.";
 pub(super) const NO_NAME: &str = "Expected an identifier.";
 pub(super) const EMPTY_STAGE: &str = "An interior pipeline stage cannot be empty.";
 pub(super) const PAREN_FILTER_CALL: &str =
@@ -469,6 +470,9 @@ fn parse_all<'a>(
         Ok(parsed) => return Ok(parsed),
         Err(stop) => stop,
     };
+    if let Some(failure) = super::advice::slip_failure(input, &stop) {
+        return Err(failure);
+    }
     // Recognize function composition only when the complete query can be parsed.
     if stop.failure.unsupported {
         match parse_pipeline(input, true, true, parameters) {
@@ -815,8 +819,12 @@ impl<'a> Parser<'a> {
     }
     /// The end of what was read, without the space and the comments behind it.
     fn end(&self) -> usize {
-        let mut end = self.input[..self.pos].trim_end().len();
-        for comment in self.comments.iter().rev() {
+        self.end_before(self.pos)
+    }
+    /// The same for what was read up to `limit`.
+    fn end_before(&self, limit: usize) -> usize {
+        let mut end = self.input[..limit].trim_end().len();
+        for comment in self.comments.iter().rev().filter(|c| c.start < limit) {
             if comment.end < end {
                 break;
             }
@@ -1200,10 +1208,7 @@ impl<'a> Parser<'a> {
                 {
                     return Err(p.link_and_function(&suffix, range.clone()));
                 }
-                let end = start
-                    + p.input[start..suffix.filter_end.unwrap_or(p.pos)]
-                        .trim_end()
-                        .len();
+                let end = p.end_before(suffix.filter_end.unwrap_or(p.pos));
                 if let (Some(step), Some(previous), Some(previous_range)) =
                     (&step, steps.last(), step_ranges.last())
                 {
@@ -1321,6 +1326,13 @@ impl<'a> Parser<'a> {
                 if self.eat("}") {
                     break;
                 }
+            }
+            if let Some(branch) = cases.last_mut()
+                && let Some((word, _)) = slips::last_case_branch(self.input, branch)
+            {
+                branch.advisories.retain(|(_, advice)| {
+                    advice.code != "CQL_BARE_FUNCTION_NAME" || advice.range.as_ref() != Some(&word)
+                });
             }
             return Ok(Some(Step::Case(cases)));
         }
@@ -1518,7 +1530,7 @@ impl<'a> Parser<'a> {
                         self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false, Some(first..first + word.len()));
                     }
                 } else if !(after_pipe
-                    && self.probe(filter_end, |p| {
+                    && self.probe(self.end_before(filter_end), |p| {
                         p.advise_borrowed_command(first, word, &filter)
                     }))
                     && let Some(hint) = bare_command_word_hint(word)
@@ -1530,7 +1542,7 @@ impl<'a> Parser<'a> {
                         ),
                         false,
                         Some(first..if borrowed_filters::extended_command(word) {
-                            first + self.input[first..filter_end].trim_end().len()
+                            self.end_before(filter_end)
                         } else {
                             first + word.len()
                         }),
@@ -1788,7 +1800,7 @@ impl<'a> Parser<'a> {
                         suffix,
                         "CQL_LINK_ORDER",
                         message,
-                        start..start + self.input[start..self.pos].trim_end().len(),
+                        start..self.end(),
                     ));
                 }
                 xs.push(filter);
@@ -1830,7 +1842,7 @@ impl<'a> Parser<'a> {
                 .filter_map(|(i, (_, others))| (!others.is_empty()).then_some(i))
                 .collect();
             let filter_end = suffix.filter_end.unwrap_or(self.pos);
-            let end = start + self.input[start..filter_end].trim_end().len();
+            let end = self.end_before(filter_end);
             let range = start..end;
             let can_rewrite = !has_position(&self.parameter_starts, &range);
             self.mixed_groups.insert(
@@ -1876,7 +1888,8 @@ impl<'a> Parser<'a> {
         };
         let op = starts[index + 1];
         let value = starts[index + 2];
-        let target_source = self.input[value..self.pos].trim_end();
+        let end = self.end();
+        let target_source = &self.input[value..end];
         if !is.eq_ignore_ascii_case("is")
             || !target.0.eq_ignore_ascii_case("null")
             || !self.input[op..value]
@@ -1887,7 +1900,6 @@ impl<'a> Parser<'a> {
             return false;
         }
         let start = starts[index] + self.input[starts[index]..op].trim_end().len() - name.len();
-        let end = value + target_source.len();
         let Some(scope) = surrounding_filter(self.input, self.stage, start..end) else {
             return false;
         };
@@ -2166,6 +2178,13 @@ impl<'a> Parser<'a> {
         self.nested(|p| {
             p.space();
             p.terms.push(p.pos);
+            if p.rest().starts_with(['#', '-'])
+                && !p.advisories.iter().rev().find(|advice| advice.code == slips::COMMENT)
+                    .and_then(|advice| advice.range.as_ref()).is_some_and(|range| range.contains(&p.pos))
+                && let Some((range, message)) = slips::comment_text(p.input, p.pos, p.stage)
+            {
+                p.advise(slips::COMMENT, message, false, Some(range));
+            }
             let bare_terms_before = p.bare_text_terms.len();
             let word_negation = p.keyword("NOT");
             if word_negation || p.eat("!") {
@@ -2338,6 +2357,16 @@ impl<'a> Parser<'a> {
             let quoted = p.rest().starts_with('"');
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
+            if !quoted && let Pattern::Text(word) = &pattern
+                && p.input[start..p.pos] == *word
+                && word.eq_ignore_ascii_case("if")
+            {
+                let mut diagnostic = Diagnostic::error("CQL_RESERVED_WORD", format!(
+                    "'{word}' is reserved. Quote it to search for text, or use if() for a conditional value."
+                ));
+                diagnostic.span = Some(Box::new(span(p.input, start, p.pos)));
+                return Err(Failure { diagnostic, unsupported: false });
+            }
             if !quoted && let Pattern::Text(word) = &pattern
                 && p.input[start..p.pos] == *word
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())
@@ -3485,7 +3514,7 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
-                    return p.fail("Use ':=' aliases inside an aggregate function list.", false);
+                    return p.fail(AGGREGATE_ALIAS_LIST, false);
                 } else if p.eat(":") {
                     p.expect("{")?;
                     let q = p.pipeline(p.named_query_kind)?;
@@ -3561,7 +3590,7 @@ impl<'a> Parser<'a> {
                     left: Box::new(left),
                     op: op.into(),
                     right: Box::new(right),
-                    range: Some(start..p.input[..p.pos].trim_end().len()),
+                    range: Some(start..p.end()),
                 };
                 word_negation = false;
             }

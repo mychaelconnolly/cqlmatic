@@ -5,14 +5,14 @@
 use super::{
     ast::*,
     parser::{
-        self, BRACKETS, COLON_CALL, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE, OPEN_REGEX,
-        PAREN_FILTER_CALL, REGEX_LINES, Stop, UNREAD,
+        self, AGGREGATE_ALIAS_LIST, BRACKETS, COLON_CALL, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE,
+        OPEN_REGEX, PAREN_FILTER_CALL, REGEX_LINES, Stop, UNREAD,
     },
     plan,
 };
 use crate::{
     catalog::{self, Effect, Function},
-    contracts::DiagnosticClass,
+    contracts::{Diagnostic, DiagnosticClass},
 };
 use std::{collections::BTreeSet, net::IpAddr, ops::Range};
 
@@ -20,6 +20,7 @@ mod arguments;
 mod commands;
 pub(super) mod filter_scope;
 pub(super) mod names;
+pub(super) mod slips;
 
 pub(super) use arguments::{ArgumentForm, argument_form};
 
@@ -46,7 +47,8 @@ pub(super) fn amend_step_failure(input: &str, stage: usize, mut failure: Failure
         {
             failure.diagnostic.message = message;
             failure.diagnostic.span = Some(Box::new(span(input, stage, stage + len)));
-        } else if let Some(mut message) = step_command(input, stage..stage + len, None, None) {
+        } else if let Some(mut message) = step_command(input, stage..stage + len, None, None, false)
+        {
             add_example(&tail[..len], &mut message);
             failure.diagnostic.message = message;
             failure.diagnostic.span = Some(Box::new(span(input, stage, stage + len)));
@@ -72,19 +74,20 @@ fn command_stage_ranges(input: &str, stage: usize) -> Option<Vec<Range<usize>>> 
         if length == 0 {
             return None;
         }
-        let end = start + rest[..length].trim_end().len();
-        ranges.push(start..end);
+        ranges.push(start..start + length);
         rest = &rest[length..];
     }
 }
 
+/// The length of the step that starts `source`, without the space and the comments behind it.
 fn command_stage_length(source: &str) -> usize {
     let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+    let mut end = 0;
     let mut chars = source.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         if !quoted {
             match ch {
-                '|' | '}' | ';' | '\n' if depth == 0 => return index,
+                '|' | '}' | ';' | '\n' if depth == 0 => return end,
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth = depth.saturating_sub(1),
                 '/' => {
@@ -93,7 +96,8 @@ fn command_stage_length(source: &str) -> usize {
                     let trivia = before.is_empty()
                         || before.ends_with(char::is_whitespace)
                         || before.ends_with(['(', '{', '[', ',']);
-                    let skip = trivia.then(|| comment(rest)).flatten().or_else(|| {
+                    let comment = trivia.then(|| comment(rest)).flatten();
+                    let skip = comment.or_else(|| {
                         let before = before.trim_end();
                         if before.is_empty() || before.ends_with(['=', '(']) {
                             parser::regex_delimiter(&rest[1..]).ok().map(|end| end + 2)
@@ -105,6 +109,10 @@ fn command_stage_length(source: &str) -> usize {
                         while chars.peek().is_some_and(|(next, _)| *next < index + skip) {
                             chars.next();
                         }
+                        if comment.is_none() {
+                            end = index + skip;
+                        }
+                        continue;
                     }
                 }
                 _ => {}
@@ -114,8 +122,11 @@ fn command_stage_length(source: &str) -> usize {
             quoted = !quoted;
         }
         escaped = quoted && ch == '\\' && !escaped;
+        if !ch.is_whitespace() {
+            end = index + ch.len_utf8();
+        }
     }
-    source.len()
+    end
 }
 
 /// The wrong part and the message.
@@ -156,6 +167,24 @@ const SIGNS: [(&str, &str, &str); 15] = [
     ("<", "<", "<"),
     (">", ">", ">"),
 ];
+
+pub(super) fn slip_failure(input: &str, stop: &Stop) -> Option<Failure> {
+    if let Some(failure) = slips::comment_failure(input, stop) {
+        return Some(failure);
+    }
+    let (range, mut message) = commands::slips::repair(input, stop)?;
+    if stop.failure.diagnostic.message == AGGREGATE_ALIAS_LIST {
+        message.insert_str(0, &format!("{AGGREGATE_ALIAS_LIST} "));
+    }
+    let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+    diagnostic.span = Some(Box::new(span(input, range.start, range.end)));
+    Some(Failure {
+        diagnostic,
+        unsupported: false,
+    })
+}
+
+pub(super) use commands::slips::{aggregate_division, aggregate_stage_alias};
 
 /// The failure with a message that says what to write, where the text shows the form without doubt.
 pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
@@ -565,6 +594,34 @@ fn named(text: &str, name: &str) -> Option<String> {
         format!("{open}{separator}as={name})"),
         "count(as=n)",
     ))
+}
+
+/// The grouping call that comes first, with the other calls behind the ones in its `function=`.
+fn with_functions(calls: &[String]) -> Option<String> {
+    let (first, others) = calls.split_first()?;
+    let (name, arguments) = first.strip_suffix(')')?.split_once('(')?;
+    let name = catalog::function(name)?.name;
+    if !matches!(name, "groupBy" | "bucket" | "timeChart") {
+        return None;
+    }
+    let mut functions = Vec::new();
+    let mut arguments = parts(arguments);
+    arguments.retain(|part| match part.split_once('=') {
+        Some((name, value)) if name.trim() == "function" => {
+            let list = value.trim().strip_prefix('[');
+            functions.push(list.and_then(|v| v.strip_suffix(']')).unwrap_or(value));
+            false
+        }
+        _ => true,
+    });
+    functions.extend(others.iter().map(String::as_str));
+    let list = functions.join(", ");
+    let list = match functions.len() {
+        1 => format!("function={list}"),
+        _ => format!("function=[{list}]"),
+    };
+    arguments.push(&list);
+    Some(format!("{name}({})", arguments.join(", ")))
 }
 
 /// The CQL form of a stage such as `sort -_count`, `fields a, b`, `limit 5` or `where a > 5`, if
@@ -1499,7 +1556,7 @@ impl<'a> Reader<'a> {
     /// `eval x := 5`, `eval(x := 5)`, `let x = a / 2`
     fn eval(&self) -> Option<Advice> {
         let word = self.word(self.stage);
-        let known = ["let", "eval", "extend", "set"];
+        let known = ["let", "var", "const", "eval", "extend", "set"];
         known
             .iter()
             .find(|known| word.eq_ignore_ascii_case(known))?;
@@ -1714,7 +1771,21 @@ impl<'a> Reader<'a> {
     fn grouped(&self, call: Range<usize>, by: usize, name: Option<Range<usize>>) -> Option<Advice> {
         let text = self.text(call.clone());
         aggregate(text.split('(').next()?)?;
-        let mut names = vec![self.name(self.skip(by))?];
+        let (names, end) = self.names(by)?;
+        let function = match name {
+            Some(name) => named(text, self.text(name))?,
+            None => text.into(),
+        };
+        let own = format!("groupBy([{names}], function={function})");
+        let cql = passing(own, "groupBy(user, function=count())");
+        Some((
+            call.start..end,
+            format!("CQL groups with groupBy(). Write {cql}."),
+        ))
+    }
+    /// The names from `start` on with commas between them, and their end.
+    fn names(&self, start: usize) -> Option<(String, usize)> {
+        let mut names = vec![self.name(self.skip(start))?];
         while let end = self.skip(names.last()?.end)
             && self.rest(end).starts_with(',')
         {
@@ -1722,16 +1793,83 @@ impl<'a> Reader<'a> {
         }
         let end = names.last()?.end;
         let names: Vec<_> = names.into_iter().map(|name| self.text(name)).collect();
-        let function = match name {
-            Some(name) => named(text, self.text(name))?,
-            None => text.into(),
+        Some((names.join(", "), end))
+    }
+    /// The aggregate at `start`, with the name in `n := count()` as its argument, and its end.
+    fn aggregate(&self, start: usize) -> Option<(String, usize)> {
+        let (end, comparison) = self.step(start)?;
+        let name = self.name(start)?;
+        let sign = self.skip(name.end);
+        let call = match self.rest(sign).starts_with(":=") {
+            true => named(self.text(self.skip(sign + 2)..end), self.text(name))?,
+            false => self.text(start..end).into(),
         };
-        let own = format!("groupBy([{}], function={function})", names.join(", "));
-        let cql = passing(own, "groupBy(user, function=count())");
-        Some((
-            call.start..end,
-            format!("CQL groups with groupBy(). Write {cql}."),
-        ))
+        aggregate(call.split('(').next()?)?;
+        (!comparison).then_some((call, end))
+    }
+    /// Aggregates with only `sign` between them: `count(), sum(bytes) by host`,
+    /// `groupBy(host), sum(bytes)`, `function={count(), sum(bytes)}`.
+    fn side_by_side(&self, start: usize, sign: &str) -> Option<Advice> {
+        let single = |call: &String| {
+            parser::read_expression(call, 0, 9)
+                .is_some_and(|(call, _)| super::validate::single_aggregate(&call))
+        };
+        let (first, mut end) = self.aggregate(start)?;
+        let mut calls = vec![first];
+        while let next = self.skip(end)
+            && self.rest(next).starts_with(sign)
+            && let Some((call, call_end)) = self.aggregate(self.skip(next + sign.len()))
+        {
+            calls.push(call);
+            end = call_end;
+        }
+        if calls.len() == 1 || !calls[1..].iter().all(single) {
+            return None;
+        }
+        let list = format!("[{}]", calls.join(", "));
+        let mut range = start..end;
+        let mut next = self.skip(end);
+        let mut step = format!("stats(function={list})");
+        let brace = self.text(0..start).trim_end().strip_suffix('{');
+        let (fact, general) = if !single(&calls[0]) {
+            step = with_functions(&calls)?;
+            (
+                "groupBy(), bucket() and timeChart() take aggregates in function=.",
+                "groupBy(user, function=[count(as=n), sum(a, as=total)])",
+            )
+        } else if self.is_word(next, "by") {
+            let (names, names_end) = self.names(next + 2)?;
+            range.end = names_end;
+            next = self.skip(names_end);
+            step = format!("groupBy([{names}], function={list})");
+            (
+                "CQL groups with groupBy().",
+                "groupBy(user, function=[count(as=n), sum(a, as=total)])",
+            )
+        } else if let Some(before) = brace
+            && before.trim_end().ends_with(['=', '(', ','])
+            && self.rest(next).starts_with('}')
+        {
+            let cql = if ready(&step) {
+                &list
+            } else {
+                "[count(as=n), sum(a, as=total)]"
+            };
+            let message = format!("A list of functions stands in brackets. Write {cql}.");
+            return Some((before.len()..next + 1, message));
+        } else {
+            (
+                "Aggregates over the same events stand in one list.",
+                "stats(function=[count(as=n), sum(a, as=total)])",
+            )
+        };
+        let rest = self.rest(next);
+        let cql = if (rest.is_empty() || rest.starts_with(['|', '}'])) && ready(&step) {
+            step
+        } else {
+            format!("{SUCH}{general}")
+        };
+        Some((range, format!("{fact} Write {cql}.")))
     }
     /// The end of a comparison, an assignment or a function call that starts at `start`, and
     /// whether it is a comparison.
@@ -1796,9 +1934,13 @@ impl<'a> Reader<'a> {
                 format!("A comma does not stand between filters. {how}"),
             ));
         }
-        let cql = example(format!("{left} | {right}"), "x := 5 | y := 6");
-        let message = format!("A {name} does not stand between steps. Write a pipe, as in {cql}.");
-        Some((range, message))
+        let fact = format!("A {name} does not stand between steps.");
+        if let Some((range, advice)) = self.side_by_side(start, self.text(range.clone())) {
+            return Some((range, format!("{fact} {advice}")));
+        }
+        let piped = Some(format!("{left} | {right}")).filter(|own| ready(own));
+        let cql = piped.as_deref().unwrap_or("x := 5 | y := 6");
+        Some((range, format!("{fact} Write a pipe, as in {cql}.")))
     }
     /// `user="a" || host="b"`
     fn double_pipe(&self) -> Option<Advice> {
@@ -1831,13 +1973,17 @@ impl<'a> Reader<'a> {
             return None;
         }
         let (step, following) = (self.text(self.stage..end), self.text(self.pos..next));
-        let cql = example(format!("{step} | {following}"), "count(as=n) | n>5");
-        let mut message =
-            format!("A step ends before this. Write a pipe between the two, as in {cql}.");
+        let (range, advice) = self.side_by_side(self.stage, "").unwrap_or_else(|| {
+            let piped = Some(format!("{step} | {following}")).filter(|own| ready(own));
+            let cql = piped.as_deref().unwrap_or("count(as=n) | n>5");
+            let advice = format!("Write a pipe between the two, as in {cql}.");
+            (self.pos..next, advice)
+        });
+        let mut message = format!("A step ends before this. {advice}");
         if self.text(end..self.pos).contains('\n') {
             message += " Check two separate queries one at a time.";
         }
-        Some((self.pos..next, message))
+        Some((range, message))
     }
     /// `aid=<aid>`
     fn placeholder(&self) -> Option<Advice> {

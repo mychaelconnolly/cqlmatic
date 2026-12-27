@@ -121,12 +121,13 @@ pub(super) fn sort(
     source: &str,
     bucketed: bool,
     previous_aggregate: Option<&str>,
+    implicit_limit: &str,
 ) -> Option<String> {
     let arguments = words_with_commas(source, true);
     let (mut rest, mut default, mut limit) = match arguments.as_slice() {
         [by, tail @ ..] if by.eq_ignore_ascii_case("by") => (tail, "desc", "max".to_owned()),
         tail if command == "order" => (tail, "desc", "max".to_owned()),
-        tail => (tail, "asc", "10000".to_owned()),
+        tail => (tail, "asc", implicit_limit.to_owned()),
     };
     if command == "sort"
         && let [count, tail @ ..] = rest

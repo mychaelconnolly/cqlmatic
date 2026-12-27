@@ -613,34 +613,35 @@ fn list_spellings_follow_each_functions_argument_contract() {
 
 #[test]
 fn an_output_name_before_an_unnamed_aggregate_needs_brackets() {
+    let brackets = ", or put brackets around the whole list";
     for (query, rewrite) in [
-        ("stats(total:=count())", "count(as=\"total\")"),
-        ("stats(total := count( ) )", "count(as=\"total\")"),
+        ("stats(total:=count())", "stats(count(as=total))".into()),
+        ("stats(total := count( ) )", "stats(count(as=total))".into()),
         (
             "stats(total:=count(), peak:=max(quantity))",
-            "count(as=\"total\")",
+            format!("count(as=\"total\"){brackets}"),
         ),
         (
             "stats(total:=count(), max(quantity))",
-            "count(as=\"total\")",
+            "stats(count(as=total), max(quantity))".into(),
         ),
         (
             "stats(count(as=total), peak:=max(quantity))",
-            "max(quantity, as=\"peak\")",
+            format!("max(quantity, as=\"peak\"){brackets}"),
         ),
         (
             "head(10) | partition(total:=count(), condition=test(quantity>0))",
-            "count(as=\"total\")",
+            "partition(count(as=total), condition=test(quantity>0))".into(),
         ),
         (
             "head(10) | accumulate(total:=sum(quantity))",
-            "sum(quantity, as=\"total\")",
+            "accumulate(sum(quantity, as=total))".into(),
         ),
     ] {
         let result = expect(query, Outcome::Invalid);
         let message = &result.diagnostics[0].message;
         assert!(
-            message.contains(rewrite) && message.contains("brackets around the whole list"),
+            message.contains(&format!(" Write {rewrite}.")),
             "{query}: {message}"
         );
     }

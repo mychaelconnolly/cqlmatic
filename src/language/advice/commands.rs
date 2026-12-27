@@ -5,6 +5,7 @@ use std::cell::OnceCell;
 mod assignments;
 mod conditions;
 mod row_forms;
+pub(super) mod slips;
 use assignments::{assignment_form, assignments, elapsed_seconds, rescales_own_value};
 use conditions::{
     comparison, has_time_operand, mentions_any, mentions_location_column, single_search_text,
@@ -18,6 +19,7 @@ pub(in crate::language) fn message(
     range: Range<usize>,
     projected: Option<&BTreeSet<String>>,
     repairs: Option<&CommandRepairs<'_>>,
+    after_aggregate: bool,
 ) -> Option<String> {
     let source = query.get(range.clone())?;
     let after_pipe = query[..range.start].trim_end().ends_with('|');
@@ -42,6 +44,10 @@ pub(in crate::language) fn message(
     }
     if is_location_command(source) && mentions_location_column(&query[range.end..]) {
         advice.forms = [None, None];
+    }
+    let (command, body) = command_parts(source);
+    if after_aggregate && command.eq_ignore_ascii_case("sort") {
+        advice.forms[0] = sort("sort", body, bucketed, None, "max");
     }
     match_count_name(&mut advice, source, &query[range.end..]);
     if let Some(form) = advice.forms[0].as_deref()
@@ -336,10 +342,15 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
                     fallback
                 }
             };
+            let own_reason = if own.as_ref().is_some_and(|form| form.starts_with("bucket(")) {
+                "Use bucket() to aggregate by time interval."
+            } else {
+                why
+            };
             return Some(Suggestion {
                 why,
                 intro: [
-                    intro(&own, why),
+                    intro(&own, own_reason),
                     intro(
                         &aliased,
                         if names_aggregate(&arguments, &["list", "make_list"]) {
@@ -377,7 +388,9 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
                 own,
             )
         }
-        "let" | "set" | "extend" | "eval" if after_pipe => {
+        "let" | "var" | "const" | "set" | "extend" | "eval"
+            if after_pipe || matches!(command.as_str(), "var" | "const") =>
+        {
             let pairs = assignments(body)?;
             let forms: Option<Vec<_>> = pairs
                 .iter()
@@ -451,7 +464,7 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
         }
         "sort" | "order" => (
             "Use sort() to order rows.",
-            sort(&command, body, bucketed, None),
+            sort(&command, body, bucketed, None, "10000"),
         ),
         "head" | "take" | "limit" | "tail" => {
             let function = if command == "tail" { "tail" } else { "head" };
@@ -1097,21 +1110,43 @@ fn repair(query: &str, ranges: &[Range<usize>]) -> Option<Vec<RepairedStep>> {
             continue;
         };
         preserve_elapsed_units(&mut advice, source, &shifted_fields);
-        if advice.forms[0].is_none() {
-            let (command, body) = command_parts(translated_source);
-            if command.eq_ignore_ascii_case("sort") || command.eq_ignore_ascii_case("order") {
-                let previous = ranges[..index]
-                    .iter()
-                    .rev()
-                    .map(|range| &query[range.clone()])
-                    .find(|source| {
-                        matches!(
-                            command_parts(source).0.to_ascii_lowercase().as_str(),
-                            "stats" | "summarize"
-                        )
-                    });
-                advice.forms[0] = sort(&command.to_ascii_lowercase(), body, bucketed, previous);
-            }
+        let (command, body) = command_parts(translated_source);
+        let sorted = command.eq_ignore_ascii_case("sort");
+        let ordered = command.eq_ignore_ascii_case("order");
+        let native_aggregate = sorted
+            && ranges[..index].iter().rev().any(|prior| {
+                let text = &query[prior.clone()];
+                text.contains('(')
+                    && parser::read_query(text).is_some_and(|pipeline| {
+                        pipeline.steps.iter().any(|step| match step {
+                            Step::Call(call) => catalog::function(&call.name)
+                                .is_some_and(|function| function.effect == Effect::Aggregate),
+                            Step::Assign { value, .. } => {
+                                catalog::assigned_aggregate(value).is_some()
+                            }
+                            _ => false,
+                        })
+                    })
+            });
+        if native_aggregate || (sorted || ordered) && advice.forms[0].is_none() {
+            let previous = ranges[..index]
+                .iter()
+                .rev()
+                .map(|range| &query[range.clone()])
+                .find(|source| {
+                    matches!(
+                        command_parts(source).0.to_ascii_lowercase().as_str(),
+                        "stats" | "summarize"
+                    )
+                });
+            let implicit_limit = if native_aggregate { "max" } else { "10000" };
+            advice.forms[0] = sort(
+                &command.to_ascii_lowercase(),
+                body,
+                bucketed,
+                previous,
+                implicit_limit,
+            );
         }
         let location = is_location_command(source);
         if location {
@@ -1240,7 +1275,10 @@ fn choice_ready(query: &str, ranges: &[Range<usize>], choices: &[(usize, &Candid
     let mut inputs = Vec::with_capacity(choices.len());
     let mut choices = choices.iter().peekable();
     let mut prior = 0;
-    let separator = |text: &str| text.chars().all(|c| c == '|' || c.is_whitespace());
+    let separator = |text: &str| {
+        let text = without_comments(text);
+        text.chars().all(|c| c == '|' || c.is_whitespace())
+    };
     for (index, range) in ranges.iter().enumerate() {
         let gap = &query[prior..range.start];
         let choice = choices
@@ -1519,8 +1557,7 @@ impl ReplacementFields {
                     self.write(to.into())?;
                 }
             }
-            "head" | "tail" => self.read("@timestamp"),
-            "parseJson" | "accumulate" => {}
+            "head" | "tail" | "parseJson" | "accumulate" => {}
             "count" | "sum" | "avg" | "min" | "max" => {
                 let (outputs, _) = catalog::aggregate_outputs(call)?;
                 for output in outputs {
