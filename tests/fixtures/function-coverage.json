@@ -3118,7 +3118,7 @@
       ],
       "placement": "independent-source",
       "query": "readFile(\"first.csv\", \"second.csv\")",
-      "canonical": "readFile(\"first.csv\", \"second.csv\")"
+      "canonical": "readFile([\"first.csv\", \"second.csv\"])"
     },
     {
       "id": "readFile-table",

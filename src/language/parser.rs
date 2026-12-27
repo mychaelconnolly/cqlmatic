@@ -1,6 +1,6 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
 use super::ast::*;
-use crate::catalog::ArgumentRole;
+use crate::catalog::{self, ArgumentRole};
 use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
 use std::ops::Range;
 
@@ -2113,8 +2113,11 @@ impl Parser<'_> {
             p.pos += 1;
             let mut args = Vec::new();
             let mut positional = 0;
+            let spec = catalog::function(&name);
+            let list = spec.and_then(catalog::Function::unnamed_list);
+            let mut field_ranges = Vec::new();
+            let mut list_alias = None;
             if !p.eat(")") {
-                let spec = crate::catalog::function(&name);
                 loop {
                     p.space();
                     let before = p.pos;
@@ -2142,7 +2145,7 @@ impl Parser<'_> {
                             spec.positional
                                 .get(positional)
                                 .copied()
-                                .or_else(|| (spec.name == "select").then_some("fields"))
+                                .or_else(|| list.map(|(name, _)| name))
                         })
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
@@ -2165,11 +2168,21 @@ impl Parser<'_> {
                         },
                         None => ExpressionContext::Value,
                     });
+                    p.space();
                     let value_start = p.pos;
+                    let unnamed = argname.is_none();
+                    let alias = if unnamed && parentheses == 0 && matches!(list, Some((_, "g"))) {
+                        p.aggregate_alias()?
+                    } else {
+                        None
+                    };
                     let mut value = if parameter == Some("format")
                         && let Some(format) = p.bare_format()
                     {
                         Value::Word(format)
+                    } else if let Some(alias) = alias {
+                        list_alias.get_or_insert(value_start);
+                        alias
                     } else {
                         p.expression_in_context(0, context)?
                     };
@@ -2213,10 +2226,25 @@ impl Parser<'_> {
                     ) {
                         p.mark_compared_string(&value, value_start);
                     }
+                    if unnamed && matches!(list, Some((_, "F" | "A"))) {
+                        let width = p.input[value_start..p.pos]
+                            .trim_end_matches(query_space)
+                            .len();
+                        field_ranges.push(value_start..value_start + width);
+                        if let Value::Unary { op, value: operand } = &value
+                            && op == "-"
+                            && let Value::Number(number) = operand.as_ref()
+                            && p.input[value_start..p.pos]
+                                .strip_prefix('-')
+                                .is_some_and(|text| text.starts_with(number))
+                        {
+                            value = Value::Number(format!("-{number}"));
+                        }
+                    }
                     for _ in 0..parentheses {
                         p.expect(")")?;
                     }
-                    positional += usize::from(argname.is_none());
+                    positional += usize::from(unnamed);
                     args.push(Arg {
                         name: argname,
                         value,
@@ -2227,11 +2255,42 @@ impl Parser<'_> {
                     p.expect(",")?;
                 }
             }
-            if name.eq_ignore_ascii_case("select") && args.len() > 1 && positional == args.len() {
-                args = vec![Arg {
-                    name: None,
-                    value: Value::Array(args.into_iter().map(|arg| arg.value).collect()),
-                }];
+            if positional > 1
+                && let Some((spec, (_, kind))) = spec.zip(list)
+                && args[..positional]
+                    .iter()
+                    .all(|arg| arg.name.is_none() && plain_list_item(&arg.value, kind))
+            {
+                if matches!(kind, "F" | "A") {
+                    if let Some((index, token, message)) =
+                        super::advice::unnamed_list_option(spec, &args, positional)
+                    {
+                        let mut range = field_ranges[index].clone();
+                        if p.input[range.clone()].starts_with(token) {
+                            range.end = range.start + token.len();
+                        }
+                        p.advise("CQL_UNNAMED_LIST_OPTION", message, false, Some(range));
+                    }
+                    for arg in &mut args[..positional] {
+                        arg.value = match &mut arg.value {
+                            Value::Number(number) => Value::String(std::mem::take(number)),
+                            Value::Bool(value) => Value::String(value.to_string()),
+                            _ => continue,
+                        };
+                    }
+                }
+                let items = args.drain(..positional).map(|arg| arg.value).collect();
+                let value = Value::Array(items);
+                p.nested(|p| {
+                    if p.depth + value_depth(&value) > MAX_DEPTH {
+                        return p.fail("CQL nesting or node budget exceeded.", true);
+                    }
+                    Ok(())
+                })?;
+                args.insert(0, Arg { name: None, value });
+            } else if let Some(start) = list_alias {
+                p.pos = start;
+                return p.fail("Use ':=' aliases inside an aggregate function list.", false);
             }
             p.last_call = start..p.pos;
             Ok(Call {
@@ -2404,6 +2463,12 @@ impl Parser<'_> {
         Ok(attributes)
     }
     fn aggregate_list_item(&mut self) -> Result<Value> {
+        match self.aggregate_alias()? {
+            Some(alias) => Ok(alias),
+            None => self.expression(0),
+        }
+    }
+    fn aggregate_alias(&mut self) -> Result<Option<Value>> {
         self.space();
         let start = self.pos;
         if let Ok(alias) = self.identifier()
@@ -2419,7 +2484,7 @@ impl Parser<'_> {
                     name: Some("as".into()),
                     value: Value::String(alias),
                 });
-                return Ok(Value::Call(call));
+                return Ok(Some(Value::Call(call)));
             }
             self.space();
             return self.fail(
@@ -2428,7 +2493,7 @@ impl Parser<'_> {
             );
         }
         self.rewind(start);
-        self.expression(0)
+        Ok(None)
     }
     fn mark_compared_string(&mut self, value: &Value, start: usize) {
         if matches!(value, Value::String(_))
@@ -2738,6 +2803,20 @@ impl Parser<'_> {
             }
             Ok((left, word_negation))
         })
+    }
+}
+
+fn plain_list_item(value: &Value, kind: &str) -> bool {
+    match kind {
+        "F" | "A" => matches!(
+            value,
+            Value::Word(_)
+                | Value::String(_)
+                | Value::Number(_)
+                | Value::Bool(_)
+                | Value::Parameter(_)
+        ),
+        _ => !matches!(value, Value::Array(_)),
     }
 }
 

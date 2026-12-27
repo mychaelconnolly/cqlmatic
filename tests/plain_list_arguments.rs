@@ -1,6 +1,9 @@
 use cqlmatic::{
     app,
-    contracts::{Analysis, CheckRequest, Cloud, Context, EnvironmentId, Outcome, Severity},
+    contracts::{
+        Analysis, Argument, CheckRequest, Cloud, Context, EnvironmentId, Expression, GenerateInput,
+        GenerateRequest, Outcome, Plan, Scalar, Severity, Stage,
+    },
     environment::{Pack, PackData},
 };
 use serde_json::json;
@@ -28,7 +31,7 @@ fn leading_plain_values_work_like_a_bracketed_list() {
     for query in [
         "groupBy(account, region, function=max(size), limit=max)",
         "select(account, region) | region=*",
-        "concat(account, \"-\" , region, as=key) | key=*",
+        "concat(account, \"-\", region, as=key) | key=*",
         "output := coalesce(lower(primary_key), spare_key + 1, \"missing\")",
         "value := coalesce(primary_key, 42)",
         "kvParse(left_payload, right_payload)",
@@ -38,6 +41,55 @@ fn leading_plain_values_work_like_a_bracketed_list() {
     ] {
         expect(query, Outcome::Ready);
     }
+}
+
+#[test]
+fn typed_plans_keep_their_list_contract_and_generate_brackets() {
+    let generate = |function: &str, values: Vec<Expression>| {
+        app::generate(
+            GenerateRequest {
+                schema_version: 1,
+                id: None,
+                context: Context::default(),
+                input: GenerateInput::Plan {
+                    plan: Plan {
+                        steps: vec![Stage::Call {
+                            function: function.into(),
+                            args: values
+                                .into_iter()
+                                .map(|value| Argument { name: None, value })
+                                .collect(),
+                        }],
+                        ..Plan::default()
+                    },
+                },
+            },
+            None,
+        )
+    };
+    let fields = ["account", "region"]
+        .map(|name| Expression::Field { name: name.into() })
+        .to_vec();
+    let bad = generate("groupBy", fields.clone());
+    assert_eq!(bad.outcome, Outcome::Invalid, "{:?}", bad.diagnostics);
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ARGUMENT_COUNT")
+    );
+    let good = generate("groupBy", vec![Expression::Array { items: fields }]);
+    assert_eq!(good.outcome, Outcome::Ready, "{:?}", good.diagnostics);
+    assert_eq!(good.query.as_deref(), Some("groupBy([account, region])"));
+
+    let files = ["places.csv", "regions.csv"].map(|name| Expression::Literal {
+        value: Scalar::Text(name.into()),
+    });
+    let good = generate("readFile", files.to_vec());
+    assert_eq!(good.outcome, Outcome::Ready, "{:?}", good.diagnostics);
+    assert_eq!(
+        good.query.as_deref(),
+        Some("readFile([\"places.csv\", \"regions.csv\"])")
+    );
 }
 
 #[test]
@@ -151,6 +203,8 @@ fn every_list_item_is_checked() {
 fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
     for (query, value, rewrite) in [
         ("top(account, 10)", "10", "top(account, limit=10)"),
+        ("sort(account, DESC)", "DESC", "sort(account, order=DESC)"),
+        ("sort(account, true)", "true", "sort(account, reverse=true)"),
         (
             "sort(account, region, desc)",
             "desc",
@@ -180,6 +234,10 @@ fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
     }
     expect("sort([account, desc])", Outcome::Ready);
     expect("top(account, \"10\")", Outcome::Ready);
+    let signed = expect("table(account, -10)", Outcome::NeedsFix);
+    assert!(signed.diagnostics.iter().any(|d| {
+        d.code == "CQL_UNNAMED_LIST_OPTION" && d.message.contains("reads -10 as a field name")
+    }));
     expect(
         "top(account, 10) // cqlmatic accept CQL_UNNAMED_LIST_OPTION: The numeric field is intentional",
         Outcome::Ready,

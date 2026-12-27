@@ -2544,25 +2544,6 @@ impl Checker<'_> {
             return BTreeMap::new();
         };
         let spec = resolved.function;
-        if spec.name == "readFile" {
-            for (_, value) in resolved
-                .ordered
-                .iter()
-                .filter(|(name, _)| name == "file")
-                .skip(1)
-            {
-                if has_parameter(value) {
-                    self.parameters(value, tables);
-                } else if !argument_type(value, "S") {
-                    self.emit(
-                        "CQL_ARGUMENT_TYPE",
-                        "readFile resource arguments must be file/table names or lists of names.",
-                        Some(c),
-                        false,
-                    );
-                }
-            }
-        }
         let mut counted = false;
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {

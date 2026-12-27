@@ -1,0 +1,2 @@
+- Check queries with consecutive unnamed list items such as `coalesce(primary, fallback)` and `groupBy(account, region, limit=max)`. Every item receives the same checks as an item in a bracketed list.
+- Report a blocking warning with a named-argument fix when a field in an unnamed list looks like an option, as in `top(account, 10)`.

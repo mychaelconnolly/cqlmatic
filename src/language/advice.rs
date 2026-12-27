@@ -1430,10 +1430,10 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call) -> St
     if let Some(own) = named_arguments(spec, query, call).filter(|own| passes(own)) {
         return format!("{allowed} Write {own}.");
     }
-    let list = format!("{}([a, b])", spec.name);
-    let mut unnamed = call.args.iter().filter(|arg| arg.name.is_none());
-    if unnamed.all(|arg| matches!(arg.value, Value::Word(_))) && passes(&list) {
-        return format!("{allowed} Write several as one list, as in {list}.");
+    if let Some((name, _)) = spec.unnamed_list() {
+        return format!(
+            "{allowed} Pass {name} as one list, or put all its individual values before the named arguments."
+        );
     }
     let others: Vec<_> = spec
         .arguments
@@ -1445,6 +1445,75 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call) -> St
         [] => format!("{allowed} It has no other argument."),
         others => format!("{allowed} Its other arguments are {}.", others.join(", ")),
     }
+}
+
+/// An unquoted field that looks like a named option in an unnamed list.
+pub(super) fn unnamed_list_option<'a>(
+    spec: &Function,
+    args: &'a [Arg],
+    count: usize,
+) -> Option<(usize, &'a str, String)> {
+    let given: BTreeSet<&str> = args[count..]
+        .iter()
+        .filter_map(|arg| arg.name.as_deref())
+        .collect();
+    let rules = catalog::parameter_rules(spec.name);
+    let (index, value, option) = args[..count].iter().enumerate().find_map(|(index, arg)| {
+        let value = match &arg.value {
+            Value::Number(value) => {
+                let limit = (matches!(spec.argument_kind("limit"), Some("i" | "l"))
+                    && !given.contains("limit"))
+                .then_some("limit");
+                return Some((index, value.as_str(), limit));
+            }
+            Value::Word(value) => value,
+            Value::Bool(true) => "true",
+            Value::Bool(false) => "false",
+            _ => return None,
+        };
+        rules
+            .iter()
+            .find(|rule| {
+                !given.contains(rule.name.as_str())
+                    && (rule.choices.iter().any(|choice| choice == value)
+                        || rule.name == "order"
+                            && ["asc", "desc", "ascending", "descending"]
+                                .iter()
+                                .any(|choice| choice.eq_ignore_ascii_case(value)))
+            })
+            .map(|rule| (index, value, Some(rule.name.as_str())))
+    })?;
+    let shown = if value.len() <= LONGEST {
+        value
+    } else {
+        "this number"
+    };
+    let mut message = format!("{}() reads {shown} as a field name.", spec.name);
+    if let Some(option) = option {
+        let fields: Vec<_> = args[..count]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, arg)| arg.value.render())
+            .collect();
+        let fields = if let [field] = fields.as_slice() {
+            field.clone()
+        } else {
+            format!("[{}]", fields.join(", "))
+        };
+        let mut parts = vec![fields, format!("{option}={value}")];
+        parts.extend(args[count..].iter().map(|arg| {
+            let name = arg.name.as_deref().unwrap_or_default();
+            format!("{}={}", field(name), arg.value.render())
+        }));
+        let suggestion = format!("{}({})", spec.name, parts.join(", "));
+        if passes(&suggestion) {
+            message += &format!(" To set {option}, write {suggestion}.");
+            return Some((index, value, message));
+        }
+    }
+    message += " Quote it if you meant to read that field.";
+    Some((index, value, message))
 }
 
 /// The names that people leave out, in the order of their values.

@@ -130,9 +130,6 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         }
         let name = if let Some(name) = &arg.name {
             name.as_str()
-        } else if function.name == "readFile" && position > 0 {
-            position += 1;
-            "file"
         } else if let Some(name) = function.positional.get(position) {
             position += 1;
             name
@@ -151,10 +148,6 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
             _ => name,
         };
         if resolved.arguments.contains_key(name) {
-            if function.name == "readFile" && arg.name.is_none() && name == "file" && position > 1 {
-                resolved.ordered.push((name.into(), &arg.value));
-                continue;
-            }
             resolved.diagnostics.push(Diagnostic::error(
                 "CQL_DUPLICATE_ARGUMENT",
                 format!("Duplicate argument '{name}'."),
@@ -535,6 +528,15 @@ impl Function {
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, kind)| *kind)
+    }
+    pub(crate) fn unnamed_list(&self) -> Option<(&'static str, &'static str)> {
+        let [name] = self.positional else { return None };
+        let kind = self.argument_kind(name)?;
+        // appendAggregation takes one aggregate, and selfJoinFilter needs brackets for several keys.
+        if matches!(self.name, "appendAggregation" | "selfJoinFilter") {
+            return None;
+        }
+        matches!(kind, "F" | "A" | "S" | "s[]" | "e[]" | "g").then_some((name, kind))
     }
     fn supports_output_assignment(&self) -> bool {
         self.argument_kind("as").is_some() && self.name != "array:reduceColumn"
