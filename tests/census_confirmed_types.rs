@@ -103,7 +103,7 @@ fn answer(query: &str) -> Value {
         return census(&[(REPO, "none", 4200), (REPO, "alert", 10)]);
     }
     assert!(
-        query.contains("stats([count(as=events), groupBy([#repo.cid]"),
+        query.contains("stats([count(as=events), collect([#repo.cid]"),
         "{query}"
     );
     json!([{"events":10}])

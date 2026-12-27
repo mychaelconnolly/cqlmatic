@@ -530,7 +530,7 @@ fn tag_stage_order() {
     assert_eq!(probes[2].fields, TAGS);
     assert_eq!(probes[2].start, SAMPLE_START);
     assert!(probes[2].query.ends_with(
-        "stats([count(as=total), count(field=\"#event_simpleName\", as=c0), count(field=\"#event.dataset\", as=c1), count(field=\"#event.module\", as=c2), count(field=\"#event.outcome\", as=c3), count(field=\"#ecs.version\", as=c4), count(field=\"#Cps.version\", as=c5), count(field=\"#Vendor\", as=c6), count(field=\"#type\", as=c7), count(field=\"#event.kind\", as=c8)])"
+        "stats([count(as=total), count(field=\"#event_simpleName\", as=c0), count(field=\"#event.dataset\", as=c1), count(field=\"#event.module\", as=c2), count(field=\"#event.outcome\", as=c3), count(field=\"#ecs.version\", as=c4), count(field=\"#Cps.version\", as=c5), count(field=\"#Vendor\", as=c6), count(field=\"#type\", as=c7), count(field=\"#event.kind\", as=c8), collect([#repo.cid], limit=1000)])"
     ));
     assert_no_repeated_columns(&probes);
 
@@ -590,7 +590,7 @@ fn tag_stage_order() {
     assert!(
         batches[1]
             .query
-            .ends_with("count(field=\"#kind.k11\", as=c0)])")
+            .ends_with("count(field=\"#kind.k11\", as=c0), collect([#repo.cid], limit=1000)])")
     );
     assert_eq!(kinds(&probes[2..4]), ["tag-batch", "tag-batch"]);
     assert_no_repeated_columns(&probes);

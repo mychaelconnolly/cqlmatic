@@ -185,7 +185,7 @@ impl World {
             counts(0)
         } else if query.contains("stats([count(as=total)") {
             counts(10)
-        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+        } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
             json!([{"events":self.0[source]}])
         } else if query.contains("groupBy([") {
             json!([])

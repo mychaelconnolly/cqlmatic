@@ -180,7 +180,7 @@ impl SearchBackend for MockCensusBackend {
         self.polls += 1;
         let events = if self
             .last_query
-            .contains("groupBy([#repo, #type, @sourcetype, #repo.cid]")
+            .contains("groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event), collect([#repo.cid]")
         {
             self.census_rows.clone()
         } else {

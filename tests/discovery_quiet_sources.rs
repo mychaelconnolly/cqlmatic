@@ -251,7 +251,7 @@ impl World {
                 .and_then(|quoted| serde_json::from_str::<String>(quoted).ok())
                 .unwrap();
             ("value-facet", json!([{field: "synthetic", "events": 3}]))
-        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+        } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
             ("volume", json!([{"events":self.volume[&source]}]))
         } else if query.contains("groupBy([") {
             ("record-kind-facet", json!([]))
@@ -812,8 +812,7 @@ fn quiet_reopen() {
     );
 }
 
-const OWNER_COUNT: &str =
-    "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])";
+const OWNER_COUNT: &str = "stats([count(as=events), collect([#repo.cid], limit=1000)])";
 
 fn earlier_volume_queries(saved: &mut Value, current: &str, old: &str) {
     let mut answers = saved["answers"].take();
@@ -933,8 +932,8 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     // A v5 field run grouped by dataset alone. Its probe IDs bind that query text.
     earlier_volume_queries(
         &mut saved,
-        "[#repo, #type, #repo.cid, #Vendor, #event.module, #event.dataset]",
-        "[#event.dataset]",
+        "[#repo, #type, #Vendor, #event.module, #event.dataset], function=[count(as=events), collect([#repo.cid], limit=1000)]",
+        "[#event.dataset], function=count(as=events)",
     );
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);

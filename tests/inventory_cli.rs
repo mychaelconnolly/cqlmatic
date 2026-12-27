@@ -1755,7 +1755,7 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
         original["query_string"]
             .as_str()
             .unwrap()
-            .contains("stats([count(as=events), groupBy([#repo.cid]")
+            .contains("stats([count(as=events), collect([#repo.cid]")
     );
     assert_eq!(original["start"], request["start"]);
     assert_eq!(original["end"], request["end"]);
@@ -7410,7 +7410,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                 && if ended {
                     query.contains("count(field=\"#event_simpleName\"")
                 } else {
-                    query.contains("stats([count(as=events), groupBy([#repo.cid]")
+                    query.contains("stats([count(as=events), collect([#repo.cid]")
                 },
             "{query}"
         );

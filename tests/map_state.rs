@@ -274,7 +274,7 @@ fn rows(query: &str, world: World) -> Value {
         json!([row])
     } else if query.contains("| select([") {
         json!([])
-    } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+    } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
         json!([{"events":events}])
     } else {
         panic!("unexpected search {query}")

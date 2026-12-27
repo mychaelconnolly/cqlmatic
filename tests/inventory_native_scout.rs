@@ -274,7 +274,7 @@ impl SearchBackend for CensusBackend {
         assert_eq!(repository, "search-all");
         self.last_census = query == cqlmatic::inventory::SCOUT_QUERY;
         assert!(
-            self.last_census || query.contains("| stats([count(as=events), groupBy([#repo.cid]"),
+            self.last_census || query.contains("| stats([count(as=events), collect([#repo.cid]"),
             "{query}"
         );
         self.started += 1;

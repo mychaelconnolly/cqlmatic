@@ -164,7 +164,7 @@ fn rows(query: &str) -> Value {
             row[format!("c{index}")] = json!(count);
         }
         json!([row])
-    } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+    } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
         json!([{"events":10}])
     } else if query.contains("groupBy([\"user\"]") {
         json!([{"user":"synthetic","events":10}])

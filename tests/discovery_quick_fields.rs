@@ -308,7 +308,7 @@ fn at_the_cap_keeps_the_original_probe_bytes() {
     assert_eq!(population["kind"], "population");
     assert_eq!(
         population["mcp"]["arguments"]["query_string"],
-        r##"#repo = "synthetic" | stats([count(as=total), count(field="Cps.version", as=c0), count(field="#custom.a", as=c1), count(field="@timestamp", as=c2), count(field="Vendor.source", as=c3), count(field="source.ip", as=c4)])"##
+        r##"#repo = "synthetic" | stats([count(as=total), count(field="Cps.version", as=c0), count(field="#custom.a", as=c1), count(field="@timestamp", as=c2), count(field="Vendor.source", as=c3), count(field="source.ip", as=c4), collect([#repo.cid], limit=1000)])"##
     );
 }
 

@@ -203,7 +203,7 @@ impl World {
             counts(10)
         } else if query.contains("| head(10) | select([") {
             json!([{"user":format!("{name}-user")}])
-        } else if query.contains("stats([count(as=events), groupBy([#repo.cid]") {
+        } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
             json!([{"events":self.volumes[name]}])
         } else {
             panic!("unexpected probe {query}")
@@ -748,7 +748,7 @@ fn an_all_quiet_import_refuses_every_other_run_and_changes_nothing() {
 fn as_release(checkpoint: &Path, producer: &str, plan: &str) {
     // The earlier query counted events without grouping by owner.
     let bytes = fs::read_to_string(checkpoint).unwrap().replace(
-        "stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])",
+        "stats([count(as=events), collect([#repo.cid], limit=1000)])",
         "count(as=events)",
     );
     let mut saved: Value = serde_json::from_str(&bytes).unwrap();

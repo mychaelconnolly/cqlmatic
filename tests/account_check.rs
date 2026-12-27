@@ -79,13 +79,13 @@ fn scout_asks_about_a_different_account() {
         plan["action"]["arguments"]["query_string"]
             .as_str()
             .unwrap()
-            .contains("#repo.cid")
+            .contains("collect([#repo.cid], limit=1000)")
     );
 }
 
 #[test]
 fn scout_shows_both_member_suffixes_in_a_brief_reply() {
-    let (_, reply) = scout(OWN, &[BLUE, GREEN], true);
+    let (_, reply) = scout(OWN, &[&format!("{BLUE}\n{GREEN}")], true);
     let action = reply["action"].to_string();
     assert!(
         action.contains("1234") && action.contains("5678") && action.contains("Ask"),
@@ -147,12 +147,14 @@ fn discover(dir: &IsolatedProfile, day: usize, rows: Value) -> (Value, Value) {
         "answer":{"probe_id":probe["action"]["probe"]["probe_id"],"result_file":file}}),
         true,
     );
+    let query = probe["action"]["probe"]["arguments"]["query_string"]
+        .as_str()
+        .unwrap();
     assert!(
-        probe["action"]["probe"]["arguments"]["query_string"]
-            .as_str()
-            .unwrap()
-            .contains("#repo.cid")
+        query.contains("collect([#repo.cid], limit=1000)"),
+        "{query}"
     );
+    assert_eq!(query.matches("#repo.cid").count(), 1);
     (
         prepared["status"]["discovery_runs"][index].clone(),
         reply["action"].clone(),
@@ -197,7 +199,7 @@ fn a_change_of_owners_survives_on_the_map_and_receipt() {
         (4, GREEN, false),
         (5, "dddddddddddddddddddddddddddd5678", true),
     ] {
-        let (paths, step) = discover(&dir, day, json!([{"events":5,"#repo.cid":owner,"owned":5}]));
+        let (paths, step) = discover(&dir, day, json!([{"events":5,"#repo.cid":owner}]));
         assert_eq!(step["state"], "complete", "{step}");
         assert_eq!(
             step.to_string().contains("DISCOVERY_ACCOUNT"),
@@ -216,16 +218,13 @@ fn a_change_of_owners_survives_on_the_map_and_receipt() {
 }
 
 #[test]
-fn counts_are_for_the_whole_source_across_member_groups() {
+fn counts_are_for_the_whole_source_with_one_owner_list() {
     let dir = IsolatedProfile::new("member-counts");
     prepare(&dir, OWN, "sources-only");
     let (paths, step) = discover(
         &dir,
         2,
-        json!([
-            {"events":9,"#repo.cid":BLUE,"owned":5},
-            {"events":9,"#repo.cid":OWN,"owned":4}
-        ]),
+        json!([{"events":9,"#repo.cid":format!("{BLUE}\n{OWN}")}]),
     );
     assert_eq!(step["state"], "complete", "{step}");
     assert!(!step.to_string().contains("DISCOVERY_ACCOUNT"));
@@ -252,12 +251,12 @@ fn a_new_sign_in_between_sources_is_visible_at_completion() {
         "sources-only",
         json!([{"type":"pine"},{"type":"lake"}]),
     );
-    let (paths, first) = discover(&dir, 2, json!([{"events":1,"#repo.cid":OWN,"owned":1}]));
+    let (paths, first) = discover(&dir, 2, json!([{"events":1,"#repo.cid":OWN}]));
     assert_eq!(first["dispatched"], true, "{first}");
     let file = dir.path().join("other.json");
     fs::write(
         &file,
-        json!({"result":[{"events":2,"#repo.cid":GREEN,"owned":2}]}).to_string(),
+        json!({"result":[{"events":2,"#repo.cid":GREEN}]}).to_string(),
     )
     .unwrap();
     let reply = run(
@@ -283,4 +282,21 @@ fn a_new_sign_in_between_sources_is_visible_at_completion() {
         assert!(!saved.contains(GREEN));
         assert!(saved.contains("5678") && saved.contains("Ask"), "{key}");
     }
+}
+
+#[test]
+fn a_full_collection_cannot_establish_an_account_change() {
+    let many = (0..1000)
+        .map(|n| format!("{n:032x}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (_, reply) = scout(OWN, &[&many, BLUE], false);
+    assert!(!reply.to_string().contains("DISCOVERY_ACCOUNT"));
+    let dir = IsolatedProfile::new("full-owner-list");
+    prepare(&dir, OWN, "sources-only");
+    let (paths, step) = discover(&dir, 2, json!([{"events":5000,"#repo.cid":many}]));
+    assert_eq!(step["state"], "complete", "{step}");
+    assert!(!step.to_string().contains("DISCOVERY_ACCOUNT"));
+    let saved = fs::read_to_string(paths["pack_path"].as_str().unwrap()).unwrap();
+    assert!(!saved.contains("event_owners"));
 }

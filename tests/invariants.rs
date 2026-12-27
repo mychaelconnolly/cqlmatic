@@ -256,7 +256,7 @@ fn combined_volume_and_dataset_answers_decide_live_quiet_and_listed_datasets() {
     let first = discovery::frontier(&request, &BTreeMap::new()).unwrap();
     assert_eq!(first.len(), 1);
     assert!(first[0].query.ends_with(
-        "| stats([count(as=total), groupBy([#repo, #type, #repo.cid, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])"
+        "| stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=[count(as=events), collect([#repo.cid], limit=1000)], limit=max)])"
     ));
     let after = |rows: Vec<Value>| {
         let answered = BTreeMap::from([(discovery::probe_id(view, &first[0]), rows)]);
@@ -329,7 +329,7 @@ fn sources_only_discovery_counts_events_and_owners_together() {
     assert_eq!(first[0].kind, "volume");
     assert_eq!(
         first[0].query,
-        r#"#repo = "selected" | stats([count(as=events), groupBy([#repo.cid], function=count(as=owned), limit=max)])"#
+        r#"#repo = "selected" | stats([count(as=events), collect([#repo.cid], limit=1000)])"#
     );
     let answer = |rows: Vec<Value>| {
         BTreeMap::from([(
