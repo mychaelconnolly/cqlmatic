@@ -543,3 +543,32 @@ fn check_keeps_old_version_requirements_quiet() {
         result.diagnostics
     );
 }
+
+#[test]
+fn persisted_aggregation_include_requires_the_version_that_added_it() {
+    for query in [
+        r#"readPersistedAggregation("daily", view="sample", include=[label])"#,
+        r#"persistedAggregationTable("daily", view="sample", name=t, include=[label]) | readFile(t)"#,
+    ] {
+        let result = ready(query);
+        let versions: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning && d.code == "CQL_TARGET_REQUIREMENT")
+            .collect();
+        assert_eq!(versions.len(), 1, "{query}: {versions:?}");
+        assert!(
+            versions[0].message.contains("needs version 1.271 or newer"),
+            "{versions:?}"
+        );
+    }
+    let result = ready(r#"readPersistedAggregation("daily", view="sample")"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("1.271")),
+        "{:?}",
+        result.diagnostics
+    );
+}
