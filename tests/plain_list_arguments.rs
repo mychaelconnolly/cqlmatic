@@ -118,48 +118,49 @@ fn concat_names_literal_separators_as_fields_in_both_forms() {
     }));
 }
 
-#[test]
-fn typed_plans_keep_their_list_contract_and_generate_brackets() {
-    let generate = |function: &str, values: Vec<Expression>| {
-        app::generate(
-            GenerateRequest {
-                schema_version: 1,
-                id: None,
-                context: Context::default(),
-                input: GenerateInput::Plan {
-                    plan: Plan {
-                        steps: vec![Stage::Call {
-                            function: function.into(),
-                            args: values
-                                .into_iter()
-                                .map(|value| Argument { name: None, value })
-                                .collect(),
-                        }],
-                        ..Plan::default()
-                    },
+fn generate_call(function: &str, values: Vec<Expression>) -> Analysis {
+    app::generate(
+        GenerateRequest {
+            schema_version: 1,
+            id: None,
+            context: Context::default(),
+            input: GenerateInput::Plan {
+                plan: Plan {
+                    steps: vec![Stage::Call {
+                        function: function.into(),
+                        args: values
+                            .into_iter()
+                            .map(|value| Argument { name: None, value })
+                            .collect(),
+                    }],
+                    ..Plan::default()
                 },
             },
-            None,
-        )
-    };
+        },
+        None,
+    )
+}
+
+#[test]
+fn typed_plans_keep_their_list_contract_and_generate_brackets() {
     let fields = ["account", "region"]
         .map(|name| Expression::Field { name: name.into() })
         .to_vec();
-    let bad = generate("groupBy", fields.clone());
+    let bad = generate_call("groupBy", fields.clone());
     assert_eq!(bad.outcome, Outcome::Invalid, "{:?}", bad.diagnostics);
     assert!(
         bad.diagnostics
             .iter()
             .any(|d| d.code == "CQL_ARGUMENT_COUNT")
     );
-    let good = generate("groupBy", vec![Expression::Array { items: fields }]);
+    let good = generate_call("groupBy", vec![Expression::Array { items: fields }]);
     assert_eq!(good.outcome, Outcome::Ready, "{:?}", good.diagnostics);
     assert_eq!(good.query.as_deref(), Some("groupBy([account, region])"));
 
     let files = ["places.csv", "regions.csv"].map(|name| Expression::Literal {
         value: Scalar::Text(name.into()),
     });
-    let good = generate("readFile", files.to_vec());
+    let good = generate_call("readFile", files.to_vec());
     assert_eq!(good.outcome, Outcome::Ready, "{:?}", good.diagnostics);
     assert_eq!(
         good.query.as_deref(),
@@ -175,6 +176,7 @@ fn scalar_arguments_and_mixed_list_forms_remain_invalid() {
         "groupBy(account, [region])",
         "groupBy([account], region)",
         "groupBy(account, count())",
+        "stats(total:=count())",
         "select([account], region)",
         "readFile(\"places.csv\", include=[region], \"regions.csv\")",
         "readFile([\"places.csv\"], \"regions.csv\")",
@@ -192,6 +194,53 @@ fn scalar_arguments_and_mixed_list_forms_remain_invalid() {
         .find(|d| d.code == "CQL_ARGUMENT_COUNT")
         .unwrap();
     assert!(!diagnostic.message.contains('['), "{diagnostic:?}");
+}
+
+fn pack_with_fields(fields: &[&str]) -> Pack {
+    Pack::new(
+        EnvironmentId {
+            cloud: Cloud::Us1,
+            tenant: "0".repeat(32),
+            view: "synthetic".into(),
+        },
+        "2026-01-02T00:00:00Z".into(),
+        PackData {
+            sources: vec![json!({
+                "id": "env:repo:synthetic",
+                "kind": "repo",
+                "name": "synthetic",
+                "inventory_status": "observed-only",
+                "selectors": {"repo": "synthetic"},
+                "evidence": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]
+            })],
+            fields: fields
+                .iter()
+                .map(|name| {
+                    json!({
+                        "id": format!("env:field:synthetic:{name}"),
+                        "source_id": "env:repo:synthetic",
+                        "path": name,
+                        "data_type": "string",
+                        "is_tag": false,
+                        "evidence_kind": "observed",
+                        "coverage": {"observed": true},
+                        "provenance_ids": ["prov:synthetic"]
+                    })
+                })
+                .collect(),
+            provenance: vec![json!({
+                "id": "prov:synthetic",
+                "source_type": "mcp-observation",
+                "canonical_source": "synthetic grounding",
+                "retrieved_at": "2026-01-01T00:00:00Z",
+                "redaction_status": "none",
+                "coverage_status": "complete"
+            })],
+            ..PackData::default()
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -214,45 +263,7 @@ fn every_list_item_is_checked() {
         }
     }
 
-    let pack = Pack::new(
-        EnvironmentId {
-            cloud: Cloud::Us1,
-            tenant: "0".repeat(32),
-            view: "synthetic".into(),
-        },
-        "2026-01-02T00:00:00Z".into(),
-        PackData {
-            sources: vec![json!({
-                "id": "env:repo:synthetic",
-                "kind": "repo",
-                "name": "synthetic",
-                "inventory_status": "observed-only",
-                "selectors": {"repo": "synthetic"},
-                "evidence": {"observed": true},
-                "provenance_ids": ["prov:synthetic"]
-            })],
-            fields: vec![json!({
-                "id": "env:field:synthetic:known",
-                "source_id": "env:repo:synthetic",
-                "path": "known",
-                "data_type": "string",
-                "is_tag": false,
-                "evidence_kind": "observed",
-                "coverage": {"observed": true},
-                "provenance_ids": ["prov:synthetic"]
-            })],
-            provenance: vec![json!({
-                "id": "prov:synthetic",
-                "source_type": "mcp-observation",
-                "canonical_source": "synthetic grounding",
-                "retrieved_at": "2026-01-01T00:00:00Z",
-                "redaction_status": "none",
-                "coverage_status": "complete"
-            })],
-            ..PackData::default()
-        },
-    )
-    .unwrap();
+    let pack = pack_with_fields(&["known"]);
     for query in [
         "#repo=synthetic | output := coalesce(known, unknown)",
         "#repo=synthetic | output := coalesce([known, unknown])",
@@ -317,4 +328,158 @@ fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
         "top(account, 10) // cqlmatic accept CQL_UNNAMED_LIST_OPTION: The numeric field is intentional",
         Outcome::Ready,
     );
+}
+
+#[test]
+fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
+    for (query, rewrite) in [
+        ("sort(total, desc, 10)", "sort(total, order=desc, limit=10)"),
+        ("sort(total, 10, asc)", "sort(total, order=asc, limit=10)"),
+        (
+            "groupBy(region, function=max(size, as=max)) | sort(max, desc)",
+            "sort(max, order=desc)",
+        ),
+        ("sort(max, desc)", "sort(max, order=desc)"),
+    ] {
+        let result = expect(query, Outcome::NeedsFix);
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
+            .unwrap();
+        assert!(warning.message.contains(rewrite), "{query}: {warning:?}");
+        assert!(warning.message.contains("Quote"), "{query}: {warning:?}");
+        expect(rewrite, Outcome::Ready);
+    }
+
+    for query in [
+        "sort(account, desc, 10, 20)",
+        "sort(account, desc, asc)",
+        "sort(account, \"asc\", 10)",
+        "select(account, 10)",
+    ] {
+        let result = expect(query, Outcome::NeedsFix);
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_UNNAMED_LIST_OPTION")
+            .unwrap();
+        assert!(!warning.message.contains("write "), "{query}: {warning:?}");
+    }
+    for query in [
+        "groupBy(account, max, limit=10)",
+        "groupBy(region, function=max(size, as=max)) | table(region, max)",
+        "max := 5 | table(account, max)",
+        "select(account, string) | sort(account, string)",
+    ] {
+        expect(query, Outcome::Ready);
+    }
+    let pack = pack_with_fields(&["known", "max"]);
+    let mapped = check("#repo=synthetic | table(known, max)", Some(&pack));
+    assert_eq!(mapped.outcome, Outcome::Ready, "{:?}", mapped.diagnostics);
+}
+
+#[test]
+fn concat_distinguishes_boundaries_and_preserves_known_fields() {
+    for (query, rewrite) in [
+        (
+            r#"concat(["https://", host, "/", path], as=url)"#,
+            r#"url := format("https://%s/%s", field=[host, path])"#,
+        ),
+        (
+            r#"concat(account, "CVE-", region)"#,
+            r#"_concat := format("%sCVE-%s", field=[account, region])"#,
+        ),
+        (
+            r#"concat([account, " ", region])"#,
+            r#"_concat := format("%s %s", field=[account, region])"#,
+        ),
+    ] {
+        let result = expect(query, Outcome::NeedsFix);
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_CONCAT_SEPARATOR")
+            .unwrap();
+        assert!(warning.message.contains(rewrite), "{query}: {warning:?}");
+        expect(rewrite, Outcome::Ready);
+    }
+    for query in [
+        r#"readFile("accounts.csv") | concat(["First Name", "Last Name"])"#,
+        r#"concat([account, "443", "corp.example"])"#,
+        r#" "Port:" := "443" | concat([account, "Port:"])"#,
+    ] {
+        expect(query, Outcome::Ready);
+    }
+    let pack = pack_with_fields(&["known", "Port:"]);
+    let mapped = check(r#"#repo=synthetic | concat([known, "Port:"])"#, Some(&pack));
+    assert_eq!(mapped.outcome, Outcome::Ready, "{:?}", mapped.diagnostics);
+
+    let result = expect(
+        r#"concat(["https://", "corp.example", path], as=url)"#,
+        Outcome::NeedsFix,
+    );
+    let warning = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_CONCAT_SEPARATOR")
+        .unwrap();
+    assert!(
+        warning.message.contains("a form such as format("),
+        "{warning:?}"
+    );
+    assert!(!warning.message.contains("url :="), "{warning:?}");
+}
+
+#[test]
+fn count_errors_show_a_named_rewrite_only_when_it_fits() {
+    let field = || Expression::Field {
+        name: "account".into(),
+    };
+    let sort = generate_call(
+        "sort",
+        vec![
+            field(),
+            Expression::Literal {
+                value: Scalar::Text("desc".into()),
+            },
+        ],
+    );
+    let group = generate_call(
+        "groupBy",
+        vec![
+            field(),
+            Expression::Call {
+                function: "count".into(),
+                args: vec![],
+            },
+        ],
+    );
+    for (result, rewrite) in [
+        (sort, "sort(account, order=\"desc\")"),
+        (group, "groupBy(account, function=count())"),
+    ] {
+        assert_eq!(result.outcome, Outcome::Invalid, "{:?}", result.diagnostics);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_COUNT" && d.message.contains(rewrite)),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "table([account, region], 100)",
+        "sort(account, -region)",
+        "groupBy(account, lower(region))",
+    ] {
+        let result = expect(query, Outcome::Invalid);
+        let error = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_ARGUMENT_COUNT")
+            .unwrap();
+        assert!(!error.message.contains("as one list"), "{query}: {error:?}");
+    }
 }
