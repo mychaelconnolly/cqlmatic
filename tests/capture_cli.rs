@@ -3334,7 +3334,7 @@ fn guard_names_reference_gaps_without_predicting_rejection() {
         for (query, advice) in [
             ("head(limt=2)", "Did you mean 'limit'?"),
             ("haed(2)", "Did you mean 'head()'?"),
-            ("rdns(address)", "Use reverseDns()"),
+            ("md5(address)", "Use 'crypto:md5()'"),
             ("lookup(file=\"sample.csv\")", "See match()"),
         ] {
             let context = note(dir.ask(client, true, "third-party", query));
@@ -3366,6 +3366,30 @@ fn guard_names_reference_gaps_without_predicting_rejection() {
 }
 
 #[test]
+fn guard_predicts_refusal_for_confirmed_platform_rules() {
+    let dir = Temp::new();
+    for query in [
+        "!count()",
+        "alpha > beta",
+        "count() | selfJoin(field=label, where=[{kind=start},{kind=end}])",
+        "series(@id)",
+        "correlate(Start:{true}, End:{label <=> Start.label}, sequence=true, sequenceBy=[ordinal,@timestamp], jitterTolerance=1s)",
+    ] {
+        let context = note(dir.ask("codex", true, "third-party", query));
+        assert!(context.starts_with(REJECT_HEADING), "{query}: {context}");
+    }
+    assert!(
+        dir.ask(
+            "codex",
+            true,
+            "third-party",
+            "value := pow(metric, exponent=2)"
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn capture_counts_static_refusals_once_per_search_with_rows() {
     let dir = Temp::new();
     dir.confirm();
@@ -3375,7 +3399,11 @@ fn capture_counts_static_refusals_once_per_search_with_rows() {
     let query = "label=private_string | head(limt=2)";
     dir.capture(search(query, rows()));
     dir.capture(search(query, rows()));
-    dir.capture(search("label=private_string | rdns(address)", rows()));
+    dir.capture(search(
+        "label=private_string | rdns(address, invented=1)",
+        rows(),
+    ));
+    dir.capture(search("synthetic.privateName(label)", rows()));
     dir.capture(search(query, json!(body(json!([])))));
     dir.capture(search(query, json!({"error":"Search failed"})));
     let mut other_view = search(query, rows());
@@ -3385,7 +3413,17 @@ fn capture_counts_static_refusals_once_per_search_with_rows() {
     for (key, value) in old.as_object().unwrap() {
         assert_eq!(tally[key], *value, "{tally}");
     }
-    assert_eq!(tally["query-not-read"], 3, "{tally}");
+    assert_eq!(tally["query-not-read"], 4, "{tally}");
+    assert_eq!(
+        tally
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        8,
+        "{tally}"
+    );
     assert!(!tally.to_string().contains("private_string"), "{tally}");
     let status = cli_support::command_in(&dir.0)
         .args(["status", "--state"])
@@ -3396,11 +3434,13 @@ fn capture_counts_static_refusals_once_per_search_with_rows() {
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(text.contains("version 1.271 on 2026-12-25"), "{text}");
     assert!(
-        text.contains("3 searches ran although check did not accept them"),
+        text.contains("4 searches ran although check did not accept them"),
         "{text}"
     );
     assert!(text.contains("CQL_ARGUMENT_UNKNOWN head (2)"), "{text}");
-    assert!(text.contains("CQL_UNSUPPORTED_FUNCTION rdns (1)"), "{text}");
+    assert!(text.contains("CQL_ARGUMENT_UNKNOWN rdns (1)"), "{text}");
+    assert!(text.contains("CQL_UNSUPPORTED_FUNCTION (1)"), "{text}");
+    assert!(!text.contains("privateName"), "{text}");
     assert!(!text.contains("private_string"), "{text}");
     let status = cli_support::command_in(&dir.0)
         .args(["status", "--json", "--summary", "--state"])
@@ -3410,10 +3450,10 @@ fn capture_counts_static_refusals_once_per_search_with_rows() {
     assert!(status.status.success(), "{status:?}");
     let json: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(
-        json["capture"]["check_disagreements"]["searches"], 3,
+        json["capture"]["check_disagreements"]["searches"], 4,
         "{json}"
     );
-    assert_eq!(json["capture"]["counts"]["ineligible"], 6, "{json}");
+    assert_eq!(json["capture"]["counts"]["ineligible"], 7, "{json}");
 }
 
 #[test]

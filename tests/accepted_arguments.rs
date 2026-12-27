@@ -27,6 +27,72 @@ fn ready(query: &str) -> Analysis {
 }
 
 #[test]
+fn reference_advice_keeps_close_misspellings_and_known_replacements() {
+    for name in ["lead", "map", "sorte", "isnull"] {
+        let result = check(&format!("value := {name}(metric)"));
+        assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("Did you mean")),
+            "{result:?}"
+        );
+    }
+    for (old, current) in [
+        ("sqrt", "math:sqrt"),
+        ("sin", "math:sin"),
+        ("md5", "crypto:md5"),
+        ("trim", "text:trim"),
+        ("reversDns", "reverseDns"),
+    ] {
+        let result = check(&format!("{old}(metric)"));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("'{current}()'"))),
+            "{result:?}"
+        );
+    }
+    let result = check("rename(filed=source, as=dest)");
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].message.ends_with("Did you mean 'field'?"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn legacy_function_names_keep_their_semantics_and_offer_current_spellings() {
+    for (query, replacement) in [
+        ("result := pow(metric, exponent=2)", "math:pow"),
+        ("result := mod(metric, divisor=2)", "math:mod"),
+        ("rdns(address)", "reverseDns"),
+        ("result := shannon_entropy(label)", "shannonEntropy"),
+        ("result := to_radix_10(metric, radix=16)", "parseInt"),
+    ] {
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Info
+                    && d.message.contains("older name")
+                    && d.message.contains(replacement)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(check("result := pow(metric)").outcome, Outcome::Invalid);
+    assert_eq!(check("reverseDns(address)").outcome, Outcome::Invalid);
+}
+
+#[test]
 fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
     ready("top(value, limit=1)");
     for limit in [10, 24576] {
