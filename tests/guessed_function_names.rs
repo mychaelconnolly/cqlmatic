@@ -10,6 +10,7 @@ fn check(query: &str) -> Analysis {
             id: None,
             query: query.into(),
             context: Context::default(),
+            parameters: Default::default(),
         },
         None,
     )
@@ -480,6 +481,39 @@ fn an_order_names_its_direction_and_its_limit() {
         form(
             &format!("{name}(tide)"),
             "Write sort(tide, order=asc, limit=max).",
+        );
+    }
+}
+
+/// A filter function cannot stand between other filters, so the form names its place and negation.
+#[test]
+fn guessed_filters_beside_other_filters_get_a_step_of_their_own() {
+    for (query, advice) in [
+        (
+            r#"#type=dock cidrmatch("10.0.0.0/8", address) | count()"#,
+            r#"Write cidr(address, subnet="10.0.0.0/8") as a step of its own, between pipes."#,
+        ),
+        (
+            r#"#type=dock not cidrmatch("10.0.0.0/8", address) | count()"#,
+            r#"Write !cidr(address, subnet="10.0.0.0/8") as a step of its own, between pipes."#,
+        ),
+        (
+            r#"#type=dock state=open regexp_like(route, "south") | count()"#,
+            r#"Write regex("south", field=route) as a step of its own, between pipes."#,
+        ),
+        (
+            r#"#type=dock state=open or in_list(pier, ["a", "b"]) | count()"#,
+            r#"Write a branch of case for each, as in case { a=1; in(pier, values=["a", "b"]) }."#,
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNSUPPORTED_FUNCTION" && d.message.ends_with(advice)),
+            "{query}: {:?}",
+            result.diagnostics
         );
     }
 }

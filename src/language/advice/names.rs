@@ -449,7 +449,9 @@ fn template(
     }
     let message = match placement {
         Placement::Call => value_form(site, call, &form, why),
-        Placement::Filter if !site.scalar => site.call(call, &form, why),
+        Placement::Filter if !site.scalar => site
+            .call(call, &form, why)
+            .or_else(|| own_step(site, call, &form, why)),
         Placement::Filter => None,
         Placement::Step if pattern.contains("{target}") => {
             site.step(call, &form, why).or_else(|| {
@@ -486,6 +488,28 @@ fn template(
         ));
     }
     Some(message)
+}
+
+/// A filter function that stands beside other filters needs a step of its own.
+fn own_step(site: &FunctionSite<'_>, call: &Call, form: &str, why: &str) -> Option<String> {
+    let (start, _) = site.stage.filter(|_| !site.nested)?;
+    let written = parser::read_query(form)?;
+    if !matches!(written.steps.as_slice(), [Step::Call(_)]) || !passes(form) {
+        return None;
+    }
+    let range = call.start..call.end;
+    let reader = Reader {
+        input: site.query,
+        pos: range.end,
+        end: range.end,
+        stage: start,
+        starts: vec![start],
+        call: range.clone(),
+    };
+    Some(format!(
+        "{why} {}",
+        sentence(&reader.write_step(&range, form))
+    ))
 }
 
 fn value_form(site: &FunctionSite<'_>, call: &Call, form: &str, why: &str) -> Option<String> {
