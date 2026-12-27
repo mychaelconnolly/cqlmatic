@@ -1441,14 +1441,22 @@ fn servers_at_endpoint(
     let mut seen = std::collections::BTreeMap::<String, Vec<ServerEntry>>::new();
     let endpoint = cloud.endpoint();
     let mut disabled = BTreeSet::new();
-    let mut collect = |name: &str, entry: &Value, pointer: &str, shadows_native, rejected: bool| {
-        let matches = entry
+    let vscode = client == ClientKind::VsCode;
+    let matches_endpoint = |entry: &Value, pointer: &str| {
+        entry
             .pointer(pointer)
             .and_then(Value::as_str)
-            .is_some_and(|url| url.trim_end_matches('/') == endpoint);
+            .is_some_and(|url| url.trim_end_matches('/') == endpoint)
+    };
+    let mut collect = |name: &str, entry: &Value, pointer: &str, shadows_native, rejected: bool| {
+        let entries = seen.entry(name.to_owned()).or_default();
+        // In VS Code, the nearest workspace entry replaces the same name in the user profile.
+        if vscode && !entries.is_empty() {
+            return;
+        }
         let search_allowed = !copilot || copilot_offers_search(entry);
-        seen.entry(name.to_owned()).or_default().push(ServerEntry {
-            endpoint_matches: matches,
+        entries.push(ServerEntry {
+            endpoint_matches: matches_endpoint(entry, pointer),
             enabled: !rejected && entry["enabled"] != false && entry["disabled"] != true,
             search_allowed,
             shadows_native,
@@ -1475,16 +1483,7 @@ fn servers_at_endpoint(
         }
         ClientKind::External => return advice,
         _ => {
-            let collection = if client == ClientKind::VsCode {
-                "servers"
-            } else {
-                "mcpServers"
-            };
-            let workspace_paths = if client == ClientKind::VsCode {
-                &[".vscode/mcp.json"]
-            } else {
-                workspace_mcp_paths(copilot)
-            };
+            let collection = if vscode { "servers" } else { "mcpServers" };
             let user_config = runner.config_path(client);
             let mut rejected = BTreeSet::new();
             let mut read_disabled =
@@ -1519,7 +1518,7 @@ fn servers_at_endpoint(
             }
 
             let active = cwd.as_ref().and_then(|path| path.canonicalize().ok());
-            let mut inspect = |path: &Path, workspace: bool| {
+            let mut inspect = |path: &Path, workspace: bool, farther_workspace: bool| {
                 let result = read_json_config(path).and_then(|value| {
                     let mut scopes = vec![(&value, workspace)];
                     if client == ClientKind::ClaudeCode && !workspace {
@@ -1550,28 +1549,64 @@ fn servers_at_endpoint(
                                 )
                             })?;
                             for (name, entry) in entries {
-                                collect(
-                                    name,
-                                    entry,
-                                    "/url",
-                                    shadows_native,
-                                    workspace && rejected.contains(name),
-                                );
+                                if farther_workspace {
+                                    advice.default_blocked |= name == "cs-mcp";
+                                    if matches_endpoint(entry, "/url")
+                                        && setup::accepts_server_name(client, name, true)
+                                        && entry["enabled"] != false
+                                        && entry["disabled"] != true
+                                    {
+                                        advice.unusable.push(format!(
+                                            "'{name}' points at {endpoint} in {}. Open that workspace in VS Code to use its server.",
+                                            path.display(),
+                                        ));
+                                    }
+                                } else {
+                                    collect(
+                                        name,
+                                        entry,
+                                        "/url",
+                                        shadows_native,
+                                        workspace && rejected.contains(name),
+                                    );
+                                }
                             }
                         }
                     }
                     Ok(())
                 });
                 if let Err(error) = result {
-                    advice.skipped.push(skipped_mcp_configuration(path, &error));
+                    let notice = skipped_mcp_configuration(path, &error);
+                    if farther_workspace {
+                        advice.unusable.push(notice);
+                    } else {
+                        advice.skipped.push(notice);
+                    }
                 }
             };
-            if let Ok(path) = &user_config {
-                inspect(path, false);
+            if vscode {
+                let mut nearest_found = false;
+                for path in cwd
+                    .iter()
+                    .flat_map(|dir| dir.ancestors())
+                    .map(|dir| dir.join(".vscode/mcp.json"))
+                {
+                    if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
+                    inspect(&path, true, nearest_found);
+                    nearest_found = true;
+                }
             }
-            for directory in cwd.iter().flat_map(|path| path.ancestors()) {
-                for file in workspace_paths {
-                    inspect(&directory.join(file), true);
+            if let Ok(path) = &user_config {
+                inspect(path, false, false);
+            }
+            if !vscode {
+                for directory in cwd.iter().flat_map(|path| path.ancestors()) {
+                    for file in workspace_mcp_paths(copilot) {
+                        inspect(&directory.join(file), true, false);
+                    }
                 }
             }
             if let Err(error) = user_config {
@@ -1602,6 +1637,11 @@ fn servers_at_endpoint(
         };
         advice.default_blocked |= name == "cs-mcp";
         advice.unusable.push(format!("Found '{}' at {endpoint}, but it {reason}. Check the server in the client before selecting it.", name.escape_debug()));
+    }
+    if vscode {
+        advice
+            .usable
+            .sort_by_key(|name| !advice.native_shadowed.contains(name));
     }
     advice
 }
@@ -2865,8 +2905,7 @@ fn interactive_phase_hint(state: &SetupState) -> String {
             }
         }
         SetupPhase::CommandPending => {
-            "The last native command stopped or failed and may have changed client config.\nInspect the client first, then acknowledge the pending SHA256 above."
-                .into()
+            format!("The last native command stopped or failed and may have changed client config.\nInspect the client first, then acknowledge the pending SHA256 above.\n{MCP_SIGN_IN_CID_GUIDANCE}")
         }
         SetupPhase::AdvancedPending => {
             "Configure and sign in through your client's approved service plugin UI,\nthen choose host-managed with the same client, cloud, and server name."
@@ -2884,12 +2923,12 @@ fn interactive_phase_hint(state: &SetupState) -> String {
             } else if let Some(s) = selected.filter(|s| s.host_managed()) {
                 if s.client.is_native() {
                     format!(
-                        "Uses the server already configured in {} without changing it.\nSign in there, save a v1 HostToolDiscovery report, and import it.",
+                        "Uses the server already configured in {} without changing it.\nSign in there, save a v1 HostToolDiscovery report, and import it.\n{MCP_SIGN_IN_CID_GUIDANCE}",
                         s.client.label()
                     )
                 } else {
                     format!(
-                        "Configure '{}' at {} in {}.\nSign in there, save a v1 HostToolDiscovery report, and import it.",
+                        "Configure '{}' at {} in {}.\nSign in there, save a v1 HostToolDiscovery report, and import it.\n{MCP_SIGN_IN_CID_GUIDANCE}",
                         s.server_name,
                         s.cloud.endpoint(),
                         s.host_id.as_deref().unwrap_or(s.client.label())
@@ -2900,13 +2939,12 @@ fn interactive_phase_hint(state: &SetupState) -> String {
                     "Review the recovery plan above, then apply with its confirmation SHA256."
                         .into()
                 } else {
-                    "Preview CIMD recovery to review a fresh Codex login without re-adding.".into()
+                    format!("Preview CIMD recovery to review a fresh Codex login without re-adding.\n{MCP_SIGN_IN_CID_GUIDANCE}")
                 }
             } else if state.plan_needs_apply() {
                 "Review the exact changes and command above before applying.".into()
             } else if state.configured {
-                "Sign in through your agent, then import its saved report."
-                    .into()
+                format!("Sign in through your agent, then import its saved report.\n{MCP_SIGN_IN_CID_GUIDANCE}")
             } else {
                 "Next: preview the exact configuration changes before anything is written.".into()
             }
@@ -2915,17 +2953,14 @@ fn interactive_phase_hint(state: &SetupState) -> String {
             if state.plan_needs_apply() {
                 "Review the plan above, then apply with its confirmation SHA256.".into()
             } else {
-                "Sign in and consent in your client, then import a saved host report.\nConfiguration alone does not prove sign-in."
-                    .into()
+                format!("Sign in and consent in your client, then import a saved host report.\nConfiguration alone does not prove sign-in.\n{MCP_SIGN_IN_CID_GUIDANCE}")
             }
         }
         SetupPhase::Authenticated if state.search_tool_available.is_none() => {
-            "Sign-in was recorded. The report does not show whether the server offers search.\nType ? to see how your agent checks it, then import the report again."
-                .into()
+            format!("Sign-in was recorded. The report does not show whether the server offers search.\nType ? to see how your agent checks it, then import the report again.\n{MCP_SIGN_IN_CID_GUIDANCE}")
         }
         SetupPhase::Authenticated => {
-            "Sign-in was recorded, but falcon_search_ngsiem is not verified yet.\nCheck roles, enabled tools, and consent in your client, then re-import."
-                .into()
+            format!("Sign-in was recorded, but falcon_search_ngsiem is not verified yet.\nCheck roles, enabled tools, and consent in your client, then re-import.\n{MCP_SIGN_IN_CID_GUIDANCE}")
         }
         SetupPhase::ToolDiscoveryVerified => {
             let skill = selected
@@ -3494,12 +3529,23 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                             "https://vscode.dev/oauth/client-metadata.json".into()
                         } else {
                             println!(
-                                "Codex's metadata URL depends on client version/server capabilities. Inspect installed `codex mcp add --help` and `codex mcp login --help`, the client's current MCP documentation and the actual login request's client_id. The CIMD client_id is the metadata URL; record that exact value privately, without sharing tokens or authorization codes. If the client does not expose it, stop and ask its administrator; do not guess a URL. For an already configured server, choose host-managed instead."
+                                "If you already have a sign-in request, read its client_id locally. Keep the request, codes and tokens private. Press Enter if you need to sign in for the first time."
                             );
-                            let Some(url) = prompt(&rx, "Exact current Codex metadata URL: ")?
+                            let Some(url) = prompt(
+                                &rx,
+                                "Exact current Codex metadata URL (Enter for first sign-in): ",
+                            )?
                             else {
                                 continue;
                             };
+                            if url.is_empty() {
+                                let args = setup::codex_add_args(&server_name, cloud, None);
+                                println!(
+                                    "Run this command in your terminal and complete consent in Codex.\n  codex {}\nThen choose host-managed in setup with the same cloud and server name ('{server_name}').",
+                                    args.join(" ")
+                                );
+                                continue;
+                            }
                             url
                         };
                         println!(
