@@ -176,7 +176,6 @@ fn scalar_arguments_and_mixed_list_forms_remain_invalid() {
         "groupBy(account, [region])",
         "groupBy([account], region)",
         "groupBy(account, count())",
-        "stats(total:=count())",
         "select([account], region)",
         "readFile(\"places.csv\", include=[region], \"regions.csv\")",
         "readFile([\"places.csv\"], \"regions.csv\")",
@@ -252,7 +251,7 @@ fn every_list_item_is_checked() {
             "CQL_DROPPED_FIELD",
         ),
         (
-            "stats(total:=count(), total:=max(size))",
+            "stats(count(as=total), max(size, as=total))",
             "stats([total:=count(), total:=max(size)])",
             "CQL_ALIAS_COLLISION",
         ),
@@ -334,7 +333,7 @@ fn a_plain_option_used_as_a_field_warns_and_names_the_argument() {
 fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
     for (query, rewrite) in [
         ("sort(total, desc, 10)", "sort(total, order=desc, limit=10)"),
-        ("sort(total, 10, asc)", "sort(total, order=asc, limit=10)"),
+        ("sort(total, 10, asc)", "sort(total, limit=10, order=asc)"),
         (
             "groupBy(region, function=max(size, as=max)) | sort(max, desc)",
             "sort(max, order=desc)",
@@ -391,6 +390,10 @@ fn concat_distinguishes_boundaries_and_preserves_known_fields() {
             r#"_concat := format("%sCVE-%s", field=[account, region])"#,
         ),
         (
+            r#"concat(["user:", account])"#,
+            r#"_concat := format("user:%s", field=[account])"#,
+        ),
+        (
             r#"concat([account, " ", region])"#,
             r#"_concat := format("%s %s", field=[account, region])"#,
         ),
@@ -429,6 +432,32 @@ fn concat_distinguishes_boundaries_and_preserves_known_fields() {
         "{warning:?}"
     );
     assert!(!warning.message.contains("url :="), "{warning:?}");
+}
+
+#[test]
+fn list_spellings_follow_each_functions_argument_contract() {
+    for query in [
+        r#"createEvents("region=east", "region=west") | kvParse() | count()"#,
+        "parseJson(profile_json, metadata_json)",
+        "writeJson(account, region, as=details)",
+        "fingerprint := crypto:sha1(account, region)",
+        "head(limit=max) | partition(count(as=events), sum(quantity, as=total), condition=test(quantity>0))",
+        "sort(@timestamp, order=asc, limit=max) | slidingTimeWindow(count(as=events), sum(quantity, as=total), span=1m)",
+        "timeChart(span=6h, function=window(count(as=events), max(quantity, as=peak), span=12h))",
+        "selfJoin([account, region], where=[{kind=start}, {kind=end}])",
+        "selfJoinFilter([account, region], where=[{kind=start}, {kind=end}])",
+        "stats([total:=count(), peak:=max(quantity)]) | peak>0",
+        "stats(total:=count()) | total>0",
+    ] {
+        expect(query, Outcome::Ready);
+    }
+    for query in [
+        "selfJoin(account, region, where=[{kind=start}, {kind=end}])",
+        "selfJoinFilter(account, region, where=[{kind=start}, {kind=end}])",
+        "stats(total:=count(), peak:=max(quantity))",
+    ] {
+        expect(query, Outcome::Invalid);
+    }
 }
 
 #[test]
