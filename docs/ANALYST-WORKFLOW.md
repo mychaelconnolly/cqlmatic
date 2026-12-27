@@ -75,7 +75,11 @@ When executing through the read-only `falcon_search_ngsiem` MCP tool, save its *
 cqlmatic assess --query-file .local/query.cql --result .local/mcp-result.json --pack .local/pack.json
 ```
 
-Review `no-findings`, `advisory`, `inconclusive` or `error` and any findings, including empty results, caps, incomplete results, null fields, missing key coverage and unattested completeness. Assessment never certifies query correctness. A timeout or `inconclusive` result is not “no results”; narrow the query or time range after a hosted timeout. A completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next. See [result assessment](RESULT-ASSESSMENT.md) for cap and completeness findings, the [MCP companion workflow](MCP-COMPANION.md) for the probe loop and exact-result handoff, and [troubleshooting](TROUBLESHOOTING.md) for recovery.
+Review `no-findings`, `advisory`, `inconclusive` or `error` and any findings, including empty results, caps, incomplete results, null fields, missing key coverage and unattested completeness. Assessment never certifies query correctness. Narrow the query or time range after a hosted timeout.
+
+After zero results, rerun without the selective filter or field. Keep the same source, identity, window and authorized limits. End the control query with `stats([count(as=events), min(@timestamp, as=oldest)])`. If `events` is 0, report the result as inconclusive. Require a nonzero count. It confirms some data was visible. Check the original field and value. Compare the oldest control event with the requested start. Report the observed range and possible gaps from retention, late arrivals or access restrictions.
+
+See [result assessment](RESULT-ASSESSMENT.md) for cap and completeness findings, the [MCP companion workflow](MCP-COMPANION.md) for the probe loop and exact-result handoff, and [troubleshooting](TROUBLESHOOTING.md) for recovery.
 
 Assessment reuses pack measurements only; saved-query ledger positives are not population rates. Generation/checking may use qualifying ledger fields for strict grounding, with the caller's query/result/target/window assertion and matching active-pack safeguards retained.
 

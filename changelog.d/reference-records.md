@@ -2,3 +2,4 @@
 - Explain actual function outputs, relative join windows, unnamed list arguments and literal values in expressions.
 - Add reference examples for first-seen searches, process attribution and common pipeline functions.
 - Accept `fieldstats(groupBy=...)` and track the group columns it returns.
+- Explain row ordering after aggregations and use the oldest visible event when assessing a zero-result search.

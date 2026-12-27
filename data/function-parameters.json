@@ -990,8 +990,8 @@
         {
           "name": "destinationport",
           "choices": [],
-          "minimum": 0,
-          "maximum": 65535,
+          "minimum": null,
+          "maximum": null,
           "default": null,
           "omittable_name": false
         },
@@ -1038,8 +1038,8 @@
         {
           "name": "sourceport",
           "choices": [],
-          "minimum": 0,
-          "maximum": 65535,
+          "minimum": null,
+          "maximum": null,
           "default": null,
           "omittable_name": false
         }

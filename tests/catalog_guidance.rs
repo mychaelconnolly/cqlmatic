@@ -16,11 +16,24 @@ fn catalog_explains_outputs_time_bounds_and_expression_values() {
         ("function:defineTable", "end of the main search"),
         ("function:parseTimestamp", "deprecat"),
         ("function:top", "`top(user, 10)`"),
+        ("function:head", "`top(x, limit=20) | head(5)`"),
+        ("function:tail", "tail(limit=10)"),
+        ("function:sort", "`sort([a, b])`"),
+        ("function:join", "Negated joins accept `include`"),
+        ("function:communityId", "is read as a field name"),
         ("syntax:regex-literals", "engine V2"),
         ("syntax:unnamed-lists", "`coalesce(a, b)`"),
         ("syntax:expression-values", "`now() - duration(\"1h\")`"),
         ("pattern:first-seen", "before the main search starts"),
         ("pattern:event-to-process", "ParentProcessId"),
+        (
+            "pattern:field-presence-vs-total",
+            "`stats([count(as=events), min(@timestamp, as=oldest)])`",
+        ),
+        (
+            "workflow:analyst",
+            "`stats([count(as=events), min(@timestamp, as=oldest)])`",
+        ),
     ] {
         let id = format!("cql:{id}");
         let records = catalog::search(&id, 1, true);
