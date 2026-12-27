@@ -4226,7 +4226,7 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. The default map size guarantees exact ranking up to 24,576 distinct items. Beyond that, top can miss rows and overestimate counts. Verify precision, caps and completeness for your result.", Some(c)),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. With default settings, ranking is exact up to 24,576 distinct items in historical searches and 6,144 in live searches. Beyond those thresholds, top can miss rows and overestimate counts.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
             "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
             "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),

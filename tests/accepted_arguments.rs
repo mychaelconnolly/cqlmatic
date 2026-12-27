@@ -37,6 +37,7 @@ fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
                 .iter()
                 .any(|d| d.code == "CQL_APPROXIMATE_TOP"
                     && d.message.contains("24,576")
+                    && d.message.contains("6,144 in live searches")
                     && d.message.contains("can miss rows and overestimate counts"))
         );
     }
