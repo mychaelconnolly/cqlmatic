@@ -6942,6 +6942,25 @@ fn filter_only_field_is_reported_and_projection_supplies_strict_evidence() {
 }
 
 #[test]
+fn parser_template_import_names_the_supported_detail_read() {
+    let dir = Temp::new();
+    let page = fixture(
+        &dir.0,
+        "catalog.json",
+        json!({"resources":[{"id":"example-parser"}],"meta":{"pagination":{"offset":0,"total":1}}}),
+    );
+    let detail = fixture(
+        &dir.0,
+        "template.json",
+        json!({"resources":[{"id":"example-parser","yaml_template":"script: |\n  value := 1\n"}]}),
+    );
+    let action = json!({"kind":"import-parsers","pages":[{"offset":0,"limit":100,"result_file":page}],"details":[{"parser_id":"example-parser","result_file":detail}],"retrieved_at":"2026-01-02T00:00:00Z"});
+    assert_rejected(&dir.0, action.clone(), "env parsers");
+    assert_rejected(&dir.0, action, "without --template");
+    assert!(!dir.0.join("workflow/state.json").exists());
+}
+
+#[test]
 fn invalid_empty_parser_import_and_exclusion_replay_preserve_reconciliation() {
     let dir = Temp::new();
     let page = fixture(
