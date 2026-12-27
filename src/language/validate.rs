@@ -1,4 +1,4 @@
-use super::{advice, ast::*};
+use super::{advice, ast::*, function_list};
 use crate::{
     catalog::{self, Effect},
     contracts::*,
@@ -28,6 +28,7 @@ pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
 /// Whether sampled values of a field have a pattern. The flag asks for the samples of every
 /// source, for a filter inside a branch or a nested query.
 type PatternSamples<'a> = Option<&'a dyn Fn(&str, TextPattern, bool) -> bool>;
+pub(crate) type StarField = ((usize, usize), String, String);
 
 pub(crate) type ListedReads = BTreeMap<Option<(usize, usize)>, BTreeSet<String>>;
 
@@ -62,6 +63,7 @@ pub(crate) struct Evidence<'a> {
     pub(crate) listed_reads: Option<&'a ListedReads>,
     pub(crate) time_samples: TimeSamples<'a>,
     pub(crate) window_ms: Option<u128>,
+    pub(crate) known_stars: Option<&'a BTreeSet<StarField>>,
 }
 
 pub(crate) fn validate_with_evidence(
@@ -93,6 +95,7 @@ fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool
         listed_reads,
         time_samples,
         window_ms,
+        known_stars,
     } = evidence;
     let window_ms = match pipeline.steps.first() {
         Some(Step::Call(call)) if call.name.eq_ignore_ascii_case("setTimeInterval") => {
@@ -107,6 +110,9 @@ fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool
         diagnostics: Vec::new(),
         stage_range: None,
         fields: BTreeSet::new(),
+        held_input: BTreeSet::new(),
+        rows_input: None,
+        optional_reads: BTreeSet::new(),
         reads: BTreeSet::new(),
         option_reads: BTreeSet::new(),
         option_reads_by_stage: BTreeMap::new(),
@@ -150,6 +156,7 @@ fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool
         pattern_samples,
         mapped_field,
         listed_reads,
+        known_stars,
         advises,
         written: BTreeSet::new(),
     };
@@ -267,6 +274,7 @@ struct StageOrder {
     filtered: bool,
     /// Leading names of the fields earlier stages wrote, renamed or were given.
     touched: BTreeSet<String>,
+    assigned_text: BTreeSet<String>,
     tag_noted: bool,
     filter_noted: bool,
 }
@@ -319,6 +327,14 @@ impl StageOrder {
                         "A regex with no field searches the fields of each event, which is slower than a regex on one field. If the text is in a known field, field=/regex/ is faster.",
                     ));
                 }
+                if !self.assigned_text.is_empty()
+                    && searches_assigned_text(filter, &self.assigned_text)
+                {
+                    notes.push((
+                        "CQL_FREE_TEXT_AFTER_WRITE",
+                        "Free-text filters search original event fields. To search a field created or changed in this pipeline, name the field in the filter.",
+                    ));
+                }
                 let mut calls = vec![];
                 filter_calls(filter, &mut calls);
                 if calls.iter().any(|call| case_insensitive_wildcard(call)) {
@@ -337,8 +353,12 @@ impl StageOrder {
                 self.past_tag_filters = true;
                 self.transformed = true;
                 self.touched.insert(leading_name(field).into());
-                if let Value::Call(call) = value {
-                    self.touch_call(call);
+                match value {
+                    Value::String(text) => {
+                        self.assigned_text.insert(text.clone());
+                    }
+                    Value::Call(call) => self.touch_call(call),
+                    _ => {}
                 }
             }
             Step::Call(call) => {
@@ -368,6 +388,21 @@ impl StageOrder {
                 self.past_tag_filters = true;
                 // A function may drop the events it cannot process.
                 self.filtered = true;
+                if let Some(resolved) = resolved
+                    .as_ref()
+                    .filter(|resolved| resolved.function.name == "eval")
+                {
+                    self.assigned_text
+                        .extend(
+                            resolved
+                                .ordered
+                                .iter()
+                                .filter_map(|(_, value)| match value {
+                                    Value::String(text) => Some(text.clone()),
+                                    _ => None,
+                                }),
+                        );
+                }
                 if effect == Some(Effect::Transform) {
                     self.transformed = true;
                     self.touch_call(call);
@@ -471,6 +506,10 @@ struct PipelineState {
     present: BTreeSet<String>,
     timestamp_written: bool,
     times: TimeFields,
+    /// Fields that the events hold, as far as the steps so far tell.
+    held: BTreeSet<String>,
+    /// How many events can arrive at most.
+    rows: Option<u64>,
 }
 impl PipelineState {
     fn merge(branches: &[Self]) -> Self {
@@ -552,10 +591,16 @@ struct Checker<'a> {
     diagnostics: Vec<Diagnostic>,
     stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
+    /// The fields that the events of this step hold, as far as the earlier steps tell.
+    held_input: BTreeSet<String>,
+    /// How many events can reach this step at most.
+    rows_input: Option<u64>,
     reads: BTreeSet<String>,
     option_reads: BTreeSet<String>,
     option_reads_by_stage: BTreeMap<(usize, usize), BTreeSet<String>>,
     regex_typos: Vec<(String, usize)>,
+    /// Names that a list of functions does without, so that no function reads them.
+    optional_reads: BTreeSet<String>,
     lookup_input: Option<LookupInput>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
@@ -597,6 +642,7 @@ struct Checker<'a> {
     listed_reads: Option<&'a ListedReads>,
     time_samples: TimeSamples<'a>,
     track_times: bool,
+    known_stars: Option<&'a BTreeSet<StarField>>,
     /// Whether messages name the CQL form to write instead.
     advises: bool,
     /// Fields that the query wrote itself so far, in any of its pipelines.
@@ -748,7 +794,7 @@ impl Checker<'_> {
     }
     fn field(&mut self, f: &str) {
         self.fields.insert(f.into());
-        if self.local_binding(f).is_none() {
+        if self.local_binding(f).is_none() && !self.optional_reads.contains(f) {
             self.reads.insert(f.into());
         }
     }
@@ -778,6 +824,23 @@ impl Checker<'_> {
                 .as_ref()
                 .is_some_and(|fields| fields.contains(field))
             || self.mapped_field.is_some_and(|mapped| mapped(field))
+    }
+
+    /// Whether the events of this step hold `field`. They do where an earlier step read or wrote
+    /// it or a closed projection lists it. `None` where nothing tells.
+    fn holds(&self, field: &str) -> Option<bool> {
+        if self.known_absent(field) {
+            return Some(false);
+        }
+        let listed = |fields: &BTreeSet<String>| fields.contains(field);
+        let own = !self.aggregate_input
+            && match field {
+                "@timestamp" | "@rawstring" => self.stored_input || self.synthetic_input,
+                "@id" | "@ingesttimestamp" => self.stored_input,
+                _ => false,
+            };
+        (own || listed(&self.held_input) || self.projected_input.as_ref().is_some_and(listed))
+            .then_some(true)
     }
     fn local_binding(&self, field: &str) -> Option<&(String, bool, Option<String>)> {
         let contains = |binding: &str, structured: bool, field: &str| {
@@ -988,6 +1051,18 @@ impl Checker<'_> {
         tables: &mut BTreeSet<String>,
         state: &mut PipelineState,
     ) {
+        const MAX_QUERY_STEPS: usize = 200;
+        if p.steps.len() > MAX_QUERY_STEPS {
+            self.emit(
+                "CQL_STEP_LIMIT",
+                format!(
+                    "This pipeline has {} steps. Use at most {MAX_QUERY_STEPS} by removing redundant steps or splitting the work into separate queries.",
+                    p.steps.len()
+                ),
+                None,
+                false,
+            );
+        }
         self.nesting += 1;
         let enclosing_narrowed = self.narrowed;
         let enclosing_input = (
@@ -1021,7 +1096,12 @@ impl Checker<'_> {
             mut present,
             mut timestamp_written,
             times: _,
+            mut held,
+            rows,
         } = state.clone();
+        // Inside the loop `fields` has those of one step, `earlier` has the others.
+        let mut earlier = std::mem::take(&mut self.fields);
+        let mut absent = BTreeSet::new();
         let mut filter_facts = BTreeMap::new();
         let mut linked = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
@@ -1034,6 +1114,11 @@ impl Checker<'_> {
         let mut regex_typos = Vec::<(String, usize)>::new();
         let mut seen_case = false;
         for (index, original_step) in p.steps.iter().enumerate() {
+            let named = std::mem::take(&mut self.fields);
+            held.extend(named.iter().cloned());
+            held.retain(|field| !absent.contains(field));
+            absent.clear();
+            earlier.extend(named);
             self.stage_range = p
                 .step_ranges
                 .get(index)
@@ -1226,36 +1311,9 @@ impl Checker<'_> {
                     {}
                 _ => filter_facts.clear(),
             }
+            self.texts_never_written(&p.steps[..index], step);
             match step {
                 Step::Filter(f) => {
-                    if let Filter::Compare {
-                        field,
-                        op,
-                        value: Pattern::Text(text),
-                        ..
-                    } = f
-                        && matches!(op.as_str(), "=" | "!=")
-                        && let Some(day) = [
-                            "Monday",
-                            "Tuesday",
-                            "Wednesday",
-                            "Thursday",
-                            "Friday",
-                            "Saturday",
-                            "Sunday",
-                        ]
-                        .iter()
-                        .position(|name| text.eq_ignore_ascii_case(name))
-                        && let Some(previous) = index.checked_sub(1).map(|prior| &p.steps[prior])
-                        && weekday_output(previous, field)
-                    {
-                        self.emit(
-                            "CQL_WEEKDAY_NAME",
-                            format!("time:dayOfWeek() returns numbers from 1 (Monday) to 7 (Sunday). Use {} here, or use time:dayOfWeekName() to compare names.", day + 1),
-                            None,
-                            true,
-                        );
-                    }
                     let previous = std::mem::take(&mut self.fields);
                     self.filter(f, tables, true, false, false);
                     if !after_aggregate {
@@ -1263,6 +1321,7 @@ impl Checker<'_> {
                     }
                     self.check_empty_negations(f, &present, &filter_facts);
                     present.extend(fields_proven_present(f));
+                    absent = proven_absent(f);
                     narrowed |= narrowing_filter(f);
                     self.projected_reads(
                         previous,
@@ -1279,13 +1338,13 @@ impl Checker<'_> {
                             removed.remove(cap);
                         }
                         self.written.extend(captures.iter().cloned());
+                        self.fields.extend(captures.iter().cloned());
                         if let Some(available) = &mut projected {
                             available.extend(captures);
                         }
                     }
                 }
                 Step::Assign { field, value } => {
-                    self.fields.insert(field.clone());
                     self.output_field(field, None);
                     let previous = std::mem::take(&mut self.fields);
                     if let Value::Call(call) = value {
@@ -1415,6 +1474,7 @@ impl Checker<'_> {
                             present: present.clone(),
                             timestamp_written,
                             times: self.times.clone(),
+                            ..PipelineState::default()
                         },
                     );
                     aggregated = merged.aggregated;
@@ -1508,6 +1568,7 @@ impl Checker<'_> {
                             present: present.clone(),
                             timestamp_written,
                             times: self.times.clone(),
+                            ..PipelineState::default()
                         },
                     );
                     aggregated = merged.aggregated;
@@ -1753,7 +1814,19 @@ impl Checker<'_> {
                     {
                         self.emit("CQL_TAIL_WITHOUT_TIMESTAMP", "tail requires @timestamp; the preceding steps removed it, so tail returns no events.", Some(c), true);
                     }
+                    let enclosing = (
+                        std::mem::replace(&mut self.held_input, std::mem::take(&mut held)),
+                        self.rows_input,
+                    );
+                    self.rows_input = c
+                        .args
+                        .iter()
+                        .any(|arg| matches!(arg.value, Value::Array(_) | Value::Query { .. }))
+                        .then(|| pipeline_row_effect(&p.steps[..index], rows).bound)
+                        .flatten();
                     let args = self.function(c, tables, false, false, preamble);
+                    held = std::mem::replace(&mut self.held_input, enclosing.0);
+                    self.rows_input = enclosing.1;
                     let aggregate_outputs = catalog::aggregate_outputs(c);
                     if self.track_times && spec.name != "eval" && aggregate_outputs.is_none() {
                         self.record_time_writes(c, spec, &args);
@@ -1823,6 +1896,7 @@ impl Checker<'_> {
                                 present: present.clone(),
                                 timestamp_written,
                                 times: self.times.clone(),
+                                ..PipelineState::default()
                             },
                         );
                         if context != QueryContext::Plain {
@@ -1864,6 +1938,9 @@ impl Checker<'_> {
                     }
                     let incoming_projection = projected.clone();
                     let name = c.name.to_ascii_lowercase();
+                    if name == "text:substring" {
+                        self.shortened_text(c, &args);
+                    }
                     match name.as_str() {
                         "select" => {
                             let selected = literal_selection(c).map(|fields| {
@@ -2092,6 +2169,7 @@ impl Checker<'_> {
                                     removed.remove(cap);
                                 }
                                 self.written.extend(captures.iter().cloned());
+                                self.fields.extend(captures.iter().cloned());
                                 if let Some(available) = &mut projected {
                                     available.extend(captures);
                                 }
@@ -2394,7 +2472,10 @@ impl Checker<'_> {
             present,
             timestamp_written,
             times,
+            held,
+            rows,
         };
+        self.fields.append(&mut earlier);
     }
     fn check_branch_order(
         &mut self,
@@ -2678,7 +2759,7 @@ impl Checker<'_> {
             Value::Call(call) => Some(call),
             _ => None,
         }));
-        let duplicates = catalog::duplicate_aggregate_outputs(call);
+        let duplicates = function_list::duplicate_outputs(call);
         let mut times = TimeFields::default();
         for call in calls {
             let Some(resolved) =
@@ -3150,6 +3231,7 @@ impl Checker<'_> {
     }
     fn output_field(&mut self, field: &str, call: Option<&Call>) {
         self.written.insert(field.into());
+        self.fields.insert(field.into());
         if !self
             .local_binding(field)
             .is_some_and(|(_, _, output)| output.as_deref() == Some(field))
@@ -3282,6 +3364,17 @@ impl Checker<'_> {
                         format!("now() uses milliseconds. If you meant to subtract {offset} seconds, use {}.", offset * 1000),
                         None,
                         true,
+                    );
+                }
+                if matches!(op.as_str(), "==" | "!=")
+                    && matches!((left.as_ref(), right.as_ref()),
+                        (Value::Word(_), Value::String(pattern)) | (Value::String(pattern), Value::Word(_))
+                            if pattern.contains('*'))
+                {
+                    self.info(
+                        "CQL_EXPRESSION_WILDCARD",
+                        "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
+                        None,
                     );
                 }
                 let sum = op == "+";
@@ -3420,6 +3513,63 @@ impl Checker<'_> {
         }
     }
 
+    fn star_field_arguments(
+        &mut self,
+        call: &Call,
+        function: &catalog::Function,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        let literal_call = self.query.get(call.start..call.end).and_then(|text| {
+            text.contains("?{")
+                .then(|| super::parser::call_without_defaults(text).ok())
+                .flatten()
+        });
+        let literal_args = literal_call.as_ref().and_then(catalog::resolve);
+        let field_args = literal_args
+            .as_ref()
+            .map_or(args, |resolved| &resolved.arguments);
+        for name in field_args.keys() {
+            let unwritten_star = |field: &&str| {
+                !self.known_stars.is_some_and(|known| {
+                    known.contains(&((call.start, call.end), name.clone(), (*field).into()))
+                }) && if function.argument_role(name) == catalog::ArgumentRole::ForeignField {
+                    !matches!(args.get("query"), Some(Value::Query { pipeline, .. })
+                            if pipeline_writes(pipeline, field, false))
+                } else {
+                    !self.written.contains(*field)
+                }
+            };
+            let star = function
+                .literal_star_fields(name, field_args, args)
+                .into_iter()
+                .find(unwritten_star);
+            let Some(star) = star else { continue };
+            let remedy = match (function.name, name.as_str()) {
+                ("select", _) => "Omit select() to keep all fields, or name the fields to keep.",
+                ("selectLast", _) => {
+                    "Name the fields to keep, or use tail(1) to keep the whole newest event."
+                }
+                ("count", _) if args.get("distinct").and_then(|v| v.boolean()) == Some(true) => {
+                    "Name the field whose distinct values you want to count."
+                }
+                ("count", _) => "Use count() to count every event.",
+                ("drop", _) => "Name the fields to remove, or use mode=glob to match a pattern.",
+                ("match" | "matchAsArray" | "readFile", "include") => {
+                    "Omit include to read the default columns, or list the columns you want."
+                }
+                _ => "Name the fields you want the function to use.",
+            };
+            self.emit(
+                "CQL_STAR_FIELD",
+                format!(
+                    "This argument looks for the literal field {}. {remedy}",
+                    quote(star)
+                ),
+                Some(call),
+                true,
+            );
+        }
+    }
     fn function<'a>(
         &mut self,
         c: &'a Call,
@@ -3487,6 +3637,7 @@ impl Checker<'_> {
         } else {
             BTreeSet::new()
         };
+        self.star_field_arguments(c, spec, &args);
         if self.pattern_samples.is_some()
             && spec.name == "in"
             && !args.values().any(|value| has_parameter(value))
@@ -3574,6 +3725,9 @@ impl Checker<'_> {
             .collect();
         self.array_name_values(c, spec.name, &known_args);
         self.format_and_time_values(c, spec.name, &known_args);
+        self.substring_positions(c, spec.name, &known_args);
+        self.conversion_units(c, spec.name, &known_args);
+        self.prefix_dot(c, spec.name, &known_args);
         self.other_literal_values(c, spec.name, &known_args);
         if spec.name == "cidr" {
             self.cidr_values(c, &args);
@@ -3900,22 +4054,12 @@ impl Checker<'_> {
                 self.emit("CQL_SEQUENCE_STATS", "A sequence function cannot share stats with another function that can output multiple events.", Some(c), false);
             }
         }
-        let duplicates = catalog::duplicate_aggregate_outputs(c);
-        if !duplicates.is_empty() {
-            let names = duplicates
-                .iter()
-                .map(|name| format!("'{name}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.emit(
-                "CQL_ALIAS_COLLISION",
-                format!(
-                    "More than one grouping key or aggregate of {}() writes {names}, so a value under that name can come from any of them. Give each output a distinct name.",
-                    spec.name
-                ),
-                Some(c),
-                true,
-            );
+        let events = function_list::Events {
+            hold: &|field| self.holds(field),
+            count: self.rows_input,
+        };
+        for (code, message) in function_list::problems(c, &events) {
+            self.emit(code, message, Some(c), true);
         }
         if spec.name == "setField"
             && let Some(Value::String(field)) = args.get("target")
@@ -3968,6 +4112,25 @@ impl Checker<'_> {
                     "Percentile accuracy must be greater than zero and less than one.",
                     Some(c),
                     false,
+                );
+            }
+            if let Some(values) = known_args.get("percentiles").map(|value| value.items())
+                && !values.is_empty()
+                && values.iter().all(|value| {
+                    numeric_literal(value).is_some_and(|number| number > 0.0 && number < 1.0)
+                })
+            {
+                let percent = values
+                    .iter()
+                    .filter_map(numeric_literal)
+                    .map(|number| ((number * 1e6).round() / 1e4).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.emit(
+                    "CQL_PERCENTILE_FRACTION",
+                    format!("percentiles counts from 0 to 100, so a value below 1 returns almost the lowest value of the field. Write percentiles=[{percent}]."),
+                    Some(c),
+                    true,
                 );
             }
             self.emit("CQL_APPROXIMATE_PERCENTILE", "Percentiles are estimates over non-negative inputs; verify error tolerance and execution completeness.", Some(c), true);
@@ -4280,6 +4443,14 @@ impl Checker<'_> {
                     }
                 }
             }
+            if let Some(advice) = known_args
+                .get("unit")
+                .into_iter()
+                .flat_map(|units| units.items())
+                .find_map(|unit| chart_unit_advice(spec.name, unit.text()?))
+            {
+                self.emit("CQL_CHART_UNIT", advice, Some(c), true);
+            }
             if let Some(Value::Array(units)) = args.get("unit")
                 && !units.iter().any(has_parameter)
                 && args
@@ -4301,7 +4472,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "findTimestamp" {
-            self.emit("CQL_TIMESTAMP_DETECTION", "Timestamp detection is bounded and nullable; missing date/year can use the current date/year and timezone/DST can change interpretation. Use fully dated fixtures and verify the resulting epoch value.", Some(c), true);
+            self.emit("CQL_TIMESTAMP_DETECTION", "Timestamp detection is bounded and nullable; missing date/year can use the current date/year, and a text without a time zone needs the timezone argument or a value in @timezone. Use fully dated fixtures and verify the resulting epoch value.", Some(c), true);
         }
         if matches!(spec.name, "session" | "series") {
             self.info("CQL_TEMPORAL_STREAM", "Transactions depend on event timestamps, stream order, key scope and memory limits; partial end sequences can survive. A single synthetic batch does not prove production gap or ordering behavior.", Some(c));
@@ -4369,9 +4540,18 @@ impl Checker<'_> {
         if spec.name == "groupBy" {
             let empty = matches!(args.get("field"),Some(Value::Array(xs)) if xs.is_empty());
             if empty {
+                let function = match args.get("function") {
+                    None => "count()".into(),
+                    Some(Value::Array(items)) if items.is_empty() => "count()".into(),
+                    Some(Value::Array(items)) if matches!(items.as_slice(), [Value::Call(_)]) => {
+                        items[0].render()
+                    }
+                    Some(function @ Value::Call(_)) => function.render(),
+                    Some(function) => format!("stats({})", function.render()),
+                };
                 self.emit(
                     "CQL_EMPTY_GROUP_KEYS",
-                    "groupBy([]) returns no groups; use a whole-stream aggregate.",
+                    format!("groupBy([]) returns no rows. To aggregate the whole stream, write {function}."),
                     Some(c),
                     true,
                 );
@@ -4381,6 +4561,32 @@ impl Checker<'_> {
                 self.info("CQL_GROUPBY_LIMIT", "groupBy can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.", Some(c));
             } else {
                 self.info("CQL_GROUPBY_LIMIT", GROUPBY_DEFAULT_LIMIT, Some(c));
+            }
+        }
+        if spec.name == "array:append"
+            && let Some(array) = args.get("array").and_then(|value| value.text())
+            && let Some(root) = array.strip_suffix("[]")
+            && let Some(Value::Array(values)) = args.get("values")
+        {
+            let indices: BTreeSet<usize> = self
+                .written
+                .iter()
+                .filter_map(|field| {
+                    field
+                        .strip_prefix(root)?
+                        .strip_prefix('[')?
+                        .strip_suffix(']')?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            if let Some((gap, index)) = indices
+                .into_iter()
+                .enumerate()
+                .find(|(position, index)| position < index)
+                && index - gap < values.len()
+            {
+                self.info("CQL_ARRAY_APPEND_GAP", format!("Appending at missing index {gap} can overwrite {}. Fill the gap first to preserve the existing element.", quote(&format!("{root}[{index}]"))), Some(c));
             }
         }
         let sensor_format = if spec.name == "formatTime"
@@ -4793,9 +4999,12 @@ impl Checker<'_> {
                 if let Some(binding) = binding {
                     self.bindings.push((binding.into(), false, None));
                 }
+                let optional = &self.optional_reads | &function_list::optional_copies(c);
+                let enclosing = std::mem::replace(&mut self.optional_reads, optional);
                 self.aggregate_parents.push(spec.name);
                 self.aggregates(value, c, tables);
                 self.aggregate_parents.pop();
+                self.optional_reads = enclosing;
                 if binding.is_some() {
                     self.bindings.pop();
                 }
@@ -5316,7 +5525,18 @@ impl Checker<'_> {
                 value => std::slice::from_ref(*value),
             };
             for name in names.iter().filter_map(catalog::static_field_name) {
-                if tables.contains(name) {
+                if function == "readFile"
+                    && name
+                        .split_once("://")
+                        .is_some_and(|(scheme, _)| scheme != "file")
+                {
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        "readFile accepts the file:// scheme. Use a lookup filename, a file:// reference or a defined table.",
+                        Some(call),
+                        false,
+                    );
+                } else if tables.contains(name) {
                     self.unused_tables.remove(name);
                 } else if self.dynamic_table_name
                     || name.rsplit_once('.').is_some_and(|(_, extension)| {
@@ -5346,6 +5566,148 @@ impl Checker<'_> {
                     );
                 }
             }
+        }
+    }
+
+    /// Positions with which `text:substring()` runs and writes nothing.
+    fn substring_positions(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if function != "text:substring" {
+            return;
+        }
+        let Some(input) = args.get("string").map(|value| value.render()) else {
+            return;
+        };
+        let characters = |count: i64| match count {
+            1 => "character".to_string(),
+            _ => format!("{count} characters"),
+        };
+        let [begin, end] =
+            ["begin", "end"].map(|name| args.get(name).and_then(|value| long_literal(value)));
+        let advice = if let Some(begin) = begin.filter(|begin| *begin < 0) {
+            let count = -begin;
+            format!(
+                "text:substring() does not count from the end, so begin={begin} gives no result. For the last {}, write begin=text:length({input}) - {count}.",
+                characters(count)
+            )
+        } else if let Some(end) = end.filter(|end| *end < 0) {
+            let count = -end;
+            format!(
+                "text:substring() does not count from the end, so end={end} gives no result. To leave out the last {}, write end=text:length({input}) - {count}.",
+                characters(count)
+            )
+        } else if let (Some(begin), Some(end)) = (begin, end)
+            && end <= begin
+        {
+            let mut advice = "text:substring() gives no result unless end is after begin. end is a position, not a length.".to_string();
+            if end > 0 {
+                advice.push_str(&format!(
+                    " For a length of {end}, write end={}.",
+                    begin + end
+                ));
+            }
+            advice
+        } else {
+            return;
+        };
+        self.emit("CQL_SUBSTRING_POSITION", advice, Some(call), true);
+    }
+
+    /// Comparisons with texts that the function before them never writes into the field.
+    fn texts_never_written(&mut self, before: &[Step], step: &Step) {
+        let mut compared = BTreeMap::new();
+        compared_texts(step, &mut compared);
+        for (field, texts) in compared {
+            let Some(written) = WrittenTexts::before(before, field) else {
+                continue;
+            };
+            if let Some((code, advice)) = written.advice(texts) {
+                self.emit(code, advice, None, true);
+            }
+        }
+    }
+
+    /// Units that unit:convert() accepts but reads as something else than their names say.
+    fn conversion_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        if function != "unit:convert" || args.contains_key("unit") {
+            return;
+        }
+        let [from, to] = ["from", "to"].map(|name| args.get(name).and_then(|value| value.text()));
+        let input = args.get("field").and_then(|value| value.text());
+        let corrected = [("from", from), ("to", to)]
+            .into_iter()
+            .filter_map(|(name, unit)| Some(format!("{name}=\"{}\"", corrected_size_unit(unit?)?)))
+            .collect::<Vec<_>>();
+        let advice = if let Some(advice) = time_conversion(input, from, to) {
+            advice
+        } else if !corrected.is_empty() {
+            format!(
+                "unit:convert() reads the prefixes k, M, G and T only in this letter case, and Ki, Mi, Gi and Ti for powers of 1,024. Write {}.",
+                corrected.join(" and ")
+            )
+        } else if let Some(unit) = from.filter(|unit| misread_word(unit)) {
+            format!(
+                "unit:convert() reads the first letter of from={unit} as a prefix. Add unit=\"{unit}\"."
+            )
+        } else {
+            if args.get("binary").and_then(|value| value.boolean()) == Some(true)
+                && let Some(unit) = to.filter(|unit| {
+                    unit.starts_with(['k', 'M', 'G', 'T', 'P', 'E']) && !unit[1..].starts_with('i')
+                })
+            {
+                let message = format!(
+                    "binary=true changes how unit:convert() reads the value, not how it reads to. For powers of 1,024, write to=\"{}i{}\".",
+                    unit[..1].to_ascii_uppercase(),
+                    &unit[1..]
+                );
+                self.info("CQL_UNIT_PREFIX", message, Some(call));
+            }
+            return;
+        };
+        self.emit("CQL_UNIT_PREFIX", advice, Some(call), true);
+    }
+
+    /// These functions put a dot of their own between the prefix and each name.
+    fn prefix_dot(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        let argument = match function {
+            "asn" | "ipLocation" | "kvParse" | "parseUrl" => "as",
+            "neighbor" | "parseUri" | "parseXml" => "prefix",
+            _ => return,
+        };
+        if let Some(prefix) = args.get(argument).and_then(|value| value.text())
+            && let Some(plain) = prefix.strip_suffix('.')
+            && !plain.is_empty()
+            // A query that reads such a name has it right.
+            && !self.query.contains(&format!("{prefix}."))
+        {
+            self.emit(
+                "CQL_PREFIX_DOT",
+                format!("{function}() puts a dot after the prefix, so these names begin with '{prefix}.'. Write {argument}=\"{plain}\"."),
+                Some(call),
+                true,
+            );
+        }
+    }
+
+    fn shortened_text(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        if let Some(Value::Word(input)) = args.get("string")
+            && let Some(end) = args.get("end").and_then(|value| long_literal(value))
+            && end > 0
+            && args
+                .get("begin")
+                .is_none_or(|begin| long_literal(begin) == Some(0))
+            && !self.query.contains("length(")
+        {
+            self.emit(
+                "CQL_SUBSTRING_LENGTH",
+                format!("A text shorter than end={end} gets no result. To shorten long texts and keep the others, use format(\"%.{end}s\", field={}).", field(input)),
+                Some(call),
+                true,
+            );
         }
     }
 
@@ -5413,10 +5775,40 @@ impl Checker<'_> {
                     "Invalid format specifier. Use supported specifiers such as %s or %d, and %% for a percent sign."
                 }
             },
-            ("formatTime", Some(format)) if !valid_time_format(format) => {
-                "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
-            }
-            ("parseTimestamp", Some(format)) if !valid_timestamp_pattern(format) => {
+            ("formatTime", Some(format)) => match time_format_conversion(format) {
+                None => {
+                    "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
+                }
+                Some(_) => {
+                    if !format.contains(['%', '\''])
+                        && let Some(replacement) = date_letter_pattern(format, true)
+                    {
+                        self.emit(
+                            "CQL_TIME_FORMAT_LITERAL",
+                            format!("This formatTime pattern produces fixed text. Use the pattern {} to format the timestamp.", quote(&replacement)),
+                            Some(call),
+                            true,
+                        );
+                    }
+                    return;
+                }
+            },
+            ("parseTimestamp", Some(format)) => {
+                if !format.contains('\'')
+                    && let Some(replacement) = timestamp_pattern_replacement(format)
+                    && valid_timestamp_pattern(&replacement)
+                {
+                    self.emit(
+                        "CQL_TIME_FORMAT_LITERAL",
+                        format!("This parseTimestamp pattern can fail to write a timestamp. Use the pattern {}.", quote(&replacement)),
+                        Some(call),
+                        true,
+                    );
+                    return;
+                }
+                if valid_timestamp_pattern(format) {
+                    return;
+                }
                 "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
             }
             ("duration", _)
@@ -5499,6 +5891,17 @@ impl Checker<'_> {
             }
             "defineTable" if text("name").is_some_and(|name| name.contains('.')) => {
                 "Choose a table name without periods."
+            }
+            "defineTable"
+                if args
+                    .get("include")
+                    .and_then(|value| catalog::static_field_list(value))
+                    .is_some_and(|fields| {
+                        let mut seen = BTreeSet::new();
+                        fields.into_iter().any(|field| !seen.insert(field))
+                    }) =>
+            {
+                "List each column once in defineTable(include=...)."
             }
             "worldMap"
                 if ["ip", "lat", "lon"]
@@ -6145,6 +6548,8 @@ impl Checker<'_> {
                     removed: self.removed_input.clone(),
                     timestamp_written: self.timestamp_written,
                     times: self.times.clone(),
+                    held: self.held_input.clone(),
+                    rows: self.rows_input,
                     ..PipelineState::default()
                 };
                 self.pipeline_state(
@@ -6160,6 +6565,42 @@ impl Checker<'_> {
                         Some(c),
                         false,
                     );
+                } else if pipeline.steps.len() > 1
+                    && let Some(fields) = state.projected
+                {
+                    let column = if c.name.eq_ignore_ascii_case("sankey") {
+                        "weight"
+                    } else if c.name.eq_ignore_ascii_case("worldMap") {
+                        "magnitude"
+                    } else {
+                        return;
+                    };
+                    if !fields.contains(column) {
+                        let last = pipeline.steps.last().map(Step::semantic);
+                        let remedy = match last.as_deref() {
+                            Some(Step::Call(call))
+                                if catalog::function(&call.name).is_some_and(|spec| {
+                                    spec.effect == Effect::Aggregate
+                                        && spec.argument_kind("as").is_some()
+                                }) =>
+                            {
+                                format!("Set as={column} on the final aggregate.")
+                            }
+                            Some(Step::Assign { value, .. }) => format!(
+                                "Name the final result with {column} := {}.",
+                                value.render()
+                            ),
+                            _ => format!(
+                                "Assign or rename the final result to {column} in the subquery."
+                            ),
+                        };
+                        self.emit(
+                            "CQL_CHART_OUTPUT",
+                            format!("This subquery must return the {column} field. {remedy}"),
+                            Some(c),
+                            false,
+                        );
+                    }
                 }
             }
             _ => {
@@ -6435,6 +6876,9 @@ fn append_format_parts(value: &Value, format: &mut String, fields: &mut Vec<Stri
 }
 
 fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>>) -> String {
+    if read.function == "parseTimestamp" {
+        return "The pattern has no time zone, so parseTimestamp() reads @timezone, which is not available here, and writes no time. Add timezone=\"UTC\", or the zone in which the text was written.".into();
+    }
     let field = field(read.field);
     let reason = if read.function == "sort" {
         format!("sort() without a field sorts by {field}")
@@ -6641,23 +7085,229 @@ fn overwrites_lower_input(step: &Step, input: &str) -> bool {
     }
 }
 
-fn weekday_output(step: &Step, field: &str) -> bool {
-    match step {
-        Step::Assign {
-            field: output,
-            value: Value::Call(call),
-        } => output == field && call.name.eq_ignore_ascii_case("time:dayOfWeek"),
-        Step::Call(call) if call.name.eq_ignore_ascii_case("time:dayOfWeek") => {
-            catalog::resolve(call).is_some_and(|resolved| {
-                resolved
-                    .arguments
-                    .get("as")
-                    .and_then(|value| value.text())
-                    .unwrap_or("_dayOfWeek")
-                    == field
-            })
+/// The texts that a function can write into a field.
+enum WrittenTexts {
+    /// Its call, the lowest and the highest number, and whether it always writes two digits.
+    Numbers(String, u32, u32, bool),
+    Lower,
+    Upper,
+}
+
+impl WrittenTexts {
+    /// What the last of `steps` that writes `field` can write into it.
+    fn before(steps: &[Step], field: &str) -> Option<Self> {
+        for step in steps.iter().rev() {
+            let written = Self::of(step, field);
+            let keeps = match step {
+                Step::Filter(filter) => !filter_sets_fields(filter),
+                Step::Assign { field: output, .. } => output != field,
+                Step::Call(call) => {
+                    catalog::function(&call.name).is_some_and(|function| {
+                        matches!(function.effect, Effect::Filter | Effect::Transform)
+                    }) && catalog::output_writes(call).is_some_and(|writes| {
+                        writes.dynamic_prefix.is_none()
+                            && !writes.fields.contains(field)
+                            && !writes.required.contains(field)
+                    })
+                }
+                _ => false,
+            };
+            if written.is_some() || !keeps {
+                return written;
+            }
         }
-        _ => false,
+        None
+    }
+
+    /// What `step` writes into `field`, if only some texts are possible.
+    fn of(step: &Step, field: &str) -> Option<Self> {
+        let (call, assigned) = match step {
+            Step::Assign {
+                field,
+                value: Value::Call(call),
+            } => (call, Some(field.clone())),
+            Step::Call(call) => (call, None),
+            _ => return None,
+        };
+        let resolved = catalog::resolve(call)?;
+        let argument = |name| resolved.arguments.get(name).and_then(|value| value.text());
+        let name = resolved.function.name;
+        if assigned.or_else(|| resolved.function.default_output(&resolved.arguments))? != field {
+            return None;
+        }
+        let (lowest, highest) = match (name, argument("format")) {
+            ("lower", _) => return Some(Self::Lower),
+            ("upper", _) => return Some(Self::Upper),
+            ("time:dayOfWeek", _) => (1, 7),
+            ("time:hour", _) | ("formatTime", Some("%H")) => (0, 23),
+            ("time:minute" | "time:second", _) | ("formatTime", Some("%M" | "%S")) => (0, 59),
+            ("time:dayOfMonth", _) | ("formatTime", Some("%d")) => (1, 31),
+            ("time:month", _) | ("formatTime", Some("%m")) => (1, 12),
+            _ => return None,
+        };
+        let shown = argument("format").map_or(format!("{name}()"), |format| {
+            format!("{name}(\"{format}\")")
+        });
+        Some(Self::Numbers(shown, lowest, highest, name == "formatTime"))
+    }
+
+    /// `text` as the function writes it, or None if it writes nothing like it.
+    fn corrected(&self, text: &str) -> Option<String> {
+        match self {
+            Self::Lower => Some(text.to_lowercase()),
+            Self::Upper => Some(text.to_uppercase()),
+            Self::Numbers(_, lowest, highest, two_digits) => {
+                let number = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|number| (lowest..=highest).contains(&number))?;
+                Some(if *two_digits {
+                    format!("{number:02}")
+                } else {
+                    number.to_string()
+                })
+            }
+        }
+    }
+
+    fn advice(&self, mut texts: Vec<&str>) -> Option<(&'static str, String)> {
+        texts.retain(|text| !text.is_empty() && !text.contains('*'));
+        if let Self::Numbers(call, ..) = self
+            && call == "time:dayOfWeek()"
+            && let days = texts
+                .iter()
+                .filter_map(|text| {
+                    let day = [
+                        "Monday",
+                        "Tuesday",
+                        "Wednesday",
+                        "Thursday",
+                        "Friday",
+                        "Saturday",
+                        "Sunday",
+                    ]
+                    .iter()
+                    .position(|name| text.eq_ignore_ascii_case(name))?;
+                    Some((day + 1).to_string())
+                })
+                .collect::<Vec<_>>()
+            && !days.is_empty()
+        {
+            return Some((
+                "CQL_WEEKDAY_NAME",
+                format!(
+                    "time:dayOfWeek() returns numbers from 1 (Monday) to 7 (Sunday). Use {} here, or use time:dayOfWeekName() to compare names.",
+                    days.join(", ")
+                ),
+            ));
+        }
+        let corrected = texts
+            .iter()
+            .map(|text| self.corrected(text))
+            .collect::<Vec<_>>();
+        if corrected
+            .iter()
+            .zip(&texts)
+            .all(|(corrected, text)| corrected.as_deref() == Some(text))
+        {
+            return None;
+        }
+        let write = corrected
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let never = texts
+            .iter()
+            .zip(&corrected)
+            .filter(|(_, corrected)| corrected.is_none())
+            .map(|(text, _)| *text)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some((
+            "CQL_TEXT_NEVER_WRITTEN",
+            match self {
+                Self::Lower => format!(
+                    "lower() leaves no capital letters, and a filter compares letter case. Write {write} here."
+                ),
+                Self::Upper => format!(
+                    "upper() leaves no small letters, and a filter compares letter case. Write {write} here."
+                ),
+                Self::Numbers(call, lowest, highest, _) if !never.is_empty() => {
+                    let range = if call == "time:dayOfWeek()" {
+                        "1 (Monday) to 7 (Sunday)".into()
+                    } else {
+                        format!("{lowest} to {highest}")
+                    };
+                    format!(
+                        "{call} writes numbers from {range}, so this filter never matches {never}."
+                    )
+                }
+                Self::Numbers(call, _, _, true) => {
+                    format!(
+                        "{call} writes two digits, such as 09, and a filter compares text. Write {write} here."
+                    )
+                }
+                Self::Numbers(call, ..) => {
+                    format!(
+                        "{call} writes numbers without a leading zero, and a filter compares text. Write {write} here."
+                    )
+                }
+            },
+        ))
+    }
+}
+
+/// The fields that a step compares with whole texts, and these texts.
+fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+    fn listed<'a>(call: &'a Call, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+        let Some(args) = catalog::resolve(call)
+            .filter(|resolved| resolved.function.name == "in")
+            .map(|resolved| resolved.arguments)
+        else {
+            return;
+        };
+        if let Some(field) = args.get("field").and_then(|value| value.text())
+            && let Some(values) = args.get("values").filter(|values| !has_parameter(values))
+            && args.get("ignoreCase").and_then(|value| value.boolean()) != Some(true)
+        {
+            for text in values.items().iter().filter_map(|value| value.text()) {
+                found.entry(field).or_default().push(text);
+            }
+        }
+    }
+    fn filtered<'a>(filter: &'a Filter, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+        match filter {
+            Filter::Compare {
+                field,
+                op,
+                value: Pattern::Text(text),
+                ..
+            } if matches!(op.as_str(), "=" | "!=") => found.entry(field).or_default().push(text),
+            Filter::And(filters) | Filter::Or(filters) => {
+                filters.iter().for_each(|filter| filtered(filter, found));
+            }
+            Filter::Not(filter) => filtered(filter, found),
+            Filter::Call(call) => listed(call, found),
+            _ => {}
+        }
+    }
+    match step {
+        Step::Filter(filter) => filtered(filter, found),
+        Step::Call(call) => listed(call, found),
+        Step::Match { field, arms } => {
+            for (pattern, _) in arms {
+                if let Pattern::Text(text) = pattern {
+                    found.entry(field).or_default().push(text);
+                }
+            }
+        }
+        Step::Case(branches) => branches
+            .iter()
+            .filter_map(|branch| branch.steps.first())
+            .for_each(|step| compared_texts(step, found)),
+        _ => {}
     }
 }
 
@@ -6741,6 +7391,8 @@ fn pipeline_writes(pipeline: &Pipeline, output: &str, mut written: bool) -> bool
             Step::Assign { field, value } => {
                 if let Some(call) = catalog::aliased_call(field, value) {
                     written = call_writes(&call, output, written);
+                } else if catalog::assigned_aggregate(value).is_some() {
+                    written = field == output;
                 } else if field == output {
                     written = true;
                 }
@@ -6772,16 +7424,21 @@ fn call_writes(call: &Call, output: &str, initial: bool) -> bool {
         return initial;
     };
     let args = &resolved.arguments;
+    if resolved.function.effect == Effect::Aggregate {
+        return catalog::aggregate_outputs(call)
+            .is_some_and(|(fields, retains)| fields.contains(output) || retains && initial);
+    }
     match resolved.function.name {
         "splitString" if !args.contains_key("index") => initial,
         "eval" => initial || args.contains_key(output),
         "drop" => initial && catalog::Drops::new(args).takes(output) == Some(false),
-        "select" => {
+        "select" | "table" => {
             initial
                 && args
                     .get("fields")
                     .is_some_and(|v| catalog::fields(v).contains(output))
         }
+        "createEvents" | "readFile" | "readPersistedAggregation" | "correlate" => false,
         "rename" => {
             let pairs = catalog::rename_bindings(args);
             pairs.iter().any(|(_, new)| *new == output)
@@ -7530,7 +8187,7 @@ fn time_anchor(value: &Value) -> Option<(&str, i128)> {
     ))
 }
 
-fn contains_sequence(value: &Value) -> bool {
+pub(super) fn contains_sequence(value: &Value) -> bool {
     match value {
         Value::Call(call) => {
             catalog::function(&call.name).is_some_and(|function| {
@@ -7638,7 +8295,7 @@ pub(crate) fn single_aggregate(value: &Value) -> bool {
     }
 }
 
-fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
+pub(super) fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
     match catalog::resolve(call)?.arguments.get("limit") {
         None => default,
         Some(v) if v.text() == Some("max") => Some(u64::MAX),
@@ -7752,18 +8409,16 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
         known: true,
     };
     for step in steps {
-        state = match step.semantic().as_ref() {
+        let step = step.semantic();
+        // The name of its result does not change how many rows an aggregate returns.
+        let aggregate = match step.as_ref() {
+            Step::Assign { value, .. } => catalog::assigned_aggregate(value),
+            _ => None,
+        };
+        let aggregate = aggregate.map(|call| Step::Call(call.clone()));
+        state = match aggregate.as_ref().unwrap_or(step.as_ref()) {
             Step::Filter(filter) if repeating_regex_filter(filter) => RowEffect::UNBOUNDED,
-            Step::Filter(_) | Step::Link { .. } => state,
-            Step::Assign { value, .. } => match catalog::assigned_aggregate(value) {
-                None => state,
-                Some(_) if single_aggregate(value) => RowEffect {
-                    bound: Some(1),
-                    known: true,
-                    ..state
-                },
-                Some(_) => RowEffect::UNKNOWN,
-            },
+            Step::Filter(_) | Step::Link { .. } | Step::Assign { .. } => state,
             Step::Case(branches) => branch_row_effect(branches.iter(), state),
             Step::Match { arms, .. } => branch_row_effect(arms.iter().map(|(_, p)| p), state),
             Step::Call(call) => catalog::resolve(call).map_or(RowEffect::UNKNOWN, |resolved| {
@@ -7869,6 +8524,11 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                         }
                     }
                     "accumulate" | "neighbor" | "slidingWindow" | "slidingTimeWindow" => state,
+                    // Several rows, though nobody can tell how many.
+                    "bucket" | "timeChart" | "session" => RowEffect {
+                        bound: Some(u64::MAX),
+                        ..RowEffect::UNKNOWN
+                    },
                     "split" => RowEffect::UNBOUNDED,
                     "join" => fan_out(state, args.get("max").copied()),
                     "match" => fan_out(state, args.get("nrows").copied()),
@@ -7917,6 +8577,47 @@ fn branch_row_effect<'a>(
         },
         known: known && (all_non_expanding || sum.is_none()),
     }
+}
+
+/// Whether `function` aggregates the events it gets.
+pub(super) fn aggregates(function: &Value) -> bool {
+    match function {
+        Value::Query { pipeline, .. } => pipeline_aggregates(pipeline, false),
+        Value::Call(Call { name, .. }) | Value::Word(name) => {
+            catalog::function(name).is_some_and(|f| f.effect == Effect::Aggregate)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an aggregate in a list returns more than one row, as far as its arguments tell. The
+/// list has these grouping `keys` and gets at most `input` events.
+pub(super) fn several_rows(function: &Value, keys: &BTreeSet<String>, input: Option<u64>) -> bool {
+    let last = match function {
+        Value::Call(call) => Some(call),
+        Value::Query { pipeline, .. } => match pipeline.steps.split_last() {
+            Some((Step::Call(call), before))
+                if before.iter().all(|step| matches!(step, Step::Filter(_))) =>
+            {
+                Some(call)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    // A grouping key has one value here, so another grouping by it returns one group.
+    if let Some(resolved) = last.and_then(catalog::resolve)
+        && matches!(resolved.function.name, "groupBy" | "top")
+        && let Some(field) = resolved.arguments.get("field")
+        && catalog::fields(field).is_subset(keys)
+    {
+        return resolved
+            .arguments
+            .get("function")
+            .is_some_and(|inner| inner.items().iter().any(|f| several_rows(f, keys, input)));
+    }
+    let rows = aggregate_row_effect(function, input);
+    aggregates(function) && rows.bound.map_or(rows.known, |rows| rows > 1)
 }
 
 fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
@@ -8327,6 +9028,24 @@ fn date_milliseconds(text: &str) -> Option<(String, i128)> {
     let time =
         crate::environment::parse_time(&format!("{date}T{minutes}{seconds}{tail}{zone}")).ok()?;
     Some((shown, time.unix_timestamp_nanos().div_euclid(1_000_000)))
+}
+
+pub(crate) fn date_field_literal(text: &str) -> bool {
+    if text.as_bytes().get(2) == Some(&b':') {
+        return date_milliseconds(&format!("1970-01-01T{text}")).is_some();
+    }
+    if let Some((month, rest)) = text.split_once('/')
+        && let Some((day, rest)) = rest.split_once('/')
+        && let Some((year, clock)) = rest.split_at_checked(4)
+        && (1..=2).contains(&month.len())
+        && (1..=2).contains(&day.len())
+        && let (Ok(month), Ok(day)) = (month.parse::<u8>(), day.parse::<u8>())
+    {
+        return date_milliseconds(&format!("{year}-{month:02}-{day:02}{clock}")).is_some();
+    }
+    text.as_bytes().get(4) == Some(&b'-')
+        && text.as_bytes().get(7) == Some(&b'-')
+        && date_milliseconds(text).is_some()
 }
 
 pub(super) fn endpoint_date_advice(text: &str) -> Option<String> {
@@ -8832,6 +9551,180 @@ fn uri_base_shape(base: &str) -> bool {
         })
 }
 
+/// The unit with the prefix that its name stands for, if unit:convert() reads another prefix or none.
+fn corrected_size_unit(unit: &str) -> Option<String> {
+    let (size, rate) = unit.split_at(unit.find('/').unwrap_or(unit.len()));
+    let lower = size.to_ascii_lowercase();
+    let (stem, base) = if size == "K" {
+        ("k", "")
+    } else {
+        [
+            ("bytes", "B"),
+            ("byte", "B"),
+            ("bits", "bit"),
+            ("bit", "bit"),
+            (
+                "b",
+                if size == lower {
+                    "B"
+                } else {
+                    &size[size.len() - 1..]
+                },
+            ),
+        ]
+        .into_iter()
+        .find_map(|(ending, base)| Some((lower.strip_suffix(ending)?, base)))?
+    };
+    let prefix = match stem {
+        "k" | "kilo" => "k",
+        "m" | "mega" => "M",
+        "g" | "giga" => "G",
+        "t" | "tera" => "T",
+        "p" | "peta" => "P",
+        "ki" | "kibi" => "Ki",
+        "mi" | "mebi" => "Mi",
+        "gi" | "gibi" => "Gi",
+        "ti" | "tebi" => "Ti",
+        "pi" | "pebi" => "Pi",
+        _ => return None,
+    };
+    let read_as_meant = size
+        .strip_prefix(prefix)
+        .is_some_and(|rest| prefix == "k" || prefix.len() == 2 || !rest.starts_with('i'));
+    (!read_as_meant).then(|| format!("{prefix}{base}{rate}"))
+}
+
+/// Whether `name` is a measure that a prefix can stand before, as in Kbytes and Mi events.
+fn chart_measure(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with(' ')
+        || [
+            "b", "bit", "byte", "event", "message", "packet", "request", "row",
+        ]
+        .contains(&name.strip_suffix('s').unwrap_or(name))
+}
+
+/// The factor that a chart reads from the first letters of a unit, and whether its name means it.
+fn chart_factor(unit: &str) -> (f64, bool) {
+    let unit = unit.trim().to_ascii_lowercase();
+    let name = unit.trim_start_matches(|c: char| c.is_ascii_digit());
+    let number = unit[..unit.len() - name.len()].parse().unwrap_or(1.0);
+    let name = name.trim_start();
+    [
+        ("ki", 1_024.0, "bi"),
+        ("mi", 1_048_576.0, "bi"),
+        ("gi", 1_073_741_824.0, "bi"),
+        ("k", 1e3, "ilo"),
+        ("m", 1e6, "ega"),
+        ("g", 1e9, "iga"),
+        ("p", 1e12, "eta"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, factor, long)| {
+        let rest = name.strip_prefix(prefix)?;
+        let meant = chart_measure(rest.strip_prefix(long).unwrap_or(rest));
+        Some((number * factor, meant))
+    })
+    .unwrap_or((number, true))
+}
+
+/// What a chart does with a unit whose text says something else.
+fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
+    let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
+    let [(from, _), (to, rate)] = [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
+    let tera = |size: &str| {
+        let size = size.trim().to_ascii_lowercase();
+        size.strip_prefix("tera")
+            .or(size.strip_prefix('t'))
+            .is_some_and(chart_measure)
+    };
+    if to != unit && [from, to].into_iter().any(tera) {
+        return Some(format!(
+            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. Leave out unit and calculate after the chart, such as total := total / 1000000000000."
+        ));
+    }
+    let ((from, from_meant), (to, to_meant)) = (chart_factor(from), chart_factor(to));
+    let factor = if to > from { to / from } else { from / to };
+    if factor == 1.0 {
+        None
+    } else if matches!(rate.trim(), "" | "bucket" | "span") {
+        let verb = if to > from { "multiplies" } else { "divides" };
+        Some(format!(
+            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". Leave out unit. For another scale, calculate after the chart, such as total := total / 1000000."
+        ))
+    } else if !from_meant || !to_meant {
+        let verb = if to > from { "divides" } else { "multiplies" };
+        Some(format!(
+            "{function}() reads the first letter k, m, g or p of a unit as a prefix, so unit=\"{unit}\" {verb} every value by {factor}. Use a name such as events or Kbytes."
+        ))
+    } else {
+        None
+    }
+}
+
+/// Nanoseconds in a time unit, a field name for it, and whether unit:convert() reads its name as that unit.
+fn time_unit(unit: &str) -> Option<(u64, &'static str, bool)> {
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "ns" | "nanosecond" | "nanoseconds" => (1, "nanoseconds", true),
+        "us" => (1_000, "microseconds", true),
+        "microsecond" | "microseconds" => (1_000, "microseconds", false),
+        "ms" | "msec" | "millisecond" | "milliseconds" => (1_000_000, "milliseconds", true),
+        "s" | "sec" | "secs" | "second" | "seconds" => (1_000_000_000, "seconds", true),
+        "min" | "mins" | "minute" | "minutes" => (60_000_000_000, "minutes", false),
+        "hr" | "hrs" | "hour" | "hours" => (3_600_000_000_000, "hours", false),
+        "day" | "days" => (86_400_000_000_000, "days", false),
+        "week" | "weeks" => (604_800_000_000_000, "weeks", false),
+        _ => return None,
+    })
+}
+
+fn time_conversion(input: Option<&str>, from: Option<&str>, to: Option<&str>) -> Option<String> {
+    // Beside a time unit, a single letter means a time as well. Alone it is a prefix.
+    let beside = |unit: Option<&str>, other: Option<&str>| {
+        unit.and_then(|unit| {
+            time_unit(unit).or_else(|| {
+                other.and_then(time_unit)?;
+                time_unit(match unit {
+                    "m" => "min",
+                    "h" => "hour",
+                    "d" => "day",
+                    "w" => "week",
+                    _ => return None,
+                })
+            })
+        })
+    };
+    let (source, target) = (beside(from, to), beside(to, from));
+    if [source, target].iter().flatten().all(|(_, _, read)| *read) {
+        return None;
+    }
+    let example = match (source, target, input) {
+        (Some((from, ..)), Some((to, name, _)), Some(input)) if from < to => {
+            format!("{name} := {} / {}", field(input), to / from)
+        }
+        (Some((from, ..)), Some((to, name, _)), Some(input)) if from > to => {
+            format!("{name} := {} * {}", field(input), from / to)
+        }
+        (Some(_), Some(_), _) => return None,
+        _ => "minutes := seconds / 60".into(),
+    };
+    Some(format!(
+        "unit:convert() changes only prefixes and does not know minutes, hours or days. Calculate the value, as in {example}."
+    ))
+}
+
+/// A word whose first letter unit:convert() takes for a prefix, such as p in packets.
+fn misread_word(unit: &str) -> bool {
+    unit.len() > 3
+        && unit.bytes().all(|byte| byte.is_ascii_lowercase())
+        && unit.starts_with(['a', 'c', 'd', 'f', 'h', 'm', 'n', 'p', 'u', 'y', 'z'])
+        && ![
+            "atto", "centi", "deca", "deci", "femto", "hecto", "milli", "nano", "pico",
+        ]
+        .iter()
+        .any(|prefix| unit.starts_with(prefix))
+}
+
 fn valid_conversion_target(unit: &str) -> bool {
     let (unit, rate) = unit
         .split_once('/')
@@ -8881,17 +9774,114 @@ fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<
     None
 }
 
-fn valid_time_format(mut format: &str) -> bool {
+fn time_format_conversion(mut format: &str) -> Option<bool> {
+    let mut conversion = false;
     while let Some((_, suffix)) = format.split_once('%') {
-        let Some((&modifier, _)) = suffix.as_bytes().split_first() else {
-            return false;
-        };
-        if modifier != b'%' && !TIME_FORMAT_MODIFIERS.contains(&modifier) {
-            return false;
+        let modifier = *suffix.as_bytes().first()?;
+        if modifier != b'%' {
+            if !TIME_FORMAT_MODIFIERS.contains(&modifier) {
+                return None;
+            }
+            conversion = true;
         }
         format = &suffix[1..];
     }
-    true
+    Some(conversion)
+}
+
+const DATE_PATTERN_TOKENS: &[(&str, &str)] = &[
+    ("yyyy", "%Y"),
+    ("MM", "%m"),
+    ("dd", "%d"),
+    ("HH", "%H"),
+    ("mm", "%M"),
+    ("ss", "%S"),
+    ("SSS", "%L"),
+];
+
+fn date_letter_pattern(mut format: &str, to_percent: bool) -> Option<String> {
+    let mut output = String::new();
+    let mut tokens = 0;
+    let mut uppercase = false;
+    while let Some(first) = format.chars().next() {
+        let bytes = format.chars().take_while(|&ch| ch == first).count() * first.len_utf8();
+        let (token, rest) = format.split_at(bytes);
+        format = rest;
+        let canonical = match token {
+            "YYYY" | "uuuu" => "yyyy",
+            "DD" => "dd",
+            _ => token,
+        };
+        if let Some(&(letters, percent)) = DATE_PATTERN_TOKENS
+            .iter()
+            .find(|(letters, _)| *letters == canonical)
+        {
+            tokens += 1;
+            uppercase |= matches!(token, "YYYY" | "DD");
+            output.push_str(if to_percent {
+                percent
+            } else if matches!(token, "YYYY" | "DD") {
+                letters
+            } else {
+                token
+            });
+        } else {
+            output.push_str(token);
+        }
+    }
+    (if to_percent {
+        tokens > 0
+    } else {
+        uppercase && tokens > 1
+    })
+    .then_some(output)
+}
+
+fn timestamp_pattern_replacement(mut format: &str) -> Option<String> {
+    if !format.contains('%') {
+        return date_letter_pattern(format, false);
+    }
+    let mut output = String::new();
+    let mut has_code = false;
+    let mut untranslated = false;
+    while let Some((literal, suffix)) = format.split_once('%') {
+        output.push_str(literal);
+        let Some(&modifier) = suffix.as_bytes().first() else {
+            output.push('%');
+            format = "";
+            break;
+        };
+        if !modifier.is_ascii() {
+            format = suffix;
+            continue;
+        }
+        let (code, rest) = suffix.split_at(1);
+        if TIME_FORMAT_MODIFIERS.contains(&modifier) {
+            has_code = true;
+            if let Some((letters, _)) = DATE_PATTERN_TOKENS
+                .iter()
+                .find(|(_, percent)| &percent[1..] == code)
+            {
+                output.push_str(letters);
+            } else {
+                untranslated = true;
+            }
+        } else {
+            output.push('%');
+            if code != "%" {
+                output.push_str(code);
+            }
+        }
+        format = rest;
+    }
+    output.push_str(format);
+    has_code.then(|| {
+        if untranslated {
+            "yyyy-MM-dd".into()
+        } else {
+            date_letter_pattern(&output, false).unwrap_or(output)
+        }
+    })
 }
 
 fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
@@ -8965,8 +9955,8 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
     Some((highest, precision_exceeded))
 }
 
-fn valid_timestamp_pattern(format: &str) -> bool {
-    if [
+fn epoch_format(format: &str) -> bool {
+    [
         "millis",
         "milliseconds",
         "nanos",
@@ -8979,7 +9969,19 @@ fn valid_timestamp_pattern(format: &str) -> bool {
     ]
     .iter()
     .any(|name| format.eq_ignore_ascii_case(name))
-    {
+}
+
+/// Whether a `parseTimestamp()` format takes the time zone from the text or needs none.
+pub(crate) fn reads_time_zone(format: &str) -> bool {
+    epoch_format(format)
+        || format
+            .split('\'')
+            .step_by(2)
+            .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
+}
+
+fn valid_timestamp_pattern(format: &str) -> bool {
+    if epoch_format(format) {
         return true;
     }
     let mut chars = format.chars().peekable();
@@ -9192,7 +10194,7 @@ fn timezone_name(zone: &str) -> bool {
         })
 }
 
-fn valid_duration_literal(duration: &str) -> bool {
+pub(crate) fn valid_duration_literal(duration: &str) -> bool {
     duration.trim_end() == duration
         && super::plan::duration_millis(duration)
             .is_some_and(|millis| i64::try_from(millis).is_ok())
@@ -10152,6 +11154,24 @@ fn disjoint_inequalities<'a>(
     different_exact_values(first, text).then_some((name, first, text))
 }
 
+/// The fields that a filter wants to be missing, as `user!=*` does.
+pub(super) fn proven_absent(filter: &Filter) -> BTreeSet<String> {
+    let tested = |filter: &Filter, missing: &str| match filter {
+        Filter::Compare {
+            field,
+            op,
+            value: Pattern::Text(value),
+            ..
+        } if op == missing && value == "*" => BTreeSet::from([field.clone()]),
+        _ => BTreeSet::new(),
+    };
+    match filter {
+        Filter::And(filters) => filters.iter().flat_map(proven_absent).collect(),
+        Filter::Not(inner) => tested(inner, "="),
+        filter => tested(filter, "!="),
+    }
+}
+
 fn fields_proven_present(filter: &Filter) -> BTreeSet<String> {
     match filter {
         Filter::Compare { field, op, .. } if op != "!=" => BTreeSet::from([field.clone()]),
@@ -10399,6 +11419,17 @@ fn filter_calls<'a>(filter: &'a Filter, calls: &mut Vec<&'a Call>) {
         }
         Filter::Not(filter) => filter_calls(filter, calls),
         _ => {}
+    }
+}
+
+fn searches_assigned_text(filter: &Filter, assigned: &BTreeSet<String>) -> bool {
+    match filter {
+        Filter::Text(Pattern::Text(text)) => assigned.contains(text),
+        Filter::And(filters) | Filter::Or(filters) => filters
+            .iter()
+            .any(|filter| searches_assigned_text(filter, assigned)),
+        Filter::Not(filter) => searches_assigned_text(filter, assigned),
+        _ => false,
     }
 }
 

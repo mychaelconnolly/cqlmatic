@@ -1155,7 +1155,9 @@ fn normalizes_input(name: &str, args: &BTreeMap<String, &Value>, field: &str) ->
                         _ => false,
                     }
             }),
-        "text:trim" => matches!(input, Some(Value::Word(input)) if input == field),
+        "text:trim" => {
+            matches!(args.get("string").copied(), Some(Value::Word(input)) if input == field)
+        }
         _ => false,
     }
 }
@@ -1919,7 +1921,7 @@ fn inspect_call(
         state.outputs.clear();
         state.counts.clear();
     }
-    let duplicates = catalog::duplicate_aggregate_outputs(call);
+    let duplicates = crate::language::function_list::duplicate_outputs(call);
     if !duplicates.is_empty() {
         state.counts.retain(|field| !duplicates.contains(field));
         let names = duplicates
@@ -2952,7 +2954,7 @@ fn unverified_message(cap: &LimitingStage) -> String {
     }
 }
 
-fn filter_fields(filter: &Filter, fields: &mut BTreeSet<String>) {
+pub(crate) fn filter_fields(filter: &Filter, fields: &mut BTreeSet<String>) {
     match filter {
         Filter::Compare { field, .. } => {
             if !matches!(field.as_str(), "#repo" | "#type") {
@@ -2983,7 +2985,7 @@ pub(crate) fn call_filter_fields(call: &Call, fields: &mut BTreeSet<String>) {
     }
 }
 
-fn expression_fields(value: &Value, fields: &mut BTreeSet<String>) {
+pub(crate) fn expression_fields(value: &Value, fields: &mut BTreeSet<String>) {
     match value {
         Value::Word(field) => {
             fields.insert(field.clone());

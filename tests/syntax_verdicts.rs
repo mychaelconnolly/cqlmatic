@@ -1222,7 +1222,7 @@ fn arithmetic_with_filter_equals_suggests_assignment() {
 #[test]
 fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
     for (query, code, hint) in [
-        ("user.name IS NULL", "CQL_NULL_TEXT", "not user.name=*"),
+        ("user.name IS NULL", "CQL_NULL_TEXT", "user.name!=*"),
         (
             "source=demo user.name IS NOT NULL",
             "CQL_NULL_TEXT",
@@ -1329,12 +1329,12 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
         (
             r#"user.name is null or user.name="""#,
             "CQL_NULL_TEXT",
-            "Write not user.name=*.",
+            "Write user.name!=*.",
         ),
         (
             r#"user.name="" or user.name is null"#,
             "CQL_NULL_TEXT",
-            "Write not user.name=*.",
+            "Write user.name!=*.",
         ),
         (
             "a=1 or user.name is not empty or b=2",
@@ -1354,7 +1354,7 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
         (
             "a=1 or not user.name is not null",
             "CQL_NULL_TEXT",
-            "Write not user.name=*.",
+            "Write user.name!=*.",
         ),
         (
             r#"user.name contains "x" or user.name contains "adm""#,

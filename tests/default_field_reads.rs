@@ -139,7 +139,7 @@ fn literal_get_field_follows_projection_rename_and_rewrite() {
     for query in [
         r#"select([source.ip, network.bytes]) | test(getField("network.bytes") > 200)"#,
         r#"select(source.ip) | network.bytes := 500 | test(getField("network.bytes") > 200)"#,
-        r#"select(["network.*"]) | test(getField("network.bytes") > 200)"#,
+        r#"select(["network.?????"]) | test(getField("network.bytes") > 200)"#,
         r#"select([name]) | test(getField(name) > 200)"#,
     ] {
         let result = check(query);

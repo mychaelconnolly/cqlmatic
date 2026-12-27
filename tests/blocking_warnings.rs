@@ -491,6 +491,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "stats([count(as=n), sum(points, as=total)])",
     ),
     (
+        "CQL_PAIRED_ROWS",
+        "kind=conn | [top(src), top(dst)]",
+        "kind=conn | [top(src), collect(dst)]",
+    ),
+    (
         "CQL_REGEX_PATH_ESCAPE",
         r"ImageFileName=/C:\Windows\system32/",
         r"ImageFileName=/C:\\Windows\\system32/",
@@ -549,6 +554,49 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     ("CQL_NULL_TEXT", "user.name is null", "not user.name=*"),
     (
+        "CQL_EXPRESSION_UNIT",
+        "retention := 4h",
+        r#"retention := duration("4h")"#,
+    ),
+    (
+        "CQL_TIME_FORMAT_LITERAL",
+        r#"stamp := formatTime("yyyy/MM/dd", field=@timestamp)"#,
+        r#"stamp := formatTime("%Y/%m/%d", field=@timestamp)"#,
+    ),
+    (
+        "CQL_SUBSTRING_POSITION",
+        "last := text:substring(name, begin=-3)",
+        "last := text:substring(name, begin=text:length(name) - 3)",
+    ),
+    (
+        "CQL_UNIT_PREFIX",
+        "unit:convert(size, from=B, to=KB)",
+        "unit:convert(size, from=B, to=kB)",
+    ),
+    (
+        "CQL_PREFIX_DOT",
+        r#"kvParse(note, as="kv.")"#,
+        r#"kvParse(note, as="kv")"#,
+    ),
+    (
+        "CQL_PERCENTILE_FRACTION",
+        "percentile(wait, percentiles=[0.5, 0.95])",
+        "percentile(wait, percentiles=[50, 95])",
+    ),
+    (
+        "CQL_CHART_UNIT",
+        r#"timeChart(function=avg(wait), unit="ms")"#,
+        "timeChart(function=avg(wait))",
+    ),
+    (
+        "CQL_FIELD_LITERAL",
+        r#"parseTimestamp("yyyy-MM-dd", field="2031-04-19")"#,
+        r#"received := "2031-04-19" | parseTimestamp("yyyy-MM-dd", field=received)"#,
+    ),
+    ("CQL_REVERSED_FILTER", "502 = replyCode", "replyCode = 502"),
+    ("CQL_STAR_FIELD", "count(*)", "count()"),
+    ("CQL_EMPTY_GROUP_KEYS", "groupBy([])", "count()"),
+    (
         "CQL_FILTER_CONTRADICTION",
         "a=x a=y",
         r#"in(a, values=["x","y"])"#,
@@ -558,6 +606,16 @@ const CASES: &[(&str, &str, &str)] = &[
         "CQL_OR_NO_EFFECT",
         "hue=x mark=y or hue=z",
         "(hue=x mark=y) or (hue=z)",
+    ),
+    (
+        "CQL_WEEKDAY_NAME",
+        r#"time:dayOfWeek(as=day) | in(day, values=["Saturday", "Sunday"])"#,
+        "time:dayOfWeek(as=day) | in(day, values=[6, 7])",
+    ),
+    (
+        "CQL_TEXT_NEVER_WRITTEN",
+        r#"hour := formatTime("%H", field=@timestamp) | hour = 9"#,
+        r#"hour := formatTime("%H", field=@timestamp) | hour = "09""#,
     ),
     (
         "CQL_UNREACHABLE_BRANCH",
@@ -648,6 +706,13 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
         .filter(|code| *code != "CQL_INVALID_ACCEPT")
         .collect();
     assert_eq!(covered, expected);
+    // Every percentile() also reports that its results are estimates.
+    let others = |result: &Analysis| {
+        warning_codes(result)
+            .into_iter()
+            .filter(|code| *code != "CQL_APPROXIMATE_PERCENTILE")
+            .count()
+    };
     for (code, bad, fixed) in CASES {
         let result = checked(code, bad);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{bad}: {result:?}");
@@ -662,13 +727,13 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
 
         let result = checked(code, fixed);
         assert_eq!(result.outcome, Outcome::Ready, "{fixed}: {result:?}");
-        assert_eq!(result.exit_code(true), 0, "{fixed}: {result:?}");
+        assert_eq!(others(&result), 0, "{fixed}: {result:?}");
 
         let reason = "intended exactly as written here";
         let accepted = format!("{bad}\n// cqlmatic accept {code}: {reason}");
         let result = checked(code, &accepted);
         assert_eq!(result.outcome, Outcome::Ready, "{accepted}: {result:?}");
-        assert!(warning_codes(&result).is_empty(), "{accepted}: {result:?}");
+        assert_eq!(others(&result), 0, "{accepted}: {result:?}");
         assert!(
             result.diagnostics.iter().any(|d| d.code == *code
                 && d.severity == Severity::Info
@@ -676,7 +741,7 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
                     .starts_with(&format!("Accepted in the query ({reason}): "))),
             "{accepted}: {result:?}"
         );
-        assert_eq!(result.exit_code(true), 0, "{accepted}");
+        assert_eq!(result.exit_code(false), 0, "{accepted}");
     }
 }
 

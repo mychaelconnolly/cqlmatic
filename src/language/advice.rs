@@ -749,6 +749,31 @@ impl<'a> Reader<'a> {
         let range = c.left.start..c.right.end;
         let (left, right) = (self.text(c.left.clone()), self.text(c.right.clone()));
         let equality = matches!(c.sign, "==" | "!=");
+        if equality && c.written != c.filter {
+            let name = match (&c.left_value, &c.right_value) {
+                (Value::Word(null), Value::Word(name) | Value::String(name))
+                    if null.eq_ignore_ascii_case("null")
+                        && !name.eq_ignore_ascii_case("null")
+                        && !right.starts_with('/') =>
+                {
+                    Some(name)
+                }
+                (Value::Word(name) | Value::String(name), Value::Word(null))
+                    if null.eq_ignore_ascii_case("null") && !name.eq_ignore_ascii_case("null") =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                let replacement = presence_filter(name, c.filter == "=");
+                if passes(&replacement) {
+                    return Some(format!(
+                        "Use a wildcard to check field presence. Write {replacement}."
+                    ));
+                }
+            }
+        }
         match &c.left_value {
             Value::Call(call) if aggregate(&call.name).is_some() => {
                 return Some(self.aggregate_result(call, c));

@@ -250,15 +250,19 @@ fn marked_catalog_examples_agree_with_check() {
             );
             let mismatch = if valid {
                 examples += 1;
-                if record.id == "cql:function:concat" && line == "Example (valid, with a pitfall):"
-                {
-                    analysis.outcome != Outcome::NeedsFix
-                        || !analysis.diagnostics.iter().any(|diagnostic| {
-                            diagnostic.code == "CQL_CONCAT_SEPARATOR"
-                                && app::is_unanswered_blocking(diagnostic)
-                        })
-                } else {
-                    analysis.outcome != Outcome::Ready
+                let pitfall = match record.id.as_str() {
+                    "cql:function:concat" => Some("CQL_CONCAT_SEPARATOR"),
+                    "cql:function:formatTime" => Some("CQL_TIME_FORMAT_LITERAL"),
+                    _ => None,
+                };
+                match pitfall.filter(|_| line == "Example (valid, with a pitfall):") {
+                    Some(code) => {
+                        analysis.outcome != Outcome::NeedsFix
+                            || !analysis.diagnostics.iter().any(|diagnostic| {
+                                diagnostic.code == code && app::is_unanswered_blocking(diagnostic)
+                            })
+                    }
+                    None => analysis.outcome != Outcome::Ready,
                 }
             } else {
                 anti_patterns += 1;

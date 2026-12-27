@@ -86,6 +86,15 @@ fn arithmetic_covers_the_whole_expression() {
         ("x = bytes / 1024 / 1024", "x := bytes / 1024 / 1024"),
         ("x = a % 2", "x := a % 2"),
         (r#"x = "a" + b"#, r#"x := format("a%s", field=b)"#),
+        (
+            r#"x = user.name + "@" + host.name"#,
+            r#"x := format("%s@%s", field=[user.name, host.name])"#,
+        ),
+        (
+            r#"x = "id-" + a + "%" + b"#,
+            r#"x := format("id-%s%%%s", field=[a, b])"#,
+        ),
+        (r#"x = a + " ms""#, r#"x := format("%s ms", field=a)"#),
         ("total = bytesIn+bytesOut", "total := bytesIn + bytesOut"),
     ] {
         for wrapped in [
@@ -129,6 +138,7 @@ fn arithmetic_covers_the_whole_expression() {
         "host=web-01",
         r#"total=bytesIn + "bytesOut""#,
         r#"total="bytesIn" + bytesOut"#,
+        r#"total=a + "@" + b=c"#,
     ] {
         ready(query);
     }
@@ -205,12 +215,12 @@ fn other_languages_operator_spellings() {
     for (query, hint) in [
         ("CommandLine not null", "CommandLine=*"),
         ("exists CommandLine", "CommandLine=*"),
+        ("bytes IS NOT NULL", "bytes=*"),
     ] {
         warns(query, NULL, hint, query);
         warns(&format!("not ({query})"), NULL, hint, query);
     }
-    warns("bytes IS NOT NULL", NULL, "Write bytes=*.", "bytes IS");
-    warns("bytes IS NULL", NULL, "Write not bytes=*.", "bytes IS");
+    warns("bytes IS NULL", NULL, "Write bytes!=*.", "bytes IS NULL");
     warns(
         "not bytes between (5 .. 10)",
         OPERATOR,

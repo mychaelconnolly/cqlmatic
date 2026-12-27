@@ -39,18 +39,11 @@ fn star_prefixed_arguments_are_patterns_and_infix_stars_still_multiply() {
     use cqlmatic::language::parser::parse;
 
     for (query, equivalent) in [
-        ("select(*)", r#"select("*")"#),
-        ("select(*.name)", r#"select("*.name")"#),
         (
             "wildcard(pattern=*foo/bar*)",
             r#"wildcard(pattern="*foo/bar*")"#,
         ),
         ("wildcard(pattern=*a+b)", r#"wildcard(pattern="*a+b")"#),
-        ("selectLast([*])", r#"selectLast(["*"])"#),
-        (
-            "selectFromMax(@timestamp, include=*)",
-            r#"selectFromMax(@timestamp, include="*")"#,
-        ),
         (
             "in(field=FileName, values=[*shell*, *a*b])",
             r#"in(field=FileName, values=["*shell*", "*a*b"])"#,
@@ -59,6 +52,30 @@ fn star_prefixed_arguments_are_patterns_and_infix_stars_still_multiply() {
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            parse(query).unwrap().render(),
+            parse(equivalent).unwrap().render(),
+            "{query}"
+        );
+    }
+    for (query, equivalent) in [
+        ("select(*)", r#"select("*")"#),
+        ("select(*.name)", r#"select("*.name")"#),
+        ("selectLast([*])", r#"selectLast(["*"])"#),
+        (
+            "selectFromMax(@timestamp, include=*)",
+            r#"selectFromMax(@timestamp, include="*")"#,
+        ),
+    ] {
+        let report = check(query);
+        assert_eq!(report.outcome, Outcome::NeedsFix, "{report:?}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_STAR_FIELD"),
+            "{report:?}"
+        );
         assert_eq!(
             parse(query).unwrap().render(),
             parse(equivalent).unwrap().render(),
@@ -74,7 +91,7 @@ fn star_prefixed_arguments_are_patterns_and_infix_stars_still_multiply() {
         assert_ne!(check(query).outcome, Outcome::Ready, "{query}");
     }
 
-    let result = check("select(host) | selectLast([*]) | table([host])");
+    let result = check("select(host) | selectLast([host]) | table([host])");
     assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
 }
 
@@ -331,14 +348,14 @@ fn a_match_guard_proves_the_field_that_it_names() {
 fn a_selection_by_pattern_keeps_only_the_names_that_fit() {
     for (query, dropped) in [
         (
-            r#"select([host, user]) | selectLast(["host*"]) | user=*"#,
+            r#"select([host, user]) | selectLast(["host", "host????"]) | user=*"#,
             true,
         ),
         (
-            r#"select([host, hostname]) | selectLast(["host*"]) | hostname=*"#,
+            r#"select([host, hostname]) | selectLast(["host", "host????"]) | hostname=*"#,
             false,
         ),
-        (r#"selectLast(["host*"]) | user=*"#, true),
+        (r#"selectLast(["host", "host????"]) | user=*"#, true),
         (
             r#"selectFromMax(@timestamp, include=["host*"]) | user=*"#,
             true,
@@ -349,7 +366,7 @@ fn a_selection_by_pattern_keeps_only_the_names_that_fit() {
         ),
         // Which names the pattern adds to a group is unknown.
         (
-            r#"select([host, user]) | groupBy(host, function=[count(), selectLast(["u*"])], limit=max) | _count>1"#,
+            r#"select([host, user]) | groupBy(host, function=[count(), selectLast(["u???"])], limit=max) | _count>1"#,
             false,
         ),
     ] {
@@ -765,7 +782,6 @@ fn wildcard_shorthand_does_not_change_other_argument_or_literal_boundaries() {
     for query in [
         "value := 2 * 3",
         "in(field=UserName,values=[*foo*])",
-        r#"wildcard(field=*foo*,pattern="foo")"#,
         "*foo*",
         "message=*foo*",
         "\"!wildcard(pattern=*foo*)\"",
@@ -783,6 +799,9 @@ fn wildcard_shorthand_does_not_change_other_argument_or_literal_boundaries() {
             result.diagnostics
         );
     }
+    let field = check(r#"wildcard(field=*foo*,pattern="foo")"#);
+    assert_eq!(field.outcome, Outcome::NeedsFix, "{:?}", field.diagnostics);
+    assert!(field.diagnostics.iter().any(|d| d.code == "CQL_STAR_FIELD"));
     for query in [
         "in(field=UserName,values=[foo*])",
         "wildcard(pattern=*foo*// comment\n,field=UserName)",
