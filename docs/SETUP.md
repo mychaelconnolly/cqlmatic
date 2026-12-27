@@ -458,7 +458,7 @@ Use `cqlmatic env inventory --request REQUEST_FILE --json` (and the same `--stat
 
 Without a client, choose **Change mode → Quick** for selected sources through MCP, or use **Parser setup → Import saved files** with approved saved catalog pages and exact-ID definitions from the same environment. Partial Full work can continue, but full-map completion needs a complete catalog and review. A later parser binding can add fields to measure.
 
-Inventory reads catalog pages and exact-ID definitions. For an individual native YAML template, the lower-level `cqlmatic env parsers --environment PATH_TO_PRIVATE_STATE/environment.json --credentials-file PATH_TO_PROTECTED_CREDENTIALS.json --id PARSER_ID --template` command is also available. Keep its output private. Template retrieval alone does not establish a source binding or measured field presence.
+For a definition to import, save the JSON response from `cqlmatic env parsers --environment PATH_TO_PRIVATE_STATE/environment.json --credentials-file PATH_TO_PROTECTED_CREDENTIALS.json --id PARSER_ID`. This detail read returns the matching parser resource with a `script` string. Use `--template` only to retrieve the YAML template for inspection. Keep both outputs private. Retrieval alone does not establish a source binding or measured field presence.
 
 **Can't access a saved key from your agent?** Open a local terminal where you signed in, run `cqlmatic env inventory` with the same inventory path, then choose **Parser setup → Read parsers with saved key**. Review the limits before approving. A [Windows network logon](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw) has no credential set. A Linux session needs an available Secret Service.
 

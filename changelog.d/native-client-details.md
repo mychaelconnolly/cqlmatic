@@ -1,0 +1,3 @@
+- Falcon reads honor future rate-limit reset times within the retry budget and report when to retry if the wait exceeds the deadline.
+- Protected recovery files include an audit lookup query for tagged searches whose start could not be confirmed.
+- Parser inventory explains which JSON definition to save when given a YAML template response.

@@ -282,7 +282,7 @@ The example above is a safe offline plan. Live searches require the operator's o
 
 `env parsers --environment FILE` accepts optional `--credentials-file FILE`, `--id ID`, `--template`, `--offset N`, and `--limit N`. It performs authenticated read-only metadata access with a 30-second deadline and returns backend JSON, not an automatically bound parser contract.
 
-Without `--id`, offset defaults to `0` (maximum `9999`) and limit to `50` (range 1–100); pagination is explicit. With `--id`, retrieve that parser definition; `--template` retrieves its template and requires `--id`. IDs are bounded to 256 characters without controls. `--offset`/`--limit` are list options and do not page an ID lookup. Full inventory/review uses the [inventory workflow](docs/INVENTORY.md).
+Without `--id`, offset defaults to `0` (maximum `9999`) and limit to `50` (range 1–100); pagination is explicit. With `--id`, retrieve the parser definition. Save this JSON response for `import-parsers`. Add `--template` to retrieve the YAML template for inspection. IDs are bounded to 256 characters without controls. `--offset`/`--limit` are list options and do not page an ID lookup. Full inventory/review uses the [inventory workflow](docs/INVENTORY.md).
 
 ## Exit codes
 
