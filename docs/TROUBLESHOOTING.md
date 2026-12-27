@@ -85,7 +85,8 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `CQL_SPLIT_SEPARATOR`, `CQL_REPLACE_PATTERN` | Escape a single regular-expression metacharacter to match it literally. Replacement advice is nonblocking. |
 | `CQL_TIMESTAMP_SECONDS`, `CQL_SHORT_TIME_OFFSET` | Check units. Event timestamps, `now()` and time interval endpoints use epoch milliseconds. The message converts epoch seconds and dates. If you rewrote `@timestamp`, use the units of the new value. Short-offset advice is nonblocking. |
 | `CQL_UNUSED_LOWER` | Use `_lower` when displaying or comparing the lowercase value. To lowercase the input in place, assign the result back to that field. |
-| `CQL_CONCAT_SEPARATOR`, `CQL_WEEKDAY_NAME` | Use `format()` to insert literal separators. Compare `time:dayOfWeek()` output with a number or use `time:dayOfWeekName()`. Both warnings are nonblocking. |
+| `CQL_CONCAT_SEPARATOR` | A quoted separator in a `concat()` list names a field. Use `format()` to insert literal separators. |
+| `CQL_WEEKDAY_NAME` | Compare `time:dayOfWeek()` output with a number or use `time:dayOfWeekName()`. This warning is nonblocking. |
 | `CQL_SYNTHETIC_FIELD_BEFORE_PARSE` | `createEvents` rows hold only `@rawstring`, `@timestamp` and `@timestamp.nanos`. Add `kvParse()` or `parseJson()`, or extract the field with `regex()`, `parseCsv()` or an assignment, before the stage that reads it. |
 | `CQL_ANSWER_REQUIRED` | A [blocking warning](QUERY-REFERENCE.md#blocking-warnings) remains. Update the `generate` request or fix the handwritten query. In `check`, accept a warning with `// cqlmatic accept CODE: why the query is right` only when the query is right as written. |
 | `CQL_UNUSED_ACCEPT` | The comment is valid but the warning no longer applies. Remove the comment. This advisory allows the search and still counts for `--fail-on-warning`. |

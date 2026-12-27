@@ -2607,21 +2607,16 @@ impl Checker<'_> {
         }
         if spec.name == "concat"
             && let Some(Value::Array(fields)) = args.get("field")
-            && let Some(separator) = fields.iter().find_map(|value| match value {
-                Value::String(text)
-                    if !text.is_empty() && text.chars().all(|ch| !ch.is_alphanumeric()) =>
-                {
-                    Some(text)
-                }
-                _ => None,
-            })
+            && let Some(message) =
+                advice::concat_separator(fields, args.get("as").copied(), scalar, |name| {
+                    self.written.contains(name)
+                        || self
+                            .projected_input
+                            .as_ref()
+                            .is_some_and(|fields| fields.contains(name))
+                })
         {
-            self.emit(
-                "CQL_CONCAT_SEPARATOR",
-                format!("concat() reads {} as a field name. To insert it as literal text, use format().", quote(separator)),
-                Some(c),
-                true,
-            );
+            self.emit("CQL_CONCAT_SEPARATOR", message, Some(c), true);
         }
         for field in spec.default_read_fields(&args) {
             if field.starts_with('<') {

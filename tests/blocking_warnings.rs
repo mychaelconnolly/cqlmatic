@@ -540,6 +540,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "top(account, limit=10)",
     ),
     (
+        "CQL_CONCAT_SEPARATOR",
+        "concat([account, \"-\", region])",
+        "_concat := format(\"%s-%s\", field=[account, region])",
+    ),
+    (
         "CQL_BARE_COMMAND_WORD",
         "kind=a | limit 20",
         "kind=a | head(20)",

@@ -1516,6 +1516,56 @@ pub(super) fn unnamed_list_option<'a>(
     Some((index, value, message))
 }
 
+pub(super) fn concat_separator(
+    fields: &[Value],
+    output: Option<&Value>,
+    scalar: bool,
+    known_field: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let separator = |value: &Value| {
+        matches!(value, Value::String(text)
+            if !text.is_empty()
+                && (text.contains(' ') || !text.chars().any(char::is_alphanumeric))
+                && !known_field(text))
+    };
+    let first = fields.iter().find(|value| separator(value))?.text()?;
+    let mut pattern = String::new();
+    let mut inputs = Vec::new();
+    for value in fields {
+        if separator(value) {
+            pattern.push_str(&value.text()?.replace('%', "%%"));
+        } else {
+            pattern.push_str("%s");
+            inputs.push(value.render());
+        }
+    }
+    let arguments = format!("{}, field=[{}]", quote(&pattern), inputs.join(", "));
+    let format = format!("format({arguments})");
+    let suggestion = match (scalar, output) {
+        (true, _) => format,
+        (false, Some(output @ Value::Parameter(_))) => {
+            format!("format({arguments}, as={})", output.render())
+        }
+        (false, output) => {
+            let name = output.and_then(Value::text).unwrap_or("_concat");
+            format!("{} := {format}", field(name))
+        }
+    };
+    let first = if first.len() <= LONGEST {
+        quote(first)
+    } else {
+        "the quoted text".into()
+    };
+    let suggestion = if passes(&suggestion) {
+        &suggestion
+    } else {
+        "format()"
+    };
+    Some(format!(
+        "concat() reads {first} as a field name. To insert it as literal text, use {suggestion}."
+    ))
+}
+
 /// The names that people leave out, in the order of their values.
 fn usual_names(spec: &Function) -> Vec<&'static str> {
     match spec.name {
