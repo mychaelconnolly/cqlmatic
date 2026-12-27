@@ -342,6 +342,63 @@ const FRAMES: [(&str, &str); 3] = [
     ),
 ];
 
+/// The same for forms in the first column.
+const WRONG_FRAMES: [(&str, &str); 4] = [
+    ("partition(by=k, ...)", "partition(by=k, function=count())"),
+    (
+        "correlate(a: {...}, b: {...}, field=ip)",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut}, field=ip)",
+    ),
+    (
+        "b: {... | ip <=> a.ip | t := @timestamp}",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | ip <=> a.ip | t := @timestamp}, within=5m)",
+    ),
+    (
+        "correlate(a: {...}, b: {...}, within=5m) | table([a.user, b.cmd])",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | ip <=> a.ip}, within=5m) | table([a.user, b.cmd], limit=max)",
+    ),
+];
+
+/// Forms in the first column that are right for another question, so a check accepts them.
+const RIGHT_ELSEWHERE: [&str; 10] = [
+    "sort(n) | table([k, n])",
+    "sort(n)",
+    "table([a, b])",
+    "select([a, b])",
+    "user + \"@\" + host",
+    "\"failed password\"",
+    "user=admin",
+    "groupBy(host)",
+    "event.module=zeek",
+    "groupBy(event.module)",
+];
+
+fn check(query: &str) -> cqlmatic::contracts::Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+            parameters: Default::default(),
+        },
+        None,
+    )
+}
+
+/// The rows of the table without its heading, as cells.
+fn mistakes() -> Vec<Vec<String>> {
+    let guide = read(GUIDE);
+    let rows: Vec<_> = section(&guide, MISTAKES)
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(cells)
+        .collect();
+    assert_eq!(rows[0][1], "Write");
+    assert!(rows.len() > 2);
+    rows[2..].to_vec()
+}
+
 /// The cells of a table row. `\|` is a pipe inside a cell.
 fn cells(row: &str) -> Vec<String> {
     row.trim_matches('|')
@@ -353,16 +410,8 @@ fn cells(row: &str) -> Vec<String> {
 
 #[test]
 fn every_form_that_the_table_of_mistakes_recommends_passes_the_check() {
-    let guide = read(GUIDE);
-    let rows: Vec<_> = section(&guide, MISTAKES)
-        .lines()
-        .filter(|line| line.starts_with('|'))
-        .map(cells)
-        .collect();
-    assert_eq!(rows[0][1], "Write");
-    assert!(rows.len() > 2);
     let mut framed = vec![];
-    for row in &rows[2..] {
+    for row in mistakes() {
         assert_eq!(row.len(), 3, "{row:?}");
         let forms: Vec<_> = row[1].split('`').skip(1).step_by(2).collect();
         assert!(!forms.is_empty(), "{row:?}");
@@ -371,15 +420,7 @@ fn every_form_that_the_table_of_mistakes_recommends_passes_the_check() {
             framed.extend(frame.map(|(form, _)| *form));
             let query = frame.map_or(form, |(_, query)| query);
             assert!(!query.contains("..."), "{form} needs a full query");
-            let result = app::check(
-                CheckRequest {
-                    schema_version: 1,
-                    id: None,
-                    query: query.into(),
-                    context: Context::default(),
-                },
-                None,
-            );
+            let result = check(query);
             assert!(
                 matches!(result.outcome, Outcome::Ready | Outcome::NeedsContext),
                 "{form}: {:?}",
@@ -388,6 +429,24 @@ fn every_form_that_the_table_of_mistakes_recommends_passes_the_check() {
         }
     }
     assert_eq!(framed, FRAMES.map(|(form, _)| form));
+}
+
+#[test]
+fn every_form_that_the_table_warns_about_is_stopped_or_right_elsewhere() {
+    let (mut framed, mut elsewhere) = (vec![], vec![]);
+    for row in mistakes() {
+        for form in row[0].split('`').skip(1).step_by(2) {
+            let frame = WRONG_FRAMES.iter().find(|(framed, _)| *framed == form);
+            framed.extend(frame.map(|(form, _)| *form));
+            let query = frame.map_or(form, |(_, query)| query);
+            assert!(!query.contains("..."), "{form} needs a full query");
+            if matches!(check(query).outcome, Outcome::Ready | Outcome::NeedsContext) {
+                elsewhere.push(form.to_string());
+            }
+        }
+    }
+    assert_eq!(framed, WRONG_FRAMES.map(|(form, _)| form));
+    assert_eq!(elsewhere, RIGHT_ELSEWHERE);
 }
 
 #[test]
