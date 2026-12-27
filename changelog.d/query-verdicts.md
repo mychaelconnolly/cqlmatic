@@ -1,0 +1,4 @@
+- The search guard predicts platform rejection only for known rules. Unknown arguments and functions name the reference version and date and offer spelling or replacement guidance where available.
+- The guard surfaces newer-version requirements as warnings. An out-of-range `top(error=...)` warns about enforcement from 1.269. Routine version notes through 1.236 are omitted.
+- Check enforces limits of 24,576 for `top` and 20,000 for `reverseDns`.
+- Status shows the bundled reference version and date and counts captured searches that returned rows despite a checker refusal.

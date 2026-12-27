@@ -65,25 +65,25 @@ fn missing_columns(query: &str, rows: Value) -> Vec<String> {
 #[test]
 fn functions_added_to_the_reference_are_known_with_their_version() {
     for (name, version, query) in [
-        ("math:iqrOutliers", "1.268.0", "math:iqrOutliers(latency)"),
+        ("math:iqrOutliers", "1.268", "math:iqrOutliers(latency)"),
         (
             "math:rangeOutliers",
-            "1.268.0",
+            "1.268",
             "math:rangeOutliers(latency, low=0, high=500)",
         ),
         (
             "math:stdDevOutliers",
-            "1.268.0",
+            "1.268",
             "math:stdDevOutliers(latency, factor=3)",
         ),
         (
             "statistics:holtWinters",
-            "1.269.0",
+            "1.269",
             "sort(@timestamp, order=asc, limit=max) | statistics:holtWinters(requests, cycleLength=24)",
         ),
         (
             "persistedAggregationTable",
-            "1.270.0",
+            "1.270",
             r#"persistedAggregationTable("hourly", view="synthetic_repo", name=t) | match(t, field=host)"#,
         ),
     ] {
@@ -99,7 +99,10 @@ fn functions_added_to_the_reference_are_known_with_their_version() {
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.message.contains(name) && d.message.contains(version)),
+                .any(|d| d.severity == Severity::Warning
+                    && d.message.contains(name)
+                    && d.message
+                        .contains(&format!("needs version {version} or newer"))),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -529,43 +532,7 @@ fn the_error_of_top_is_a_percentage() {
 }
 
 #[test]
-fn check_warns_about_recent_functions_and_keeps_old_requirements_quiet() {
-    for (query, function, version) in [
-        (
-            "math:rangeOutliers(metric, low=0, high=3)",
-            "math:rangeOutliers",
-            "1.268",
-        ),
-        ("math:iqrOutliers(metric)", "math:iqrOutliers", "1.268"),
-        (
-            "math:stdDevOutliers(metric)",
-            "math:stdDevOutliers",
-            "1.268",
-        ),
-        (
-            "timeChart(span=1h, function=count(as=total)) | statistics:holtWinters(total, cycleLength=4)",
-            "statistics:holtWinters",
-            "1.269",
-        ),
-        (
-            r#"persistedAggregationTable("daily", view="sample", name=t) | readFile(t)"#,
-            "persistedAggregationTable",
-            "1.270",
-        ),
-    ] {
-        let result = ready(query);
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == Severity::Warning
-                    && d.message.contains(function)
-                    && d.message
-                        .contains(&format!("needs version {version} or newer"))),
-            "{query}: {:?}",
-            result.diagnostics
-        );
-    }
+fn check_keeps_old_version_requirements_quiet() {
     let result = ready(r#"label := coalesce([primary, "unknown"])"#);
     assert!(
         result

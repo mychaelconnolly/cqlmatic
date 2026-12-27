@@ -1486,10 +1486,7 @@ impl Checker<'_> {
                         let advice = self.foreign_function(c, false);
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
-                            format!(
-                                "Function '{}' is outside profile {PROFILE}.{advice}",
-                                c.name
-                            ),
+                            catalog::unknown_function(&c.name, &advice),
                             Some(c),
                             false,
                         );
@@ -3223,7 +3220,7 @@ impl Checker<'_> {
             let advice = self.foreign_function(c, scalar);
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
-                format!("Function '{}' is outside this profile.{advice}", c.name),
+                catalog::unknown_function(&c.name, &advice),
                 Some(c),
                 false,
             );
@@ -4229,7 +4226,7 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. The default map size guarantees exact ranking up to 24,576 distinct items. Verify precision, caps and completeness for your result.", Some(c)),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. The default map size guarantees exact ranking up to 24,576 distinct items. Beyond that, top can miss rows and undercount. Verify precision, caps and completeness for your result.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
             "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
             "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
@@ -4804,6 +4801,16 @@ impl Checker<'_> {
                         Some(100.0),
                         Some("Percentiles must be between 0 and 100 inclusive."),
                     ),
+                    ("top", "limit") => (
+                        rule.minimum,
+                        rule.maximum,
+                        Some("Set top(limit=...) between 1 and 24,576."),
+                    ),
+                    ("reverseDns", "limit") => (
+                        rule.minimum,
+                        rule.maximum,
+                        Some("Set reverseDns(limit=...) between 1 and 20,000."),
+                    ),
                     _ => (rule.minimum, rule.maximum, None),
                 };
                 for value in values {
@@ -4826,15 +4833,37 @@ impl Checker<'_> {
                                 || maximum.is_some_and(|maximum| number > maximum)
                         }))
                     {
-                        self.emit(
-                            "CQL_ARGUMENT_RANGE",
-                            range_message.map_or_else(
-                                || format!("'{}' is outside its documented bounds.", rule.name),
-                                str::to_owned,
-                            ),
-                            Some(c),
-                            false,
+                        let enforced_from = catalog::VERSIONED_FORMS.iter().find_map(
+                            |(function, version, change)| match change {
+                                catalog::VersionChange::EnforcedRange { argument }
+                                    if *function == spec.name && *argument == rule.name =>
+                                {
+                                    Some(*version)
+                                }
+                                _ => None,
+                            },
                         );
+                        if let Some(version) = enforced_from {
+                            self.emit(
+                                "CQL_TARGET_REQUIREMENT",
+                                format!(
+                                    "{}({}=...) must be between 0 and 100 on version {version} and newer. Check the version of your search platform.",
+                                    spec.name, rule.name
+                                ),
+                                Some(c),
+                                true,
+                            );
+                        } else {
+                            self.emit(
+                                "CQL_ARGUMENT_RANGE",
+                                range_message.map_or_else(
+                                    || format!("'{}' is outside its documented bounds.", rule.name),
+                                    str::to_owned,
+                                ),
+                                Some(c),
+                                false,
+                            );
+                        }
                     }
                 }
             }

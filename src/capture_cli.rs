@@ -41,6 +41,8 @@ use std::{
 const DEFAULT_REPOSITORY: &str = "search-all";
 const MAX_PAYLOAD_BYTES: u64 = 2 * mcp::MAX_RESULT_BYTES as u64;
 const MAX_TALLY_BYTES: u64 = 65_536;
+const CHECK_DISAGREEMENT: &str = "check-disagreement:";
+const MAX_CHECK_DISAGREEMENT_KEYS: usize = 128;
 const MAX_HOOK_NOTE_BYTES: u64 = 65_536;
 const MAX_AUDIT_BYTES: u64 = 1_048_576;
 /// A file no saved observation refers to may be removed once it is this old. A running capture
@@ -188,7 +190,7 @@ fn count_failure(path: &Path, reason: &str) {
         && let Some(directory) = captures_directory(path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(path, &directory, reason);
+        let _ = tally(path, &directory, reason, None);
     }
 }
 
@@ -427,7 +429,12 @@ fn note(analysis: &Analysis, inspect: Option<&str>) -> Option<String> {
     if issues.is_empty() && accepted.is_empty() {
         return inspect.map(|inspect| format!("CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. To see why, run {inspect}."));
     }
-    let heading = if analysis.outcome == Outcome::Invalid {
+    let heading = if analysis.outcome == Outcome::Invalid
+        && analysis
+            .diagnostics
+            .iter()
+            .any(app::is_known_platform_rejection)
+    {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
     } else if issues.is_empty() {
         "CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result."
@@ -754,15 +761,23 @@ pub(crate) fn record(path: &Path, call: Call) -> Result<(), Diagnostic> {
     setup_cli::protect_directory(&directory)?;
     let _in_flight = feedback::begin_capture(path, &state, &search);
     let accepted = feedback::evaluate_accepted_fields(path, &state, environment, &search);
+    let mut disagreement = None;
     let outcome = match answer_probe(path, &directory, &state, &search) {
         Some(outcome) => outcome,
-        None => observe(path, &directory, &state, environment, search),
+        None => observe(
+            path,
+            &directory,
+            &state,
+            environment,
+            search,
+            &mut disagreement,
+        ),
     };
     if let Some(mut accepted) = accepted {
         accepted.capture_outcome = outcome.to_owned();
         feedback::store_accepted_outcome(path, accepted);
     }
-    let counted = tally(path, &directory, outcome);
+    let counted = tally(path, &directory, outcome, disagreement.as_deref());
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
@@ -835,6 +850,7 @@ fn observe(
     state: &InventoryState,
     environment: &EnvironmentId,
     search: Search,
+    disagreement: &mut Option<String>,
 ) -> &'static str {
     if search.repository != environment.view {
         return "other-view";
@@ -849,8 +865,14 @@ fn observe(
     };
     // A count that found nothing is a row too, but it shows no event of a new source.
     let shows_events = rows.iter().flat_map(|row| row.values()).any(has_value);
-    let Ok(hints) = app::inventory_hints(&search.query) else {
-        return "query-not-read";
+    let hints = match app::inventory_hints(&search.query) {
+        Ok(hints) => hints,
+        Err(error) => {
+            if error.code != "CQL_LEAD_BUDGET" {
+                *disagreement = Some(disagreement_key(&search.query, &error));
+            }
+            return "query-not-read";
+        }
     };
     if state.sources.iter().any(|known| {
         known.expected
@@ -1215,7 +1237,41 @@ fn hook_note(selected: &Selected) -> Option<PathBuf> {
         .find(|note| note.is_file())
 }
 
-fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {
+fn disagreement_key(query: &str, error: &Diagnostic) -> String {
+    let function = if let Some(reference) = &error.reference {
+        cqlmatic::catalog::FUNCTIONS
+            .iter()
+            .find(|function| function.reference_id == reference)
+            .map(|function| function.name)
+    } else if error.code == "CQL_UNSUPPORTED_FUNCTION" {
+        error
+            .span
+            .as_ref()
+            .and_then(|span| query.get(span.start..span.end))
+            .and_then(|call| call.split_once('('))
+            .map(|(name, _)| name.trim())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.'))
+            })
+    } else {
+        None
+    };
+    match function {
+        Some(name) => format!("{CHECK_DISAGREEMENT}{} {name}", error.code),
+        None => format!("{CHECK_DISAGREEMENT}{}", error.code),
+    }
+}
+
+fn tally(
+    state_path: &Path,
+    directory: &Path,
+    outcome: &str,
+    disagreement: Option<&str>,
+) -> Result<(), Diagnostic> {
     let path = directory.join("tally.json");
     let writer = patiently(|| storage::Writer::acquire(&path))?;
     let (existed, mut counts) = match fs::symlink_metadata(&path) {
@@ -1240,6 +1296,21 @@ fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagn
     };
     let count = counts.entry(outcome.into()).or_default();
     *count = count.saturating_add(1);
+    if let Some(key) = disagreement {
+        let key = if !counts.contains_key(key)
+            && counts
+                .range(CHECK_DISAGREEMENT.to_owned()..)
+                .take_while(|(key, _)| key.starts_with(CHECK_DISAGREEMENT))
+                .nth(MAX_CHECK_DISAGREEMENT_KEYS - 1)
+                .is_some()
+        {
+            format!("{CHECK_DISAGREEMENT}other diagnostics")
+        } else {
+            key.to_owned()
+        };
+        let count = counts.entry(key).or_default();
+        *count = count.saturating_add(1);
+    }
     let bytes = serde_json::to_vec_pretty(&counts).expect("A string-keyed count map serializes");
     writer.commit_bytes(&bytes, MAX_TALLY_BYTES)?;
     feedback::record_tally_metadata(state_path, outcome, existed);

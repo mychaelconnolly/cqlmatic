@@ -770,7 +770,10 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (("timeChart", "buckets"), "timeChart(buckets=BOUND)"),
         (("timeChart", "limit"), "timeChart(limit=BOUND)"),
-        (("top", "error"), "top(user,error=BOUND)"),
+        (
+            ("reverseDns", "limit"),
+            "count(as=address) | reverseDns(address, limit=BOUND)",
+        ),
         (("top", "limit"), "top(user,limit=BOUND)"),
         (("transpose", "limit"), "transpose(limit=BOUND)"),
     ]);
@@ -779,6 +782,10 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
     for function in catalog::FUNCTIONS {
         for rule in catalog::parameter_rules(function.name) {
             if rule.minimum.is_none() && rule.maximum.is_none() {
+                continue;
+            }
+            if function.name == "top" && rule.name == "error" {
+                // The bounds are version-dependent and are covered in recent_functions.
                 continue;
             }
             let key = (function.name, rule.name.as_str());

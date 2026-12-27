@@ -1787,6 +1787,7 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
     if args.json {
         if args.brief {
             let mut brief = status_brief(&state, path, &report, session_id.as_deref());
+            brief["reference_coverage"] = json!(cqlmatic::catalog::REFERENCE_COVERAGE);
             if let Some(capture) = crate::capture_cli::feedback::status_brief_json(&capture_status)
             {
                 brief["capture"] = capture;
@@ -1798,6 +1799,7 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
         } else if args.summary {
             let mut value = serde_json::to_value(inventory::summary(&report))
                 .map_err(|_| fail(READ_OUTPUT_FAILED))?;
+            value["reference_coverage"] = json!(cqlmatic::catalog::REFERENCE_COVERAGE);
             value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
             if let Some(guard) = &guard_health {
                 value["guard_health"] = json!(guard);
@@ -1805,6 +1807,7 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
             read_output(output(&value))?;
         } else {
             let mut value = serde_json::to_value(&report).map_err(|_| fail(READ_OUTPUT_FAILED))?;
+            value["reference_coverage"] = json!(cqlmatic::catalog::REFERENCE_COVERAGE);
             value["capture"] = crate::capture_cli::feedback::status_json(&capture_status);
             if let Some(guard) = &guard_health {
                 value["guard_health"] = json!(guard);
@@ -1816,9 +1819,14 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
         {
             let mut out = io::stdout().lock();
             read_output(
-                crate::capture_cli::feedback::render_text(&mut out, &capture_status)
-                    .and_then(|()| out.flush())
-                    .map_err(|_| fail(READ_OUTPUT_FAILED)),
+                writeln!(
+                    out,
+                    "Query reference read through {}.",
+                    cqlmatic::catalog::REFERENCE_COVERAGE
+                )
+                .and_then(|()| crate::capture_cli::feedback::render_text(&mut out, &capture_status))
+                .and_then(|()| out.flush())
+                .map_err(|_| fail(READ_OUTPUT_FAILED)),
             )?;
         }
         if let Some(guard) = &guard_health {

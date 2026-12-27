@@ -315,8 +315,9 @@ The guard checks the call's `query_string` and tells the agent what check found.
 | Check finds | The agent sees |
 | --- | --- |
 | The query is `needs-fix` | The call is denied, with a reason that begins `CQLmatic check blocked this search:` and lists each unanswered blocking warning. Fix the query and search again, or, only when it is right as written, add `// cqlmatic accept CODE: why the query is right` |
-| The query is `invalid` | A note that begins `CQLmatic check expects the search platform to reject this query, but did not block the search.` and lists check's errors, then its warnings |
-| Any other error or warning, such as a part of the query that check does not cover, a `groupBy` without `limit`, or an informational `sort` or `table` without `limit` | A note that begins `CQLmatic check found the issues below and did not block this search. Wait for the tool result.` |
+| The query violates a known platform rule, such as an argument outside its allowed range | A note that begins `CQLmatic check expects the search platform to reject this query, but did not block the search.` and lists check's errors, then its warnings |
+| An argument or a function is missing from the bundled reference | A note with the reference version and date, known arguments or a command to list known functions, and a spelling suggestion when available. The search proceeds. |
+| Any other error or warning, including a recent version requirement, a `groupBy` without `limit`, or an informational `sort` or `table` without `limit` | A note that begins `CQLmatic check found the issues below and did not block this search. Wait for the tool result.` |
 | Only blocking warnings that the query accepted | A note that begins `CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result.` |
 | Only other informational notes, or nothing | Nothing |
 
@@ -325,6 +326,8 @@ Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: 
 The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. When no state file exists, no map is built yet, or the call targets another view, it runs static checks without a map and stays quiet on clean queries. When a configured inventory cannot be read, or its bound active map for that view cannot be loaded, it still runs static checks—including blocking static `needs-fix` warnings—and adds a redacted notice to the denial, diagnostic note, or clean-query `additionalContext` stating that only static checks ran and source/field grounding was skipped, with the `cqlmatic status` command that gives the reason (matched discovery probes stay exempt and quiet). It saves no query leads and writes no file.
 
 A redundant valid accept is advisory. A malformed or duplicate directive blocks the search. Explain the choice in at least eight non-space characters.
+
+When a captured search of the selected target returns rows despite a static refusal, `cqlmatic status` reports the count by diagnostic code and function name when available. The count records the first checker error for each such search. It contains no query text and leaves later checker verdicts unchanged.
 
 To see whether the installed guard runs, check it with the `--client`, `--server` and `--state` you installed it with:
 

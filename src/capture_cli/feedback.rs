@@ -1892,6 +1892,8 @@ pub(crate) struct CaptureStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) outcomes: Option<BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    check_disagreements: Option<CheckDisagreements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_category: Option<String>,
@@ -1899,6 +1901,12 @@ pub(crate) struct CaptureStatus {
     pub(crate) last_committed_snapshot: CommittedSnapshotView,
     pub(crate) accepted_field_outcomes: Vec<AcceptedFieldOutcome>,
     pub(crate) note: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct CheckDisagreements {
+    searches: u64,
+    diagnostics: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1975,79 +1983,90 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         })
         .collect();
 
-    let (telemetry_status, unavailable_reason, counts, outcomes, counting_period) =
-        match tally_file.as_deref() {
-            None => (
-                "unavailable",
-                Some("tally-path-unresolved"),
-                None,
-                None,
-                None,
-            ),
-            Some(path) => match fs::symlink_metadata(path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    ("unavailable", Some("no-tally-recorded"), None, None, None)
-                }
+    let mut check_disagreements = CheckDisagreements::default();
+    let (telemetry_status, unavailable_reason, counts, outcomes, counting_period) = match tally_file
+        .as_deref()
+    {
+        None => (
+            "unavailable",
+            Some("tally-path-unresolved"),
+            None,
+            None,
+            None,
+        ),
+        Some(path) => match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ("unavailable", Some("no-tally-recorded"), None, None, None)
+            }
+            Err(_) => ("unavailable", Some("tally-unreadable"), None, None, None),
+            Ok(_) => match storage::read_bytes(path, super::MAX_TALLY_BYTES) {
                 Err(_) => ("unavailable", Some("tally-unreadable"), None, None, None),
-                Ok(_) => match storage::read_bytes(path, super::MAX_TALLY_BYTES) {
-                    Err(_) => ("unavailable", Some("tally-unreadable"), None, None, None),
-                    Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, u64>>(&bytes) {
-                        Err(_) => ("unavailable", Some("tally-invalid"), None, None, None),
-                        Ok(raw_counts) => {
-                            let mut recorded = 0u64;
-                            let mut unchanged = 0u64;
-                            let mut ineligible = 0u64;
-                            let mut failed = 0u64;
-                            for (key, value) in &raw_counts {
-                                match classify_outcome(key) {
-                                    OutcomeCategory::Recorded => {
-                                        recorded = recorded.saturating_add(*value);
-                                    }
-                                    OutcomeCategory::Unchanged => {
-                                        unchanged = unchanged.saturating_add(*value);
-                                    }
-                                    OutcomeCategory::Ineligible => {
-                                        ineligible = ineligible.saturating_add(*value);
-                                    }
-                                    OutcomeCategory::Failed => {
-                                        failed = failed.saturating_add(*value);
-                                    }
+                Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, u64>>(&bytes) {
+                    Err(_) => ("unavailable", Some("tally-invalid"), None, None, None),
+                    Ok(mut raw_counts) => {
+                        let mut recorded = 0u64;
+                        let mut unchanged = 0u64;
+                        let mut ineligible = 0u64;
+                        let mut failed = 0u64;
+                        raw_counts.retain(|key, value| {
+                            if let Some(diagnostic) = key.strip_prefix(super::CHECK_DISAGREEMENT) {
+                                check_disagreements.searches =
+                                    check_disagreements.searches.saturating_add(*value);
+                                check_disagreements
+                                    .diagnostics
+                                    .insert(diagnostic.to_owned(), *value);
+                                return false;
+                            }
+                            match classify_outcome(key) {
+                                OutcomeCategory::Recorded => {
+                                    recorded = recorded.saturating_add(*value);
+                                }
+                                OutcomeCategory::Unchanged => {
+                                    unchanged = unchanged.saturating_add(*value);
+                                }
+                                OutcomeCategory::Ineligible => {
+                                    ineligible = ineligible.saturating_add(*value);
+                                }
+                                OutcomeCategory::Failed => {
+                                    failed = failed.saturating_add(*value);
                                 }
                             }
-                            let period = meta.as_ref().map_or_else(
-                                || CountingPeriodView {
-                                    scope: "state-lifetime".into(),
-                                    started_at: None,
-                                    updated_at: None,
+                            true
+                        });
+                        let period = meta.as_ref().map_or_else(
+                            || CountingPeriodView {
+                                scope: "state-lifetime".into(),
+                                started_at: None,
+                                updated_at: None,
+                            },
+                            |m| CountingPeriodView {
+                                scope: if m.counting_period.scope.is_empty() {
+                                    "state-lifetime".into()
+                                } else {
+                                    m.counting_period.scope.clone()
                                 },
-                                |m| CountingPeriodView {
-                                    scope: if m.counting_period.scope.is_empty() {
-                                        "state-lifetime".into()
-                                    } else {
-                                        m.counting_period.scope.clone()
-                                    },
-                                    started_at: m.counting_period.started_at.clone(),
-                                    updated_at: m.counting_period.updated_at.clone(),
-                                },
-                            );
-                            (
-                                "available",
-                                None,
-                                Some(CaptureCounts {
-                                    recorded,
-                                    unchanged,
-                                    ineligible,
-                                    failed,
-                                    in_flight: active_count as u64,
-                                }),
-                                Some(raw_counts),
-                                Some(period),
-                            )
-                        }
-                    },
+                                started_at: m.counting_period.started_at.clone(),
+                                updated_at: m.counting_period.updated_at.clone(),
+                            },
+                        );
+                        (
+                            "available",
+                            None,
+                            Some(CaptureCounts {
+                                recorded,
+                                unchanged,
+                                ineligible,
+                                failed,
+                                in_flight: active_count as u64,
+                            }),
+                            Some(raw_counts),
+                            Some(period),
+                        )
+                    }
                 },
             },
-        };
+        },
+    };
 
     let accepted_field_outcomes = load_accepted_outcomes(state_path);
     let note = if active_count > 0 {
@@ -2092,6 +2111,7 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         counting_period,
         counts,
         outcomes,
+        check_disagreements: (check_disagreements.searches > 0).then_some(check_disagreements),
         last_outcome: meta.as_ref().and_then(|m| m.last_outcome.clone()),
         last_category: meta.as_ref().and_then(|m| m.last_category.clone()),
         in_flight: InFlightStatus {
@@ -2140,6 +2160,9 @@ pub(crate) fn status_brief_json(status: &CaptureStatus) -> Option<Value> {
     } else if let Some(reason) = status.unavailable_reason {
         obj["reason"] = json!(reason);
     }
+    if let Some(disagreements) = &status.check_disagreements {
+        obj["check_disagreements"] = json!(disagreements.searches);
+    }
     Some(obj)
 }
 
@@ -2183,6 +2206,26 @@ pub(crate) fn render_text(out: &mut impl Write, status: &CaptureStatus) -> io::R
     }
     if status.hooks_configured || status.counts.is_some() || status.in_flight.active > 0 {
         writeln!(out, "Capture note: {}", status.note)?;
+    }
+    if let Some(disagreements) = &status.check_disagreements {
+        let labels: Vec<_> = disagreements
+            .diagnostics
+            .iter()
+            .take(5)
+            .map(|(diagnostic, count)| format!("{} ({count})", ast::visible(diagnostic)))
+            .collect();
+        let remaining = disagreements.diagnostics.len().saturating_sub(labels.len());
+        let suffix = if remaining == 0 {
+            String::new()
+        } else {
+            format!(", {remaining} more in status --json")
+        };
+        writeln!(
+            out,
+            "{} searches ran although check did not accept them: {}{suffix}",
+            disagreements.searches,
+            labels.join(", ")
+        )?;
     }
     for outcome in status.accepted_field_outcomes.iter().rev().take(5) {
         let origin = match outcome.field_source {

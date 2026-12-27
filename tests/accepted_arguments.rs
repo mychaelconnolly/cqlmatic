@@ -35,7 +35,9 @@ fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CQL_APPROXIMATE_TOP" && d.message.contains("24,576"))
+                .any(|d| d.code == "CQL_APPROXIMATE_TOP"
+                    && d.message.contains("24,576")
+                    && d.message.contains("can miss rows and undercount"))
         );
     }
     for limit in [
@@ -52,6 +54,24 @@ fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
             Outcome::Invalid
         );
     }
+}
+
+#[test]
+fn reverse_dns_checks_the_explicit_limit_after_aggregation() {
+    ready("groupBy(address) | reverseDns(address, limit=20000)");
+    let refused = check("groupBy(address) | reverseDns(address, limit=20001)");
+    assert_eq!(
+        refused.outcome,
+        Outcome::Invalid,
+        "{:?}",
+        refused.diagnostics
+    );
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ARGUMENT_RANGE")
+    );
 }
 
 #[test]
