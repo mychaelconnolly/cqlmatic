@@ -410,7 +410,9 @@ impl Parser<'_> {
         // Parse the surrounding Boolean expression with the bound call treated as one term.
         let text = format!("{before} {MARKER}=* {after}");
         let mut reader = Parser::new(&text, 0, false);
-        let filter = reader.and().ok()?;
+        let filter = reader
+            .and(&mut LinkSuffix::new(PipelineKind::TopLevel))
+            .ok()??;
         // Trimming a line break can extend a comment across a proposed pipe.
         if !reader.line_comments.is_empty() {
             return None;

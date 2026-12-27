@@ -404,7 +404,7 @@ fn colon_field_names_require_double_quotes() {
         (r#"in(kind, values=["logon"]) AND a:b=1"#, "a:b"),
         ("a:b := 1", "a:b"),
         (r#"a:b =~ regex("x")"#, "a:b"),
-        ("a:b <=> q.x", "a:b"),
+        ("correlate(q:{x=1}, r:{a:b <=> q.x})", "a:b"),
         ("a:b match { * => true }", "a:b"),
         ("groupBy(a:b)", "a:b"),
         ("select([a:b])", "a:b"),

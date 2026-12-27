@@ -1106,3 +1106,12 @@ fn real_guard_observer_reconciles_end_to_end_with_cqlmatic_and_failure_phase() {
     assert_eq!(report["unknowns"]["unmatched_guard_events"], 0, "{report}");
     assert!(!out.stdout.windows(8).any(|w| w == b"private-"));
 }
+
+#[test]
+fn search_guard_accepts_correlation_link_after_a_filter() {
+    let dir = Temp::new("adjacent-correlation-link");
+    let query = "correlate(origin:{kind=origin}, sample:{kind=sample join_id <=> origin.join_id})";
+    let payload = pre_search("codex", SERVER, false, VIEW, query).to_string();
+    let answer = parse_hook_output(&dir.run_guard("codex", SERVER, None, payload.as_bytes()));
+    assert_eq!(answer, None);
+}

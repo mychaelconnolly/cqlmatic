@@ -1023,7 +1023,7 @@ impl Checker<'_> {
             times: _,
         } = state.clone();
         let mut filter_facts = BTreeMap::new();
-        let mut mandatory_link = false;
+        let mut linked = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
         let own_stages = context == QueryContext::Plain
             && self.enclosed_queries == 0
@@ -1143,13 +1143,17 @@ impl Checker<'_> {
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
             self.timestamp_written = timestamp_written;
-            if context == QueryContext::Mandatory
-                && mandatory_link
-                && !matches!(step, Step::Link { .. })
-            {
-                self.emit("CQL_LINK_ORDER", "Only links may follow the first mandatory-query link; keep query logic before its links.", None, false);
+            if linked && !matches!(step, Step::Link { .. }) {
+                if context == QueryContext::Mandatory {
+                    self.emit("CQL_LINK_ORDER", LINK_ORDER, None, false);
+                } else if context == QueryContext::Aggregation
+                    && !aggregated
+                    && !may_aggregate(step)
+                {
+                    self.emit("CQL_LINK_ORDER", AGGREGATION_LINK_ORDER, None, false);
+                }
             }
-            mandatory_link |= matches!(step, Step::Link { .. });
+            linked |= matches!(step, Step::Link { .. });
             self.nodes += 1;
             if self.nodes > MAX_NODES {
                 self.unsupported(
@@ -1524,12 +1528,7 @@ impl Checker<'_> {
                         );
                     }
                     if !matches!(context, QueryContext::Mandatory | QueryContext::Aggregation) {
-                        self.emit(
-                            "CQL_LINK_PLACEMENT",
-                            "Link operators belong inside named correlation branches.",
-                            None,
-                            false,
-                        );
+                        self.emit("CQL_LINK_PLACEMENT", LINK_PLACEMENT, None, false);
                     }
                     if !target.contains('.') {
                         self.emit(
@@ -7579,6 +7578,17 @@ fn pipeline_aggregates(pipeline: &Pipeline, mut aggregated: bool) -> bool {
         }
     }
     aggregated
+}
+
+/// Whether a step after the links of an aggregation query can be its aggregate.
+fn may_aggregate(step: &Step) -> bool {
+    match step {
+        Step::Call(call) => {
+            catalog::function(&call.name).is_none_or(|f| f.effect == Effect::Aggregate)
+        }
+        Step::Assign { value, .. } => catalog::assigned_aggregate(value).is_some(),
+        _ => false,
+    }
 }
 
 pub(crate) fn single_aggregate(value: &Value) -> bool {

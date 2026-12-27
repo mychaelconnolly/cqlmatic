@@ -1,5 +1,9 @@
 use crate::contracts::Span;
 
+pub(super) const LINK_ORDER: &str = "Keep filters and other query logic before the links.";
+pub(super) const AGGREGATION_LINK_ORDER: &str = "Only an aggregate can follow the links of an aggregation query. Put filters and other query logic before the links.";
+pub(super) const LINK_PLACEMENT: &str = "Link operators belong inside named correlation branches.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Word(String),
