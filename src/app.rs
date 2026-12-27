@@ -1005,7 +1005,14 @@ fn finish(
         });
     }
     for (field, diagnostic) in dropped {
-        if !report.dropped.contains(&field) {
+        if !report.dropped.contains(&field)
+            && !diagnostic.span.as_ref().is_some_and(|span| {
+                report
+                    .option_reads
+                    .get(&(span.start, span.end))
+                    .is_some_and(|fields| fields.contains(&field))
+            })
+        {
             result.diagnostics.push(diagnostic);
         }
     }

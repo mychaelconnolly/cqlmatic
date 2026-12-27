@@ -2116,7 +2116,7 @@ impl Parser<'_> {
             let mut positional = 0;
             let spec = catalog::function(&name);
             let list = spec.and_then(catalog::Function::unnamed_list);
-            let mut field_ranges = Vec::new();
+            let mut field_items = Vec::new();
             let mut plain_fields = None;
             let mut list_alias = None;
             let mut aliases = 0;
@@ -2247,15 +2247,28 @@ impl Parser<'_> {
                             _ => None,
                         };
                         let text = p.input[value_start..p.pos].trim_end_matches(query_space);
-                        let range = token.filter(|_| !text.starts_with('?')).map(|token| {
+                        let item = if let Some(token) = token.filter(|_| !text.starts_with('?')) {
                             let end = if text.starts_with(token) {
                                 token.len()
                             } else {
                                 text.len()
                             };
-                            value_start..value_start + end
-                        });
-                        field_ranges.push(range);
+                            PlainField::Bare(value_start..value_start + end)
+                        } else if matches!(value, Value::String(_)) {
+                            let start = p.probe(value_start, |p| {
+                                while p.eat("(") {}
+                                p.pos
+                            });
+                            p.strings
+                                .last()
+                                .filter(|quoted| quoted.range.start == start)
+                                .map_or(PlainField::Other, |quoted| {
+                                    PlainField::Quoted(quoted.range.clone())
+                                })
+                        } else {
+                            PlainField::Other
+                        };
+                        field_items.push(item);
                     }
                     for _ in 0..parentheses {
                         p.expect(")")?;
@@ -2288,7 +2301,7 @@ impl Parser<'_> {
             {
                 if matches!(kind, "F" | "A") {
                     plain_fields = Some(Box::new(PlainFields {
-                        bare: field_ranges,
+                        items: field_items,
                         named_count: args.len() - positional,
                     }));
                     for arg in &mut args[..positional] {

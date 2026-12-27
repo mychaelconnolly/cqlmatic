@@ -41,9 +41,14 @@ pub struct Call {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlainFields {
-    /// The source spans of bare items, including numbers normalized to field names.
-    pub bare: Vec<Option<std::ops::Range<usize>>>,
+    pub items: Vec<PlainField>,
     pub named_count: usize,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PlainField {
+    Bare(std::ops::Range<usize>),
+    Quoted(std::ops::Range<usize>),
+    Other,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {

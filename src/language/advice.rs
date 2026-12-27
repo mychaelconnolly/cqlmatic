@@ -1483,20 +1483,38 @@ fn list_option(
         !given.contains(rule.name.as_str())
             && (rule.choices.iter().any(|choice| choice == value)
                 || rule.name == "order"
-                    && ["asc", "desc", "ascending", "descending"]
-                        .iter()
-                        .any(|choice| choice.eq_ignore_ascii_case(value)))
+                    && if spec.name == "sort" {
+                        order_spelling(value)
+                    } else {
+                        ["asc", "desc", "ascending", "descending"]
+                            .iter()
+                            .any(|choice| choice.eq_ignore_ascii_case(value))
+                    })
     });
     let name = choices.next()?.name.as_str();
     Some(choices.next().is_none().then_some(name))
 }
 
-/// A bare field after the first key can be mistaken for a named option.
-pub(super) fn unnamed_list_option(
+pub(super) fn order_spelling(value: &str) -> bool {
+    !value.is_empty()
+        && ["ascending", "descending"].iter().any(|word| {
+            word.get(..value.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(value))
+        })
+}
+
+pub(super) struct UnnamedOptionAdvice<'a> {
+    pub range: Range<usize>,
+    pub message: String,
+    pub fields: BTreeSet<&'a str>,
+}
+
+/// A field after the first key can be mistaken for a named option.
+pub(super) fn unnamed_list_option<'a>(
     spec: &Function,
-    call: &Call,
+    call: &'a Call,
     known_field: impl Fn(&str) -> bool,
-) -> Option<(std::ops::Range<usize>, String)> {
+) -> Option<UnnamedOptionAdvice<'a>> {
     let plain = call.plain_fields.as_ref()?;
     let Value::Array(fields) = &call.args.first()?.value else {
         return None;
@@ -1504,30 +1522,39 @@ pub(super) fn unnamed_list_option(
     let named = call.args.get(1..1 + plain.named_count)?;
     let given: BTreeSet<_> = named.iter().filter_map(|arg| arg.name.as_deref()).collect();
 
-    let mut kept = vec![fields.first()?.render()];
+    let mut kept = vec![fields.first()?];
     let mut options = Vec::new();
     let mut shown = Vec::new();
     let mut first = None;
     let mut destinations = BTreeSet::new();
+    let mut advised_fields = BTreeSet::new();
+    let mut sort_order = false;
     let mut can_rewrite = true;
-    for (field, range) in fields.iter().zip(&plain.bare).skip(1) {
+    for (field, item) in fields.iter().zip(&plain.items).skip(1) {
         let Some((text, option)) = field
             .text()
             .and_then(|text| list_option(spec, text, &given).map(|option| (text, option)))
             .filter(|(text, _)| !known_field(text))
         else {
-            kept.push(field.render());
+            kept.push(field);
             continue;
         };
-        let Some(range) = range else {
-            // A quoted option spelling may be intentional. Do not guess if we also move other items.
-            if matches!(field, Value::String(_)) {
-                can_rewrite = false;
+        let order = spec.name == "sort" && option == Some("order");
+        let range = match item {
+            PlainField::Bare(range) => range,
+            PlainField::Quoted(range) if order => range,
+            _ => {
+                // A quoted option spelling can name a field. Leave ambiguous rewrites to the user.
+                if matches!(field, Value::String(_)) {
+                    can_rewrite = false;
+                }
+                kept.push(field);
+                continue;
             }
-            kept.push(field.render());
-            continue;
         };
         first.get_or_insert_with(|| range.clone());
+        advised_fields.insert(text);
+        sort_order |= order;
         if shown.len() < 3 {
             shown.push(if text.len() <= LONGEST {
                 text
@@ -1538,13 +1565,22 @@ pub(super) fn unnamed_list_option(
         if let Some(name) = option
             && destinations.insert(name)
         {
-            options.push(format!("{name}={text}"));
+            options.push(if matches!(item, PlainField::Quoted(_)) {
+                format!("{name}={}", field.render())
+            } else {
+                format!("{name}={text}")
+            });
         } else {
             can_rewrite = false;
         }
     }
 
     let range = first?;
+    for field in &kept {
+        if let Value::Word(name) | Value::String(name) = field {
+            advised_fields.remove(name.as_str());
+        }
+    }
     let mut message = if let [only] = shown.as_slice() {
         format!("{}() reads {only} as a field name.", spec.name)
     } else {
@@ -1552,9 +1588,15 @@ pub(super) fn unnamed_list_option(
     };
     if can_rewrite {
         let fields = if let [field] = kept.as_slice() {
-            field.clone()
+            field.render()
         } else {
-            format!("[{}]", kept.join(", "))
+            format!(
+                "[{}]",
+                kept.iter()
+                    .map(|field| field.render())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
         let mut parts = vec![fields];
         parts.extend(options);
@@ -1572,8 +1614,16 @@ pub(super) fn unnamed_list_option(
     if !can_rewrite {
         message += &other_arguments(spec);
     }
-    message += " Quote any value you meant to read as a field name.";
-    Some((range, message))
+    message += if sort_order {
+        " Use a bracketed field list to read an order word as a field."
+    } else {
+        " Quote any value you meant to read as a field name."
+    };
+    Some(UnnamedOptionAdvice {
+        range,
+        message,
+        fields: advised_fields,
+    })
 }
 
 pub(super) fn concat_separator(

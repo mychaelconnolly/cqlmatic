@@ -14,6 +14,7 @@ pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
     pub fields: BTreeSet<String>,
     pub dropped: BTreeSet<String>,
+    pub(crate) option_reads: BTreeMap<(usize, usize), BTreeSet<String>>,
 }
 
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
@@ -56,6 +57,8 @@ fn check(
         stage_range: None,
         fields: BTreeSet::new(),
         reads: BTreeSet::new(),
+        option_reads: BTreeSet::new(),
+        option_reads_by_stage: BTreeMap::new(),
         lookup_input: None,
         opaque_reads: false,
         default_reads: Vec::new(),
@@ -180,6 +183,7 @@ fn check(
         diagnostics: checker.diagnostics,
         fields: checker.fields,
         dropped: checker.dropped,
+        option_reads: checker.option_reads_by_stage,
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -443,6 +447,8 @@ struct Checker<'a> {
     stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     reads: BTreeSet<String>,
+    option_reads: BTreeSet<String>,
+    option_reads_by_stage: BTreeMap<(usize, usize), BTreeSet<String>>,
     lookup_input: Option<LookupInput>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
@@ -641,6 +647,16 @@ impl Checker<'_> {
         let fields = std::mem::replace(&mut self.fields, previous);
         self.fields.extend(fields);
         let reads = std::mem::take(&mut self.reads);
+        let option_reads = std::mem::take(&mut self.option_reads);
+        if !option_reads.is_empty()
+            && let Some(stage) = self.stage_range
+        {
+            self.option_reads_by_stage.entry(stage).or_default().extend(
+                option_reads
+                    .into_iter()
+                    .filter(|field| !reads.contains(field)),
+            );
+        }
         let defaults = std::mem::take(&mut self.default_reads);
         let lookup_input = self.lookup_input.take();
         let [patterns, key_patterns] = [
@@ -817,6 +833,7 @@ impl Checker<'_> {
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_timestamp_written = self.timestamp_written;
         let enclosing_reads = std::mem::take(&mut self.reads);
+        let enclosing_option_reads = std::mem::take(&mut self.option_reads);
         let enclosing_lookup_input = self.lookup_input.take();
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
@@ -941,6 +958,7 @@ impl Checker<'_> {
                 }
             }
             self.reads.clear();
+            self.option_reads.clear();
             self.default_reads.clear();
             self.opaque_reads = false;
             self.projected_input = projected.clone();
@@ -1898,6 +1916,7 @@ impl Checker<'_> {
         self.after_aggregate = enclosing_after_aggregate;
         self.timestamp_written = enclosing_timestamp_written;
         self.reads = enclosing_reads;
+        self.option_reads = enclosing_option_reads;
         self.lookup_input = enclosing_lookup_input;
         self.default_reads = enclosing_default_reads;
         // The enclosing step may read fields inside this query.
@@ -2578,15 +2597,22 @@ impl Checker<'_> {
         }
         let ordered = resolved.ordered;
         let args = resolved.arguments;
-        if self.advises
-            && let Some((range, message)) =
+        let option_fields = if self.advises
+            && let Some(advice) =
                 advice::unnamed_list_option(spec, c, |name| self.known_field(name))
         {
-            self.emit("CQL_UNNAMED_LIST_OPTION", message, Some(c), true);
+            self.emit("CQL_UNNAMED_LIST_OPTION", advice.message, Some(c), true);
             if let Some(diagnostic) = self.diagnostics.last_mut() {
-                diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
+                diagnostic.span = Some(Box::new(span(
+                    self.query,
+                    advice.range.start,
+                    advice.range.end,
+                )));
             }
-        }
+            advice.fields
+        } else {
+            BTreeSet::new()
+        };
         if self.pattern_samples.is_some()
             && spec.name == "in"
             && !args.values().any(|value| has_parameter(value))
@@ -2631,9 +2657,9 @@ impl Checker<'_> {
             && let Some(message) =
                 advice::concat_separator(fields, args.get("as").copied(), scalar, |index, name| {
                     self.known_field(name)
-                        || c.plain_fields
-                            .as_ref()
-                            .is_some_and(|plain| plain.bare.get(index).is_some_and(Option::is_some))
+                        || c.plain_fields.as_ref().is_some_and(|plain| {
+                            matches!(plain.items.get(index), Some(PlainField::Bare(_)))
+                        })
                 })
         {
             self.emit("CQL_CONCAT_SEPARATOR", message, Some(c), true);
@@ -3758,7 +3784,16 @@ impl Checker<'_> {
                         {
                             input.keys.insert(f.clone());
                         }
-                        self.field(&f);
+                        if option_fields.contains(f.as_str())
+                            && c.args
+                                .first()
+                                .is_some_and(|arg| std::ptr::eq(&arg.value, *value))
+                        {
+                            self.fields.insert(f.clone());
+                            self.option_reads.insert(f);
+                        } else {
+                            self.field(&f);
+                        }
                     }
                 }
             }
@@ -4028,12 +4063,7 @@ impl Checker<'_> {
                             .or_else(|| numeric_literal(value).map(|_| value.render()))
                             .or_else(|| matches!(value, Value::Bool(_)).then(|| value.render()))
                         && !(if rule.name == "order" {
-                            let choice = choice.to_ascii_lowercase();
-                            // Any beginning of the two words names the order.
-                            !choice.is_empty()
-                                && ["ascending", "descending"]
-                                    .iter()
-                                    .any(|word| word.starts_with(&choice))
+                            advice::order_spelling(&choice)
                         } else {
                             rule.choices.iter().any(|allowed| {
                                 if rule.choices == ["false", "true"]
