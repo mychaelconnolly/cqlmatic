@@ -1,6 +1,34 @@
 {
-  "knowledge_revision": "fda10d309bd583963fdd535a6d8145116e568df05dd30543173f109af88254a1",
+  "knowledge_revision": "798f55365ffae5b40e2757dac0d18d0e03c73291a200fc1a759db11582c8be3c",
   "additional_references": [
+    {
+      "url": "https://library.humio.com/release-notes/rn-1-239-0.html",
+      "reviewed_at": "2026-12-27",
+      "record_id": "cql:function:correlate",
+      "kind": "independent factual summary",
+      "sha256": "5764f1cce9dd88e264e2488e6ebd2c8f1c5793fbf2e0c515749167b73e8c840d"
+    },
+    {
+      "url": "https://library.humio.com/release-notes/rn-1-246-0.html",
+      "reviewed_at": "2026-12-27",
+      "record_id": "cql:function:correlate",
+      "kind": "independent factual summary",
+      "sha256": "bfda7ba4d03da301d17795bcd94829e7722505c6c2a031b12abba8ebc7c290c6"
+    },
+    {
+      "url": "https://library.humio.com/release-notes/rn-1-248-0.html",
+      "reviewed_at": "2026-12-27",
+      "record_id": "cql:function:hashRewrite",
+      "kind": "independent factual summary",
+      "sha256": "d5a11bc123f68ac6fa80f5204c99cf8c4e08f640980df6f5b7b630187e0c0f19"
+    },
+    {
+      "url": "https://library.humio.com/release-notes/rn-1-271-0.html",
+      "reviewed_at": "2026-12-27",
+      "record_id": "cql:function:fieldstats",
+      "kind": "independent factual summary",
+      "sha256": "cd6cdfab35f26e7332652ca49a7e53ece2dc66ebd1ed52ca0561e760c6489edf"
+    },
     {
       "url": "https://library.humio.com/crowdstrike-query-language/functions-drop.html",
       "reviewed_at": "2026-10-29",

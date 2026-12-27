@@ -1870,6 +1870,13 @@ fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
     outputs
 }
 
+const FIELDSTATS_COLUMNS: [&str; 3] = ["field", "_count", "distinct"];
+
+fn fieldstats_group_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
+    args.get("groupBy")
+        .map_or_else(|| BTreeSet::from(["#type".into()]), |value| fields(value))
+}
+
 /// Columns that can shadow original keys in a grouped result. Unknown
 /// subquery output cannot establish that a key survives unchanged.
 pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
@@ -1917,7 +1924,16 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
         "fieldset" => {
             outputs.insert("field".into());
         }
-        "fieldstats" => outputs.extend(["#type", "field", "_count", "distinct"].map(str::to_owned)),
+        "fieldstats" => {
+            if args
+                .get("groupBy")
+                .is_some_and(|value| crate::language::validate::has_parameter(value))
+            {
+                return None;
+            }
+            outputs = fieldstats_group_fields(args);
+            outputs.extend(FIELDSTATS_COLUMNS.map(str::to_owned));
+        }
         "sankey" => outputs.extend(["source", "target", "weight"].map(str::to_owned)),
         "groupBy" | "stats" | "bucket" | "timeChart" | "session" => {
             if matches!(resolved.function.name, "groupBy" | "bucket") {
@@ -2116,7 +2132,10 @@ pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
             match selector.function.name {
                 "collect" | "selectLast" | "table" => selector.arguments.get("fields"),
                 "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
-                "fieldstats" => return name == "#type",
+                "fieldstats" => {
+                    return !FIELDSTATS_COLUMNS.contains(&name.as_str())
+                        && fieldstats_group_fields(&selector.arguments).contains(name);
+                }
                 "groupBy" => {
                     let writes_key = match selector.arguments.get("function").copied() {
                         None => name == "_count",
@@ -2430,7 +2449,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("eventInternals", Transform, [], [], ["prefix":"s"]),
     function!("eventSize", Transform, [], [], ["as":"s"]),
     function!("explain:asTable", Aggregate, [], [], ["showPrefilters":"b"]),
-    function!("fieldstats", Aggregate, [], [], ["limit":"i"]),
+    function!("fieldstats", Aggregate, [], [], ["groupBy":"F","limit":"i"]),
     function!("formatDuration", Transform, ["field"], ["field"], ["as":"s","field":"f","from":"s","precision":"i"]),
     function!("geography:distance", Transform, [], ["lat1","lat2","lon1","lon2"], ["as":"s","lat1":"f","lat2":"f","lon1":"f","lon2":"f"]),
     function!("geohash", Transform, [], [], ["as":"s","lat":"f","lon":"f","precision":"i"]),

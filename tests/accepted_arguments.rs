@@ -267,6 +267,7 @@ fn field_statistics_can_copy_a_grouped_parser_name() {
 fn field_statistics_outputs_follow_explicit_groups() {
     for query in [
         "select([station, shift, volume]) | fieldstats(groupBy=[station, shift]) | select([station, shift, field, _count, distinct])",
+        "select([station, volume]) | fieldstats(groupBy=\"station\", limit=5) | station=*",
         "select([station, volume]) | fieldstats(groupBy=[]) | select([field, _count, distinct])",
         "groupBy(station, function=fieldstats(groupBy=[station]), limit=max) | station=*",
     ] {
@@ -284,6 +285,18 @@ fn field_statistics_outputs_follow_explicit_groups() {
                 .any(|d| d.code == "CQL_DROPPED_FIELD"),
             "{query}"
         );
+    }
+    for (query, code) in [
+        ("fieldstats([station])", "CQL_ARGUMENT_COUNT"),
+        ("fieldstats(station)", "CQL_ARGUMENT_COUNT"),
+        (
+            "fieldstats(groupBy=[station], as=label)",
+            "CQL_ARGUMENT_UNKNOWN",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(result.diagnostics.iter().any(|d| d.code == code), "{query}");
     }
 }
 

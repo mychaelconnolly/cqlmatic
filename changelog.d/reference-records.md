@@ -1,3 +1,4 @@
 - Correct the CPS catalog's event tags, parser version, ingest time and alert severity guidance.
 - Explain actual function outputs, relative join windows, unnamed list arguments and literal values in expressions.
 - Add reference examples for first-seen searches, process attribution and common pipeline functions.
+- Accept `fieldstats(groupBy=...)` and track the group columns it returns.

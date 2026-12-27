@@ -2429,7 +2429,7 @@
       ],
       "catalog_id": "cql:function:correlate",
       "parameter_fact_limitations": [
-        "iterationLimit: The effective maximum is deployment controlled; a documented configuration default is not a universal hard limit."
+        "iterationLimit: LogScale 1.239 raised the default to 10 and the maximum to 20. Deployment configuration can set a lower effective limit."
       ]
     },
     {
@@ -3536,6 +3536,32 @@
               "kind": "fixture",
               "file": "tests/fixtures/function-coverage.json",
               "case_id": "fieldstats",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "explicit_groups",
+          "signature": "fieldstats(groupBy, [limit])",
+          "conditions": [],
+          "constraints": [
+            "Pass one group field or a list of group fields. An empty list groups the whole input.",
+            "The row limit applies across all groups."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked cases check and render grouped and ungrouped forms.",
+          "qualification": "The fixtures verify argument handling and output names. The target determines the field counts.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "fieldstats-grouped",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            },
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "fieldstats-ungrouped",
               "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
             }
           ]

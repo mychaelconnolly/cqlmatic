@@ -1176,7 +1176,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "5",
+          "default": "10",
           "omittable_name": false
         },
         {
@@ -1601,6 +1601,14 @@
       "name": "fieldstats",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-fieldstats.html",
       "parameters": [
+        {
+          "name": "groupBy",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "[#type]",
+          "omittable_name": false
+        },
         {
           "name": "limit",
           "choices": [],
