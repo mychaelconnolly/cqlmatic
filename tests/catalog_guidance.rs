@@ -6,6 +6,51 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[test]
+fn catalog_explains_outputs_time_bounds_and_expression_values() {
+    for (id, expected) in [
+        ("function:session", "`_duration`"),
+        ("function:series", "`_duration`"),
+        ("function:matchAsArray", "`_row[0].column`"),
+        ("function:ipLocation", "`.state`"),
+        ("function:join", "end of the main search"),
+        ("function:defineTable", "end of the main search"),
+        ("function:parseTimestamp", "deprecat"),
+        ("function:top", "`top(user, 10)`"),
+        ("syntax:regex-literals", "engine V2"),
+        ("syntax:unnamed-lists", "`coalesce(a, b)`"),
+        ("syntax:expression-values", "`now() - duration(\"1h\")`"),
+        ("pattern:first-seen", "before the main search starts"),
+        ("pattern:event-to-process", "ParentProcessId"),
+    ] {
+        let id = format!("cql:{id}");
+        let records = catalog::search(&id, 1, true);
+        let record = records.first().unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(record["id"], id);
+        assert!(record["body"].as_str().unwrap().contains(expected), "{id}");
+    }
+
+    let as_array = catalog::parameter_rules("matchAsArray")
+        .iter()
+        .find(|rule| rule.name == "asArray")
+        .unwrap();
+    assert_eq!(as_array.default.as_deref(), Some("_row[]"));
+}
+
+#[test]
+fn catalog_supplies_examples_for_common_pipeline_functions() {
+    for name in ["test", "drop", "split", "selfJoinFilter"] {
+        let records = catalog::search(&format!("cql:function:{name}"), 1, true);
+        assert!(
+            records[0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Example (valid):"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn catalog_reports_timestamp_case_and_top_bounds() {
     let window = "slidingTimeWindow";
     let signature = "slidingTimeWindow([current], function, span, [timestampField])";

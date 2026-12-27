@@ -2,6 +2,31 @@ use serde_json::Value;
 use std::process::Command;
 
 #[test]
+fn cps_lookup_distinguishes_tags_alert_defaults_and_ingest_time() {
+    for (path, requirement, text) in [
+        ("#event.kind", "always", "single value"),
+        ("event.severity", "conditional", "defaults to 50"),
+        ("Parser.version", "always", "parser version"),
+        ("#event.dataset", "conditional", "module name, a dot"),
+        ("#observer.type", "always", "firewall"),
+        ("event.ingested", "conditional", "@ingesttimestamp"),
+    ] {
+        let (records, _) = cqlmatic::catalog::standard("cps", path, 10);
+        let record = records
+            .iter()
+            .find(|record| record["path"] == path)
+            .unwrap_or_else(|| panic!("missing CPS record for {path}"));
+        assert_eq!(record["requirement"], requirement, "{path}");
+        assert!(
+            record["statement"].as_str().unwrap().contains(text),
+            "{path}: {record}"
+        );
+    }
+    let (ecs, _) = cqlmatic::catalog::standard("ecs", "event.ingested", 1);
+    assert_eq!(ecs[0]["path"], "event.ingested");
+}
+
+#[test]
 fn standard_lookup_ranks_the_exact_path_first_and_reports_truncation() {
     for (standard, term, expected) in [
         ("ecs", "USER.NAME", "user.name"),
