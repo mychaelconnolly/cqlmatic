@@ -92,10 +92,132 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
 
 /// Whether a message can suggest `cql`: it is one short line that the checker accepts.
 pub(super) fn passes(cql: &str) -> bool {
-    !cql.is_empty()
-        && cql.len() <= LONGEST
-        && !cql.contains(['\n', '\r'])
-        && parser::read_query(cql).is_some_and(|query| super::validate::accepts(&query, cql))
+    short(cql) && parser::read_query(cql).is_some_and(|query| super::validate::accepts(&query, cql))
+}
+
+fn short(cql: &str) -> bool {
+    !cql.is_empty() && cql.len() <= LONGEST && !cql.contains(['\n', '\r'])
+}
+
+pub(super) fn ordered_rows(
+    producer: &Call,
+    consumer: &Call,
+    kind: &str,
+    limit: u64,
+    available: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let resolved = literal_call(producer)?;
+    let consumer = literal_call(consumer)?;
+    let limit = if limit == u64::MAX {
+        Value::Word("max".into())
+    } else {
+        Value::Number(limit.to_string())
+    };
+    let named = |name: &str, value| Arg {
+        name: Some(name.into()),
+        value,
+    };
+    let unnamed = |value| Arg { name: None, value };
+    let args = &resolved.arguments;
+    let name = resolved.function.name;
+    let mut call = match kind {
+        "head" if matches!(name, "sort" | "table" | "top") => {
+            let mut call = producer.clone();
+            call.args.retain(|arg| arg.name.as_deref() != Some("limit"));
+            call
+        }
+        "table" | "tail" => {
+            let key = match name {
+                "sort" => args
+                    .get("field")
+                    .map_or_else(|| Value::Word("_count".into()), |key| (*key).clone()),
+                "table" => args
+                    .get("sortby")
+                    .map_or_else(|| Value::Word("@timestamp".into()), |key| (*key).clone()),
+                "top" => {
+                    let rank = catalog::top_value_field(args);
+                    if field(rank) == rank {
+                        Value::Word(rank.into())
+                    } else {
+                        Value::String(rank.into())
+                    }
+                }
+                _ => return None,
+            };
+            if !catalog::static_field_list(&key)?.into_iter().all(available) {
+                return None;
+            }
+            let mut arguments = if kind == "table" {
+                vec![
+                    unnamed((*consumer.arguments.get("fields")?).clone()),
+                    named("sortby", key),
+                ]
+            } else {
+                vec![unnamed(key)]
+            };
+            let reverse = kind == "tail";
+            if let Some(value) = args.get("reverse") {
+                if args.contains_key("order") {
+                    return None;
+                }
+                arguments.push(named("reverse", Value::Bool(value.boolean()? ^ reverse)));
+            } else {
+                let order = args
+                    .get("order")
+                    .map_or_else(|| Value::Word("desc".into()), |order| (*order).clone());
+                arguments.push(named(
+                    "order",
+                    if reverse {
+                        opposite_order(&order)?
+                    } else {
+                        order
+                    },
+                ));
+            }
+            if let Some(value) = args.get("type") {
+                arguments.push(named("type", (*value).clone()));
+            }
+            Call::new(if kind == "table" { "table" } else { "sort" }, arguments)
+        }
+        _ => return None,
+    };
+    call.args.push(named("limit", limit));
+    let cql = call.render();
+    (short(&cql)
+        && parser::read_query(&cql)
+            .is_some_and(|query| super::validate::accepts_ordering_advice(&query, &cql)))
+    .then_some(cql)
+}
+
+fn literal_call(call: &Call) -> Option<catalog::ResolvedCall<'_>> {
+    fn literal(value: &Value) -> bool {
+        match value {
+            Value::Word(_) | Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
+            Value::Array(values) => values.iter().all(literal),
+            _ => false,
+        }
+    }
+    if !call.args.iter().all(|arg| literal(&arg.value)) {
+        return None;
+    }
+    catalog::resolve(call).filter(|resolved| resolved.diagnostics.is_empty())
+}
+
+fn opposite_order(value: &Value) -> Option<Value> {
+    if let Value::Array(values) = value {
+        return Some(Value::Array(
+            values.iter().map(opposite_order).collect::<Option<_>>()?,
+        ));
+    }
+    let order = catalog::static_field_name(value)?.to_ascii_lowercase();
+    let opposite = if !order.is_empty() && "ascending".starts_with(&order) {
+        "desc"
+    } else if !order.is_empty() && "descending".starts_with(&order) {
+        "asc"
+    } else {
+        return None;
+    };
+    Some(Value::Word(opposite.into()))
 }
 
 /// The reader's own text as `own` when it passes, else the general form, for "as in ...".

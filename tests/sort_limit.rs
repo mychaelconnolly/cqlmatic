@@ -257,7 +257,6 @@ fn check_warns_on_sort_followed_by_head() {
         "sort(score, limit=200) | tail(3)",
         "sort(score, limit=300) | tail()",
         "#repo=alpha | sort(score) | select([score]) | head(3)",
-        "#repo=alpha | sort(score) | select([score]) | head(201)",
         "#repo=alpha | sort(score) | select([score, @timestamp]) | tail(3)",
         "head(50) | sort(@id, order=asc) | select([@id, @timestamp]) | head(3)",
         "head(50) | sort(@id, order=asc) | select([@id, @timestamp]) | tail(2)",
@@ -276,7 +275,6 @@ fn check_warns_on_sort_followed_by_head() {
         r#"sort(score, limit=1000) | kind match { a => label := "a"; * => label := "b" } | head(3)"#,
         "sort(score, limit=5) | split(items) | head(10)",
         "head(5) | sort(score) | split(items) | head(10)",
-        "head(250) | sort(score) | head(250)",
         "sort(score, limit=5) | join({kind=b}, field=user, max=3) | head(10)",
         "#repo=alpha | table([score]) | head(3)",
         "#repo=alpha | table([score]) | select([score]) | head(3)",
@@ -332,8 +330,10 @@ fn check_leaves_other_row_caps_quiet() {
         r#"createEvents(["a"]) | table([@timestamp, @rawstring], limit=20) | head(2)"#,
         r#"createEvents(["a"]) | sort(@rawstring, limit=20) | @rawstring=* | head(2)"#,
         "head(5) | sort(score) | head(10)",
+        "head(150) | sort(score) | head(250)",
+        "head(5) | top(color) | head(50)",
         "head(250) | sort(score, limit=max) | head(250)",
-        "sort(score, limit=1000) | table([score], limit=3) | head(3)",
+        "sort(score, limit=1000) | table([score], sortby=score, limit=3) | head(3)",
         "sort(score, limit=1000) | n := count() | head(3)",
     ] {
         let result = check(query);
@@ -360,48 +360,277 @@ fn sort_head_message(query: &str) -> String {
 }
 
 #[test]
+fn head_after_a_ranked_or_time_bucket_result_warns_about_the_other_end() {
+    for (producer, advice) in [
+        ("top(color, limit=20)", "top(color, limit=4)"),
+        ("bucket(span=1h)", "sort(_bucket, order=asc, limit=4)"),
+        ("timeChart(span=1h)", "sort(_bucket, order=asc, limit=4)"),
+    ] {
+        for gap in ["", " | _count >= 1", " | alias := _count"] {
+            let query = format!("{producer}{gap} | head(4)");
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+            let message = sort_head_message(&query);
+            assert!(
+                message.contains("other end") && message.contains(advice),
+                "{message}"
+            );
+        }
+    }
+    for stage in ["top(color)", "bucket(span=1h)", "timeChart(span=1h)"] {
+        let result = check(&format!("{stage} | tail(4)"));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
+        );
+        assert!(!result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+    }
+}
+
+#[test]
+fn original_time_order_and_full_row_caps_are_quiet() {
+    for query in [
+        "sort(@timestamp, order=asc, limit=1000) | head(4)",
+        "sort(@timestamp, order=Asc, type=number, limit=1000) | head(4)",
+        "sort(@timestamp, order=Ascending, limit=1000) | select([@timestamp, color]) | tail(4)",
+        "color=blue | sort(@timestamp, order=asc, limit=1000) | score>0 | head(4)",
+        "in(color, values=[blue]) | sort(@timestamp, order=asc, limit=1000) | head(4)",
+        "color =~ in(values=[blue]) | sort(@timestamp, order=asc, limit=1000) | head(4)",
+        "sort(color) | head(200)",
+        "table([color, score]) | head(200)",
+        "table([@timestamp, color]) | tail(200)",
+        "top(color) | head(10)",
+        "top(color, rest=true) | head(11)",
+        "top(color, limit=4) | color=blue | head(4)",
+        "groupBy(color) | head(4)",
+        "stats([count(), max(score)]) | head(4)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(!result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+    }
+    for query in [
+        "sort(@timestamp, order=desc, limit=1000) | head(4)",
+        "sort(@timestamp, order=desc, limit=1000) | tail(4)",
+        "sort(@timestamp, reverse=false, limit=1000) | head(4)",
+        "sort(@timestamp, order=asc, type=string, limit=1000) | head(4)",
+        "@timestamp := score | sort(@timestamp, order=asc, limit=1000) | head(4)",
+        "sort(@timestamp, order=asc, limit=1000) | @timestamp := score | head(4)",
+        "sort(@timestamp, order=asc, limit=1000) | select([color]) | head(4)",
+        "groupBy(color, function=max(score, as=@timestamp)) | sort(@timestamp, order=asc) | head(4)",
+        "top(color, rest=true) | head(10)",
+        r#"top(color, limit=4) | "items[0]":="x" | "items[1]":="y" | split(items) | head(4)"#,
+    ] {
+        assert_eq!(check(query).outcome, Outcome::NeedsFix, "{query}");
+        assert!(sort_head_message(query).contains("other end"));
+    }
+    let result = check("table([color]) | tail(200)");
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
+    );
+    assert!(!result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+}
+
+#[test]
+fn time_order_survives_unrelated_writes() {
+    for stage in [
+        "x := lower(user)",
+        "lower(user, as=x)",
+        r#"regex("(?<label>[a-z]+)", field=user, strict=true)"#,
+        r#"user=/(?<label>[a-z]+)/"#,
+    ] {
+        for query in [
+            format!("{stage} | sort(@timestamp, order=asc, limit=1000) | head(5)"),
+            format!("sort(@timestamp, order=asc, limit=1000) | {stage} | head(5)"),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+            assert!(!result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+        }
+    }
+    for stage in [
+        "@timestamp := lower(user)",
+        "lower(user, as=@timestamp)",
+        "parseJson()",
+    ] {
+        let query = format!("{stage} | sort(@timestamp, order=asc, limit=1000) | head(5)");
+        assert!(sort_head_message(&query).contains("other end"));
+    }
+}
+
+#[test]
+fn typed_top_uses_the_requested_limit_and_charts_get_explicit_sort_advice() {
+    let top = json!({"op":"call","function":"top","args":[
+        {"value":{"kind":"literal","value":"color"}},
+        {"name":"limit","value":{"kind":"literal","value":12}}
+    ]});
+    let folded = generate(json!([
+        top,
+        {"op":"select","fields":["color"]},
+        {"op":"head","limit":5},
+        {"op":"head","limit":3}
+    ]));
+    assert_eq!(folded.outcome, Outcome::Ready, "{folded:?}");
+    assert_eq!(
+        folded.query.as_deref(),
+        Some(r#"top("color", limit=3) | select(["color"])"#)
+    );
+    let default_limit = generate(json!([
+        {"op":"call","function":"top","args":[
+            {"value":{"kind":"literal","value":"color"}}
+        ]},
+        {"op":"head","limit":3}
+    ]));
+    assert_eq!(
+        default_limit.query.as_deref(),
+        Some(r#"top("color", limit=3)"#),
+        "{default_limit:?}"
+    );
+
+    for function in ["bucket", "timeChart"] {
+        let result = generate(json!([
+            {"op":"call","function":function,"args":[
+                {"name":"span","value":{"kind":"literal","value":"1h"}}
+            ]},
+            {"op":"head","limit":3}
+        ]));
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+        assert!(result.query.is_none());
+        assert!(result.diagnostics.iter().any(|d| {
+            d.code == "CQL_SORT_HEAD" && d.message.contains("sort(_bucket, order=asc, limit=3)")
+        }));
+    }
+}
+
+#[test]
+fn typed_top_keeps_the_default_limit_visible_and_checks_rest_rows() {
+    let top = json!({"op":"call","function":"top","args":[
+        {"value":{"kind":"literal","value":"color"}}
+    ]});
+    let above_default = generate(json!([top, {"op":"head","limit":50}]));
+    assert_eq!(
+        above_default.outcome,
+        Outcome::NeedsFix,
+        "{above_default:?}"
+    );
+    assert_eq!(default_row_limit(&above_default), Some(&Severity::Warning));
+    assert!(above_default.query.is_none());
+
+    let rest = generate(json!([
+        {"op":"call","function":"top","args":[
+            {"value":{"kind":"literal","value":"color"}},
+            {"name":"limit","value":{"kind":"literal","value":20}},
+            {"name":"rest","value":{"kind":"literal","value":true}}
+        ]},
+        {"op":"head","limit":3}
+    ]));
+    assert_eq!(rest.outcome, Outcome::NeedsFix, "{rest:?}");
+    assert!(rest.query.is_none());
+    assert!(rest.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+}
+
+#[test]
+fn a_table_can_cut_or_reorder_previously_ordered_rows() {
+    for query in [
+        "sort(score, limit=1000) | table([@timestamp, score], limit=5)",
+        "sort(score, limit=500) | table([score])",
+        "sort(score) | table([score], limit=5)",
+        "sort(score, limit=1000) | score>0 | x := 1 | table([score], limit=5)",
+        "groupBy(color) | sort(_count, limit=1000) | table([color, _count], limit=5)",
+        "top(color, limit=20) | table([color, _count], limit=5)",
+        "sort(@timestamp, order=asc, limit=500) | table([@timestamp, score], limit=100)",
+        "sort(@timestamp, order=desc, type=string, limit=500) | table([@timestamp, score], limit=100)",
+        "sort([@timestamp, score], order=desc, limit=500) | table([@timestamp, score], limit=100)",
+        "@timestamp := score | sort(@timestamp, order=desc, limit=500) | table([@timestamp, score], limit=100)",
+        "sort(@timestamp, order=desc, limit=500) | table([@timestamp, score], order=asc, limit=100)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let message = sort_head_message(query);
+        assert!(message.contains("other end") && message.contains("select([...])"));
+    }
+    for query in [
+        "sort(score, limit=5) | table([@timestamp, score])",
+        "sort(score, limit=max) | table([score], limit=max)",
+        "sort(score, limit=5) | score>0 | x := 1 | table([score])",
+        "sort(@timestamp, order=asc, limit=5) | table([@timestamp, score])",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|d| {
+            d.code == "CQL_SORT_HEAD"
+                && d.severity == Severity::Info
+                && d.message.contains("orders them by @timestamp")
+        }));
+    }
+    for query in [
+        "sort(score, limit=5) | select([score])",
+        "sort(@timestamp, order=desc, limit=5) | table([@timestamp, score])",
+        "sort(@timestamp, order=desc, limit=500) | table([@timestamp, score], limit=100)",
+        "sort(@timestamp, limit=500) | table([@timestamp, score])",
+        "sort(@timestamp, order=desc) | table([@timestamp, score], limit=100)",
+        "sort(@timestamp, order=desc, limit=500) | score>0 | table([@timestamp, score, user])",
+        "groupBy(color) | sort(_count, limit=5) | table([color, _count])",
+        "sort(score, limit=500) | groupBy(color) | table([color, _count], limit=5)",
+        "top(color) | table([color, _count])",
+        "sort(score, limit=500) | table([@timestamp, score], sortby=score, order=desc, limit=5)",
+        "sort(score, limit=500) | table([@timestamp, score], sortby=@timestamp, order=asc, limit=5)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(!result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
+    }
+}
+
+#[test]
 fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
-    const MOVE: &str = " Move filters and other row-changing stages between them ahead of ";
+    const MOVE: &str = " Move filters and other row-changing stages ahead of ";
     for (query, start, moved) in [
-        ("sort(score) | head(3)", "head after sort can", None),
+        ("sort(score) | head(3)", "head after sort does", None),
         (
             "sort(score) | select([score]) | head(3)",
-            "head after sort can",
+            "head after sort does",
             None,
         ),
         (
             "sort(score, limit=1000) | score > 5 | head(3)",
-            "head after sort can",
+            "head after sort does",
             Some("sort"),
         ),
         (
             "sort(score, limit=1000) | x := 1 | score > 5 | tail(3)",
-            "tail after sort can",
+            "tail after sort does",
             Some("sort"),
         ),
         (
             "a=* | sort(score, limit=20) | select([user]) | user=* | head(5)",
-            "head after sort can",
+            "head after sort does",
             Some("sort"),
         ),
         (
             "table([score], limit=20) | head(3)",
-            "head after table can",
+            "head after table does",
             None,
         ),
         (
             "table([score, @timestamp], limit=20) | tail(3)",
-            "tail after table can",
+            "tail after table does",
             None,
         ),
         (
             "table([score], limit=20) | score > 5 | head(3)",
-            "head after table can",
+            "head after table does",
             Some("table"),
         ),
         (
-            "sort(score, limit=1000) | table([score]) | head(3)",
-            "head after table can",
+            "sort(score, limit=1000) | table([score], sortby=score) | head(3)",
+            "head after table does",
             None,
         ),
     ] {
@@ -410,7 +639,7 @@ fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
         match moved {
             Some(stage) => assert!(
                 message.ends_with(&format!(
-                    "{MOVE}{stage} (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
+                    "{MOVE}{stage} when their inputs are available there. Keep projections that drop its input fields after it."
                 )),
                 "{query}: {message}"
             ),
@@ -419,12 +648,102 @@ fn check_names_sort_or_table_and_says_when_to_move_the_stages_between() {
     }
     assert_eq!(
         sort_head_message("table([score], limit=20) | head(3)"),
-        "head after table can select a different set of rows from the first N in the table order. Use table(..., limit=N) to select the first N rows in that order."
+        "head after table does not keep its order and can return rows from the other end. Use table([score], limit=3) to select the first rows in that order."
     );
     assert_eq!(
         sort_head_message("table([score, @timestamp], limit=20) | tail(3)"),
-        "tail after table can select a different set of rows from the last N in the table order. To select the opposite end of the input instead, reverse the table order and use table(..., limit=N); if table already capped the input, reversing it selects from the full input rather than the capped rows."
+        "tail after table does not keep its order and can return rows from the other end. Use sort(@timestamp, order=asc, limit=3) in place of tail to select the last rows of the table result."
     );
+}
+
+#[test]
+fn ordering_advice_uses_checked_calls_from_the_query() {
+    for (query, suggestion) in [
+        (
+            "sort(score, order=desc) | table([a, score], limit=20)",
+            "table([a, score], sortby=score, order=desc, limit=20)",
+        ),
+        (
+            "sort(score) | table([a, score])",
+            "table([a, score], sortby=score, order=desc, limit=200)",
+        ),
+        (
+            "sort(score, limit=5) | table([a, score])",
+            "table([a, score], sortby=score, order=desc, limit=5)",
+        ),
+        (
+            "sort([score, label], order=[desc, asc], type=[number, string]) | table([a, score, label], limit=20)",
+            "table([a, score, label], sortby=[score, label], order=[desc, asc], type=[number, string], limit=20)",
+        ),
+        (
+            "sort(score, order=desc) | a=* | table([a, score], limit=20)",
+            "table([a, score], sortby=score, order=desc, limit=20)",
+        ),
+        (
+            "top(color) | table([color, _count], limit=3)",
+            "table([color, _count], sortby=_count, order=desc, limit=3)",
+        ),
+        (
+            "top(color, as=n) | table([color, n], limit=3)",
+            "table([color, n], sortby=n, order=desc, limit=3)",
+        ),
+        (
+            "sort(score, order=desc) | head(10)",
+            "sort(score, order=desc, limit=10)",
+        ),
+        (
+            "sort(score, order=desc, limit=50) | tail(5)",
+            "sort(score, order=asc, limit=5)",
+        ),
+        (
+            "sort([score, label], order=[desc, asc], type=[number, string], limit=50) | score>0 | tail(5)",
+            "sort([score, label], order=[asc, desc], type=[number, string], limit=5)",
+        ),
+        ("top(color) | head(3)", "top(color, limit=3)"),
+    ] {
+        let message = sort_head_message(query);
+        assert!(
+            message.contains(&format!("Use {suggestion}")),
+            "{query}: {message}"
+        );
+        assert!(!message.contains(" | "), "{query}: {message}");
+        let result = check(suggestion);
+        assert_eq!(result.outcome, Outcome::Ready, "{suggestion}: {result:?}");
+    }
+}
+
+#[test]
+fn ordering_advice_falls_back_for_unchecked_calls() {
+    let long = "long_field_name".repeat(5);
+    for (query, general) in [
+        (
+            "sort(score, order=?{direction=desc}) | head(3)".to_string(),
+            "Use sort(..., limit=N)",
+        ),
+        (
+            "sort(score, order=sideways) | head(3)".to_string(),
+            "Use sort(..., limit=N)",
+        ),
+        (
+            "sort(score, limit=1000) | select([a]) | table([a], limit=20)".to_string(),
+            "Use table([...], sortby=FIELD",
+        ),
+        (
+            "sort(score, limit=1000) | select([a, @timestamp]) | tail(5)".to_string(),
+            "reverse sort's order",
+        ),
+        (
+            "sort(score, limit=50) | score:=0 | tail(5)".to_string(),
+            "reverse sort's order",
+        ),
+        (
+            format!("sort([{long}, {long}_other], order=desc) | head(3)"),
+            "Use sort(..., limit=N)",
+        ),
+    ] {
+        let message = sort_head_message(&query);
+        assert!(message.contains(general), "{query}: {message}");
+    }
 }
 
 fn default_row_limit(result: &Analysis) -> Option<&Severity> {
@@ -478,6 +797,12 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "#repo=alpha | groupBy([aid], limit=max) | sort(_count) | table([aid], limit=max)",
         "#repo=alpha | sort(score) | sort(other, limit=500)",
         "#repo=alpha | sort(score) | x := 1 | count()",
+        "head(250) | sort(score) | head(250)",
+        "#repo=alpha | sort(score) | select([score]) | head(201)",
+        "groupBy(color, limit=max) | sort(_count) | head(max)",
+        "table([@timestamp, score]) | tail(250)",
+        "top(color) | head(50)",
+        "top(color, rest=true) | head(50)",
     ]
     .map(String::from)
     .into_iter()
@@ -590,7 +915,7 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "fieldstats(limit=200) | sort(field) | count()",
         "selfJoin(field=user, where=[{x=a}, {x=b}], limit=10) | sort(user) | count()",
         "selfJoin(field=user, where=[{x=a}, {x=b}], limit=200) | sort(user) | count()",
-        "bucket(span=1h) | head(10) | sort(_bucket) | count()",
+        "bucket(span=1h) | sort(_bucket, order=asc, limit=10) | table([_bucket]) | count()",
         "head(10) | join({kind=b}, field=[user]) | sort(user) | count()",
         "head(10) | join({kind=b}, field=[user], max=2) | sort(user) | count()",
         r#"head(10) | match(file="hosts.csv", field=host, nrows=2) | sort(host) | count()"#,

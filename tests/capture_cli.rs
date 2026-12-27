@@ -3202,7 +3202,7 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
             assert_eq!(
                 denial(dir.ask(client, gateway, "third-party", SORT_HEAD)),
                 format!(
-                    "{DENY_HEADING}\n- CQL_SORT_HEAD at line 1, column 70: head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
+                    "{DENY_HEADING}\n- CQL_SORT_HEAD at line 1, column 70: head after sort does not keep its order and can return rows from the other end. Use sort(_count, limit=3) to select the first rows in that order."
                 )
             );
             assert_eq!(

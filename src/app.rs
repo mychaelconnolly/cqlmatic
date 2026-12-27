@@ -3643,7 +3643,7 @@ fn event_constraint(filter: &Filter, query: &str, negated: bool) -> Option<Famil
     }
 }
 
-fn takes_parameters(query: &str) -> bool {
+pub(crate) fn takes_parameters(query: &str) -> bool {
     query.contains('?')
         && language::parser::parse_with_parameters(query).map_or(true, |(_, parameters)| parameters)
 }

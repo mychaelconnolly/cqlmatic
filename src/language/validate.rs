@@ -77,6 +77,15 @@ pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
     check(pipeline, query, Evidence::default(), false).status == Acceptance::Accepted
 }
 
+pub(super) fn accepts_ordering_advice(pipeline: &Pipeline, query: &str) -> bool {
+    let report = check(pipeline, query, Evidence::default(), false);
+    report.status == Acceptance::Accepted
+        && !report
+            .diagnostics
+            .iter()
+            .any(crate::app::is_unanswered_blocking)
+}
+
 fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool) -> Report {
     let Evidence {
         pattern_samples,
@@ -622,6 +631,57 @@ impl Checker<'_> {
             .flatten()
             .unwrap_or_default()
     }
+    fn ordering_advice(&self, before: &[Step], consumer: &Call, kind: &str) -> Option<String> {
+        if !self.advises {
+            return None;
+        }
+        let (Step::Call(producer), between) = before.split_first()? else {
+            return None;
+        };
+        // The parser can substitute a parameter's default into the parsed call.
+        if [producer, consumer].into_iter().any(|call| {
+            self.query
+                .get(call.start..call.end)
+                .is_none_or(crate::app::takes_parameters)
+        }) {
+            return None;
+        }
+        let mut limit = row_cap(consumer, default_row_cap(kind))?;
+        if between.is_empty() && kind == "table" && producer.name.eq_ignore_ascii_case("sort") {
+            limit = limit.min(row_cap(producer, Some(DEFAULT_ROW_LIMIT))?);
+        }
+        advice::ordered_rows(producer, consumer, kind, limit, |key| {
+            !self.removed_input.contains(key)
+                && self
+                    .projected_input
+                    .as_ref()
+                    .is_none_or(|fields| projection_has(fields, key))
+                && between.iter().all(|step| match step {
+                    Step::Filter(filter) => !filter.has_call() && !filter_sets_fields(filter),
+                    Step::Assign { field, value } => {
+                        !crate::app::field_change_covers(field, key)
+                            && matches!(
+                                value,
+                                Value::String(_)
+                                    | Value::Word(_)
+                                    | Value::Number(_)
+                                    | Value::Bool(_)
+                            )
+                    }
+                    Step::Call(call) => {
+                        is_call(step, &["select", "drop"])
+                            || keeps_fields(call)
+                                && catalog::expression_lookup_outputs(step).is_some_and(|fields| {
+                                    !fields
+                                        .iter()
+                                        .any(|field| crate::app::field_change_covers(field, key))
+                                })
+                    }
+                    _ => false,
+                })
+        })
+    }
+
     fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
         if self.in_branch || args.contains_key("strict") {
             return;
@@ -1504,44 +1564,177 @@ impl Checker<'_> {
                     }
                     let previous = std::mem::take(&mut self.fields);
                     let preamble = self.nesting == 1 && !has_input && self.definitions == 0;
+                    let has_original_time = !state.aggregated
+                        && !replaced
+                        && !timestamp_written
+                        && !removed.contains("@timestamp")
+                        && projected
+                            .as_ref()
+                            .is_none_or(|fields| fields.contains("@timestamp"));
                     if matches!(spec.name, "head" | "tail")
-                        && let Some(sort) = sort_ignored_by_row_cap(&p.steps, index, c, spec.name)
+                        && let Some((order, producer)) = order_ignored_by_row_cap(
+                            &p.steps,
+                            index,
+                            c,
+                            spec.name,
+                            has_original_time,
+                        )
                     {
-                        let table = is_call(&p.steps[sort], &["table"]);
-                        let mut message = String::from(match (spec.name, table) {
-                            ("tail", false) => {
-                                "tail after sort can select a different set of rows from the last N in the sorted order. To select the opposite end of the input instead, reverse the sort order and use sort(..., limit=N); if sort already capped the input, reversing it selects from the full input rather than the capped rows."
+                        let mut message = format!(
+                            "{} after {producer} does not keep its order and can return rows from the other end.",
+                            spec.name
+                        );
+                        let concrete = if matches!(producer, "sort" | "table" | "top") {
+                            self.ordering_advice(&p.steps[order..index], c, spec.name)
+                        } else {
+                            None
+                        };
+                        match (spec.name, producer) {
+                            (_, "top") => {
+                                let call = concrete.unwrap_or_else(|| {
+                                    let limit = row_cap(c, default_row_cap("head"))
+                                        .filter(|limit| *limit != u64::MAX)
+                                        .map_or_else(|| "N".into(), |limit| limit.to_string());
+                                    format!("top(..., limit={limit})")
+                                });
+                                message.push_str(&format!(" Use {call} for the highest ranked rows. A rest row is extra when rest is enabled."));
                             }
-                            ("tail", true) => {
-                                "tail after table can select a different set of rows from the last N in the table order. To select the opposite end of the input instead, reverse the table order and use table(..., limit=N); if table already capped the input, reversing it selects from the full input rather than the capped rows."
+                            (_, "bucket" | "timeChart") => {
+                                let limit = row_cap(c, default_row_cap("head")).map_or_else(
+                                    || "N".into(),
+                                    |limit| {
+                                        if limit == u64::MAX {
+                                            "max".into()
+                                        } else {
+                                            limit.to_string()
+                                        }
+                                    },
+                                );
+                                message.push_str(&format!(" Use sort(_bucket, order=asc, limit={limit}) for the first buckets or order=desc for the last buckets. Use the actual bucket field if it has another name."));
                             }
-                            (_, false) => {
-                                "head after sort can select a different set of rows from the first N in the sorted order. Use sort(..., limit=N) to select the first N rows in that order."
+                            ("tail", _) => {
+                                if let Some(call) = concrete {
+                                    message.push_str(&format!(" Use {call} in place of tail to select the last rows of the {producer} result."));
+                                } else {
+                                    message.push_str(&format!(" To select the opposite end of the full input, reverse {producer}'s order and use {producer}(..., limit=N). If {producer} already capped the input, keep that cap and reverse the order in a separate sort to select from those capped rows."));
+                                }
                             }
-                            (_, true) => {
-                                "head after table can select a different set of rows from the first N in the table order. Use table(..., limit=N) to select the first N rows in that order."
+                            _ => {
+                                if let Some(call) = concrete {
+                                    message.push_str(&format!(
+                                        " Use {call} to select the first rows in that order."
+                                    ));
+                                } else {
+                                    message.push_str(&format!(" Use {producer}(..., limit=N) to select the first N rows in that order."));
+                                }
                             }
-                        });
-                        if !p.steps[sort + 1..index].iter().all(display_only) {
-                            message.push_str(if table {
-                                " Move filters and other row-changing stages between them ahead of table (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
-                            } else {
-                                " Move filters and other row-changing stages between them ahead of sort (keeping projections that drop its sort fields after it), so that its limit applies to the rows they keep."
-                            });
+                        }
+                        if !p.steps[order + 1..index].iter().all(display_only) {
+                            match producer {
+                                "sort" | "table" | "top" => message.push_str(&format!(
+                                    " Move filters and other row-changing stages ahead of {producer} when their inputs are available there. Keep projections that drop its input fields after it."
+                                )),
+                                _ => message.push_str(" Apply the sort after intervening filters so its limit applies to the buckets they keep."),
+                            }
                         }
                         self.emit("CQL_SORT_HEAD", message, Some(c), true);
                     }
-                    if own_stages
-                        && matches!(spec.name, "sort" | "table")
-                        && catalog::resolve(c).is_some_and(|r| !r.arguments.contains_key("limit"))
-                        && !sort_followed_by_row_cap(&p.steps[index + 1..])
+                    if spec.name == "table"
+                        && let Some(table) = catalog::resolve(c)
+                        && !table.arguments.contains_key("sortby")
+                        && let Some((order, producer)) = preceding_order(&p.steps, index, "table")
+                        && !(producer == "sort"
+                            && has_original_time
+                            && numeric_order_is(&table.arguments, "descending")
+                            && chronological_sort(&p.steps, order, index, "descending"))
                     {
-                        let upstream = pipeline_row_effect(&p.steps[..index], None);
-                        if upstream.bound.is_none_or(|n| n > DEFAULT_ROW_LIMIT) {
-                            let name = spec.name;
+                        let limit = row_cap(c, Some(DEFAULT_ROW_LIMIT)).map_or_else(
+                            || "N".into(),
+                            |limit| {
+                                if limit == u64::MAX {
+                                    "max".into()
+                                } else {
+                                    limit.to_string()
+                                }
+                            },
+                        );
+                        let call = self
+                            .ordering_advice(&p.steps[order..index], c, "table")
+                            .unwrap_or_else(|| {
+                                format!("table([...], sortby=FIELD, order=ORDER, limit={limit})")
+                            });
+                        let after_top = if producer == "top" { " after top" } else { "" };
+                        let advice = format!(
+                            " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
+                        );
+                        if !row_cap_covers(&p.steps[..index], c, "table") {
+                            self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
+                        } else if producer == "sort"
+                            && !state.aggregated
+                            && !replaced
+                            && !removed.contains("@timestamp")
+                            && projected
+                                .as_ref()
+                                .is_none_or(|fields| fields.contains("@timestamp"))
+                            && p.steps[..order].iter().all(|step| {
+                                passes_rows_through(step)
+                                    || is_call(
+                                        step,
+                                        &["head", "tail", "sort", "table", "setTimeInterval"],
+                                    )
+                            })
+                        {
+                            self.info(
+                                "CQL_SORT_HEAD",
+                                format!(
+                                    "table keeps these rows and orders them by @timestamp.{advice}"
+                                ),
+                                Some(c),
+                            );
+                        }
+                    }
+                    if own_stages
+                        && matches!(spec.name, "sort" | "table" | "top")
+                        && let Some(resolved) = catalog::resolve(c)
+                        && !resolved.arguments.contains_key("limit")
+                    {
+                        let name = spec.name;
+                        let later = &p.steps[index + 1..];
+                        let top = name == "top";
+                        let cap = if top {
+                            u64::from(DEFAULT_TOP_LIMIT)
+                        } else {
+                            DEFAULT_ROW_LIMIT
+                        };
+                        let rest = top
+                            && resolved
+                                .arguments
+                                .get("rest")
+                                .is_some_and(|value| value.boolean() != Some(false));
+                        let following = following_row_cap(later, top);
+                        let asks_for_more = following
+                            .and_then(|(call, name)| row_cap(call, default_row_cap(name)))
+                            .is_some_and(|limit| limit > cap + u64::from(rest));
+                        if asks_for_more
+                            && pipeline_row_effect(&p.steps[..index], None)
+                                .bound
+                                .is_none_or(|n| n > cap)
+                        {
+                            let rows = if top { "ranked rows" } else { "rows" };
+                            let limit = if top {
+                                "an explicit integer limit"
+                            } else {
+                                "limit=max or an explicit limit"
+                            };
+                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most {cap} {rows}, fewer than the later row limit requests. Set {limit} in {name}()."), Some(c), true);
+                        } else if !top
+                            && following.is_none()
+                            && let upstream = pipeline_row_effect(&p.steps[..index], None)
+                            && upstream.bound.is_none_or(|n| n > cap)
+                        {
                             if !upstream.known {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows; CQLmatic cannot tell whether the earlier stages return more. Set limit=max (or an explicit limit) if they can."), Some(c));
-                            } else if p.steps[index + 1..].iter().all(display_only) {
+                            } else if later.iter().all(display_only) {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
                             } else {
                                 self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
@@ -7426,6 +7619,7 @@ fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
 }
 
 const DEFAULT_ROW_LIMIT: u64 = 200;
+pub(super) const DEFAULT_TOP_LIMIT: u32 = 10;
 
 fn is_call(step: &Step, names: &[&str]) -> bool {
     let call = match step {
@@ -7552,7 +7746,7 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                     }
                     "top" => {
                         let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
-                        let cap = row_cap(call, Some(10));
+                        let cap = row_cap(call, Some(u64::from(DEFAULT_TOP_LIMIT)));
                         RowEffect {
                             non_expanding: state.non_expanding && !rest,
                             bound: min_bound(state.bound, cap)
@@ -7730,7 +7924,7 @@ fn aggregate_row_effect(value: &Value, input: Option<u64>) -> RowEffect {
 
 /// Whether `step` hands on the rows it receives, possibly fewer, more or changed, without
 /// aggregating them or replacing the stream. `head` and `tail` select by `@timestamp`, so
-/// across such stages they still ignore the order of an earlier `sort` or `table`.
+/// across such stages they still ignore the order of an earlier ordering stage.
 fn passes_rows_through(step: &Step) -> bool {
     match step.semantic().as_ref() {
         Step::Filter(_) | Step::Case(_) | Step::Match { .. } => true,
@@ -7745,11 +7939,18 @@ fn passes_rows_through(step: &Step) -> bool {
     }
 }
 
-/// The nearest `sort` or `table` before `index` that only such stages separate from it.
-fn preceding_sort(steps: &[Step], index: usize) -> Option<usize> {
+/// The nearest relevant ordering stage with only row-passing stages after it.
+fn preceding_order(steps: &[Step], index: usize, cap_name: &str) -> Option<(usize, &'static str)> {
     for (at, step) in steps[..index].iter().enumerate().rev() {
-        if is_call(step, &["sort", "table"]) {
-            return Some(at);
+        if let Step::Call(call) = step
+            && let Some(spec) = catalog::function(&call.name)
+            && match cap_name {
+                "table" => matches!(spec.name, "sort" | "top"),
+                "head" => matches!(spec.name, "sort" | "table" | "top" | "bucket" | "timeChart"),
+                _ => matches!(spec.name, "sort" | "table"),
+            }
+        {
+            return Some((at, spec.name));
         }
         if !passes_rows_through(step) {
             return None;
@@ -7758,46 +7959,153 @@ fn preceding_sort(steps: &[Step], index: usize) -> Option<usize> {
     None
 }
 
-fn sort_followed_by_row_cap(steps: &[Step]) -> bool {
+fn following_row_cap(steps: &[Step], head_only: bool) -> Option<(&Call, &'static str)> {
     for step in steps {
-        if is_call(step, &["head", "tail"]) {
-            return true;
+        if let Step::Call(call) = step
+            && let Some(spec) = catalog::function(&call.name)
+            && (spec.name == "head" || !head_only && spec.name == "tail")
+        {
+            return Some((call, spec.name));
         }
         if !passes_rows_through(step) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
-/// The `sort` or `table` whose order the `head` or `tail` at `index` ignores, unless the
-/// rows that can reach it are proven to fit within its limit and the ordering stage does not
-/// silently truncate a larger upstream input at its default 200-row limit.
-fn sort_ignored_by_row_cap(
+/// The ordering stage whose row order can change which rows a later cap selects.
+fn order_ignored_by_row_cap(
     steps: &[Step],
     index: usize,
     cap: &Call,
     cap_name: &str,
-) -> Option<usize> {
-    let sort = preceding_sort(steps, index)?;
-    let Step::Call(call) = &steps[sort] else {
+    has_original_time: bool,
+) -> Option<(usize, &'static str)> {
+    let (order, producer) = preceding_order(steps, index, cap_name)?;
+    if row_cap_covers(&steps[..index], cap, cap_name)
+        || producer == "sort"
+            && has_original_time
+            && chronological_sort(steps, order, index, "ascending")
+    {
         return None;
-    };
-    let upstream = pipeline_row_effect(&steps[..sort], None).bound;
-    let explicit = row_cap(call, None);
-    let bound = match (upstream, explicit) {
-        (Some(u), Some(e)) => Some(u.min(e)),
-        (Some(u), None) if u <= DEFAULT_ROW_LIMIT => Some(u),
-        (None, Some(e)) => Some(e),
+    }
+    Some((order, producer))
+}
+
+fn row_cap_covers(steps: &[Step], cap: &Call, cap_name: &str) -> bool {
+    matches!(
+        (pipeline_row_effect(steps, None).bound, row_cap(cap, default_row_cap(cap_name))),
+        (Some(kept), Some(cap)) if kept <= cap
+    )
+}
+
+fn sorts_timestamp(args: &BTreeMap<String, &Value>) -> bool {
+    args.get("field").is_some_and(|value| match value.items() {
+        [field] => catalog::static_field_name(field) == Some("@timestamp"),
+        _ => false,
+    })
+}
+
+fn numeric_order_is(args: &BTreeMap<String, &Value>, direction: &str) -> bool {
+    let single = |key: &str| match args.get(key)?.items() {
+        [value] => catalog::static_field_name(value),
         _ => None,
     };
-    let kept =
-        bound.and_then(|limit| pipeline_row_effect(&steps[sort + 1..index], Some(limit)).bound);
-    (!matches!(
-        (kept, row_cap(cap, default_row_cap(cap_name))),
-        (Some(kept), Some(cap)) if kept <= cap
-    ))
-    .then_some(sort)
+    !args.contains_key("reverse")
+        && args
+            .get("type")
+            .is_none_or(|_| single("type") == Some("number"))
+        && args.get("order").map_or(direction == "descending", |_| {
+            single("order").is_some_and(|order| {
+                !order.is_empty() && direction.starts_with(&order.to_ascii_lowercase())
+            })
+        })
+}
+
+fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) -> bool {
+    let Step::Call(call) = &steps[sort] else {
+        return false;
+    };
+    catalog::resolve(call)
+        .is_some_and(|r| sorts_timestamp(&r.arguments) && numeric_order_is(&r.arguments, direction))
+        && steps[..sort]
+            .iter()
+            .chain(&steps[sort + 1..cap])
+            .all(|step| {
+                let keeps_time = match step {
+                    Step::Filter(filter) => filter_keeps_time(filter),
+                    Step::Assign { field, value } => {
+                        matches!(
+                            value,
+                            Value::String(_) | Value::Word(_) | Value::Number(_) | Value::Bool(_)
+                        ) || catalog::aliased_call(field, value)
+                            .is_some_and(|call| call_keeps_time(&call))
+                    }
+                    Step::Call(call) => {
+                        catalog::function(&call.name).is_some_and(|spec| {
+                            spec.effect == Effect::Definition
+                                || matches!(
+                                    spec.name,
+                                    "sort"
+                                        | "table"
+                                        | "head"
+                                        | "tail"
+                                        | "select"
+                                        | "drop"
+                                        | "rename"
+                                )
+                        }) || call_keeps_time(call)
+                    }
+                    _ => false,
+                };
+                keeps_time
+                    && catalog::expression_lookup_outputs(step)
+                        .is_some_and(|fields| !fields.contains("@timestamp"))
+            })
+}
+
+fn filter_keeps_time(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            value: Pattern::Predicate { .. },
+            ..
+        } => false,
+        Filter::Compare {
+            op,
+            value: Pattern::Regex { pattern, .. },
+            ..
+        } if op == "=" => !regex_captures(pattern).contains("@timestamp"),
+        Filter::Text(Pattern::Regex { pattern, .. }) => {
+            !regex_captures(pattern).contains("@timestamp")
+        }
+        Filter::Call(call) => call_keeps_time(call),
+        Filter::And(filters) | Filter::Or(filters) => filters.iter().all(filter_keeps_time),
+        Filter::Not(filter) => filter_keeps_time(filter),
+        other => !filter_sets_fields(other),
+    }
+}
+
+fn call_keeps_time(call: &Call) -> bool {
+    let Some(resolved) = catalog::resolve(call) else {
+        return false;
+    };
+    if resolved.function.name == "regex" {
+        return resolved
+            .arguments
+            .get("regex")
+            .filter(|value| !has_parameter(value))
+            .and_then(|value| value.text())
+            .is_some_and(|pattern| !regex_captures(pattern).contains("@timestamp"));
+    }
+    keeps_fields(call)
+        || resolved.function.effect == Effect::Transform
+            && call.args.iter().all(|arg| !has_parameter(&arg.value))
+            && catalog::output_writes(call).is_some_and(|writes| {
+                writes.dynamic_prefix.is_none()
+                    && !writes.fields.is_empty()
+                    && !writes.fields.contains("@timestamp")
+            })
 }
 
 fn default_row_cap(name: &str) -> Option<u64> {
