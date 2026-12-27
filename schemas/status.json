@@ -1085,6 +1085,10 @@
         "refresh_blocked": {
           "type": "boolean"
         },
+        "reference_coverage": {
+          "description": "Platform version and reference review date reported by status.",
+          "type": "string"
+        },
         "refresh_reminder": {
           "anyOf": [
             {
