@@ -2119,8 +2119,6 @@ impl Parser<'_> {
             let list = spec.and_then(catalog::Function::unnamed_list);
             let mut field_items = Vec::new();
             let mut plain_fields = None;
-            let mut list_alias = None;
-            let mut aliases = 0;
             if !p.eat(")") {
                 loop {
                     p.space();
@@ -2178,19 +2176,22 @@ impl Parser<'_> {
                     p.space();
                     let value_start = p.pos;
                     let unnamed = argname.is_none();
-                    let alias = if unnamed && parentheses == 0 && matches!(list, Some((_, "g"))) {
-                        p.aggregate_alias()?
-                    } else {
-                        None
-                    };
+                    if unnamed
+                        && parentheses == 0
+                        && matches!(list, Some((_, "g")))
+                        && let Some(named) = p.aggregate_alias()?
+                    {
+                        let message = format!(
+                            "An output name before ':=' works only in a bracketed list. Write {}, or put brackets around the whole list.",
+                            named.render()
+                        );
+                        p.pos = value_start;
+                        return p.fail(&message, false);
+                    }
                     let mut value = if parameter == Some("format")
                         && let Some(format) = p.bare_format()
                     {
                         Value::Word(format)
-                    } else if let Some(alias) = alias {
-                        list_alias.get_or_insert(value_start);
-                        aliases += 1;
-                        alias
                     } else {
                         p.expression_in_context(0, context)?
                     };
@@ -2284,15 +2285,6 @@ impl Parser<'_> {
                     }
                     p.expect(",")?;
                 }
-            }
-            if let Some(alias) = list_alias
-                && (aliases > 1 || positional == 1 && !name.eq_ignore_ascii_case("stats"))
-            {
-                p.pos = alias;
-                return p.fail(
-                    "Use brackets around the aggregate list when assigning output names with ':='.",
-                    false,
-                );
             }
             if positional > 1
                 && let Some((_, kind)) = list

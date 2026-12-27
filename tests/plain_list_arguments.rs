@@ -36,8 +36,8 @@ fn leading_plain_values_work_like_a_bracketed_list() {
         "value := coalesce(primary_key, 42)",
         "kvParse(left_payload, right_payload)",
         "readFile(\"places.csv\", \"regions.csv\", include=[region]) | region=*",
-        "stats(count(as=total), largest:=max(size)) | largest>0",
-        "stats(total:=count(), max(size)) | total>0",
+        "stats(count(as=total), max(size, as=largest)) | largest>0",
+        "stats(count(as=total), max(size)) | total>0",
     ] {
         expect(query, Outcome::Ready);
     }
@@ -597,16 +597,51 @@ fn list_spellings_follow_each_functions_argument_contract() {
         "selfJoin([account, region], where=[{kind=start}, {kind=end}])",
         "selfJoinFilter([account, region], where=[{kind=start}, {kind=end}])",
         "stats([total:=count(), peak:=max(quantity)]) | peak>0",
-        "stats(total:=count()) | total>0",
+        "stats(function=[total:=count()]) | total>0",
+        "stats({total:=count()}) | total>0",
     ] {
         expect(query, Outcome::Ready);
     }
     for query in [
         "selfJoin(account, region, where=[{kind=start}, {kind=end}])",
         "selfJoinFilter(account, region, where=[{kind=start}, {kind=end}])",
-        "stats(total:=count(), peak:=max(quantity))",
     ] {
         expect(query, Outcome::Invalid);
+    }
+}
+
+#[test]
+fn an_output_name_before_an_unnamed_aggregate_needs_brackets() {
+    for (query, rewrite) in [
+        ("stats(total:=count())", "count(as=\"total\")"),
+        ("stats(total := count( ) )", "count(as=\"total\")"),
+        (
+            "stats(total:=count(), peak:=max(quantity))",
+            "count(as=\"total\")",
+        ),
+        (
+            "stats(total:=count(), max(quantity))",
+            "count(as=\"total\")",
+        ),
+        (
+            "stats(count(as=total), peak:=max(quantity))",
+            "max(quantity, as=\"peak\")",
+        ),
+        (
+            "head(10) | partition(total:=count(), condition=test(quantity>0))",
+            "count(as=\"total\")",
+        ),
+        (
+            "head(10) | accumulate(total:=sum(quantity))",
+            "sum(quantity, as=\"total\")",
+        ),
+    ] {
+        let result = expect(query, Outcome::Invalid);
+        let message = &result.diagnostics[0].message;
+        assert!(
+            message.contains(rewrite) && message.contains("brackets around the whole list"),
+            "{query}: {message}"
+        );
     }
 }
 
