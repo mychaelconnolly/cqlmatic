@@ -74,12 +74,17 @@ impl Map {
     }
 
     fn send(&self, action: &Value) -> std::process::Output {
+        self.send_with(action, &[])
+    }
+
+    fn send_with(&self, action: &Value, flags: &[&str]) -> std::process::Output {
         let request = self.file("request.json", &json!({"schema_version":1,"action":action}));
         cli_support::command_in(&self.0)
             .args(["env", "inventory", "--json", "--state"])
             .arg(self.state())
             .arg("--request")
             .arg(request)
+            .args(flags)
             .output()
             .unwrap()
     }
@@ -343,6 +348,11 @@ fn notices(brief: &Value) -> Vec<&str> {
     notices.map(|n| n["code"].as_str().unwrap()).collect()
 }
 
+fn has_new_map(reply: &Value) -> bool {
+    let notices = reply["action"]["notices"].as_array();
+    notices.is_some_and(|all| all.iter().any(|n| n["code"] == "INVENTORY_NEW_MAP_FILE"))
+}
+
 /// What a check may not change. Only the number of suggestions can grow.
 fn state_of(map: &Map) -> Value {
     let mut brief = map.brief();
@@ -564,6 +574,7 @@ fn a_measured_map_names_reconcile_as_its_one_missing_step() {
     assert_eq!(map.run(1, &["alpha"], ALPHA), "complete");
     let step = next_action(&map.brief()).to_owned();
     assert!(step.starts_with("Describe each selected source"), "{step}");
+    assert!(step.contains("as many as fit in 240 characters"), "{step}");
     map.act(describe(&json!(id("alpha"))));
     let brief = map.brief();
     assert_eq!(
@@ -1002,8 +1013,9 @@ fn a_quick_map_needs_a_description_of_every_source_and_shows_it_in_every_list() 
     );
     let packs = |map: &Map| map.saved()["packs"].as_array().unwrap().len();
     let before = packs(&map);
-    for _ in 0..2 {
-        map.act(reconcile.clone());
+    for written in [true, false] {
+        let reply = map.act(reconcile.clone());
+        assert_eq!(has_new_map(&reply), written, "{reply}");
         assert_eq!(map.brief()["quick_scope_complete"], true);
         assert_eq!(map.descriptions(), [(); 3].map(|()| described.clone()));
         assert_eq!(packs(&map), before + 1);
@@ -1039,8 +1051,9 @@ fn a_new_run_keeps_the_description_and_a_new_text_replaces_it() {
     let mut review = describe(&json!(id("alpha")));
     review["purpose"] = json!("Sign-ins.");
     let active = map.saved()["active_pack"].clone();
-    map.act(json!({"kind":"batch","actions":
-        [review,{"kind":"reconcile","reviewed_at":day(20)}]}));
+    let both = |review: &Value| json!({"kind":"batch","actions":[review,{"kind":"reconcile","reviewed_at":day(20)}]});
+    let reply = map.act(both(&review));
+    assert!(!has_new_map(&reply), "{reply}");
     assert_eq!(map.saved()["active_pack"], active);
     let replaced = json!("Sign-ins. One kind of record.");
     assert_eq!(
@@ -1051,6 +1064,21 @@ fn a_new_run_keeps_the_description_and_a_new_text_replaces_it() {
     map.reconcile();
     assert_eq!(map.descriptions(), [(); 3].map(|()| replaced.clone()));
     assert!(complete(&map.brief()), "{}", map.brief());
+
+    // Every form of the reply says that the map is in another file now.
+    for flags in [&[][..], &["--summary"], &["--brief"]] {
+        for batch in [false, true] {
+            review["purpose"] = json!(format!("Sign-ins. {batch} {flags:?}"));
+            let mut action = both(&review);
+            if !batch {
+                map.act(review.clone());
+                action = action["actions"][1].take();
+            }
+            let output = map.send_with(&action, flags);
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(has_new_map(&reply), "{flags:?}: {reply}");
+        }
+    }
 }
 
 #[test]

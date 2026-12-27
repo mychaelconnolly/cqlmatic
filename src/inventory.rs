@@ -8224,7 +8224,7 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
     (census, qualifies)
 }
 
-const REVIEW_TEXTS: &str = "purpose says in one sentence what the source holds. data_model names the field that tells its kinds of records apart, such as event.action, and what its main values mean.";
+const REVIEW_TEXTS: &str = "purpose says in one sentence what writes the source and what it records. data_model names the field that tells its kinds of records apart and lists its values with their meaning, the most useful first and as many as fit in 240 characters, such as: event.code identifies 4624 (logon), 4625 (failed logon), 4688 (process start).";
 const UNLISTED_SOURCE: &str = "Pending work names a source that this inventory does not list. If the source exists, add it to expected_sources with confirm-target. If it does not, for example because of a wrong spelling in a query, remove its entry with exclude-inventory-work. pending_inventory in the JSON status holds its id and revision.";
 
 pub fn lost_pack_step(index: usize) -> String {

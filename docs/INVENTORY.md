@@ -160,12 +160,12 @@ A map is complete only when each of its selected sources has a description. The 
 1. Find the field that tells the kinds of records of the source apart. It is often `#event_simpleName`, `#event.dataset`, `event.action`, `event.code`, or a `Vendor.` field that holds a type, an action or an event number.
 2. Count its values with one authorized search over the window of the map, such as `#repo=edge #type=vpn | groupBy(event.action, limit=50)`.
 3. Send `review-source`, or choose **More options → Sources → Review a source**:
-   - `purpose` says in one sentence what the source holds and which systems send it.
-   - `data_model` gives the exact name of that field, its main values and what each value means. If the source has only one kind of record, it says so.
+   - `purpose` says in one sentence which systems write the source and what it records.
+   - `data_model` gives the exact name of that field and lists its values with their meaning, the most useful first and as many as fit: `event.code identifies 4624 (logon), 4625 (failed logon), 4688 (process start)`. If the source has only one kind of record, it says so.
    - `evidence` says how you know, such as the search you ran. Longer notes belong here.
 4. Send `reconcile`. A [batch](#send-several-local-actions-at-once) can hold the reviews and the reconcile.
 
-`purpose` and `data_model` hold at most 240 characters each. `status --json --summary` and `env inspect` show both as `description`. The reconcile writes the text into the map, so a copy of the map file has it too. While a discovery run is unfinished, the map stays as it is, and the reconcile after that run writes the text.
+`purpose` and `data_model` hold at most 240 characters each. `status --json --summary` and `env inspect` show both as `description`. The reconcile writes the text into the map. It saves the map as a new file, makes that file the active map and says so in the `notices` of its reply. Give others this file, not the one the run wrote. While a discovery run is unfinished, the map stays as it is, and the reconcile after that run writes the text.
 
 Always name the field and its values. A general sentence does not help anyone to pick records. The description is a note, not evidence: `check` does not read it, and it can be out of date. When the records of a source change, send `review-source` again and reconcile. The new text replaces the old one.
 

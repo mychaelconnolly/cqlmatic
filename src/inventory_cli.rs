@@ -5249,6 +5249,7 @@ fn apply_locked_with_capture(
         }
         let mut selector_review = None;
         let mut imported_packs = None;
+        let saved_maps = state.packs.len();
         let mut extra = if let Some(prepared) = prepared {
             prepare_discovery(path, &mut state, prepared, writer)?
         } else if let InventoryAction::ImportPack {
@@ -5287,6 +5288,9 @@ fn apply_locked_with_capture(
         if importing_pack && (extra["pack_updated"] == true || extra["native_proof_added"] == true)
         {
             upgrade_state(&mut state);
+        }
+        if reconcile_at.is_some() && state.packs.len() != saved_maps {
+            notices.push(new_map_notice());
         }
         if let Some(index) = selected_run {
             extra["run_index"] = json!(index);
@@ -5962,10 +5966,17 @@ fn apply_batch_locked_with_limit(
         ),
         Err(diagnostic) => return rolled_back(None, Some(diagnostic)),
     };
+    let mut notices = Vec::new();
     if evidence_limited {
         action["inventory_work_evidence_limited"] = json!(true);
-        action["notices"] = json!([{"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info",
-            "message":"Some older discovery evidence was omitted from automatic pending-work resolution because its verification budget was reached. Unproven work remains pending. Send reconcile to check it again."}]);
+        notices.push(json!({"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info",
+            "message":"Some older discovery evidence was omitted from automatic pending-work resolution because its verification budget was reached. Unproven work remains pending. Send reconcile to check it again."}));
+    }
+    if state.packs.len() != saved.packs.len() {
+        notices.push(new_map_notice());
+    }
+    if !notices.is_empty() {
+        action["notices"] = json!(notices);
     }
     Ok((report, action, state))
 }
@@ -6037,11 +6048,29 @@ fn batch_brief(action: &Value) -> Value {
         };
         brief["diagnostic"] = json!({"code":code,"message":message});
     }
+    let mut notices = Vec::new();
     if action["inventory_work_evidence_limited"] == true {
         brief["inventory_work_evidence_limited"] = json!(true);
-        brief["notices"] = json!([{"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info"}]);
+        notices.push(json!({"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info"}));
+    }
+    notices.extend(names_new_map(action));
+    if !notices.is_empty() {
+        brief["notices"] = json!(notices);
     }
     brief
+}
+
+/// A reconcile that adds descriptions writes a new map file and makes it the active one.
+fn new_map_notice() -> Value {
+    json!({"code":"INVENTORY_NEW_MAP_FILE","severity":"info",
+        "message":"The source descriptions are in a new map file, which is now the active map. Use that file from now on, also when you give the map to others. Its path is active_pack.path in status --json --summary."})
+}
+
+/// The fixed notice above, when the full reply has it.
+fn names_new_map(action: &Value) -> Option<Value> {
+    let notice = new_map_notice();
+    let sent = action["notices"].as_array()?;
+    sent.contains(&notice).then_some(notice)
 }
 
 #[derive(Clone, Copy)]
@@ -6597,6 +6626,7 @@ fn action_brief(action: &Value) -> Value {
         notices
             .push(json!({"code":DISCOVERY_ALLOWANCE_EXPIRED,"severity":"info","run_index":index}));
     }
+    notices.extend(names_new_map(action));
     if !notices.is_empty() {
         compact["notices"] = json!(notices);
     }
@@ -11380,7 +11410,7 @@ fn interactive(
             source_id: source_choice(&state)?,
             purpose: description_prompt("What does this source hold? One sentence")?,
             data_model: description_prompt(
-                "Which field tells its kinds of records apart, and what do its main values mean?",
+                "Which field tells its kinds of records apart? List its values with their meaning.",
             )?,
             reviewed_at: discovery::timestamp(),
             evidence: prompt("What supports this view?")?,
