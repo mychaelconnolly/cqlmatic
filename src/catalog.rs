@@ -49,32 +49,18 @@ pub(crate) fn unknown_function(name: &str, advice: &str, allow_spelling_guess: b
     let mut message = format!(
         "Function '{name}' {REFERENCE_GAP} (read through {REFERENCE_COVERAGE}). Check the spelling, or your platform may be newer. List known names with cqlmatic catalog --functions --limit 250."
     );
-    match name.to_ascii_lowercase().as_str() {
-        "lookup" => message.push_str(" See match() for a supported lookup form."),
-        _ if !advice.is_empty() => message.push_str(advice),
-        _ => {
-            if let Some(qualified) = qualified_function_name(name) {
-                message.push_str(&format!(" Use '{qualified}()'."));
-            } else if allow_spelling_guess
-                && let Some(nearby) =
-                    crate::app::closest_reference_name(name, FUNCTIONS.iter().map(|f| f.name), 6)
-            {
-                message.push_str(&format!(" Did you mean '{nearby}()'?"));
-            }
-        }
+    if !advice.is_empty() {
+        message.push_str(advice);
+    } else if name.eq_ignore_ascii_case("lookup") {
+        message.push_str(" See match() for a supported lookup form.");
+    } else if allow_spelling_guess
+        && let Some(nearby) =
+            crate::app::closest_reference_name(name, FUNCTIONS.iter().map(|f| f.name), 6)
+        && !nearby.starts_with("array:")
+    {
+        message.push_str(&format!(" Did you mean '{nearby}()'?"));
     }
     message
-}
-
-pub(crate) fn qualified_function_name(name: &str) -> Option<&'static str> {
-    let mut names = FUNCTIONS.iter().filter_map(|function| {
-        function
-            .name
-            .rsplit_once(':')
-            .and_then(|(_, suffix)| suffix.eq_ignore_ascii_case(name).then_some(function.name))
-    });
-    let qualified = names.next()?;
-    names.next().is_none().then_some(qualified)
 }
 
 pub fn legacy_function(name: &str) -> Option<(&'static str, &'static str)> {

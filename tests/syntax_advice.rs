@@ -799,6 +799,8 @@ fn a_form_fits_in_place_of_the_marked_part_of_a_longer_query() {
                     .any(|word| query.starts_with(word))
                 {
                     "\n| user=outer"
+                } else if matches!(*query, "bin(1h)" | "dcount(user)") {
+                    "\n| _count>3"
                 } else {
                     "\n| c=3"
                 },
