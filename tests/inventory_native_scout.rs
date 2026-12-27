@@ -1081,3 +1081,25 @@ fn exhausted_scout_only_pause_never_recommends_unavailable_resume() {
     assert!(paused_action.contains("unavailable"), "{paused_action}");
     assert!(!paused_action.contains("--resume"), "{paused_action}");
 }
+
+#[test]
+fn native_scout_checks_event_owners_without_printing_member_cids() {
+    let dir = Temp::new();
+    let member = "eeeeeeeeeeeeeeeeeeeeeeeeeeee7531";
+    let request = scout_request();
+    dir.action(
+        json!({"kind":"prepare-native-scout","environment":request.environment,
+        "start":request.start,"end":request.end,"max_seconds":60}),
+    );
+    let checkpoint = native_checkpoint(
+        &dir,
+        request,
+        vec![json!({"#repo":"example","#type":"pine","#repo.cid":member,"events":4})],
+    );
+    let receipt = fs::read_to_string(checkpoint.with_file_name("receipt.json")).unwrap();
+    assert!(!receipt.contains(member));
+    assert!(receipt.contains("DISCOVERY_ACCOUNT") && receipt.contains("7531"));
+    let reply = dir.action(json!({"kind":"import-native-scout","proof_file":checkpoint}));
+    assert!(!reply.to_string().contains(member));
+    assert!(reply["action"].to_string().contains("7531"));
+}
