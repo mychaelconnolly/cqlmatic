@@ -17,6 +17,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod parser_key;
 pub use parser_key::ParserKeyStore;
@@ -361,13 +362,47 @@ fn epoch_millis(s: &str) -> Result<i64, Diagnostic> {
         )
     })
 }
-fn retry_after(
-    value: Option<&str>,
-    now: time::OffsetDateTime,
-) -> Result<Option<Duration>, Diagnostic> {
-    let Some(value) = value else { return Ok(None) };
+struct RetryAfter {
+    delay: Duration,
+    reset: Option<OffsetDateTime>,
+}
+
+impl RetryAfter {
+    fn reset_advice(&self) -> String {
+        self.reset
+            .and_then(|reset| reset.format(&Rfc3339).ok())
+            .map_or_else(String::new, |reset| format!(" Retry at or after {reset}."))
+    }
+}
+
+fn response_retry_after(response: &Response) -> Result<Option<RetryAfter>, Diagnostic> {
+    let now = OffsetDateTime::now_utc();
+    let standard = response.headers().get("Retry-After");
+    if let Some(value) = standard.and_then(|value| value.to_str().ok()) {
+        return Ok(Some(RetryAfter {
+            delay: standard_retry_after(value, now)?,
+            reset: None,
+        }));
+    }
+    if standard.is_some() || response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(None);
+    }
+    let reset = response
+        .headers()
+        .get("X-RateLimit-RetryAfter")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .filter(|reset| *reset > now);
+    Ok(reset.map(|reset| RetryAfter {
+        delay: (reset - now).unsigned_abs(),
+        reset: Some(reset),
+    }))
+}
+
+fn standard_retry_after(value: &str, now: OffsetDateTime) -> Result<Duration, Diagnostic> {
     if let Ok(seconds) = value.parse::<u64>() {
-        return Ok(Some(Duration::from_secs(seconds)));
+        return Ok(Duration::from_secs(seconds));
     }
     let format = time::macros::format_description!(
         "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
@@ -380,7 +415,7 @@ fn retry_after(
             )
         })?
         .assume_utc();
-    Ok(Some((date - now).try_into().unwrap_or(Duration::ZERO)))
+    Ok((date - now).try_into().unwrap_or(Duration::ZERO))
 }
 fn response_json(response: Response) -> Result<Value, Diagnostic> {
     let content_length = response.content_length();
@@ -551,15 +586,8 @@ impl FalconClient {
             .map_err(auth_transport)?;
         if !response.status().is_success() {
             self.last_http_status = Some(response.status().as_u16());
-            self.last_oauth_retry_after = retry_after(
-                response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok()),
-                time::OffsetDateTime::now_utc(),
-            )
-            .ok()
-            .flatten();
+            let retry = response_retry_after(&response).ok().flatten();
+            self.last_oauth_retry_after = retry.as_ref().map(|retry| retry.delay);
             let status = response.status().as_u16();
             let advice = match status {
                 429 | 500..=599 => {
@@ -569,7 +597,12 @@ impl FalconClient {
             };
             return Err(Diagnostic::error(
                 "AUTH_REJECTED",
-                format!("OAuth returned HTTP {status}. {advice}"),
+                format!(
+                    "OAuth returned HTTP {status}. {advice}{}",
+                    retry
+                        .as_ref()
+                        .map_or_else(String::new, RetryAfter::reset_advice)
+                ),
             ));
         }
         let value = response_json(response).map_err(|d| {
@@ -693,23 +726,25 @@ impl FalconClient {
                         && (status.as_u16() == 429 || status.is_server_error())
                     {
                         retry += 1;
-                        let delay = retry_after(
-                            response
-                                .headers()
-                                .get("Retry-After")
-                                .and_then(|v| v.to_str().ok()),
-                            time::OffsetDateTime::now_utc(),
-                        )?
-                        .unwrap_or(Duration::from_millis(250 * retry));
-                        wait(delay, deadline)?;
+                        let after = response_retry_after(&response)?;
+                        let delay = after
+                            .as_ref()
+                            .map_or(Duration::from_millis(250 * retry), |after| after.delay);
+                        if let Err(mut diagnostic) = wait(delay, deadline) {
+                            if diagnostic.code == "HTTP_DEADLINE"
+                                && let Some(after) = after
+                            {
+                                diagnostic.message.push_str(&after.reset_advice());
+                            }
+                            return Err(diagnostic);
+                        }
                         continue;
                     }
                     if method == Method::DELETE {
-                        let retry_after = response
-                            .headers()
-                            .get("Retry-After")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned);
+                        let retry_after = response_retry_after(&response)
+                            .ok()
+                            .flatten()
+                            .map(|after| after.delay);
                         return serde_json::from_value(json!({
                             "status": status.as_u16(), "retry_after": retry_after,
                             "page": status.as_u16() == 200 && is_web_page(response),
@@ -722,6 +757,14 @@ impl FalconClient {
                         });
                     }
                     if !status.is_success() {
+                        let retry_advice = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            response_retry_after(&response)
+                                .ok()
+                                .flatten()
+                                .map_or_else(String::new, |after| after.reset_advice())
+                        } else {
+                            String::new()
+                        };
                         let detail = response_json(response)
                             .ok()
                             .map(|v| {
@@ -764,7 +807,8 @@ impl FalconClient {
                                     .collect::<String>()
                             })
                             .unwrap_or_default();
-                        let diagnostic = http_status_error(&method, status, &detail);
+                        let mut diagnostic = http_status_error(&method, status, &detail);
+                        diagnostic.message.push_str(&retry_advice);
                         if method == Method::POST {
                             self.last_start_phase =
                                 Some(if diagnostic.code == "HTTP_START_REJECTED" {
@@ -1630,7 +1674,7 @@ pub(crate) fn run_job_with_bounds(
 #[derive(Deserialize)]
 struct DeleteResponse {
     status: u16,
-    retry_after: Option<String>,
+    retry_after: Option<Duration>,
     page: bool,
 }
 
@@ -1640,12 +1684,7 @@ fn deletion_result(response: DeleteResponse) -> Result<(), CleanupFailure> {
     }
     let mut failure = CleanupFailure::from_http_status(response.status);
     if failure.retryable() {
-        failure.retry_after = retry_after(
-            response.retry_after.as_deref(),
-            time::OffsetDateTime::now_utc(),
-        )
-        .ok()
-        .flatten();
+        failure.retry_after = response.retry_after;
     }
     Err(failure)
 }
