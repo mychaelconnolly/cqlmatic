@@ -1110,39 +1110,28 @@ impl Parser<'_> {
                 }
                 return Ok(Step::Assign { field: name, value });
             }
-            if self.eat("=~") {
+            if self.rest().starts_with("=~")
+                && self.probe(self.pos + 2, |p| {
+                    p.space();
+                    !p.rest().starts_with(['/', '"', '*'])
+                })
+            {
+                self.pos += 2;
                 self.check_field_name(start, &name)?;
                 let negated = self.eat("!");
                 self.space();
-                if self.rest().starts_with('/') {
-                    if negated {
-                        return self.fail(
-                            "A bound regex literal does not take ! before the opening slash.",
-                            false,
-                        );
-                    }
-                    let value = self.comparison_pattern(&name, "=")?;
-                    if !self.ending() {
-                        return self.fail(&format!(
-                            "Use a pipe after a bound regex literal, or write {}={} to combine it with another filter.",
-                            field(&name), value.render()
-                        ), false);
-                    }
-                    return Ok(Step::Filter(Filter::Compare {
-                        field: name,
-                        op: "=".into(),
-                        value,
-                    }));
+                if negated && self.rest().starts_with('/') {
+                    return self.fail(
+                        "A bound regex literal does not take ! before the opening slash.",
+                        false,
+                    );
                 }
                 let call_start = self.pos;
-                if self.rest().starts_with('"') {
-                    let value = self.probe(call_start, |p| p.string());
-                    if let Ok(value) = value {
-                        return self.fail(&borrowed_filters::bound_regex_hint(&name, &value), true);
-                    }
-                }
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
+                if !self.ending() {
+                    return self.refuse_bound_function(&name, &c.name, negated);
+                }
                 if c.name.eq_ignore_ascii_case("regex") {
                     c.field_binding = Some(c.args.len());
                 }
@@ -1744,14 +1733,29 @@ impl Parser<'_> {
                         return p.fail(&format!("Write the index inside the double quotes: {indexed}."), false);
                     }
                 }
-                for op in ["!=", ">=", "<=", "=", ">", "<"] {
-                    if p.eat(op) {
+                p.space();
+                for op in ["!=~", "=~", "!=", ">=", "<=", "=", ">", "<"] {
+                    if p.rest().starts_with(op) {
+                        p.pos += op.len();
                         p.check_field_name(start, &name)?;
                         p.advise_modulo_name(start, &name, false);
+                        let operator_end = p.pos;
                         p.space();
+                        let op = match op {
+                            "=~" => p.bound_filter_operator(&name, operator_end)?,
+                            "!=~" if p.rest().starts_with('/') => {
+                                let regex = p.probe(p.pos, |p| p.pattern(true))?;
+                                return p.fail(&format!("Write {}!={} to keep nonmatching events.", field(&name), regex.render()), false);
+                            }
+                            "!=~" => {
+                                p.rewind(operator_end - 1);
+                                "!="
+                            }
+                            _ => op,
+                        };
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name, op)?;
-                        let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value)?;
+                        let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
                             p.advise_split_comparison(&name, &value, value_start);
                         }
@@ -1843,6 +1847,59 @@ impl Parser<'_> {
                 pattern
             }))
         })
+    }
+    fn bound_filter_operator(&mut self, name: &str, operator_end: usize) -> Result<&'static str> {
+        if self.rest().starts_with('/') {
+            return Ok("=");
+        }
+        if self.rest().starts_with('"') {
+            let (value, quoted_call) = self.probe(self.pos, |p| {
+                p.string().map(|value| (value, p.rest().starts_with('(')))
+            })?;
+            return self.fail(
+                &borrowed_filters::bound_regex_hint(name, &value),
+                quoted_call,
+            );
+        }
+        if self.rest().starts_with('*') {
+            let value = self
+                .rest()
+                .split(bare_pattern_delimiter)
+                .next()
+                .unwrap_or_default();
+            return self.fail(
+                &format!("Use {}={value} for a wildcard filter.", field(name)),
+                false,
+            );
+        }
+        let (negated, function) = self.probe(self.pos, |p| {
+            let negated = p.eat("!");
+            p.space();
+            let call = p
+                .unquoted_identifier()
+                .ok()
+                .filter(|_| p.rest().starts_with('('));
+            (negated, call)
+        });
+        if let Some(function) = function {
+            return self.refuse_bound_function(name, &function, negated);
+        }
+        if self.pos == operator_end && self.rest().starts_with(|c| !bare_pattern_delimiter(c)) {
+            // A glued bare value such as ~home still belongs to equality.
+            self.rewind(operator_end - 1);
+            return Ok("=");
+        }
+        self.fail(
+            &format!("Write {}=/pattern/ for a regex filter.", field(name)),
+            false,
+        )
+    }
+    fn refuse_bound_function<T>(&self, name: &str, function: &str, negated: bool) -> Result<T> {
+        let negation = if negated { "!" } else { "" };
+        self.fail(
+            &format!("Put {} =~ {negation}{function}(...) in its own pipeline stage. Separate it from other filters with a pipe.", field(name)),
+            false,
+        )
     }
     fn comparison_pattern(&mut self, field: &str, op: &str) -> Result<Pattern> {
         self.space();

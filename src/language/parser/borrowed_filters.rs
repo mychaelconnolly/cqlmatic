@@ -42,16 +42,6 @@ fn bare_token(source: &str) -> &str {
     source.split(bare_pattern_delimiter).next().unwrap_or("")
 }
 
-fn regex_token(source: &str) -> Option<&str> {
-    let body = source.strip_prefix('/')?;
-    let close = regex_delimiter(body).ok()? + 2;
-    let flags = source[close..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
-    let (literal, _) = source.split_at(source.len() - flags.len());
-    (valid_literal_regex_flags(&literal[close..])
-        && flags.chars().next().is_none_or(bare_pattern_delimiter))
-    .then_some(literal)
-}
-
 fn regex_text(text: &str) -> Option<String> {
     let mut escaped = false;
     let mut pattern = String::new();
@@ -74,7 +64,7 @@ pub(super) fn bound_regex_hint(name: &str, text: &str) -> String {
         |pattern| format!("{tested}=/{pattern}/"),
     );
     format!(
-        "=~ only binds a regex or function at the start of a stage. For the whole value, write {tested}={}. For a regex, write {regex}.",
+        "=~ expects a regex literal or a function call. For the whole value, write {tested}={}. For a regex, write {regex}.",
         quote(text)
     )
 }
@@ -378,56 +368,17 @@ impl Parser<'_> {
         op: &str,
         value_start: usize,
         value: &Pattern,
-    ) -> Result<bool> {
+    ) -> bool {
         let end = self.pos;
         let Pattern::Text(text) = value else {
-            return Ok(false);
+            return false;
         };
         if !self.input[value_start..end].starts_with(text.as_str()) {
-            return Ok(false);
+            return false;
         }
         let tail = self.input[self.pos..].trim_start();
         let at = self.input.len() - tail.len();
         let tested = field(name);
-        if op == "=" && self.input[..value_start].ends_with('=') {
-            if let Some(literal) = text
-                .strip_prefix('~')
-                .filter(|s| !s.is_empty())
-                .and_then(regex_token)
-            {
-                self.advise(OPERATOR, format!(
-                    "=~ only binds a regex at the start of a stage. This compares {tested} with the text {}. Write {tested}={literal}.", quote(text)
-                ), false, Some(start..end));
-                return Ok(true);
-            }
-            if text == "~" {
-                if let Some(literal) = regex_token(tail) {
-                    self.advise(OPERATOR, format!(
-                        "=~ only binds a regex at the start of a stage. This compares {tested} with \"~\" and searches for the regex in the whole event. Write {tested}={literal}."
-                    ), false, Some(start..at + literal.len()));
-                    return Ok(true);
-                }
-                if tail.starts_with('"')
-                    && let Some((value, end, _)) = self.borrowed_text(at)
-                {
-                    self.advise(
-                        OPERATOR,
-                        bound_regex_hint(name, &value),
-                        false,
-                        Some(start..end),
-                    );
-                    return Ok(true);
-                }
-                let function = bare_token(tail);
-                if tail[function.len()..].starts_with('(')
-                    && crate::catalog::function(function).is_some()
-                {
-                    return self.fail(&format!(
-                        "=~ only binds a function at the start of a stage. Use a pipe before {tested} =~ {function}(...)."
-                    ), false);
-                }
-            }
-        }
         if op == "=" {
             if text.eq_ignore_ascii_case("not")
                 && at > end
@@ -439,7 +390,7 @@ impl Parser<'_> {
                     "This compares {tested} with {} and searches event text for {}. For inequality, write {tested}!={}. For the whole value, write {tested}={}.",
                     quote(text), quote(&next), quote(&next), quote(&format!("{text} {next}"))
                 ), false, Some(start..value_end));
-                return Ok(true);
+                return true;
             }
             if let Some((low, high)) = text.split_once("..")
                 && let Some(hint) = between_hint(&tested, low, high, false)
@@ -453,7 +404,7 @@ impl Parser<'_> {
                     false,
                     Some(start..end),
                 );
-                return Ok(true);
+                return true;
             }
             if matches!(name, "earliest" | "latest") && time_modifier(text) {
                 let with_interval = text.strip_prefix('-').filter(|s| duration(s));
@@ -467,7 +418,7 @@ impl Parser<'_> {
                 self.advise(OPERATOR, format!(
                     "This compares the {name} field. To select events by time, set the time range of the search.{interval}"
                 ), false, Some(start..end));
-                return Ok(true);
+                return true;
             }
         }
         if self.rest().starts_with('(')
@@ -508,9 +459,9 @@ impl Parser<'_> {
                 false,
                 Some(start..expression_end),
             );
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     pub(super) fn advise_borrowed_terms(&mut self, terms: &[&Filter], starts: &[usize]) {

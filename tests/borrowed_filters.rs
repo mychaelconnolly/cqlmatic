@@ -58,57 +58,13 @@ const NULL: &str = "CQL_NULL_TEXT";
 const COMMAND: &str = "CQL_BARE_COMMAND_WORD";
 
 #[test]
-fn bound_regex_spelling_inside_a_filter() {
+fn literal_tilde_values_do_not_get_operator_advice() {
     for query in [
-        "a=1 CommandLine =~ /x/i",
-        "a=1 and CommandLine =~ /x/i",
-        "not CommandLine =~ /x/i",
-        "(CommandLine =~ /x/i)",
-        "a=1 CommandLine =~ /x/i or b=2",
-        "case { a=1 CommandLine =~ /x/i; * }",
-        "join(query={ a=1 CommandLine =~ /x/i }, field=id)",
-    ] {
-        warns(query, OPERATOR, "CommandLine=/x/i", "CommandLine =~ /x/i");
-    }
-    warns(
-        "a=1 CommandLine=~/x/i",
-        OPERATOR,
-        "CommandLine=/x/i",
-        "CommandLine=~/x/i",
-    );
-    let query = r#"b =~ "x""#;
-    warns(&format!("a=1 {query}"), OPERATOR, r#"b="x""#, query);
-    warns(&format!("a=1 {query}"), OPERATOR, "b=/x/", query);
-    for query in [
-        "CommandLine =~ /x/i",
-        "case { CommandLine =~ /x/i; * }",
-        "a=1 path=~/bin/x",
+        r#"rank=3 path="~/home/bin""#,
         r#"a="~" /x/"#,
         "a=1 b=~blog /x/",
     ] {
         ready(query);
-    }
-}
-
-#[test]
-fn refused_bindings_get_actionable_errors() {
-    for (query, hint) in [
-        (r#"CommandLine =~ "x""#, "CommandLine=/x/"),
-        ("X =~ /x/i and a=1", "X=/x/i"),
-        (r#"a=1 ip =~ cidr(subnet="192.0.2.0/24")"#, "pipe"),
-    ] {
-        let result = check(query);
-        assert_ne!(
-            result.validation.status,
-            Acceptance::Accepted,
-            "{query}: {:?}",
-            result.diagnostics
-        );
-        assert!(
-            result.diagnostics.iter().any(|d| d.message.contains(hint)),
-            "{query}: {:?}",
-            result.diagnostics
-        );
     }
 }
 

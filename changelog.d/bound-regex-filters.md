@@ -1,0 +1,1 @@
+- Check treats `field =~ /pattern/flags` like `field=/pattern/flags` throughout a filter. It points to a comparison or a separate function stage for invalid uses of `=~`.

@@ -598,7 +598,8 @@ fn fixed_month_quarter_and_year_spans_are_allowed_for_time_buckets() {
 fn binding_regex_literals_filters_and_names_captures() {
     ready("path=~/example/i");
     ready("select(path) | path =~ /(?<name>example)/i | select(name)");
-    for query in ["path=~!/x/", "path=~/x/ or score=1", "path=~/[/"] {
+    ready("path=~/x/ or score=1");
+    for query in ["path=~!/x/", "path=~/[/"] {
         assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
     }
 }
