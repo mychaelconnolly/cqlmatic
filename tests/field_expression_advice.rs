@@ -93,16 +93,13 @@ fn a_quoted_field_in_a_constant_test_is_blocking() {
 
 #[test]
 fn concat_separator_advice_preserves_quoted_field_names() {
-    expect(
-        r#"concat([user, "/", domain])"#,
-        Outcome::NeedsFix,
-        "CQL_CONCAT_SEPARATOR",
-    );
     for query in [
-        r#"concat(["user", "domain"])"#,
-        r#"concat([user, domain])"#,
+        r#"concat([user, "/", domain])"#,
         r#"concat([user, "@", domain])"#,
     ] {
+        expect(query, Outcome::NeedsFix, "CQL_CONCAT_SEPARATOR");
+    }
+    for query in [r#"concat(["user", "domain"])"#, r#"concat([user, domain])"#] {
         quiet(query, "CQL_CONCAT_SEPARATOR");
     }
 }

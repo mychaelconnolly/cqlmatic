@@ -59,6 +59,14 @@ fn concat_names_literal_separators_as_fields_in_both_forms() {
             "format(\"%s / %s\", field=[account, region])",
         ),
         (
+            "account, \"@\", region",
+            "format(\"%s@%s\", field=[account, region])",
+        ),
+        (
+            "account, \"_\", region",
+            "format(\"%s_%s\", field=[account, region])",
+        ),
+        (
             "account, \" to \", region",
             "format(\"%s to %s\", field=[account, region])",
         ),

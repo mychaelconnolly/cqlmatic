@@ -1584,7 +1584,9 @@ pub(super) fn concat_separator(
 ) -> Option<String> {
     let field_edge = |ch: char| ch.is_alphanumeric() || "_#@[]()".contains(ch);
     let separator = |index: usize, text: &str| {
-        (text.starts_with(|ch| !field_edge(ch)) || text.ends_with(|ch| !field_edge(ch)))
+        (text.starts_with(|ch| !field_edge(ch))
+            || text.ends_with(|ch| !field_edge(ch))
+            || !text.is_empty() && !text.contains(char::is_alphanumeric))
             && !known_field(index, text)
     };
     let first = fields
