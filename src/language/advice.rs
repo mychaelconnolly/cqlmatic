@@ -16,8 +16,11 @@ use crate::{
 };
 use std::{collections::BTreeSet, net::IpAddr, ops::Range};
 
+mod arguments;
 mod commands;
 pub(super) mod filter_scope;
+
+pub(super) use arguments::{ArgumentForm, argument_form};
 
 pub(super) use commands::{
     CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase,
@@ -2166,8 +2169,8 @@ pub(super) fn unequal(query: &str, stage: Range<usize>, name: &str, value: &str)
 /// The advice for a call with more unnamed arguments than the function takes.
 pub(super) fn unnamed_arguments(
     spec: &Function,
-    query: &str,
     call: &Call,
+    has_form: bool,
     typed: bool,
 ) -> (String, bool) {
     let allowed = match spec.positional {
@@ -2178,6 +2181,9 @@ pub(super) fn unnamed_arguments(
             names.join(" and ")
         ),
     };
+    if has_form {
+        return (allowed, false);
+    }
     let mut unnamed = call.args.iter().filter(|arg| arg.name.is_none());
     if spec.name == "round" && unnamed.next().is_some_and(|arg| calculated(&arg.value)) {
         let form = r#"x := a / b | x := format("%.2f", field=x)"#;
@@ -2185,9 +2191,6 @@ pub(super) fn unnamed_arguments(
             "round() gives a whole number. For decimal places, write a form such as {form}."
         );
         return (message, true);
-    }
-    if let Some(own) = named_arguments(spec, query, call).filter(|own| passes(own)) {
-        return (format!("{allowed} Write {own}."), true);
     }
     if let Some((name, "F" | "A")) = spec.unnamed_list()
         && call
@@ -2208,10 +2211,10 @@ pub(super) fn unnamed_arguments(
         };
         return (message, false);
     }
-    (format!("{allowed}{}", other_arguments(spec)), false)
+    (allowed + &other_arguments(spec), false)
 }
 
-fn other_arguments(spec: &Function) -> String {
+pub(super) fn other_arguments(spec: &Function) -> String {
     let others: Vec<_> = spec
         .arguments
         .iter()
@@ -2245,6 +2248,15 @@ fn list_option(
             (!quoted).then_some(ListOption::Unassignable)
         };
     }
+    if !quoted && plan::duration(value) {
+        let mut names = spec.arguments.iter().filter(|(name, _)| {
+            matches!(*name, "maxpause" | "maxduration") && !given.contains(name)
+        });
+        return Some(match (names.next(), names.next()) {
+            (Some((name, _)), None) => ListOption::Named(name),
+            _ => ListOption::Unassignable,
+        });
+    }
     let rules = catalog::parameter_rules(spec.name);
     if spec.name == "sort" && value == "any" && !given.contains("type") {
         let rule = rules.iter().find(|rule| rule.name == "type")?;
@@ -2253,7 +2265,8 @@ fn list_option(
     let mut choices = rules.iter().filter(|rule| {
         !given.contains(rule.name.as_str())
             && (rule.choices.iter().any(|choice| choice == value)
-                || rule.name == "order" && order_spelling(value))
+                // A single letter is more likely a short field name than an order.
+                || rule.name == "order" && value.len() >= 3 && order_spelling(value))
     });
     let name = choices.next()?.name.as_str();
     Some(if choices.next().is_none() {
@@ -2452,96 +2465,6 @@ pub(super) fn concat_separator(
     Some(format!(
         "concat() reads {first} as a field name. To insert it as literal text, use {suggestion}."
     ))
-}
-
-/// The names that people leave out, in the order of their values.
-fn usual_names(spec: &Function) -> Vec<&'static str> {
-    match spec.name {
-        "bucket" | "groupBy" => vec!["function"],
-        "cidr" => vec!["subnet"],
-        // People write the value and the field in either order.
-        "default" => vec![],
-        "format" | "formatTime" | "regex" => vec!["field"],
-        "geohash" => vec!["lat", "lon"],
-        "percentile" => vec!["percentiles"],
-        "rename" => vec!["as"],
-        "replace" => vec!["with", "field"],
-        "setTimeInterval" => vec!["start", "end"],
-        "sort" => vec!["order"],
-        "text:substring" => vec!["begin", "end"],
-        "timeChart" => vec!["span", "function"],
-        "top" => vec!["limit"],
-        _ => {
-            let required = spec.required.iter().copied();
-            required
-                .filter(|name| !spec.positional.contains(name))
-                .collect()
-        }
-    }
-}
-
-/// The call with its fields as one list and a name for each other argument.
-fn named_arguments(spec: &Function, query: &str, call: &Call) -> Option<String> {
-    let (_, arguments) = query.get(call.start..call.end)?.split_once('(')?;
-    let texts = parts(arguments.strip_suffix(')')?);
-    // An assignment adds one argument to its call.
-    if texts.len() > call.args.len() {
-        return None;
-    }
-    let (unnamed, named): (Vec<_>, Vec<_>) = texts
-        .into_iter()
-        .zip(&call.args)
-        .partition(|(_, arg)| arg.name.is_none());
-    let mut out = Vec::new();
-    let mut unnamed = unnamed.as_slice();
-    // A time span is not the series of a chart.
-    let span = matches!(unnamed.first(), Some((_, arg)) if any(&arg.value, is_duration));
-    if let Some(first) = spec.positional.first()
-        && !(spec.name == "timeChart" && span)
-    {
-        let order = |text: &str| matches!(text.to_ascii_lowercase().as_str(), "asc" | "desc");
-        let members = match spec.argument_kind(first) {
-            Some("F") if spec.name != "rename" => unnamed
-                .iter()
-                .take_while(|(text, arg)| matches!(arg.value, Value::Word(_)) && !order(text))
-                .count(),
-            Some("e[]") => unnamed.len(),
-            _ => 1,
-        };
-        let (list, others) = unnamed.split_at(members.max(1).min(unnamed.len()));
-        let list: Vec<_> = list.iter().map(|(text, _)| *text).collect();
-        out.push(match list.as_slice() {
-            [only] => (*only).to_owned(),
-            list => format!("[{}]", list.join(", ")),
-        });
-        unnamed = others;
-    }
-    let given = |name: &&str| {
-        named
-            .iter()
-            .any(|(_, arg)| arg.name.as_deref() == Some(*name))
-    };
-    let names: Vec<_> = usual_names(spec)
-        .into_iter()
-        .filter(|name| !given(name))
-        .collect();
-    match (names.as_slice(), unnamed) {
-        ([name], [_, _, ..]) if matches!(spec.argument_kind(name)?, "s[]" | "S" | "N") => {
-            let list: Vec<_> = unnamed.iter().map(|(text, _)| *text).collect();
-            out.push(format!("{name}=[{}]", list.join(", ")));
-        }
-        (names, unnamed) if unnamed.len() <= names.len() => {
-            out.extend(
-                names
-                    .iter()
-                    .zip(unnamed)
-                    .map(|(name, (text, _))| format!("{name}={text}")),
-            );
-        }
-        _ => return None,
-    }
-    out.extend(named.iter().map(|(text, _)| (*text).to_owned()));
-    Some(format!("{}({})", spec.name, out.join(", ")))
 }
 
 /// The advice for an argument name that the function does not have, as the end of a message.
@@ -4295,6 +4218,13 @@ pub(super) fn computed_field(
     value: &Value,
     nested: bool,
 ) -> Option<String> {
+    if is_aggregate(value)
+        && catalog::function(&call.name)
+            .and_then(aggregate_argument)
+            .is_some()
+    {
+        return None;
+    }
     let expression = match value {
         value if super::validate::sum_has_text(value) => super::validate::joined_text(value)?,
         Value::Binary {
