@@ -13,6 +13,7 @@ pub struct Failure {
 }
 type Result<T> = std::result::Result<T, Failure>;
 const FILTER_END: [char; 5] = ['|', '}', ')', ';', ','];
+pub(crate) const COLON_TEXT: &str = "CQL_COLON_TEXT";
 
 /// Where the parser gave up, and what it had read of the unfinished stage.
 #[derive(Debug)]
@@ -1716,6 +1717,12 @@ impl Parser<'_> {
             }
             let start = p.pos;
             if let Ok(name) = p.identifier() {
+                if p.rest().starts_with(":'")
+                    && p.input[start..p.pos] == name
+                    && let Some(error) = p.single_quoted_colon_error(&name)
+                {
+                    return Err(error);
+                }
                 if !p.input[start..].starts_with('"')
                     && p.rest().starts_with('(')
                     && !name.contains('%')

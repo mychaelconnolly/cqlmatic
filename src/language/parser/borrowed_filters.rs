@@ -726,7 +726,7 @@ impl Parser<'_> {
             );
             return;
         }
-        let Some((name, _)) = word.split_once(':') else {
+        let Some((name, value)) = word.split_once(':') else {
             return;
         };
         if crate::catalog::function(word).is_some()
@@ -734,7 +734,54 @@ impl Parser<'_> {
         {
             return;
         }
-        self.advise_colon(start, name, word_start + name.len() + 1, negated);
+        if !self.advise_colon(start, name, word_start + name.len() + 1, negated)
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && plain_colon_value(value)
+        {
+            self.advise(
+                COLON_TEXT,
+                format!("{word} searches event text. To test the field {name}, write {prefix}{name}={value}."),
+                true,
+                Some(word_start..token_end),
+            );
+        }
+    }
+
+    pub(super) fn single_quoted_colon_error(&self, name: &str) -> Option<Failure> {
+        let is_name = |name: &str| simple_identifier(name.strip_prefix('#').unwrap_or(name));
+        if !is_name(name) {
+            return None;
+        }
+        let mut term = Some((name, self.rest().strip_prefix(":'")?));
+        let mut comparisons = Vec::new();
+        while let Some((name, value)) = term {
+            let Some((value, tail)) = value.split_once('\'') else {
+                break;
+            };
+            if value.ends_with('\\') {
+                break;
+            }
+            comparisons.push(format!("{}={}", field(name), quote(value)));
+            term = tail
+                .trim_start()
+                .strip_prefix('+')
+                .and_then(|next| next.trim_start().split_once(":'"))
+                .filter(|(name, _)| is_name(name));
+        }
+        let advice = if comparisons.is_empty() {
+            String::new()
+        } else {
+            format!(" Write {}.", comparisons.join(" "))
+        };
+        let mut diagnostic = Diagnostic::error(
+            "CQL_QUOTE",
+            format!("Use field comparisons with straight double quotes.{advice}"),
+        );
+        diagnostic.span = Some(Box::new(span(self.input, self.pos + 1, self.pos + 2)));
+        Some(Failure {
+            diagnostic,
+            unsupported: false,
+        })
     }
 
     /// `name:value`, `name: value` or `name : value`, where `value` starts behind the colon.

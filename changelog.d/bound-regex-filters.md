@@ -1,1 +1,2 @@
 - Check treats `field =~ /pattern/flags` like `field=/pattern/flags` throughout a filter. It points to a comparison or a separate function stage for invalid uses of `=~`.
+- Check explains that bare `name:value` terms search event text and warns when the selected map lists the field. Single-quoted colon filters now get a double-quoted comparison suggestion.

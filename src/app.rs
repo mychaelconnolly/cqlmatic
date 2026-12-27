@@ -10,6 +10,7 @@ use crate::{
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -491,7 +492,7 @@ fn inventory_requirements(query: &str) -> Result<Vec<Requirement>, Diagnostic> {
         &[],
         &mut Grounding::default(),
     )
-    .0)
+    .reads)
 }
 
 /// A direct deployment input read from ordered query flow analysis.
@@ -513,7 +514,7 @@ pub fn query_input_fields(
 ) -> Vec<QueryInputField> {
     let mut seen = BTreeSet::new();
     let mut inputs = Vec::new();
-    let (reads, _) = requirements(
+    let reads = requirements(
         pipeline,
         query,
         repository.map(str::to_owned),
@@ -521,7 +522,8 @@ pub fn query_input_fields(
         false,
         &[],
         &mut Grounding::default(),
-    );
+    )
+    .reads;
     for r in reads {
         if !r.is_direct_deployment_input()
             || r.unverified_output
@@ -1022,6 +1024,19 @@ fn finish(
         .filter(|d| d.code == "CQL_FIELD_COMPARE_LITERAL")
         .filter_map(|d| d.span.as_ref().map(|s| s.start))
         .collect();
+    let mapped_colons: HashSet<_> = unmapped
+        .iter()
+        .filter(|d| d.code == "CQL_OPERATOR_TEXT")
+        .filter_map(|d| d.span.as_ref().map(|s| s.start))
+        .collect();
+    if !mapped_colons.is_empty() {
+        result.diagnostics.retain(|d| {
+            d.code != language::parser::COLON_TEXT
+                || d.span
+                    .as_ref()
+                    .is_none_or(|s| !mapped_colons.contains(&s.start))
+        });
+    }
     result.diagnostics.extend(unmapped.into_iter().filter(|d| {
         d.code != "CQL_FIELD_COMPARE_LITERAL"
             || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
@@ -1181,6 +1196,19 @@ fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
         .collect()
 }
 
+struct ColonRead {
+    range: Range<usize>,
+    read: Requirement,
+    message: String,
+}
+
+#[derive(Default)]
+struct GroundingReads {
+    reads: Vec<Requirement>,
+    comparisons: Vec<(*const Filter, usize)>,
+    colons: Vec<ColonRead>,
+}
+
 struct GroundingScan<'a> {
     stage_range: Option<(usize, usize)>,
     lookup_input: Option<Rc<Flow>>,
@@ -1190,6 +1218,8 @@ struct GroundingScan<'a> {
     ignore_event: bool,
     requirements: Vec<Requirement>,
     comparisons: Vec<(*const Filter, usize)>,
+    colon_query: Option<&'a str>,
+    colons: Vec<ColonRead>,
     record_kind_context: Option<(&'a Context, Vec<&'a DecodedPack<'a>>, &'a mut Grounding)>,
     first_pipeline: bool,
     skip_next_kind_check: bool,
@@ -1800,7 +1830,7 @@ fn requirements<'a>(
     ignore_event: bool,
     packs: &[&'a DecodedPack<'a>],
     grounding: &'a mut Grounding,
-) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
+) -> GroundingReads {
     let mut out = GroundingScan {
         stage_range: None,
         lookup_input: None,
@@ -1810,6 +1840,8 @@ fn requirements<'a>(
         ignore_event,
         requirements: Vec::new(),
         comparisons: Vec::new(),
+        colon_query: (!packs.is_empty()).then_some(query),
+        colons: Vec::new(),
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
         first_pipeline: true,
         skip_next_kind_check: false,
@@ -1827,9 +1859,13 @@ fn requirements<'a>(
     if out.projection_names.exceeded_budget() {
         // Validation reports the unsupported projection. Do not infer input
         // evidence from an incomplete scan, including during capture.
-        return (Vec::new(), Vec::new());
+        return GroundingReads::default();
     }
-    (out.requirements, out.comparisons)
+    GroundingReads {
+        reads: out.requirements,
+        comparisons: out.comparisons,
+        colons: out.colons,
+    }
 }
 fn array_element(field: &str, array: &str) -> bool {
     indexed_member(field, array).is_some_and(|tail| array.ends_with("[]") || tail.is_empty())
@@ -1865,6 +1901,22 @@ fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut Grounding
 }
 
 fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut GroundingScan<'_>) {
+    out.requirements.push(read_requirement(
+        state,
+        field,
+        case_literals,
+        out.stage_range,
+        true,
+    ));
+}
+
+fn read_requirement(
+    state: &Flow,
+    field: &str,
+    case_literals: Vec<String>,
+    stage_range: Option<(usize, usize)>,
+    track_event_read: bool,
+) -> Requirement {
     if let Some((binding, local)) = local_binding(state, field) {
         let array = &local.array;
         let suffix = &field[binding.len()..];
@@ -1887,8 +1939,8 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             && state.origin == Origin::Deployment
             && !state.uncertain_source
             && !state.unverified(array);
-        out.requirements.push(Requirement {
-            stage_range: out.stage_range,
+        return Requirement {
+            stage_range,
             target: state.field_target.clone(),
             array: suffix.is_empty(),
             scope: state.scope.clone(),
@@ -1930,8 +1982,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
             removed: false,
             clause_only: false,
             unexported_by: unavailable.then(|| state.unexported_by(&mapped)).flatten(),
-        });
-        return;
+        };
     }
     let array = field.ends_with("[]");
     let unavailable = state.absent(field);
@@ -1943,13 +1994,16 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         || array && state.array_conditional(field)
         || element_written(&state.conditional, field);
     let incoming = !derived && !conditional && !removed && !state.unverified(field);
-    let mut event_reads = state.event_reads.borrow_mut();
-    let clause_only = incoming && state.set_in_clause(field) && !event_reads.contains(field);
-    if incoming {
+    let clause_only = if incoming && track_event_read {
+        let mut event_reads = state.event_reads.borrow_mut();
+        let clause_only = state.set_in_clause(field) && !event_reads.contains(field);
         event_reads.insert(field.into());
-    }
-    out.requirements.push(Requirement {
-        stage_range: out.stage_range,
+        clause_only
+    } else {
+        false
+    };
+    Requirement {
+        stage_range,
         target: state.field_target.clone(),
         array: false,
         scope: state.scope.clone(),
@@ -1971,7 +2025,7 @@ fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut Gro
         unexported_by: unavailable.then(|| state.unexported_by(field)).flatten(),
         removed,
         clause_only,
-    });
+    }
 }
 fn element_written(fields: &BTreeSet<String>, array: &str) -> bool {
     array.ends_with("[]") && fields.iter().any(|field| array_element(field, array))
@@ -2118,6 +2172,8 @@ fn correlation_inputs(
         ignore_event: out.ignore_event,
         requirements: Vec::new(),
         comparisons: Vec::new(),
+        colon_query: None,
+        colons: Vec::new(),
         record_kind_context: None,
         first_pipeline: false,
         skip_next_kind_check: true,
@@ -3506,6 +3562,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     let mut next_event_block = 0;
     let enclosing_range = out.stage_range;
     let enclosing_lookup_input = out.lookup_input.take();
+    let mut colon_notes = p
+        .advisories
+        .iter()
+        .filter(|(_, advice)| advice.code == language::parser::COLON_TEXT)
+        .peekable();
     for (index, step) in semantic_steps.iter().enumerate() {
         out.stage_range = p
             .step_ranges
@@ -3529,6 +3590,24 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 || !matches!(&p.steps[index - 1], Step::Filter(filter) if pure_filter(filter)))
         {
             constrain(&mut state, &p.steps[index..], out.ignore_event);
+        }
+        if let Some(query) = out.colon_query {
+            while let Some((_, note)) = colon_notes.next_if(|(step, _)| *step == index) {
+                if let Some(range) = &note.range
+                    && let Some((name, _)) = query
+                        .get(range.clone())
+                        .and_then(|term| term.split_once(':'))
+                {
+                    let read = read_requirement(&state, name, Vec::new(), out.stage_range, false);
+                    if read.is_direct_deployment_input() && !read.uncertain_source {
+                        out.colons.push(ColonRead {
+                            range: range.clone(),
+                            read,
+                            message: note.message.clone(),
+                        });
+                    }
+                }
+            }
         }
         out.lookup_input = None;
         if let Step::Assign { field, value } = step
@@ -4717,7 +4796,11 @@ fn ground(
         .collect();
     let mut query_observed = false;
     let own_query = (!takes_parameters(query)).then(|| crate::sha256_hex(query.as_bytes()));
-    let (reads, comparisons) = {
+    let GroundingReads {
+        reads,
+        comparisons,
+        colons,
+    } = {
         let kind_decoded: Vec<&DecodedPack<'_>> =
             kind_indices.iter().map(|&idx| &decoded[idx]).collect();
         requirements(
@@ -4740,8 +4823,8 @@ fn ground(
     } else {
         Vec::new()
     };
-    if !reads.is_empty() || !bare_comparisons.is_empty() {
-        let filter = FieldFilter::new(&reads, &bare_comparisons, lenient);
+    if !reads.is_empty() || !bare_comparisons.is_empty() || !colons.is_empty() {
+        let filter = FieldFilter::new(&reads, &bare_comparisons, &colons, lenient);
         for d in &mut decoded {
             d.decode_needed_fields(&filter);
         }
@@ -4907,6 +4990,27 @@ fn ground(
             .map(|(_, b)| language::validate::field_compare_literal(query, &b))
             .collect()
     };
+    let mapped_colons = colons.into_iter().filter_map(|colon| {
+        let r = &colon.read;
+        if r.target.is_some() && r.target != primary_target {
+            return None;
+        }
+        select(r)?
+            .iter()
+            .any(|source| {
+                source_matches_requirement(source, r, true)
+                    && records.get(source.id.as_str()).is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .any(|(path, field)| *path == r.field && listed(field))
+                    })
+            })
+            .then(|| {
+                let mut diagnostic = Diagnostic::warning("CQL_OPERATOR_TEXT", colon.message);
+                diagnostic.span = Some(Box::new(span(query, colon.range.start, colon.range.end)));
+                diagnostic
+            })
+    });
     let bound_inventory = pack.and_then(|p| {
         evidence.and_then(|e| e.inventory).filter(|inv| {
             inv.active_pack
@@ -6362,6 +6466,7 @@ fn ground(
     }));
     warnings.extend(unmapped);
     warnings.extend(literal);
+    warnings.extend(mapped_colons);
     warnings.extend(case_mismatches.into_iter().map(|field| {
         Diagnostic::warning(
             "CQL_VALUE_CASE",
@@ -8523,6 +8628,7 @@ impl<'a> FieldFilter<'a> {
     fn new(
         reads: &'a [Requirement],
         bare_comparisons: &[(&Filter, language::parser::BareComparison)],
+        colons: &'a [ColonRead],
         lenient: bool,
     ) -> Self {
         let mut exact_trimmed = HashSet::with_capacity(reads.len());
@@ -8530,6 +8636,8 @@ impl<'a> FieldFilter<'a> {
         let mut needed_map_paths = HashSet::new();
         let mut array_map_set = HashSet::new();
         let mut doc_parent_prefixes = HashSet::new();
+
+        exact_trimmed.extend(colons.iter().map(|colon| colon.read.field.as_str()));
 
         for r in reads {
             let trimmed = r.field.trim_start_matches('#');
