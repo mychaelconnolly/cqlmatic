@@ -1,0 +1,1 @@
+- The query guide and the agent skill now list common mistakes in first drafts, such as SQL or SPL forms that CQL refuses or reads differently, each with the form to write instead. The shared agent instructions link to that table.

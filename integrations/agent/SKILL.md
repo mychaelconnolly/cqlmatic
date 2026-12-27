@@ -65,6 +65,41 @@ A Falcon MCP user sign-in is tied to one CID and lasts about 12 hours. On reauth
 
 Review [setup effects](../../docs/SETUP.md#actions-and-resumable-state), [manual refresh/Settings](../../docs/INVENTORY.md#continuing-inventory-and-settings) and [capture/guard installation](../../docs/SETUP.md#check-each-search-before-it-runs) before those actions. Setup can change host configuration/open sign-in; refresh can spend searches. Hook installation changes client settings: Codex/Claude default to capture plus a guard that can block `needs-fix` searches; `--hooks capture` installs capture alone. Trust/reload may be needed. Follow saved recovery actions; never replace another environment's state or infer authorization from status.
 
+## Common mistakes in first drafts
+
+CQL is not SQL or SPL: write the form in the middle column, not the one on the left.
+
+| Does not work, or answers something else | Write | Why |
+| --- | --- | --- |
+| `a=1 OR cidr(ip, subnet="10.0.0.0/8")` | `case { a=1; cidr(ip, subnet="10.0.0.0/8") }` | `AND`, `OR` and parentheses join filters, never functions. A function is a step of its own between pipes. |
+| `#type=a x=1 or #type=b y=2` | `(#type=a x=1) or (#type=b y=2)` | `or` binds tighter than a space. Without parentheses this reads `#type=a (x=1 or #type=b) y=2`. |
+| `sent > received`, `test(a > 1 and b > 2)` | `test(sent > received)`, `test(a > 1) \| test(b > 2)` | A filter compares a field with a constant. `test()` takes one comparison. |
+| `if(code=200, then="ok", else="bad")` | `if(code == 200, then="ok", else="bad")` | `=` belongs in filters, `==` in expressions. |
+| `round(a/b)`, `math:abs(b-a)` | `r := a/b \| r := round(r)`, `d := b-a \| d := math:abs(d)` | A function takes the name of a field. Assign a calculation first. |
+| `parseTimestamp("yyyy-MM-dd", field="2026-01-31")` | `t := "2026-01-31" \| parseTimestamp("yyyy-MM-dd", field=t, timezone="UTC", as=edge)` | `field=` names a field, not a value. |
+| `formatTime("yyyy-MM-dd", field=@timestamp)` | `formatTime("%Y-%m-%d", field=@timestamp, as=day)` | `formatTime()` takes `%` codes, `parseTimestamp()` takes letters. |
+| `count(code=500, as=errors)` | `groupBy(host, function=[count(as=all), {code=500 \| count(as=errors)}])` | An aggregate takes no condition. A small pipeline in braces does. |
+| `groupBy(k, function=[sort(@timestamp), neighbor(x, prefix=p)])`, `partition(by=k, ...)` | `groupBy(k, function={sort(@timestamp, order=asc, limit=max) \| neighbor(x, prefix=p)})` | Functions in a list run side by side. A pipeline in braces runs in order, for each key. |
+| `sort(n) \| head(10)`, `top(k) \| head(3)`, `sort(n) \| table([k, n])` | `sort(n, order=desc, limit=10)`, `top(k, limit=3)`, `table([k, n], sortby=n, order=desc, limit=10)` | `head()`, `tail()` and `table()` go by time, not by the order of `sort()`. |
+| `sort(n)`, `table([a, b])`, or a search that ends in `select([a, b])`, to get every row | `sort(n, limit=max)`, `table([a, b], limit=max)` | All three show 200 rows unless told otherwise. `groupBy()` keeps 20,000 groups. |
+| `groupBy([], function=[sum(n), count()])` | `stats([sum(n), count()])` | Without a key `groupBy()` returns nothing. |
+| `floor(x)`, `sqrt(x)`, `abs(x)`, `md5(x)`, `trim(x)`, `hour(t)` | `math:floor(x)`, `math:sqrt(x)`, `math:abs(x)`, `crypto:md5([x])`, `text:trim(x)`, `time:hour(t)` | Many functions have a prefix. |
+| `values(x)`, `dc(x)`, `median(x)`, `variance(x)`, `bin(1h)` | `collect(x)`, `count(x, distinct=true)`, `percentile(x, percentiles=[50])`, `stdDev(x, as=s) \| v := s * s`, `bucket(span=1h, function=count())` | Names from other languages. |
+| `indexOf(s, "x")`, `levenshtein(a, "x")`, `entropy(x)`, `array:join("l[]", ",")` | `text:positionOf(s, character="x", as=at)`, `text:editDistance(target=a, reference="x", maxDistance=3, as=d)`, `shannonEntropy(x, as=e)`, `concatArray("l", separator=",", as=joined)` | Names from other languages. |
+| `eventstats sum(n)`, share of a total | `top(k, percent=true)` | It adds the column `percent`. |
+| `concat([user, "@", host])`, `user + "@" + host` | `format("%s@%s", field=[user, host])` | Quoted items in a list are field names, `+` adds numbers, `concat()` has no separator. |
+| `"failed password"/i`, `name =~ "adm.*"` | `/failed password/i`, `name=/adm.*/i` | A regular expression stands between slashes. |
+| `"failed password"`, `user=admin`, for any letter case | `/failed password/i`, `user=/^admin$/i` | Text and values are compared with their letter case. |
+| `event.module=zeek`, `groupBy(event.module)` | `#event.module=zeek`, `groupBy(#event.module)` | A tag keeps its `#` everywhere. |
+| `path="C:\temp\new.exe"`, `/C:\temp/` | `path="C:\\temp\\new.exe"`, `/C:\\temp/` | `\t` is a tab and `\n` a line break. Write a backslash twice. |
+| `correlate(a: {...}, b: {...}, field=ip)`, `b: {... \| ip <=> a.ip \| t := @timestamp}` | `correlate(a: {...}, b: {... \| t := @timestamp \| ip <=> a.ip}, within=5m)` | Links between the parts use `<=>` and stand last in their part. `globalConstraints=[ip]` links all parts by one field. |
+| `neighbor(field=x, as=prev, direction=previous)` | `sort(@timestamp, order=asc, limit=max) \| neighbor(x, prefix=prev)`, then read `prev.x` | It needs an order first and names results by a prefix. |
+| `bucket(span=10m, function=count(), limit=1000)`, to get every time step | `bucket(span=10m, function=count())` | `limit` counts the series of `field=`, 1 to 500. Every time step is there without it. |
+| `array:length(parts)` | `array:length("parts[]")` | Array functions take the quoted name with `[]`. |
+| `x=1 split(y)`, `x=1 \| reverseDns(ip)` | `x=1 \| split(y)`, `x=1 \| groupBy(ip) \| reverseDns(ip)` | One pipe between a filter and a function. `reverseDns()` needs an aggregate before it. |
+
+`match()` and `join()` drop events without a partner (`strict=false`, `mode=left` keep them) and take one partner per key by default. Name results with `as=`; without it they are called `_count`, `_sum` and so on. In `test()` and `if()` every comparison with a missing field is false, but the filter `a!="x"` keeps events without `a`.
+
 ## Write a query
 
 Establish the user's intended result, source, fields, missing-value policy and exactness.
