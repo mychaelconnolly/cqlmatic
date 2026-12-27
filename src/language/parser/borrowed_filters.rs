@@ -411,6 +411,10 @@ impl Parser<'_> {
         let text = format!("{before} {MARKER}=* {after}");
         let mut reader = Parser::new(&text, 0, false);
         let filter = reader.and().ok()?;
+        // Trimming a line break can extend a comment across a proposed pipe.
+        if !reader.line_comments.is_empty() {
+            return None;
+        }
         let after = text
             .get(before.len() + MARKER.len() + 3..reader.pos)?
             .trim();
