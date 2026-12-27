@@ -2,3 +2,5 @@
 - The guard surfaces newer-version requirements as warnings. An out-of-range `top(error=...)` warns about enforcement from 1.269. Routine version notes through 1.236 are omitted.
 - Check enforces limits of 24,576 for `top` and 20,000 for `reverseDns`.
 - Status shows the bundled reference version and date and counts captured searches that returned rows despite a checker refusal.
+- `correlate()` accepts iteration limits through 20 and checks the first sequencing field when jitter tolerance is set. `series()` identifies fields it cannot collect.
+- Version warnings name the `include` form when either persisted aggregation function uses it.

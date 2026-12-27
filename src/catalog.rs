@@ -14,6 +14,7 @@ const REFERENCE_GAP: &str = "is not in this release's reference";
 
 pub(crate) enum VersionChange {
     Introduced,
+    ArgumentIntroduced(&'static str),
     EnforcedRange { argument: &'static str },
 }
 
@@ -26,6 +27,16 @@ pub(crate) const VERSIONED_FORMS: &[(&str, &str, VersionChange)] = &[
         "persistedAggregationTable",
         "1.270",
         VersionChange::Introduced,
+    ),
+    (
+        "persistedAggregationTable",
+        "1.271",
+        VersionChange::ArgumentIntroduced("include"),
+    ),
+    (
+        "readPersistedAggregation",
+        "1.271",
+        VersionChange::ArgumentIntroduced("include"),
     ),
     (
         "top",

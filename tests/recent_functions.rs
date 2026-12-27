@@ -558,7 +558,9 @@ fn persisted_aggregation_include_requires_the_version_that_added_it() {
             .collect();
         assert_eq!(versions.len(), 1, "{query}: {versions:?}");
         assert!(
-            versions[0].message.contains("needs version 1.271 or newer"),
+            versions[0]
+                .message
+                .contains("(include=...) needs version 1.271 or newer"),
             "{versions:?}"
         );
     }

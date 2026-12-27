@@ -333,11 +333,20 @@ fn target_requirements(
                         },
                     )
                     .flat_map(|form| form["conditions"].as_array().into_iter().flatten());
-                let mut highest_version =
-                    VERSIONED_FORMS.iter().find_map(|(name, version, change)| {
-                        (*name == spec.name && matches!(change, VersionChange::Introduced))
-                            .then_some(*version)
-                    });
+                let versioned_form = VERSIONED_FORMS
+                    .iter()
+                    .filter(|(name, _, _)| *name == spec.name)
+                    .filter_map(|(_, version, change)| match change {
+                        VersionChange::Introduced => Some((*version, None)),
+                        VersionChange::ArgumentIntroduced(argument)
+                            if resolved.arguments.contains_key(*argument) =>
+                        {
+                            Some((*version, Some(*argument)))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|(version, _)| version_key(version));
+                let mut highest_version = versioned_form.map(|(version, _)| version);
                 for condition in entry["conditions"]
                     .as_array()
                     .into_iter()
@@ -402,11 +411,17 @@ fn target_requirements(
                         }
                     } else {
                         let diagnostic = if version_key(value) > OLDEST_RECENT_VERSION {
+                            let form = versioned_form
+                                .filter(|(version, _)| version_key(version) == version_key(value))
+                                .and_then(|(_, argument)| argument)
+                                .map_or_else(
+                                    || spec.name.to_owned(),
+                                    |argument| format!("{}({argument}=...)", spec.name),
+                                );
                             Diagnostic::warning(
                                 "CQL_TARGET_REQUIREMENT",
                                 format!(
-                                    "{} needs version {} or newer. Check the version of your search platform.",
-                                    spec.name,
+                                    "{form} needs version {} or newer. Check the version of your search platform.",
                                     value
                                         .strip_suffix(".0")
                                         .filter(|v| v.contains('.'))

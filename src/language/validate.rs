@@ -5318,6 +5318,22 @@ impl Checker<'_> {
         if !message.is_empty() {
             self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
         }
+        if function == "series"
+            && let Some(field) = args
+                .get("collect")
+                .into_iter()
+                .flat_map(|value| value.items())
+                .filter(|value| !has_parameter(value))
+                .filter_map(Value::text)
+                .find(|field| matches!(*field, "@timestamp" | "@id" | "_duration"))
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                format!("series cannot collect '{field}'. Leave it out of the collection fields or use collect()."),
+                Some(call),
+                false,
+            );
+        }
         let bounds = match function {
             "geohash" | "worldMap" => Some(("precision", 1, 12)),
             "regex" => Some(("limit", 0, 500)),
@@ -5480,6 +5496,21 @@ impl Checker<'_> {
                     false,
                 );
             }
+            if let Some(order) = args.get("sequenceBy")
+                && let Some(first) = order
+                    .items()
+                    .first()
+                    .filter(|value| !has_parameter(value))
+                    .and_then(Value::text)
+                && !matches!(first, "@timestamp" | "@ingesttimestamp")
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "When using jitterTolerance, start sequenceBy with @timestamp or @ingesttimestamp, or omit sequenceBy.",
+                    Some(call),
+                    false,
+                );
+            }
         }
         if let Some(root) = args
             .get("root")
@@ -5498,11 +5529,11 @@ impl Checker<'_> {
             .get("iterationLimit")
             .filter(|value| !has_parameter(value))
             .and_then(|v| v.unsigned_integer())
-            .is_some_and(|n| n == 0 || n > 10)
+            .is_some_and(|n| n == 0 || n > 20)
         {
             self.emit(
                 "CQL_ARGUMENT_RANGE",
-                "iterationLimit must be in 1..=10.",
+                "iterationLimit must be in 1..=20.",
                 Some(call),
                 false,
             );
