@@ -140,8 +140,6 @@ fn correlation_contexts_and_temporal_references_are_checked() {
         "correlate(A:{true},root=Z)",
         "correlate(A:{true},sequenceBy=user)",
         "correlate(A:{true},sequence=true,jitterTolerance=2m,within=1m)",
-        "correlate(A:{true},iterationLimit=21)",
-        "correlate(A:{true},iterationLimit=0)",
         "correlate(A:{true},aggregation=[N:{count()} after:\"Z\"])",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1m\"],within=1m)",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1s\" before:\"A -1s\"])",
@@ -168,12 +166,34 @@ fn correlation_contexts_and_temporal_references_are_checked() {
 #[test]
 fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
     for limit in [1, 10, 11, 15, 20] {
-        let query = format!("correlate(Sample:{{true}}, iterationLimit={limit})");
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, iterationLimit={limit})"
+        );
         let result = check(&query, false);
         assert_eq!(
             result.outcome,
             Outcome::Ready,
             "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for limit in [0, 21] {
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{label <=> Start.label}}, iterationLimit={limit})"
+        );
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_RANGE"),
+            "{:?}",
             result.diagnostics
         );
     }
