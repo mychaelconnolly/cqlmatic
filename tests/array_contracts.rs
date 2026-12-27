@@ -81,6 +81,63 @@ fn array_call(function: &str, argument: &str, value: Expression) -> Stage {
 }
 
 #[test]
+fn typed_array_calls_render_backticks_around_special_members() {
+    let generated = generate(vec![call(
+        "array:sort",
+        vec![
+            named(
+                "array",
+                Expression::Field {
+                    name: "outer.custom-tags[0][]".into(),
+                },
+            ),
+            named("asArray", text("sorting:tags[]")),
+        ],
+    )]);
+    assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
+    assert_eq!(
+        generated.query.as_deref(),
+        Some(r#"array:sort(array="outer.`custom-tags`[0][]", asArray="`sorting:tags`[]")"#)
+    );
+}
+
+#[test]
+fn array_paths_quote_special_members_and_keep_plain_nested_members() {
+    for (bare, corrected) in [
+        ("log:code[]", "`log:code`[]"),
+        ("item tags[]", "`item tags`[]"),
+        ("a.1b[]", "a.`1b`[]"),
+        ("é[]", "`é`[]"),
+    ] {
+        let result = check(&format!(r#"array:contains("{bare}", value=blue)"#));
+        assert_eq!(result.outcome, Outcome::Invalid, "{bare}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(corrected))
+        );
+        let result = check(&format!(r#"array:contains("{corrected}", value=blue)"#));
+        assert_eq!(result.outcome, Outcome::Ready, "{corrected}: {result:?}");
+    }
+    for path in [
+        "a.b[]",
+        "a[0].b[]",
+        "@source[]",
+        "#source[]",
+        "a.@source[]",
+        "a.#source[]",
+    ] {
+        let result = check(&format!(r#"array:contains("{path}", value=blue)"#));
+        assert_eq!(result.outcome, Outcome::Ready, "{path}: {result:?}");
+    }
+    assert_ne!(
+        check(r#"array:contains("a[].b", value=blue)"#).outcome,
+        Outcome::Ready
+    );
+}
+
+#[test]
 fn checked_string_arrays_accept_literal_elements_and_singletons() {
     for (function, prefix) in [
         ("createEvents", ""),

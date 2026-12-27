@@ -317,6 +317,7 @@ fn comparison_nodes<'a>(pipeline: &'a Pipeline, nodes: &mut Vec<&'a Filter>) {
             Value::Unary { value: v, .. } => value(v, nodes),
             Value::Word(_)
             | Value::String(_)
+            | Value::ArrayPath { .. }
             | Value::Number(_)
             | Value::Bool(_)
             | Value::Parameter(_) => {}
@@ -535,11 +536,11 @@ enum PipelineKind {
     Arm,
 }
 
-fn empty_stage_advice(pipe: usize) -> Advisory {
+fn empty_stage_advice(pipe: usize, message: &str, informational: bool) -> Advisory {
     Advisory {
         code: "CQL_EMPTY_STAGE",
-        message: "Remove this extra pipe. The empty stage has no effect.".into(),
-        informational: false,
+        message: message.into(),
+        informational,
         range: Some(pipe..pipe + 1),
     }
 }
@@ -1002,9 +1003,16 @@ impl Parser<'_> {
                     p.rewind(pipe);
                     return p.fail("Remove the leading pipe from this branch.", false);
                 }
-                advisories.push((0, empty_stage_advice(pipe)));
                 if p.ending() {
                     if kind == PipelineKind::TopLevel && p.rest().is_empty() {
+                        advisories.push((
+                            0,
+                            empty_stage_advice(
+                                pipe,
+                                "This pipe has no stage. Write a query or use * to match all events.",
+                                false,
+                            ),
+                        ));
                         steps.push(Step::Filter(Filter::Text(Pattern::Any)));
                         return Ok(Pipeline {
                             steps,
@@ -1015,6 +1023,10 @@ impl Parser<'_> {
                     p.rewind(pipe);
                     return p.fail("Expected a stage after the leading pipe.", false);
                 }
+                advisories.push((
+                    0,
+                    empty_stage_advice(pipe, "The leading pipe has no effect.", true),
+                ));
             }
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
@@ -1079,7 +1091,14 @@ impl Parser<'_> {
                         p.rewind(pipe);
                         return p.fail("Remove the trailing pipe from this pipeline.", false);
                     }
-                    advisories.push((steps.len() - 1, empty_stage_advice(pipe)));
+                    advisories.push((
+                        steps.len() - 1,
+                        empty_stage_advice(
+                            pipe,
+                            "The trailing pipe has no effect. Add a stage if the query is unfinished.",
+                            true,
+                        ),
+                    ));
                     break;
                 }
             }
@@ -1144,6 +1163,21 @@ impl Parser<'_> {
                 self.check_field_name(start, &name)?;
                 let negated = self.eat("!");
                 self.space();
+                let word_not = !negated
+                    && self.rest().split_at_checked(3).is_some_and(|(word, tail)| {
+                        matches!(word, "not" | "NOT")
+                            && (tail.starts_with(query_space)
+                                || tail.starts_with("//")
+                                || tail.starts_with("/*"))
+                    });
+                if word_not {
+                    self.pos += 3;
+                    self.space();
+                }
+                let negated = word_not || negated;
+                if self.rest().starts_with('/') {
+                    return self.refuse_negated_regex(&name, self.pos);
+                }
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
@@ -2299,6 +2333,19 @@ impl Parser<'_> {
                     } else {
                         p.expression_in_context(0, context)?
                     };
+                    if matches!(spec.map(|spec| spec.name), Some("defineTable" | "remoteTable"))
+                        && parameter == Some("include")
+                        && matches!(&value, Value::Array(items) if matches!(items.as_slice(), [item] if crate::catalog::all_columns(item)))
+                    {
+                        value = Value::String("*".into());
+                    }
+                    if spec.zip(parameter).is_some_and(|(spec, name)| spec.array_path_argument(name))
+                        && let Value::String(spelling) = &value
+                        && spelling.contains('`')
+                        && let Some(name) = decoded_array_path(spelling)
+                    {
+                        value = Value::ArrayPath { name, spelling: spelling.clone() };
+                    }
                     if name.eq_ignore_ascii_case("sample")
                         && matches!(argname.as_deref(), None | Some("percentage"))
                     {
@@ -2720,7 +2767,8 @@ impl Parser<'_> {
                 let value = p.expression_in_context(9, inner_context)?;
                 if separated
                     && (matches!(value, Value::Number(_))
-                        || value.text().is_some_and(super::plan::duration))
+                        || value.text().is_some_and(|text| super::plan::duration(text)
+                            || super::validate::anchored_time_point(text)))
                 {
                     p.pos = start + 1;
                     return p.fail(
@@ -2839,7 +2887,14 @@ impl Parser<'_> {
             } else {
                 p.space();
                 let before = p.pos;
-                let word = p.unquoted_identifier()?;
+                let word = match p.unquoted_identifier() {
+                    Err(_) if matches!(context, ExpressionContext::Text | ExpressionContext::Compared)
+                        && p.rest().starts_with(|c: char| !c.is_ascii() && !"‘’“”".contains(c))
+                    => {
+                        return p.fail("Put the argument value in double quotes.", true);
+                    }
+                    result => result?,
+                };
                 let adjacent_call = p.rest().starts_with('(');
                 if matches!(
                     context,

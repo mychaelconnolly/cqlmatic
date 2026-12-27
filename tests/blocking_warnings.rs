@@ -589,7 +589,7 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | limit 20",
         "kind=a | head(20)",
     ),
-    ("CQL_EMPTY_STAGE", "| x=1 |", "x=1"),
+    ("CQL_EMPTY_STAGE", "|", "*"),
     (
         "CQL_UNMAPPED_FIELD",
         "#type=synthetic | made_up=*",

@@ -195,8 +195,9 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
             if resolved.function.resolved_effect(&resolved.arguments)
                 != crate::catalog::Effect::Filter
                 && !(*negate
-                    && resolved.function.effect == crate::catalog::Effect::Transform
-                    && !matches!(resolved.function.name, "eval" | "ioc:lookup"))
+                    && (resolved.function.name == "join"
+                        || resolved.function.effect == crate::catalog::Effect::Transform
+                            && !matches!(resolved.function.name, "eval" | "ioc:lookup")))
             {
                 if resolved.function.effect == crate::catalog::Effect::Filter
                     || resolved.function.name == "matchAsArray"
@@ -461,7 +462,7 @@ fn expression(e: &Expression, depth: usize) -> Result<Value> {
                         ));
                     }
                     let value = if let Some(offset) = &anchor.offset {
-                        if signed_duration(offset).is_none() {
+                        if correlation_offset(offset).is_none() {
                             return Err(Diagnostic::unsupported(
                                 "CQL_UNSUPPORTED_TIME_OFFSET",
                                 "Use an explicit signed fixed duration such as +5m or -10s.",
@@ -494,12 +495,35 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
             crate::catalog::unknown_function(name, "", !super::advice::is_foreign_function(name)),
         ));
     };
+    let mut positional = 0;
     let mut args: Vec<Arg> = args
         .iter()
         .map(|a| {
+            let argument = a.name.as_deref().or_else(|| {
+                let argument = f.positional.get(positional).copied();
+                positional += 1;
+                argument
+            });
+            let array_path =
+                f.name != "concatArray" && argument.is_some_and(|name| f.array_path_argument(name));
+            let mut value = if array_path
+                && let Expression::Field { name } = &a.value
+                && !ast::bare_field(name)
+            {
+                checked_field(name)?;
+                text(name)
+            } else {
+                expression(&a.value, depth + 1)?
+            };
+            if array_path
+                && let Value::String(name) | Value::Word(name) = &value
+                && let Some(spelling) = ast::quote_array_members(name)
+            {
+                value = Value::String(spelling);
+            }
             Ok(Arg {
                 name: a.name.clone(),
-                value: expression(&a.value, depth + 1)?,
+                value,
             })
         })
         .collect::<Result<_>>()?;
@@ -534,6 +558,7 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
     }
     Ok(Call::new(f.name, args))
 }
+
 fn count(field: &Option<String>, distinct: bool, alias: &str) -> Call {
     let mut args = vec![named("as", text(alias))];
     if let Some(f) = field {
@@ -1038,19 +1063,26 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
     Ok(q)
 }
 
+pub(super) fn duration_multiplier(unit: &str) -> Option<u64> {
+    let day = 86_400_000;
+    Some(match unit {
+        "ms" | "millis" | "millisecond" | "milliseconds" => 1,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
+        "m" | "min" | "minute" | "minutes" => 60_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+        "d" | "day" | "days" => day,
+        "w" | "week" | "weeks" => 7 * day,
+        "mon" | "month" | "months" => 30 * day,
+        "q" | "qtr" | "qtrs" | "quarter" | "quarters" => 90 * day,
+        "y" | "yr" | "yrs" | "year" | "years" => 365 * day,
+        _ => return None,
+    })
+}
+
 pub fn duration_millis(s: &str) -> Option<u64> {
     let n = s.find(|c: char| !c.is_ascii_digit())?;
     let number = s[..n].parse::<u64>().ok()?;
-    let multiplier = match s[n..].trim() {
-        "ms" | "millisecond" | "milliseconds" => 1,
-        "s" | "sec" | "second" | "seconds" => 1000,
-        "m" | "min" | "minute" | "minutes" => 60000,
-        "h" | "hour" | "hours" => 3600000,
-        "d" | "day" | "days" => 86400000,
-        "w" | "week" | "weeks" => 604800000,
-        _ => return None,
-    };
-    number.checked_mul(multiplier)
+    number.checked_mul(duration_multiplier(s[n..].trim_start())?)
 }
 pub fn duration(s: &str) -> bool {
     duration_millis(s).is_some_and(|n| n > 0)
@@ -1061,7 +1093,18 @@ pub fn signed_duration(s: &str) -> Option<i128> {
     } else {
         (-1, s.strip_prefix('-')?)
     };
-    Some(sign * i128::from(duration_millis(value.trim())?))
+    Some(sign * i128::from(duration_millis(value.trim_start())?))
+}
+pub(super) fn correlation_offset(s: &str) -> Option<i128> {
+    let unit = s
+        .strip_prefix(['+', '-'])?
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start();
+    if duration_multiplier(unit)? > duration_multiplier("w")? {
+        return None;
+    }
+    signed_duration(s)
 }
 pub fn query_label(s: &str) -> bool {
     label(s)

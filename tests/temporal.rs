@@ -483,7 +483,7 @@ fn correlation_collection_requires_a_single_row_bound() {
 #[test]
 fn ambiguous_time_contracts_retain_coverage_and_runtime_uncertainty() {
     for q in [
-        "series(user,maxpause=1month)",
+        "series(user,maxpause=\"calendar: 1month\")",
         "correlate(A:{true},B:{@timestamp <=> A.@timestamp},sequence=true,jitterTolerance=0s)",
     ] {
         let r = check(q, false);

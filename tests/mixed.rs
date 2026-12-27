@@ -18,6 +18,65 @@ fn check(query: &str, strict: bool) -> Analysis {
     )
 }
 #[test]
+fn negated_join_accepts_include_without_creating_columns() {
+    let negated = "select(user) | !join({user=* | shade:=1}, field=user, include=[shade])";
+    let result = check(negated, false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+
+    let filtered = check(&format!("{negated} | shade=1"), false);
+    assert_eq!(filtered.outcome, Outcome::NeedsFix, "{filtered:?}");
+    assert!(
+        filtered
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "CQL_DROPPED_FIELD" && d.message.contains("shade") })
+    );
+
+    let available = check(
+        "shade:=1 | select([user, shade]) | !join({user=*}, field=user, include=[shade]) | shade=1",
+        false,
+    );
+    assert_eq!(available.outcome, Outcome::Ready, "{available:?}");
+}
+
+#[test]
+fn single_wildcard_table_includes_export_all_columns() {
+    for declaration in [
+        "defineTable(name=colors, query={select(user)}, include=INCLUDE)",
+        "remoteTable(name=colors, connection=example, query={select(user)}, include=INCLUDE)",
+    ] {
+        let query = format!("{declaration} | match(table=colors, field=user, strict=false)");
+        let scalar = check(&query.replace("INCLUDE", "*"), false);
+        assert_eq!(scalar.outcome, Outcome::Ready, "{scalar:?}");
+        for include in ["[*]", r#"["*"]"#] {
+            let result = check(&query.replace("INCLUDE", include), false);
+            assert_eq!(result.outcome, scalar.outcome, "{include}: {result:?}");
+            assert_eq!(result.grounding.basis, scalar.grounding.basis, "{include}");
+            assert!(
+                !result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_UNEXPORTED_FIELD")
+            );
+        }
+        for include in ["[*, user]", r#"["*", user]"#] {
+            let result = check(&query.replace("INCLUDE", include), false);
+            assert_eq!(
+                result.outcome,
+                Outcome::Unsupported,
+                "{include}: {result:?}"
+            );
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_UNSUPPORTED_ALL_COLUMNS")
+            );
+        }
+    }
+}
+
+#[test]
 fn native_join_table_file_and_enrichment_contracts_are_public() {
     for q in [
         r#"join({user=*},field=[user,host],key=[name,machine],include=[role],limit=200000,max=2,view="other",live=false)"#,
