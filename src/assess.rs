@@ -3395,7 +3395,9 @@ fn source_selector(
     uncertain: &mut bool,
 ) {
     match filter {
-        Filter::Compare { field, op, value } if matches!(field.as_str(), "#repo" | "#type") => {
+        Filter::Compare {
+            field, op, value, ..
+        } if matches!(field.as_str(), "#repo" | "#type") => {
             let slot = if field == "#repo" { repo } else { type_ };
             if let Pattern::Text(value) = value
                 && op == "="

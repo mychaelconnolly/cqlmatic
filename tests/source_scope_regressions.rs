@@ -1914,11 +1914,11 @@ fn strict_checks_admit_only_saved_rows_that_could_pass_the_event_filter() {
             [false, true, true],
         ),
         (
-            "((#event_simpleName=EventA #event_simpleName=EventB) OR #event_simpleName=EventB)",
+            "((#event_simpleName=EventA #event_simpleName=EventB) OR #event_simpleName=EventB) // cqlmatic accept CQL_FILTER_CONTRADICTION: the impossible alternative exercises event grounding\n",
             [false, false, true],
         ),
         (
-            "(#event_simpleName=EventA OR #event_simpleName=EventB) #event_simpleName=EventB",
+            "(#event_simpleName=EventA OR #event_simpleName=EventB) #event_simpleName=EventB // cqlmatic accept CQL_OR_NO_EFFECT: only the last filter matters here\n",
             [false, false, true],
         ),
         (

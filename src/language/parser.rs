@@ -5,6 +5,7 @@ use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
 use std::ops::Range;
 
 mod borrowed_filters;
+mod precedence;
 
 #[derive(Debug)]
 pub struct Failure {
@@ -210,6 +211,11 @@ pub(super) fn text_at(op: &str, text: &str, literal: bool) -> Option<String> {
         _ => return None,
     };
     Some(quote(&glob))
+}
+
+fn has_position(positions: &[usize], range: &Range<usize>) -> bool {
+    let point = positions.partition_point(|at| *at < range.start);
+    positions.get(point).is_some_and(|at| *at < range.end)
 }
 
 fn bare_pattern_delimiter(c: char) -> bool {
@@ -476,7 +482,7 @@ fn parse_pipeline(
         result,
         p.line_comments,
         p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
-        p.first_parameter.is_some(),
+        !p.parameters.is_empty(),
     ))
 }
 
@@ -492,12 +498,13 @@ struct Parser<'a> {
     bare_text_terms: Vec<Range<usize>>,
     /// Where the alternatives after the first start in the last `or`; empty when it had one term.
     or_starts: Vec<usize>,
+    mixed_groups: precedence::MixedGroups,
     /// Byte ranges of skipped `//` comments along the committed parse.
     line_comments: Vec<std::ops::Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
-    first_parameter: Option<usize>,
+    parameters: Vec<usize>,
     /// Where the innermost unfinished stage and its filter terms start, and the last complete call.
     stage: usize,
     terms: Vec<usize>,
@@ -578,10 +585,11 @@ impl<'a> Parser<'a> {
             advisories: vec![],
             bare_text_terms: vec![],
             or_starts: vec![],
+            mixed_groups: precedence::MixedGroups::new(),
             line_comments: Vec::new(),
             comparisons: Vec::new(),
             strings: Vec::new(),
-            first_parameter: None,
+            parameters: Vec::new(),
             stage: pos,
             terms: Vec::new(),
             last_call: pos..pos,
@@ -661,21 +669,21 @@ impl Parser<'_> {
         self.line_comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
-        self.first_parameter = self.first_parameter.filter(|start| *start < pos);
+        self.parameters.retain(|start| *start < pos);
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.line_comments.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
-        let saved_parameter = self.first_parameter;
+        let saved_parameters = self.parameters.len();
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.line_comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
-        self.first_parameter = saved_parameter;
+        self.parameters.truncate(saved_parameters);
         out
     }
     fn space(&mut self) {
@@ -1051,6 +1059,7 @@ impl Parser<'_> {
                     empty_stage_advice(pipe, "The leading pipe has no effect.", true),
                 ));
             }
+            let enclosing_groups = std::mem::take(&mut p.mixed_groups);
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
@@ -1142,6 +1151,13 @@ impl Parser<'_> {
                     break;
                 }
             }
+            precedence::advise(
+                &steps,
+                &step_ranges,
+                &p.parameters,
+                std::mem::replace(&mut p.mixed_groups, enclosing_groups),
+                &mut advisories,
+            );
             borrowed_filters::suppress_time_filters(
                 &p.input[pipeline_start..p.pos],
                 &mut steps,
@@ -1663,15 +1679,29 @@ impl Parser<'_> {
             self.advise_borrowed_terms(&words, &word_starts);
             self.advise_single_ampersand(&words, &word_starts);
         }
-        let filter = if xs.len() == 1 {
-            xs.remove(0)
-        } else {
-            Filter::And(xs)
-        };
-        if direct_or && matches!(filter, Filter::And(_)) {
-            self.advise("CQL_OR_PRECEDENCE", format!("or binds tighter than and: this is read as {}. Add parentheses to make the intent explicit.", filter.render()), true, None);
+        if xs.len() == 1 {
+            return Ok(Some(xs.remove(0)));
         }
-        Ok(Some(filter))
+        if direct_or {
+            let direct = starts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, others))| (!others.is_empty()).then_some(i))
+                .collect();
+            let filter_end = suffix.filter_end.unwrap_or(self.pos);
+            let end = start + self.input[start..filter_end].trim_end().len();
+            let range = start..end;
+            let can_rewrite = !has_position(&self.parameters, &range);
+            self.mixed_groups.insert(
+                xs.as_ptr(),
+                precedence::MixedGroup {
+                    direct,
+                    range,
+                    can_rewrite,
+                },
+            );
+        }
+        Ok(Some(Filter::And(xs)))
     }
     fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
         for (index, pair) in terms.windows(2).enumerate() {
@@ -1781,6 +1811,7 @@ impl Parser<'_> {
                 field: option,
                 op,
                 value: Pattern::Text(value),
+                ..
             },
             Filter::Text(Pattern::Text(target)),
         ] = terms
@@ -1988,6 +2019,7 @@ impl Parser<'_> {
                         };
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name, op)?;
+                        let parameterized = has_position(&p.parameters, &(value_start..p.pos));
                         let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
                             p.advise_split_comparison(&name, &value, value_start);
@@ -2016,6 +2048,7 @@ impl Parser<'_> {
                             field: name.clone(),
                             op: op.into(),
                             value,
+                            parameterized,
                         }));
                     }
                 }
@@ -2049,6 +2082,7 @@ impl Parser<'_> {
                         field: name.clone(),
                         op: "like".into(),
                         value,
+                        parameterized: has_position(&p.parameters, &(value_start..p.pos)),
                     }));
                 }
             }
@@ -2305,7 +2339,7 @@ impl Parser<'_> {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
             if c == '?' {
-                self.first_parameter.get_or_insert(self.pos);
+                self.parameters.push(self.pos);
                 self.pos += 1;
                 if self.rest().starts_with('{') {
                     self.pos += 1;
@@ -3038,7 +3072,7 @@ impl Parser<'_> {
                 p.pos += pattern.len();
                 Value::String(pattern)
             } else if p.eat("?") {
-                p.first_parameter.get_or_insert(p.pos - 1);
+                p.parameters.push(p.pos - 1);
                 if p.eat("{") {
                     p.parameter_default_start()?;
                     let bare = p

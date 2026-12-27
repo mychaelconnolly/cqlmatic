@@ -392,15 +392,34 @@ fn holds<T: Debug>(
 }
 
 /// Findings about the filter itself and the summary of unanswered warnings.
-const ABOUT_THE_FILTER: [Name; 7] = [
+const ABOUT_THE_FILTER: [Name; 8] = [
     "CQL_TAG_FILTER_ORDER",   // where a filter on a tag belongs
     "CQL_CASE_NO_DEFAULT",    // a `case` or `match` drops the events that no arm names
     "CQL_TARGET_REQUIREMENT", // the platform version that `wildcard()` needs
     "CQL_FILTER_CONTRADICTION",
     "CQL_FILTER_NO_EFFECT",
+    "CQL_OR_NO_EFFECT",
     "CQL_UNREACHABLE_BRANCH",
     "CQL_ANSWER_REQUIRED",
 ];
+
+/// A filter warning can block a query even when its evidence is sufficient.
+fn outcome_without_filter_warnings(result: &Analysis) -> Outcome {
+    let mut blockers = result
+        .diagnostics
+        .iter()
+        .filter(|d| is_unanswered_blocking(d));
+    if result.outcome == Outcome::NeedsFix
+        && blockers
+            .next()
+            .is_some_and(|d| ABOUT_THE_FILTER.contains(&d.code.as_str()))
+        && blockers.all(|d| ABOUT_THE_FILTER.contains(&d.code.as_str()))
+    {
+        Outcome::Ready
+    } else {
+        result.outcome.clone()
+    }
+}
 
 /// In an ordinary check, filters on the event name never change what is reported about the map.
 /// They must not hide a misspelled field, for example.
@@ -499,12 +518,13 @@ fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
             let saved: Vec<_> = results.iter().map(saved).collect();
             let [expected, answer] = [&once, &repeated].map(|query| {
                 let result = check(query, strict, &pack, &saved);
+                let outcome = outcome_without_filter_warnings(&result);
                 let found = result.diagnostics.into_iter();
                 let found = found.filter(|x| !ABOUT_THE_FILTER.contains(&&*x.code));
                 let found: Vec<_> = found.map(|x| [x.code, x.message]).collect();
                 let known = result.grounding;
                 let unmet = [known.missing, known.conflicting, known.stale];
-                (result.outcome, found, unmet, known.basis)
+                (outcome, found, unmet, known.basis)
             });
             prop_assert!(
                 expected == answer,
@@ -563,7 +583,7 @@ fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy
         }
         let saved: Vec<_> = results.iter().map(saved).collect();
         let result = check(&query, true, &pack(&map), &saved);
-        let ready = result.outcome == Outcome::Ready;
+        let ready = outcome_without_filter_warnings(&result) == Outcome::Ready;
         prop_assert!(
             if ready {
                 read.is_subset(&shown)
@@ -650,7 +670,8 @@ fn a_result_saved_from_a_query_supports_that_query() {
         let rests: String = rests.map(|x| &**x.0).collect();
         let mut read = FIELDS.iter().filter(|x| query.contains(**x));
         prop_assert!(
-            result.outcome == Outcome::Ready && read.all(|x| rests.contains(x)),
+            outcome_without_filter_warnings(&result) == Outcome::Ready
+                && read.all(|x| rests.contains(x)),
             "\n{query}\nis {:?} with the result saved from it, an event {event}\n{basis:#?}",
             result.outcome
         );

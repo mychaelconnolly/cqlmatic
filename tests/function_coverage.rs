@@ -285,6 +285,7 @@ fn typed_filter(filter: &ast::Filter) -> Result<Predicate, String> {
             field,
             op,
             value: ast::Pattern::Text(value),
+            ..
         } if op == "=" => Predicate::Eq {
             field: field.clone(),
             value: Scalar::Text(value.clone()),

@@ -1239,6 +1239,7 @@ impl Parser<'_> {
                         field: name,
                         op,
                         value,
+                        ..
                     },
                 ],
             ) if self.input[start + command.len()..self.pos].starts_with(query_space)
@@ -1298,6 +1299,7 @@ impl Parser<'_> {
                         field: option,
                         op,
                         value: Pattern::Text(value),
+                        ..
                     },
                 ],
             ) if expression_name(name)
@@ -1390,6 +1392,7 @@ impl Parser<'_> {
             field: name,
             op,
             value: Pattern::Text(value),
+            ..
         } = left
         else {
             return;

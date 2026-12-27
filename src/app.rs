@@ -752,6 +752,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_NULL_TEXT",
     "CQL_FILTER_CONTRADICTION",
     "CQL_FILTER_NO_EFFECT",
+    "CQL_OR_NO_EFFECT",
     "CQL_UNREACHABLE_BRANCH",
     "CQL_PATTERN_AS_TEXT",
     "CQL_FIELD_COMPARE_LITERAL",
@@ -2983,6 +2984,7 @@ fn selectors(filter: &Filter, found: &mut [BTreeSet<String>; 3]) {
             field,
             op,
             value: Pattern::Text(text),
+            ..
         } if op == "=" && !text.contains('*') => {
             let index = match field.as_str() {
                 "#repo" => 0,
@@ -3039,7 +3041,9 @@ fn scan_filter_branch(
     negated: bool,
 ) {
     match filter {
-        Filter::Compare { field, op, value } => {
+        Filter::Compare {
+            field, op, value, ..
+        } => {
             if !matches!(value, Pattern::Text(word) if state.absent(word)) {
                 out.comparisons
                     .push((std::ptr::from_ref(filter), out.requirements.len()));
@@ -3260,7 +3264,9 @@ fn mentions_source(filter: &Filter, ignore_event: bool) -> bool {
 fn positive_discriminators(filter: &Filter, is_selector: &impl Fn(&str) -> bool) -> bool {
     match filter {
         _ if !mentions_field(filter, is_selector) => true,
-        Filter::Compare { field, op, value } => {
+        Filter::Compare {
+            field, op, value, ..
+        } => {
             field != "#repo"
                 && matches!(value, Pattern::Text(text) if op == "=" && (text == "*" || !text.contains('*')))
         }
@@ -3280,9 +3286,9 @@ fn mentions_field(filter: &Filter, selected: &impl Fn(&str) -> bool) -> bool {
 }
 fn relaxed_selector(filter: &Filter, selected: &str) -> bool {
     match filter {
-        Filter::Compare { field, op, value } => {
-            field == selected && op == "=" && matches!(value, Pattern::Text(text) if text == "*")
-        }
+        Filter::Compare {
+            field, op, value, ..
+        } => field == selected && op == "=" && matches!(value, Pattern::Text(text) if text == "*"),
         Filter::And(xs) => xs.iter().any(|x| relaxed_selector(x, selected)),
         Filter::Or(_) => mentions_field(filter, &|field| field == selected),
         _ => false,
@@ -3578,6 +3584,7 @@ fn arm_filter(field: &str, pattern: &Pattern) -> Option<Filter> {
             })
         }
         _ => Some(Filter::Compare {
+            parameterized: false,
             field: field.into(),
             op: "=".into(),
             value: pattern.clone(),
@@ -3609,7 +3616,9 @@ fn collect_event_filter(
 // What a filter says about the event, or nothing when rows of every event can pass it.
 fn event_constraint(filter: &Filter, query: &str, negated: bool) -> Option<FamilyConstraint> {
     match filter {
-        Filter::Compare { field, op, value } if field == "#event_simpleName" => match value {
+        Filter::Compare {
+            field, op, value, ..
+        } if field == "#event_simpleName" => match value {
             Pattern::Text(name) if name == "*" && op == "=" && !negated => None,
             Pattern::Text(name) if matches!(op.as_str(), "=" | "!=") && !name.contains('*') => {
                 Some(FamilyConstraint::Literal {
@@ -4319,6 +4328,7 @@ fn kind_filter_value(filter: &Filter, field: &str) -> Option<String> {
             field: candidate,
             op,
             value,
+            ..
         } if candidate == field && op == "=" => match value {
             Pattern::Text(text) if !text.contains('*') => Some(text.clone()),
             _ => None,
@@ -4451,6 +4461,7 @@ fn passing_names(filter: &Filter, field: &str, negated: bool) -> Option<Names> {
             field: tested,
             op,
             value: Pattern::Text(text),
+            ..
         } if tested == field && matches!(op.as_str(), "=" | "!=") && !text.contains('*') => {
             Some(Names {
                 listed: [text.clone()].into(),
