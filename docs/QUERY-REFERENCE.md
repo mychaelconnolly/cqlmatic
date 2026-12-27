@@ -435,7 +435,7 @@ defineTable(query={#repo=orchid badge=* | groupBy([badge], limit=max)}, name=pri
 | groupBy([badge], limit=max)
 ```
 
-A missing day or a truncated table can make an old badge look new. Check coverage and group limits before reporting a badge as first seen. Name the comparison window in the report. Search for the pattern with `cqlmatic catalog "first seen" --full`.
+A missing day or a truncated table can make an old badge look new. Check coverage and group limits before reporting a badge as first seen. Name the comparison window in the report. Search for the pattern with `cqlmatic catalog first-seen --full`.
 
 Join/match keys must be nonempty and have equal arity; repeated slots still count. Join mode is inner/left. Join limit is 1..200,000; `max` must be positive. Joining with omitted include imports no extra fields in the profile. Check cardinality and subquery caps; post-join row order is not established. External windows/views remain independent from source selectors and require deployment review.
 
