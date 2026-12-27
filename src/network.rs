@@ -17,7 +17,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    OffsetDateTime, PrimitiveDateTime,
+    format_description::{StaticFormatDescription, well_known::Rfc3339},
+};
 
 mod parser_key;
 pub use parser_key::ParserKeyStore;
@@ -25,6 +28,9 @@ pub use parser_key::ParserKeyStore;
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 const MAX_CREDENTIAL_BYTES: u64 = 16_384;
 const MAX_RESPONSE: u64 = 8_388_608;
+const HTTP_DATE_FORMAT: StaticFormatDescription = time::macros::format_description!(
+    "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,17 +382,22 @@ impl RetryAfter {
 }
 
 fn response_retry_after(response: &Response) -> Result<Option<RetryAfter>, Diagnostic> {
-    let now = OffsetDateTime::now_utc();
     let standard = response.headers().get("Retry-After");
     if let Some(value) = standard.and_then(|value| value.to_str().ok()) {
         return Ok(Some(RetryAfter {
-            delay: standard_retry_after(value, now)?,
+            delay: standard_retry_after(value, OffsetDateTime::now_utc())?,
             reset: None,
         }));
     }
     if standard.is_some() || response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Ok(None);
     }
+    let now = response
+        .headers()
+        .get("Date")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_http_date(value).ok())
+        .unwrap_or_else(OffsetDateTime::now_utc);
     let reset = response
         .headers()
         .get("X-RateLimit-RetryAfter")
@@ -400,21 +411,20 @@ fn response_retry_after(response: &Response) -> Result<Option<RetryAfter>, Diagn
     }))
 }
 
+fn parse_http_date(value: &str) -> Result<OffsetDateTime, time::error::Parse> {
+    PrimitiveDateTime::parse(value, HTTP_DATE_FORMAT).map(PrimitiveDateTime::assume_utc)
+}
+
 fn standard_retry_after(value: &str, now: OffsetDateTime) -> Result<Duration, Diagnostic> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Ok(Duration::from_secs(seconds));
     }
-    let format = time::macros::format_description!(
-        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-    );
-    let date = time::PrimitiveDateTime::parse(value, format)
-        .map_err(|_| {
-            Diagnostic::error(
-                "HTTP_RETRY_AFTER",
-                "Unrecognized Retry-After value; no early retry was attempted.",
-            )
-        })?
-        .assume_utc();
+    let date = parse_http_date(value).map_err(|_| {
+        Diagnostic::error(
+            "HTTP_RETRY_AFTER",
+            "Unrecognized Retry-After value; no early retry was attempted.",
+        )
+    })?;
     Ok((date - now).try_into().unwrap_or(Duration::ZERO))
 }
 fn response_json(response: Response) -> Result<Value, Diagnostic> {
@@ -2357,7 +2367,7 @@ mod tests {
     fn rate_limited_poll_waits_for_the_provider_reset() {
         let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 2;
         let (base, requests, server) = run_loopback_mock(vec![
-            MockReply::Retry(429, reset.to_string(), String::new()),
+            MockReply::Retry(429, reset.to_string(), "Date: invalid\r\n".into()),
             MockReply::Json(200, json!({"done":true})),
         ]);
         let mut client =
@@ -3131,11 +3141,7 @@ mod tests {
     #[test]
     fn rate_limit_reset_with_server_clock_ahead_finishes_saved_run() {
         let server_now = OffsetDateTime::now_utc() + time::Duration::seconds(180);
-        let server_date = server_now
-            .format(time::macros::format_description!(
-                "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-            ))
-            .unwrap();
+        let server_date = server_now.format(HTTP_DATE_FORMAT).unwrap();
         let (folder, state) = run_over_two_sources("server-clock-ahead", 2);
         let mut replies = one_search();
         replies.extend(one_search().into_iter().skip(1));
