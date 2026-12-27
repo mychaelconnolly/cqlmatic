@@ -58,15 +58,22 @@ fn regex_text(text: &str) -> Option<String> {
 }
 
 pub(super) fn bound_regex_hint(name: &str, text: &str) -> String {
+    let mut message = "Use a regex literal or a function call after =~.".to_owned();
+    if text.is_empty() || text.contains(['`', '"', '\r', '\n']) {
+        return message;
+    }
     let tested = field(name);
-    let regex = regex_text(text).map_or_else(
-        || format!("{tested}=/pattern/"),
-        |pattern| format!("{tested}=/{pattern}/"),
-    );
-    format!(
-        "=~ expects a regex literal or a function call. For the whole value, write {tested}={}. For a regex, write {regex}.",
-        quote(text)
-    )
+    let comparison = format!("{tested}={}", quote(text));
+    if super::super::advice::passes(&comparison) {
+        message.push_str(&format!(" For the whole value, write {comparison}."));
+    }
+    if let Some(pattern) = regex_text(text) {
+        let regex = format!("{tested}=/{pattern}/");
+        if super::super::advice::passes(&regex) {
+            message.push_str(&format!(" For a regex, write {regex}."));
+        }
+    }
+    message
 }
 
 fn operand(source: &str) -> Option<(&str, &str)> {
@@ -344,6 +351,119 @@ fn sql_like_regex(text: &str) -> Option<String> {
 }
 
 impl Parser<'_> {
+    pub(super) fn refuse_bound_function<T>(
+        &self,
+        start: usize,
+        name: &str,
+        mut call: Call,
+        mut negated: bool,
+    ) -> Result<T> {
+        let general = "A bound function needs its own pipeline stage. Use separate case branches for alternatives.";
+        if !self.bound_rewrites {
+            return self.fail(general, false);
+        }
+        let mut start_of_term = start;
+        for &term in self.terms.iter().rev().filter(|&&term| term < start) {
+            let prefix = self.input[term..start_of_term].trim();
+            if prefix != "!" && !prefix.eq_ignore_ascii_case("not") {
+                break;
+            }
+            start_of_term = term;
+            negated = !negated;
+        }
+        if call.name.eq_ignore_ascii_case("cidr")
+            && let [arg] = call.args.as_mut_slice()
+            && arg.name.is_none()
+        {
+            arg.name = Some("subnet".into());
+        }
+        let bang = if negated { "!" } else { "" };
+        let bound = format!("{} =~ {bang}{}", field(name), call.render());
+        call.args.push(Arg {
+            name: Some("field".into()),
+            value: Value::String(name.into()),
+        });
+        let can_branch = crate::catalog::resolve(&call).is_some_and(|resolved| {
+            resolved.function.resolved_effect(&resolved.arguments) == crate::catalog::Effect::Filter
+        });
+        let Some((guidance, rewrite)) =
+            self.bound_stage_rewrite(start_of_term, call.end, &bound, can_branch)
+        else {
+            return self.fail(general, false);
+        };
+        self.fail(&format!("{guidance} Write {rewrite}."), false)
+    }
+
+    fn bound_stage_rewrite(
+        &self,
+        start: usize,
+        end: usize,
+        bound: &str,
+        can_branch: bool,
+    ) -> Option<(&'static str, String)> {
+        const MARKER: &str = "__cqlmatic_bound_filter";
+        let before = self.input.get(self.stage..start)?;
+        let after = self.input.get(end..)?;
+        if before.contains(MARKER) || after.contains(MARKER) {
+            return None;
+        }
+        // Parse the surrounding Boolean expression with the bound call treated as one term.
+        let text = format!("{before} {MARKER}=* {after}");
+        let mut reader = Parser::new(&text, 0, false);
+        let filter = reader.and().ok()?;
+        let after = text
+            .get(before.len() + MARKER.len() + 3..reader.pos)?
+            .trim();
+        let before = before.trim();
+        let marker =
+            |term: &Filter| matches!(term, Filter::Compare { field, .. } if field == MARKER);
+        let join = |before: &str, after: &str, separator| {
+            [before, bound, after]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(separator)
+        };
+        let (guidance, rewrite) = match &filter {
+            Filter::And(terms) if terms.iter().any(marker) => {
+                let before = before
+                    .rsplit_once(char::is_whitespace)
+                    .filter(|(_, op)| op.eq_ignore_ascii_case("and"))
+                    .map_or(before, |(left, _)| left.trim_end());
+                let after = after
+                    .split_once(char::is_whitespace)
+                    .filter(|(op, _)| op.eq_ignore_ascii_case("and"))
+                    .map_or(after, |(_, right)| right.trim_start());
+                ("Use a pipe between stages.", join(before, after, " | "))
+            }
+            Filter::Or(terms) if can_branch && terms.iter().any(marker) => {
+                let before = if before.is_empty() {
+                    ""
+                } else {
+                    before
+                        .strip_suffix("or")
+                        .or_else(|| before.strip_suffix("OR"))?
+                        .trim_end()
+                };
+                let after = if after.is_empty() {
+                    ""
+                } else {
+                    after
+                        .strip_prefix("or")
+                        .or_else(|| after.strip_prefix("OR"))?
+                        .trim_start()
+                };
+                (
+                    "Use a case branch for each alternative.",
+                    format!("case {{ {} }}", join(before, after, "; ")),
+                )
+            }
+            term if marker(term) => ("Use the bound function in its own stage.", bound.into()),
+            _ => return None,
+        };
+        super::super::advice::passes(&rewrite).then_some((guidance, rewrite))
+    }
+
     fn borrowed_text(&mut self, at: usize) -> Option<(String, usize, bool)> {
         let source = &self.input[at..];
         if source.starts_with('"') {
@@ -740,7 +860,7 @@ impl Parser<'_> {
         {
             self.advise(
                 COLON_TEXT,
-                format!("{word} searches event text. To test the field {name}, write {prefix}{name}={value}."),
+                plain_colon_hint(name, value, word, negated),
                 true,
                 Some(word_start..token_end),
             );
@@ -754,24 +874,28 @@ impl Parser<'_> {
         }
         let mut term = Some((name, self.rest().strip_prefix(":'")?));
         let mut comparisons = Vec::new();
+        let mut complete = false;
         while let Some((name, value)) = term {
             let Some((value, tail)) = value.split_once('\'') else {
                 break;
             };
-            if value.ends_with('\\') {
+            if value.ends_with('\\') || value.contains(['`', '"']) {
                 break;
             }
             comparisons.push(format!("{}={}", field(name), quote(value)));
-            term = tail
+            let Some(next) = tail.trim_start().strip_prefix('+') else {
+                complete = bound_operand_ends(tail);
+                break;
+            };
+            term = next
                 .trim_start()
-                .strip_prefix('+')
-                .and_then(|next| next.trim_start().split_once(":'"))
+                .split_once(":'")
                 .filter(|(name, _)| is_name(name));
         }
-        let advice = if comparisons.is_empty() {
-            String::new()
-        } else {
+        let advice = if complete {
             format!(" Write {}.", comparisons.join(" "))
+        } else {
+            String::new()
         };
         let mut diagnostic = Diagnostic::error(
             "CQL_QUOTE",
@@ -814,6 +938,16 @@ impl Parser<'_> {
             let message = label && !attached && !quoted && word_follows(&self.input[end..]);
             if !read || message || continues_operand(&self.input[end..]) {
                 return false;
+            }
+            if attached && !quoted && is_number(&text) {
+                let word = &self.input[value - name.len() - 1..end];
+                self.advise(
+                    OPERATOR,
+                    plain_colon_hint(name, &text, word, negated),
+                    false,
+                    Some(start..end),
+                );
+                return true;
             }
             if text == "*" && !quoted {
                 self.advise_colon_hint(start..end, negated, &format!("{tested}=*"));
@@ -928,6 +1062,19 @@ fn plain_colon_value(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
+}
+
+fn plain_colon_hint(name: &str, value: &str, word: &str, negated: bool) -> String {
+    let prefix = if negated { "not " } else { "" };
+    let value = if is_number(value) {
+        value.into()
+    } else {
+        quote(value)
+    };
+    let text = quote(word);
+    format!(
+        "{word} searches event text. To test the field {name}, write {prefix}{name}={value}. To search for that text explicitly, write {prefix}{text}."
+    )
 }
 
 fn colon_value(name: &str, value: &str, separated: bool) -> bool {

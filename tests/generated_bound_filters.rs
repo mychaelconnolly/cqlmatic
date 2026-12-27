@@ -59,7 +59,7 @@ fn refused_bindings_explain_how_to_rewrite_the_filter() {
         ),
         (
             r#"rank=3 or label=~wildcard("min*")"#,
-            &["pipe", "label =~ wildcard("],
+            &["case { rank=3; label =~ wildcard("],
         ),
         (
             r#"rank=3 addr =~ !cidr("198.51.100.0/24")"#,
@@ -67,11 +67,11 @@ fn refused_bindings_explain_how_to_rewrite_the_filter() {
         ),
         (
             r#"not addr =~ cidr("198.51.100.0/24")"#,
-            &["pipe", "addr =~ cidr("],
+            &[r#"addr =~ !cidr(subnet="198.51.100.0/24")"#],
         ),
         (
             r#"(label =~ in(values=["mint"]))"#,
-            &["pipe", "label =~ in("],
+            &["own stage", "label =~ in("],
         ),
     ] {
         let result = check(query, None, false);

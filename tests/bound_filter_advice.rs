@@ -39,6 +39,16 @@ fn bound_call_advice_keeps_the_connective_and_negation() {
         );
         assert_eq!(check(replacement, None).outcome, Outcome::Ready);
     }
+    let query = r#"rank=3 label =~ in(values=["mint"]) or score=4"#;
+    let result = check(query, None);
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains(['|', '{'])),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -47,6 +57,7 @@ fn incomplete_or_ambiguous_wildcards_get_no_partial_rewrite() {
         r#"label =~ *"mint tea"*"#,
         "label =~ *`mint`*",
         r#"label =~ """#,
+        r#"label =~ "mint`tea""#,
     ] {
         let result = check(query, None);
         assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
@@ -58,6 +69,21 @@ fn incomplete_or_ambiguous_wildcards_get_no_partial_rewrite() {
             "{query}: {result:?}"
         );
     }
+}
+
+#[test]
+fn unfinished_single_quoted_colon_chain_gets_no_partial_rewrite() {
+    let query = "eventClass:'garden'+BadgeName:'";
+    let result = check(query, None);
+    assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
+    assert!(result.diagnostics.iter().any(|d| d.code == "CQL_QUOTE"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("eventClass=")),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -99,6 +125,7 @@ fn bound_path_advice_uses_ordinary_comparisons() {
     for (query, replacement) in [
         ("rank=3 label=~/mint/path", r#"label="/mint/path""#),
         ("rank=3 label =~ /mint/tea/bin", r#"label="/mint/tea/bin""#),
+        ("rank=3 label=~/mint", r#"label="/mint""#),
     ] {
         let result = check(query, None);
         assert!(

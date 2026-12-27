@@ -37,9 +37,9 @@ fn adjacent_single_quotes_suggest_double_quoted_comparisons() {
 #[test]
 fn plain_colon_terms_get_one_informational_note() {
     for (query, replacement) in [
-        ("user:sprig", "user=sprig"),
+        ("user:sprig", r#"user="sprig""#),
         ("rank:302", "rank=302"),
-        ("(not user:sprig)", "not user=sprig"),
+        ("(not user:sprig)", r#"not user="sprig""#),
     ] {
         let result = check(query, None);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
@@ -92,7 +92,7 @@ fn an_exact_field_in_the_selected_source_makes_the_note_blocking() {
         assert_eq!(notes.len(), 1, "{query}: {result:?}");
         assert_eq!(notes[0].code, "CQL_OPERATOR_TEXT");
         assert_eq!(notes[0].severity, Severity::Warning);
-        assert!(notes[0].message.contains("user=sprig"));
+        assert!(notes[0].message.contains(r#"user="sprig""#));
         assert!(result.grounding.missing.is_empty(), "{query}: {result:?}");
     }
     for query in [
