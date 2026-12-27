@@ -410,9 +410,32 @@ Element pipelines cannot aggregate, replace or define an event stream. These res
 
 `array:append`, `dedup`, `drop`, `rename` and `sort` operate on indexed scalar arrays; traversal gaps and destination reuse can change what survives. `array:reduceAll` reduces elements across events, `array:reduceRow` reduces each event's array, and `array:reduceColumn` groups corresponding indices across events. An `array:reduceAll` reducer that keeps whole rows, such as `groupBy(x, function=tail(1))`, also keeps the original event fields. Union/intersection have aggregate set semantics and no promised output ordering. Their feature prerequisites do not apply to every function in the array namespace.
 
+### Falcon sensor data
+
+Filter by `#event_simpleName` first. For one platform, look for the indexed tag `#os.type` and check its values in your source. If the source has only `event_platform`, use the spelling you find there.
+
+To trace a network, DNS or file event to its process, check for `ContextProcessId`. Match it to `TargetProcessId` on a `ProcessRollup2` event with the same `aid`. To find the parent, match the child's `ParentProcessId` to the parent's `TargetProcessId` on that same device. Confirm the fields on both event types. A process may have started before your search window. Search for the pattern with `cqlmatic catalog ContextProcessId --full`.
+
+Check the time unit before formatting. For Unix seconds with a fraction, multiply by 1000 to get milliseconds. For example, `startMs := launchSeconds * 1000` preserves the milliseconds for `formatTime()`. Skip the conversion for a field already in milliseconds.
+
 ### Mixed sources, joins and tables
 
 Before counting a vendor's events across repositories, check which repositories contribute. For example, run `#Vendor=orchid | groupBy([#repo])` in the authorized view. Repositories whose names start with `xdr` may contain events associated with detections. Check for overlapping activity before adding counts. If you want to exclude all repositories with that prefix, use `#Vendor=orchid #repo!="xdr*" | count()`. Keep them when the question concerns the detections themselves.
+
+Put the smaller set of rows in the subquery or table when either direction gives the same answer. This reduces the risk of hitting the row limit. Reversing a left join changes which unmatched rows survive. Check how many matches you need per key before swapping sides.
+
+In a [`join()` subquery](https://library.humio.com/crowdstrike-query-language/functions-join.html), explicit lookbacks for both `start` and `end` count back from the end of the main search. If it ends at 12:00 UTC, `start=4h, end=2h` searches from 08:00 to 10:00 UTC.
+
+**First seen in a window.** Build a table of keys from an older window that ends before the current one starts. Use a negated `match` to keep current keys absent from that table. For example, set the main search to June 2, 2026 UTC. The table below covers June 1 UTC, from midnight through 23:59:59.999. Both windows need authorization.
+
+```cql
+defineTable(query={#repo=orchid badge=* | groupBy([badge], limit=max)}, name=prior, include=[badge], start=1780272000000, end=1780358399999)
+| #repo=orchid badge=*
+| !match(file=prior, field=badge)
+| groupBy([badge], limit=max)
+```
+
+A missing day or a truncated table can make an old badge look new. Check coverage and group limits before reporting a badge as first seen. Name the comparison window in the report. Search for the pattern with `cqlmatic catalog "first seen" --full`.
 
 Join/match keys must be nonempty and have equal arity; repeated slots still count. Join mode is inner/left. Join limit is 1..200,000; `max` must be positive. Joining with omitted include imports no extra fields in the profile. Check cardinality and subquery caps; post-join row order is not established. External windows/views remain independent from source selectors and require deployment review.
 
