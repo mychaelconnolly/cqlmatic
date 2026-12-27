@@ -41,7 +41,7 @@ CQL is not SQL or SPL: write the form in the middle column, not the one on the l
 
 | Does not work, or answers something else | Write | Why |
 | --- | --- | --- |
-| `a=1 OR cidr(ip, subnet="10.0.0.0/8")` | `case { a=1; cidr(ip, subnet="10.0.0.0/8") }` | `AND`, `OR` and parentheses join filters, never functions. A function is a step of its own between pipes. |
+| `a=1 OR cidr(ip, subnet="10.0.0.0/8")`, `(a=1 in(port, values=[80, 443])) or b=2` | `case { a=1; cidr(ip, subnet="10.0.0.0/8") }`, `(a=1 (port=80 or port=443)) or b=2` | `AND`, `OR` and parentheses join filters, never functions, and `in()` is a function too. A function is a step of its own between pipes. |
 | `#type=a x=1 or #type=b y=2` | `(#type=a x=1) or (#type=b y=2)` | `or` binds tighter than a space. Without parentheses this reads `#type=a (x=1 or #type=b) y=2`. |
 | `sent > received`, `test(a > 1 and b > 2)` | `test(sent > received)`, `test(a > 1) \| test(b > 2)` | A filter compares a field with a constant. `test()` takes one comparison. |
 | `if(code=200, then="ok", else="bad")` | `if(code == 200, then="ok", else="bad")` | `=` belongs in filters, `==` in expressions. |
@@ -63,6 +63,7 @@ CQL is not SQL or SPL: write the form in the middle column, not the one on the l
 | `event.module=zeek`, `groupBy(event.module)` | `#event.module=zeek`, `groupBy(#event.module)` | A tag keeps its `#` everywhere. |
 | `path="C:\temp\new.exe"`, `/C:\temp/` | `path="C:\\temp\\new.exe"`, `/C:\\temp/` | `\t` is a tab and `\n` a line break. Write a backslash twice. |
 | `correlate(a: {...}, b: {...}, field=ip)`, `b: {... \| ip <=> a.ip \| t := @timestamp}` | `correlate(a: {...}, b: {... \| t := @timestamp \| ip <=> a.ip}, within=5m)` | Links between the parts use `<=>` and stand last in their part. `globalConstraints=[ip]` links all parts by one field. |
+| `correlate(a: {...}, b: {...}, within=5m) \| table([a.user, b.cmd])` | `correlate(a: {...} include: [user], b: {...} include: [cmd], within=5m) \| table([a.user, b.cmd], limit=max)` | From each part come only its times, `@id` and the linked fields. List the others in `include:` behind the part. |
 | `neighbor(field=x, as=prev, direction=previous)` | `sort(@timestamp, order=asc, limit=max) \| neighbor(x, prefix=prev)`, then read `prev.x` | It needs an order first and names results by a prefix. |
 | `bucket(span=10m, function=count(), limit=1000)`, to get every time step | `bucket(span=10m, function=count())` | `limit` counts the series of `field=`, 1 to 500. Every time step is there without it. |
 | `array:length(parts)` | `array:length("parts[]")` | Array functions take the quoted name with `[]`. |

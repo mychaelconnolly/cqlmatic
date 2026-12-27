@@ -327,10 +327,14 @@ const GUIDE: &str = "docs/QUERY-REFERENCE.md";
 const MISTAKES: &str = "## Common mistakes in first drafts";
 
 /// Full queries for the forms that leave something out or read the result of another step.
-const FRAMES: [(&str, &str); 2] = [
+const FRAMES: [(&str, &str); 3] = [
     (
         "correlate(a: {...}, b: {... | t := @timestamp | ip <=> a.ip}, within=5m)",
         "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | t := @timestamp | ip <=> a.ip}, within=5m)",
+    ),
+    (
+        "correlate(a: {...} include: [user], b: {...} include: [cmd], within=5m) | table([a.user, b.cmd], limit=max)",
+        "correlate(a: {#repo=orchid door=open} include: [user], b: {#repo=orchid door=shut | ip <=> a.ip} include: [cmd], within=5m) | table([a.user, b.cmd], limit=max)",
     ),
     (
         "prev.x",
