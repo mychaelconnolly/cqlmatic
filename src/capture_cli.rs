@@ -1661,7 +1661,7 @@ mod tests {
             answered_at: discovery::timestamp(),
         };
         assert_eq!(
-            observe(&path, &directory, &state, &environment, search),
+            observe(&path, &directory, &state, &environment, search, &mut None),
             "recorded"
         );
         // A capture is its own category: no imported observation, no change to the evidence
