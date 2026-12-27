@@ -3526,10 +3526,8 @@ impl Checker<'_> {
                 }
             }
             let [start, end] = endpoints;
-            let end = end.or_else(|| {
-                (spec.name == "setTimeInterval" && !args.contains_key("end"))
-                    .then_some(IntervalValue::Relative(0))
-            });
+            let end =
+                end.or_else(|| (!args.contains_key("end")).then_some(IntervalValue::Relative(0)));
             if matches!(start, Some(IntervalValue::Runtime))
                 || matches!(end, Some(IntervalValue::Runtime))
             {
@@ -3543,11 +3541,11 @@ impl Checker<'_> {
                 (start, end),
                 (Some(IntervalValue::Relative(start)), Some(IntervalValue::Relative(end)))
                     | (Some(IntervalValue::Absolute(start)), Some(IntervalValue::Absolute(end)))
-                    if start > end
+                    if start >= end
             ) {
                 self.emit(
                     "CQL_TIME_INTERVAL_ORDER",
-                    "The start of the interval must not follow its end.",
+                    "The start of the interval must come before its end.",
                     Some(c),
                     false,
                 );

@@ -1049,16 +1049,20 @@ fn time_intervals_reject_provably_reversed_endpoints() {
         r#"setTimeInterval(start="1767312000000",end="1767225600000")"#,
         "setTimeInterval(start=now,end=1h)",
         r#"setTimeInterval(start=1767225600001,end="1767225600000")"#,
+        "setTimeInterval(start=now)",
+        "setTimeInterval(start=now,end=now)",
+        "setTimeInterval(start=1h,end=1h)",
+        r#"setTimeInterval(start=60m,end="1h")"#,
+        r#"setTimeInterval(start=1767225600000,end="1767225600000")"#,
     ] {
         invalid(query, "CQL_TIME_INTERVAL_ORDER");
     }
     for query in [
         "setTimeInterval(start=2h,end=1h)",
         "setTimeInterval(start=1h,end=now)",
-        "setTimeInterval(start=1h,end=1h)",
         "setTimeInterval(start=1000,end=2000)",
         r#"setTimeInterval(start="1767225600000",end=now)"#,
-        r#"setTimeInterval(start=1767225600000,end="1767225600000")"#,
+        r#"setTimeInterval(start=1767225600000,end="1767225600001")"#,
         "setTimeInterval(start=5m,end=1m)",
     ] {
         ready(query);
@@ -1497,6 +1501,13 @@ fn explicit_subquery_time_bounds_reject_reversed_endpoints() {
                 "CQL_TIME_INTERVAL_ORDER",
             );
             ready(&template.replace("START", end).replace("END", start));
+        }
+        for query in [
+            template.replace("START", "1h").replace("END", "60m"),
+            template.replace("START", "now").replace(",end=END", ""),
+            template.replace("START", "-1h").replace(",end=END", ""),
+        ] {
+            invalid(&query, "CQL_TIME_INTERVAL_ORDER");
         }
         ready(
             &template
@@ -2821,6 +2832,16 @@ fn argument_limits_for_format_directive_precision() {
 
 #[test]
 fn a_minus_sign_in_a_time_window_points_to_the_future() {
+    let advice = |query: &str, rewrite: &str| {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "CQL_FUTURE_TIME" && d.message.ends_with(&format!("write {rewrite}."))
+            }),
+            "{query}: {result:?}"
+        );
+        result
+    };
     for (query, rewrite) in [
         ("setTimeInterval(start=2d, end=-1d)", "end=1d"),
         ("setTimeInterval(start=2d, end=(-1d))", "end=1d"),
@@ -2830,39 +2851,43 @@ fn a_minus_sign_in_a_time_window_points_to_the_future() {
             r#"end="1 d""#,
         ),
         ("setTimeInterval(start=-1d@d, end=now@d)", "start=1d@d"),
-        ("join({user=*}, field=user, start=-5m)", "start=5m"),
         (
             r#"join({user=*}, field=user, start="2h", end="-1h")"#,
             r#"end="1h""#,
         ),
         (
+            r#"defineTable(query={user=*}, name="users", include=[user], end="-5m") | match(file=users, field=user)"#,
+            r#"end="5m""#,
+        ),
+        (
+            r#"remoteTable(connection=example, name=users, query={user=*}, include=[user], end="-5m") | match(file=users, field=user)"#,
+            r#"end="5m""#,
+        ),
+        (
+            r#"readPersistedAggregation(view=example, tag=example, end="-5m")"#,
+            r#"end="5m""#,
+        ),
+    ] {
+        let result = advice(query, rewrite);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    }
+    for (query, rewrite) in [
+        ("setTimeInterval(start=-1d)", "start=1d"),
+        (
+            r#"setTimeInterval(start="-7d", end="-1d")"#,
+            r#"start="7d""#,
+        ),
+        (
+            r#"setTimeInterval(start=?{lookback="-5m"})"#,
+            r#"start="5m""#,
+        ),
+        ("join({user=*}, field=user, start=-5m)", "start=5m"),
+        (
             r#"defineTable(query={user=*}, name="users", include=[user], start="-5m") | match(file=users, field=user)"#,
             r#"start="5m""#,
         ),
-        (
-            r#"remoteTable(connection=example, name=users, query={user=*}, include=[user], start="-5m") | match(file=users, field=user)"#,
-            r#"start="5m""#,
-        ),
-        (
-            r#"readPersistedAggregation(view=example, tag=example, start="-5m")"#,
-            r#"start="5m""#,
-        ),
     ] {
-        let result = check(query);
-        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
-        assert!(
-            result.diagnostics.iter().any(|d| {
-                d.code == "CQL_FUTURE_TIME" && d.message.ends_with(&format!("write {rewrite}."))
-            }),
-            "{query}: {result:?}"
-        );
-    }
-    for query in [
-        "setTimeInterval(start=-1d)",
-        r#"setTimeInterval(start="-7d", end="-1d")"#,
-        r#"setTimeInterval(start=?{lookback="-5m"})"#,
-    ] {
-        invalid(query, "CQL_FUTURE_TIME");
+        advice(query, rewrite);
         invalid(query, "CQL_TIME_INTERVAL_ORDER");
     }
     for query in [
