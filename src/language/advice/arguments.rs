@@ -1,8 +1,8 @@
 use super::{Function, LONGEST, Value, catalog, is_aggregate, parser, parts, plan};
 use crate::language::ast::{Arg, Call, Step};
 use crate::language::validate::{
-    accepts, argument_type, fixed_time_span, numeric_literal, pipeline_aggregates,
-    valid_cidr_subnet, valid_timestamp_pattern,
+    accepts, argument_type, numeric_literal, pipeline_aggregates, valid_cidr_subnet,
+    valid_timestamp_pattern,
 };
 
 const MAX_FORM: usize = LONGEST * 2;
@@ -31,6 +31,7 @@ pub(in crate::language) fn argument_form(
     }
     let (head, body) = text.split_once('(')?;
     let written = parts(body.strip_suffix(')')?);
+    let call = &as_written(call, &written);
     let assignment = match call.args.len().checked_sub(written.len())? {
         0 => None,
         1 if call.args.last()?.name.as_deref() == Some("as") => {
@@ -191,6 +192,39 @@ pub(in crate::language) fn argument_form(
     })
 }
 
+/// The parser reads several unnamed values as one list, and numbers and booleans among field
+/// names as names. Give each unnamed value back as it was written.
+fn as_written(call: &Call, written: &[&str]) -> Call {
+    let mut call = call.clone();
+    if written.first().is_some_and(|text| !text.starts_with('['))
+        && matches!(
+            call.args.first(),
+            Some(Arg {
+                name: None,
+                value: Value::Array(_)
+            })
+        )
+        && let Value::Array(items) = call.args.remove(0).value
+    {
+        let items = items.into_iter().map(|value| Arg { name: None, value });
+        call.args.splice(0..0, items);
+    }
+    for arg in call.args.iter_mut().filter(|arg| arg.name.is_none()) {
+        if let Value::Word(word) = &arg.value {
+            arg.value = match word.as_str() {
+                "true" | "false" => Value::Bool(word == "true"),
+                word if word.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
+                    && word.parse::<f64>().is_ok() =>
+                {
+                    Value::Number(word.into())
+                }
+                _ => continue,
+            };
+        }
+    }
+    call
+}
+
 fn member(arg: &Arg, text: &str, name: &str, kind: &str, grouped: bool) -> (String, String) {
     if arg.name.is_none() && kind == "b" && arg.value.text() == Some(name) {
         return ("true".into(), "true".into());
@@ -310,7 +344,7 @@ fn fit(spec: &Function, name: &str, kind: &str, value: &Value) -> Option<u16> {
         if kind == "t" && numeric_literal(value).is_some() {
             return Some(9);
         }
-        return (fixed_time_span(text) || name == "span" && text == "auto")
+        return (plan::duration(text) || name == "span" && text == "auto")
             .then_some(if name == "span" { 12 } else { 11 });
     }
     if kind == "d" || matches!(name, "duration" | "maxduration") {

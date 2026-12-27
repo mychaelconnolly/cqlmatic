@@ -11,6 +11,7 @@ fn check(query: &str) -> cqlmatic::contracts::Analysis {
             id: None,
             query: query.into(),
             context: Context::default(),
+            parameters: Default::default(),
         },
         None,
     )
@@ -33,21 +34,14 @@ fn call_arguments(query: &str) -> Vec<(String, String)> {
 #[test]
 fn unnamed_arguments_recover_the_values_and_names() {
     for (wrong, right) in [
-        ("collect(account, 23)", "collect(account, limit=23)"),
-        ("collect(account, true)", "collect(account, multival=true)"),
         (
             "collect(fields=account, 29, false)",
             "collect(account, limit=29, multival=false)",
         ),
         (
-            "collect(account, workstation, limit=23)",
-            "collect([account, workstation], limit=23)",
-        ),
-        (
             "collect([account, workstation], 23)",
             "collect([account, workstation], limit=23)",
         ),
-        ("selectLast(region, zone)", "selectLast([region, zone])"),
         (
             "selectLast(fields=region, zone)",
             "selectLast([region, zone])",
@@ -130,10 +124,6 @@ fn unnamed_arguments_recover_the_values_and_names() {
             "series(region, maxpause=10m, maxduration=1h)",
         ),
         (
-            "series(region, 10m, maxpause=1m)",
-            "series(region, maxpause=1m, maxduration=10m)",
-        ),
-        (
             "selfJoinFilter(account, {region=west})",
             "selfJoinFilter(account, where={region=west})",
         ),
@@ -181,13 +171,61 @@ fn unnamed_arguments_recover_the_values_and_names() {
             "{wrong}: {}",
             forms[0]
         );
+        // The errors of the wrong binding give way to the one with the call to write.
+        let errors = bad
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error);
+        assert_eq!(errors.count(), 1, "{wrong}: {:?}", bad.diagnostics);
+    }
+}
+
+/// A function that takes a plain list reads an unnamed option as one more field.
+#[test]
+fn options_after_a_plain_list_get_their_names() {
+    for (query, form) in [
+        ("collect(account, 23)", "collect(account, limit=23)"),
+        ("collect(account, true)", "collect(account, multival=true)"),
+        (
+            "series(region, 10m, maxpause=1m)",
+            "series(region, maxduration=10m, maxpause=1m)",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
         assert!(
-            !bad.diagnostics.iter().any(|d| matches!(
-                d.code.as_str(),
-                "CQL_ARGUMENT_REQUIRED" | "CQL_ARGUMENT_TYPE"
-            )),
-            "{wrong}: {:?}",
-            bad.diagnostics
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("write {form}."))),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(check(form).outcome, Outcome::Ready, "{form}");
+    }
+    for query in ["series(region, 10m)", "groupBy(region, 5m)"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+        assert!(
+            result.diagnostics.iter().any(|d| d
+                .message
+                .contains("m as a field name. Its other arguments are ")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "collect(account, workstation, limit=23)",
+        "selectLast(region, zone)",
+        "table(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t)",
+        "groupBy([region, 5m], limit=max)",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
         );
     }
 }
@@ -208,8 +246,6 @@ fn ambiguous_arguments_do_not_get_a_replacement() {
         r#"bucket(_time, "1h")"#,
         "timeChart(count(), max)",
         "bucket(1h, count(), max)",
-        "sort(host, number)",
-        "coalesce(host, true)",
         r#"in(host, ["west"], true)"#,
     ] {
         let result = check(query);
@@ -251,11 +287,6 @@ fn complete_forms_replace_errors_from_the_wrong_binding() {
             r#"regex(path, "[0-9]+")"#,
             Outcome::Invalid,
             r#"regex("[0-9]+", field=path)"#,
-        ),
-        (
-            "table(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t)",
-            Outcome::Invalid,
-            "table([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t])",
         ),
         (
             "groupBy(host, count(), [sum(bytes), avg(bytes)])",

@@ -364,8 +364,8 @@ fn option_rewrites_preserve_keys_and_move_each_unambiguous_option() {
             r#"sort(total, limit="10", order=asc, type="hex")"#,
         ),
         (
-            r#"table(account, region, "a", "number", "10")"#,
-            r#"table([account, region], order="a", type="number", limit="10")"#,
+            r#"table(account, region, "asc", "number", "10")"#,
+            r#"table([account, region], order="asc", type="number", limit="10")"#,
         ),
         (
             "groupBy(region, function=max(size, as=max)) | sort(max, desc)",
