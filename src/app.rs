@@ -1661,6 +1661,8 @@ struct Requirement {
     relaxed_event: bool,
     unavailable: bool,
     removed: bool,
+    /// A missing array whose name is a plain field here.
+    one_field: bool,
     clause_only: bool,
     unexported_by: Option<Exporter>,
     advice: Option<ReadAdvice>,
@@ -2677,6 +2679,7 @@ fn read_requirement(
             relaxed_event: state.relaxed_event,
             unavailable,
             removed: false,
+            one_field: false,
             clause_only: false,
             unexported_by: unavailable.then(|| state.unexported_by(&mapped)).flatten(),
         };
@@ -2748,6 +2751,7 @@ fn read_requirement(
         unavailable,
         unexported_by: unavailable.then(|| state.unexported_by(field)).flatten(),
         removed,
+        one_field: false,
         clause_only,
     }
 }
@@ -2764,6 +2768,12 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         && !state.unverified(&field)
         && (!state.removed.iter().any(covers_array)
             || state.unwritten_removals.iter().any(covers_array));
+    let one_field = removed
+        && state.available.as_ref().is_some_and(|fields| {
+            field
+                .strip_suffix("[]")
+                .is_some_and(|name| fields.contains(name))
+        });
     let derived = state.array_produces(&field) || element_written(&state.derived, &field);
     let conditional =
         state.array_conditional(&field) || element_written(&state.conditional, &field);
@@ -2796,6 +2806,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         relaxed_event: state.relaxed_event,
         unavailable,
         removed,
+        one_field,
         clause_only,
         unexported_by: unavailable.then(|| state.unexported_by(&field)).flatten(),
         field,
@@ -2844,6 +2855,7 @@ fn unknown_requirement(
         relaxed_event: state.relaxed_event,
         unavailable: false,
         removed: false,
+        one_field: false,
         clause_only: false,
         unexported_by: None,
     }
@@ -6735,7 +6747,7 @@ fn ground(
                 g.missing
                     .push(format!("{key}: not exported by preceding query."));
             } else if r.removed {
-                record_stage(&mut dropped, r.field.clone(), r.stage_range);
+                record_stage(&mut dropped, (r.field.clone(), r.one_field), r.stage_range);
             }
             if lenient && let Some(source) = r.unexported_by {
                 if !matches!(source, Exporter::ForeignColumns(_))
@@ -8523,17 +8535,18 @@ fn ground(
         warnings.push(Diagnostic::warning("CQL_SELECTOR_REVIEW",
             format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
     }
-    let dropped = dropped.into_iter().map(|(field, location)| {
-        let diagnostic = warning_at(
-            "CQL_DROPPED_FIELD",
-            format!(
-                "{} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it.",
-                crate::language::ast::named_field(&field)
-            ),
-            location,
-        );
-        (field, diagnostic)
-    }).chain(lookup_members).collect();
+    let dropped = dropped
+        .into_iter()
+        .map(|((field, one_field), location)| {
+            let diagnostic = warning_at(
+                "CQL_DROPPED_FIELD",
+                language::validate::removed_field(&field, one_field),
+                location,
+            );
+            (field, diagnostic)
+        })
+        .chain(lookup_members)
+        .collect();
     (g, dropped, warnings, known_stars, explained_exports)
 }
 

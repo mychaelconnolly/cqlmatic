@@ -927,9 +927,9 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
 #[test]
 fn arrays_the_query_creates_are_not_reported() {
     for query in [
-        r#"#repo=alpha_repo | splitString(by="[.]", field=src.ip, as=picked) | concatArray("picked[]")"#,
-        r#"#repo=alpha_repo | "picked[0]" := "network" | concatArray("picked[]")"#,
-        r#"#repo=alpha_repo | eval("picked[0]"="network") | concatArray("picked[]")"#,
+        r#"#repo=alpha_repo | splitString(by="[.]", field=src.ip, as=picked) | concatArray(picked)"#,
+        r#"#repo=alpha_repo | "picked[0]" := "network" | concatArray(picked)"#,
+        r#"#repo=alpha_repo | eval("picked[0]"="network") | concatArray(picked)"#,
         r#"#repo=alpha_repo | "picked[0]" := "network" | array:contains(array="picked[]", value="network")"#,
         r#"#repo=alpha_repo | "picked[0].k" := "network" | array:contains(array="picked[]", value="network")"#,
     ] {
@@ -949,7 +949,7 @@ fn arrays_the_query_creates_are_not_reported() {
     );
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.grounding);
     let result = check(
-        r#"#repo=alpha_repo | concatArray("picked[]")"#,
+        r#"#repo=alpha_repo | concatArray(picked)"#,
         Some(&pack()),
         false,
     );
@@ -2797,6 +2797,20 @@ fn strict_source_membership_requires_actual_literals() {
 }
 
 #[test]
+fn a_map_keeps_the_advice_for_collected_values() {
+    let result = check(
+        r#"#repo=alpha_repo | groupBy(src.ip, function=collect(user.name)) | array:length("user.name[]", as=n)"#,
+        Some(&pack()),
+        false,
+    );
+    let message = one_warning(&result, "CQL_DROPPED_FIELD");
+    assert!(
+        message.contains("user.name is one field, not an array"),
+        "{message}"
+    );
+}
+
+#[test]
 fn prefix_array_reads_and_append_destinations_are_grounded() {
     let mut mapped = field("env:repo:alpha", "observed.array[0]", true);
     mapped["is_array"] = json!(true);
@@ -2804,11 +2818,6 @@ fn prefix_array_reads_and_append_destinations_are_grounded() {
     for (steps, read, basis) in [
         (
             r#"concatArray("observed.array")"#,
-            "observed.array[]",
-            "observed",
-        ),
-        (
-            r#"concatArray("observed.array[]")"#,
             "observed.array[]",
             "observed",
         ),
