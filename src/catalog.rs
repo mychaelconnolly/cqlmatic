@@ -2513,7 +2513,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("regex", Filter, ["regex"], ["regex"], ["regex":"r","field":"f","flags":"s","strict":"b","repeat":"b","limit":"i"]),
     function!("parseJson", Transform, ["field"], [], ["field":"F","prefix":"s","exclude":"F","include":"F","handleNull":"s","removePrefixes":"s[]","excludeEmpty":"b"]),
     function!("kvParse", Transform, ["field"], [], ["field":"F","as":"s","prefix":"s","excludeEmpty":"b","onDuplicate":"s","separator":"s","separatorPadding":"s","override":"b"]),
-    function!("lower", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s","type":"s"]),
+    function!("lower", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s"]),
     function!("upper", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s"]),
     function!("length", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
     function!("concat", Transform, ["field"], ["field"], ["field":"F","as":"s"]),

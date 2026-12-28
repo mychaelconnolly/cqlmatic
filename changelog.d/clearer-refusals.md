@@ -1,3 +1,3 @@
 - Check names the allowed limits and format codes, points to malformed time or regex text, and offers checked repairs for array names and output arguments.
-- Check flags a time zone that overrides the offset parsed by `parseTimestamp()`. The bundled catalog shows the `text:trim(string=...)` argument and the configurable `top` ceiling.
+- Check flags a time zone that overrides the offset parsed by `parseTimestamp()`. The bundled catalog shows the `text:trim(string=...)` argument and the configurable `top` ceiling. Use `locale=` to select a language in `lower()`.
 - Accept the first argument without its name in the three `bitfield:extractFlags` forms, `setField()` and both `text:editDistance` forms.

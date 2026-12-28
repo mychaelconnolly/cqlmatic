@@ -2593,14 +2593,6 @@
           "maximum": null,
           "default": "system locale",
           "omittable_name": false
-        },
-        {
-          "name": "type",
-          "choices": [],
-          "minimum": null,
-          "maximum": null,
-          "default": null,
-          "omittable_name": false
         }
       ]
     },

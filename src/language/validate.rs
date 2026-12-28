@@ -4338,6 +4338,8 @@ impl Checker<'_> {
                                 matches!(spec.name, "if" | "test") && !arguments.is_empty();
                             repaired_names = arguments.len() > 1;
                             repaired.extend(arguments);
+                        } else if (spec.name, name) == ("lower", "type") {
+                            diagnostic.message = "lower() has no 'type' argument. Use locale=\"en_US\" for a language or omit the argument.".into();
                         } else if matches!(
                             (spec.name, name),
                             ("partition", "by") | ("accumulate", "groupBy")
@@ -6205,9 +6207,6 @@ impl Checker<'_> {
                     false,
                 );
             }
-        }
-        if spec.name == "lower" && args.contains_key("type") {
-            self.emit("CQL_LOWER_TYPE", "The reference documents type but leaves its distinction from locale unresolved; verify the target behavior.", Some(c), true);
         }
         if spec.name == "getField" && !matches!(args.get("source"), Some(Value::String(_))) {
             self.emit(

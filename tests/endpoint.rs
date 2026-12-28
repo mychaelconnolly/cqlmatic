@@ -148,7 +148,7 @@ fn endpoint_signatures_accept_supported_forms_and_reject_invalid_arguments() {
         "format(\"%s\",field=user)",
         "rename([[user,principal],[host,endpoint]])",
         "rename([[user,\"#type\"]])",
-        "lower(user,type=en_US)",
+        "lower(user,locale=en_US)",
     ] {
         let r = check(q, false);
         let blocking = r.diagnostics.iter().any(app::is_unanswered_blocking);

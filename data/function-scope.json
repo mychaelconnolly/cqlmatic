@@ -5065,7 +5065,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "lower([as], field, [locale], [type])",
+          "signature": "lower([as], field, [locale])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
