@@ -2361,6 +2361,7 @@ impl<'a> Parser<'a> {
                 return p.fail(COLON_CALL, false);
             }
             if let Ok(name) = p.identifier() {
+                let bare_boolean = matches!(&p.input[start..p.pos], "true" | "false");
                 if p.rest().starts_with(":'")
                     && p.input[start..p.pos] == name
                     && let Some(error) = p.single_quoted_colon_error(&name)
@@ -2401,6 +2402,7 @@ impl<'a> Parser<'a> {
                 p.space();
                 for op in ["!=~", "=~", "!=", ">=", "<=", "=", ">", "<"] {
                     if p.rest().starts_with(op) {
+                        let binding = op == "=~";
                         p.pos += op.len();
                         p.check_field_name(start, &name)?;
                         p.advise_modulo_name(start, &name, false);
@@ -2419,6 +2421,16 @@ impl<'a> Parser<'a> {
                         };
                         let value_start = p.pos;
                         let value = p.comparison_pattern(start, &name, op)?;
+                        // A whole-stage regex binding can use these words as field names.
+                        if bare_boolean
+                            && !(binding
+                                && start == p.stage
+                                && matches!(value, Pattern::Regex { .. })
+                                && p.probe(p.pos, Self::ending))
+                        {
+                            let message = format!("Put the field on the left, as in `sampleFlag={name}`. If {name} is the field name, put it in double quotes.");
+                            return Err(syntax_failure(p.input, start..p.end(), message));
+                        }
                         let parameterized = p.has_open_parameter(value_start);
                         let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
@@ -2476,6 +2488,10 @@ impl<'a> Parser<'a> {
                     return Err(syntax_failure(p.input, range, message));
                 }
                 if p.keyword("like") {
+                    if bare_boolean {
+                        let message = format!("Put the field on the left, as in `sampleFlag like \"{name}\"`. If {name} is the field name, put it in double quotes.");
+                        return Err(syntax_failure(p.input, start..p.pos, message));
+                    }
                     p.check_field_name(start, &name)?;
                     p.space();
                     let value_start = p.pos;
@@ -3739,6 +3755,37 @@ impl<'a> Parser<'a> {
             false
         }
     }
+
+    fn reject_tight_negative_operator(&mut self, start: usize, value: &Value) -> Result<()> {
+        let Value::Number(number) = value else {
+            return Ok(());
+        };
+        if !number.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || self.input[start + 1..self.pos] != *number
+        {
+            return Ok(());
+        }
+        let Some(operator) = self.rest().chars().next().filter(|c| "+-*/".contains(*c)) else {
+            return Ok(());
+        };
+        let operand = self.pos + 1;
+        if self.probe(operand, |p| {
+            p.space();
+            if p.rest().starts_with(['[', '(', '"', '!']) || p.rest().starts_with("?{") {
+                return true;
+            }
+            let start = p.pos;
+            p.name_letters(start);
+            p.input[start..p.pos].contains('[') || (p.pos > start && p.rest().starts_with('('))
+        }) {
+            let message = format!(
+                "Put spaces around '{operator}' after a negative number, as in `x := -5 {operator} now()`."
+            );
+            return Err(syntax_failure(self.input, start..operand, message));
+        }
+        Ok(())
+    }
+
     fn expression_with_word_negation(
         &mut self,
         min: u8,
@@ -3792,7 +3839,16 @@ impl<'a> Parser<'a> {
                     && (p.rest().starts_with(query_space)
                         || p.rest().starts_with("//")
                         || p.rest().starts_with("/*"));
+                p.space();
+                if p.rest().starts_with('!') {
+                    return Err(syntax_failure(
+                        p.input,
+                        start..p.pos + 1,
+                        "Put parentheses around the negation after '-', as in `x := -(!a)`.".into(),
+                    ));
+                }
                 let value = p.expression_in_context(9, inner_context)?;
+                p.reject_tight_negative_operator(start, &value)?;
                 if separated
                     && (matches!(value, Value::Number(_))
                         || value.text().is_some_and(|text| super::plan::duration(text)

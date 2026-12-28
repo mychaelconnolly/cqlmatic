@@ -1,0 +1,2 @@
+- Check rejects bare Boolean literals on the left of filter comparisons and `like` filters.
+- Check asks for parentheses after unary minus before a negation and for spaces when tight arithmetic after a negative number would misread the next operand.
