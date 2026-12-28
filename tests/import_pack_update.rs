@@ -636,6 +636,71 @@ fn residual_planning_and_update_import_use_the_same_field_date() {
 }
 
 #[test]
+fn saved_query_results_use_the_field_date_across_map_updates() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut negative = measured(16, 10, Some(true), Some(false), "prov:imported-negative");
+    negative.data.fields[0]["observation_window"] = Value::Null;
+    reseal(&mut negative);
+    let mut initial = negative.clone();
+    initial.created_at = day(11);
+    initial.data.fields.clear();
+    reseal(&mut initial);
+    wf.import(&initial, None);
+    let imported = wf.import(&negative, Some("update"));
+    assert_eq!(Workflow::active(&imported).created_at, day(11));
+
+    let query_file = wf.0.join("observation.cql");
+    fs::write(
+        &query_file,
+        "#repo=example_repo #type=example_type | select([user]) | head(10)",
+    )
+    .unwrap();
+    let result_file = wf.0.join("observation.json");
+    write_json(&result_file, &json!({"result":[{"user":"sample"}]}));
+    let save = |start, end| {
+        wf.call(
+            json!({"kind":"import-query-observations", "query_file":query_file,
+            "result_file":result_file,"environment":target(),"source":selectors(),
+            "start":day(start),"end":day(end),"retrieved_at":day(end + 1),
+            "caller_assertion":"exact-query-result-target-window"}),
+        );
+    };
+    let check = |code, outcome| {
+        let output = wf
+            .command()
+            .args([
+                "check",
+                "#repo=example_repo #type=example_type | user=* | count()",
+                "--require-observed",
+                "--json",
+                "--inventory-state",
+            ])
+            .arg(wf.state())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], outcome, "{result}");
+    };
+    save(13, 14);
+    check(1, "needs-context");
+    save(17, 18);
+    check(0, "ready");
+
+    let mut daily = measured(19, 19, Some(true), Some(true), "prov:daily-source");
+    daily.data.fields.clear();
+    reseal(&mut daily);
+    let refreshed = wf.import(&daily, Some("update"));
+    assert_eq!(Workflow::active(&refreshed).created_at, day(19));
+    assert_eq!(
+        Workflow::active(&refreshed).data.fields,
+        negative.data.fields
+    );
+    check(0, "ready");
+}
+
+#[test]
 fn wide_imports_keep_one_compact_date_and_drop_it_when_fields_are_measured() {
     let make_wide = |pack: &mut Pack| {
         let template = pack.data.fields[0].clone();
