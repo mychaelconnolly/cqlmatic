@@ -494,6 +494,21 @@ impl Parser<'_> {
         }
     }
 
+    fn advise_time_modifier(&mut self, start: usize, end: usize, name: &str, text: &str) {
+        let interval = text
+            .strip_prefix('-')
+            .filter(|d| duration(d) && matches!(name, "start" | "earliest"))
+            .map(|d| {
+                format!(
+                    " Or remove the modifier and begin the query with setTimeInterval(start={d})."
+                )
+            })
+            .unwrap_or_default();
+        self.advise(OPERATOR, format!(
+            "This compares the {name} field. To select events by time, set the time range of the search.{interval}"
+        ), false, Some(start..end));
+    }
+
     pub(super) fn advise_borrowed_comparison(
         &mut self,
         start: usize,
@@ -506,6 +521,10 @@ impl Parser<'_> {
         let Pattern::Text(text) = value else {
             return false;
         };
+        if op == "=" && matches!(name, "start" | "end") && time_modifier(text) {
+            self.advise_time_modifier(start, end, name, text);
+            return true;
+        }
         if !self.input[value_start..end].starts_with(text.as_str()) {
             return false;
         }
@@ -540,17 +559,7 @@ impl Parser<'_> {
                 return true;
             }
             if matches!(name, "earliest" | "latest") && time_modifier(text) {
-                let with_interval = text.strip_prefix('-').filter(|s| duration(s));
-                let interval = if name == "earliest" {
-                    with_interval
-                        .map(|d| format!(" Or begin the query with setTimeInterval(start={d})."))
-                } else {
-                    None
-                }
-                .unwrap_or_default();
-                self.advise(OPERATOR, format!(
-                    "This compares the {name} field. To select events by time, set the time range of the search.{interval}"
-                ), false, Some(start..end));
+                self.advise_time_modifier(start, end, name, text);
                 return true;
             }
         }
@@ -1603,7 +1612,7 @@ pub(super) fn suppress_time_filters(
     steps: &mut [Step],
     advisories: &mut Vec<(usize, Advisory)>,
 ) {
-    for name in ["earliest", "latest"] {
+    for name in ["earliest", "latest", "start", "end"] {
         if source.contains(name) && steps.iter().any(|step| writes_field(step, name)) {
             clear_time_filters(steps, advisories, name);
         }

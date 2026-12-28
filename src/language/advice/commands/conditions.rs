@@ -58,7 +58,7 @@ fn any_operand(source: &str, test: impl Fn(&str, &str) -> bool) -> bool {
 
 pub(super) fn comparison(command: &str, body: &str) -> Option<String> {
     if command == "where" {
-        return where_condition(body, false).map(|condition| condition.form);
+        return where_condition(body, false, 0).map(|condition| condition.form);
     }
     if has_time_operand(body) {
         return None;
@@ -103,12 +103,15 @@ impl Condition {
     }
 }
 
-fn where_condition(body: &str, nested: bool) -> Option<Condition> {
+fn where_condition(body: &str, nested: bool, depth: usize) -> Option<Condition> {
+    if depth >= crate::contracts::MAX_DEPTH {
+        return None;
+    }
     let tokens = words(body);
     if let [group] = tokens.as_slice()
         && group.starts_with('(')
         && let Some(inner) = group.strip_suffix(')')
-        && let Some(condition) = where_condition(&inner[1..], false)
+        && let Some(condition) = where_condition(&inner[1..], false, depth + 1)
     {
         return Some(if condition.staged {
             condition
@@ -123,7 +126,7 @@ fn where_condition(body: &str, nested: bool) -> Option<Condition> {
         {
             let conditions: Vec<_> = tokens
                 .split(|token| token.eq_ignore_ascii_case(operator))
-                .map(|part| where_condition(&part.join(" "), true))
+                .map(|part| where_condition(&part.join(" "), true, depth + 1))
                 .collect::<Option<_>>()?;
             let staged = conditions.iter().any(|condition| condition.staged);
             if staged && operator == "or" {
