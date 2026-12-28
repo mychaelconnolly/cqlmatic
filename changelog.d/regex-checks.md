@@ -1,0 +1,5 @@
+- Check regexes containing escaped punctuation, spaces, or hexadecimal characters. Case-insensitive regexes can now include characters without case, such as typographic dashes. Class ranges above U+FFFF suggest listing the intended characters as alternatives.
+- Recognize named captures such as `source.ip` as query-produced fields in checks and result assessment. A name shared by multiple capture groups stays in scope as a conditional field.
+- Report the global regex flag when it is used in free text, a negated filter, an OR branch, or a match pattern.
+- Account for global regexes that can add rows after a limit. The checker can flag a downstream sort limit, and assessment no longer treats the added rows as inconsistent with the upstream limit.
+- Track repeated `regex()` captures as scalar fields. Bare field comparisons get the same guidance as first-match extraction, and assessment flags missing or null values in required captures.
