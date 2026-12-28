@@ -1107,6 +1107,7 @@ fn before_now(value: &Value) -> Option<u64> {
             call.args.first().and_then(|arg| length(&arg.value))
         }
         Value::Unary { op, value } if op == "-" && any(value, is_duration) => length(value),
+        Value::Word(word) => plan::duration_millis(word.strip_prefix('-')?),
         _ => None,
     }
 }
