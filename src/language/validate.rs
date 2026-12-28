@@ -12164,18 +12164,9 @@ fn compared_fields<'a>(filter: &'a Filter, fields: &mut Vec<&'a str>) -> bool {
     }
 }
 
-fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> bool {
-    fn included(function: &Value) -> BTreeSet<String> {
-        match function {
-            Value::Call(call) => catalog::resolve(call)
-                .filter(|r| matches!(r.function.name, "selectFromMax" | "selectFromMin"))
-                .and_then(|r| r.arguments.get("include").map(|v| catalog::fields(v)))
-                .unwrap_or_default(),
-            Value::Array(functions) => functions.iter().flat_map(included).collect(),
-            _ => BTreeSet::new(),
-        }
-    }
-    let last = pipeline
+/// The last step that writes fields or adds rows. The steps behind it only filter, order or cap.
+fn closing_step(pipeline: &Pipeline) -> Option<&Step> {
+    pipeline
         .steps
         .iter()
         .rev()
@@ -12189,9 +12180,66 @@ fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> boo
                                 .is_some_and(|r| regex_may_repeat(&r.arguments)))
             }
             _ => true,
-        });
+        })
+}
+
+/// Outputs of a closing `groupBy()` that are equal in every row of one key. A nested `groupBy()`
+/// returns several rows for a key and repeats the outputs of each outer level in all of them.
+fn repeated_outputs(pipeline: &Pipeline, keys: &BTreeSet<String>) -> BTreeSet<String> {
+    fn collect(call: &Call, keys: &BTreeSet<String>, outputs: &mut BTreeSet<String>) {
+        let Some(resolved) = catalog::resolve(call).filter(|r| r.function.name == "groupBy") else {
+            return;
+        };
+        let args = &resolved.arguments;
+        if !args
+            .get("field")
+            .is_some_and(|fields| catalog::fields(fields).is_subset(keys))
+        {
+            return;
+        }
+        let Some(functions) = args.get("function") else {
+            outputs.insert("_count".into());
+            return;
+        };
+        for function in functions.items() {
+            let Value::Call(inner) = function else {
+                continue;
+            };
+            if single_aggregate(function) {
+                outputs.extend(
+                    catalog::aggregate_outputs(inner)
+                        .into_iter()
+                        .flat_map(|o| o.0),
+                );
+            } else {
+                collect(inner, keys, outputs);
+            }
+        }
+    }
+    let mut outputs = BTreeSet::new();
+    if let Some(Step::Call(call)) = closing_step(pipeline)
+        && let Some(ambiguous) = catalog::grouped_overwrites(call)
+        && catalog::aggregate_outputs(call).is_some_and(|(all, _)| keys.is_subset(&all))
+    {
+        collect(call, keys, &mut outputs);
+        outputs.retain(|output| !ambiguous.contains(output));
+    }
+    outputs
+}
+
+fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> bool {
+    fn included(function: &Value) -> BTreeSet<String> {
+        match function {
+            Value::Call(call) => catalog::resolve(call)
+                .filter(|r| matches!(r.function.name, "selectFromMax" | "selectFromMin"))
+                .and_then(|r| r.arguments.get("include").map(|v| catalog::fields(v)))
+                .unwrap_or_default(),
+            Value::Array(functions) => functions.iter().flat_map(included).collect(),
+            _ => BTreeSet::new(),
+        }
+    }
     bounded_single(pipeline, false)
-        || matches!(last, Some(Step::Call(call)) if catalog::resolve(call).is_some_and(|resolved| {
+        || matches!(closing_step(pipeline), Some(Step::Call(call)) if catalog::resolve(call).is_some_and(|resolved| {
             let groups = resolved.arguments.get("field").map(|f| catalog::fields(f));
             resolved.function.name == "groupBy"
                 && groups.as_ref().is_some_and(|groups| {
@@ -12399,14 +12447,16 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
 
 fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<String> {
     let keys = catalog::fields(args.get("key").or(args.get("field"))?);
-    let one_row = matches!(
-        args.get("query"),
-        Some(Value::Query { pipeline, .. }) if subquery_one_row_per_key(pipeline, &keys)
-    );
-    if args.contains_key("max") || one_row {
+    if args.contains_key("max") {
         return None;
     }
-    let joined = &catalog::fields(args.get("include")?) - &keys;
+    let mut joined = &catalog::fields(args.get("include")?) - &keys;
+    if let Some(Value::Query { pipeline, .. }) = args.get("query") {
+        if subquery_one_row_per_key(pipeline, &keys) {
+            return None;
+        }
+        joined = &joined - &repeated_outputs(pipeline, &keys);
+    }
     ordered_comparison_after(joined, steps)
 }
 
@@ -12569,10 +12619,13 @@ fn matched_comparison(
             .get("mode")
             .and_then(|v| v.text())
             .is_none_or(|m| m.eq_ignore_ascii_case("string"));
-    if exact_match && subquery_one_row_per_key(table_query, &keys) {
-        return None;
+    let mut imported = &catalog::imported_fields("match", args, table_columns)? - &keys;
+    if exact_match {
+        if subquery_one_row_per_key(table_query, &keys) {
+            return None;
+        }
+        imported = &imported - &repeated_outputs(table_query, &keys);
     }
-    let imported = &catalog::imported_fields("match", args, table_columns)? - &keys;
     ordered_comparison_after(imported, steps)
 }
 

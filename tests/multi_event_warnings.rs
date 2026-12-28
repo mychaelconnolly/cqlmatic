@@ -208,6 +208,60 @@ fn join_to_a_subquery_with_one_row_per_key_is_quiet() {
 }
 
 #[test]
+fn an_outer_value_of_a_nested_grouping_is_equal_in_every_row_of_its_key() {
+    // One row for each user, host and process: `per_user` repeats in all rows of a user.
+    let grouped = "kind=alert | groupBy([user], limit=max, function=[count(host, distinct=true, as=per_user), groupBy([host], limit=max, function=[count(as=per_host), groupBy([process], limit=max, function=count(as=per_process))])])";
+    for (keys, field, warned) in [
+        ("[user]", "per_user", false),
+        ("[user]", "per_host", true),
+        ("[user]", "per_process", true),
+        ("[user, host]", "per_user", false),
+        ("[user, host]", "per_host", false),
+        ("[user, host]", "per_process", true),
+        // Rows of several users share a host.
+        ("[host]", "per_user", true),
+    ] {
+        for (query, code) in [
+            (
+                format!(
+                    "kind=login | join({{{grouped}}}, field={keys}, include=[{field}]) | {field} <= 3"
+                ),
+                "CQL_JOIN_MAX",
+            ),
+            (
+                format!(
+                    "defineTable(name=summary, query={{{grouped}}}, include=[*]) | kind=login | match(file=summary, field={keys}, include=[{field}], strict=false) | default(field={field}, value=0) | {field} <= 3"
+                ),
+                "CQL_MATCH_NROWS",
+            ),
+        ] {
+            let result = ready(&query);
+            assert_eq!(
+                messages(&result, code).len(),
+                usize::from(warned),
+                "{query}: {result:?}"
+            );
+        }
+    }
+    // A pattern can match the rows of several keys, and an overwritten output says nothing.
+    for query in [
+        format!(
+            "defineTable(name=summary, query={{{grouped}}}, include=[*]) | kind=login | match(file=summary, field=[user], include=[per_user], mode=glob) | per_user <= 3"
+        ),
+        format!(
+            "defineTable(name=summary, query={{{grouped} | per_user := per_process}}, include=[*]) | kind=login | match(file=summary, field=[user], include=[per_user]) | per_user <= 3"
+        ),
+    ] {
+        let result = ready(&query);
+        assert_eq!(
+            messages(&result, "CQL_MATCH_NROWS").len(),
+            1,
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn join_compared_on_its_own_key_is_quiet() {
     for query in [
         "kind=conn | join({flagged=true}, field=local_port, key=port, include=port) | port > 1023 | count()",
