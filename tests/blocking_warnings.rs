@@ -1884,3 +1884,61 @@ fn map_evidence_keeps_an_existing_scalar_after_an_array_split() {
     assert_eq!(mapped.outcome, Outcome::Ready, "{mapped:?}");
     assert!(!warning_codes(&mapped).contains(&"CQL_SPLIT_ARRAY_READ"));
 }
+
+#[test]
+fn earlier_field_reads_suppress_guessed_output_advice() {
+    silent_ready(&[
+        "_decoded=* | base64Decode(payload) | _decoded=accepted",
+        "previous := _decoded | base64Decode(payload) | _decoded=accepted",
+        "_decoded match { accepted => base64Decode(payload) | _decoded=accepted; * => * }",
+        "_decoded match { accepted => *; * => base64Decode(payload) | previous := _decoded }",
+    ]);
+    for query in [
+        "payload=* | base64Decode(payload) | _decoded=accepted",
+        "_other match { accepted => base64Decode(payload) | _decoded=accepted; * => * }",
+        "_other match { accepted => *; * => base64Decode(payload) | previous := _decoded }",
+    ] {
+        silent_warning(query, "CQL_DEFAULT_OUTPUT", "_base64Decode");
+    }
+    silent_warning(
+        r#"_decoded=* | createEvents(["{\"payload\":\"YWJj\"}"]) | parseJson() | base64Decode(payload) | _decoded=accepted"#,
+        "CQL_DEFAULT_OUTPUT",
+        "_base64Decode",
+    );
+}
+
+#[test]
+fn position_presence_guards_are_local_to_their_alternatives() {
+    let prefix = r#"text:positionOf(label,character="x",as=p)"#;
+    silent_ready(&[
+        &format!("{prefix} | (p=* p!=-1) or kind=heartbeat"),
+        &format!("{prefix} | (p=* (p!=-1 or kind=heartbeat)) or kind=note"),
+    ]);
+    for filter in [
+        "p!=-1 or (p=* kind=heartbeat)",
+        "(other=* p!=-1) or kind=heartbeat",
+    ] {
+        silent_warning(
+            &format!("{prefix} | {filter}"),
+            "CQL_TEXT_NEVER_WRITTEN",
+            "Write p=*",
+        );
+    }
+}
+
+#[test]
+fn element_writes_invalidate_array_distance_caps() {
+    let prefix = r#"text:editDistanceAsArray(label,references=["fern","moss"],maxDistance=3,asArray="scores[]")"#;
+    silent_ready(&[
+        &format!(r#"{prefix} | "scores[0].distance" := 10 | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[0]" := replacement | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[1].reference" := "pine" | scores[0].distance>3"#),
+        &format!(r#"{prefix} | scores := replacement | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[0].distance" := 10 | split(scores) | scores.distance>3"#),
+    ]);
+    silent_warning(
+        &format!(r#"{prefix} | "other[0].distance" := 10 | scores[0].distance>3"#),
+        "CQL_DISTANCE_CAP",
+        "never matches",
+    );
+}
