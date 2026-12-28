@@ -225,13 +225,7 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
             ));
             continue;
         };
-        let name = match (function.name, name) {
-            ("replace", "replacement") => "with",
-            ("kvParse", "prefix") => "as",
-            ("cidr" | "match" | "matchAsArray" | "readFile", "table") => "file",
-            ("join", "repo") => "view",
-            _ => name,
-        };
+        let name = function.canonical_argument(name);
         if resolved.arguments.contains_key(name) {
             resolved.diagnostics.push(Diagnostic::error(
                 "CQL_DUPLICATE_ARGUMENT",
@@ -672,6 +666,16 @@ impl Function {
             _ => ArgumentRole::Value,
         }
     }
+    pub(crate) fn canonical_argument<'a>(&self, name: &'a str) -> &'a str {
+        match (self.name, name) {
+            ("replace", "replacement") => "with",
+            ("kvParse", "prefix") => "as",
+            ("cidr" | "match" | "matchAsArray" | "readFile", "table") => "file",
+            ("join", "repo") => "view",
+            _ => name,
+        }
+    }
+
     pub fn argument_kind(&self, name: &str) -> Option<&'static str> {
         self.arguments
             .iter()

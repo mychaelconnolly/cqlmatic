@@ -158,6 +158,7 @@ fn check(
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
         diagnostics: Vec::new(),
+        argument_forms: BTreeMap::new(),
         stage_range: None,
         fields: BTreeSet::new(),
         held_input: BTreeSet::new(),
@@ -299,6 +300,34 @@ fn check(
         );
     }
     if advises && status != Acceptance::Accepted {
+        // Compute acceptance before hiding diagnostics caused by the original binding.
+        let mut shown = BTreeSet::new();
+        checker.diagnostics.retain_mut(|diagnostic| {
+            let Some(location) = &diagnostic.span else {
+                return true;
+            };
+            let site = (location.start, location.end);
+            let Some(form) = checker.argument_forms.get(&site) else {
+                return true;
+            };
+            if diagnostic.code == "CQL_TIME_BUCKET_SERIES_LIMIT" {
+                return form.has_series_limit_warning;
+            }
+            if diagnostic.severity != Severity::Error || !argument_form_code(&diagnostic.code) {
+                return true;
+            }
+            if !shown.insert(site) {
+                return false;
+            }
+            if !is_positional_error(&diagnostic.code) {
+                diagnostic.message = "Pass these arguments by name.".into();
+            }
+            diagnostic
+                .message
+                .push_str(&format!(" Write {}.", form.text));
+            diagnostic.span = Some(Box::new(span(query, form.start, site.1)));
+            true
+        });
         checker
             .diagnostics
             .sort_by_key(|d| d.severity != Severity::Error);
@@ -311,6 +340,28 @@ fn check(
         option_reads: checker.option_reads_by_stage,
     }
 }
+fn is_positional_error(code: &str) -> bool {
+    matches!(code, "CQL_ARGUMENT_COUNT" | "CQL_DUPLICATE_ARGUMENT")
+}
+
+fn argument_form_code(code: &str) -> bool {
+    is_positional_error(code)
+        || matches!(
+            code,
+            "CQL_ARGUMENT_REQUIRED"
+                | "CQL_ARGUMENT_TYPE"
+                | "CQL_ARGUMENT_VALUE"
+                | "CQL_ARGUMENT_RANGE"
+                | "CQL_AGGREGATE_REQUIRED"
+                | "CQL_SEQUENCE_AGGREGATE_ROWS"
+                | "CQL_WINDOW_WIDTH"
+                | "CQL_TABLE_NOT_DEFINED"
+                | "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION"
+                | "CQL_UNSUPPORTED_DURATION"
+                | "CQL_UNSUPPORTED_BUCKET_SPAN"
+        )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryContext {
     Plain,
@@ -651,6 +702,7 @@ struct Checker<'a> {
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
+    argument_forms: BTreeMap<(usize, usize), advice::ArgumentForm>,
     stage_range: Option<(usize, usize)>,
     fields: BTreeSet<String>,
     /// The fields that the events of this step hold, as far as the earlier steps tell.
@@ -4045,6 +4097,37 @@ impl Checker<'_> {
         } else {
             None
         };
+        if self.advises
+            && borrowed.is_none()
+            && (resolved
+                .diagnostics
+                .iter()
+                .any(|diagnostic| is_positional_error(&diagnostic.code))
+                // Several unnamed values are one list, so a missing argument can stand in it.
+                || matches!(c.args.first(), Some(Arg { name: None, value: Value::Array(items) }) if items.len() > 1)
+                    && resolved
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.code == "CQL_ARGUMENT_REQUIRED")
+                || c.args
+                    .iter()
+                    .filter(|arg| arg.name.is_none())
+                    .enumerate()
+                    .any(|(index, arg)| {
+                        spec.positional
+                            .get(index)
+                            .and_then(|name| spec.argument_kind(name))
+                            .is_some_and(|kind| !argument_type(&arg.value, kind))
+                    }))
+            && let Some(form) = advice::argument_form(
+                spec,
+                self.query,
+                c,
+                self.stage_range.map(|(start, _)| start),
+            )
+        {
+            self.argument_forms.insert((c.start, c.end), form);
+        }
         let mut borrowed_shown = false;
         let neighbor = if self.advises
             && spec.name == "neighbor"
@@ -4082,8 +4165,19 @@ impl Checker<'_> {
                     if std::mem::replace(&mut counted, true) {
                         continue;
                     }
-                    (diagnostic.message, repaired_count) =
-                        advice::unnamed_arguments(spec, self.query, c, false);
+                    (diagnostic.message, repaired_count) = advice::unnamed_arguments(
+                        spec,
+                        c,
+                        self.argument_forms.contains_key(&(c.start, c.end)),
+                        false,
+                    );
+                }
+                "CQL_DUPLICATE_ARGUMENT"
+                    if self.advises
+                        && !self.argument_forms.contains_key(&(c.start, c.end))
+                        && c.args.iter().any(|arg| arg.name.is_none()) =>
+                {
+                    diagnostic.message += &advice::other_arguments(spec);
                 }
                 "CQL_ARGUMENT_UNKNOWN" if self.advises => {
                     if repaired_names {
@@ -9030,7 +9124,7 @@ fn contains_holt_winters(value: &Value) -> bool {
     }
 }
 
-fn pipeline_aggregates(pipeline: &Pipeline, mut aggregated: bool) -> bool {
+pub(super) fn pipeline_aggregates(pipeline: &Pipeline, mut aggregated: bool) -> bool {
     for original_step in &pipeline.steps {
         let semantic_step = original_step.semantic();
         let step = semantic_step.as_ref();
@@ -10783,7 +10877,7 @@ pub(crate) fn reads_time_zone(format: &str) -> bool {
             .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
 }
 
-fn valid_timestamp_pattern(format: &str) -> bool {
+pub(super) fn valid_timestamp_pattern(format: &str) -> bool {
     if epoch_format(format) {
         return true;
     }
@@ -11138,7 +11232,7 @@ fn argument_type_message(name: &str, kind: &str, value: &Value) -> String {
     format!("Argument '{name}' requires {expected}.")
 }
 
-fn argument_type(v: &Value, kind: &str) -> bool {
+pub(super) fn argument_type(v: &Value, kind: &str) -> bool {
     if matches!(v, Value::Parameter(_))
         || matches!(
             v,

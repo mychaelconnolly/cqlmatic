@@ -426,7 +426,7 @@ fn malformed_plain_lists_are_refused() {
 #[test]
 fn order_spellings_get_advice_only_in_plain_sort_arguments() {
     for direction in ["ascending", "descending"] {
-        for end in 1..=direction.len() {
+        for end in 3..=direction.len() {
             let lower = &direction[..end];
             let upper = lower.to_ascii_uppercase();
             let mixed = format!("{}{}", lower[..1].to_ascii_uppercase(), &lower[1..]);
@@ -469,6 +469,17 @@ fn order_spellings_get_advice_only_in_plain_sort_arguments() {
                 }
             }
         }
+    }
+    // One or two letters are more likely a short field name.
+    for name in ["a", "as", "d", "de"] {
+        let query = format!("sort(sample_a, {name})");
+        let checked = check(&query, None, false);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            checked.diagnostics
+        );
     }
 }
 

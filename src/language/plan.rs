@@ -558,10 +558,12 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
             let mut call = Call::new(f.name, args);
             let query = call.render();
             call.end = query.len();
-            return Err(Diagnostic::error(
-                "CQL_ARGUMENT_COUNT",
-                super::advice::unnamed_arguments(f, &query, &call, true).0,
-            ));
+            let form = super::advice::argument_form(f, &query, &call, None);
+            let mut message = super::advice::unnamed_arguments(f, &call, form.is_some(), true).0;
+            if let Some(form) = form {
+                message.push_str(&format!(" Write {}.", form.text));
+            }
+            return Err(Diagnostic::error("CQL_ARGUMENT_COUNT", message));
         }
         let mut values = Vec::with_capacity(unnamed_count);
         let mut named = Vec::new();
