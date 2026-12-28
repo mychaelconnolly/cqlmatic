@@ -693,7 +693,7 @@ fn a_date_pattern_without_a_zone_needs_the_time_zone_of_the_event() {
         r#"select(due) | day := parseTimestamp("yyyy-MM-dd", field=due)"#.into(),
         r#"select(due) | parseTimestamp("yyyy-MM-dd'T'HH:mm:ss'Z'", field=due, as=day)"#.into(),
     ] {
-        diagnosed(&query, "CQL_DROPPED_FIELD", Outcome::NeedsFix);
+        diagnosed(&query, "CQL_TIMESTAMP_ZONE_MISSING", Outcome::NeedsFix);
         assert!(
             check(&query)
                 .diagnostics
@@ -704,13 +704,17 @@ fn a_date_pattern_without_a_zone_needs_the_time_zone_of_the_event() {
         );
     }
     let result = check(r#"select(due) | parseTimestamp("%Y-%m-%d", field=due, as=day)"#);
-    for code in ["CQL_TIME_FORMAT_LITERAL", "CQL_DROPPED_FIELD"] {
-        assert!(
-            result.diagnostics.iter().any(|d| d.code == code),
-            "{code}: {:?}",
-            result.diagnostics
-        );
-    }
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TIME_FORMAT_LITERAL")
+    );
+    assert!(!result.diagnostics.iter().any(|d| matches!(
+        d.code.as_str(),
+        "CQL_DROPPED_FIELD" | "CQL_TIMESTAMP_ZONE_MISSING"
+    )));
+
     for query in [
         format!("#type=example | {day}"),
         format!("select([due, @timezone]) | {day}"),

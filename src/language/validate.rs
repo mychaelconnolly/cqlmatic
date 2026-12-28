@@ -1,4 +1,4 @@
-use super::{advice, ast::*, function_list};
+use super::{advice, advice::silent_arguments, ast::*, function_list};
 use crate::{
     catalog::{self, Effect},
     contracts::*,
@@ -18,6 +18,7 @@ pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
     pub fields: BTreeSet<String>,
     pub dropped: BTreeSet<String>,
+    pub(crate) explained_outputs: ListedReads,
     pub(crate) option_reads: BTreeMap<(usize, usize), BTreeSet<String>>,
 }
 
@@ -247,6 +248,7 @@ fn check(
         stage_range: None,
         fields: BTreeSet::new(),
         held_input: BTreeSet::new(),
+        output_advice: silent_arguments::OutputAdvice::default(),
         rows_input: None,
         optional_reads: BTreeSet::new(),
         reads: BTreeSet::new(),
@@ -257,6 +259,7 @@ fn check(
         opaque_reads: false,
         default_reads: Vec::new(),
         dropped: BTreeSet::new(),
+        explained_outputs: BTreeMap::new(),
         projected_input: None,
         projected_origin_input: ProjectionOrigin::Projected,
         removed_input: BTreeSet::new(),
@@ -426,6 +429,7 @@ fn check(
         diagnostics: checker.diagnostics,
         fields: checker.fields,
         dropped: checker.dropped,
+        explained_outputs: checker.explained_outputs,
         option_reads: checker.option_reads_by_stage,
     }
 }
@@ -710,6 +714,7 @@ struct PipelineState {
     implicit_time: bool,
     times: TimeFields,
     silent: silent_functions::Outputs,
+    output_advice: silent_arguments::OutputAdvice,
     /// Fields that the events hold, as far as the steps so far tell.
     held: BTreeSet<String>,
     /// How many events can arrive at most.
@@ -766,6 +771,9 @@ impl PipelineState {
                 merged.projected = None;
             }
             merged.present.retain(|f| branch.present.contains(f));
+            if merged.output_advice != branch.output_advice {
+                merged.output_advice = silent_arguments::OutputAdvice::default();
+            }
         }
         let candidate_removed: BTreeSet<_> = branches
             .iter()
@@ -808,6 +816,7 @@ struct Checker<'a> {
     fields: BTreeSet<String>,
     /// The fields that the events of this step hold, as far as the earlier steps tell.
     held_input: BTreeSet<String>,
+    output_advice: silent_arguments::OutputAdvice,
     /// How many events can reach this step at most.
     rows_input: Option<u64>,
     reads: BTreeSet<String>,
@@ -820,6 +829,7 @@ struct Checker<'a> {
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
+    explained_outputs: ListedReads,
     projected_input: Option<BTreeSet<String>>,
     projected_origin_input: ProjectionOrigin,
     removed_input: BTreeSet<String>,
@@ -1412,6 +1422,23 @@ impl Checker<'_> {
                         .iter()
                         .any(|p| catalog::field_pattern_matches(p, field))
             });
+            if !removed.contains(field)
+                && !call.is_some_and(|call| call.name.eq_ignore_ascii_case("default"))
+                && !self.mapped_field.is_some_and(|mapped| mapped(field))
+                && !self
+                    .listed_reads
+                    .and_then(|listed| listed.get(&self.stage_range))
+                    .is_some_and(|fields| fields.contains(field))
+                && let Some((code, message)) = self.output_advice.message(field)
+            {
+                self.dropped.insert(field.clone());
+                self.explained_outputs
+                    .entry(self.stage_range)
+                    .or_default()
+                    .insert(field.clone());
+                self.emit(code, message, call, true);
+                continue;
+            }
             let unverified_time = origin == ProjectionOrigin::UnverifiedFileTime
                 && !self.timestamp_written
                 && !removed.contains(field)
@@ -1427,6 +1454,33 @@ impl Checker<'_> {
                         && (origin != ProjectionOrigin::ReadPersistedAggregation
                             || read.function == "tail"))
                 {
+                    continue;
+                }
+                if read.function == "parseTimestamp"
+                    && field == "@timezone"
+                    && self
+                        .diagnostics
+                        .iter()
+                        .rev()
+                        .take_while(|diagnostic| {
+                            diagnostic
+                                .span
+                                .as_ref()
+                                .is_some_and(|span| span.start >= read.start)
+                        })
+                        .any(|diagnostic| {
+                            (matches!(
+                                diagnostic.code.as_str(),
+                                "CQL_TIME_FORMAT_LITERAL" | "CQL_TIMESTAMP_ZONE_MISSING"
+                            ) || diagnostic.code == "CQL_ARGUMENT_VALUE"
+                                && diagnostic.message.starts_with("Invalid timestamp pattern"))
+                                && diagnostic
+                                    .span
+                                    .as_ref()
+                                    .is_some_and(|span| span.start == read.start)
+                        })
+                {
+                    missing_default = true;
                     continue;
                 }
                 let (code, message) = if from_file {
@@ -1606,6 +1660,10 @@ impl Checker<'_> {
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_option_reads = std::mem::take(&mut self.option_reads);
         let enclosing_regex_typos = std::mem::take(&mut self.regex_typos);
+        let enclosing_output_advice = std::mem::replace(
+            &mut self.output_advice,
+            std::mem::take(&mut state.output_advice),
+        );
         let enclosing_lookup_input = self.lookup_input.take();
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
@@ -1628,6 +1686,7 @@ impl Checker<'_> {
             mut implicit_time,
             times: _,
             silent: _,
+            output_advice: _,
             mut held,
             rows,
         } = state.clone();
@@ -1912,6 +1971,7 @@ impl Checker<'_> {
                     );
                     for pattern in positive_regexes(f) {
                         let captures = regex_outputs(pattern);
+                        self.output_advice.remember(&captures);
                         timestamp_written |= captures.contains("@timestamp");
                         for cap in &captures {
                             self.times.write(cap);
@@ -2120,6 +2180,8 @@ impl Checker<'_> {
                             implicit_time,
                             times: self.times.clone(),
                             silent: self.silent.clone(),
+                            output_advice: self.output_advice.clone(),
+                            held: held.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2149,6 +2211,7 @@ impl Checker<'_> {
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
                     self.silent = merged.silent;
+                    self.output_advice = merged.output_advice;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -2229,6 +2292,8 @@ impl Checker<'_> {
                             implicit_time,
                             times: self.times.clone(),
                             silent: self.silent.clone(),
+                            output_advice: self.output_advice.clone(),
+                            held: held.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2253,6 +2318,7 @@ impl Checker<'_> {
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
                     self.silent = merged.silent;
+                    self.output_advice = merged.output_advice;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -2728,9 +2794,25 @@ impl Checker<'_> {
                             }
                         }
                         "parsejson" | "kvparse" => {
+                            let still_missing_zone = self.known_absent("@timezone")
+                                && args.get("field").is_none_or(|value| {
+                                    catalog::static_field_name(value) == Some("@rawstring")
+                                })
+                                && !["prefix", "as", "separator"]
+                                    .iter()
+                                    .any(|name| args.contains_key(*name))
+                                && index
+                                    .checked_sub(1)
+                                    .and_then(|previous| p.steps.get(previous))
+                                    .is_some_and(|step| {
+                                        raw_events_without_timezone(step, spec.name == "parseJson")
+                                    });
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
+                            if still_missing_zone {
+                                removed.insert("@timezone".into());
+                            }
                         }
                         "definetable" | "remotetable" | "persistedaggregationtable" => {
                             if let Some(name) = args.get("name") {
@@ -3079,6 +3161,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            self.output_advice.advance(step, &held, &self.reads);
             regex_typos.retain(|(name, diagnostic)| {
                 if self.reads.contains(name) {
                     if !self
@@ -3198,6 +3281,7 @@ impl Checker<'_> {
         self.reads = enclosing_reads;
         self.option_reads = enclosing_option_reads;
         self.regex_typos = enclosing_regex_typos;
+        let output_advice = std::mem::replace(&mut self.output_advice, enclosing_output_advice);
         self.lookup_input = enclosing_lookup_input;
         self.default_reads = enclosing_default_reads;
         // The enclosing step may read fields inside this query.
@@ -3222,6 +3306,7 @@ impl Checker<'_> {
             implicit_time,
             times,
             silent,
+            output_advice,
             held,
             rows,
         };
@@ -4810,7 +4895,8 @@ impl Checker<'_> {
             .map(|(name, value)| (name.clone(), *value))
             .collect();
         self.array_name_values(c, spec.name, &known_args);
-        self.format_and_time_values(c, spec, &known_args);
+        self.format_and_time_values(c, spec, &args, &known_args);
+        self.literal_argument_advice(c, spec.name, &known_args);
         self.substring_positions(c, spec.name, &known_args);
         self.conversion_units(c, spec.name, &args);
         self.prefix_dot(c, spec.name, &known_args);
@@ -6074,9 +6160,7 @@ impl Checker<'_> {
                     if spec.field_pattern_argument(name) && pattern {
                         continue;
                     }
-                    if spec.name.starts_with("array:") && name == "array"
-                        || spec.name == "split" && name == "field"
-                    {
+                    if spec.array_path_argument(name) || spec.name == "split" && name == "field" {
                         self.array_input(&f);
                     } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
                     {
@@ -6146,6 +6230,9 @@ impl Checker<'_> {
             if kind == "r"
                 && let Some(pattern) = value.text()
             {
+                if matches!(value, Value::String(_)) {
+                    self.quoted_regex_argument(c, spec, name, pattern, &args);
+                }
                 if matches!(pattern, "." | "|" | "^" | "$") {
                     let escaped = quote(&format!("\\{pattern}"));
                     if spec.name == "splitString" && name == "by" {
@@ -6683,6 +6770,27 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
+            return;
+        }
+        for address in subnets.iter().filter_map(catalog::static_field_name) {
+            let address = address.trim();
+            if address.contains('/') {
+                continue;
+            }
+            let size = if address.contains(':') { 128 } else { 32 };
+            let message = format!(
+                "Without a prefix length, cidr() matches only {address}. Add a prefix length for a network, or write {address}/{size} for this one address."
+            );
+            if !address.contains(':')
+                && !address.split('.').all(|part| part.parse::<u8>() == Ok(0))
+                && address
+                    .rsplit_once('.')
+                    .is_some_and(|(_, last)| last.parse::<u8>() == Ok(0))
+            {
+                self.emit("CQL_CIDR_PREFIX_MISSING", message, Some(call), true);
+            } else {
+                self.info("CQL_CIDR_PREFIX_MISSING", message, Some(call));
+            }
         }
     }
 
@@ -7073,10 +7181,114 @@ impl Checker<'_> {
         }
     }
 
+    fn quoted_regex_argument(
+        &mut self,
+        call: &Call,
+        spec: &catalog::Function,
+        name: &str,
+        pattern: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        let Some((body, modifiers)) = silent_arguments::quoted_regex(
+            pattern,
+            text_pattern(pattern) == Some(TextPattern::Regex),
+        ) else {
+            return;
+        };
+        // In a path regex, an unanchored pattern can use slashes to match a path component.
+        let path = args
+            .get("field")
+            .and_then(|value| value.text())
+            .is_some_and(|field| {
+                field.split(['.', '_']).any(|part| {
+                    ["path", "url", "uri"]
+                        .iter()
+                        .any(|name| part.eq_ignore_ascii_case(name))
+                })
+            });
+        if modifiers.is_empty() && path && !body.starts_with('^') && !body.ends_with('$') {
+            return;
+        }
+        let mut flags_to_use = modifiers.replace('s', "d");
+        flags_to_use.retain(|flag| flag != 'g');
+        if let Some(Value::String(flags)) = args.get("flags") {
+            flags_to_use.push_str(flags);
+        }
+        let mut distinct = BTreeSet::new();
+        flags_to_use.retain(|flag| distinct.insert(flag));
+        let form = if flags_to_use.is_empty() {
+            format!("{name}={}", quote(body))
+        } else if spec.argument_kind("flags").is_some() {
+            format!("{name}={}, flags={}", quote(body), quote(&flags_to_use))
+        } else {
+            let inline = flags_to_use.replace('d', "s").replace('F', "");
+            let body = if inline.is_empty() {
+                body.to_owned()
+            } else {
+                format!("(?{inline}){body}")
+            };
+            format!("{name}={}", quote(&body))
+        };
+        let repeat = if spec.name == "regex" && modifiers.contains('g') {
+            " Use repeat=true to extract multiple matches."
+        } else {
+            ""
+        };
+        self.emit(
+            "CQL_PATTERN_AS_TEXT",
+            format!(
+                "{}() treats the enclosing slashes as part of the pattern. Write {form}.{repeat}",
+                spec.name
+            ),
+            Some(call),
+            true,
+        );
+    }
+
+    fn literal_argument_advice(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if function == "array:contains"
+            && let Some(Value::String(value)) = args.get("value")
+            && let Some(array) = args.get("array").and_then(|value| value.text())
+            && let Some(pattern) = silent_arguments::array_glob(value)
+        {
+            let array = format!("{}[]", array.trim_end_matches("[]"));
+            let message = format!(
+                "array:contains() treats the star as a character. For a pattern, write array:regex({}, regex={pattern}).",
+                quote(&array),
+            );
+            if value
+                .split_once(':')
+                .is_some_and(|(_, action)| action.contains('*'))
+            {
+                self.info("CQL_ARRAY_LITERAL_WILDCARD", message, Some(call));
+            } else {
+                self.emit("CQL_ARRAY_LITERAL_WILDCARD", message, Some(call), true);
+            }
+        }
+        if function == "in"
+            && let Some(values) = args
+                .get("values")
+                .and_then(|value| silent_arguments::comma_values(value))
+        {
+            self.emit(
+                "CQL_IN_COMMA_TEXT",
+                format!("in() compares this as one comma-containing value. To test several values, write values={values}."),
+                Some(call),
+                true,
+            );
+        }
+    }
+
     fn format_and_time_values(
         &mut self,
         call: &Call,
         spec: &catalog::Function,
+        all_args: &BTreeMap<String, &Value>,
         args: &BTreeMap<String, &Value>,
     ) {
         let function = spec.name;
@@ -7180,24 +7392,67 @@ impl Checker<'_> {
                             Some(call),
                             true,
                         );
+                    } else if let Some(replacement) = silent_arguments::time_month_minute(format) {
+                        self.emit(
+                            "CQL_TIME_FORMAT_LITERAL",
+                            format!("This formatTime pattern uses a month conversion for minutes or a minute conversion for the month. Use the pattern {}.", quote(&replacement)),
+                            Some(call),
+                            true,
+                        );
                     }
                     return;
                 }
             },
             ("parseTimestamp", Some(format)) => {
-                if !format.contains('\'')
-                    && let Some(replacement) = timestamp_pattern_replacement(format)
+                let supplies_zone =
+                    all_args.contains_key("timezone") || all_args.contains_key("timezoneField");
+                let missing_zone = !supplies_zone && self.known_absent("@timezone");
+                let repair = if epoch_format(format) {
+                    None
+                } else if !format.contains('\'') && format.contains('%') {
+                    timestamp_pattern_replacement(format).map(|pattern| {
+                        silent_arguments::timestamp_letters(&pattern).unwrap_or(pattern)
+                    })
+                } else if valid_timestamp_pattern(format) {
+                    silent_arguments::timestamp_letters(format)
+                } else {
+                    None
+                };
+                if let Some(replacement) = repair
                     && valid_timestamp_pattern(&replacement)
                 {
+                    let zone = if missing_zone && !reads_time_zone(&replacement) {
+                        " Add timezone=\"UTC\" or the zone of the source."
+                    } else {
+                        ""
+                    };
                     self.emit(
                         "CQL_TIME_FORMAT_LITERAL",
-                        format!("This parseTimestamp pattern can fail to write a timestamp. Use the pattern {}.", quote(&replacement)),
+                        format!("This parseTimestamp pattern can fail to write a timestamp. Use a complete date/time pattern such as {}.{zone}", quote(&replacement)),
                         Some(call),
                         true,
                     );
                     return;
                 }
                 if valid_timestamp_pattern(format) {
+                    if missing_zone && !reads_time_zone(format) {
+                        self.emit(
+                            "CQL_TIMESTAMP_ZONE_MISSING",
+                            "This pattern has no time zone and the event has no @timezone here, so parseTimestamp() writes nothing. Add timezone=\"UTC\" or the zone of the source.",
+                            Some(call),
+                            true,
+                        );
+                        return;
+                    }
+                    if !epoch_format(format)
+                        && let Some(iso) = silent_arguments::compact_offset(format)
+                    {
+                        self.info(
+                            "CQL_TIMESTAMP_OFFSET_PATTERN",
+                            format!("Z here matches an offset such as +0100. For a timestamp ending in the letter Z, use {}.", quote(&iso)),
+                            Some(call),
+                        );
+                    }
                     if let Some(zone) = args.get("timezone").and_then(|value| value.text())
                         && timezone_name(zone)
                         && timestamp_zone_directive(format)
@@ -7211,7 +7466,7 @@ impl Checker<'_> {
                     }
                     return;
                 }
-                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
+                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds. Put literal letters in single quotes."
             }
             ("duration", _)
                 if args
@@ -8269,23 +8524,34 @@ impl Checker<'_> {
                     }
                 }
                 if let Some(call) = c.filter(|call| call.name.eq_ignore_ascii_case("replace"))
-                    && let Some(replacement) = call
-                        .args
-                        .iter()
-                        .find(|arg| matches!(arg.name.as_deref(), Some("with" | "replacement")))
-                        .and_then(|arg| catalog::static_field_name(&arg.value))
-                    && let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                    && let Some(resolved) = catalog::resolve(call)
+                    && let Some(replacement) = resolved
+                        .arguments
+                        .get("with")
+                        .and_then(|value| catalog::static_field_name(value))
                 {
-                    self.emit(
-                        "CQL_ARGUMENT_VALUE",
-                        if index.is_empty() {
-                            "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
-                        } else {
-                            format!("Replacement reference ${index} has no matching regex capture.")
-                        },
-                        c,
-                        false,
-                    );
+                    if let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                    {
+                        self.emit(
+                            "CQL_ARGUMENT_VALUE",
+                            if index.is_empty() {
+                                "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
+                            } else {
+                                format!("Replacement reference ${index} has no matching regex capture.")
+                            },
+                            c,
+                            false,
+                        );
+                    } else if let Some(fixed) =
+                        silent_arguments::replacement_groups(replacement, info.capture_count)
+                    {
+                        self.emit(
+                            "CQL_REPLACE_BACKSLASH_GROUP",
+                            format!("A backslash before a digit does not substitute a capture. Write with={}.", quote(&fixed)),
+                            c,
+                            true,
+                        );
+                    }
                 }
                 if let Some(escape) = regex_path_escape(pattern) {
                     self.emit(
@@ -8300,6 +8566,28 @@ impl Checker<'_> {
             }
         }
     }
+}
+
+fn raw_events_without_timezone(step: &Step, json: bool) -> bool {
+    let Step::Call(call) = step else {
+        return false;
+    };
+    if !call.name.eq_ignore_ascii_case("createEvents") {
+        return false;
+    }
+    catalog::resolve(call)
+        .and_then(|resolved| resolved.arguments.get("rawstring").copied())
+        .is_some_and(|value| {
+            value.items().iter().all(|event| {
+                matches!(event, Value::String(raw)
+                if if json {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|event| event.is_object() && event.get("@timezone").is_none())
+                } else {
+                    !raw.contains("@timezone")
+                })
+            })
+        })
 }
 
 fn record_output(

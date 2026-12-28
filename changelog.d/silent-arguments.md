@@ -1,0 +1,4 @@
+- Explain when timestamp parsing lacks a time zone, and catch date pattern and month/minute conversion mistakes.
+- Flag regex delimiters and backslash capture references in quoted arguments.
+- Explain exact array membership, comma-separated membership values, and CIDR arguments that match a single host.
+- Identify scalar reads of split arrays and fields that a preceding parser or enrichment does not write.
