@@ -10587,10 +10587,10 @@ fn corrected_size_unit(unit: &str) -> Option<String> {
             ("bit", "bit"),
             (
                 "b",
-                if size == lower {
-                    "B"
+                if size.ends_with('b') && size != lower {
+                    "b"
                 } else {
-                    &size[size.len() - 1..]
+                    "B"
                 },
             ),
         ]
@@ -10751,7 +10751,7 @@ fn valid_conversion_target(unit: &str) -> bool {
     let (unit, rate) = unit
         .split_once('/')
         .map_or((unit, None), |(unit, rate)| (unit, Some(rate)));
-    unit.chars().all(|c| c.is_alphanumeric() || c == '_')
+    unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && rate.is_none_or(|rate| {
             matches!(
                 rate,
