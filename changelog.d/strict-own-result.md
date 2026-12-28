@@ -1,0 +1,1 @@
+- Strict checks can use a saved result from the exact query to ground fields when an event wildcard, regex, negation, or other comparison leaves the event selection unresolved.

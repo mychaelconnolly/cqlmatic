@@ -4278,6 +4278,10 @@
             "null"
           ]
         },
+        "exact_query_only": {
+          "description": "Strict grounding requires the original query when its event selection was unresolved.",
+          "type": "boolean"
+        },
         "fields": {
           "type": "array",
           "items": {

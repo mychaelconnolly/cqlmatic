@@ -321,10 +321,14 @@ fn pack(map: &Seen) -> Pack {
 
 /// Saves a result of one row, an event of this source, for a query. Some queries are refused.
 fn save(query: &str, source: [Name; 2], row: Value) -> Result<QueryObservation, Diagnostic> {
+    save_rows(query, source, json!([row]))
+}
+
+fn save_rows(query: &str, source: [Name; 2], rows: Value) -> Result<QueryObservation, Diagnostic> {
     let [repo, kind] = source.map(|x| (!x.is_empty()).then_some(x));
     QueryObservation::from_result(
         query.as_bytes(),
-        json!({ "result": [row] }).to_string().as_bytes(),
+        json!({ "result": rows }).to_string().as_bytes(),
         environment(),
         from_value(json!({"repo": repo, "type": kind})).unwrap(),
         "2026-02-01T00:00:00Z".into(),
@@ -824,4 +828,59 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
             }
         }
     }
+    let source = ["repo_b", ""];
+    let query = format!("#repo=repo_b {event}=Node*{suffix}");
+    assert!(save_rows(&query, source, json!([])).is_err());
+
+    let parameterized = format!("#repo=repo_b {event}=Node* hostName=?{{h=web1}}{suffix}");
+    let saved = save(&parameterized, source, row.clone()).unwrap();
+    let result = check_saved(&parameterized, true, None, &[saved]);
+    assert_eq!(result.outcome, Outcome::NeedsContext, "{parameterized}");
+
+    let changed = format!("{query} ");
+    let saved = save(&query, source, row).unwrap();
+    let owned = std::slice::from_ref(&saved);
+    let result = check_saved(&changed, true, None, owned);
+    assert_eq!(result.outcome, Outcome::NeedsContext, "{changed}");
+
+    let grouped = format!("#repo=repo_b {event}=Node* | groupBy(hostName)");
+    let result = save(&grouped, source, json!({"hostName": "web1", "_count": 1})).unwrap();
+    let analysis = check_saved(&grouped, true, None, &[result]);
+    assert!(analysis.grounding.basis["repo_b:*:hostName"].contains("query observation"));
+    assert!(
+        analysis
+            .grounding
+            .missing
+            .iter()
+            .any(|field| field.contains(event))
+    );
+
+    let old = pack(&vec![(source, "", vec![], "absent")]);
+    let result = check_saved(&query, true, Some(&old), owned);
+    assert_eq!(
+        outcome_without_filter_warnings(&result),
+        Outcome::Ready,
+        "{:?}",
+        result.grounding
+    );
+    let mut data = old.data;
+    let window = "2026-03-01T00:00:00Z/2026-03-08T00:00:00Z";
+    for provenance in &mut data.provenance {
+        provenance["observation_window"] = json!(window);
+        provenance["retrieved_at"] = json!("2026-03-09T00:00:00Z");
+    }
+    for field in &mut data.fields {
+        field["observation_window"] = json!(window);
+    }
+    let recent = Pack::new(environment(), "2026-03-10T00:00:00Z".into(), data).unwrap();
+    let result = check_saved(&query, true, Some(&recent), owned);
+    assert!(
+        result
+            .grounding
+            .missing
+            .iter()
+            .any(|field| field.contains("hostName")),
+        "{:?}",
+        result.grounding
+    );
 }

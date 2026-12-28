@@ -1015,6 +1015,9 @@ pub struct QueryObservation {
     pub source_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_family: Option<String>,
+    /// Strict grounding requires the original query when its event selection was unresolved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_query_only: bool,
     pub environment: EnvironmentId,
     pub query_sha256: String,
     pub result_sha256: String,
@@ -1977,6 +1980,10 @@ pub struct CensusSize {
 }
 
 impl QueryObservation {
+    fn exact_query_key(&self) -> Option<&str> {
+        self.exact_query_only.then_some(self.query_sha256.as_str())
+    }
+
     fn confirms_field_identity(&self, source_id: &str, req_path: &str, req_is_tag: bool) -> bool {
         self.source_id == source_id
             && self.fields.iter().any(|field| {
@@ -2629,6 +2636,10 @@ impl QueryObservation {
             id: String::new(),
             source_id: discovery::source_id(&source),
             event_family,
+            exact_query_only: retained.map_or_else(
+                || crate::app::has_unresolved_event_filter(&pipeline, &source),
+                |saved| saved.exact_query_only,
+            ),
             environment,
             query_sha256: sha256_hex(query),
             result_sha256: sha256_hex(result),
@@ -6515,6 +6526,7 @@ impl InventoryState {
         for capture in &self.captured_observations {
             if capture.source_id == candidate.source_id
                 && capture.event_family == candidate.event_family
+                && capture.exact_query_key() == candidate.exact_query_key()
                 && capture.capture_rank()? > rank
             {
                 show_fields(&mut shown, capture);
@@ -6535,7 +6547,11 @@ impl InventoryState {
         for (_, index) in captures.into_iter().rev() {
             let capture = &self.captured_observations[index];
             let fields = shown
-                .entry((&capture.source_id, &capture.event_family))
+                .entry((
+                    &capture.source_id,
+                    &capture.event_family,
+                    capture.exact_query_key(),
+                ))
                 .or_default();
             if fields_shown(fields, capture) {
                 covered.insert(index);
