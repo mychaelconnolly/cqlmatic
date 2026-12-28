@@ -1,4 +1,4 @@
-use super::ast::*;
+use super::{advice, ast::*};
 use crate::{
     catalog::{self, Effect},
     contracts::*,
@@ -33,6 +33,20 @@ pub(crate) fn validate_with_pattern_samples(
     query: &str,
     pattern_samples: PatternSamples<'_>,
 ) -> Report {
+    check(pipeline, query, pattern_samples, true)
+}
+
+/// Whether the query is accepted, found without advice, so that advice can try what it suggests.
+pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
+    check(pipeline, query, None, false).status == Acceptance::Accepted
+}
+
+fn check(
+    pipeline: &Pipeline,
+    query: &str,
+    pattern_samples: PatternSamples<'_>,
+    advises: bool,
+) -> Report {
     let mut checker = Checker {
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
@@ -62,6 +76,7 @@ pub(crate) fn validate_with_pattern_samples(
         narrowed: false,
         aggregate_input: false,
         after_aggregate: false,
+        late_text: None,
         ordered_input: false,
         aggregate_parents: vec![],
         enclosed_queries: 0,
@@ -71,6 +86,7 @@ pub(crate) fn validate_with_pattern_samples(
         time_interval_seen: false,
         in_branch: false,
         pattern_samples,
+        advises,
         written: BTreeSet::new(),
     };
     let mut state = PipelineState::default();
@@ -446,6 +462,9 @@ struct Checker<'a> {
     narrowed: bool,
     aggregate_input: bool,
     after_aggregate: bool,
+    /// The advice about the words of this stage, until the one error about a text search behind an
+    /// aggregate takes it.
+    late_text: Option<String>,
     ordered_input: bool,
     aggregate_parents: Vec<&'static str>,
     enclosed_queries: usize,
@@ -455,6 +474,8 @@ struct Checker<'a> {
     time_interval_seen: bool,
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
+    /// Whether messages name the CQL form to write instead.
+    advises: bool,
     /// Fields that the query wrote itself so far, in any of its pipelines.
     written: BTreeSet<String>,
 }
@@ -479,6 +500,13 @@ impl Checker<'_> {
             d.reference = catalog::function(&c.name).map(|f| f.reference_id.into());
         }
         self.diagnostics.push(d);
+    }
+    /// What to write instead of a function that CQL does not have, as the end of a message.
+    fn foreign_function(&self, c: &Call, scalar: bool) -> String {
+        self.advises
+            .then(|| advice::foreign_function(self.query, c, scalar))
+            .flatten()
+            .unwrap_or_default()
     }
     fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
         if self.in_branch || args.contains_key("strict") {
@@ -518,13 +546,20 @@ impl Checker<'_> {
     }
     fn free_text(&mut self, call: Option<&Call>) {
         self.opaque_reads = true;
-        if self.after_aggregate {
-            self.emit(
-                "CQL_FREE_TEXT_AFTER_AGGREGATE",
-                "Free-text filters must precede the first aggregate; use a field comparison after aggregation.",
-                call,
-                false,
-            );
+        if self.after_aggregate
+            && let Some(advice) = self.late_text.take()
+        {
+            let message = self
+                .stage_range
+                .filter(|_| self.advises)
+                .and_then(|(start, end)| {
+                    let stage = &self.query[start..end];
+                    advice::late_text(stage, &advice, self.projected_input.as_ref())
+                })
+                .unwrap_or_else(|| {
+                    "Free-text filters must precede the first aggregate; use a field comparison after aggregation.".into()
+                });
+            self.emit("CQL_FREE_TEXT_AFTER_AGGREGATE", message, call, false);
         }
     }
     fn unsupported(
@@ -798,6 +833,7 @@ impl Checker<'_> {
                 .get(index)
                 .filter(|range| !range.is_empty())
                 .map(|range| (range.start, range.end));
+            self.late_text = Some(String::new());
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
                     && matches!(
@@ -808,6 +844,7 @@ impl Checker<'_> {
                             | "CQL_FIELD_EXISTS_TEXT"
                     )
                 {
+                    self.late_text = Some(advice.message.clone());
                     continue;
                 }
                 // A name that an earlier step wrote is one field for certain.
@@ -1283,9 +1320,13 @@ impl Checker<'_> {
                 Step::Call(c) => {
                     let Some(spec) = catalog::function(&c.name) else {
                         lower = None;
+                        let advice = self.foreign_function(c, false);
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
-                            format!("Function '{}' is outside profile {PROFILE}.", c.name),
+                            format!(
+                                "Function '{}' is outside profile {PROFILE}.{advice}",
+                                c.name
+                            ),
                             Some(c),
                             false,
                         );
@@ -2049,6 +2090,12 @@ impl Checker<'_> {
                         && let Some(advice) = numeric_date_advice(text)
                     {
                         message += &format!(" {advice}");
+                    } else if let Pattern::Text(text) = value
+                        && self.advises
+                        && let Some((start, end)) = self.stage_range
+                        && let Some(advice) = advice::unequal(self.query, start..end, field, text)
+                    {
+                        message += &format!(" {advice}");
                     }
                     self.emit("CQL_NUMERIC_FILTER", message, None, false);
                 }
@@ -2470,9 +2517,10 @@ impl Checker<'_> {
     ) -> BTreeMap<String, &'a Value> {
         let Some(resolved) = catalog::resolve(c) else {
             self.opaque_reads = true;
+            let advice = self.foreign_function(c, scalar);
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
-                format!("Function '{}' is outside this profile.", c.name),
+                format!("Function '{}' is outside this profile.{advice}", c.name),
                 Some(c),
                 false,
             );
@@ -2498,7 +2546,22 @@ impl Checker<'_> {
                 }
             }
         }
+        let mut counted = false;
         for mut diagnostic in resolved.diagnostics {
+            match diagnostic.code.as_str() {
+                "CQL_ARGUMENT_COUNT" if self.advises => {
+                    // One message covers all the arguments of the call.
+                    if std::mem::replace(&mut counted, true) {
+                        continue;
+                    }
+                    diagnostic.message = advice::unnamed_arguments(spec, self.query, c);
+                }
+                "CQL_ARGUMENT_UNKNOWN" if self.advises => {
+                    diagnostic.message +=
+                        &advice::unknown_argument(spec, self.query, c).unwrap_or_default();
+                }
+                _ => {}
+            }
             diagnostic.span = self.location(Some(c));
             diagnostic.reference = Some(spec.reference_id.into());
             self.diagnostics.push(diagnostic);
@@ -3500,6 +3563,9 @@ impl Checker<'_> {
                 } else {
                     Self::emit
                 };
+                let advice = (self.advises && spec.name == "sort" && name == "field")
+                    .then(|| advice::sort_order(value))
+                    .flatten();
                 emit(
                     self,
                     if complex {
@@ -3507,7 +3573,9 @@ impl Checker<'_> {
                     } else {
                         "CQL_ARGUMENT_TYPE"
                     },
-                    format!("Argument '{name}' does not match profile type '{kind}'."),
+                    advice.unwrap_or_else(|| {
+                        format!("Argument '{name}' does not match profile type '{kind}'.")
+                    }),
                     Some(c),
                     false,
                 );
@@ -4946,9 +5014,16 @@ impl Checker<'_> {
     fn regex(&mut self, pattern: &str, flags: &str, c: Option<&Call>, reject_capture: bool) {
         if c.is_none() {
             if !super::parser::valid_literal_regex_flags(flags) {
+                let path = self
+                    .stage_range
+                    .filter(|_| self.advises)
+                    .and_then(|(start, end)| {
+                        advice::path_flags(self.query, start..end, &format!("/{pattern}/{flags}"))
+                    })
+                    .map_or_else(String::new, |advice| format!(" {advice}"));
                 self.emit(
                     "CQL_REGEX_FLAGS",
-                    "Regex literal flags must be g, m, i, d or F.",
+                    format!("Regex literal flags must be g, m, i, d or F.{path}"),
                     c,
                     false,
                 );

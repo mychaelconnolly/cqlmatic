@@ -1,0 +1,1059 @@
+use cqlmatic::{
+    app,
+    contracts::{Analysis, CheckRequest, Context, Diagnostic, Outcome, Severity},
+};
+use std::time::{Duration, Instant};
+
+fn check(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
+fn refused(result: &Analysis) -> bool {
+    matches!(result.outcome, Outcome::Invalid | Outcome::Unsupported)
+}
+
+fn first_error(query: &str) -> Diagnostic {
+    let result = check(query);
+    assert!(refused(&result), "{query} is accepted");
+    result
+        .diagnostics
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == Severity::Error)
+        .expect("a refused query has an error")
+}
+
+/// The part of the query that the error marks, in bytes.
+fn marked(query: &str, error: &Diagnostic) -> std::ops::Range<usize> {
+    let span = error.span.as_ref().expect(query);
+    span.start..span.end
+}
+
+type Row = (&'static str, &'static str, &'static str);
+
+/// Queries, a part of the message, and a CQL form in it that can take the place of the marked part.
+const REPLACED: &[Row] = &[
+    // Calculated values.
+    (
+        "length(CommandLine) > 100",
+        "with a fixed value",
+        "test(length(CommandLine) > 100)",
+    ),
+    (
+        "lower(user) == \"bob\"",
+        "a calculated value",
+        "test(lower(user) == \"bob\")",
+    ),
+    (
+        "lower(user) = \"bob\"",
+        "a calculated value",
+        "test(lower(user) == \"bob\")",
+    ),
+    ("(a + b) > 5", "a calculated value", "test((a + b) > 5)"),
+    (
+        "bytes / 1024 > 10",
+        "a calculated value",
+        "test(bytes / 1024 > 10)",
+    ),
+    (
+        "(bytes / 1024) > 10",
+        "a calculated value",
+        "test((bytes / 1024) > 10)",
+    ),
+    (
+        "now() - @timestamp > 1h",
+        "a calculated value",
+        "test(now() - @timestamp > 3600000)",
+    ),
+    (
+        "not length(user) > 5",
+        "a calculated value",
+        "test(length(user) > 5)",
+    ),
+    (
+        "abs(x) > 5",
+        "a calculated value",
+        "test(length(CommandLine) > 100)",
+    ),
+    ("count() > 5", "the result of count()", "count() | _count>5"),
+    (
+        "sum(bytes) >= 5",
+        "the result of sum()",
+        "sum(bytes) | _sum>=5",
+    ),
+    (
+        "groupBy(user) | count() > 5",
+        "has the result in a field",
+        "_count>5",
+    ),
+    // Signs.
+    ("x == 5", "A filter has no == sign", "x=5"),
+    ("user == \"bob\"", "A filter has no == sign", "user=\"bob\""),
+    ("user == /^bob/i", "A filter has no == sign", "user=/^bob/i"),
+    (
+        "user <> \"bob\"",
+        "A filter has no <> sign",
+        "user!=\"bob\"",
+    ),
+    ("x => 5", "A filter has no => sign", "x>=5"),
+    ("x =< 5", "A filter has no =< sign", "x<=5"),
+    (
+        "user = !\"bob\"",
+        "A filter has no = ! sign",
+        "user!=\"bob\"",
+    ),
+    (
+        "user! = \"bob\"",
+        "A filter has no ! = sign",
+        "user!=\"bob\"",
+    ),
+    (
+        "-user=\"bob\"",
+        "A minus sign excludes nothing",
+        "not user=\"bob\"",
+    ),
+    ("a == b", "For the text b", "a=b"),
+    ("a == b", "For another field", "test(a == b)"),
+    ("user-agent=\"x\"", "with - in it", "\"user-agent\"=\"x\""),
+    // Lists.
+    (
+        "user in (\"a\", \"b\")",
+        "no in operator",
+        "in(user, values=[\"a\", \"b\"])",
+    ),
+    (
+        "user not in (\"a\", \"b\")",
+        "no in operator",
+        "!in(user, values=[\"a\", \"b\"])",
+    ),
+    (
+        "user !in (\"a\", \"b\")",
+        "no in operator",
+        "!in(user, values=[\"a\", \"b\"])",
+    ),
+    (
+        "user IN [HIGH, 'LOW']",
+        "no in operator",
+        "in(user, values=[\"HIGH\", \"LOW\"])",
+    ),
+    ("port in [1..5]", "For a range", "(port>=1 port<=5)"),
+    (
+        "port not in [1 TO 5]",
+        "For a range",
+        "not (port>=1 port<=5)",
+    ),
+    (
+        "src_ip in 10.0.0.0/8",
+        "a network",
+        "cidr(src_ip, subnet=\"10.0.0.0/8\")",
+    ),
+    (
+        "src_ip in (\"10.0.0.0/8\", \"192.168.0.0/16\")",
+        "a network",
+        "cidr(src_ip, subnet=[\"10.0.0.0/8\", \"192.168.0.0/16\"])",
+    ),
+    ("\"x\" in user", "text inside a field", "user=\"*x*\""),
+    (
+        "user = (\"a\" or \"b\")",
+        "with one value",
+        "in(user, values=[\"a\", \"b\"])",
+    ),
+    (
+        "user=(bob|alice)",
+        "with one value",
+        "in(user, values=[\"bob\", \"alice\"])",
+    ),
+    (
+        "user != [bob, alice]",
+        "with one value",
+        "!in(user, values=[\"bob\", \"alice\"])",
+    ),
+    (
+        "port=80,443",
+        "with one value",
+        "in(port, values=[80, 443])",
+    ),
+    (
+        "user=\"bob\",\"alice\"",
+        "with one value",
+        "in(user, values=[\"bob\", \"alice\"])",
+    ),
+    (
+        "user=in([\"a\", \"b\"])",
+        "with one value",
+        "in(user, values=[\"a\", \"b\"])",
+    ),
+    // Times.
+    (
+        "@timestamp > now() - 1h",
+        "cannot calculate a time",
+        "test(@timestamp > now() - 3600000)",
+    ),
+    (
+        "other < now() - 3600000",
+        "cannot calculate a time",
+        "test(other < now() - 3600000)",
+    ),
+    // Ranges.
+    ("5 < a < 10", "A comparison has one sign", "(a>5 a<10)"),
+    (
+        "port>80<=90",
+        "A comparison has one sign",
+        "(port>80 port<=90)",
+    ),
+    // Results, groups and order.
+    ("count() as n", "names its result with as=", "count(as=n)"),
+    (
+        "sum(bytes) as total",
+        "names its result with as=",
+        "sum(bytes, as=total)",
+    ),
+    (
+        "groupBy(user) as x",
+        "names its result with as=",
+        "groupBy(user, function=count(as=x))",
+    ),
+    (
+        "groupBy(user, function=count() as n)",
+        "names its result with as=",
+        "count(as=n)",
+    ),
+    (
+        "count(user as n)",
+        "names its result with as=",
+        "count(user, as=n)",
+    ),
+    ("x = count()", "names its result with as=", "count(as=x)"),
+    (
+        "sum(bytes) by user",
+        "groups with groupBy()",
+        "groupBy([user], function=sum(bytes))",
+    ),
+    (
+        "count() as n by a, b",
+        "groups with groupBy()",
+        "groupBy([a, b], function=count(as=n))",
+    ),
+    (
+        "rename(a as b)",
+        "an argument of its own",
+        "rename(field=a, as=b)",
+    ),
+    (
+        "sort(_count desc)",
+        "The order is an argument",
+        "sort(_count, order=desc)",
+    ),
+    (
+        "sort(a DESC, limit=5)",
+        "The order is an argument",
+        "sort(a, order=desc, limit=5)",
+    ),
+    (
+        "count(distinct user)",
+        "distinct is an argument",
+        "count(user, distinct=true)",
+    ),
+    // Assignments and calculations.
+    (
+        "x := case { a > 5 => \"x\"; * => \"y\" }",
+        "case is a step",
+        "case { a>5 | x := \"x\"; * | x := \"y\" }",
+    ),
+    ("x += 1", "no += sign", "x := x + 1"),
+    ("x := a ** 2", "no ** operator", "math:pow(a, exponent=2)"),
+    ("x := a ^ 2", "no ^ operator", "math:pow(a, exponent=2)"),
+    (
+        "x := a . b",
+        "A dot does not join text",
+        "format(\"%s%s\", field=[a, b])",
+    ),
+    ("x = now()", "To calculate x", "x := now()"),
+    ("x = a / 2", "To compare the two", "test(x == a / 2)"),
+    ("eval x := 5", "needs no eval", "x := 5"),
+    ("eval(x := 5)", "needs no eval", "x := 5"),
+    ("eval x = a / 2", "needs no eval", "x := a / 2"),
+    // Commands with a list of fields.
+    (
+        "table user, host",
+        "A step is a function call",
+        "table([user, host])",
+    ),
+    (
+        "fields user, host",
+        "A step is a function call",
+        "select([user, host])",
+    ),
+    (
+        "project user, host",
+        "A step is a function call",
+        "select([user, host])",
+    ),
+    (
+        "SELECT user, host",
+        "A step is a function call",
+        "select([user, host])",
+    ),
+    (
+        "dedup user, host",
+        "A step is a function call",
+        "groupBy([user, host])",
+    ),
+    (
+        "sort a, b desc",
+        "A step is a function call",
+        "sort([a, b], order=desc)",
+    ),
+    // Regexes as arguments.
+    (
+        "x := if(FileName=/tor$/i, then=1, else=0)",
+        "= gives an argument its name",
+        "regex(\"tor$\", field=FileName, flags=\"i\")",
+    ),
+    (
+        "regex(/tor$/i, field=a)",
+        "in double quotes",
+        "regex(\"tor$\", flags=\"i\", field=a)",
+    ),
+    ("test(a=/x/)", "write a filter", "a=/x/"),
+];
+
+/// Calls and comparisons that parse, with the same columns.
+const CHECKED: &[Row] = &[
+    // Comparisons by size.
+    ("a > b", "To compare two fields", "test(a > b)"),
+    ("a > 5*1024", "with a calculated value", "test(a > 5*1024)"),
+    ("5 < a", "The field stands first", "a>5"),
+    ("a > 1h", "with a time span", "test(a > 3600000)"),
+    (
+        "@timestamp > ago(1h)",
+        "cannot calculate a time",
+        "test(@timestamp > now() - 3600000)",
+    ),
+    (
+        "@timestamp > -1h",
+        "cannot calculate a time",
+        "test(@timestamp > now() - 3600000)",
+    ),
+    // Arguments without their names.
+    (
+        "in(a, [\"x\", \"y\"])",
+        "only field can stand",
+        "in(a, values=[\"x\", \"y\"])",
+    ),
+    (
+        "in(a, \"x\", \"y\")",
+        "only field can stand",
+        "in(a, values=[\"x\", \"y\"])",
+    ),
+    (
+        "array:contains(\"a[]\", \"x\")",
+        "only array can stand",
+        "array:contains(\"a[]\", value=\"x\")",
+    ),
+    (
+        "if(a > 5, \"x\", \"y\")",
+        "only condition can stand",
+        "if(a > 5, then=\"x\", else=\"y\")",
+    ),
+    (
+        "top(user, 10)",
+        "only field can stand",
+        "top(user, limit=10)",
+    ),
+    (
+        "sort(_count, desc)",
+        "only field can stand",
+        "sort(_count, order=desc)",
+    ),
+    (
+        "sort(a, b, desc)",
+        "only field can stand",
+        "sort([a, b], order=desc)",
+    ),
+    ("rename(a, b)", "only field can stand", "rename(a, as=b)"),
+    ("drop(a, b)", "only fields can stand", "drop([a, b])"),
+    (
+        "concat(a, b, as=c)",
+        "only field can stand",
+        "concat([a, b], as=c)",
+    ),
+    (
+        "groupBy(a, b, count())",
+        "only field can stand",
+        "groupBy([a, b], function=count())",
+    ),
+    (
+        "timeChart(1h, count())",
+        "only series can stand",
+        "timeChart(span=1h, function=count())",
+    ),
+    (
+        "bucket(1h, count())",
+        "only span can stand",
+        "bucket(1h, function=count())",
+    ),
+    (
+        "cidr(ip, \"10.0.0.0/8\")",
+        "only field can stand",
+        "cidr(ip, subnet=\"10.0.0.0/8\")",
+    ),
+    (
+        "math:mod(x, 3)",
+        "only field can stand",
+        "math:mod(x, divisor=3)",
+    ),
+    // Names that a function does not have.
+    ("sort(by=_count)", "Unknown 'sort' argument", "sort(_count)"),
+    (
+        "rename(a=b)",
+        "Unknown 'rename' argument",
+        "rename(field=a, as=b)",
+    ),
+    ("test(a=5)", "== instead of =", "test(a == 5)"),
+    (
+        "if(a=5, then=1, else=0)",
+        "== instead of =",
+        "if(a == 5, then=1, else=0)",
+    ),
+    // The order of sort().
+    (
+        "sort(-_count)",
+        "the names of fields",
+        "sort(_count, order=desc)",
+    ),
+    (
+        "sort(desc(_count))",
+        "the names of fields",
+        "sort(_count, order=desc)",
+    ),
+    // Functions of other languages.
+    ("isnull(a)", "'isnull' is outside", "not a=*"),
+    ("isNotNull(a)", "'isNotNull' is outside", "a=*"),
+    ("isempty(a)", "'isempty' is outside", "(not a=* or a=\"\")"),
+    ("isnotempty(a)", "'isnotempty' is outside", "(a=* a!=\"\")"),
+    (
+        "cidrmatch(\"10.0.0.0/8\", ip)",
+        "'cidrmatch' is outside",
+        "cidr(ip, subnet=\"10.0.0.0/8\")",
+    ),
+    (
+        "ipv4_is_private(ip)",
+        "'ipv4_is_private' is outside",
+        "cidr(ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
+    ),
+    ("limit(10)", "'limit' is outside", "head(10)"),
+    ("take(10)", "'take' is outside", "head(10)"),
+    (
+        "bin(1h)",
+        "'bin' is outside",
+        "bucket(span=1h, function=count())",
+    ),
+    ("tolower(a)", "'tolower' is outside", "lower(a)"),
+    ("lcase(a)", "'lcase' is outside", "lower(a)"),
+    ("toupper(a)", "'toupper' is outside", "upper(a)"),
+    ("strlen(a)", "'strlen' is outside", "length(a)"),
+    ("len(a)", "'len' is outside", "length(a)"),
+    (
+        "dcount(user)",
+        "'dcount' is outside",
+        "count(user, distinct=true)",
+    ),
+    (
+        "iff(a > 5, 1, 2)",
+        "'iff' is outside",
+        "if(a > 5, then=1, else=2)",
+    ),
+    ("where(a > 5)", "'where' is outside", "a > 5"),
+    (
+        "user.contains(\"x\")",
+        "'user.contains' is outside",
+        "user=\"*x*\"",
+    ),
+    (
+        "user.startswith(\"x\")",
+        "'user.startswith' is outside",
+        "user=\"x*\"",
+    ),
+];
+
+/// Functions of other languages whose counterpart takes the arguments in another way.
+const EXAMPLES: &[Row] = &[
+    (
+        "ago(1h)",
+        "'ago' is outside",
+        "test(@timestamp > now() - 3600000)",
+    ),
+    (
+        "substr(a, 0, 5)",
+        "'substr' is outside",
+        "text:substring(a, begin=0, end=5)",
+    ),
+    (
+        "strftime(a, \"x\")",
+        "'strftime' is outside",
+        "formatTime(\"%H:%M\", field=@timestamp, as=time)",
+    ),
+    (
+        "strptime(a, \"x\")",
+        "'strptime' is outside",
+        "parseTimestamp(\"yyyy-MM-dd\", field=a)",
+    ),
+    (
+        "strcat(a, b)",
+        "'strcat' is outside",
+        "format(\"%s%s\", field=[a, b])",
+    ),
+    (
+        "case(a > 5, 1, 2)",
+        "'case' is outside",
+        "case { a>5 | x := \"x\"; * | x := \"y\" }",
+    ),
+    ("mvexpand(a)", "'mvexpand' is outside", "split(a)"),
+    (
+        "rex(\"x\")",
+        "'rex' is outside",
+        "regex(\"id=(?<id>[0-9]+)\", field=a)",
+    ),
+    (
+        "extract(\"x\", 1, a)",
+        "'extract' is outside",
+        "regex(\"id=(?<id>[0-9]+)\", field=a)",
+    ),
+    ("countif(a > 5)", "'countif' is outside", "a>5 | count()"),
+    ("sumif(b, a > 5)", "'sumif' is outside", "a>5 | sum(b)"),
+    (
+        "setTimeInterval(1d)",
+        "needs its name",
+        "setTimeInterval(start=1d)",
+    ),
+    (
+        "path=/usr/bin/bash /x",
+        "Regex literal flags",
+        "path=\"/usr/bin/bash\"",
+    ),
+    (
+        "@timestamp > ago(1h)",
+        "begin the query with",
+        "setTimeInterval(start=1h)",
+    ),
+];
+
+/// Queries, a part of the message, and a CQL form in it that shows how to write the marked part.
+const SHOWN: &[Row] = &[
+    (
+        "a=1 length(user) > 5",
+        "as a step of its own",
+        "test(length(user) > 5)",
+    ),
+    (
+        "a=1 or length(b) > 5",
+        "a branch of case",
+        "case { a=1; test(length(b) > 5) }",
+    ),
+    ("a=1 x := 5", "as a step of its own", "x := 5"),
+    (
+        "select([a as b])",
+        "gives no new names",
+        "rename(field=a, as=b)",
+    ),
+    (
+        "@timestamp >= now() - 24h",
+        "begin the query with",
+        "setTimeInterval(start=1d)",
+    ),
+    (
+        "user=bob, host=x",
+        "A comma does not stand",
+        "user=bob host=x",
+    ),
+    (
+        "user=bob; host=x",
+        "A semicolon does not stand",
+        "user=bob | host=x",
+    ),
+    (
+        "x := 5, y := 6",
+        "A comma does not stand",
+        "x := 5 | y := 6",
+    ),
+    (
+        "let x = 5; a=b",
+        "A semicolon does not stand",
+        "x := 5 | a=b",
+    ),
+    (
+        "user=\"a\" || host=\"b\"",
+        "two pipes",
+        "user=\"a\" or host=\"b\"",
+    ),
+    (
+        "x := a || b",
+        "two pipes",
+        "if(a > 1, then=true, else=b > 2)",
+    ),
+    (
+        "x has_any (\"a\", \"b\")",
+        "no has_any operator",
+        "in(user, values=[\"*a*\", \"*b*\"], ignoreCase=true)",
+    ),
+    (
+        "x has_all (\"a\", \"b\")",
+        "no has_all operator",
+        "user=/a/i user=/b/i",
+    ),
+    (
+        "x in~ (\"a\", \"b\")",
+        "no in~ operator",
+        "in(user, values=[\"a\", \"b\"], ignoreCase=true)",
+    ),
+    ("path=/usr/bin/bash", "is a regex", "path=\"/usr/bin/bash\""),
+    ("path=/usr(bin", "needs a second /", "path=/bash$/"),
+    (
+        "in(a, values=[\"x\"]) b=1",
+        "Write a pipe between",
+        "in(a, values=[\"x\"]) | b=1",
+    ),
+    (
+        "join({a=1}, field=k, include=z) b=2",
+        "Write a pipe between",
+        "join({a=1}, field=k, include=z) | b=2",
+    ),
+    (
+        "count(as=n)\nn > 5",
+        "Check two separate queries",
+        "count(as=n) | n > 5",
+    ),
+    (
+        "x := a > 5 ? \"x\" : \"y\"",
+        "no ? operator",
+        "if(a > 5, then=\"x\", else=\"y\")",
+    ),
+    (
+        "x := if(a > 5) then 1 else 2",
+        "takes both results",
+        "if(a > 5, then=\"x\", else=\"y\")",
+    ),
+    (
+        "x := a > 1 and b > 2",
+        "has no and",
+        "if(a > 1, then=b > 2, else=false)",
+    ),
+    (
+        "x := if(a > 1 || b > 2, then=1, else=0)",
+        "has no or",
+        "if(a > 1, then=true, else=b > 2)",
+    ),
+    ("x := a or 0", "For a default value", "coalesce([a, b])"),
+    (
+        "test(a > 1 and b > 2)",
+        "a step for each",
+        "test(a > 1) | test(b > 2)",
+    ),
+    (
+        "test(a > 1 or b > 2)",
+        "a branch for each",
+        "case { test(a > 1); test(b > 2) }",
+    ),
+    (
+        "tags[*]=\"x\"",
+        "one element of an array",
+        "array:contains(\"tags[]\", value=\"x\")",
+    ),
+    (
+        "items[].name=\"x\"",
+        "one element of an array",
+        "objectArray:exists(\"items[]\", condition={items.name=\"x\"})",
+    ),
+    ("aid=<aid>", "<aid> is a placeholder", "aid=\"value\""),
+];
+
+fn assert_advice(rows: &[Row]) {
+    for (query, fact, form) in rows {
+        let message = first_error(query).message;
+        assert!(message.contains(fact), "{query}: {message}");
+        assert!(message.contains(&format!(" {form}")), "{query}: {message}");
+        let result = check(form);
+        assert!(
+            !refused(&result),
+            "{query}: {form}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_refused_query_says_which_accepted_form_to_write() {
+    assert_advice(REPLACED);
+    assert_advice(SHOWN);
+    for (query, ..) in REPLACED.iter().chain(SHOWN) {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+        let code = first_error(query).code;
+        assert!(
+            matches!(code.as_str(), "CQL_SYNTAX" | "CQL_RESERVED_WORD"),
+            "{query}: {code}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_call_or_comparison_says_which_accepted_form_to_write() {
+    assert_advice(CHECKED);
+    assert_advice(EXAMPLES);
+}
+
+#[test]
+fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
+    let result = check("in(a, \"x\", \"y\", \"z\")");
+    let counted = result.diagnostics.iter();
+    let counted = counted.filter(|diagnostic| diagnostic.code == "CQL_ARGUMENT_COUNT");
+    assert_eq!(counted.count(), 1, "{:?}", result.diagnostics);
+    let message = first_error("groupBy(a, b, function=[\n count()])").message;
+    assert_eq!(
+        message,
+        "In groupBy(), only field can stand without a name. Write several as one list, as in groupBy([a, b])."
+    );
+    // default() gets its two arguments in either order, so the message cannot tell which is which.
+    let message = first_error("default(a, b)").message;
+    assert_eq!(
+        message,
+        "In default(), only value can stand without a name. Its other arguments are field, replaceEmpty."
+    );
+    let message = first_error("lower(a, 1, 2, 3)").message;
+    assert_eq!(
+        message,
+        "In lower(), only field can stand without a name. Its other arguments are as, locale, type."
+    );
+}
+
+#[test]
+fn a_filter_is_no_advice_where_a_value_is_needed() {
+    for name in ["isnull", "cidrmatch", "limit", "unheard_of"] {
+        let message = first_error(&format!("x := {name}(a)")).message;
+        assert_eq!(
+            message,
+            format!("Function '{name}' is outside this profile.")
+        );
+    }
+    assert!(
+        first_error("x := tolower(a)")
+            .message
+            .ends_with(" In CQL, write lower(a).")
+    );
+}
+
+#[test]
+fn a_form_fits_in_place_of_the_marked_part_of_a_longer_query() {
+    for (query, _, form) in REPLACED.iter().chain(CHECKED) {
+        for (before, after) in [
+            ("", ""),
+            ("#repo=a | ", ""),
+            ("#repo=a\n| b=1\n| ", "\n| c=3"),
+            ("#repo=a | join({#repo=b | ", "}, field=k, include=z)"),
+        ] {
+            let longer = format!("{before}{query}{after}");
+            let error = first_error(&longer);
+            let part = marked(&longer, &error);
+            assert!(error.message.contains(form), "{longer}: {}", error.message);
+            assert_eq!(
+                part.start,
+                before.len() + marked(query, &first_error(query)).start,
+                "{longer}"
+            );
+            let written = format!("{}{form}{}", &longer[..part.start], &longer[part.end..]);
+            let result = check(&written);
+            assert!(!refused(&result), "{written}: {:?}", result.diagnostics);
+        }
+    }
+}
+
+/// Stages behind an aggregate, and the CQL form that the message gives for each.
+const BEHIND_AGGREGATE: &[(&str, &str)] = &[
+    ("limit 5", "head(5)"),
+    ("head 5", "head(5)"),
+    ("where _count > 5", "_count > 5"),
+    ("where count >= 5 // often enough", "_count >= 5"),
+    (
+        "where _count > 5\n// a comment on a line of its own",
+        "_count > 5",
+    ),
+    ("having _count > 5", "_count > 5"),
+    ("filter _count > 5", "_count > 5"),
+    ("search _count > 5", "_count > 5"),
+    ("sort _count", "sort(_count)"),
+    ("sort -_count", "sort(_count, order=desc)"),
+    ("order by _count desc", "sort(_count, order=desc)"),
+    ("project user", "select(user)"),
+    ("table user _count", "table([user, _count])"),
+    ("dedup user", "groupBy(user)"),
+    ("count", "count()"),
+];
+
+fn late_text(query: &str) -> Vec<Diagnostic> {
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+    let errors = result.diagnostics.into_iter();
+    errors
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .inspect(|error| assert_eq!(error.code, "CQL_FREE_TEXT_AFTER_AGGREGATE", "{query}"))
+        .collect()
+}
+
+#[test]
+fn a_command_word_behind_an_aggregate_gets_its_advice() {
+    for (stage, form) in BEHIND_AGGREGATE {
+        let word = stage.split(' ').next().unwrap();
+        let query = format!("a=1 | groupBy(user) | {stage}");
+        let [error] = late_text(&query).try_into().expect(stage);
+        assert_eq!(
+            error.message,
+            format!(
+                "{word} is searched as text, and a text search cannot follow an aggregate. Write {form}."
+            )
+        );
+        assert!(query[marked(&query, &error)].starts_with(stage));
+        let written = format!("a=1 | groupBy(user) | {form}");
+        assert!(!refused(&check(&written)), "{written}");
+    }
+    // The result has the name that the query gave it.
+    let [error] = late_text("groupBy(user, function=count(as=count)) | where count > 5")
+        .try_into()
+        .unwrap();
+    assert!(error.message.ends_with(" Write count > 5."), "{error:?}");
+}
+
+#[test]
+fn other_text_behind_an_aggregate_is_named_once_for_each_stage() {
+    let general = "Free-text filters must precede the first aggregate; use a field comparison after aggregation.";
+    for (query, stages) in [
+        ("count() | foo", 1),
+        ("count() | foo bar baz", 1),
+        ("count() | _count > 5 foo bar", 1),
+        ("count() | foo bar | baz", 2),
+        ("count() | case { foo bar; baz; * }", 2),
+    ] {
+        let errors = late_text(query);
+        assert_eq!(errors.len(), stages, "{query}: {errors:?}");
+        assert!(errors.iter().all(|error| error.message == general));
+    }
+    for (query, advice) in [
+        (
+            "count() | search error",
+            "Write a filter expression directly.",
+        ),
+        ("count() | rex \"x\"", "Use regex()."),
+        (
+            "count() | sort a desc b asc",
+            "write sort() to call the function.",
+        ),
+        ("count() | tstats x", "searched as text."),
+        ("count() | user_name exists", "write user_name=*."),
+    ] {
+        let [error] = late_text(query).try_into().expect(query);
+        assert!(
+            error
+                .message
+                .starts_with("A text search cannot follow an aggregate. "),
+            "{query}: {}",
+            error.message
+        );
+        assert!(
+            error.message.ends_with(advice),
+            "{query}: {}",
+            error.message
+        );
+        assert!(!error.message.to_lowercase().contains("quote"), "{query}");
+    }
+}
+
+#[test]
+fn advice_is_the_same_with_windows_line_ends() {
+    for (query, ..) in REPLACED.iter().chain(CHECKED).chain(EXAMPLES).chain(SHOWN) {
+        let longer = format!("#repo=a\n| {query}\n| b=1");
+        let messages = |query: &str| -> Vec<_> {
+            let diagnostics = check(query).diagnostics.into_iter();
+            diagnostics.map(|diagnostic| diagnostic.message).collect()
+        };
+        assert_eq!(messages(&longer), messages(&longer.replace('\n', "\r\n")));
+    }
+}
+
+#[test]
+fn a_form_fits_in_a_branch_of_case() {
+    for query in [
+        "length(user) > 5",
+        "user in (\"a\", \"b\")",
+        "x == 5",
+        "x := a ** 2",
+        "(a + b) > 5",
+    ] {
+        let (.., form) = REPLACED
+            .iter()
+            .find(|(known, ..)| *known == query)
+            .copied()
+            .unwrap_or((query, "", "test(length(user) > 5)"));
+        let longer = format!("case {{ {query} | y := 1; * | y := 2 }}");
+        let error = first_error(&longer);
+        let part = marked(&longer, &error);
+        assert!(error.message.contains(form), "{longer}: {}", error.message);
+        let written = format!("{}{form}{}", &longer[..part.start], &longer[part.end..]);
+        assert!(!refused(&check(&written)), "{written}");
+    }
+}
+
+#[test]
+fn a_semicolon_at_the_end_is_named() {
+    for query in ["user=bob;", "count() ;\n"] {
+        let error = first_error(query);
+        assert_eq!(
+            error.message,
+            "A query does not end with a semicolon. Remove it."
+        );
+        assert_eq!(&query[marked(query, &error)], ";");
+    }
+}
+
+#[test]
+fn text_that_could_mean_something_else_gets_no_advice() {
+    for (query, outcome, message) in [
+        (
+            "a=1 ) b=2",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        (
+            "This is a sentence, not a query",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        // The platform reads all of these.
+        (
+            "user.contains(\"x\") b=1",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        (
+            "#(\"x\") b=1",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        (
+            "x := a^2",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        (
+            "user not = \"bob\"",
+            Outcome::Invalid,
+            "Expected a filter value.",
+        ),
+        // The name of a command can be the name of a field.
+        (
+            "limit := a^2",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+        // This flag has the wrong case.
+        (
+            "user!=/bob/I",
+            Outcome::Invalid,
+            "Regex literal flags must be g, m, i, d or F.",
+        ),
+        // The first regex is complete.
+        (
+            "user=/x/ /b",
+            Outcome::Invalid,
+            "Unterminated regular expression. A value that begins with / is a regex and needs a second / at its end, as in path=/bash$/.",
+        ),
+        (
+            "user=/a|\nb/",
+            Outcome::Invalid,
+            "A regex literal cannot span lines.",
+        ),
+        (
+            "groupBy(user) | count() / sum(bytes) > 5",
+            Outcome::Unsupported,
+            "The checker cannot read the query from here on.",
+        ),
+    ] {
+        assert_eq!(check(query).outcome, outcome, "{query}");
+        assert_eq!(first_error(query).message, message, "{query}");
+    }
+}
+
+#[test]
+fn a_long_or_broken_text_is_not_repeated() {
+    let name = "a".repeat(200);
+    for query in [
+        format!("length({name}) > 5"),
+        "length(a,\nb) > 5".to_owned(),
+        "length(unknown(a)) > 5".to_owned(),
+    ] {
+        let message = first_error(&query).message;
+        assert!(
+            message.contains("write a form such as test(length(CommandLine) > 100)."),
+            "{query}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_form_with_a_part_missing_is_still_refused() {
+    for query in [
+        "x := ** 2",
+        "x := ? 1",
+        "x := || b",
+        "a=1 || ",
+        "a in ",
+        "a in (",
+        "a=[",
+        "a[*]",
+        "a[*]=",
+        "a=1, ",
+        "+= 1",
+        "count() as ",
+        "count() by ",
+        "count( as n)",
+        "regex( /x/)",
+        "test( /x/)",
+        "<aid>",
+        "=<aid>",
+        "5 < ",
+        "a=/",
+    ] {
+        for query in [query.to_owned(), format!("a=1 | {query} | count()")] {
+            assert!(refused(&check(&query)), "{query}");
+        }
+    }
+}
+
+#[test]
+fn advice_reaches_the_end_of_a_long_filter() {
+    let filter = "a=1 ".repeat(3000);
+    let error = first_error(&format!("{filter}length(user) > 5"));
+    assert!(
+        error.message.contains("test(length(user) > 5)"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.span.expect("a position").start, filter.len());
+}
+
+#[test]
+fn a_long_wrong_query_is_answered_quickly() {
+    let comparisons = "a>\"x\" ".repeat(3000);
+    let list = format!("user in ({}\"z\")", "b,".repeat(20_000));
+    for query in [comparisons, list] {
+        let began = Instant::now();
+        assert!(refused(&check(&query)));
+        let elapsed = began.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+}

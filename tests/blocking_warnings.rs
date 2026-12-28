@@ -1068,7 +1068,7 @@ fn an_accept_cannot_answer_missing_context_or_a_rejected_query() {
         "kind=a | head(limit=0) | sort(score) | head(3)\n{accept}"
     ));
     assert_eq!(invalid.outcome, Outcome::Invalid, "{invalid:?}");
-    let unsupported = check(&format!("kind=a | count() = 5\n{accept}"));
+    let unsupported = check(&format!("kind=a | x := score^2\n{accept}"));
     assert_eq!(unsupported.outcome, Outcome::Unsupported, "{unsupported:?}");
     for result in [&invalid, &unsupported] {
         assert_eq!(result.exit_code(false), 1);

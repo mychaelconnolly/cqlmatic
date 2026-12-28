@@ -3261,7 +3261,7 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
         "codex",
         true,
         "third-party",
-        "#type=synthetic | count() = 5",
+        "#type=synthetic | x := score^2",
     ));
     assert!(
         context.starts_with(&format!("{NOTE_HEADING}\n- CQL_UNSUPPORTED_SYNTAX ")),
