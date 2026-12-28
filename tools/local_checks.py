@@ -45,15 +45,17 @@ CLI_REMOVED_OVERRIDE_VARS = (
     "COPILOT_HOME",
     "VSCODE_PORTABLE",
 )
+# The whole test suite takes 10 to over 15 minutes on a hosted runner, depending on the machine.
+STEP_SECONDS = 1800
 
 
 def execute(command, out, name, accepted=(0,), env=None):
     start = time.perf_counter()
     try:
-        proc = subprocess.run(command, cwd=REPO, capture_output=True, timeout=900, env=env)
+        proc = subprocess.run(command, cwd=REPO, capture_output=True, timeout=STEP_SECONDS, env=env)
         log, code = proc.stdout + proc.stderr, proc.returncode
     except subprocess.TimeoutExpired as expired:
-        log, code = (expired.stdout or b"") + (expired.stderr or b""), "none after 900 seconds"
+        log, code = (expired.stdout or b"") + (expired.stderr or b""), f"none after {STEP_SECONDS} seconds"
     (out / (name + ".log")).write_bytes(log)
     if code not in accepted:
         sys.stderr.write(log.decode("utf-8", "replace"))
