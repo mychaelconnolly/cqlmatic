@@ -54,6 +54,21 @@ fn pack() -> Pack {
     .unwrap()
 }
 
+#[test]
+fn listed_inputs_keep_capture_text_informational() {
+    let result = check(
+        r#"#repo=example_repo | @rawstring=/(?:<user>blue)/ | table([user])"#,
+        false,
+    );
+    let note = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_REGEX_CAPTURE_TEXT")
+        .unwrap();
+    assert_eq!(note.severity, Severity::Info, "{result:?}");
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+}
+
 fn check(query: &str, require_observed: bool) -> Analysis {
     let pack = pack();
     app::check(
@@ -97,24 +112,24 @@ fn unmapped_messages(result: &Analysis) -> Vec<&str> {
 
 #[test]
 fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile_ceiling() {
-    let q_1000 = r#"#repo=example_repo | regex("(?<ctx>a.{0,1000})", field=@rawstring) | table([ctx], limit=5)"#;
-    let r_1000 = check(q_1000, false);
-    assert_eq!(r_1000.outcome, Outcome::Ready, "{r_1000:?}");
-    assert_eq!(r_1000.validation.status, Acceptance::Accepted);
-    assert!(!codes(&r_1000).contains(&"CQL_UNSUPPORTED_REGEX"));
-    assert!(codes(&r_1000).contains(&"CQL_REGEX_STRICT_DEFAULT"));
-    assert!(unmapped_messages(&r_1000).is_empty(), "{r_1000:?}");
+    let q_100000 = r#"#repo=example_repo | regex("(?<ctx>a.{0,100000})", field=@rawstring) | table([ctx], limit=5)"#;
+    let r_100000 = check(q_100000, false);
+    assert_eq!(r_100000.outcome, Outcome::Ready, "{r_100000:?}");
+    assert_eq!(r_100000.validation.status, Acceptance::Accepted);
+    assert!(!codes(&r_100000).contains(&"CQL_UNSUPPORTED_REGEX"));
+    assert!(codes(&r_100000).contains(&"CQL_REGEX_STRICT_DEFAULT"));
+    assert!(unmapped_messages(&r_100000).is_empty(), "{r_100000:?}");
     assert_eq!(
-        r_1000
+        r_100000
             .grounding
             .basis
             .get("example_repo:*:ctx")
             .map(String::as_str),
         Some("query-produced")
     );
-    assert_eq!(check(q_1000, true).outcome, Outcome::Ready);
+    assert_eq!(check(q_100000, true).outcome, Outcome::Ready);
 
-    for limit in [1001, 1400] {
+    for limit in [100001, 140000] {
         let query = format!(
             r#"#repo=example_repo | regex("(?<ctx>a.{{0,{limit}}})", field=@rawstring) | table([ctx], limit=5)"#
         );
@@ -126,7 +141,7 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "CQL_UNSUPPORTED_REGEX"
-                    && d.message == "Repetition exceeds the conservative profile limit."),
+                    && d.message == "CQLmatic checks repetition counts up to 100,000."),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -178,7 +193,7 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
 
     // Filter-literal regex syntax behaves identically for capture visibility and profile warning.
     let filter_query =
-        r#"#repo=example_repo | @rawstring=/(?<ctx>a.{0,1001})/ | table([ctx, typo], limit=5)"#;
+        r#"#repo=example_repo | @rawstring=/(?<ctx>a.{0,100001})/ | table([ctx, typo], limit=5)"#;
     let filter_result = check(filter_query, false);
     assert_eq!(filter_result.outcome, Outcome::Unsupported);
     assert!(codes(&filter_result).contains(&"CQL_UNSUPPORTED_REGEX"));
@@ -191,7 +206,7 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
 
     // Projection flow does not emit a false CQL_DROPPED_FIELD for `ctx`, while still flagging typos.
     let projected = check(
-        r#"#repo=example_repo | select([@rawstring]) | regex("(?<ctx>a.{0,1001})", field=@rawstring) | table([ctx], limit=5)"#,
+        r#"#repo=example_repo | select([@rawstring]) | regex("(?<ctx>a.{0,100001})", field=@rawstring) | table([ctx], limit=5)"#,
         false,
     );
     assert_eq!(projected.outcome, Outcome::Unsupported, "{projected:?}");
@@ -199,7 +214,7 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
     assert!(unmapped_messages(&projected).is_empty());
 
     let projected_typo = check(
-        r#"#repo=example_repo | select([@rawstring]) | regex("(?<ctx>a.{0,1001})", field=@rawstring) | table([ctx, typo], limit=5)"#,
+        r#"#repo=example_repo | select([@rawstring]) | regex("(?<ctx>a.{0,100001})", field=@rawstring) | table([ctx, typo], limit=5)"#,
         false,
     );
     assert!(
@@ -213,23 +228,16 @@ fn repetition_limit_keeps_valid_named_captures_in_scope_while_preserving_profile
 }
 
 #[test]
-fn broken_syntax_reversed_bounds_escapes_classes_and_other_unsupported_do_not_manufacture_captures()
-{
+fn malformed_and_unsupported_patterns_do_not_manufacture_captures() {
     for (pattern, expected_code, expected_outcome) in [
-        ("(?<ctx>a.{0,1001}", "CQL_REGEX_SYNTAX", Outcome::Invalid),
-        ("(?<ctx>a.{0,1001}))", "CQL_REGEX_SYNTAX", Outcome::Invalid),
+        ("(?<ctx>a.{0,100001}", "CQL_REGEX_SYNTAX", Outcome::Invalid),
         (
-            "(?<ctx>a.{0,1001})[z-a]",
+            "(?<ctx>a.{0,100001}))",
             "CQL_REGEX_SYNTAX",
             Outcome::Invalid,
         ),
         (
-            "(?<ctx>a.{2000,1001})",
-            "CQL_REGEX_SYNTAX",
-            Outcome::Invalid,
-        ),
-        (
-            "(?<ctx>a.{1001,1000})",
+            "(?<ctx>a.{0,100001})[z-a]",
             "CQL_REGEX_SYNTAX",
             Outcome::Invalid,
         ),
@@ -239,37 +247,22 @@ fn broken_syntax_reversed_bounds_escapes_classes_and_other_unsupported_do_not_ma
             Outcome::Invalid,
         ),
         (
-            r"\(?<ctx>a.{0,1001}\)",
+            r"\(?<ctx>a.{0,100001}\)",
             "CQL_UNSUPPORTED_REGEX",
             Outcome::Unsupported,
         ),
         (
-            "[(?<ctx>)]a.{0,1001}",
+            "[(?<ctx>)]a.{0,100001}",
             "CQL_UNSUPPORTED_REGEX",
             Outcome::Unsupported,
         ),
         (
-            "[?<ctx>]a.{0,1001}",
+            "[?<ctx>]a.{0,100001}",
             "CQL_UNSUPPORTED_REGEX",
             Outcome::Unsupported,
         ),
         (
-            "(?<ctx>a.{0,1001})(?=b)",
-            "CQL_UNSUPPORTED_REGEX",
-            Outcome::Unsupported,
-        ),
-        (
-            "(?=b)(?<ctx>a.{0,1001})",
-            "CQL_UNSUPPORTED_REGEX",
-            Outcome::Unsupported,
-        ),
-        (
-            "(?<ctx>a.{0,1001})++",
-            "CQL_UNSUPPORTED_REGEX",
-            Outcome::Unsupported,
-        ),
-        (
-            r"(?<ctx>a.{0,1001})\1",
+            r"(?<ctx>a.{0,100001})\j",
             "CQL_UNSUPPORTED_REGEX",
             Outcome::Unsupported,
         ),
@@ -304,7 +297,7 @@ fn broken_syntax_reversed_bounds_escapes_classes_and_other_unsupported_do_not_ma
     }
 
     // Nesting budget (> 32) remains enforced and produces no captures.
-    let deep = format!("{}(?<ctx>a.{{0,1001}}){}", "(".repeat(33), ")".repeat(33));
+    let deep = format!("{}(?<ctx>a.{{0,100001}}){}", "(".repeat(33), ")".repeat(33));
     assert_eq!(
         validate::regex_analysis(&deep).unwrap_err(),
         (true, "Regex nesting exceeds the profile budget.".into())
@@ -315,11 +308,11 @@ fn broken_syntax_reversed_bounds_escapes_classes_and_other_unsupported_do_not_ma
 #[test]
 fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_consumers() {
     for pattern in [
-        "(?<out>a.{0,1000})|b",
-        "(?<out>a.{0,1000})?",
-        "(?<out>a.{0,1001})",
-        "(?<out>a.{0,1001})|b",
-        "(?<out>a.{0,1001})?",
+        "(?<out>a.{0,100000})|b",
+        "(?<out>a.{0,100000})?",
+        "(?<out>a.{0,100001})",
+        "(?<out>a.{0,100001})|b",
+        "(?<out>a.{0,100001})?",
     ] {
         let info = validate::regex_analysis(pattern).unwrap();
         assert!(info.captures.contains("out"), "{pattern}");
@@ -336,35 +329,35 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
             false,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1000})", field=v)})"#,
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})", field=v)})"#,
             false,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,1000})/})"#,
+            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,100000})/})"#,
             false,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1000})|b", field=v)})"#,
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})|b", field=v)})"#,
             true,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1000})?", field=v)})"#,
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})?", field=v)})"#,
             true,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1000})", field=v, strict=false)})"#,
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})", field=v, strict=false)})"#,
             true,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,1001})", field=v)})"#,
+            r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100001})", field=v)})"#,
             true,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,1000})|b/})"#,
+            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,100000})|b/})"#,
             true,
         ),
         (
-            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,1001})/})"#,
+            r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,100001})/})"#,
             true,
         ),
     ] {
@@ -388,15 +381,15 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
     // Optional or over-limit captures do not silence CQL_JOIN_MAX by claiming an overwrite.
     for (query, expects_join_max) in [
         (
-            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,1000})/ | test(conn_ts >= dns_ts)",
+            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,100000})/ | test(conn_ts >= dns_ts)",
             false,
         ),
         (
-            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,1000})?/ | test(conn_ts >= dns_ts)",
+            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,100000})?/ | test(conn_ts >= dns_ts)",
             true,
         ),
         (
-            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,1001})/ | test(conn_ts >= dns_ts)",
+            "kind=dns | dns_ts := @timestamp | join({kind=conn | conn_ts := @timestamp}, field=src, include=[conn_ts]) | msg=/(?<conn_ts>a.{0,100001})/ | test(conn_ts >= dns_ts)",
             true,
         ),
     ] {
@@ -417,8 +410,8 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         );
     }
 
-    // `catalog::output_writes` exposes `ctx` as written but not as a required output above 1,000.
-    let pipeline = parser::parse(r#"regex("(?<ctx>a.{0,1001})", field=@rawstring)"#).unwrap();
+    // `catalog::output_writes` exposes `ctx` as written but not as a required output above 100,000.
+    let pipeline = parser::parse(r#"regex("(?<ctx>a.{0,100001})", field=@rawstring)"#).unwrap();
     let Step::Call(call) = &pipeline.steps[0] else {
         panic!("expected regex call");
     };
@@ -432,7 +425,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         AssessRequest {
             schema_version: 1,
             id: None,
-            query: r#"#repo=example_repo | regex("(?<ctx>a.{0,1000})", field=@rawstring)"#.into(),
+            query: r#"#repo=example_repo | regex("(?<ctx>a.{0,100000})", field=@rawstring)"#.into(),
             result: json!({"result": [{"@rawstring": "synthetic"}]}),
             context: Context::default(),
         },
@@ -450,7 +443,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         AssessRequest {
             schema_version: 1,
             id: None,
-            query: r#"#repo=example_repo | regex("(?<ctx>a.{0,1001})", field=@rawstring)"#.into(),
+            query: r#"#repo=example_repo | regex("(?<ctx>a.{0,100001})", field=@rawstring)"#.into(),
             result: json!({"result": [{"@rawstring": "synthetic"}]}),
             context: Context::default(),
         },
@@ -465,9 +458,9 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         assessed_over.findings
     );
 
-    // Match arm capture rejection still catches named captures when repetition exceeds 1,000.
+    // Match arm capture rejection still catches named captures when repetition exceeds 100,000.
     let match_arm = check(
-        r#"#repo=example_repo | @rawstring match { /(?<ctx>a.{0,1001})/ => count(); * => count() }"#,
+        r#"#repo=example_repo | @rawstring match { /(?<ctx>a.{0,100001})/ => count(); * => count() }"#,
         false,
     );
     assert!(
@@ -476,7 +469,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         match_arm.diagnostics
     );
 
-    // Typed plan lowering preserves the conservative 1,000 repetition ceiling for both filter
+    // Typed plan lowering preserves the conservative 100,000 repetition ceiling for both filter
     // predicates and match-arm patterns.
     for plan in [
         json!({
@@ -486,7 +479,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
                 "predicate": {
                     "op": "regex",
                     "field": "@rawstring",
-                    "pattern": "(?<ctx>a.{0,1001})"
+                    "pattern": "(?<ctx>a.{0,100001})"
                 }
             }]
         }),
@@ -497,7 +490,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
                 "field": "@rawstring",
                 "arms": [
                     {
-                        "pattern": {"kind": "regex", "pattern": "a.{0,1001}"},
+                        "pattern": {"kind": "regex", "pattern": "a.{0,100001}"},
                         "plan": {"source": {}, "steps": [{"op": "count", "as": "_count"}]}
                     },
                     {
@@ -526,7 +519,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "CQL_UNSUPPORTED_REGEX"
-                    && d.message == "Repetition exceeds the conservative profile limit."),
+                    && d.message == "CQLmatic checks repetition counts up to 100,000."),
             "{:?}",
             plan_result.diagnostics
         );
@@ -569,7 +562,7 @@ fn regex_literal_escapes_and_caseless_characters_are_accepted() {
 }
 
 #[test]
-fn rejected_regex_escapes_and_case_folding_name_the_offending_character() {
+fn regex_diagnostics_name_the_offending_character() {
     for (query, outcome, code, character) in [
         (
             r"user=/\j/",
@@ -579,14 +572,14 @@ fn rejected_regex_escapes_and_case_folding_name_the_offending_character() {
         ),
         (
             r"user=/C:\apps/",
-            Outcome::Unsupported,
-            "CQL_UNSUPPORTED_REGEX",
+            Outcome::NeedsFix,
+            "CQL_REGEX_PATH_ESCAPE",
             r"\a",
         ),
         (
             r"user=/C:\Zoom/",
-            Outcome::Unsupported,
-            "CQL_UNSUPPORTED_REGEX",
+            Outcome::NeedsFix,
+            "CQL_REGEX_PATH_ESCAPE",
             r"\Z",
         ),
         (r"user=/\x4/", Outcome::Invalid, "CQL_REGEX_SYNTAX", r"\x"),
@@ -604,26 +597,26 @@ fn rejected_regex_escapes_and_case_folding_name_the_offending_character() {
         ),
         (
             "user=/é/i",
-            Outcome::Unsupported,
+            Outcome::Ready,
             "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
             "é",
         ),
         (
             r"user=/\u00e9/i",
-            Outcome::Unsupported,
+            Outcome::Ready,
             "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
             "é",
         ),
         (
             "user=/(?i:[é])/",
-            Outcome::Unsupported,
+            Outcome::Ready,
             "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
             "é",
         ),
         // Neither end of the range has another case, but the letters between them do.
         (
             "user=/[×-÷]/i",
-            Outcome::Unsupported,
+            Outcome::Ready,
             "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
             "Ø",
         ),
@@ -652,9 +645,11 @@ fn regex_case_folding_checks_inline_flags_uppercase_and_function_flags() {
     .filter_map(|(query, character)| {
         let result = check_without_pack(query);
         let named = result.diagnostics.iter().any(|d| {
-            d.code == "CQL_UNSUPPORTED_REGEX_UNICODE_CASE" && d.message.contains(character)
+            d.code == "CQL_UNSUPPORTED_REGEX_UNICODE_CASE"
+                && d.severity == Severity::Info
+                && d.message.contains(character)
         });
-        (result.outcome != Outcome::Unsupported || !named).then_some(query)
+        (result.outcome != Outcome::Ready || !named).then_some(query)
     })
     .collect();
     assert!(
@@ -711,7 +706,7 @@ fn repeated_capture_names_are_accepted_and_conditional() {
         );
     }
     let result = check(
-        r#"#repo=example_repo | regex("(?<hit>a.{0,1001})(?<hit>b)", field=user) | table([hit], limit=5)"#,
+        r#"#repo=example_repo | regex("(?<hit>a.{0,100001})(?<hit>b)", field=user) | table([hit], limit=5)"#,
         false,
     );
     assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
@@ -790,12 +785,14 @@ fn malformed_capture_names_are_distinct_from_lookbehind() {
         );
     }
     let lookbehind = check(r"user=/(?<=a)b/", false);
-    assert_eq!(lookbehind.outcome, Outcome::Unsupported);
+    assert_eq!(lookbehind.outcome, Outcome::Ready);
+    let variable_width = check(r"user=/(?<=a+)b/", false);
+    assert_eq!(variable_width.outcome, Outcome::Invalid);
     assert!(
-        lookbehind
+        variable_width
             .diagnostics
             .iter()
-            .any(|d| d.code == "CQL_UNSUPPORTED_REGEX" && d.message.contains("lookbehind"))
+            .any(|d| { d.code == "CQL_REGEX_SYNTAX" && d.message.contains("fixed input length") })
     );
 }
 

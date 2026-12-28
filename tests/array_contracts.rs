@@ -617,7 +617,6 @@ fn regex_capture_markers_under_or_are_explicitly_outside_the_profile() {
         r#"user=/(?<matched>alice)/ OR user=bob"#,
         r#"user=alice OR (/(?<matched>alice)/ AND kind=login)"#,
         r#"not /(?<matched>alice)/ OR user=bob"#,
-        r#"user=/\(?<literal>/ OR user=bob"#,
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Unsupported, "{query}");
@@ -633,6 +632,7 @@ fn regex_capture_markers_under_or_are_explicitly_outside_the_profile() {
         r#"/(?<matched>alice)/"#,
         r#"/(?<matched>alice)/ AND user=bob"#,
         r#"user=/alice/ OR user=bob"#,
+        r#"user=/\(?<literal>/ OR user=bob"#,
         r#"user=/(?:alice|bob)/ OR user=carol"#,
     ] {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query}");

@@ -22,25 +22,35 @@ pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
-    validate_with_evidence(pipeline, query, None, None)
+    validate_with_evidence(pipeline, query, None, None, &ListedReads::new())
 }
 
 /// Whether sampled values of a field have a pattern. The flag asks for the samples of every
 /// source, for a filter inside a branch or a nested query.
 type PatternSamples<'a> = Option<&'a dyn Fn(&str, TextPattern, bool) -> bool>;
 
+pub(crate) type ListedReads = BTreeMap<Option<(usize, usize)>, BTreeSet<String>>;
+
 pub(crate) fn validate_with_evidence(
     pipeline: &Pipeline,
     query: &str,
     pattern_samples: PatternSamples<'_>,
     mapped_field: Option<&dyn Fn(&str) -> bool>,
+    listed_reads: &ListedReads,
 ) -> Report {
-    check(pipeline, query, pattern_samples, mapped_field, true)
+    check(
+        pipeline,
+        query,
+        pattern_samples,
+        mapped_field,
+        listed_reads,
+        true,
+    )
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
 pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
-    check(pipeline, query, None, None, false).status == Acceptance::Accepted
+    check(pipeline, query, None, None, &ListedReads::new(), false).status == Acceptance::Accepted
 }
 
 fn check(
@@ -48,6 +58,7 @@ fn check(
     query: &str,
     pattern_samples: PatternSamples<'_>,
     mapped_field: Option<&dyn Fn(&str) -> bool>,
+    listed_reads: &ListedReads,
     advises: bool,
 ) -> Report {
     let mut checker = Checker {
@@ -59,6 +70,7 @@ fn check(
         reads: BTreeSet::new(),
         option_reads: BTreeSet::new(),
         option_reads_by_stage: BTreeMap::new(),
+        regex_typos: Vec::new(),
         lookup_input: None,
         opaque_reads: false,
         default_reads: Vec::new(),
@@ -92,6 +104,7 @@ fn check(
         in_branch: false,
         pattern_samples,
         mapped_field,
+        listed_reads,
         advises,
         written: BTreeSet::new(),
     };
@@ -333,6 +346,7 @@ impl StageOrder {
             // lowercase can rename fields by locale rules that are not modelled here.
             Some(writes)
                 if !call.name.eq_ignore_ascii_case("lowercase")
+                    && !call.name.eq_ignore_ascii_case("regex")
                     && writes.dynamic_prefix.is_none()
                     && !(writes.fields.is_empty() && writes.required.is_empty()) =>
             {
@@ -449,6 +463,7 @@ struct Checker<'a> {
     reads: BTreeSet<String>,
     option_reads: BTreeSet<String>,
     option_reads_by_stage: BTreeMap<(usize, usize), BTreeSet<String>>,
+    regex_typos: Vec<(String, usize)>,
     lookup_input: Option<LookupInput>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
@@ -485,6 +500,7 @@ struct Checker<'a> {
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
     mapped_field: Option<&'a dyn Fn(&str) -> bool>,
+    listed_reads: &'a ListedReads,
     /// Whether messages name the CQL form to write instead.
     advises: bool,
     /// Fields that the query wrote itself so far, in any of its pipelines.
@@ -834,6 +850,7 @@ impl Checker<'_> {
         let enclosing_timestamp_written = self.timestamp_written;
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_option_reads = std::mem::take(&mut self.option_reads);
+        let enclosing_regex_typos = std::mem::take(&mut self.regex_typos);
         let enclosing_lookup_input = self.lookup_input.take();
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
@@ -862,6 +879,7 @@ impl Checker<'_> {
         let mut order = own_stages.then(StageOrder::default);
         let enclosing_range = self.stage_range;
         let mut lower = None::<(&Call, &str, bool)>;
+        let mut regex_typos = Vec::<(String, usize)>::new();
         for (index, original_step) in p.steps.iter().enumerate() {
             self.stage_range = p
                 .step_ranges
@@ -959,6 +977,7 @@ impl Checker<'_> {
             }
             self.reads.clear();
             self.option_reads.clear();
+            self.regex_typos.clear();
             self.default_reads.clear();
             self.opaque_reads = false;
             self.projected_input = projected.clone();
@@ -1090,7 +1109,7 @@ impl Checker<'_> {
                         None,
                     );
                     for pattern in positive_regexes(f) {
-                        let captures = regex_captures(pattern);
+                        let captures = regex_outputs(pattern);
                         timestamp_written |= captures.contains("@timestamp");
                         for cap in &captures {
                             removed.remove(cap);
@@ -1487,6 +1506,7 @@ impl Checker<'_> {
                         projected_origin = ProjectionOrigin::Projected;
                         removed.clear();
                         present.clear();
+                        regex_typos.clear();
                     } else {
                         narrowed |= narrowing_call(c);
                         present.extend(call_fields_proven_present(c));
@@ -1722,7 +1742,7 @@ impl Checker<'_> {
                         }
                         "regex" => {
                             if let Some(pattern) = args.get("regex").and_then(|v| v.text()) {
-                                let captures = regex_captures(pattern);
+                                let captures = regex_outputs(pattern);
                                 timestamp_written |= captures.contains("@timestamp");
                                 for cap in &captures {
                                     removed.remove(cap);
@@ -1849,6 +1869,25 @@ impl Checker<'_> {
                     }
                 }
             }
+            regex_typos.retain(|(name, diagnostic)| {
+                if self.reads.contains(name) {
+                    if !self
+                        .listed_reads
+                        .get(&self.stage_range)
+                        .is_some_and(|fields| fields.contains(name))
+                    {
+                        self.diagnostics[*diagnostic].severity = Severity::Warning;
+                    }
+                    false
+                } else {
+                    !self.written.contains(name)
+                }
+            });
+            regex_typos.extend(
+                self.regex_typos
+                    .drain(..)
+                    .filter(|(name, _)| !present.contains(name)),
+            );
             if let Some((_, input, read_input)) = &mut lower {
                 if self.opaque_reads || self.reads.contains("_lower") {
                     lower = None;
@@ -1917,6 +1956,7 @@ impl Checker<'_> {
         self.timestamp_written = enclosing_timestamp_written;
         self.reads = enclosing_reads;
         self.option_reads = enclosing_option_reads;
+        self.regex_typos = enclosing_regex_typos;
         self.lookup_input = enclosing_lookup_input;
         self.default_reads = enclosing_default_reads;
         // The enclosing step may read fields inside this query.
@@ -2329,7 +2369,13 @@ impl Checker<'_> {
                         false,
                     );
                 }
-                self.regex(pattern, flags, None, reject_capture);
+                self.regex(
+                    pattern,
+                    flags,
+                    None,
+                    reject_capture,
+                    text_filter && !reject_capture,
+                );
             }
             Pattern::Parameter(name) => self.unsupported_parameter(name, text_filter),
             _ => {}
@@ -3865,7 +3911,7 @@ impl Checker<'_> {
                     .find(|a| a.name.as_deref() == Some("flags"))
                     .and_then(|a| a.value.text())
                     .unwrap_or("m");
-                self.regex(pattern, flags, Some(c), false);
+                self.regex(pattern, flags, Some(c), false, !negated);
             }
             if kind == "g" {
                 if matches!(spec.name, "appendAggregation" | "sankey" | "worldMap")
@@ -5179,7 +5225,14 @@ impl Checker<'_> {
             }
         }
     }
-    fn regex(&mut self, pattern: &str, flags: &str, c: Option<&Call>, reject_capture: bool) {
+    fn regex(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+        c: Option<&Call>,
+        reject_capture: bool,
+        advise_capture: bool,
+    ) {
         if c.is_none() {
             if !super::parser::valid_literal_regex_flags(flags) {
                 let path = self
@@ -5221,13 +5274,10 @@ impl Checker<'_> {
         if let Ok(info) = &analysis
             && let Some(ch) = info.cased_literal
         {
-            self.unsupported(
+            self.info(
                 "CQL_UNSUPPORTED_REGEX_UNICODE_CASE",
-                format!(
-                    "Case-insensitive matching of {ch:?} is outside the supported regex subset."
-                ),
+                format!("Verify how case-insensitive matching handles {ch:?} on the target."),
                 c,
-                false,
             );
         }
         match analysis {
@@ -5258,6 +5308,83 @@ impl Checker<'_> {
                 );
             }
             Ok(info) => {
+                if advise_capture
+                    && c.is_none_or(|call| call.name.eq_ignore_ascii_case("regex"))
+                    && let Some((name, cause)) = info.shifted_captures.first_key_value()
+                {
+                    let (construct, fix) = match cause {
+                        CaptureShift::AdjacentPositiveLookbehind => (
+                            "a lookbehind",
+                            "Put the lookbehind inside the named group, or match the prefix outside the group and save only the desired text.",
+                        ),
+                        CaptureShift::Lookbehind => ("a lookbehind", ""),
+                        CaptureShift::LeadingBracketClass if c.is_some() => (
+                            "a class that starts with ] and contains (",
+                            r"Escape the class's leading bracket as \\] in the quoted argument.",
+                        ),
+                        CaptureShift::LeadingBracketClass => (
+                            "a class that starts with ] and contains (",
+                            r"Escape the class's leading bracket as \].",
+                        ),
+                    };
+                    self.emit(
+                        "CQL_REGEX_CAPTURE_COMPATIBILITY",
+                        format!("The group (?<{name}>...) opens after {construct}. Targets before 1.268 can save the wrong value or leave {name} unset. {fix}").trim_end(),
+                        c,
+                        true,
+                    );
+                }
+                if let Some((min, max)) = info.reversed_bounds {
+                    self.emit(
+                        "CQL_REGEX_REPETITION_BOUNDS",
+                        format!("{{{min},{max}}} can never match because its minimum exceeds its maximum. Use {{{max},{min}}} for {max} to {min} repetitions."),
+                        c,
+                        true,
+                    );
+                }
+                if let Some(max) = info.omitted_minimum {
+                    self.emit(
+                        "CQL_REGEX_REPETITION_BOUNDS",
+                        format!("{{,{max}}} matches literal text. Use {{0,{max}}} for zero to {max} repetitions."),
+                        c,
+                        true,
+                    );
+                }
+                if let Some((name, replacement)) = info.posix_class {
+                    let suggestion = replacement.map_or_else(
+                        || "Rewrite the class using character ranges or regex shorthand.".into(),
+                        |replacement| {
+                            let replacement = if c.is_some() {
+                                quote(&replacement)
+                            } else {
+                                replacement
+                            };
+                            format!("Use {replacement} for the intended set.")
+                        },
+                    );
+                    self.emit(
+                        "CQL_REGEX_POSIX_CLASS",
+                        format!(
+                            "This regex treats [:{name}:] as literal class characters. {suggestion}"
+                        ),
+                        c,
+                        true,
+                    );
+                }
+                for name in info.capture_typos.into_iter().filter(|_| advise_capture) {
+                    let diagnostic = self.diagnostics.len();
+                    self.info(
+                        "CQL_REGEX_CAPTURE_TEXT",
+                        format!("The group matches the literal text <{name}>. To extract {name}, put the text to capture inside a named group: (?<{name}>...)."),
+                        c,
+                    );
+                    if c.is_none_or(|call| call.name.eq_ignore_ascii_case("regex"))
+                        && !self.written.contains(&name)
+                        && !info.output_names.contains(&name)
+                    {
+                        self.regex_typos.push((name, diagnostic));
+                    }
+                }
                 if let Some(call) = c.filter(|call| call.name.eq_ignore_ascii_case("replace"))
                     && let Some(replacement) = call
                         .args
@@ -5660,6 +5787,12 @@ pub fn regex_captures(pattern: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+fn regex_outputs(pattern: &str) -> BTreeSet<String> {
+    regex_analysis(pattern)
+        .map(|info| info.capture_outputs().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn regex_guaranteed_captures(pattern: &str) -> BTreeSet<String> {
     regex_analysis(pattern)
         .map(|info| info.guaranteed)
@@ -5855,7 +5988,7 @@ impl<'a> LiteralScan<'a> {
                 Step::Filter(filter) => {
                     self.filter(filter, query, live);
                     for pattern in positive_regexes(filter) {
-                        live.extend_writes(regex_captures(pattern));
+                        live.extend_writes(regex_outputs(pattern));
                     }
                 }
                 Step::Assign { field, value } => {
@@ -8148,7 +8281,7 @@ fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<
 }
 
 const MAX_MATCH_NROWS: u64 = 500;
-const REGEX_ESCAPE_LETTERS: &str = "wWsSdDbBtnrfv";
+const REGEX_ESCAPE_LETTERS: &str = "wWsSdDbBtnrfvVaeHhRZ";
 
 enum MatchRowCap {
     Default,
@@ -8679,11 +8812,22 @@ fn has_other_backslash(chars: &[char], skip_idx: usize) -> bool {
 }
 
 fn regex_path_escape(pattern: &str) -> Option<char> {
+    if !pattern.contains('\\') {
+        return None;
+    }
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     let mut class_start: Option<usize> = None;
     while i < chars.len() {
         if chars[i] == '\\' {
+            if class_start.is_none() && chars.get(i + 1) == Some(&'Q') {
+                i += 2;
+                while i < chars.len() && !chars[i..].starts_with(&['\\', 'E']) {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
             if class_start.is_none()
                 && let Some(&next) = chars.get(i + 1)
                 && REGEX_ESCAPE_LETTERS.contains(next)
@@ -8838,8 +8982,8 @@ fn named_values(value: &Value, names: &mut BTreeSet<String>) {
 fn has_capture_marker(f: &Filter) -> bool {
     match f {
         Filter::Compare { value, .. } | Filter::Text(value) => {
-            // shortcut: literal capture-like text is also refused; use regex parser metadata for broader OR support.
-            matches!(value, Pattern::Regex { pattern, .. } if pattern.contains("(?<"))
+            matches!(value, Pattern::Regex { pattern, .. }
+                if has_named_regex_capture(pattern))
         }
         Filter::And(xs) | Filter::Or(xs) => xs.iter().any(has_capture_marker),
         Filter::Not(x) => has_capture_marker(x),
@@ -8847,21 +8991,47 @@ fn has_capture_marker(f: &Filter) -> bool {
     }
 }
 
-const REGEX_REPETITION_LIMIT: u32 = 1000;
-const REGEX_REPETITION_LIMIT_MESSAGE: &str = "Repetition exceeds the conservative profile limit.";
+pub(crate) fn has_named_regex_capture(pattern: &str) -> bool {
+    (pattern.contains("(?<") || pattern.contains("(?P<"))
+        && regex_analysis(pattern).is_ok_and(|info| !info.captures.is_empty())
+}
+
+const REGEX_REPETITION_LIMIT: u32 = 100_000;
+const REGEX_REPETITION_LIMIT_MESSAGE: &str = "CQLmatic checks repetition counts up to 100,000.";
 
 #[derive(Debug)]
 pub struct RegexAnalysis {
     pub captures: BTreeSet<String>,
+    output_names: BTreeSet<String>,
     capture_count: usize,
+    pub(crate) shifted_captures: BTreeMap<String, CaptureShift>,
     /// Nonempty captures on every successful path within the supported regex profile;
     /// backend materialization remains scoped evidence.
     pub guaranteed: BTreeSet<String>,
     cased_literal: Option<char>,
+    reversed_bounds: Option<(u32, u32)>,
+    omitted_minimum: Option<String>,
+    posix_class: Option<(&'static str, Option<String>)>,
+    capture_typos: BTreeSet<String>,
     /// True when the regex parsed completely within the modeled syntax except that a repetition
     /// count exceeded the conservative profile limit.
     pub repetition_limit_exceeded: bool,
 }
+impl RegexAnalysis {
+    pub(crate) fn capture_outputs(&self) -> impl Iterator<Item = &String> {
+        self.output_names
+            .iter()
+            .filter(|name| !self.shifted_captures.contains_key(*name))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CaptureShift {
+    Lookbehind,
+    AdjacentPositiveLookbehind,
+    LeadingBracketClass,
+}
+
 pub fn regex_syntax(pattern: &str) -> std::result::Result<(), (bool, String)> {
     let info = regex_analysis(pattern)?;
     if info.repetition_limit_exceeded {
@@ -8894,17 +9064,23 @@ fn regex_analysis_with_case(
     enum Escape {
         Literal(u32),
         Class,
+        LineBreak,
         Anchor,
+        Backreference,
     }
     struct Facts {
         guaranteed: BTreeSet<String>,
         nullable: bool,
+        width: Option<u64>,
+        impossible: bool,
     }
     impl Facts {
         fn empty() -> Self {
             Self {
                 guaranteed: BTreeSet::new(),
                 nullable: true,
+                width: Some(0),
+                impossible: false,
             }
         }
         fn alternative(previous: Option<Self>, current: Self) -> Self {
@@ -8913,6 +9089,10 @@ fn regex_analysis_with_case(
                     .guaranteed
                     .retain(|field| current.guaranteed.contains(field));
                 prior.nullable |= current.nullable;
+                prior.impossible &= current.impossible;
+                if prior.width != current.width {
+                    prior.width = None;
+                }
                 prior
             } else {
                 current
@@ -8924,10 +9104,18 @@ fn regex_analysis_with_case(
         at: usize,
         depth: usize,
         names: BTreeSet<String>,
+        output_names: BTreeSet<String>,
         repeated_names: BTreeSet<String>,
-        capture_count: usize,
+        capture_shift: Option<CaptureShift>,
+        positive_lookbehind_end: Option<usize>,
+        shifted_captures: BTreeMap<String, CaptureShift>,
+        closed_groups: Vec<bool>,
         cased_literal: Option<char>,
+        reversed_bounds: Option<(u32, u32)>,
+        omitted_minimum: Option<String>,
         repetition_limit_exceeded: bool,
+        posix_class: Option<(&'static str, Option<String>)>,
+        capture_typos: BTreeSet<String>,
     }
     impl Rx {
         fn err<T>(
@@ -8947,27 +9135,60 @@ fn regex_analysis_with_case(
                 self.cased_literal = Some(ch);
             }
         }
-        fn escape(&mut self) -> std::result::Result<Escape, (bool, String)> {
+        fn escape(&mut self, in_class: bool) -> std::result::Result<Escape, (bool, String)> {
             let Some(c) = self.xs.get(self.at).copied() else {
                 return self.err(false, "Trailing regex escape.");
             };
             self.at += 1;
-            if "dDsSwW".contains(c) {
+            if "dDsSwWhHvV".contains(c) {
                 return Ok(Escape::Class);
             }
-            if "bB".contains(c) {
+            if "bBAzZ".contains(c) && !in_class {
                 return Ok(Escape::Anchor);
             }
             let literal = match c {
-                'A' | 'z' => return Ok(Escape::Anchor),
+                'R' if !in_class => return Ok(Escape::LineBreak),
                 'n' => '\n',
                 'r' => '\r',
                 't' => '\t',
+                'a' => '\x07',
+                'e' => '\x1b',
+                'f' => '\x0c',
+                'c' => {
+                    let Some(control @ '@'..='_') = self.xs.get(self.at).copied() else {
+                        return self.err(false, r"Use a character from @ through _ after \c.");
+                    };
+                    self.at += 1;
+                    return Ok(Escape::Literal(u32::from(control) - u32::from('@')));
+                }
+                'p' | 'P' => {
+                    let rest = &self.xs[self.at..];
+                    let width = match rest {
+                        ['{', 'L' | 'P' | 'S', '}', ..] => 3,
+                        ['{', 'C', 'c', '}', ..] => 4,
+                        _ => return self.err(false, r"Unicode property escapes \p and \P require one of {L}, {P}, {S} or {Cc}."),
+                    };
+                    self.at += width;
+                    return Ok(Escape::Class);
+                }
                 'x' if self.xs.get(self.at) == Some(&'{') => {
-                    return self.err(
-                        true,
-                        r"Braced escape \x{...} is outside the supported regex subset.",
-                    );
+                    self.at += 1;
+                    let start = self.at;
+                    let mut value = 0;
+                    while self.at - start < 4
+                        && let Some(digit) = self.xs.get(self.at).and_then(|ch| ch.to_digit(16))
+                    {
+                        self.at += 1;
+                        value = value * 16 + digit;
+                    }
+                    if self.at == start
+                        || self.xs.get(self.at) != Some(&'}')
+                        || char::from_u32(value).is_none()
+                    {
+                        return self.err(false, r"Escape \x{...} requires one to four hexadecimal digits for a Unicode character. Write the character directly or remove leading zeros if four digits suffice.");
+                    }
+                    self.at += 1;
+                    return Ok(Escape::Literal(value));
                 }
                 'x' | 'u' => {
                     let digits = if c == 'x' { 2 } else { 4 };
@@ -8985,18 +9206,102 @@ fn regex_analysis_with_case(
                     }
                     return Ok(Escape::Literal(value));
                 }
+                '0'..='9' => {
+                    let mut index = c.to_digit(10).unwrap_or_default() as usize;
+                    while let Some(digit) = self.xs.get(self.at).and_then(|ch| ch.to_digit(10)) {
+                        self.at += 1;
+                        index = index.saturating_mul(10).saturating_add(digit as usize);
+                    }
+                    if in_class || index == 0 || self.closed_groups.get(index - 1) != Some(&true) {
+                        return self.err(false, "A numbered regex backreference must follow its capture group and appear outside a character class.");
+                    }
+                    return Ok(Escape::Backreference);
+                }
+                'Q' | 'E' | 'b' | 'B' | 'A' | 'z' | 'Z' | 'R' => {
+                    return self.err(false, format!(r"Escape \{c} is invalid here."));
+                }
+                'K' => return self.err(false, r"Regex patterns cannot use \K."),
                 ch if ch > '\u{ff}' || !(ch.is_alphabetic() || ch.is_ascii_digit()) => ch,
                 _ => {
                     return self.err(
                         true,
-                        format!(r"Escape \{c} is outside the supported regex subset."),
+                        format!(r"CQLmatic does not recognize regex escape \{c}."),
                     );
                 }
             };
             Ok(Escape::Literal(literal.into()))
         }
+        fn posix_member(chars: &[char]) -> Option<(&'static str, &'static str, usize)> {
+            let rest = chars.strip_prefix(&['[', ':'])?;
+            for (name, replacement) in [
+                ("digit", r"\d"),
+                ("alnum", "A-Za-z0-9"),
+                ("alpha", "A-Za-z"),
+                ("ascii", r"\x00-\x7f"),
+                ("blank", r" \t"),
+                ("cntrl", r"\x00-\x1f\x7f"),
+                ("graph", "!-~"),
+                ("lower", "a-z"),
+                ("print", " -~"),
+                ("punct", r"!-/:-@\[-`{-~"),
+                ("space", r"\s"),
+                ("upper", "A-Z"),
+                ("word", r"\w"),
+                ("xdigit", "0-9A-Fa-f"),
+            ] {
+                if rest
+                    .get(..name.len())
+                    .is_some_and(|chars| chars.iter().copied().eq(name.chars()))
+                    && rest[name.len()..].starts_with(&[':', ']'])
+                {
+                    return Some((name, replacement, name.len() + 4));
+                }
+            }
+            None
+        }
+        fn posix_rewrite(mut members: &[char], negated: bool) -> Option<String> {
+            let mut replacement = if negated {
+                "[^".to_owned()
+            } else {
+                "[".to_owned()
+            };
+            while let Some((&ch, tail)) = members.split_first() {
+                match ch {
+                    '[' => {
+                        let (_, set, width) = Self::posix_member(members)?;
+                        if replacement.ends_with('-') || members.get(width) == Some(&'-') {
+                            return None;
+                        }
+                        replacement.push_str(set);
+                        members = &members[width..];
+                        continue;
+                    }
+                    ']' => {
+                        replacement.push(ch);
+                        return Some(match replacement.as_str() {
+                            r"[\d]" | r"[\s]" | r"[\w]" => replacement[1..3].into(),
+                            r"[^\d]" => r"\D".into(),
+                            r"[^\s]" => r"\S".into(),
+                            r"[^\w]" => r"\W".into(),
+                            _ => replacement,
+                        });
+                    }
+                    '\\' => {
+                        let (&escaped, tail) = tail.split_first()?;
+                        replacement.push(ch);
+                        replacement.push(escaped);
+                        members = tail;
+                        continue;
+                    }
+                    _ => replacement.push(ch),
+                }
+                members = tail;
+            }
+            None
+        }
         fn class(&mut self, ignore_case: bool) -> std::result::Result<(), (bool, String)> {
-            if self.xs.get(self.at) == Some(&'^') {
+            let negated = self.xs.get(self.at) == Some(&'^');
+            if negated {
                 self.at += 1;
             }
             let start = self.at;
@@ -9011,11 +9316,28 @@ fn regex_analysis_with_case(
                 if c == ']' && self.at > start + 1 {
                     return Ok(());
                 }
+                if c == '&' && self.xs.get(self.at) == Some(&'&') {
+                    return self.err(
+                        false,
+                        "Regex character classes cannot use && to intersect sets.",
+                    );
+                }
                 if c == '[' && leading_bracket {
                     return self.err(
                         false,
                         "An unescaped [ cannot follow a leading ] in a character class; escape either bracket.",
                     );
+                }
+                if c == '['
+                    && self.posix_class.is_none()
+                    && let Some((name, _, _)) = Self::posix_member(&self.xs[self.at - 1..])
+                {
+                    self.posix_class =
+                        Some((name, Self::posix_rewrite(&self.xs[start..], negated)));
+                }
+                if c == '(' && leading_bracket {
+                    self.capture_shift
+                        .get_or_insert(CaptureShift::LeadingBracketClass);
                 }
                 if c == '-' && prev.is_some() {
                     while self.xs.get(self.at) == Some(&'-') {
@@ -9029,25 +9351,9 @@ fn regex_analysis_with_case(
                     continue;
                 }
                 let current = if c == '\\' {
-                    let escaped = self.xs.get(self.at).copied();
-                    match self.escape()? {
+                    match self.escape(true)? {
                         Escape::Literal(c) => Some(c),
-                        _ if range_start.is_some() => {
-                            return self.err(
-                                true,
-                                format!(
-                                    r"Escape \{} is outside the supported class range endpoints.",
-                                    escaped.unwrap_or_default()
-                                ),
-                            );
-                        }
-                        Escape::Class => None,
-                        Escape::Anchor => {
-                            return self.err(
-                                true,
-                                format!(r"Boundary escape \{} in a character class is outside the supported regex subset.", escaped.unwrap_or_default()),
-                            );
-                        }
+                        _ => None,
                     }
                 } else {
                     Some(c.into())
@@ -9076,10 +9382,35 @@ fn regex_analysis_with_case(
                 }
             }
         }
+        fn skip_empty_quotes(&mut self) {
+            while self.xs[self.at..].starts_with(&['\\', 'Q', '\\', 'E']) {
+                self.at += 4;
+            }
+        }
+        fn quantifier(&self) -> Option<char> {
+            match self.xs.get(self.at).copied()? {
+                ch @ ('*' | '+' | '?') => Some(ch),
+                '{' if self.xs.get(self.at + 1).is_none_or(char::is_ascii_digit) => Some('{'),
+                _ => None,
+            }
+        }
+        fn count(&mut self) -> std::result::Result<Option<u32>, (bool, String)> {
+            let start = self.at;
+            let mut count = 0u32;
+            while let Some(digit) = self.xs.get(self.at).and_then(|ch| ch.to_digit(10)) {
+                self.at += 1;
+                count = count
+                    .checked_mul(10)
+                    .and_then(|count| count.checked_add(digit))
+                    .ok_or_else(|| (false, "Invalid repetition count.".into()))?;
+            }
+            Ok((self.at != start).then_some(count))
+        }
         fn group(
             &mut self,
             inside: bool,
             mut ignore_case: bool,
+            inside_negative_assertion: bool,
         ) -> std::result::Result<Facts, (bool, String)> {
             self.depth += 1;
             if self.depth > 32 {
@@ -9087,8 +9418,19 @@ fn regex_analysis_with_case(
             }
             let mut sequence = Facts::empty();
             let mut alternatives = None;
-            while let Some(ch) = self.xs.get(self.at).copied() {
-                if ch == ')' {
+            let mut quoted = false;
+            loop {
+                if !quoted {
+                    self.skip_empty_quotes();
+                    if self.xs[self.at..].starts_with(&['\\', 'Q']) {
+                        self.at += 2;
+                        quoted = true;
+                    }
+                }
+                let Some(ch) = self.xs.get(self.at).copied() else {
+                    break;
+                };
+                if !quoted && ch == ')' {
                     if !inside {
                         return self.err(false, "Unmatched regex closing parenthesis.");
                     }
@@ -9100,174 +9442,284 @@ fn regex_analysis_with_case(
                 let mut atom = Facts {
                     guaranteed: BTreeSet::new(),
                     nullable: false,
+                    width: Some(ch.len_utf16() as u64),
+                    impossible: false,
                 };
                 let mut repeatable = true;
-                match ch {
-                    '(' => {
-                        let mut capture = None;
-                        let mut child_ignore_case = ignore_case;
-                        let numbered = self.xs.get(self.at) != Some(&'?');
-                        if self.xs.get(self.at) == Some(&'?') {
-                            self.at += 1;
-                            match self.xs.get(self.at) {
-                                Some(':') => self.at += 1,
-                                Some('<') => {
-                                    self.at += 1;
-                                    let start = self.at;
-                                    if matches!(self.xs.get(self.at), Some('=' | '!')) {
-                                        return self.err(true, "Regex lookbehind is outside the supported regex subset.");
-                                    }
-                                    let Some(&first) = self.xs.get(start).filter(|&&ch| ch != '>') else {
-                                        return self.err(false, "Invalid regex capture name.");
-                                    };
-                                    if !(first.is_alphanumeric() || "_@#".contains(first)) {
-                                        return self.err(true, "Start the regex capture name with a letter, digit, _, @, or #.");
-                                    }
-                                    self.at += 1;
-                                    // Use Rust's Unicode alphanumerics so names work across scripts.
-                                    while self.xs.get(self.at).is_some_and(|&ch| {
-                                        ch.is_alphanumeric() || "_.-[]".contains(ch)
-                                    }) {
+                if quoted {
+                    self.literal(ch.into(), ignore_case);
+                    if self.xs[self.at..].starts_with(&['\\', 'E']) {
+                        self.at += 2;
+                        quoted = false;
+                    }
+                } else {
+                    match ch {
+                        '(' => {
+                            let opening = self.at - 1;
+                            let mut capture = None;
+                            let mut child_ignore_case = ignore_case;
+                            let numbered = self.xs.get(self.at) != Some(&'?');
+                            let mut assertion = None;
+                            let mut lookbehind = false;
+                            let mut first_positive_lookbehind = false;
+                            if self.xs.get(self.at) == Some(&'?') {
+                                self.at += 1;
+                                match self.xs.get(self.at) {
+                                    Some(':') => {
                                         self.at += 1;
-                                    }
-                                    match self.xs.get(self.at) {
-                                        Some('>') if self.at > start + 1 || !matches!(first, '@' | '#') => {}
-                                        Some('>' | '@' | '#') | None => return self.err(false, "Invalid regex capture name."),
-                                        Some(_) => return self.err(true, "The regex capture name contains a character outside the supported subset."),
-                                    }
-                                    let name = self.xs[start..self.at].iter().collect::<String>();
-                                    if !self.names.insert(name.clone()) {
-                                        self.repeated_names.insert(name.clone());
-                                    }
-                                    capture = Some(name);
-                                    self.at += 1;
-                                }
-                                Some('i' | 'm' | 's' | '-') => {
-                                    let mut flags = BTreeSet::new();
-                                    let mut minus = false;
-                                    let mut disabled = false;
-                                    while let Some(flag) = self.xs.get(self.at).copied() {
-                                        if flag == '-' {
-                                            if minus { return self.err(false, "Repeated inline flag separator."); }
-                                            minus = true; self.at += 1; continue;
+                                        if self.xs.get(self.at) == Some(&'<') {
+                                            let name: String = self.xs[self.at + 1..]
+                                                .iter()
+                                                .copied()
+                                                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                                                .collect();
+                                            let end = self.at + 1 + name.chars().count();
+                                            if !name.is_empty() && self.xs.get(end) == Some(&'>') {
+                                                self.capture_typos.insert(name);
+                                            }
                                         }
-                                        if !"ims".contains(flag) { break; }
-                                        if !flags.insert(flag) { return self.err(false, "Duplicate inline flag."); }
-                                        disabled |= minus;
-                                        if flag == 'i' { child_ignore_case = !minus; }
+                                    }
+                                    Some('>') => self.at += 1,
+                                    Some(flag @ ('=' | '!')) => {
+                                        assertion = Some(*flag == '=');
                                         self.at += 1;
                                     }
-                                    if flags.is_empty() || minus && !disabled { return self.err(false, "Inline flags require a modifier after a separator."); }
-                                    if self.xs.get(self.at) == Some(&')') {
-                                        ignore_case = child_ignore_case;
-                                        self.at += 1;
-                                        continue;
+                                    Some('P') if self.xs.get(self.at + 1) == Some(&'<') => {
+                                        self.at += 2;
+                                        capture = Some(
+                                            self.capture_name(opening, inside_negative_assertion)?,
+                                        );
                                     }
-                                    if self.xs.get(self.at) != Some(&':') { return self.err(true, "Unqualified inline modifier."); }
-                                    self.at += 1;
+                                    Some('(') => {
+                                        return self.err(
+                                            false,
+                                            "Regex groups cannot use conditional branches.",
+                                        );
+                                    }
+                                    Some('<') => {
+                                        self.at += 1;
+                                        if let Some(flag @ ('=' | '!')) = self.xs.get(self.at) {
+                                            assertion = Some(*flag == '=');
+                                            lookbehind = true;
+                                            first_positive_lookbehind =
+                                                *flag == '=' && self.capture_shift.is_none();
+                                            self.capture_shift
+                                                .get_or_insert(CaptureShift::Lookbehind);
+                                            self.at += 1;
+                                        } else {
+                                            capture = Some(self.capture_name(
+                                                opening,
+                                                inside_negative_assertion,
+                                            )?);
+                                        }
+                                    }
+                                    Some('i' | 'm' | 's' | '-') => {
+                                        let mut flags = BTreeSet::new();
+                                        let mut minus = false;
+                                        let mut disabled = false;
+                                        while let Some(flag) = self.xs.get(self.at).copied() {
+                                            if flag == '-' {
+                                                if minus {
+                                                    return self.err(
+                                                        false,
+                                                        "Repeated inline flag separator.",
+                                                    );
+                                                }
+                                                minus = true;
+                                                self.at += 1;
+                                                continue;
+                                            }
+                                            if !"ims".contains(flag) {
+                                                break;
+                                            }
+                                            if !flags.insert(flag) {
+                                                return self.err(false, "Duplicate inline flag.");
+                                            }
+                                            disabled |= minus;
+                                            if flag == 'i' {
+                                                child_ignore_case = !minus;
+                                            }
+                                            self.at += 1;
+                                        }
+                                        if flags.is_empty() || minus && !disabled {
+                                            return self.err(false, "Inline flags require a modifier after a separator.");
+                                        }
+                                        if self.xs.get(self.at) == Some(&')') {
+                                            ignore_case = child_ignore_case;
+                                            self.at += 1;
+                                            self.skip_empty_quotes();
+                                            if self.quantifier().is_some() {
+                                                return self.err(
+                                                    false,
+                                                    "Cannot quantify a regex flag change.",
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        if self.xs.get(self.at) != Some(&':') {
+                                            return self.err(true, "Unqualified inline modifier.");
+                                        }
+                                        self.at += 1;
+                                    }
+                                    None | Some(')') => {
+                                        return self.err(false, "Incomplete regex group prefix.");
+                                    }
+                                    _ => {
+                                        return self.err(
+                                            true,
+                                            "CQLmatic does not recognize this regex group prefix.",
+                                        );
+                                    }
                                 }
-                                _ => return self.err(true, "Lookarounds and engine-specific groups are outside the supported regex subset."),
+                            }
+                            let group = (numbered || capture.is_some()).then(|| {
+                                let group = self.closed_groups.len();
+                                self.closed_groups.push(false);
+                                group
+                            });
+                            atom = self.group(
+                                true,
+                                child_ignore_case,
+                                inside_negative_assertion || assertion == Some(false),
+                            )?;
+                            if first_positive_lookbehind {
+                                self.positive_lookbehind_end = Some(self.at);
+                            }
+                            if let Some(group) = group {
+                                self.closed_groups[group] = true;
+                            }
+                            if let Some(positive) = assertion {
+                                if lookbehind && atom.width.is_none() {
+                                    return self.err(
+                                        false,
+                                        "A lookbehind must match a fixed input length.",
+                                    );
+                                }
+                                if !positive {
+                                    atom.guaranteed.clear();
+                                    atom.impossible = false;
+                                }
+                                repeatable = false;
+                                atom.nullable = true;
+                                atom.width = Some(0);
+                            }
+                            if !atom.nullable
+                                && !atom.impossible
+                                && let Some(name) = capture
+                            {
+                                atom.guaranteed.insert(name);
                             }
                         }
-                        if numbered || capture.is_some() {
-                            self.capture_count += 1;
-                        }
-                        atom = self.group(true, child_ignore_case)?;
-                        if !atom.nullable
-                            && let Some(name) = capture
-                        {
-                            atom.guaranteed.insert(name);
-                        }
-                    }
-                    '[' => self.class(ignore_case)?,
-                    '\\' => match self.escape()? {
-                        Escape::Anchor => {
+                        '[' => self.class(ignore_case)?,
+                        '\\' => match self.escape(false)? {
+                            Escape::Anchor => {
+                                repeatable = false;
+                                atom.nullable = true;
+                                atom.width = Some(0);
+                            }
+                            Escape::Class => {}
+                            Escape::LineBreak => atom.width = None,
+                            Escape::Backreference => {
+                                atom.nullable = true;
+                                atom.width = None;
+                            }
+                            Escape::Literal(value) => {
+                                self.literal(value, ignore_case);
+                                atom.width = Some(if value > u32::from(u16::MAX) { 2 } else { 1 });
+                            }
+                        },
+                        '^' | '$' => {
                             repeatable = false;
                             atom.nullable = true;
+                            atom.width = Some(0);
                         }
-                        Escape::Class => {}
-                        Escape::Literal(value) => self.literal(value, ignore_case),
-                    },
-                    '^' | '$' => {
-                        repeatable = false;
-                        atom.nullable = true;
+                        '|' => {
+                            alternatives = Some(Facts::alternative(alternatives, sequence));
+                            sequence = Facts::empty();
+                            continue;
+                        }
+                        '*' | '+' | '?' => {
+                            return self.err(false, "Regex quantifier has no atom.");
+                        }
+                        _ => self.literal(ch.into(), ignore_case),
                     }
-                    '|' => {
-                        alternatives = Some(Facts::alternative(alternatives, sequence));
-                        sequence = Facts::empty();
-                        continue;
-                    }
-                    '*' | '+' | '?' | '{' | '}' => {
-                        return self.err(false, "Regex quantifier has no atom or is malformed.");
-                    }
-                    _ => self.literal(ch.into(), ignore_case),
                 }
-                if let Some(next) = self.xs.get(self.at).copied()
-                    && "*+?{".contains(next)
-                {
+                if !quoted {
+                    self.skip_empty_quotes();
+                    let tail = &self.xs[self.at..];
+                    if self.omitted_minimum.is_none() && repeatable && tail.starts_with(&['{', ','])
+                    {
+                        let digits = tail[2..].iter().take_while(|c| c.is_ascii_digit()).count();
+                        if digits > 0 && tail.get(2 + digits) == Some(&'}') {
+                            self.omitted_minimum = Some(tail[2..2 + digits].iter().collect());
+                        }
+                    }
+                }
+                if !quoted && let Some(next) = self.quantifier() {
                     if !repeatable {
                         return self.err(false, "Cannot quantify an anchor.");
                     }
                     self.at += 1;
-                    let mut min = if matches!(next, '*' | '?') { 0 } else { 1 };
-                    if next == '{' {
-                        let start = self.at;
-                        while self.xs.get(self.at).is_some_and(char::is_ascii_digit) {
-                            self.at += 1;
-                        }
-                        min = self.xs[start..self.at]
-                            .iter()
-                            .collect::<String>()
-                            .parse::<u32>()
-                            .map_err(|_| (false, "Invalid repetition count.".into()))?;
-                        let mut max = Some(min);
-                        if self.xs.get(self.at) == Some(&',') {
-                            self.at += 1;
-                            let start = self.at;
-                            while self.xs.get(self.at).is_some_and(char::is_ascii_digit) {
-                                self.at += 1;
-                            }
-                            max = if self.at == start {
-                                None
-                            } else {
-                                Some(
-                                    self.xs[start..self.at]
-                                        .iter()
-                                        .collect::<String>()
-                                        .parse::<u32>()
-                                        .map_err(|_| (false, "Invalid repetition count.".into()))?,
-                                )
+                    let (min, max) = match next {
+                        '*' => (0, None),
+                        '+' => (1, None),
+                        '?' => (0, Some(1)),
+                        _ => {
+                            let Some(min) = self.count()? else {
+                                return self.err(false, "Unclosed regex repetition.");
                             };
+                            let max = if self.xs.get(self.at) == Some(&',') {
+                                self.at += 1;
+                                self.count()?
+                            } else {
+                                Some(min)
+                            };
+                            if self.xs.get(self.at) != Some(&'}') {
+                                return self.err(false, "Unclosed regex repetition.");
+                            }
+                            self.at += 1;
+                            if let Some(max) = max.filter(|&max| max < min) {
+                                self.reversed_bounds.get_or_insert((min, max));
+                                atom.guaranteed.clear();
+                                atom.nullable = false;
+                                atom.impossible = true;
+                            }
+                            if min > REGEX_REPETITION_LIMIT
+                                || max.is_some_and(|n| n > REGEX_REPETITION_LIMIT)
+                            {
+                                self.repetition_limit_exceeded = true;
+                            }
+                            (min, max)
                         }
-                        if self.xs.get(self.at) != Some(&'}') {
-                            return self.err(false, "Unclosed regex repetition.");
-                        }
-                        self.at += 1;
-                        if max.is_some_and(|n| n < min) {
-                            return self.err(false, "Reversed repetition bounds.");
-                        }
-                        if min > REGEX_REPETITION_LIMIT
-                            || max.is_some_and(|n| n > REGEX_REPETITION_LIMIT)
-                        {
-                            self.repetition_limit_exceeded = true;
-                        }
-                    }
+                    };
                     if min == 0 {
                         atom.guaranteed.clear();
                         atom.nullable = true;
+                        atom.impossible = false;
                     }
-                    if self.xs.get(self.at) == Some(&'?') {
+                    atom.width = match (atom.width, max) {
+                        (_, Some(0)) | (Some(0), _) => Some(0),
+                        (Some(width), Some(max)) if min == max => width.checked_mul(min.into()),
+                        _ => None,
+                    };
+                    if matches!(self.xs.get(self.at), Some('?' | '+')) {
                         self.at += 1;
                     }
-                    if self.xs.get(self.at).is_some_and(|ch| "*+?{".contains(*ch)) {
+                    self.skip_empty_quotes();
+                    if self.quantifier().is_some() {
                         return self.err(
-                            true,
-                            "Repeated/possessive quantifiers are outside this profile.",
+                            false,
+                            "A regex atom takes one quantifier with at most one modifier.",
                         );
                     }
                 }
                 sequence.guaranteed.extend(atom.guaranteed);
                 sequence.nullable &= atom.nullable;
+                sequence.impossible |= atom.impossible;
+                sequence.width = sequence
+                    .width
+                    .zip(atom.width)
+                    .and_then(|(left, right)| left.checked_add(right));
             }
             self.depth -= 1;
             if inside {
@@ -9276,30 +9728,100 @@ fn regex_analysis_with_case(
                 Ok(Facts::alternative(alternatives, sequence))
             }
         }
+        fn capture_name(
+            &mut self,
+            opening: usize,
+            inside_negative_assertion: bool,
+        ) -> std::result::Result<String, (bool, String)> {
+            let start = self.at;
+            let Some(&first) = self.xs.get(start).filter(|&&ch| ch != '>') else {
+                return self.err(false, "Invalid regex capture name.");
+            };
+            if !(first.is_alphanumeric() || "_@#".contains(first)) {
+                return self.err(
+                    true,
+                    "Start the regex capture name with a letter, digit, _, @, or #.",
+                );
+            }
+            self.at += 1;
+            while self
+                .xs
+                .get(self.at)
+                .is_some_and(|&ch| ch.is_alphanumeric() || "_.-[]".contains(ch))
+            {
+                self.at += 1;
+            }
+            match self.xs.get(self.at) {
+                Some('>') if self.at > start + 1 || !matches!(first, '@' | '#') => {}
+                Some('>' | '@' | '#') | None => {
+                    return self.err(false, "Invalid regex capture name.");
+                }
+                Some(_) => {
+                    return self.err(
+                        true,
+                        "CQLmatic does not recognize a character in the regex capture name.",
+                    );
+                }
+            }
+            let name = self.xs[start..self.at].iter().collect::<String>();
+            if !self.names.insert(name.clone()) {
+                self.repeated_names.insert(name.clone());
+            }
+            if !inside_negative_assertion {
+                self.output_names.insert(name.clone());
+                if let Some(cause) = self.capture_shift {
+                    let cause = if self.positive_lookbehind_end == Some(opening) {
+                        CaptureShift::AdjacentPositiveLookbehind
+                    } else {
+                        cause
+                    };
+                    self.shifted_captures.entry(name.clone()).or_insert(cause);
+                }
+            }
+            self.at += 1;
+            Ok(name)
+        }
     }
     let mut rx = Rx {
         xs: pattern.chars().collect(),
         at: 0,
         depth: 0,
         names: BTreeSet::new(),
+        output_names: BTreeSet::new(),
         repeated_names: BTreeSet::new(),
-        capture_count: 0,
+        capture_shift: None,
+        positive_lookbehind_end: None,
+        shifted_captures: BTreeMap::new(),
+        closed_groups: Vec::new(),
         cased_literal: None,
+        reversed_bounds: None,
+        omitted_minimum: None,
         repetition_limit_exceeded: false,
+        posix_class: None,
+        capture_typos: BTreeSet::new(),
     };
-    let mut guaranteed = rx.group(false, ignore_case)?.guaranteed;
-    if rx.repetition_limit_exceeded {
+    let facts = rx.group(false, ignore_case, false)?;
+    let mut guaranteed = facts.guaranteed;
+    if facts.impossible || rx.repetition_limit_exceeded {
         guaranteed.clear();
-    } else if !rx.repeated_names.is_empty() {
+    } else {
         // Match paths alone cannot establish how an engine resolves repeated names.
-        guaranteed.retain(|name| !rx.repeated_names.contains(name));
+        guaranteed.retain(|name| {
+            !rx.repeated_names.contains(name) && !rx.shifted_captures.contains_key(name)
+        });
     }
     Ok(RegexAnalysis {
         captures: rx.names,
-        capture_count: rx.capture_count,
+        output_names: rx.output_names,
+        capture_count: rx.closed_groups.len(),
+        shifted_captures: rx.shifted_captures,
         guaranteed,
         cased_literal: rx.cased_literal,
+        reversed_bounds: rx.reversed_bounds,
+        omitted_minimum: rx.omitted_minimum,
         repetition_limit_exceeded: rx.repetition_limit_exceeded,
+        posix_class: rx.posix_class,
+        capture_typos: rx.capture_typos,
     })
 }
 
@@ -9396,21 +9918,20 @@ mod tests {
     fn regex_profiles_are_conservative() {
         assert!(regex_syntax("\\Atext\\*\\z").is_ok());
         assert!(regex_syntax("[z-a]").is_err());
-        assert!(regex_syntax("(?=a)").unwrap_err().0);
+        assert!(regex_syntax("(?=a)").is_ok());
         assert!(regex_syntax("\\bword").is_ok());
         assert!(regex_syntax("[abc").is_err());
-        assert!(regex_syntax("(?<ctx>a.{0,1000})").is_ok());
+        assert!(regex_syntax("(?<ctx>a.{0,100000})").is_ok());
         assert_eq!(
-            regex_syntax("(?<ctx>a.{0,1001})").unwrap_err(),
+            regex_syntax("(?<ctx>a.{0,100001})").unwrap_err(),
             (true, REGEX_REPETITION_LIMIT_MESSAGE.into())
         );
-        let over = regex_analysis("(?<ctx>a.{0,1001})").unwrap();
+        let over = regex_analysis("(?<ctx>a.{0,100001})").unwrap();
         assert!(over.repetition_limit_exceeded);
         assert!(over.captures.contains("ctx"));
         assert!(over.guaranteed.is_empty());
-        assert_eq!(
-            regex_analysis("(?<ctx>a.{2000,1001})").unwrap_err(),
-            (false, "Reversed repetition bounds.".into())
-        );
+        let reversed = regex_analysis("(?<ctx>a.{2000,1001})").unwrap();
+        assert_eq!(reversed.reversed_bounds, Some((2000, 1001)));
+        assert!(reversed.guaranteed.is_empty());
     }
 }

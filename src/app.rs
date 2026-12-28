@@ -668,6 +668,10 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_TIME_BUCKET_SERIES_LIMIT",
     "CQL_ALIAS_COLLISION",
     "CQL_REGEX_PATH_ESCAPE",
+    "CQL_REGEX_POSIX_CLASS",
+    "CQL_REGEX_CAPTURE_TEXT",
+    "CQL_REGEX_REPETITION_BOUNDS",
+    "CQL_REGEX_CAPTURE_COMPATIBILITY",
     "CQL_STRING_ESCAPE_CONTROL",
     "CQL_UNARY_PLUS",
     "CQL_NEGATION_NO_EFFECT",
@@ -854,8 +858,16 @@ fn finish(
     prevalidated: Option<&[Vec<environment::LegacyField>]>,
 ) -> Analysis {
     let (dropped, unmapped);
-    (result.grounding, dropped, unmapped) =
-        ground(pipeline, query, context, pack, evidence, prevalidated);
+    let mut listed_reads = language::validate::ListedReads::new();
+    (result.grounding, dropped, unmapped) = ground(
+        pipeline,
+        query,
+        context,
+        pack,
+        evidence,
+        prevalidated,
+        &mut listed_reads,
+    );
     let samples = OnceCell::new();
     let mapped_fields = OnceCell::new();
     let bound_pack = pack.filter(|_| result.grounding.conflicting.is_empty());
@@ -891,12 +903,9 @@ fn finish(
     let report = language::validate::validate_with_evidence(
         pipeline,
         query,
-        if result.interpretation.path == "check" {
-            Some(&observed)
-        } else {
-            None
-        },
+        (result.interpretation.path == "check").then_some(&observed),
         Some(&mapped),
+        &listed_reads,
     );
     result.validation.status = report.status.clone();
     result.diagnostics = report.diagnostics;
@@ -2874,16 +2883,24 @@ fn pure_filter(filter: &Filter) -> bool {
             value: Pattern::Regex { pattern, .. },
             ..
         }
-        | Filter::Text(Pattern::Regex { pattern, .. }) => !pattern.contains("(?<"),
+        | Filter::Text(Pattern::Regex { pattern, .. }) => {
+            !language::validate::has_named_regex_capture(pattern)
+        }
         Filter::And(xs) | Filter::Or(xs) => xs.iter().all(pure_filter),
         Filter::Not(x) => pure_filter(x),
         _ => true,
     }
 }
 fn apply_captures(state: &mut Flow, info: language::validate::RegexAnalysis, strict: bool) {
-    for capture in info.captures {
-        let definite = strict && info.guaranteed.contains(&capture);
-        write(state, capture, definite);
+    for capture in info.capture_outputs() {
+        let definite = strict && info.guaranteed.contains(capture);
+        write(state, capture.clone(), definite);
+    }
+    for capture in info.shifted_captures.into_keys() {
+        state.derived.remove(&capture);
+        state.conditional.remove(&capture);
+        state.definite.remove(&capture);
+        state.unverified_fields.insert(capture);
     }
 }
 fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) {
@@ -4676,6 +4693,7 @@ fn ground(
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
     prevalidated: Option<&[Vec<environment::LegacyField>]>,
+    listed_reads: &mut language::validate::ListedReads,
 ) -> (Grounding, BTreeMap<String, Diagnostic>, Vec<Diagnostic>) {
     let mut g = Grounding {
         policy: context.into(),
@@ -5708,6 +5726,20 @@ fn ground(
                 matches.retain(|(f, _, _)| f.id == best.id);
             }
         }
+        if r.is_direct_deployment_input()
+            && matches.iter().any(|(field, _, _)| {
+                field
+                    .coverage
+                    .as_ref()
+                    .and_then(|coverage| coverage.observed)
+                    != Some(false)
+            })
+        {
+            listed_reads
+                .entry(r.stage_range)
+                .or_default()
+                .insert(r.field.clone());
+        }
         if let Some(types) = r.named_type_alternatives() {
             if lenient
                 && types.listed.iter().all(|kind| {
@@ -6054,8 +6086,15 @@ fn ground(
             let accepted = |query: &str| {
                 language::parser::parse(query).is_ok_and(|pipeline| {
                     let checked = Some(prevalidated.unwrap_or_default());
-                    let (g, _, warnings) =
-                        ground(&pipeline, query, context, pack, evidence, checked);
+                    let (g, _, warnings) = ground(
+                        &pipeline,
+                        query,
+                        context,
+                        pack,
+                        evidence,
+                        checked,
+                        &mut Default::default(),
+                    );
                     g.missing.is_empty()
                         && g.conflicting.is_empty()
                         && g.stale.is_empty()

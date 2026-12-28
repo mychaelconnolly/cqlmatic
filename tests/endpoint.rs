@@ -331,7 +331,7 @@ fn capture_analysis_tracks_nonempty_guarantees_on_every_successful_path() {
     for pattern in ["(?i-)", "[z-a]", "a\\"] {
         assert!(validate::regex_analysis(pattern).is_err(), "{pattern}");
     }
-    assert!(validate::regex_analysis("(?=a)").unwrap_err().0);
+    assert!(validate::regex_analysis("(?=a)").is_ok());
 }
 
 #[test]

@@ -117,11 +117,13 @@ Generated numeric relational filters can contain quoted numeric values, such as 
 
 Discovery does not inventory event-scoped sources; very large multi-event repositories may exceed practical discovery budgets (see [ENVIRONMENT.md](ENVIRONMENT.md#mcp-discovery)).
 
-## Regex subset
+## Regular expressions
 
-Static syntax includes literals, escaped punctuation and spaces, hexadecimal escapes (`\xHH`, `\uHHHH`), character classes/ranges, alternation, capturing/noncapturing/named groups, repetition, anchors, common shorthand classes and word boundaries. In a character class, a leading `]` is literal and rules out a later unescaped `[`; a run of hyphens is one range operator, or literal directly before the closing `]`. Literal `g/m/i/d/F` flags (including repeats), distinct function `i/m/d/F` flags and bounded inline `i/m/s` modifiers are checked. Use `g` in a positive field comparison outside OR and NOT, or use `regex(repeat=true)` for the function form. Repeating extraction can multiply rows, so an earlier row limit bounds only its input. `F` records the requested vendor engine selection while validation remains a conservative shared syntax subset. Case-insensitive matching allows punctuation and letters without case. Lookarounds, backreferences, case folding of non-ASCII literals whose case can change, and Unicode property/quoted escapes remain outside the profile.
+The checker recognizes lookahead, fixed-width lookbehind, numbered backreferences, atomic groups, possessive quantifiers, `\Q…\E`, common shorthand classes, and the Unicode categories `L`, `P`, `S`, and `Cc`. It checks repetition counts up to 100,000. Positive assertions can produce named fields. A group in an optional or alternative path can leave its field unset. See [regex syntax and warnings](QUERY-REFERENCE.md#regex-syntax-and-flags).
 
-The checker parses regex syntax; it does not execute Rust regex matching as a substitute for CQL behavior.
+`CQL_REGEX_CAPTURE_COMPATIBILITY` blocks patterns whose named fields can be missing or shifted on targets before LogScale 1.268.0. `CQL_REGEX_QUOTED_ESCAPE` is informational and suggests spelling the backslash explicitly in a quoted regex. [Capture fix in LogScale 1.268.0](https://library.humio.com/release-notes/rn-1-268-0.html) · [Escape warnings in LogScale 1.271.0](https://library.humio.com/release-notes/rn-1-271-0.html)
+
+Literal `g/m/i/d/F` flags (including repeats), distinct function `i/m/d/F` flags and bounded inline `i/m/s` modifiers are checked. Use `g` in a positive field comparison outside OR and NOT, or use `regex(repeat=true)` for the function form. Repeating extraction can multiply rows, so an earlier row limit bounds only its input. `F` records the requested engine selection. A case-insensitive regex with cased non-ASCII literals gets an informational note to verify the target's case folding. Checking is static.
 
 ## Optional target capability checks
 

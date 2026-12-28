@@ -2266,9 +2266,9 @@ fn has_parameter(value: &Value) -> bool {
 
 fn inspect_captures(pattern: &str, strict: bool, state: &mut Inspection) {
     if let Ok(info) = validate::regex_analysis(pattern) {
-        for field in info.captures {
-            let required = strict && info.guaranteed.contains(&field);
-            state.write(field, required);
+        for field in info.capture_outputs() {
+            let required = strict && info.guaranteed.contains(field);
+            state.write(field.clone(), required);
         }
     } else {
         state.issues.insert("A regex is outside the modeled capture syntax; its output-column checks are incomplete.".into());
