@@ -57,12 +57,6 @@ fn omitted_required_inputs_follow_projections_and_explicit_overrides() {
             "groupBy(@timestamp, limit=max)",
         ),
         ("bucket(span=1h)", "@timestamp", "select([@timestamp])"),
-        ("session()", "@timestamp", "select([@timestamp])"),
-        (
-            "series(collect=[user])",
-            "@timestamp",
-            "select([user,@timestamp])",
-        ),
         ("time:hour()", "@timestamp", "select([@timestamp])"),
         (
             "formatTime(format=\"%H\", as=hour)",
@@ -185,7 +179,7 @@ fn missing_default_inputs_name_the_call_and_the_available_fields() {
         ("parseUrl()", "url", "Name the URL field."),
         ("split()", "_events[]", "Name the array field to split."),
     ] {
-        let query = format!("select([host, source]) | {call}");
+        let query = format!("drop(@timestamp) | select([host, source]) | {call}");
         let result = check(&query);
         let message = &result
             .diagnostics
@@ -238,7 +232,7 @@ fn reduce_all_preserves_row_fields_only_when_its_function_retains_them() {
     }
     for query in [
         r#"array:reduceAll(array="items[]", function=count(), var="key") | timeChart(span=1h)"#,
-        r#"select(["items[0]"]) | array:reduceAll(array="items[]", function=head(1), var="key") | timeChart(span=1h)"#,
+        r#"drop(@timestamp) | select(["items[0]"]) | array:reduceAll(array="items[]", function=head(1), var="key") | timeChart(span=1h)"#,
     ] {
         let result = check(query);
         assert_eq!(
@@ -256,4 +250,229 @@ fn reduce_all_preserves_row_fields_only_when_its_function_retains_them() {
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn select_keeps_event_time_for_later_steps_but_does_not_create_it() {
+    for query in [
+        "select(user) | @timestamp=*",
+        "select(user) | select(user) | t := @timestamp",
+        r#"createEvents(["synthetic"]) | select(@rawstring) | tail(1)"#,
+        "groupBy(@timestamp, limit=max) | select(_count) | bucket(span=1h)",
+        "case { x=* | select(x); * | select(y) } | tail(1)",
+        "groupBy(user, limit=max, function={select(user) | tail(1)}) | tail(1)",
+        "join({team=*}, field=user, max=10) | select(user) | tail(1)",
+    ] {
+        assert_eq!(
+            check(query).outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            check(query).diagnostics
+        );
+    }
+    for field in [
+        "@id",
+        "@ingesttimestamp",
+        "@timestamp.nanos",
+        "@rawstring",
+        "#type",
+    ] {
+        let query = format!("select(user) | {field}=*");
+        let result = check(&query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains(field))
+        );
+    }
+}
+
+#[test]
+fn event_time_reads_report_missing_time_and_honor_repairs() {
+    for (call, code) in [
+        ("tail(2)", "CQL_TAIL_WITHOUT_TIMESTAMP"),
+        ("bucket(span=1h)", "CQL_DROPPED_FIELD"),
+        ("timeChart(span=1h)", "CQL_DROPPED_FIELD"),
+        (
+            "slidingTimeWindow(span=1h, function=count())",
+            "CQL_DROPPED_FIELD",
+        ),
+        (
+            "groupBy(user, limit=max, function=tail(1))",
+            "CQL_TAIL_WITHOUT_TIMESTAMP",
+        ),
+    ] {
+        for prefix in [
+            "head(2) | drop(@timestamp)",
+            "head(2) | rename(@timestamp, as=t) | select(user)",
+            "table(user, limit=2)",
+            r#"readFile("events.csv", include=[user])"#,
+            r#"readFile("events.csv") | select(user)"#,
+        ] {
+            let query = format!("{prefix} | {call}");
+            let result = check(&query);
+            assert_eq!(
+                result.outcome,
+                Outcome::NeedsFix,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == code && d.message.contains("@timestamp"))
+                    .count(),
+                1,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+        let query = format!(r#"readFile("events.csv") | {call}"#);
+        let result = check(&query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code
+                && d.message.contains("file")
+                && d.message.contains("column")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        for prefix in [
+            "head(2) | select(user)",
+            "table([user, @timestamp], limit=2)",
+            r#"readFile("events.csv", include=[user, @timestamp])"#,
+            r#"readFile("events.csv") | @timestamp := 1700000000000"#,
+            r#"readFile("events.csv") | rename(t, as=@timestamp) | select(user)"#,
+            r#"readFile("events.csv") | parseTimestamp(field=t, format=millis)"#,
+        ] {
+            let query = format!("{prefix} | {call}");
+            let result = check(&query);
+            assert_eq!(
+                result.outcome,
+                Outcome::Ready,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+    for query in [
+        r#"readFile("events.csv") | @timestamp=*"#,
+        r#"readFile("events.csv") | select(user) | @timestamp=*"#,
+        r#"readFile("events.csv") | slidingTimeWindow(span=1h, timestampField=t, function=count())"#,
+        "head(2) | rename(@timestamp, as=t) | slidingTimeWindow(span=1h, timestampField=t, function=count())",
+        "drop(@timestamp) | head(3)",
+        "count() | slidingTimeWindow(span=1h, function=count())",
+        "selectLast(user) | slidingTimeWindow(span=1h, function=count())",
+        "drop(@timestamp) | session()",
+        "drop(@timestamp) | series(user)",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result = check(
+        "table(user, limit=max) | slidingTimeWindow(span=1h, timestampField=t, function=count())",
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("'t'")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn tables_export_implicit_time_only_when_named() {
+    for (include, outcome) in [
+        ("*", Outcome::NeedsFix),
+        ("[user, @timestamp]", Outcome::Ready),
+    ] {
+        let query = format!(
+            "defineTable(name=users, query={{user=* | select(user) | head(5)}}, include={include}) | readFile(users) | tail(2)"
+        );
+        let result = check(&query);
+        assert_eq!(result.outcome, outcome, "{query}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn a_projection_cannot_retain_events_with_no_available_listed_field() {
+    for projection in ["select", "table"] {
+        let query = format!(r#"createEvents(["sample"]) | {projection}(missing) | count()"#);
+        let result = check(&query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTHETIC_FIELD_BEFORE_PARSE"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        for field in ["@timestamp", "@rawstring", "present"] {
+            let query =
+                format!(r#"createEvents(["sample"]) | present := "" | {projection}([{field}])"#);
+            let result = check(&query);
+            assert_eq!(
+                result.outcome,
+                Outcome::Ready,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn lookup_columns_distinguish_visible_and_carried_time() {
+    for query in [
+        "defineTable(name=users, query={user=*}, include=*) | readFile(users) | tail(2)",
+        "drop(@timestamp) | join({user=* | select(user)}, field=user, include=[@timestamp], max=10) | tail(2)",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result =
+        check("drop(@timestamp) | join({user=* | select(user)}, field=user, max=10) | tail(2)");
+    assert_eq!(
+        result.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
+    );
 }

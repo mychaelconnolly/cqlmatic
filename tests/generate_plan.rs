@@ -355,7 +355,7 @@ fn generated_correlation_window_has_no_white_space() {
 fn blocked_generation_explains_how_to_fix_the_input() {
     let result = generate(json!({
         "mode": "plan", "plan": {"source": {}, "steps": [
-            {"op": "select", "fields": ["name"]},
+            {"op": "call", "function": "drop", "args": [{"value": {"kind": "field", "name": "@timestamp"}}]},
             {"op": "tail", "limit": 5}
         ]}
     }));

@@ -1010,9 +1010,10 @@ fn analyze_call(call: &Call, state: &mut SurvivalState, allow_new_writes: bool) 
                 return;
             };
             state.fields.retain(|existing| {
-                fields
-                    .iter()
-                    .any(|pat| field_pattern_matches(pat, existing))
+                spec.name == "select" && existing == crate::catalog::SELECT_IMPLICIT_TIMESTAMP
+                    || fields
+                        .iter()
+                        .any(|pat| field_pattern_matches(pat, existing))
             });
         }
         "array:drop" | "array:filter" => {

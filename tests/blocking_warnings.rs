@@ -450,8 +450,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_UNEXPORTED_FIELD",
-        "correlate(first: { kind=a }, second: { kind=b | select([@timestamp]) | user <=> first.user }, within=5m)",
-        "correlate(first: { kind=a }, second: { kind=b | select([@timestamp, user]) | user <=> first.user }, within=5m)",
+        "correlate(first: { kind=a }, second: { kind=b | select([@id]) | user <=> first.user }, within=5m)",
+        "correlate(first: { kind=a }, second: { kind=b | select([@id, user]) | user <=> first.user }, within=5m)",
     ),
     (
         "CQL_SORT_HEAD",
@@ -470,8 +470,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "CQL_TAIL_WITHOUT_TIMESTAMP",
+        "kind=a | drop(@timestamp) | select([user]) | tail(5)",
         "kind=a | select([user]) | tail(5)",
-        "kind=a | select([user, @timestamp]) | tail(5)",
     ),
     (
         "CQL_JOIN_MAX",

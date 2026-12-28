@@ -720,11 +720,10 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
         output_fields
             .iter()
             .cloned()
-            .chain(
-                observed_columns
-                    .into_iter()
-                    .filter(|field| inspection.conditional(field)),
-            )
+            .chain(observed_columns.into_iter().filter(|field| {
+                inspection.conditional(field)
+                    && !(inspection.implicit_time && field == catalog::SELECT_IMPLICIT_TIMESTAMP)
+            }))
             .collect()
     };
     let (column_stats, _) = column_statistics(&normalized.rows, columns);
@@ -968,6 +967,7 @@ struct Inspection {
     optional: BTreeSet<String>,
     optional_prefixes: BTreeSet<String>,
     projection_patterns: BTreeSet<String>,
+    implicit_time: bool,
     counts: BTreeSet<String>,
     source: SourceCoverage,
     source_origins: BTreeMap<String, Option<String>>,
@@ -978,6 +978,13 @@ struct Inspection {
 }
 
 impl Inspection {
+    fn may_have_time(&self) -> bool {
+        let time = catalog::SELECT_IMPLICIT_TIMESTAMP;
+        self.outputs.contains(time)
+            || self.conditional(time)
+            || !self.closed && self.source_origin(time).is_some()
+    }
+
     fn source_origin<'a>(&'a self, field: &'a str) -> Option<&'a str> {
         match self.source_origins.get(field) {
             Some(origin) => origin.as_deref(),
@@ -1015,6 +1022,9 @@ impl Inspection {
     }
 
     fn write_with_origin(&mut self, field: String, required: bool, origin: Option<String>) {
+        if field == catalog::SELECT_IMPLICIT_TIMESTAMP {
+            self.implicit_time = false;
+        }
         self.source_origins.insert(field.clone(), origin);
         self.counts.retain(|count| !output_matches(&field, count));
         for cap in &mut self.caps {
@@ -1057,6 +1067,10 @@ impl Inspection {
     }
 
     fn project(&mut self, mut selected: BTreeSet<String>) {
+        if self.implicit_time {
+            self.optional.remove(catalog::SELECT_IMPLICIT_TIMESTAMP);
+            self.implicit_time = false;
+        }
         let patterns = selected
             .extract_if(.., |field| field.contains(['*', '?']))
             .collect::<BTreeSet<_>>();
@@ -1449,6 +1463,7 @@ fn merge_inspections(mut input: Inspection, branches: Vec<Inspection>) -> Inspec
     input.closed = branches.iter().all(|branch| branch.closed);
     input.single_row = None;
     input.projection_patterns.clear();
+    input.implicit_time = branches.iter().all(|branch| branch.implicit_time);
     input.counts = first.counts.clone();
     input.optional.clear();
     input.optional_prefixes.clear();
@@ -1595,6 +1610,9 @@ fn inspect_call(
                 && !catalog::all_columns(include)
             {
                 table.project(catalog::fields(include));
+            } else if table.implicit_time {
+                table.optional.remove(catalog::SELECT_IMPLICIT_TIMESTAMP);
+                table.implicit_time = false;
             }
             if let Some(name) = args.get("name").and_then(|v| v.text()) {
                 state.issues.extend(table.issues.iter().cloned());
@@ -1760,7 +1778,9 @@ fn inspect_call(
         if let Some(fields) = args.get("fields") {
             state.project(catalog::fields(fields));
         }
-    } else if let Some((outputs, retains)) = catalog::aggregate_outputs(call) {
+    } else if let Some((outputs, retains)) =
+        catalog::aggregate_outputs_with_time(call, state.may_have_time())
+    {
         let prior_counts = state.counts.clone();
         if !retains {
             // Earlier collected lists stay countable only under outputs proven to copy the value
@@ -1834,6 +1854,7 @@ fn inspect_call(
                 }
             }
             state.outputs = outputs.clone();
+            state.implicit_time = false;
             state.closed = fixed_reducer(spec.name)
                 || matches!(spec.name, "stats" | "groupBy")
                     && args
@@ -2053,7 +2074,17 @@ fn inspect_call(
     match spec.name {
         "select" => {
             if let Some(fields) = args.get("fields") {
-                state.project(catalog::fields(fields));
+                let time = catalog::SELECT_IMPLICIT_TIMESTAMP;
+                let fields = catalog::fields(fields);
+                let implicit_time = state.may_have_time()
+                    && !fields
+                        .iter()
+                        .any(|field| catalog::projection_matches(field, time));
+                state.project(fields);
+                if implicit_time {
+                    state.optional.insert(time.to_owned());
+                    state.implicit_time = true;
+                }
             }
         }
         "array:drop" | "array:rename" => {
@@ -2125,6 +2156,11 @@ fn inspect_call(
                 let required = state.outputs.remove(old);
                 let optional = state.optional.remove(old);
                 let count = state.counts.remove(old);
+                if old == catalog::SELECT_IMPLICIT_TIMESTAMP
+                    || new == catalog::SELECT_IMPLICIT_TIMESTAMP
+                {
+                    state.implicit_time = false;
+                }
                 state.outputs.remove(new);
                 state.optional.remove(new);
                 state.counts.remove(new);

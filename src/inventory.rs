@@ -2168,6 +2168,7 @@ impl QueryObservation {
         fn projection(
             values: &AstValue,
             selected: Option<&BTreeSet<String>>,
+            implicit_time: bool,
         ) -> Result<BTreeSet<String>, Diagnostic> {
             let values = match values {
                 AstValue::Array(values) => values.as_slice(),
@@ -2184,7 +2185,12 @@ impl QueryObservation {
                     }
                 };
                 crate::language::plan::checked_field(field)?;
-                if field.contains('*') || selected.is_some_and(|previous| !previous.contains(field))
+                if field.contains('*')
+                    || selected.is_some_and(|previous| {
+                        !previous.contains(field)
+                            && !(implicit_time
+                                && field == crate::catalog::SELECT_IMPLICIT_TIMESTAMP)
+                    })
                 {
                     return Err(fail(
                         "Observation projections must preserve direct unchanged fields.",
@@ -2359,6 +2365,7 @@ impl QueryObservation {
         let bind_family =
             !takes_parameters && retained.is_none_or(|saved| saved.event_family.is_some());
         let mut seen_selectors = BTreeSet::new();
+        let mut implicit_time = false;
         let mut selected: Option<BTreeSet<String>> = None;
         let mut non_creditable = BTreeSet::<String>::new();
         let mut grouped = false;
@@ -2440,8 +2447,15 @@ impl QueryObservation {
                             "Observation row selection cannot compute or import fields.",
                         ));
                     }
+                    let time = crate::catalog::SELECT_IMPLICIT_TIMESTAMP;
+                    let had_time = implicit_time
+                        || selected.as_ref().is_none_or(|fields| fields.contains(time));
                     if non_creditable.is_empty() {
-                        selected = Some(projection(&call.args[list].value, selected.as_ref())?);
+                        selected = Some(projection(
+                            &call.args[list].value,
+                            selected.as_ref(),
+                            implicit_time,
+                        )?);
                     } else {
                         let allowed: BTreeSet<String> = selected
                             .as_ref()
@@ -2450,19 +2464,26 @@ impl QueryObservation {
                             .chain(&non_creditable)
                             .cloned()
                             .collect();
-                        let projected = projection(&call.args[list].value, Some(&allowed))?;
+                        let projected =
+                            projection(&call.args[list].value, Some(&allowed), implicit_time)?;
                         let kept = projected
                             .iter()
                             .filter(|field| {
                                 selected
                                     .as_ref()
                                     .is_none_or(|previous| previous.contains(*field))
+                                    || implicit_time && field.as_str() == time
                             })
                             .cloned()
                             .collect();
                         non_creditable.retain(|field| projected.contains(field));
                         selected = Some(kept);
                     }
+                    implicit_time = call.name.eq_ignore_ascii_case("select")
+                        && had_time
+                        && selected
+                            .as_ref()
+                            .is_some_and(|fields| !fields.contains(time));
                 }
                 Step::Call(call) if call.name.eq_ignore_ascii_case("groupBy") => {
                     let err = || {
@@ -2488,7 +2509,7 @@ impl QueryObservation {
                     let Some(field_arg) = resolved.arguments.get("field") else {
                         return Err(err());
                     };
-                    let keys = projection(field_arg, selected.as_ref())?;
+                    let keys = projection(field_arg, selected.as_ref(), implicit_time)?;
                     if keys.is_empty() {
                         return Err(err());
                     }
@@ -2503,6 +2524,7 @@ impl QueryObservation {
                         return Err(err());
                     }
                     selected = Some(keys);
+                    implicit_time = false;
                     non_creditable = agg_outputs;
                     grouped = true;
                 }

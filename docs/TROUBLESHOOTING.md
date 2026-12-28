@@ -304,7 +304,8 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 | `CQL_TOP_REST_LABEL` | `rest` in `top()` names an extra row that counts the values beyond the limit, as in `rest="Other"`. `rest=false` adds a row called `false`. Leave `rest` out to get no such row. |
 | `CQL_DEFAULT_ROW_LIMIT` | `sort` or `table` without `limit` keeps at most 200 rows. A later `head` or `tail` that requests more rows can hit this default, and subsequent aggregation can count only the capped rows. Set an explicit limit, use `limit=max`, or aggregate before the `sort` or `table`. After a default `top`, a `head` asking for more than ten ranked rows needs an explicit integer limit on `top`. An informational note identifies the 200-row cap on display results or unknown input bounds. |
 | `CQL_SORT_LIMIT` | `sort(limit=max)` uses the target's configured `StateRowLimit`. Check the executed result for a row cap. |
-| `CQL_TAIL_WITHOUT_TIMESTAMP` | `tail` needs `@timestamp`; retain or restore it before calling `tail`. |
+| `CQL_TAIL_WITHOUT_TIMESTAMP` | Keep or restore `@timestamp` before `tail()`. `select()` carries existing event time. For `readFile()`, check for the `@timestamp` column or add it in the query. |
+| `CQL_UNEXPORTED_FIELD` in a named correlation query | Keep both `@id` and `@timestamp` in every named event query. Add `@id` to `select()` and keep both names through `drop()` and `rename()`. |
 | `CQL_IMPLICIT_TAIL` | A standard event search can display only the newest 200 events. Append `count()` for the match count or set a larger explicit `tail` limit. |
 | `CQL_STRING_ESCAPE` | Write two hexadecimal digits after `\x` or four after `\u`. Use `\\` for a literal backslash. |
 

@@ -75,15 +75,15 @@ fn correlate_exports_labeled_builtin_metadata_not_bare() {
         unexported[0].1
     );
 
-    // If a mandatory branch explicitly projects out @id with select, Label.@id is NOT exported,
+    // If a mandatory branch projects out @ingesttimestamp with select, Label.@ingesttimestamp is absent,
     // while kept Label.@timestamp remains exported.
     let projected = check(
-        "correlate(dns: { kind=dns | select([src, @timestamp]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id, dns.@timestamp], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | select([src, @id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp, dns.@timestamp], function=count(), limit=max)",
     );
     let projected_unexported = diags_by_code(&projected, "CQL_UNEXPORTED_FIELD");
     assert_eq!(projected_unexported.len(), 1, "{:?}", projected.diagnostics);
     assert!(
-        projected_unexported[0].1.contains("dns.@id"),
+        projected_unexported[0].1.contains("dns.@ingesttimestamp"),
         "{}",
         projected_unexported[0].1
     );
@@ -93,14 +93,14 @@ fn correlate_exports_labeled_builtin_metadata_not_bare() {
         projected_unexported[0].1
     );
 
-    // If a mandatory branch drops @id explicitly, Label.@id warns CQL_UNEXPORTED_FIELD.
+    // If a mandatory branch drops @ingesttimestamp explicitly, Label.@id warns CQL_UNEXPORTED_FIELD.
     let dropped_id = check(
-        "correlate(dns: { kind=dns | drop([@id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | drop([@ingesttimestamp]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp], function=count(), limit=max)",
     );
     let dropped_unexported = diags_by_code(&dropped_id, "CQL_UNEXPORTED_FIELD");
     assert_eq!(dropped_unexported.len(), 1, "{:?}", dropped_id.diagnostics);
     assert!(
-        dropped_unexported[0].1.contains("dns.@id"),
+        dropped_unexported[0].1.contains("dns.@ingesttimestamp"),
         "{}",
         dropped_unexported[0].1
     );
@@ -110,15 +110,19 @@ fn correlate_exports_labeled_builtin_metadata_not_bare() {
         dropped_unexported[0].1
     );
 
-    // Same when the mandatory branch uses include: * or renames @id.
+    // Same when the mandatory branch uses include: * or renames @ingesttimestamp.
     for query in [
-        "correlate(dns: { kind=dns | drop([@id]) } include: *, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id], function=count(), limit=max)",
-        "correlate(dns: { kind=dns | rename(@id, as=event_id) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | drop([@ingesttimestamp]) } include: *, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | rename(@ingesttimestamp, as=ingested_at) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp], function=count(), limit=max)",
     ] {
         let res = check(query);
         let unexp = diags_by_code(&res, "CQL_UNEXPORTED_FIELD");
         assert_eq!(unexp.len(), 1, "{query}: {:?}", res.diagnostics);
-        assert!(unexp[0].1.contains("dns.@id"), "{query}: {}", unexp[0].1);
+        assert!(
+            unexp[0].1.contains("dns.@ingesttimestamp"),
+            "{query}: {}",
+            unexp[0].1
+        );
     }
 
     // Re-assigning @id after drop restores dns.@id export.
@@ -268,8 +272,8 @@ fn match_nrows_warns_only_when_omitted_and_informs_when_explicit() {
 fn correlate_export_hint_edge_cases() {
     // 1. select inside a mandatory branch (with or without include: *) routes to pipeline hint, not include:.
     for query in [
-        "correlate(dns: { kind=dns | select([src, @timestamp]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id, dns.@timestamp], function=count(), limit=max)",
-        "correlate(dns: { kind=dns | select([src, @timestamp]) } include: *, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.qname], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | select([src, @id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp, dns.@timestamp], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | select([src, @id]) } include: *, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.qname], function=count(), limit=max)",
     ] {
         let res = check(query);
         let unexp = diags_by_code(&res, "CQL_UNEXPORTED_FIELD");
@@ -281,15 +285,15 @@ fn correlate_export_hint_edge_cases() {
         );
     }
 
-    // 2. Putting a projected-out built-in in include: [@id] does NOT grant query-produced grounding.
+    // 2. Putting a projected-out built-in in include: [@ingesttimestamp] does NOT grant query-produced grounding.
     let proj_inc = check(
-        "correlate(A:{select(@timestamp)} include:[@id],B:{@timestamp <=> A.@timestamp}) | A.@id=*",
+        "correlate(A:{select(@id)} include:[@ingesttimestamp],B:{@timestamp <=> A.@timestamp}) | A.@ingesttimestamp=*",
     );
     assert_eq!(
         proj_inc
             .grounding
             .basis
-            .get("*:*:A.@id")
+            .get("*:*:A.@ingesttimestamp")
             .map(String::as_str),
         Some("not exported by preceding query"),
         "{:?}",
@@ -351,7 +355,7 @@ fn correlate_export_hint_edge_cases() {
     assert!(cd.is_empty(), "{cd:?}");
 
     let rebuilt_rename = check(
-        r#"correlate(A:{drop(@id)},B:{@timestamp <=> A.@timestamp}) | A.@id:="rebuilt" | rename(A.@id,as=event_id) | A.@id=*"#,
+        r#"correlate(A:{true},B:{@timestamp <=> A.@timestamp}) | A.@id:="rebuilt" | rename(A.@id,as=event_id) | A.@id=*"#,
     );
     assert!(
         diags_by_code(&rebuilt_rename, "CQL_UNEXPORTED_FIELD").is_empty(),
@@ -381,7 +385,7 @@ fn correlate_export_hint_edge_cases() {
 
     // 8. A later assignment keeps one export warning. Strict mode still reports the drop on its own.
     let after_assign = check(
-        "correlate(dns: { kind=dns | drop([@id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | x := 1 | groupBy([dns.@id, x], function=count(), limit=max)",
+        "correlate(dns: { kind=dns | drop([@ingesttimestamp]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | x := 1 | groupBy([dns.@ingesttimestamp, x], function=count(), limit=max)",
     );
     assert!(diags_by_code(&after_assign, "CQL_DROPPED_FIELD").is_empty());
     assert_eq!(
@@ -394,7 +398,7 @@ fn correlate_export_hint_edge_cases() {
             parameters: Default::default(),
             schema_version: 1,
             id: None,
-            query: "correlate(dns: { kind=dns | drop([@id]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@id], function=count(), limit=max)".into(),
+            query: "correlate(dns: { kind=dns | drop([@ingesttimestamp]) }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s) | groupBy([dns.@ingesttimestamp], function=count(), limit=max)".into(),
             context: Context {
                 require_observed: true,
                 ..Context::default()

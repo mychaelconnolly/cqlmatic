@@ -888,3 +888,68 @@ fn correlation_links_do_not_become_part_of_filter_advice() {
         assert_eq!(marked_text(&query, diagnostic), marked);
     }
 }
+
+#[test]
+fn correlate_requires_both_event_fields_in_each_named_query() {
+    for options in [
+        "",
+        ", sequence=true, within=5m",
+        ", sequence=true, sequenceBy=[@ingesttimestamp]",
+    ] {
+        for (stage, missing) in [
+            ("select([user])", "@id"),
+            ("select([user, @timestamp, @ingesttimestamp])", "@id"),
+            ("drop(@id)", "@id"),
+            ("rename(@id, as=i)", "@id"),
+            ("drop(@timestamp)", "@timestamp"),
+            ("rename(@timestamp, as=t)", "@timestamp"),
+            ("drop([@id, @timestamp])", "@id and @timestamp"),
+        ] {
+            for (first, second, label) in [
+                (format!(" | {stage}"), String::new(), "A"),
+                (String::new(), format!(" | {stage}"), "B"),
+            ] {
+                let query = format!(
+                    "correlate(A:{{user=a{first}}}, B:{{user=*{second} | user <=> A.user}}{options})"
+                );
+                let result = check(&query, false);
+                let findings = result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.code == "CQL_UNEXPORTED_FIELD"
+                            && d.message.contains(&format!("query {label} drops"))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(findings.len(), 1, "{query}: {:?}", result.diagnostics);
+                assert!(
+                    findings[0].message.contains(&format!("drops {missing}")),
+                    "{query}: {:?}",
+                    findings[0]
+                );
+                assert_eq!(
+                    result.outcome,
+                    Outcome::NeedsFix,
+                    "{query}: {:?}",
+                    result.diagnostics
+                );
+            }
+        }
+        for stage in [
+            "select([user, @ingesttimestamp, @id])",
+            "drop([@rawstring, @timestamp.nanos])",
+            "drop([@id, @timestamp]) | @id := user | @timestamp := 1700000000000",
+        ] {
+            let query = format!(
+                "correlate(A:{{user=a | {stage}}}, B:{{user=* | {stage} | user <=> A.user}}{options}, aggregation=[Summary:{{count()}}])"
+            );
+            let result = check(&query, false);
+            assert_eq!(
+                result.outcome,
+                Outcome::Ready,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}

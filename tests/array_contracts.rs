@@ -492,7 +492,9 @@ fn a_prefiltering_self_join_keeps_the_known_fields() {
         // Which fields this clause sets is unknown.
         ("{b := 1}, {parseJson(user)}", false),
     ] {
-        let q = format!("select([user]) | selfJoinFilter(user, where=[{clauses}], prefilter=true)");
+        let q = format!(
+            "drop(@timestamp) | select([user]) | selfJoinFilter(user, where=[{clauses}], prefilter=true)"
+        );
         let found = check(&format!("{q} | tail(5)")).diagnostics;
         let found = found.iter().any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP");
         assert_eq!(found, warns, "{q}");
