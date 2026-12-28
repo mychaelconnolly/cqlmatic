@@ -13265,6 +13265,40 @@ mod tests {
     }
 
     #[test]
+    fn a_native_catalog_includes_parsers_with_pending_updates_once() {
+        struct WithUpdates(Catalog, bool);
+        impl ParserBackend for WithUpdates {
+            fn list(
+                &mut self,
+                offset: u32,
+                limit: u32,
+                deadline: Instant,
+            ) -> Result<Value, Diagnostic> {
+                if std::mem::replace(&mut self.1, true) {
+                    return Ok(
+                        json!({"resources":["example-000", "example-pending"],"meta":{"pagination":{"offset":offset,"total":2}}}),
+                    );
+                }
+                self.0.list(offset, limit, deadline)
+            }
+            fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic> {
+                self.0.detail(id, deadline)
+            }
+        }
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = WithUpdates(Catalog::new(2), false);
+        let reply = read_parsers(&mut state, &mut backend, 1, 3);
+        assert_eq!(
+            backend.0.read,
+            ["example-000", "example-001", "example-pending"]
+        );
+        assert_eq!(reply["parsers_listed"], 3);
+        assert_eq!(reply["parser_count"], 3);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&state), Progress::Done);
+    }
+
+    #[test]
     fn a_parser_read_goes_on_after_a_parser_that_cannot_be_read() {
         let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
         let mut backend = Catalog::new(12);
