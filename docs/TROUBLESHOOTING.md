@@ -126,7 +126,7 @@ If an argument or a function is missing from this release's reference, check its
 | `CQL_ARRAY_LITERAL_WILDCARD` | `array:contains()` compares the whole value. Use `array:regex("items[]", regex="^stem")` to match a prefix. An isolated star can be an exact value. |
 | `CQL_IN_COMMA_TEXT` | Write `values=["owl", "newt"]` for two alternatives. A single quoted value containing a comma compares as one piece of text. |
 | `CQL_SPLIT_ARRAY_READ` | Read `parts[0]` from `splitString(..., as=parts)`, or add `index=0` to write `parts` as a scalar. Array arguments can still use the array prefix. |
-| `CQL_UNWRITTEN_MEMBER` | Read a member that the preceding function writes, such as `url.host`. An unprefixed `parseJson()` writes the extracted keys at the event root. |
+| `CQL_UNWRITTEN_MEMBER` | Read a member that the preceding function writes, such as `url.host`. An unprefixed `parseJson()` uses the keys in the JSON itself, including nested keys. Check the input shape when the note suggests a possible prefix mismatch. |
 | `CQL_CIDR_PREFIX_MISSING` | Add the intended network prefix length. A bare address matches one host. A bare IPv4 address ending in `.0` other than `0.0.0.0` blocks until the prefix is explicit, such as `/32` for that one host. |
 | `CQL_SPLIT_SEPARATOR`, `CQL_REPLACE_PATTERN` | Escape a single regular-expression metacharacter to match it literally. Replacement advice is nonblocking. |
 | `CQL_TIMESTAMP_SECONDS`, `CQL_SHORT_TIME_OFFSET` | Check units. Event timestamps, `now()` and time interval endpoints use epoch milliseconds. The message converts epoch seconds and dates. If you rewrote the timestamp field, use the units of the new value. Short-offset advice is nonblocking. |

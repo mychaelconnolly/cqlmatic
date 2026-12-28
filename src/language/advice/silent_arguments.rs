@@ -1,4 +1,5 @@
 use super::{Step, Value, catalog, field, quote};
+use crate::contracts::Severity;
 use crate::language::validate::regex_syntax;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -244,7 +245,10 @@ struct FixedOutputs {
 }
 
 impl OutputAdvice {
-    pub(in crate::language) fn message(&self, name: &str) -> Option<(&'static str, String)> {
+    pub(in crate::language) fn message(
+        &self,
+        name: &str,
+    ) -> Option<(&'static str, String, Severity)> {
         if self.existing.contains(name) {
             return None;
         }
@@ -257,6 +261,7 @@ impl OutputAdvice {
                     field(&format!("{name}[1]")),
                     field(name),
                 ),
+                Severity::Warning,
             ));
         }
         let (prefix, suffix) = name.rsplit_once('.')?;
@@ -314,17 +319,19 @@ impl OutputAdvice {
                     field(output)
                 ));
             }
-            return Some(("CQL_UNWRITTEN_MEMBER", message));
+            return Some(("CQL_UNWRITTEN_MEMBER", message, Severity::Warning));
         }
         self.json.iter().find_map(|prefix| {
             let plain = name.strip_prefix(prefix)?.strip_prefix('.')?;
             Some((
                 "CQL_UNWRITTEN_MEMBER",
                 format!(
-                    "parseJson() writes the names without a prefix. Read {}, or set prefix={}.",
+                    "With no prefix, parseJson() can write {} if the JSON has that nested key. If {} is a root key, read it directly or set prefix={}.",
+                    field(name),
                     field(plain),
                     quote(&format!("{prefix}.")),
                 ),
+                Severity::Info,
             ))
         })
     }

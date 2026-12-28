@@ -1460,15 +1460,18 @@ impl Checker<'_> {
                     .listed_reads
                     .and_then(|listed| listed.get(&self.stage_range))
                     .is_some_and(|fields| fields.contains(field))
-                && let Some((code, message)) = self.output_advice.message(field)
+                && let Some((code, message, severity)) = self.output_advice.message(field)
             {
-                self.dropped.insert(field.clone());
-                self.explained_outputs
-                    .entry(self.stage_range)
-                    .or_default()
-                    .insert(field.clone());
-                self.emit(code, message, call, true);
-                continue;
+                if severity == Severity::Warning {
+                    self.dropped.insert(field.clone());
+                    self.explained_outputs
+                        .entry(self.stage_range)
+                        .or_default()
+                        .insert(field.clone());
+                    self.emit(code, message, call, true);
+                    continue;
+                }
+                self.info(code, message, call);
             }
             let unverified_time = origin == ProjectionOrigin::UnverifiedFileTime
                 && !self.timestamp_written
@@ -7274,18 +7277,44 @@ impl Checker<'_> {
         ) else {
             return;
         };
-        // In a path regex, an unanchored pattern can use slashes to match a path component.
-        let path = args
+        // The final path component can be spelled like regex flags.
+        let path_or_address = args
             .get("field")
             .and_then(|value| value.text())
             .is_some_and(|field| {
-                field.split(['.', '_']).any(|part| {
-                    ["path", "url", "uri"]
-                        .iter()
-                        .any(|name| part.eq_ignore_ascii_case(name))
-                })
+                names_an_address(field)
+                    || separated_field_words(field)
+                        .split_whitespace()
+                        .any(|word| matches!(word, "path" | "url" | "uri" | "route"))
             });
-        if modifiers.is_empty() && path && !body.starts_with('^') && !body.ends_with('$') {
+        let path_root = matches!(
+            body.to_ascii_lowercase().as_str(),
+            "applications"
+                | "bin"
+                | "boot"
+                | "dev"
+                | "etc"
+                | "home"
+                | "lib"
+                | "lib64"
+                | "library"
+                | "mnt"
+                | "opt"
+                | "private"
+                | "proc"
+                | "root"
+                | "run"
+                | "sbin"
+                | "srv"
+                | "sys"
+                | "system"
+                | "tmp"
+                | "users"
+                | "usr"
+                | "var"
+                | "volumes"
+        );
+        if (path_or_address || path_root) && !body.starts_with('^') && !body.ends_with('$') {
             return;
         }
         let mut flags_to_use = modifiers.replace('s', "d");

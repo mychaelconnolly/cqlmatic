@@ -248,6 +248,16 @@ fn regex_arguments_distinguish_flags_from_literal_paths() {
             r#"flags="i""#,
         ),
         (
+            r#"regex("/owl/d", field=label)"#,
+            r#"regex("owl", field=label, flags="d")"#,
+            r#"flags="d""#,
+        ),
+        (
+            r#"regex("/^owl/i", field=file.path)"#,
+            r#"regex("^owl", field=file.path, flags="i")"#,
+            r#"flags="i""#,
+        ),
+        (
             r#"replace("/^owl/i", with="bird", field=label)"#,
             r#"replace("^owl", with="bird", field=label, flags="i")"#,
             r#"flags="i""#,
@@ -267,6 +277,10 @@ fn regex_arguments_distinguish_flags_from_literal_paths() {
         ready(fixed);
     }
     for query in [
+        r#"regex("/mnt/d", field=file.path)"#,
+        r#"regex("/archive/d", field=filePath)"#,
+        r#"regex("/edge/i", field=RemoteAddressIP4)"#,
+        r#"regex("/mnt/d", field=label)"#,
         r#"regex("/tmp/", field=label)"#,
         r#"regex("/reports-.*/", field=request.url)"#,
         r#"regex("/user/(\S+)/pay", field=label)"#,
@@ -274,7 +288,14 @@ fn regex_arguments_distinguish_flags_from_literal_paths() {
         r#"replace("/a/", with="bird", field=label)"#,
         r#"array:regex("codes[]", regex="/a/")"#,
     ] {
-        ready(query);
+        let result = ready(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PATTERN_AS_TEXT"),
+            "{query}: {result:?}"
+        );
     }
 }
 
@@ -383,14 +404,23 @@ fn fixed_members_and_unprefixed_json() {
             "ipLocation(peer) | asn(peer) | groupBy(peer.org)",
             "asn(peer)",
         ),
-        (
-            "parseJson(field=payload) | groupBy(payload.site)",
-            "parseJson(field=payload, prefix=\"payload.\") | groupBy(payload.site)",
-            r#"prefix="payload.""#,
-        ),
     ] {
         warns(bad, "CQL_UNWRITTEN_MEMBER", hint);
         ready(good);
+    }
+    for query in [
+        "parseJson(field=payload) | groupBy(payload.site)",
+        r#"payload := "{\"payload\":{\"site\":\"owl\"}}" | parseJson(field=payload) | groupBy(payload.site)"#,
+    ] {
+        let result = ready(query);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "CQL_UNWRITTEN_MEMBER"
+                    && d.severity == Severity::Info
+                    && d.message.contains("if the JSON has that nested key")
+            }),
+            "{query}: {result:?}"
+        );
     }
     warns(
         "ipLocation(peer, as=geo) | groupBy(geo.org)",
@@ -403,6 +433,7 @@ fn fixed_members_and_unprefixed_json() {
         "link.domain=* | parseUrl(link) | groupBy(link.domain)",
         "parseUrl(link) | link.domain := site | groupBy(link.domain)",
         "payload.site=* | parseJson(field=payload) | groupBy(payload.site)",
+        "parseJson(field=payload, prefix=\"payload.\") | groupBy(payload.site)",
         "parseJson(field=payload) | groupBy(site)",
     ] {
         ready(query);
