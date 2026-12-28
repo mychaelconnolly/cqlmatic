@@ -4628,13 +4628,13 @@ impl Checker<'_> {
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                 {
                     let runtime = if runtime_forms {
-                        ", an anchored time such as now@d, a calendar time,"
+                        " Anchored and calendar times also work."
                     } else {
-                        ","
+                        ""
                     };
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("For '{name}', write now, a lookback such as 2d{runtime} or epoch milliseconds."),
+                        format!("{}() cannot read '{name}' as a time. Write {name}=5m or {name}=\"5m\", or use now or epoch milliseconds.{runtime}", spec.name),
                         Some(c),
                         false,
                     );
@@ -10273,7 +10273,7 @@ pub(super) fn anchored_time_point(text: &str) -> bool {
 fn after_minus_sign(value: &Value, runtime_forms: bool) -> Option<Value> {
     let time = match value {
         Value::Unary { op, value } if op == "-" => value.as_ref().clone(),
-        Value::String(text) => Value::String(text.strip_prefix('-')?.trim_start().into()),
+        Value::String(text) => Value::String(text.strip_prefix('-')?.into()),
         _ => return None,
     };
     time.text()
