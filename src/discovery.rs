@@ -12,6 +12,7 @@ pub(crate) use owners::{mask_owners, valid_owner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -1896,11 +1897,20 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
     let count_field = facet_count_field(field);
     for row in rows {
         let count = number(row.get(count_field))?;
-        let value = row
-            .get(field)
-            .and_then(Value::as_str)
-            .ok_or_else(|| fail("Facet row requires a string discriminator value."))?;
-        if literal_filter(field, value).is_err() {
+        let value = match row.get(field) {
+            Some(Value::String(value)) => Cow::Borrowed(value.as_str()),
+            Some(value @ (Value::Number(_) | Value::Bool(_))) if limit.is_some() => {
+                Cow::Owned(value.to_string())
+            }
+            _ => {
+                return Err(fail(if limit.is_some() {
+                    "Facet row requires a string, number or Boolean discriminator value."
+                } else {
+                    "Facet row requires a string discriminator value."
+                }));
+            }
+        };
+        if literal_filter(field, &value).is_err() {
             // A list for the checks goes on without such a value, like a list that is cut off.
             if LISTED_VALUE_FIELDS.contains(&field) {
                 unusable = true;
@@ -1908,10 +1918,10 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
             }
             return Err(fail("Facet value cannot be expressed as a CQL literal."));
         }
-        if !seen.insert(value) {
+        if !seen.insert(value.clone()) {
             return Err(fail("Facet contains duplicate discriminator values."));
         }
-        values.push((value.into(), count));
+        values.push((value.into_owned(), count));
     }
     Ok(KindFacet {
         field: field.into(),
@@ -5041,6 +5051,31 @@ mod tests {
         assert_eq!(list.values, [("LOGIN".to_owned(), 2)]);
         assert!(list.truncated);
         assert!(kind_facet(&rows("event.kind"), "event.kind", Some(50)).is_err());
+    }
+
+    #[test]
+    fn record_kind_facets_accept_scalar_values_as_text() {
+        let rows = |field: &str| {
+            [
+                json!({field: 4624, "events": 3}),
+                json!({field: true, "events": 2}),
+                json!({field: false, "events": 1}),
+            ]
+        };
+        for field in ["event.code", "custom.kind"] {
+            let list = kind_facet(&rows(field), field, Some(50)).unwrap();
+            assert_eq!(
+                list.values,
+                [("4624".into(), 3), ("true".into(), 2), ("false".into(), 1)]
+            );
+            assert!(!list.truncated);
+            for value in [json!({"code": 4624}), json!([4624]), Value::Null] {
+                assert!(
+                    kind_facet(&[json!({field: value, "events": 1})], field, Some(50)).is_err()
+                );
+            }
+        }
+        assert!(kind_facet(&rows("#event.dataset"), "#event.dataset", None).is_err());
     }
 
     #[test]

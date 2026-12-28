@@ -1490,6 +1490,11 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
     let mut fields = fields();
     fields.push(field("env:repo:alpha", "event.action", true));
     let pack = pack_from(sources.clone(), fields.clone(), "synthetic-view");
+    let mut data = pack.data.clone();
+    let mut listing = data.provenance[0].clone();
+    listing["id"] = json!("prov:mcp:20260101T000100Z:beta:fieldset:1");
+    data.provenance.push(listing);
+    let pack = Pack::new(pack.environment, pack.created_at, data).unwrap();
     for (filter, first) in [
         (
             "event.action=LOGIN",
@@ -3413,6 +3418,296 @@ fn same_type_pack() -> Pack {
 }
 
 #[test]
+fn membership_value_checks_keep_every_literal_and_allow_open_lists() {
+    let pack = same_type_pack();
+    let prefix = "#repo=gamma_repo #type=alpha-json";
+    for values in ["[5156, LOGIN]", "[LOGIN, ?{code=5156}]"] {
+        let query = format!("{prefix} | in(event.code, values={values})");
+        let result = check(&query, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        no_warning(&result, "CQL_UNLISTED_VALUE");
+    }
+    for filter in [
+        r#"in(event.code, values=[4624, LOGIN])"#,
+        "event.code=4624",
+        r#"event.code="4624""#,
+        r#"test(event.code == "4624")"#,
+        r#"not test("4624" != event.code)"#,
+        r#"event.code match { "4624" => true }"#,
+        "case { event.code=4624 }",
+    ] {
+        let result = check(&format!("{prefix} | {filter}"), Some(&pack), false);
+        let message = one_warning(&result, "CQL_UNLISTED_VALUE");
+        assert!(
+            message.contains("4624") && message.contains("alpha_repo"),
+            "{message}"
+        );
+    }
+    for filter in [
+        r#"event.code match { "4624" => true; "5156" => true }"#,
+        r#"event.code match { "4624" => true; * => true }"#,
+        "test(event.code == 4624)",
+        "event.code=4624 or event.code=?{code=4625}",
+        "eval(found=in(event.code, values=[4624, LOGIN]))",
+        r#"eval(found=test(event.code == "4624"))"#,
+    ] {
+        let query = format!("{prefix} | {filter}");
+        let result = check(&query, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        no_warning(&result, "CQL_UNLISTED_VALUE");
+    }
+}
+
+#[test]
+fn an_unlisted_field_closes_the_value_check_only_with_absence_evidence() {
+    let mut sources = sources();
+    sources[0]["relationship"] = json!({
+        "record_kinds": [{"field": "event.action", "values": ["LOGOUT"], "truncated": false}]
+    });
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.action", true));
+    let base = pack_from(sources, fields, "synthetic-view");
+    let query = "(#repo=alpha_repo or #repo=beta_repo) | event.action=LOGIN";
+    for (kind, status, expect_warning) in [
+        ("fieldset", "partial", false),
+        ("fieldset", "complete", true),
+        ("population", "incomplete", false),
+    ] {
+        let mut data = base.data.clone();
+        let id = format!("prov:mcp:20260101T000100Z:beta:{kind}:1");
+        let mut proof = data.provenance[0].clone();
+        proof["id"] = json!(id);
+        proof["coverage_status"] = json!(status);
+        if kind == "population" {
+            proof["sampling"] = json!({
+                "method": "targeted-population-only", "budget": "listing-omitted"
+            });
+        }
+        data.sources[1]["provenance_ids"] = json!(["prov:synthetic", id]);
+        data.provenance.push(proof);
+        let pack = Pack::new(base.environment.clone(), base.created_at.clone(), data).unwrap();
+        for strict in [false, true] {
+            let result = check(query, Some(&pack), strict);
+            assert_eq!(
+                !warnings(&result, "CQL_UNLISTED_VALUE").is_empty(),
+                expect_warning,
+                "{status}, strict={strict}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+fn same_type_notice(result: &Analysis) -> Option<&str> {
+    result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_SAME_TYPE_SOURCE")
+        .map(|d| d.message.as_str())
+}
+
+#[test]
+fn a_repository_filter_change_preserves_type_and_respects_its_form() {
+    let pack = same_type_pack();
+    for (query, ending) in [
+        (
+            "#repo=alpha_repo | groupBy(dst.port, limit=max)",
+            "If the question is about both, use #type=alpha-json instead of #repo.",
+        ),
+        (
+            "#repo=alpha_repo #type=alpha-json | groupBy(dst.port, limit=max)",
+            "If the question is about both, leave out #repo.",
+        ),
+        (
+            r#"in(#repo, values=["alpha_repo"]) | groupBy(dst.port, limit=max)"#,
+            "This query does not read it.",
+        ),
+        (
+            "(#repo=alpha_repo #type=alpha-json) or (#repo=alpha_repo #type=alpha-json) | count()",
+            "If the question is about both, leave out #repo.",
+        ),
+        (
+            "#type=alpha-json | #repo=alpha_repo | count()",
+            "If the question is about both, leave out #repo.",
+        ),
+        (
+            "#repo=alpha_repo | #repo!=beta_repo | count()",
+            "This query does not read it.",
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let notice = same_type_notice(&result).unwrap_or_else(|| panic!("{query}: {result:?}"));
+        assert!(notice.ends_with(ending), "{query}: {notice}");
+    }
+}
+
+#[test]
+fn a_repository_suggestion_respects_the_other_leading_filters() {
+    let pack = same_type_pack();
+    for query in [
+        "#repo=alpha_repo | #repo!=gamma_repo | count()",
+        "#repo=alpha_repo | ((#repo!=gamma_repo) and (#type=alpha-json)) | count()",
+        "#repo=alpha_repo | not in(#repo, values=[gamma_repo]) | count()",
+        "#repo=alpha_repo | #type!=alpha-json | count()",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert!(same_type_notice(&result).is_none(), "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn only_filters_required_of_every_row_can_veto_the_other_source() {
+    let pack = same_type_pack();
+    for (steps, expect_notice) in [
+        (r#"test(event.code == "4624") | count()"#, false),
+        (
+            r#"case { test(event.code == "4624") | x:=1; * | x:=0 } | groupBy(x, limit=max)"#,
+            true,
+        ),
+        (
+            r#"event.code match { "4624" => x:=1; * => x:=0 } | groupBy(x, limit=max)"#,
+            true,
+        ),
+        (
+            r#"event.code match { in(values=[4624]) => x:=1; * => x:=0 } | groupBy(x, limit=max)"#,
+            true,
+        ),
+        (
+            r#"x:=if(test(event.code == "4624"), then=1, else=0) | groupBy(x, limit=max)"#,
+            true,
+        ),
+        (
+            r#"eval(x=test(event.code == "4624")) | groupBy(x, limit=max)"#,
+            true,
+        ),
+    ] {
+        let query = format!("#repo=alpha_repo | {steps}");
+        let result = check(&query, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            same_type_notice(&result).is_some(),
+            expect_notice,
+            "{query}: {result:?}"
+        );
+    }
+
+    let mut data = pack.data.clone();
+    data.fields
+        .retain(|field| field["source_id"] != "env:repo:gamma" || field["path"] != "event.code");
+    data.sources[2]
+        .as_object_mut()
+        .unwrap()
+        .remove("relationship");
+    let pack = Pack::new(pack.environment, pack.created_at, data).unwrap();
+    let result = check(
+        r#"#repo=alpha_repo | event.code match { "4624" => x:=1; * => x:=0 } | count()"#,
+        Some(&pack),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert!(
+        same_type_notice(&result).is_some_and(|notice| notice.contains("could contribute")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn a_repository_only_count_can_leave_out_another_source() {
+    let base = same_type_pack();
+    let mut data = base.data.clone();
+    data.sources
+        .push(source("env:repo:delta", "delta_repo", "alpha-json"));
+    for (index, id, vendor) in [
+        (0, "env:repo:alpha", "example"),
+        (2, "env:repo:gamma", "different"),
+    ] {
+        data.sources[index]["relationship"]["record_kinds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"field": "#Vendor", "values": [vendor], "truncated": false}));
+        if index == 2 {
+            data.fields.push(field(id, "#Vendor", true));
+        }
+    }
+    let pack = Pack::new(base.environment.clone(), base.created_at.clone(), data).unwrap();
+    for query in [
+        ALPHA,
+        "#repo=alpha_repo | count()",
+        "#repo=alpha_repo #type=alpha-json | count()",
+        "#repo=alpha_repo | groupBy([@timestamp, @id], limit=max)",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert!(same_type_notice(&result).is_some(), "{query}: {result:?}");
+    }
+    for query in [
+        "#type=alpha-json | count()",
+        "#repo=?{repo=alpha_repo} | count()",
+        "(#repo=alpha_repo or #repo=gamma_repo) #type=alpha-json | count()",
+        "in(#repo, values=[alpha_repo, gamma_repo]) | count()",
+        "#repo=alpha_repo #type=alpha-json #Vendor=example | count()",
+        "#repo=alpha_repo | (#Vendor=example or #Vendor=unseen) | count()",
+        "correlate(a: {#repo=alpha_repo | key := 1}, b: {#repo=gamma_repo | key := 1 | key <=> a.key}, within=5m)",
+    ] {
+        let result = check(query, Some(&pack), false);
+        assert!(same_type_notice(&result).is_none(), "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn membership_value_checks_respect_ignore_case() {
+    let base = same_type_pack();
+    let mut data = base.data.clone();
+    for (index, id, values) in [
+        (0, "env:repo:alpha", vec!["LOGIN", "LOGOUT"]),
+        (2, "env:repo:gamma", vec!["Login"]),
+    ] {
+        data.sources[index]["relationship"]["record_kinds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"field": "event.action", "values": values, "truncated": false}));
+        data.fields.push(field(id, "event.action", true));
+    }
+    let pack = Pack::new(base.environment.clone(), base.created_at.clone(), data).unwrap();
+    for (filter, expect_notice, expect_warning) in [
+        (
+            r#"in(event.code, values=["4624"], ignoreCase=true)"#,
+            false,
+            false,
+        ),
+        (
+            r#"in(event.action, values=["logout"], ignoreCase=true)"#,
+            false,
+            false,
+        ),
+        (
+            r#"in(event.action, values=["login"], ignoreCase=true)"#,
+            true,
+            false,
+        ),
+        (
+            r#"in(event.action, values=["missing"], ignoreCase=true)"#,
+            false,
+            true,
+        ),
+    ] {
+        let query = format!("{ALPHA} | {filter} | groupBy(dst.port, limit=max)");
+        let result = check(&query, Some(&pack), false);
+        assert_eq!(
+            same_type_notice(&result).is_some(),
+            expect_notice,
+            "{query}: {result:?}"
+        );
+        assert_eq!(
+            !warnings(&result, "CQL_UNLISTED_VALUE").is_empty(),
+            expect_warning,
+            "{query}: {result:?}"
+        );
+        no_warning(&result, "CQL_VALUE_CASE");
+    }
+}
+
+#[test]
 fn a_second_source_of_the_same_type_is_named() {
     let pack = same_type_pack();
     let notices = |query: &str| {
@@ -3439,6 +3734,8 @@ fn a_second_source_of_the_same_type_is_named() {
     for query in [
         // The other source sent no such event,
         "#repo=alpha_repo #type=alpha-json | event.code=4624 | groupBy(dst.port, limit=max)",
+        r#"#repo=alpha_repo #type=alpha-json | test(event.code == "4624") | count()"#,
+        r#"#repo=alpha_repo #type=alpha-json | event.code match { "4624" => true } | count()"#,
         // or lacks a field.
         "#repo=alpha_repo #type=alpha-json | groupBy([dst.port, src.ip], limit=max)",
         // The query reads both.

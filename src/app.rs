@@ -1347,14 +1347,17 @@ fn tag_values<'a>(
 /// holds the other sources that list one of the texts.
 fn unlisted_value(
     field: &str,
-    sought: &[String],
+    sought: &[SoughtValue],
     mut listed: Vec<&str>,
     elsewhere: &BTreeSet<String>,
 ) -> String {
     const SHOWN: usize = 12;
     let like = |value: &str| {
-        sought.iter().any(|text| {
-            let (value, text) = (value.to_lowercase(), text.trim_matches('*').to_lowercase());
+        sought.iter().any(|wanted| {
+            let (value, text) = (
+                value.to_lowercase(),
+                wanted.text.trim_matches('*').to_lowercase(),
+            );
             value.contains(&text)
                 || value
                     .split(|c: char| !c.is_alphanumeric())
@@ -1364,7 +1367,7 @@ fn unlisted_value(
     let mut seen = HashSet::new();
     listed.retain(|value| seen.insert(*value));
     listed.sort_by_key(|value| !like(value));
-    let texts: BTreeSet<_> = sought.iter().collect();
+    let texts: BTreeSet<_> = sought.iter().map(|wanted| &wanted.text).collect();
     let texts = texts
         .into_iter()
         .map(|text| display_name(text).into_owned());
@@ -1387,8 +1390,10 @@ fn unlisted_value(
 }
 
 /// Whether a filter text, which can hold `*`, matches a value.
-fn filter_text_matches(pattern: &str, value: &str) -> bool {
-    if pattern.contains('*') && !pattern.contains('?') {
+fn filter_text_matches(pattern: &str, value: &str, ignore_case: bool) -> bool {
+    if ignore_case {
+        filter_text_matches(&pattern.to_lowercase(), &value.to_lowercase(), false)
+    } else if pattern.contains('*') && !pattern.contains('?') {
         crate::catalog::field_pattern_matches(pattern, value)
     } else {
         pattern == value
@@ -1397,12 +1402,20 @@ fn filter_text_matches(pattern: &str, value: &str) -> bool {
 
 impl SourceTest {
     fn matches(&self, source: &environment::LegacySource) -> Match {
+        self.matches_omitting_repo(source, None)
+    }
+
+    fn matches_omitting_repo(
+        &self,
+        source: &environment::LegacySource,
+        omitted_repo: Option<&str>,
+    ) -> Match {
         match self {
             Self::Unknown => Match::Unknown,
             Self::All(parts) => {
                 let mut result = Match::Yes;
                 for part in parts {
-                    result = result.min(part.matches(source));
+                    result = result.min(part.matches_omitting_repo(source, omitted_repo));
                     if result == Match::No {
                         break;
                     }
@@ -1412,7 +1425,7 @@ impl SourceTest {
             Self::Any(parts) => {
                 let mut result = Match::No;
                 for part in parts {
-                    result = result.max(part.matches(source));
+                    result = result.max(part.matches_omitting_repo(source, omitted_repo));
                     if result == Match::Yes {
                         break;
                     }
@@ -1425,6 +1438,14 @@ impl SourceTest {
                 negative,
                 ignore_case,
             } => {
+                if field == "#repo"
+                    && !negative
+                    && !ignore_case
+                    && let [repo] = values.as_slice()
+                    && Some(repo.as_str()) == omitted_repo
+                {
+                    return Match::Yes;
+                }
                 let (mut known, complete) = tag_values(source, field);
                 let identity = matches!(field.as_str(), "#repo" | "#type")
                     && source
@@ -1435,13 +1456,9 @@ impl SourceTest {
                     return Match::Unknown;
                 }
                 let found = known.any(|value| {
-                    values.iter().any(|pattern| {
-                        if *ignore_case {
-                            filter_text_matches(&pattern.to_lowercase(), &value.to_lowercase())
-                        } else {
-                            filter_text_matches(pattern, value)
-                        }
-                    })
+                    values
+                        .iter()
+                        .any(|pattern| filter_text_matches(pattern, value, *ignore_case))
                 });
                 // A presence test also reads the field. Its observation can prove presence
                 // without a list of the values, but a complete empty list rules it out.
@@ -1685,6 +1702,48 @@ impl Flow {
 }
 
 #[derive(Clone, PartialEq)]
+struct SoughtValue {
+    text: String,
+    ignore_case: bool,
+}
+
+impl SoughtValue {
+    fn case_sensitive(text: String) -> Self {
+        Self {
+            text,
+            ignore_case: false,
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        filter_text_matches(&self.text, value, self.ignore_case)
+    }
+
+    fn comparable(&self) -> bool {
+        !self.text.contains(['?', '\\'])
+    }
+}
+
+fn membership_values(values: &Value, ignore_case: bool) -> Option<Vec<SoughtValue>> {
+    values
+        .items()
+        .iter()
+        .map(|value| {
+            let text = match value {
+                Value::Word(_)
+                | Value::String(_)
+                | Value::Number(_)
+                | Value::Bool(_)
+                | Value::Unary { .. } => value.string_value()?,
+                _ => return None,
+            };
+            let wanted = SoughtValue { text, ignore_case };
+            wanted.comparable().then_some(wanted)
+        })
+        .collect()
+}
+
+#[derive(Clone, PartialEq)]
 struct Requirement {
     stage_range: Option<(usize, usize)>,
     target: Option<String>,
@@ -1699,8 +1758,9 @@ struct Requirement {
     field: String,
     written_name: Option<String>,
     case_literals: Vec<String>,
-    /// The compared texts of which an event must have one.
-    sought: Vec<String>,
+    /// The compared texts of which an event must have one. None leaves the comparison open.
+    sought: Option<Vec<SoughtValue>>,
+    alternative_read: bool,
     derived: bool,
     conditional: bool,
     origin: Origin,
@@ -1794,23 +1854,27 @@ enum SourceMembership {
 
 /// The reads in their order, where those that differ only in the compared literals become one.
 fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
-    let mut distinct = Vec::<(Requirement, [Vec<String>; 2])>::new();
+    let mut distinct = Vec::<(Requirement, Vec<String>, Option<Vec<SoughtValue>>)>::new();
     let mut by_field = HashMap::<String, Vec<usize>>::new();
     for mut read in reads {
-        let literals = [&mut read.case_literals, &mut read.sought].map(std::mem::take);
+        let case_literals = std::mem::take(&mut read.case_literals);
+        let sought = read.sought.take();
         let same_field = by_field.entry(read.field.clone()).or_default();
         if let Some(&index) = same_field.iter().find(|&&index| distinct[index].0 == read) {
-            for (all, mut more) in distinct[index].1.iter_mut().zip(literals) {
-                all.append(&mut more);
+            let (_, all_case_literals, all_sought) = &mut distinct[index];
+            all_case_literals.extend(case_literals);
+            match (all_sought.as_mut(), sought) {
+                (Some(all), Some(more)) => all.extend(more),
+                _ => *all_sought = None,
             }
         } else {
             same_field.push(distinct.len());
-            distinct.push((read, literals));
+            distinct.push((read, case_literals, sought));
         }
     }
     distinct
         .into_iter()
-        .map(|(read, [case_literals, sought])| Requirement {
+        .map(|(read, case_literals, sought)| Requirement {
             case_literals,
             sought,
             ..read
@@ -1855,6 +1919,16 @@ struct GroundingScan<'a> {
     first_pipeline: bool,
     skip_next_kind_check: bool,
     query: Option<String>,
+}
+
+impl GroundingScan<'_> {
+    fn mark_alternative_reads(&mut self, start: usize, branches: usize) {
+        if branches > 1 {
+            for read in &mut self.requirements[start..] {
+                read.requirement.alternative_read = true;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2655,7 +2729,13 @@ fn named_read(
         Some(in_filter),
     );
     if sought {
-        read.sought.clone_from(&read.case_literals);
+        read.sought = Some(
+            read.case_literals
+                .iter()
+                .cloned()
+                .map(SoughtValue::case_sensitive)
+                .collect(),
+        );
     }
     if out.star_probes.is_some()
         && read.is_direct_deployment_input()
@@ -2714,7 +2794,8 @@ fn read_requirement(
             field: mapped.clone(),
             written_name: None,
             case_literals,
-            sought: Vec::new(),
+            sought: Some(Vec::new()),
+            alternative_read: false,
             derived: if suffix.is_empty() {
                 state.array_produces(array)
                     || flat_write
@@ -2806,7 +2887,8 @@ fn read_requirement(
         field: field.into(),
         written_name: None,
         case_literals,
-        sought: Vec::new(),
+        sought: Some(Vec::new()),
+        alternative_read: false,
         derived,
         conditional,
         origin: state.origin,
@@ -2863,7 +2945,8 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
-        sought: Vec::new(),
+        sought: Some(Vec::new()),
+        alternative_read: false,
         derived,
         conditional,
         origin: state.origin,
@@ -2913,7 +2996,8 @@ fn unknown_requirement(
         field: field.into(),
         written_name: None,
         case_literals: Vec::new(),
-        sought: Vec::new(),
+        sought: Some(Vec::new()),
+        alternative_read: false,
         derived: false,
         conditional: false,
         origin: state.origin,
@@ -2987,7 +3071,7 @@ fn mark_read(state: &Flow, out: &mut GroundingScan<'_>, advice: Option<ReadAdvic
 
 fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
     if let Some(call) = crate::catalog::negated_scalar_lookup(v) {
-        scan_call(call, state, out, true);
+        scan_call(call, state, out, true, false);
         return;
     }
     match v {
@@ -3021,7 +3105,7 @@ fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
         }
         Value::Unary { value, .. } => expression_fields(value, state, out),
         Value::Call(c) => {
-            scan_call(c, state, out, false);
+            scan_call(c, state, out, false, false);
         }
         Value::Array(xs) => {
             for x in xs {
@@ -3044,6 +3128,27 @@ fn plain_expression_field(value: &Value) -> Option<&str> {
                 Value::String(name) => Some(name),
                 _ => None,
             }
+        }
+        _ => None,
+    }
+}
+
+fn test_text_equality(value: &Value, negated: bool) -> Option<&str> {
+    let Value::Binary {
+        left, op, right, ..
+    } = value
+    else {
+        return None;
+    };
+    let equality = if negated { "!=" } else { "==" };
+    if op != equality {
+        return None;
+    }
+    match (left.as_ref(), right.as_ref()) {
+        (Value::Word(_), Value::String(text)) | (Value::String(text), Value::Word(_))
+            if !text.contains(['*', '?', '\\']) =>
+        {
+            Some(text)
         }
         _ => None,
     }
@@ -3262,7 +3367,13 @@ fn correlation_inputs(
     ))
 }
 
-fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool) -> Option<Flow> {
+fn scan_call(
+    c: &Call,
+    state: &Flow,
+    out: &mut GroundingScan<'_>,
+    negated: bool,
+    filtering: bool,
+) -> Option<Flow> {
     let resolved = crate::catalog::resolve(c)?;
     if resolved.function.name == "in"
         && resolved.arguments.get("field").is_some_and(|value| {
@@ -3698,21 +3809,43 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                     {
                         add_array(state, &format!("{}[]", field.trim_end_matches("[]")), out);
                     } else {
-                        let mut literals = Vec::new();
-                        if resolved.function.name == "in"
+                        if function == "in"
                             && name == "field"
-                            && resolved
+                            && let Some(values) = resolved.arguments.get("values")
+                        {
+                            let ignore_case = resolved
                                 .arguments
                                 .get("ignoreCase")
-                                .is_none_or(|value| value.boolean() == Some(false))
-                            && let Some(Value::Array(values)) = resolved.arguments.get("values")
-                        {
-                            literals.extend(values.iter().filter_map(|value| match value {
-                                Value::String(text) | Value::Word(text) => Some(text.clone()),
-                                _ => None,
-                            }));
+                                .map_or(Some(false), |value| value.boolean());
+                            let literals = match (ignore_case, values) {
+                                (Some(false), Value::Array(values)) => values
+                                    .iter()
+                                    .filter_map(|value| match value {
+                                        Value::String(text) | Value::Word(text) => {
+                                            Some(text.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+                            let mut read = named_read(state, &field, literals, false, out, false);
+                            if filtering && !negated {
+                                read.sought = ignore_case
+                                    .filter(|_| {
+                                        out.query_text
+                                            .get(c.start..c.end)
+                                            .is_none_or(|text| !takes_parameters(text))
+                                    })
+                                    .and_then(|ignore_case| membership_values(values, ignore_case));
+                            }
+                            out.requirements.push(ScannedRead {
+                                requirement: read,
+                                comparison: None,
+                            });
+                        } else {
+                            add(state, &field, out);
                         }
-                        add_read(state, &field, literals, !negated, out);
                         if name == "field"
                             && value
                                 .items()
@@ -3749,7 +3882,19 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                 }
             }
         } else if role == crate::catalog::ArgumentRole::Expression {
+            let first = out.requirements.len();
             expression_fields(value, state, out);
+            if filtering
+                && function == "test"
+                && let Some(text) = test_text_equality(value, negated)
+                && out
+                    .query_text
+                    .get(c.start..c.end)
+                    .is_none_or(|text| !takes_parameters(text))
+                && let [read] = &mut out.requirements[first..]
+            {
+                read.requirement.sought = Some(vec![SoughtValue::case_sensitive(text.into())]);
+            }
         } else {
             if role == crate::catalog::ArgumentRole::Removal {
                 probe_star_fields(c, resolved.function, name, &resolved.arguments, state, out);
@@ -3912,7 +4057,7 @@ fn scan_clauses(
 fn scan_nested_calls(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
     match value {
         Value::Call(c) => {
-            scan_call(c, state, out, false);
+            scan_call(c, state, out, false, false);
         }
         Value::Array(xs) => {
             for x in xs {
@@ -3933,14 +4078,14 @@ fn scan_queries(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
             }
         }
         Value::Call(c) => {
-            scan_call(c, state, out, false);
+            scan_call(c, state, out, false, false);
         }
         Value::Word(name)
             if crate::catalog::function(name).is_some_and(|f| {
                 f.effect == crate::catalog::Effect::Aggregate && f.required.is_empty()
             }) =>
         {
-            scan_call(&Call::new(name, vec![]), state, out, false);
+            scan_call(&Call::new(name, vec![]), state, out, false, false);
         }
         _ => {}
     }
@@ -4019,7 +4164,10 @@ fn scan_filter_branch(
 ) {
     match filter {
         Filter::Compare {
-            field, op, value, ..
+            field,
+            op,
+            value,
+            parameterized,
         } => {
             let comparison = (!state.named_inputs.contains(field)
                 && !matches!(value, Pattern::Text(word) if state.absent(word)))
@@ -4034,8 +4182,12 @@ fn scan_filter_branch(
                 state
             };
             let sought = negated == (op == "!=");
+            let mut requirement = named_read(state, field, literals, sought, out, true);
+            if sought && (*parameterized || !matches!(value, Pattern::Text(_))) {
+                requirement.sought = None;
+            }
             out.requirements.push(ScannedRead {
-                requirement: named_read(state, field, literals, sought, out, true),
+                requirement,
                 comparison,
             });
         }
@@ -4065,7 +4217,7 @@ fn scan_filter_branch(
         }
         Filter::Not(x) => scan_filter_branch(x, state, enclosing, out, true),
         Filter::Call(c) => {
-            scan_call(c, state, out, negated);
+            scan_call(c, state, out, negated, true);
         }
         _ => {}
     }
@@ -4895,10 +5047,12 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 write(&mut state, field.clone(), definite);
             }
             Step::Case(branches) => {
+                let start = out.requirements.len();
                 let results = branches
                     .iter()
                     .map(|p| scan_pipeline(p, state.clone(), out))
                     .collect();
+                out.mark_alternative_reads(start, branches.len());
                 state = merge_branches(&state, results, out.ignore_event);
             }
             Step::Match { field, arms } => {
@@ -4908,8 +5062,33 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     Pattern::Text(_) => !tag,
                     _ => true,
                 }) {
-                    add(&state, field, out);
+                    let mut read = named_read(&state, field, Vec::new(), false, out, false);
+                    read.alternative_read = arms
+                        .iter()
+                        .any(|(pattern, _)| matches!(pattern, Pattern::Any));
+                    if !tag
+                        && out.stage_range.is_none_or(|(start, end)| {
+                            out.query_text
+                                .get(start..end)
+                                .is_none_or(|text| !takes_parameters(text))
+                        })
+                    {
+                        read.sought = arms
+                            .iter()
+                            .map(|(pattern, _)| match pattern {
+                                Pattern::Text(text) => {
+                                    Some(SoughtValue::case_sensitive(text.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                    }
+                    out.requirements.push(ScannedRead {
+                        requirement: read,
+                        comparison: None,
+                    });
                 }
+                let start = out.requirements.len();
                 let results = arms
                     .iter()
                     .map(|(pattern, p)| {
@@ -4923,11 +5102,12 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             constrain(&mut branch, &[Step::Filter(filter)], out.ignore_event);
                         }
                         if let Pattern::Predicate { call, negated } = pattern {
-                            scan_call(call, &branch, out, *negated);
+                            scan_call(call, &branch, out, *negated, true);
                         }
                         scan_pipeline(p, branch, out)
                     })
                     .collect();
+                out.mark_alternative_reads(start, arms.len());
                 state = merge_branches(&state, results, out.ignore_event);
             }
             Step::Link { field, .. } => {
@@ -4936,7 +5116,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 add(&linked, field, out);
             }
             Step::Call(c) => {
-                let exported = scan_call(c, &state, out, false);
+                let exported = scan_call(c, &state, out, false, true);
                 if let Some(resolved) =
                     crate::catalog::resolve(c).filter(|resolved| resolved.diagnostics.is_empty())
                 {
@@ -6257,7 +6437,8 @@ fn ground(
         })
         .collect();
     let mut query_observed = false;
-    let own_query = (!takes_parameters(query)
+    let parameterized = takes_parameters(query);
+    let own_query = (!parameterized
         && (!query.contains('$') || language::parser::parse(query).is_ok()))
     .then(|| crate::sha256_hex(query.as_bytes()));
     let GroundingReads {
@@ -6354,8 +6535,9 @@ fn ground(
             && r.is_direct_deployment_input()
             && !r.uncertain_source
             && !r.field.starts_with(['#', '@'])
-            && !r.sought.is_empty()
-            && r.sought.iter().all(|text| !text.contains(['?', '\\']))
+            && r.sought.as_ref().is_some_and(|wanted| {
+                !wanted.is_empty() && wanted.iter().all(SoughtValue::comparable)
+            })
     };
     let fields_with_values = std::cell::LazyCell::new(|| {
         pack_sources
@@ -6769,6 +6951,7 @@ fn ground(
     let mut unlisted_values = BTreeMap::new();
     // Sources that the query leaves out by their repository: whether they have all that it reads.
     let mut left_out = BTreeMap::<&str, bool>::new();
+    let mut alternative_fields = BTreeSet::new();
     let selector_notices: BTreeSet<_> = unreviewed
         .iter()
         .filter(|(_, source)| {
@@ -6791,6 +6974,9 @@ fn ground(
         }
     }
     for r in distinct_reads(reads) {
+        if r.alternative_read && r.is_direct_deployment_input() && r.field != "@id" {
+            alternative_fields.insert(r.field.clone());
+        }
         if pack.is_some() {
             record_stage(&mut field_locations, r.field.clone(), r.stage_range);
             written_at_every_read
@@ -7115,12 +7301,17 @@ fn ground(
                 }
             }
         }
-        if is_builtin_field(&r.field) {
-            record_basis(&mut g, key, "language-built-in".into());
-            continue;
-        }
         let compare = pack.is_some() && r.origin == Origin::Deployment;
-        let candidates = if compare {
+        let builtin = is_builtin_field(&r.field);
+        let repository_filter = compare
+            && !parameterized
+            && !r.alternative_read
+            && (r.scope.repo.is_some()
+                || r.selection
+                    .as_ref()
+                    .is_some_and(|test| test.tests_tag("#repo", true)))
+            && !shared_types.is_empty();
+        let candidates = if compare && (!builtin || repository_filter) {
             let field_selected: Vec<_> = selected
                 .iter()
                 .copied()
@@ -7143,22 +7334,24 @@ fn ground(
                 .as_ref()
                 .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
         };
-        let has_field = |source: &environment::LegacySource| {
-            records.get(source.id.as_str()).is_some_and(|fields| {
-                matches!(
-                    map_field(fields, &read, &r.field),
-                    MapField::Listed | MapField::Covered(_)
-                )
-            })
+        let field_state = |source: &environment::LegacySource| {
+            let fields = records
+                .get(source.id.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            map_field(fields, &read, &r.field)
         };
-        let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
-        if compare && r.scope.repo.is_some() && !shared_types.is_empty() {
+        let has_field = |source: &environment::LegacySource| {
+            matches!(field_state(source), MapField::Listed | MapField::Covered(_))
+        };
+        let wanted = r.sought.as_deref().unwrap_or_default();
+        let sent = |value: &str| wanted.iter().any(|wanted| wanted.matches(value));
+        if repository_filter {
             let mut candidate_types = HashMap::new();
             for source in &candidates {
-                if let Some(kind) =
-                    source_selector(source, false).filter(|kind| shared_types.contains_key(kind))
+                if let Some(repo) = source_selector(source, true)
+                    && let Some(kind) = source_selector(source, false)
+                        .filter(|kind| shared_types.contains_key(kind))
                 {
-                    let repo = source_selector(source, true);
                     let (first, several) = candidate_types.entry(kind).or_insert((repo, false));
                     *several |= *first != repo;
                 }
@@ -7171,7 +7364,9 @@ fn ground(
             });
             for (kind, (repo, several)) in candidate_types {
                 for other in &shared_types[kind] {
-                    if (!several && source_selector(other, true) == repo)
+                    let other_repo = source_selector(other, true);
+                    if other_repo.is_none()
+                        || (!several && other_repo == Some(repo))
                         || selected_ids.contains(other.id.as_str())
                     {
                         continue;
@@ -7179,21 +7374,52 @@ fn ground(
                     let whole = left_out.entry(other.id.as_str()).or_insert(true);
                     if *whole {
                         let (mut values, complete) = tag_values(other, &r.field);
-                        *whole = has_field(other)
-                            && (r.sought.is_empty()
-                                || !complete
-                                || values.any(|value| sent(value)));
+                        *whole = r.selection.as_ref().is_none_or(|test| {
+                            test.matches_omitting_repo(other, Some(repo)) != Match::No
+                        }) && (builtin
+                            || r.field == "@id"
+                            || has_field(other)
+                                && (wanted.is_empty()
+                                    || !wanted.iter().all(SoughtValue::comparable)
+                                    || !complete
+                                    || values.any(|value| sent(value))));
                     }
                 }
             }
         }
+        if builtin {
+            record_basis(&mut g, key, "language-built-in".into());
+            continue;
+        }
         let mut unlisted = false;
-        if seeks_text(&r) && fields_with_values.contains(r.field.as_str()) {
+        if let Some(p) = pack
+            && seeks_text(&r)
+            && fields_with_values.contains(r.field.as_str())
+        {
             let (mut listed, mut closed) = (Vec::new(), true);
             for source in candidates.iter().filter(of_event) {
                 let (values, complete) = tag_values(source, &r.field);
                 listed.extend(values.map(String::as_str));
-                closed &= complete || !has_field(source);
+                closed &= complete
+                    || match field_state(source) {
+                        MapField::NotObserved(zero) => !listings
+                            .as_ref()
+                            .and_then(|l| l.short(source))
+                            .is_some_and(|(window, partial)| {
+                                !partial && zero.observation_window.as_deref() == Some(window)
+                            }),
+                        MapField::Unlisted => {
+                            let index = map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                            source_listing(p, index, source, bound_inventory)
+                                == SourceListing::Complete
+                                && sampled(source).is_none()
+                                && crate::discovery::source_listing_coverage(
+                                    p,
+                                    &source.provenance_ids,
+                                ) != crate::discovery::ListingCoverage::Unknown
+                        }
+                        MapField::Listed | MapField::Covered(_) => false,
+                    };
             }
             if closed && !listed.is_empty() && !listed.iter().any(|value| sent(value)) {
                 let candidate_ids: HashSet<_> =
@@ -7204,13 +7430,13 @@ fn ground(
                 }));
                 // A number is a known code more often than a guess, unless another source sends it.
                 unlisted = !elsewhere.is_empty()
-                    || r.sought
+                    || wanted
                         .iter()
-                        .all(|text| text.contains(char::is_alphabetic));
+                        .all(|wanted| wanted.text.contains(char::is_alphabetic));
                 if unlisted {
                     record_stage(
                         &mut unlisted_values,
-                        unlisted_value(&r.field, &r.sought, listed, &elsewhere),
+                        unlisted_value(&r.field, wanted, listed, &elsewhere),
                         r.stage_range,
                     );
                 }
@@ -8703,13 +8929,18 @@ fn ground(
         warnings.push(Diagnostic::warning("CQL_SELECTOR_REVIEW",
             format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
     }
-    if !left_out.is_empty() {
-        let others = labels(
-            mapped
-                .iter()
-                .copied()
-                .filter(|source| left_out.contains_key(source.id.as_str())),
-        );
+    let mut repositories = selected_sources
+        .values()
+        .filter_map(|source| source_selector(source, true));
+    if !left_out.is_empty()
+        && let Some(repo) = repositories.next()
+        && repositories.all(|selected| selected == repo)
+    {
+        let omitted = mapped
+            .iter()
+            .copied()
+            .filter(|source| left_out.contains_key(source.id.as_str()));
+        let others = labels(omitted.clone());
         // Which of them holds the events shows only in the counts of the inventory.
         let counted = |theirs: bool| {
             let sources = &evidence.as_ref()?.inventory?.sources;
@@ -8726,10 +8957,38 @@ fn ground(
             ),
             _ => String::new(),
         };
+        let advice = {
+            let mut types = omitted
+                .clone()
+                .chain(selected_sources.values().copied())
+                .map(|source| source_selector(source, false));
+            let kind = types
+                .next()
+                .flatten()
+                .filter(|&kind| types.all(|value| value == Some(kind)));
+            kind.and_then(|kind| same_type_filter_advice(pipeline, repo, kind))
+                .unwrap_or_default()
+        };
+        let missing_alternative_field = alternative_fields.iter().any(|field| {
+            let path = map_path(field, field.starts_with('#'));
+            omitted.clone().any(|source| {
+                records.get(source.id.as_str()).is_none_or(|fields| {
+                    !matches!(
+                        map_field(fields, &path, field),
+                        MapField::Listed | MapField::Covered(_)
+                    )
+                })
+            })
+        });
+        let candidate = if missing_alternative_field {
+            "that could contribute to this query"
+        } else {
+            "with all the fields of this query"
+        };
         let mut notice = Diagnostic::warning(
             "CQL_SAME_TYPE_SOURCE",
             format!(
-                "The map has another source of the same type with all the fields of this query: {}. This query does not read it.{events} If the question is about both, leave out #repo.",
+                "The map has another source of the same type {candidate}: {}. This query does not read it.{events}{advice}",
                 few(&others)
             ),
         );
@@ -9215,6 +9474,53 @@ fn sources_sharing_type<'a>(
             .any(|source| source_selector(source, true) != repo)
     });
     by_type
+}
+
+fn same_type_filter_advice(pipeline: &Pipeline, repo: &str, kind: &str) -> Option<String> {
+    let mut anchor = false;
+    let mut fields = BTreeSet::new();
+    for step in pipeline.steps.iter().map(Step::semantic) {
+        match step.as_ref() {
+            Step::Filter(filter) if filter_adds_no_fields(filter) => {
+                let filter = source_first(filter);
+                let terms = match filter.as_ref() {
+                    Filter::And(terms) => terms.as_slice(),
+                    term => std::slice::from_ref(term),
+                };
+                for term in terms {
+                    if matches!(term, Filter::Compare {
+                        field, op, value: Pattern::Text(text), parameterized: false,
+                    } if field == "#repo" && op == "=" && text == repo && !text.contains(['*', '?', '\\']))
+                    {
+                        anchor = true;
+                    } else {
+                        if mentions_field(term, &|field| field == "#repo") {
+                            return None;
+                        }
+                        crate::assess::filter_fields(term, &mut fields);
+                    }
+                }
+            }
+            Step::Call(call) if call_adds_no_fields(call) => {
+                crate::assess::call_filter_fields(call, &mut fields);
+            }
+            _ => break,
+        }
+    }
+    if !anchor || fields.contains("#repo") {
+        return None;
+    }
+    let prefix = " If the question is about both, ";
+    match first_filters(pipeline, "#type", false, false) {
+        Some(names) if !names.except && names.listed.len() == 1 && names.contain(kind) => {
+            Some(format!("{prefix}leave out #repo."))
+        }
+        None if !kind.contains(['*', '?', '\\']) => Some(format!(
+            "{prefix}use {} instead of #repo.",
+            selector_text(None, Some(kind)),
+        )),
+        _ => None,
+    }
 }
 
 fn selector_text(repo: Option<&str>, type_: Option<&str>) -> String {
