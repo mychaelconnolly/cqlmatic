@@ -4544,19 +4544,6 @@ fn unresolved_selector(
         _ => true,
     }
 }
-
-pub(crate) fn has_unresolved_event_filter(pipeline: &Pipeline, scope: &Scope) -> bool {
-    let anchor = if scope.repo.is_some() {
-        SourceAnchor::Repository
-    } else {
-        SourceAnchor::Unresolved
-    };
-    pipeline.steps.iter().any(|step| {
-        matches!(step.semantic().as_ref(), Step::Filter(filter)
-            if unresolved_selector(filter, anchor, &|field| field == "#event_simpleName"))
-    })
-}
-
 fn constrain(state: &mut Flow, steps: &[Step], ignore_event: bool) {
     let mut found: [BTreeSet<String>; 3] = Default::default();
     let mut filters = Vec::new();
@@ -11817,7 +11804,6 @@ fn query_observation_basis<'a>(
             observation.source_id == source_id
                 && (!strict
                     || !r.uncertain_source
-                        && !observation.exact_query_only
                         && !r.filtered_sources()
                         && r.admits_source(r.scope.repo.as_deref(), r.scope.type_.as_deref(), true)
                         && r.event_family_allows(observation.event_family.as_deref(), true)

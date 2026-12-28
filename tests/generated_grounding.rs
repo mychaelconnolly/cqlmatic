@@ -763,11 +763,11 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
     ] {
         for (atom, name) in &alternatives {
             let other = format!("{event}=Other");
-            for (filter, negated, disjunction) in [
-                (atom.clone(), false, false),
-                (format!("({atom} and @rawstring=ok)"), false, false),
-                (format!("({atom} or {other})"), false, true),
-                (format!("NOT ({atom})"), true, false),
+            for (filter, negated) in [
+                (atom.clone(), false),
+                (format!("({atom} and @rawstring=ok)"), false),
+                (format!("({atom} or {other})"), false),
+                (format!("NOT ({atom})"), true),
             ] {
                 let actual_event = match (negated, *name) {
                     (true, "NodeA") if atom.contains("!=") => "Other",
@@ -790,6 +790,7 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
                 );
                 for changed in [
                     format!("{selector} {event}=Elsewhere*{suffix}"),
+                    format!("{selector} {event}=Elsewhere{suffix}"),
                     format!("{different_source} {filter}{suffix}"),
                 ] {
                     let result = check_saved(&changed, true, None, owned);
@@ -799,20 +800,18 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
                         "{changed} from {query}"
                     );
                 }
-                if negated
-                    || atom.contains("!=")
-                    || atom.contains('/')
-                    || atom.ends_with("Node*")
-                    || source[0].is_empty() && (disjunction || atom.ends_with("=*"))
-                {
-                    let broader = format!("{selector}{suffix}");
-                    let result = check_saved(&broader, true, None, owned);
+                if saved.event_family.is_none() {
+                    let exact = format!("{selector} {event}={actual_event}{suffix}");
+                    let result = check_saved(&exact, true, None, owned);
                     assert_eq!(
                         result.outcome,
                         Outcome::NeedsContext,
-                        "{broader} from {query}"
+                        "{exact} from {query}"
                     );
                 }
+                let broader = format!("{selector}{suffix}");
+                let result = check_saved(&broader, true, None, owned);
+                assert_eq!(result.outcome, Outcome::Ready, "{broader} from {query}");
                 row.as_object_mut().unwrap().remove("hostName");
                 let partial = save(&query, source, row).unwrap();
                 let result = check_saved(&query, true, None, &[partial]);
@@ -831,6 +830,12 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
     let source = ["repo_b", ""];
     let query = format!("#repo=repo_b {event}=Node*{suffix}");
     assert!(save_rows(&query, source, json!([])).is_err());
+
+    let unfiltered = format!("#type=type_a{suffix}");
+    let saved = save(&unfiltered, ["", "type_a"], row.clone()).unwrap();
+    let open = format!("#type=type_a {event}=*{suffix}");
+    let result = check_saved(&open, true, None, &[saved]);
+    assert_eq!(result.outcome, Outcome::NeedsContext, "{open}");
 
     let parameterized = format!("#repo=repo_b {event}=Node* hostName=?{{h=web1}}{suffix}");
     let saved = save(&parameterized, source, row.clone()).unwrap();
