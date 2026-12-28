@@ -151,6 +151,7 @@ pub(crate) fn unreadable_character(c: char) -> Option<&'static str> {
 }
 
 /// Append a character of text, as the escape that strings and regexes share if a query cannot hold it.
+/// Control characters are never written as `\t` or `\n`, which look like a path after a backslash.
 pub(super) fn push_text(out: &mut String, c: char) {
     if needs_escape(c) {
         out.push_str(&format!(r"\u{:04X}", c as u32));
@@ -162,21 +163,16 @@ pub(super) fn needs_escape(c: char) -> bool {
     c.is_control() || unreadable_character(c).is_some()
 }
 pub fn quote(s: &str) -> String {
-    let mut quoted = String::with_capacity(s.len() + 2);
-    quoted.push('"');
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
     for c in s.chars() {
-        match c {
-            '"' => quoted.push_str(r#"\""#),
-            '\\' => quoted.push_str(r"\\"),
-            '\t' => quoted.push_str(r"\t"),
-            '\n' => quoted.push_str(r"\n"),
-            '\r' => quoted.push_str(r"\r"),
-            '\x0c' => quoted.push_str(r"\f"),
-            _ => push_text(&mut quoted, c),
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
         }
+        push_text(&mut out, c);
     }
-    quoted.push('"');
-    quoted
+    out.push('"');
+    out
 }
 pub fn escape_regex_delimiter(pattern: &str) -> String {
     let mut out = String::new();

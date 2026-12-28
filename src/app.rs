@@ -654,6 +654,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_ALIAS_COLLISION",
     "CQL_REGEX_PATH_ESCAPE",
     "CQL_STRING_ESCAPE_CONTROL",
+    "CQL_UNARY_PLUS",
     "CQL_NEGATION_NO_EFFECT",
     "CQL_SOURCE_DISCARDS_INPUT",
     "CQL_SYNTHETIC_FIELD_BEFORE_PARSE",
@@ -807,7 +808,11 @@ fn settle(
         result.outcome = Outcome::NeedsFix;
         result.diagnostics.push(Diagnostic::error(
             "CQL_ANSWER_REQUIRED",
-            "Fix each blocking warning above and check again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right naming that warning's code and at least 8 non-space characters explaining why.",
+            if emit_query {
+                "Change the generation request to fix each blocking warning, then generate again."
+            } else {
+                "Fix each blocking warning above and check again. Only if the query is right as written, add a line // cqlmatic accept CODE: why the query is right naming that warning's code and at least 8 non-space characters explaining why."
+            },
         ));
     }
     if result.outcome == Outcome::Ready && emit_query {
@@ -1424,7 +1429,11 @@ fn definite_value(value: &Value, state: &Flow) -> bool {
             }) && state.definite.contains(field)
         }
         Value::String(_) | Value::Bool(_) => true,
-        Value::Number(number) => number.parse::<serde_json::Number>().is_ok(),
+        Value::Number(number) => number
+            .strip_prefix('+')
+            .unwrap_or(number)
+            .parse::<serde_json::Number>()
+            .is_ok(),
         Value::Unary { op, value } if matches!(op.as_str(), "+" | "-") => {
             matches!(value.as_ref(), Value::Number(number) if number.parse::<serde_json::Number>().is_ok())
         }

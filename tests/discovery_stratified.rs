@@ -656,6 +656,85 @@ fn rare_fieldset_filters_escape_literals_without_expanding_globs_or_injecting_st
 }
 
 #[test]
+fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
+    for (character, escape) in [
+        ("\t", r"\t"),
+        ("\n", r"\n"),
+        ("\r", r"\r"),
+        ("\"", r#"\""#),
+        ("\\", r"\\"),
+        ("\\\t", r"\\\t"),
+        (r"\u0009", r"\\u0009"),
+    ] {
+        let name = format!("a{character}b");
+        let quoted = format!(r#""a{escape}b""#);
+        let facet = |limit| {
+            format!(
+                "groupBy([{quoted}], function=count(as=events), limit=max) | sort(events, order=desc, limit={limit})"
+            )
+        };
+        let mut r = request();
+        r.sources[0].repo = Some(name.clone());
+        r.kind_fields = vec![name.clone()];
+        r.value_fields = vec![name.clone()];
+        let mut scenario = Scenario {
+            sampled: vec![name.clone()],
+            ..Scenario::default()
+        };
+        scenario.facets.insert(
+            name.clone(),
+            vec![
+                json!({name.clone(): name.clone(), "events": 10}),
+                json!({name.as_str(): "common", "events": 999990}),
+            ],
+        );
+        let listing = "fieldset() | head(20000)";
+        for partial in [false, true] {
+            r.partial_listing = partial;
+            let (probes, _) = scenario.graph(&r);
+            let expected = [
+                ("volume-dataset", "stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])".into()),
+                ("fieldset", listing.into()),
+                (
+                    "tag-batch",
+                    concat!(
+                        r##"stats([count(as=total), count(field="#event_simpleName", as=c0), "##,
+                        r##"count(field="#event.dataset", as=c1), count(field="#event.module", as=c2), "##,
+                        r##"count(field="#event.outcome", as=c3), count(field="#ecs.version", as=c4), "##,
+                        r##"count(field="#Cps.version", as=c5), count(field="#Vendor", as=c6), "##,
+                        r##"count(field="#type", as=c7), count(field="#event.kind", as=c8)])"##,
+                    ).into(),
+                ),
+                ("record-kind-facet", facet(50)),
+                ("kind-fieldset", format!("{quoted} = {quoted} | {listing}")),
+                ("population", format!("stats([count(as=total), count(field={quoted}, as=c0)])")),
+                ("population", r#"stats([count(as=total), count(field="rare.new", as=c0), count(field="recent", as=c1)])"#.into()),
+                ("value-sample", format!(r#"head(10) | select([{quoted}, "rare.new", "recent"])"#)),
+                ("value-facet", facet(25)),
+            ];
+            assert_eq!(probes.len(), expected.len(), "{name:?}: {probes:?}");
+            for (probe, (kind, suffix)) in probes.iter().zip(expected) {
+                assert_eq!(probe.kind, kind);
+                assert_eq!(probe.query, format!("#repo = {quoted} | {suffix}"));
+            }
+        }
+    }
+    for character in ["\x08", "\x0c", "\x01"] {
+        let name = format!("a{character}b");
+        for location in ["repo", "kind_fields", "value_fields"] {
+            let mut r = request();
+            match location {
+                "repo" => r.sources[0].repo = Some(name.clone()),
+                "kind_fields" => r.kind_fields = vec![name.clone()],
+                _ => r.value_fields = vec![name.clone()],
+            }
+            let diagnostic = discovery::validate_request(&r).unwrap_err();
+            assert_eq!(diagnostic.code, "CQL_TEXT_LIMIT", "{location}: {name:?}");
+        }
+    }
+}
+
+#[test]
 fn one_hundred_twenty_eight_fields_fit_the_forty_query_budget() {
     let r = request();
     let candidates = [

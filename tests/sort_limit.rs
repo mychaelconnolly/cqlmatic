@@ -25,7 +25,7 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
-fn generate_keeps_the_default_sort_limit_below_a_larger_head() {
+fn generate_folds_a_larger_head_when_the_sort_limit_is_omitted() {
     let result = generate(json!([
         {"op": "sort", "fields": ["score", "host"], "order": "asc", "type": "string"},
         {"op": "head", "limit": 300},
@@ -35,7 +35,7 @@ fn generate_keeps_the_default_sort_limit_below_a_larger_head() {
     assert_eq!(
         result.query.as_deref(),
         Some(
-            r#"sort(["score", "host"], order="asc", type="string", limit=200) | select(["host"])"#
+            r#"sort(["score", "host"], order="asc", type="string", limit=300) | select(["host"])"#
         )
     );
 }
@@ -163,7 +163,28 @@ fn generate_keeps_a_head_after_an_assignment_that_aggregates() {
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
     assert_eq!(
         result.query.as_deref(),
-        Some(r#"sort(["score"], order="desc", type="number", limit=200) | n := count() | head(5)"#)
+        Some(r#"sort(["score"], order="desc", type="number", limit=max) | n := count() | head(5)"#)
+    );
+}
+
+#[test]
+fn generate_uses_the_sort_ceiling_and_discloses_the_cap() {
+    let result = generate(json!([
+        {"op": "group", "keys": ["user"], "aggregates": [{"function": "count"}]},
+        {"op": "sort", "fields": ["_count"]},
+        {"op": "count"}
+    ]));
+    let query = result.query.as_deref().expect("generated query");
+    assert!(query.contains(r#"sort(["_count"], order="desc", type="number", limit=max)"#));
+    assert!(result.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Info && diagnostic.message.contains("StateRowLimit")
+    }));
+    let checked = check(query);
+    assert_eq!(result.outcome, checked.outcome);
+    assert_eq!(checked.outcome, Outcome::Ready);
+    assert_eq!(
+        serde_json::to_value(result.diagnostics).unwrap(),
+        serde_json::to_value(checked.diagnostics).unwrap()
     );
 }
 

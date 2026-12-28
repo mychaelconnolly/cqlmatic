@@ -223,6 +223,8 @@ struct AlwaysJson {
     #[arg(long = "json", help = "Changes nothing: the output is always JSON")]
     _json: bool,
 }
+const MAX_CATALOG_LIMIT: u32 = 250;
+
 #[derive(Args)]
 struct CatalogArgs {
     #[arg(default_value = "", help = "Record ID or search text")]
@@ -244,7 +246,8 @@ struct CatalogArgs {
         help = "Include full knowledge records instead of the compact index"
     )]
     full: bool,
-    #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u32).range(1..=250))]
+    #[arg(long, default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CATALOG_LIMIT)))]
     limit: u32,
     #[command(flatten)]
     _json: AlwaysJson,
@@ -1831,17 +1834,26 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
         return Err(input_error("Choose one catalog category."));
     }
     if let Some(standard) = args.standard {
-        output(
-            &catalog::standard(
-                match standard {
-                    Standard::Cps => "cps",
-                    Standard::Ecs => "ecs",
-                },
-                &args.term,
-                args.limit as usize,
-            ),
-            true,
-        )?;
+        let (records, total) = catalog::standard(
+            match standard {
+                Standard::Cps => "cps",
+                Standard::Ecs => "ecs",
+            },
+            &args.term,
+            args.limit as usize,
+        );
+        output(&records, true)?;
+        if records.len() < total {
+            let advice = if args.limit == MAX_CATALOG_LIMIT {
+                "Narrow the search."
+            } else {
+                "Increase --limit or narrow the search."
+            };
+            eprintln!(
+                "Showing {} of {total} matching standard records. {advice}",
+                records.len()
+            );
+        }
     } else if args.profile {
         output(
             &json!({"profile_id":PROFILE,"assurance":"bounded offline syntax, signature and placement checks; no execution proof","max_query_utf16":MAX_QUERY_UTF16,"max_request_bytes":MAX_REQUEST_BYTES,"max_depth":MAX_DEPTH,"max_nodes":MAX_NODES,"regex":"conservative common LogScale/JitRex subset; literal flags g, m, i, d and F; function flags i, m, d and F; engine-specific escapes and Unicode case folding are unsupported","offsets":"zero-based UTF-8 bytes; end exclusive; one-based Unicode line/column","knowledge_revision":environment::KNOWLEDGE_REVISION,"functions":catalog::FUNCTIONS.len(),"function_scope_counts":catalog::function_scope()["counts"],"form_assessments":catalog::function_scope()["assessment_summary"],"scope_reviewed_at":catalog::function_scope()["reviewed_at"],"analyst_workflow":"cql:workflow:analyst","knowledge_records":catalog::records().len()}),

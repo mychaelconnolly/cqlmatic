@@ -5,6 +5,7 @@ use crate::contracts::*;
 enum Token {
     Word(String),
     Quoted(String),
+    QuotedName(String),
     Comma,
     Open,
     Close,
@@ -27,6 +28,8 @@ fn lex(text: &str) -> Result<Vec<Token>> {
     if text.len() > 16_384 {
         return Err(error("English requests are limited to 16 KiB."));
     }
+    let text = text.trim_end();
+    let text = text.strip_suffix('.').unwrap_or(text);
     let mut at = 0;
     let mut out = Vec::new();
     while at < text.len() {
@@ -74,6 +77,19 @@ fn lex(text: &str) -> Result<Vec<Token>> {
                         .map_err(|_| error("Use JSON escaping inside quoted text."))?,
                 ));
             }
+            '\'' | '‘' | '“' => {
+                let end_quote = match c {
+                    '‘' => '’',
+                    '“' => '”',
+                    _ => c,
+                };
+                at += c.len_utf8();
+                let end = text[at..]
+                    .find(end_quote)
+                    .ok_or_else(|| error("Unterminated quoted name."))?;
+                out.push(Token::QuotedName(text[at..at + end].into()));
+                at += end + end_quote.len_utf8();
+            }
             _ => {
                 let start = at;
                 while at < text.len() {
@@ -107,7 +123,7 @@ impl Reader {
     }
     fn name(&mut self) -> Result<String> {
         match self.tokens.get(self.at).cloned() {
-            Some(Token::Word(w) | Token::Quoted(w)) => {
+            Some(Token::Word(w) | Token::Quoted(w) | Token::QuotedName(w)) => {
                 self.at += 1;
                 super::plan::checked_field(&w)?;
                 Ok(w)
@@ -116,13 +132,16 @@ impl Reader {
         }
     }
     fn number(&mut self) -> Result<u32> {
+        if matches!(self.tokens.get(self.at), Some(Token::QuotedName(_))) {
+            return Err(error("Supply a positive integer."));
+        }
         let s = self.name()?;
         s.parse::<u32>()
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| error("Supply a positive integer."))
     }
-    fn literal(&mut self) -> Result<Scalar> {
+    fn literal(&mut self, preserve_number_text: bool) -> Result<Scalar> {
         match self.tokens.get(self.at).cloned() {
             Some(Token::Quoted(s)) => {
                 self.at += 1;
@@ -131,7 +150,11 @@ impl Reader {
             Some(Token::Word(s)) => {
                 if let Ok(n) = s.parse::<serde_json::Number>() {
                     self.at += 1;
-                    Ok(Scalar::Number(n))
+                    Ok(if preserve_number_text {
+                        Scalar::Text(s)
+                    } else {
+                        Scalar::Number(n)
+                    })
                 } else if s == "true" || s == "false" {
                     self.at += 1;
                     Ok(Scalar::Boolean(s == "true"))
@@ -145,7 +168,7 @@ impl Reader {
         }
     }
     fn literal_text(&mut self) -> Result<String> {
-        match self.literal()? {
+        match self.literal(false)? {
             Scalar::Text(s) => Ok(s),
             _ => Err(error("This matching mode requires quoted text.")),
         }
@@ -207,7 +230,7 @@ impl Reader {
                 });
             }
             if self.eat("not") {
-                let value = self.literal()?;
+                let value = self.literal(true)?;
                 return Ok(Predicate::NotEq {
                     field,
                     value,
@@ -216,18 +239,18 @@ impl Reader {
             }
             return Ok(Predicate::Eq {
                 field,
-                value: self.literal()?,
+                value: self.literal(true)?,
             });
         }
         if self.eat("equals") || self.eat("=") {
             return Ok(Predicate::Eq {
                 field,
-                value: self.literal()?,
+                value: self.literal(true)?,
             });
         }
         if self.eat("differs") {
             self.want("from")?;
-            let value = self.literal()?;
+            let value = self.literal(true)?;
             return Ok(Predicate::NotEq {
                 field,
                 value,
@@ -248,7 +271,7 @@ impl Reader {
             }
         }
         if let Some(operator) = cmp {
-            let Scalar::Number(value) = self.literal()? else {
+            let Scalar::Number(value) = self.literal(false)? else {
                 return Err(error("Numeric comparisons require a number."));
             };
             return Ok(Predicate::Compare {
@@ -291,12 +314,7 @@ impl Reader {
                 if "\\.+*?()[]{}^$|/".contains(c) {
                     pattern.push('\\');
                 }
-                match c {
-                    '\n' => pattern.push_str("\\n"),
-                    '\r' => pattern.push_str("\\r"),
-                    '\t' => pattern.push_str("\\t"),
-                    _ => pattern.push(c),
-                }
+                pattern.push(c);
             }
             return Ok(Predicate::Regex {
                 field,
@@ -474,7 +492,7 @@ pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
                 fields: vec![count_alias()],
                 order: Order::Desc,
                 type_: SortType::Number,
-                limit: top.unwrap_or(limit),
+                limit: Some(top.unwrap_or(limit)),
             });
         }
     } else if is_count {
@@ -485,14 +503,15 @@ pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
             as_: count_alias(),
         });
     } else {
+        if latest {
+            steps.push(Stage::Tail { limit });
+        }
         if !selected.is_empty() {
             steps.push(Stage::Select { fields: selected });
         }
-        steps.push(if latest {
-            Stage::Tail { limit }
-        } else {
-            Stage::Head { limit }
-        });
+        if !latest {
+            steps.push(Stage::Head { limit });
+        }
     }
     Ok(Plan {
         source,

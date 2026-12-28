@@ -302,6 +302,7 @@ enum ExpressionContext {
     Value,
     Compared,
     Aggregate,
+    Text,
 }
 
 impl Parser<'_> {
@@ -1327,7 +1328,8 @@ impl Parser<'_> {
                         Some(arg) if spec.argument_role(arg) != ArgumentRole::Value => {
                             ExpressionContext::Field
                         }
-                        _ => ExpressionContext::Value,
+                        Some(_) => ExpressionContext::Text,
+                        None => ExpressionContext::Value,
                     });
                     let value_start = p.pos;
                     let mut value = if name.eq_ignore_ascii_case("defineTable")
@@ -1474,6 +1476,49 @@ impl Parser<'_> {
         }
         Some(Value::Number(self.input[start..self.pos].into()))
     }
+    fn positive_atom(&mut self, context: ExpressionContext) -> Result<Value> {
+        let start = self.pos;
+        self.pos += 1;
+        if self
+            .rest()
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+            && let Some(Value::Number(mut number)) = self.number_atom()
+        {
+            number.insert(0, '+');
+            return Ok(Value::Number(number));
+        }
+        while self.rest().starts_with(['+', '-']) {
+            self.pos += 1;
+        }
+        if let Ok(name) = self.unquoted_identifier()
+            && !name.contains('[')
+        {
+            let end = self.pos;
+            self.space();
+            if !self.rest().starts_with('(') {
+                let field = &self.input[start..end];
+                if !matches!(
+                    context,
+                    ExpressionContext::Text | ExpressionContext::Compared
+                ) {
+                    self.advisories.push(Advisory {
+                        code: "CQL_UNARY_PLUS",
+                        message: format!(
+                            "The platform reads {field} as a field name. Leave out the plus sign, or add 0 to the intended field to use its numeric value."
+                        ),
+                        informational: false,
+                        range: Some(start..end),
+                    });
+                }
+                return Ok(Value::Word(field.into()));
+            }
+        }
+        self.rewind(start);
+        self.fail(
+            "Put '+' between two expressions or directly before a number.",
+            false,
+        )
+    }
     fn query_attributes(&mut self) -> Result<Vec<Arg>> {
         let mut attributes: Vec<Arg> = Vec::new();
         loop {
@@ -1582,11 +1627,8 @@ impl Parser<'_> {
                     op: "-".into(),
                     value: Box::new(p.expression_in_context(9, inner_context)?),
                 }
-            } else if p.eat("+") {
-                Value::Unary {
-                    op: "+".into(),
-                    value: Box::new(p.expression_in_context(9, inner_context)?),
-                }
+            } else if p.rest().starts_with('+') {
+                p.positive_atom(context)?
             } else if p.eat("(") {
                 let v = p.expression_in_context(0, inner_context)?;
                 p.expect(")")?;

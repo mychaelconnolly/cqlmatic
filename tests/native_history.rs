@@ -492,6 +492,65 @@ fn negative_controls(fixture_env: &str, producer: &str, algorithm: &str) {
 }
 
 #[test]
+#[ignore = "Set CQLMATIC_V0120_DISCOVERY_FIXTURE_DIR and CQLMATIC_V0120_BINARY to the 0.1.20 synthetic proof and executable"]
+fn version_0120_discovery_inventory_with_a_measured_tab_opens_after_upgrade() {
+    let source = PathBuf::from(std::env::var_os("CQLMATIC_V0120_DISCOVERY_FIXTURE_DIR").unwrap());
+    let old = PathBuf::from(std::env::var_os("CQLMATIC_V0120_BINARY").unwrap());
+    let receipt = source.join("oneshot-receipt.json");
+    let report = read_json(&receipt);
+    assert_eq!(report["native_proof"]["producer_version"], "0.1.20");
+    assert!(
+        report["captures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capture| {
+                capture["probe"]["kind"] == "kind-fieldset"
+                    && capture["probe"]["query"]
+                        .as_str()
+                        .unwrap()
+                        .contains(r"build\tfailed")
+            })
+    );
+
+    let temp = Temp::new();
+    let request = &report["native_proof"]["request"];
+    let confirmed = temp.inventory_binary(
+        &old,
+        json!({
+            "kind": "confirm-target",
+            "environment": request["environment"],
+            "scope": "selected-sources",
+            "expected_sources": request["sources"],
+            "context": "Synthetic measurement with a tab in the record kind"
+        }),
+    );
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let imported = temp.inventory_binary(
+        &old,
+        json!({
+            "kind": "import-pack",
+            "mode": "update",
+            "pack_file": source.join("oneshot-pack.json"),
+            "native_proof_file": receipt
+        }),
+    );
+    assert!(imported.status.success(), "{imported:?}");
+    let reply: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(reply["action"]["history"], "verified-native");
+    let state = temp.state();
+    let before = fs::read(&state).unwrap();
+    let old_status = temp.cli_binary(
+        &old,
+        &["status", "--json", "--state", state.to_str().unwrap()],
+    );
+    assert!(old_status.status.success(), "{old_status:?}");
+    let status = temp.status();
+    assert!(status.status.success(), "{status:?}");
+    assert_eq!(fs::read(&state).unwrap(), before);
+}
+
+#[test]
 #[ignore = "Set CQLMATIC_V0117_NATIVE_HISTORY_DIR and CQLMATIC_V0117_BINARY to genuine 0.1.17 fixtures and executable"]
 fn genuine_version_0117_retained_one_shot_inventory_survives_upgrade() {
     retained_one_shot_inventory(RELEASE_0117_FIXTURE_ENV, "CQLMATIC_V0117_BINARY", "0.1.17");
