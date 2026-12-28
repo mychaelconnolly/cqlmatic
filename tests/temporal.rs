@@ -1,4 +1,4 @@
-use cqlmatic::{app, contracts::*, environment::Pack};
+use cqlmatic::{app, contracts::*, environment::Pack, language::parser};
 use serde_json::json;
 
 fn check(query: &str, strict: bool) -> Analysis {
@@ -517,4 +517,362 @@ fn ambiguous_time_contracts_retain_coverage_and_runtime_uncertainty() {
         );
     }
     assert_eq!(check("correlate(A:{true},sequence=true,sequenceBy=ordinal,aggregation=[N:{count()} after:\"A +0s\"])",false).outcome,Outcome::Invalid);
+}
+
+fn linked_branch(body: &str) -> String {
+    format!("correlate(origin:{{kind=origin}}, sample:{{{body}}})")
+}
+
+fn check_links(query: &str) -> Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+        },
+        None,
+    )
+}
+
+#[test]
+fn correlation_link_suffixes_canonicalize_as_link_stages() {
+    let cases = [
+        (
+            "kind=sample join_id <=> origin.join_id",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        (
+            "kind=sample AND join_id <=> origin.join_id",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        (
+            "kind=sample and join_id<=>origin.join_id",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        (
+            "kind=sample (join_id <=> origin.join_id)",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        (
+            "(kind=sample join_id <=> origin.join_id)",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        (
+            r#"kind=sample "join_id" <=> origin.join_id"#,
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+        ("join_id <=> origin.join_id", "join_id <=> origin.join_id"),
+        (
+            "kind=sample | join_id <=> origin.join_id zone <=> origin.zone",
+            "kind=sample | join_id <=> origin.join_id | zone <=> origin.zone",
+        ),
+        (
+            "kind=sample | key := join_id | key <=> origin.join_id zone <=> origin.zone",
+            "kind=sample | key := join_id | key <=> origin.join_id | zone <=> origin.zone",
+        ),
+        (
+            "(kind=sample OR kind=retry) join_id <=> origin.join_id",
+            "(kind=sample OR kind=retry) | join_id <=> origin.join_id",
+        ),
+        (
+            "kind=sample /* after filter */ join_id <=> origin.join_id",
+            "kind=sample | join_id <=> origin.join_id",
+        ),
+    ];
+    for (body, piped) in cases {
+        let q = linked_branch(body);
+        let result = check_links(&q);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{q}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            parser::parse(&q).unwrap().render(),
+            parser::parse(&linked_branch(piped)).unwrap().render(),
+            "{q}"
+        );
+    }
+
+    let triple = "correlate(origin:{kind=origin}, sample:{kind=sample join_id <=> origin.join_id zone <=> origin.zone}, audit:{kind=audit trace <=> sample.trace})";
+    assert_eq!(check_links(triple).outcome, Outcome::Ready);
+    let q = "correlate(origin:{kind=origin}, aggregation=[total:{kind=sample join_id <=> origin.join_id | count()}])";
+    let piped = "correlate(origin:{kind=origin}, aggregation=[total:{kind=sample | join_id <=> origin.join_id | count()}])";
+    let result = check_links(q);
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_eq!(
+        parser::parse(q).unwrap().render(),
+        parser::parse(piped).unwrap().render(),
+    );
+
+    let q = linked_branch(
+        "// cqlmatic accept CQL_FILTER_CONTRADICTION: synthetic empty control\n kind=sample kind=retry join_id <=> origin.join_id",
+    );
+    let result = check_links(&q);
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    let accepted = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_FILTER_CONTRADICTION" && app::is_accepted_blocking(d))
+        .unwrap();
+    assert_eq!(marked_text(&q, accepted), "kind=sample kind=retry");
+}
+
+fn marked_text<'a>(query: &'a str, diagnostic: &Diagnostic) -> &'a str {
+    let span = diagnostic.span.as_ref().unwrap();
+    &query[span.start..span.end]
+}
+
+#[test]
+fn correlation_links_reject_following_query_logic_and_boolean_links() {
+    for body in [
+        "join_id <=> origin.join_id kind=sample",
+        "kind=sample join_id <=> origin.join_id zone=west",
+        "kind=sample | join_id <=> origin.join_id zone=west",
+        "kind=sample | join_id <=> origin.join_id | zone=west",
+        "join_id <=> origin.join_id | kind=sample",
+        "kind=sample | join_id <=> origin.join_id | num := 1",
+        "kind=sample | join_id <=> origin.join_id | lower(zone)",
+    ] {
+        let q = linked_branch(body);
+        let result = check(&q, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{q}: {:?}",
+            result.diagnostics
+        );
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{q}: {errors:?}");
+        assert_eq!(errors[0].code, "CQL_LINK_ORDER", "{q}: {errors:?}");
+    }
+    for (body, advice, marked) in [
+        (
+            "kind=sample (join_id <=> origin.join_id OR zone <=> origin.zone)",
+            "cannot be alternatives",
+            "zone <=> origin.zone",
+        ),
+        (
+            "kind=sample OR (join_id <=> origin.join_id)",
+            "cannot be alternatives",
+            "join_id <=> origin.join_id",
+        ),
+        (
+            "kind=sample NOT join_id <=> origin.join_id",
+            "cannot be negated",
+            "join_id <=> origin.join_id",
+        ),
+        (
+            "NOT (kind=sample join_id <=> origin.join_id)",
+            "cannot be negated",
+            "join_id <=> origin.join_id",
+        ),
+    ] {
+        let q = linked_branch(body);
+        let result = check(&q, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{q}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.diagnostics.len(), 1, "{q}: {:?}", result.diagnostics);
+        assert!(
+            result.diagnostics[0].message.contains(advice),
+            "{q}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(marked_text(&q, &result.diagnostics[0]), marked);
+    }
+}
+
+#[test]
+fn adjacent_correlation_links_keep_placement_and_target_checks() {
+    for q in [
+        "join_id <=> origin.join_id",
+        "source:key <=> origin.join_id",
+        "kind=sample join_id <=> origin.join_id",
+        "kind=sample OR (join_id <=> origin.join_id)",
+        "kind=sample NOT join_id <=> origin.join_id",
+        "kind=sample join_id <=> origin.join_id zone=west",
+        "cidr(ip, subnet=\"10.0.0.0/8\") ip <=> origin.ip",
+        "case { kind=sample NOT join_id <=> origin.join_id }",
+        "join({kind=sample join_id <=> origin.join_id}, field=join_id)",
+    ] {
+        let result = check(q, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{q}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_LINK_PLACEMENT"),
+            "{q}: {:?}",
+            result.diagnostics
+        );
+    }
+    for (q, code) in [
+        (linked_branch("kind=sample origin.join_id <=> join_id"), "CQL_LINK_TARGET"),
+        (linked_branch("kind=sample join_id <=> missing.join_id"), "CQL_LINK_TARGET"),
+        (linked_branch("kind=sample join_id <=> sample.join_id"), "CQL_LINK_TARGET"),
+        ("correlate(origin:{kind=origin}, aggregation=[total:{count() | _count>0 join_id <=> origin.join_id}])".into(), "CQL_LINK_AFTER_AGGREGATE"),
+        ("correlate(origin:{kind=origin}, sample:{kind=sample join_id <=> origin.join_id}, orphan:{kind=orphan})".into(), "CQL_CORRELATION_UNLINKED"),
+    ] {
+        let result = check(&q, false);
+        assert_eq!(result.outcome, Outcome::Invalid, "{q}: {:?}", result.diagnostics);
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap_or_else(|| panic!("{q}: {:?}", result.diagnostics));
+        if code == "CQL_LINK_AFTER_AGGREGATE" {
+            let span = diagnostic.span.as_ref().unwrap();
+            assert_eq!(&q[span.start..span.end], "join_id <=> origin.join_id");
+        }
+    }
+}
+
+#[test]
+fn function_filters_need_a_pipe_before_correlation_links() {
+    for (filter, separator) in [
+        (r#"!cidr(ip, subnet="10.0.0.0/8")"#, " "),
+        ("kind=conn | not in(port, values=[53])", " AND "),
+        (r#"cidr(ip, subnet="10.0.0.0/8")"#, " "),
+        (r#"cidr(ip, subnet="10.0.0.0/8")"#, " AND "),
+    ] {
+        let query = linked_branch(&format!("{filter}{separator}ip <=> origin.ip"));
+        let result = check_links(&query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let error = &result.diagnostics[0];
+        assert_eq!(
+            error.code, "CQL_FUNCTION_FILTER_COMPOSITION",
+            "{query}: {error:?}"
+        );
+        assert!(
+            error.message.contains("pipe before the link"),
+            "{query}: {error:?}"
+        );
+        assert_eq!(marked_text(&query, error), "ip <=> origin.ip");
+        let piped = linked_branch(&format!("{filter} | ip <=> origin.ip"));
+        assert_eq!(check_links(&piped).outcome, Outcome::Ready, "{piped}");
+    }
+}
+
+#[test]
+fn only_an_aggregate_can_follow_the_links_of_an_aggregation_query() {
+    let query = |body: &str| {
+        format!("correlate(origin:{{kind=origin}}, aggregation=[total:{{kind=page | {body}}}])")
+    };
+    let link = "user <=> origin.user";
+    for (following, advice) in [
+        ("count(as=n)", "Write a pipe before this function call."),
+        (
+            "page=home",
+            "Put filters and other query logic before the links.",
+        ),
+        (
+            r#"cidr(ip, subnet="10.0.0.0/8")"#,
+            "Put filters and other query logic before the links.",
+        ),
+    ] {
+        let rest = if following.starts_with("count") {
+            ""
+        } else {
+            " | count()"
+        };
+        let query = query(&format!("{link} {following}{rest}"));
+        let result = check_links(&query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert_eq!(result.diagnostics.len(), 1, "{query}: {result:?}");
+        let error = &result.diagnostics[0];
+        assert_eq!(error.code, "CQL_LINK_ORDER", "{query}: {error:?}");
+        assert!(error.message.contains(advice), "{query}: {error:?}");
+        assert_eq!(marked_text(&query, error), following);
+    }
+    for step in [
+        "page=home",
+        "home",
+        "x := 1",
+        "lower(page)",
+        "test(size > 0)",
+        r#"cidr(ip, subnet="10.0.0.0/8")"#,
+        r#"!cidr(ip, subnet="10.0.0.0/8")"#,
+        "case { page=home; * }",
+    ] {
+        let late = query(&format!("{link} | {step} | count()"));
+        let result = check_links(&late);
+        assert_eq!(result.outcome, Outcome::Invalid, "{late}: {result:?}");
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{late}: {errors:?}");
+        assert_eq!(errors[0].code, "CQL_LINK_ORDER", "{late}: {errors:?}");
+        assert_eq!(marked_text(&late, errors[0]).trim_end(), step);
+        let first = query(&format!("{step} | {link} | count()"));
+        let result = check_links(&first);
+        assert_eq!(result.outcome, Outcome::Ready, "{first}: {result:?}");
+    }
+    for body in [
+        format!("{link} | count(as=n)"),
+        format!("{link} | n := count()"),
+        format!("{link} | host <=> origin.host | count(as=n)"),
+        format!("{link} | count(as=n) | n > 1 | twice := n * 2"),
+    ] {
+        let query = query(&body);
+        let result = check_links(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn correlation_links_do_not_become_part_of_filter_advice() {
+    let phrase = linked_branch("session closed join_id <=> origin.join_id");
+    let result = check_links(&phrase);
+    assert_eq!(
+        result.outcome,
+        Outcome::Ready,
+        "{phrase}: {:?}",
+        result.diagnostics
+    );
+
+    for (filter, code, marked) in [
+        (
+            "kind=sample | having b=2",
+            "CQL_BARE_COMMAND_WORD",
+            "having b=2",
+        ),
+        ("SELECT x FROM y", "CQL_SQL_STATEMENT", "SELECT x FROM y"),
+    ] {
+        let query = linked_branch(&format!("{filter} join_id <=> origin.join_id"));
+        let result = check_links(&query);
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics));
+        assert_eq!(marked_text(&query, diagnostic), marked);
+    }
 }

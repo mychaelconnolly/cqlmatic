@@ -487,6 +487,7 @@ struct Parser<'a> {
     nodes: usize,
     function_composition: bool,
     bound_rewrites: bool,
+    named_query_kind: PipelineKind,
     advisories: Vec<Advisory>,
     bare_text_terms: Vec<Range<usize>>,
     /// Where the alternatives after the first start in the last `or`; empty when it had one term.
@@ -534,6 +535,25 @@ enum PipelineKind {
     TopLevel,
     Subquery,
     Arm,
+    MandatoryCorrelation,
+    AggregationCorrelation,
+}
+
+struct LinkSuffix {
+    // Keep links with their own spans so pipe-separated and adjacent links share validation.
+    steps: Vec<(Step, Range<usize>)>,
+    filter_end: Option<usize>,
+    kind: PipelineKind,
+}
+
+impl LinkSuffix {
+    fn new(kind: PipelineKind) -> Self {
+        Self {
+            steps: Vec::new(),
+            filter_end: None,
+            kind,
+        }
+    }
 }
 
 fn empty_stage_advice(pipe: usize, message: &str, informational: bool) -> Advisory {
@@ -554,6 +574,7 @@ impl<'a> Parser<'a> {
             nodes: 0,
             function_composition,
             bound_rewrites: false,
+            named_query_kind: PipelineKind::Subquery,
             advisories: vec![],
             bare_text_terms: vec![],
             or_starts: vec![],
@@ -982,7 +1003,9 @@ impl Parser<'_> {
         Ok(())
     }
     fn pipeline(&mut self, kind: PipelineKind) -> Result<Pipeline> {
-        self.nested(|p| {
+        let named_query_kind =
+            std::mem::replace(&mut self.named_query_kind, PipelineKind::Subquery);
+        let pipeline = self.nested(|p| {
             let pipeline_start = p.pos;
             let enclosing_stage = (p.stage, std::mem::take(&mut p.terms));
             let mut steps = Vec::new();
@@ -1031,24 +1054,34 @@ impl Parser<'_> {
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
+                let mut suffix = LinkSuffix::new(kind);
                 let earlier_strings = p.strings.len();
                 let start = p.pos;
                 p.stage = start;
                 p.terms.clear();
-                let step =
-                    p.step(has_leading_pipe || !steps.is_empty())
-                        .map_err(|mut failure| {
-                            if failure.diagnostic.span.is_none() && start < p.pos {
-                                failure.diagnostic.span =
-                                    Some(Box::new(span(p.input, start, p.pos)));
-                            }
-                            failure
-                        })?;
-                let end = start + p.input[start..p.pos].trim_end().len();
-                if let (Some(previous), Some(previous_range)) = (steps.last(), step_ranges.last()) {
-                    p.advise_pipe_alternative(previous, previous_range, &step, start..end);
+                let step = p
+                    .step(has_leading_pipe || !steps.is_empty(), &mut suffix)
+                    .map_err(|mut failure| {
+                        if failure.diagnostic.span.is_none() && start < p.pos {
+                            failure.diagnostic.span = Some(Box::new(span(p.input, start, p.pos)));
+                        }
+                        failure
+                    })?;
+                if let Some(Step::Filter(filter)) = &step
+                    && let Some((_, range)) = suffix.steps.first()
+                    && filter.has_call()
+                {
+                    return Err(p.link_and_function(&suffix, range.clone()));
                 }
-                step_ranges.push(start..end);
+                let end = start
+                    + p.input[start..suffix.filter_end.unwrap_or(p.pos)]
+                        .trim_end()
+                        .len();
+                if let (Some(step), Some(previous), Some(previous_range)) =
+                    (&step, steps.last(), step_ranges.last())
+                {
+                    p.advise_pipe_alternative(previous, previous_range, step, start..end);
+                }
                 for string in p.strings.split_off(earlier_strings) {
                     let raw = &p.input[string.range.start + 1..string.range.end - 1];
                     if let Some(message) = control_escape_advice(raw, string.usage) {
@@ -1077,7 +1110,14 @@ impl Parser<'_> {
                         .into_iter()
                         .map(|advice| (steps.len(), advice)),
                 );
-                steps.push(step);
+                if let Some(step) = step {
+                    steps.push(step);
+                    step_ranges.push(start..end);
+                }
+                for (link, range) in suffix.steps {
+                    steps.push(link);
+                    step_ranges.push(range);
+                }
                 p.space();
                 if !p.eat("|") {
                     break;
@@ -1115,9 +1155,11 @@ impl Parser<'_> {
                 advisories,
                 step_ranges,
             })
-        })
+        });
+        self.named_query_kind = named_query_kind;
+        pipeline
     }
-    fn step(&mut self, after_pipe: bool) -> Result<Step> {
+    fn step(&mut self, after_pipe: bool, suffix: &mut LinkSuffix) -> Result<Option<Step>> {
         self.space();
         let start = self.pos;
         if self.keyword("case") && self.eat("{") {
@@ -1132,7 +1174,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            return Ok(Step::Case(cases));
+            return Ok(Some(Step::Case(cases)));
         }
         self.rewind(start);
         if let Ok(name) = self.identifier() {
@@ -1147,7 +1189,7 @@ impl Parser<'_> {
                         false,
                     );
                 }
-                return Ok(Step::Assign { field: name, value });
+                return Ok(Some(Step::Assign { field: name, value }));
             }
             if self.rest().starts_with("=~")
                 && self.probe(self.pos + 2, |p| {
@@ -1181,6 +1223,7 @@ impl Parser<'_> {
                 let call_start = self.pos;
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
+                self.check_link_after_call(suffix.kind)?;
                 if !self.ending() {
                     return self.refuse_bound_function(start, &name, c, negated);
                 }
@@ -1191,25 +1234,11 @@ impl Parser<'_> {
                     name: Some("field".into()),
                     value: Value::String(name),
                 });
-                return Ok(if negated {
+                return Ok(Some(if negated {
                     Step::Filter(Filter::Not(Box::new(Filter::Call(c))))
                 } else {
                     Step::Call(c)
-                });
-            }
-            if self.eat("<=>") {
-                self.check_field_name(start, &name)?;
-                if self.rest().trim_start().starts_with('"') {
-                    return self.fail(
-                        "Quoted link targets are not qualified field references.",
-                        true,
-                    );
-                }
-                let target = self.identifier()?;
-                return Ok(Step::Link {
-                    field: name,
-                    target,
-                });
+                }));
             }
             if self.keyword("match") && self.eat("{") {
                 self.check_field_name(start, &name)?;
@@ -1239,7 +1268,7 @@ impl Parser<'_> {
                 {
                     self.advise("CQL_UNREACHABLE_BRANCH", "In match, an unquoted true keeps every event, like *, so the branches after it never run. To match the text, write \"true\".", false, Some(spelling));
                 }
-                return Ok(Step::Match { field: name, arms });
+                return Ok(Some(Step::Match { field: name, arms }));
             }
             if !name.eq_ignore_ascii_case("not")
                 && !self.input[start..].starts_with('"')
@@ -1248,19 +1277,27 @@ impl Parser<'_> {
                 self.rewind(start);
                 let name = self.unquoted_identifier()?;
                 let call = self.call(name, start)?;
+                self.check_link_after_call(suffix.kind)?;
                 let end = self.pos;
                 let composition =
                     self.function_composition && (self.keyword("AND") || self.keyword("OR"));
                 self.rewind(end);
                 if composition {
                     return self.nested(|p| {
-                        let first = p.or_tail(Filter::Call(call), p.bare_text_terms.len())?;
-                        let filter = p.and_tail(first, start)?;
-                        p.advise_field_exists_text(&filter);
-                        Ok(Step::Filter(filter))
+                        let first = p.or_tail(
+                            Some(Filter::Call(call)),
+                            p.bare_text_terms.len(),
+                            0,
+                            suffix,
+                        )?;
+                        let filter = p.and_tail(first, start, 0, suffix)?;
+                        if let Some(filter) = &filter {
+                            p.advise_field_exists_text(filter);
+                        }
+                        Ok(filter.map(Step::Filter))
                     });
                 }
-                return Ok(Step::Call(call));
+                return Ok(Some(Step::Call(call)));
             }
         }
         self.rewind(start);
@@ -1275,7 +1312,7 @@ impl Parser<'_> {
                     self.expect(",")?;
                 }
             }
-            return Ok(Step::Call(Call {
+            return Ok(Some(Step::Call(Call {
                 name: "stats".into(),
                 args: vec![Arg {
                     name: None,
@@ -1285,13 +1322,16 @@ impl Parser<'_> {
                 end: self.pos,
                 field_binding: None,
                 plain_fields: None,
-            }));
+            })));
         }
         self.rewind(start);
         self.space();
         let first = self.pos;
-        let filter = self.and()?;
-        if self.looks_like_sql(first, &filter) {
+        let Some(filter) = self.and(suffix)? else {
+            return Ok(None);
+        };
+        let filter_end = suffix.filter_end.unwrap_or(self.pos);
+        if self.probe(filter_end, |p| p.looks_like_sql(first, &filter)) {
             self.advise(
                 "CQL_SQL_STATEMENT",
                 "This stage looks like SQL SELECT ... FROM. CQL searches those words as text. Choose the source in the search target or with a CQL source filter, write field comparisons directly, and use select(...) to project fields.",
@@ -1316,11 +1356,14 @@ impl Parser<'_> {
                     if !borrowed_filters::ordinary_phrase(
                         word,
                         &filter,
-                        &self.input[first..self.pos],
+                        &self.input[first..filter_end],
                     ) {
                         self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false, Some(first..first + word.len()));
                     }
-                } else if !(after_pipe && self.advise_borrowed_command(first, word, &filter))
+                } else if !(after_pipe
+                    && self.probe(filter_end, |p| {
+                        p.advise_borrowed_command(first, word, &filter)
+                    }))
                     && let Some(hint) = bare_command_word_hint(word)
                 {
                     self.advise(
@@ -1330,7 +1373,7 @@ impl Parser<'_> {
                         ),
                         false,
                         Some(first..if borrowed_filters::extended_command(word) {
-                            first + self.input[first..self.pos].trim_end().len()
+                            first + self.input[first..filter_end].trim_end().len()
                         } else {
                             first + word.len()
                         }),
@@ -1338,7 +1381,57 @@ impl Parser<'_> {
                 }
             }
         }
-        Ok(Step::Filter(filter))
+        Ok(Some(Step::Filter(filter)))
+    }
+    fn check_link_after_call(&mut self, kind: PipelineKind) -> Result<()> {
+        let end = self.pos;
+        if self.probe(end, |p| p.ending()) || !self.rest().contains("<=>") {
+            return Ok(());
+        }
+        // Read only the rest of this step. Keep the original parse state for ordinary call syntax.
+        let mut tail = Parser::new(self.input, end, self.function_composition);
+        tail.depth = self.depth;
+        tail.nodes = self.nodes;
+        let mut suffix = LinkSuffix::new(kind);
+        let _ = tail.keyword("AND") || tail.keyword("OR");
+        let result = tail.and(&mut suffix);
+        if let Err(failure) = result
+            && failure.diagnostic.code == "CQL_LINK_PLACEMENT"
+        {
+            return Err(failure);
+        }
+        if let Some((_, range)) = suffix.steps.first() {
+            return Err(self.link_and_function(&suffix, range.clone()));
+        }
+        Ok(())
+    }
+    fn link_and_function(&self, suffix: &LinkSuffix, range: Range<usize>) -> Failure {
+        self.link_failure(
+            suffix,
+            "CQL_FUNCTION_FILTER_COMPOSITION",
+            "Filter functions must be separate from links. Write a pipe before the link.",
+            range,
+        )
+    }
+    fn link_failure(
+        &self,
+        suffix: &LinkSuffix,
+        code: &str,
+        message: &str,
+        range: Range<usize>,
+    ) -> Failure {
+        let (code, message) = match suffix.kind {
+            PipelineKind::MandatoryCorrelation | PipelineKind::AggregationCorrelation => {
+                (code, message)
+            }
+            _ => ("CQL_LINK_PLACEMENT", LINK_PLACEMENT),
+        };
+        let mut diagnostic = Diagnostic::error(code, message);
+        diagnostic.span = Some(Box::new(span(self.input, range.start, range.end)));
+        Failure {
+            diagnostic,
+            unsupported: false,
+        }
     }
     fn advise_field_exists_text(&mut self, filter: &Filter) -> bool {
         let (Filter::And(terms), [field, exists]) = (filter, self.bare_text_terms.as_slice())
@@ -1492,25 +1585,64 @@ impl Parser<'_> {
             range,
         });
     }
-    fn and(&mut self) -> Result<Filter> {
+    fn and(&mut self, suffix: &mut LinkSuffix) -> Result<Option<Filter>> {
         self.nested(|p| {
             p.space();
             let start = p.pos;
-            let first = p.or()?;
-            p.and_tail(first, start)
+            let links_before = suffix.steps.len();
+            let first = p.or(suffix)?;
+            p.and_tail(first, start, links_before, suffix)
         })
     }
-    fn and_tail(&mut self, first: Filter, start: usize) -> Result<Filter> {
-        let mut xs = vec![first];
-        let mut starts = vec![(start, std::mem::take(&mut self.or_starts))];
+    fn and_tail(
+        &mut self,
+        first: Option<Filter>,
+        start: usize,
+        links_before: usize,
+        suffix: &mut LinkSuffix,
+    ) -> Result<Option<Filter>> {
+        let mut xs = Vec::new();
+        let mut starts = Vec::new();
+        if let Some(first) = first {
+            xs.push(first);
+            starts.push((start, std::mem::take(&mut self.or_starts)));
+        }
         loop {
+            let boundary = self.pos;
             if !self.keyword("AND") && self.ending() {
                 break;
             }
             self.space();
             let start = self.pos;
-            xs.push(self.or()?);
-            starts.push((start, std::mem::take(&mut self.or_starts)));
+            let after_link = suffix.steps.len() > links_before;
+            if let Some(filter) = self.or(suffix)? {
+                if after_link {
+                    let message = match suffix.kind {
+                        PipelineKind::AggregationCorrelation
+                            if matches!(&filter, Filter::Call(call) if crate::catalog::function(&call.name)
+                                .is_none_or(|f| f.effect == crate::catalog::Effect::Aggregate)) =>
+                        {
+                            "Write a pipe before this function call."
+                        }
+                        PipelineKind::AggregationCorrelation => AGGREGATION_LINK_ORDER,
+                        _ => LINK_ORDER,
+                    };
+                    return Err(self.link_failure(
+                        suffix,
+                        "CQL_LINK_ORDER",
+                        message,
+                        start..start + self.input[start..self.pos].trim_end().len(),
+                    ));
+                }
+                xs.push(filter);
+                starts.push((start, std::mem::take(&mut self.or_starts)));
+            }
+            if !xs.is_empty() && suffix.steps.len() > links_before {
+                suffix.filter_end.get_or_insert(boundary);
+            }
+        }
+        if xs.is_empty() {
+            return Ok(None);
         }
         let direct_or = starts.iter().any(|(_, others)| !others.is_empty());
         if xs.len() == 1 && !direct_or {
@@ -1539,7 +1671,7 @@ impl Parser<'_> {
         if direct_or && matches!(filter, Filter::And(_)) {
             self.advise("CQL_OR_PRECEDENCE", format!("or binds tighter than and: this is read as {}. Add parentheses to make the intent explicit.", filter.render()), true, None);
         }
-        Ok(filter)
+        Ok(Some(filter))
     }
     fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
         for (index, pair) in terms.windows(2).enumerate() {
@@ -1720,30 +1852,47 @@ impl Parser<'_> {
             _ => None,
         }
     }
-    fn or(&mut self) -> Result<Filter> {
+    fn or(&mut self, suffix: &mut LinkSuffix) -> Result<Option<Filter>> {
         let bare_terms_before = self.bare_text_terms.len();
-        let first = self.primary_filter()?;
-        self.or_tail(first, bare_terms_before)
+        let links_before = suffix.steps.len();
+        let first = self.primary_filter(suffix)?;
+        self.or_tail(first, bare_terms_before, links_before, suffix)
     }
-    fn or_tail(&mut self, first: Filter, bare_terms_before: usize) -> Result<Filter> {
-        let mut xs = vec![first];
+    fn or_tail(
+        &mut self,
+        first: Option<Filter>,
+        bare_terms_before: usize,
+        links_before: usize,
+        suffix: &mut LinkSuffix,
+    ) -> Result<Option<Filter>> {
+        if !self.keyword("OR") {
+            self.or_starts.clear();
+            return Ok(first);
+        }
+        let mut terms: Vec<_> = first.into_iter().collect();
         let mut starts = Vec::new();
-        while self.keyword("OR") {
+        loop {
             self.space();
             starts.push(self.pos);
-            xs.push(self.primary_filter()?);
-        }
-        if !starts.is_empty() {
-            self.bare_text_terms.truncate(bare_terms_before);
+            let next = self.primary_filter(suffix)?;
+            if let Some((_, range)) = suffix.steps[links_before..].last() {
+                return Err(self.link_failure(
+                    suffix,
+                    "CQL_SYNTAX",
+                    "Links cannot be alternatives. Use OR only between filters, then write the links.",
+                    range.clone(),
+                ));
+            }
+            terms.extend(next);
+            if !self.keyword("OR") {
+                break;
+            }
         }
         self.or_starts = starts;
-        Ok(if xs.len() == 1 {
-            xs.remove(0)
-        } else {
-            Filter::Or(xs)
-        })
+        self.bare_text_terms.truncate(bare_terms_before);
+        Ok(Some(Filter::Or(terms)))
     }
-    fn primary_filter(&mut self) -> Result<Filter> {
+    fn primary_filter(&mut self, suffix: &mut LinkSuffix) -> Result<Option<Filter>> {
         self.nested(|p| {
             p.space();
             p.terms.push(p.pos);
@@ -1753,15 +1902,28 @@ impl Parser<'_> {
                 if word_negation && p.ending() {
                     return Err(Failure { diagnostic: Diagnostic::error("CQL_RESERVED_WORD", "'not' is reserved; supply a filter to negate, or quote it to search for text."), unsupported: false });
                 }
-                let filter = p.primary_filter()?;
+                let links_before = suffix.steps.len();
+                let filter = p.primary_filter(suffix)?;
+                if let Some((_, range)) = suffix.steps[links_before..].last() {
+                    return Err(p.link_failure(
+                        suffix,
+                        "CQL_SYNTAX",
+                        "Links cannot be negated. Use NOT only on filters, then write the links.",
+                        range.clone(),
+                    ));
+                }
                 p.bare_text_terms.truncate(bare_terms_before);
-                return Ok(Filter::Not(Box::new(filter)));
+                return Ok(filter.map(|f| Filter::Not(Box::new(f))));
             }
             if p.eat("(") {
-                let f = p.and()?;
+                let links_before = suffix.steps.len();
+                let f = p.and(suffix)?;
                 p.expect(")")?;
                 p.bare_text_terms.truncate(bare_terms_before);
-                if f.has_call() {
+                if f.as_ref().is_some_and(Filter::has_call) {
+                    if let Some((_, range)) = suffix.steps.get(links_before) {
+                        return Err(p.link_and_function(suffix, range.clone()));
+                    }
                     return p.fail("Filter functions cannot be parenthesized as Boolean expressions; use a pipeline stage.", false);
                 }
                 return Ok(f);
@@ -1778,7 +1940,7 @@ impl Parser<'_> {
                     && p.rest().starts_with('(')
                     && !name.contains('%')
                 {
-                    return Ok(Filter::Call(p.call(name, start)?));
+                    return Ok(Some(Filter::Call(p.call(name, start)?)));
                 }
                 if p.input[start..].starts_with('"') && p.rest().starts_with('[') {
                     let closed = p.pos;
@@ -1790,6 +1952,20 @@ impl Parser<'_> {
                         let indexed = quote(&format!("{name}{path}"));
                         return p.fail(&format!("Write the index inside the double quotes: {indexed}."), false);
                     }
+                }
+                if p.eat("<=>") {
+                    if matches!(suffix.kind, PipelineKind::TopLevel | PipelineKind::Subquery) {
+                        let _ = p.identifier();
+                        return Err(p.link_failure(suffix, "CQL_LINK_PLACEMENT", LINK_PLACEMENT, start..p.pos));
+                    }
+                    p.check_field_name(start, &name)?;
+                    p.space();
+                    if p.rest().starts_with('"') {
+                        return p.fail("Quoted link targets are not qualified field references.", true);
+                    }
+                    let target = p.identifier()?;
+                    suffix.steps.push((Step::Link { field: name, target }, start..p.pos));
+                    return Ok(None);
                 }
                 p.space();
                 for op in ["!=~", "=~", "!=", ">=", "<=", "=", ">", "<"] {
@@ -1836,11 +2012,11 @@ impl Parser<'_> {
                             _ => None,
                         };
                         p.comparisons.push((start, bare));
-                        return Ok(Filter::Compare {
+                        return Ok(Some(Filter::Compare {
                             field: name.clone(),
                             op: op.into(),
                             value,
-                        });
+                        }));
                     }
                 }
                 if p.keyword("like") {
@@ -1869,19 +2045,19 @@ impl Parser<'_> {
                         p.advise("CQL_OPERATOR_TEXT", format!("In a like filter, % is an ordinary character. {hint} To find the percent signs too, write {tested}={literal}."), false, Some(start..p.pos));
                     }
                     p.comparisons.push((start, None));
-                    return Ok(Filter::Compare {
+                    return Ok(Some(Filter::Compare {
                         field: name.clone(),
                         op: "like".into(),
                         value,
-                    });
+                    }));
                 }
             }
             p.rewind(start);
             if p.keyword("true") {
-                return Ok(Filter::Bool(true));
+                return Ok(Some(Filter::Bool(true)));
             }
             if p.keyword("false") {
-                return Ok(Filter::Bool(false));
+                return Ok(Some(Filter::Bool(false)));
             }
             let quoted = p.rest().starts_with('"');
             let pattern = p.pattern(true)?;
@@ -1898,11 +2074,11 @@ impl Parser<'_> {
             {
                 p.bare_text_terms.push(start..p.pos);
             }
-            Ok(Filter::Text(if !quoted && matches!(&pattern, Pattern::Text(text) if text == "*") {
+            Ok(Some(Filter::Text(if !quoted && matches!(&pattern, Pattern::Text(text) if text == "*") {
                 Pattern::Any
             } else {
                 pattern
-            }))
+            })))
         })
     }
     fn bound_filter_operator(
@@ -2331,7 +2507,19 @@ impl Parser<'_> {
                     {
                         Value::Word(format)
                     } else {
-                        p.expression_in_context(0, context)?
+                        let kind = match (spec.map(|spec| spec.name), argname.as_deref()) {
+                            (Some("correlate"), Some("aggregation")) => {
+                                PipelineKind::AggregationCorrelation
+                            }
+                            (Some("correlate"), None | Some("query")) => {
+                                PipelineKind::MandatoryCorrelation
+                            }
+                            _ => PipelineKind::Subquery,
+                        };
+                        let enclosing = std::mem::replace(&mut p.named_query_kind, kind);
+                        let value = p.expression_in_context(0, context);
+                        p.named_query_kind = enclosing;
+                        value?
                     };
                     if matches!(spec.map(|spec| spec.name), Some("defineTable" | "remoteTable"))
                         && parameter == Some("include")
@@ -2926,7 +3114,7 @@ impl Parser<'_> {
                     return p.fail("Use ':=' aliases inside an aggregate function list.", false);
                 } else if p.eat(":") {
                     p.expect("{")?;
-                    let q = p.pipeline(PipelineKind::Subquery)?;
+                    let q = p.pipeline(p.named_query_kind)?;
                     p.expect("}")?;
                     Value::Query {
                         label: Some(word),
