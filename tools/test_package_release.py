@@ -261,8 +261,11 @@ class ReleaseTests(unittest.TestCase):
                 RELEASE.public_bytes((root / guide).read_bytes(), guide)
 
     def test_only_exact_public_literals_are_normalized_without_hiding_adjacent_paths(self):
-        neutral = ('/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs',
-                   '/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs')
+        # The allowed paths name the locked version, so an update of serde without them fails here and not in the release build.
+        lock = (Path(__file__).resolve().parents[1] / 'Cargo.lock').read_text(encoding='utf-8')
+        serde = re.search(r'name = "serde"\nversion = "([^"]+)"', lock)[1]
+        neutral = (f'/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-{serde}/src/private/de.rs',
+                   f'/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-{serde}/src/private/de.rs')
         literals = ('git+https://', 'https://', 'http://', 'ftp://', 'file://', 'radr://5614542',
                     'called `Result::unwrap()` on an `Err` value:',
                     'env:repo:env:source:env:view:/ida nonempty ID with the documented record prefix',
@@ -285,7 +288,7 @@ class ReleaseTests(unittest.TestCase):
                     with self.subTest(encoding=encoding, kind='neutral path prefix'), self.assertRaisesRegex(ValueError, 'workstation path'):
                         RELEASE.public_bytes(value.encode(encoding), 'synthetic prefixed path')
             for value in ('radr://5614543', 'radr://56145420',
-                          neutral[0].replace('1.0.229', '1.0.230'),
+                          neutral[0].replace(serde, '1.0.1'),
                           'prov:mcp:c:/synthetic/file', r'env:view:d:\synthetic\file',
                           'called `Result::expect()` on an `Err` value:/assertion'):
                 with self.subTest(encoding=encoding, kind='unrecognized literal'), self.assertRaisesRegex(ValueError, 'workstation path'):

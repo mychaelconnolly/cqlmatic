@@ -198,8 +198,8 @@ def public_bytes(data, label):
         # Rust stores texts side by side. One that ends in a colon, such as the ID prefix prov:mcp:, can stand directly
         # before a pointer or before a library path as the build maps it. Neither the prefix nor the mapped root is a drive.
         value = re.sub(r"(?:env|prov|cql):(?:[a-z-]{2,}:)*|/rustc/[0-9a-f]{40}/library|/cargo\\registry\\src", " ", value)
-        for path in ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs",
-                     "/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs"):
+        for path in ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs",
+                     "/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs"):
             value = value.replace(path, "/remapped")
         require(not re.search(r"(?i)[a-z]:[\\/][^\s\x00\"<>|]{3,}|/(?:Users|home|private|Volumes)/", value),
                 "Absolute workstation path in " + label)
