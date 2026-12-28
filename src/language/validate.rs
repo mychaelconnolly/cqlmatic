@@ -6210,20 +6210,17 @@ impl Checker<'_> {
             other => catalog::static_field_name(other),
         }) && !spelling.ends_with("[]")
         {
-            let own = array_path_spelling(spelling);
-            if own.is_none() && !spelling.contains("[]") {
+            let path = suffixed_array_path(spelling);
+            if path.is_none() && !spelling.contains("[]") {
                 // The check of the argument types names what is wrong with this path.
                 return;
             }
-            let form = own.map_or_else(String::new, |own| {
-                let form = if self.advises && function == "array:length" {
-                    advice::array_name_repair(self.query, call, &own)
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| quote(&format!("{own}[]")));
-                format!(" Write {form}.")
-            });
+            let form = if self.advises {
+                path.and_then(|path| advice::array_name_repair(self.query, call, name, path))
+                    .map_or_else(String::new, |form| format!(" Write {form}."))
+            } else {
+                String::new()
+            };
             self.emit(
                 "CQL_ARGUMENT_TYPE",
                 format!("Argument '{name}' requires a quoted array name ending in [].{form}"),
@@ -11289,6 +11286,18 @@ fn array_path_spelling(path: &str) -> Option<String> {
     } else {
         super::ast::quote_array_members(path)
     }
+}
+
+pub(super) fn suffixed_array_path(spelling: &str) -> Option<String> {
+    let path = if let Some(name) = spelling.strip_suffix("[]`") {
+        format!("{name}`[]")
+    } else if spelling.ends_with("[]") {
+        array_path_spelling(spelling)?
+    } else {
+        format!("{}[]", array_path_spelling(spelling)?)
+    };
+    super::ast::decoded_array_path(&path)?;
+    Some(path)
 }
 
 pub(crate) fn valid_duration_literal(duration: &str) -> bool {
