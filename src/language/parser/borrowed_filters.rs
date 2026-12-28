@@ -583,23 +583,22 @@ impl Parser<'_> {
                     let needed = function.required;
                     needed.is_empty() || needed == [*first] && !arg.is_empty()
                 });
-            let scope = super::super::advice::filter_scope::surrounding_filter(
-                self.input,
-                self.stage,
-                start..expression_end,
-            );
             let hint = if !gives_value {
                 format!("Call {}() in its own stage.", function.name)
-            } else if scope.is_none() {
-                "Use test() for this condition. The negation applies to the whole group.".into()
-            } else if scope.as_ref().is_some_and(|scope| scope.negated) {
-                format!("Write !{use_test} to compare.")
-            } else if op == "=" {
-                format!(
-                    "To calculate the value, write {tested} := {expression}. To compare, use {use_test} in its own stage."
-                )
             } else {
-                format!("Write {use_test} to compare.")
+                let placement = super::super::advice::comparison_placement(
+                    self.input,
+                    self.stage,
+                    start..expression_end,
+                    &use_test,
+                );
+                if op == "=" && placement == format!("Write {use_test}.") {
+                    format!(
+                        "To calculate the value, write {tested} := {expression}. To compare, use {use_test} in its own stage."
+                    )
+                } else {
+                    placement
+                }
             };
             self.advise(
                 ARITHMETIC,

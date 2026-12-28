@@ -455,7 +455,7 @@ fn borrowed_commands_need_a_command_shape() {
         ("filter X > 5", "X > 5"),
         ("let X = 5", "Use an assignment"),
         ("set X = 5", "Use an assignment"),
-        ("bin X span=1h", "bucket"),
+        ("bin X span=1h", "math:floor()"),
         ("transaction X maxspan=5m", "session()"),
         (
             "chart count by X",

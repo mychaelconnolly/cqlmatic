@@ -358,18 +358,17 @@ fn range_bounds(range: &str) -> Option<(&str, &str)> {
     .then_some((low, high))
 }
 
+pub(super) fn text_predicate(name: &str) -> bool {
+    ["contains", "startswith", "endswith"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
 pub(in crate::language) fn foreign_predicate(name: &str) -> bool {
-    [
-        "contains",
-        "startswith",
-        "endswith",
-        "isnull",
-        "isnotnull",
-        "isempty",
-        "isnotempty",
-    ]
-    .iter()
-    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    text_predicate(name.rsplit('.').next().unwrap_or(name))
+        || ["isnull", "isnotnull", "isempty", "isnotempty"]
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 pub(in crate::language) fn predicate_message(

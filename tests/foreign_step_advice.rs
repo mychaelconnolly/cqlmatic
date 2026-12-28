@@ -818,8 +818,18 @@ fn supported_foreign_forms_fit_their_whole_query() {
             "",
             "timeChart(span=1h, series=shade, function=count(), limit=500)",
         ),
-        ("kind=sample | ", "bin _time span=5m", "", "bucket(span=5m)"),
-        ("kind=sample | ", "bin span=5m _time", "", "bucket(span=5m)"),
+        (
+            "kind=sample | ",
+            "bin _time span=5m",
+            "",
+            "_time := @timestamp - @timestamp % 300000",
+        ),
+        (
+            "kind=sample | ",
+            "bin span=5m _time",
+            "",
+            "_time := @timestamp - @timestamp % 300000",
+        ),
         (
             "kind=sample | ",
             "where isnotempty(shade)",
@@ -893,10 +903,7 @@ fn supported_foreign_forms_fit_their_whole_query() {
     for (command, phrasing) in [
         ("dedup shade", "keeps the newest event for each value"),
         ("timechart span=1h count by shade", "The default is 10."),
-        (
-            "bin _time span=5m",
-            "Use math:floor() to bin a numeric field.",
-        ),
+        ("bin _time span=5m", "This keeps every event."),
     ] {
         let result = check(&format!("kind=sample | {command}"));
         assert!(

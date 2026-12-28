@@ -24,7 +24,10 @@ fn repair(prefix: &str, borrowed: &str, suffix: &str, expected: &str) -> Result<
         let (_, form) = message
             .split_once(" Write ")
             .or_else(|| message.split_once(" write "))?;
-        let form = form.strip_suffix('.')?;
+        let form = form
+            .strip_suffix(" To search for the words, put them in double quotes.")
+            .unwrap_or(form)
+            .strip_suffix('.')?;
         (form == expected).then_some((&diagnostic.code, form))
     }) else {
         return Err(format!(
@@ -86,6 +89,31 @@ fn literal_text_repairs_keep_metacharacters_and_position() {
             r#"where cargo endswith "a*b""#,
             "",
             r"cargo=/a\*b\z/i",
+        ),
+        ("", r#"!cargo.contains("a*b")"#, "", r"cargo!=/a\*b/i"),
+        (
+            "cargo=ready or ",
+            r#"not cargo.endswith("a*b")"#,
+            "",
+            r"cargo!=/a\*b\z/i",
+        ),
+        (
+            "#type=freight | ",
+            r#"where contains(cargo, "a*b")"#,
+            "",
+            r"cargo=/a\*b/i",
+        ),
+        (
+            "#type=freight | ",
+            r#"where cargo.startswith("a*b")"#,
+            "",
+            r"cargo=/\Aa\*b/i",
+        ),
+        (
+            "#type=freight | ",
+            r#"where not cargo.endswith("a*b")"#,
+            "",
+            r"cargo!=/a\*b\z/i",
         ),
     ]);
 }

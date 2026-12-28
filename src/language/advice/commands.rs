@@ -382,11 +382,27 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
         }
         "bin" | "bucket" if after_pipe => {
             let (input, span) = bin_arguments(&arguments)?;
-            let own = event_time_name(input).then(|| format!("bucket(span={span})"));
-            (
-                "Use bucket() for event time buckets. Use math:floor() to bin a numeric field.",
-                own,
-            )
+            if event_time_name(input) {
+                let source = if input.eq_ignore_ascii_case("_time") {
+                    "@timestamp"
+                } else {
+                    input
+                };
+                let own = plan::duration_millis(span)
+                    .filter(|millis| *millis > 0)
+                    .map(|millis| format!("{input} := {source} - {source} % {millis}"));
+                let why = "Round epoch milliseconds down to a fixed boundary for timestamps at or after the epoch. This keeps every event.";
+                return Some(Suggestion {
+                    why,
+                    intro: [why, why],
+                    forms: [own, None],
+                });
+            } else {
+                (
+                    "Use math:floor() to bin a numeric field without aggregating events.",
+                    None,
+                )
+            }
         }
         "let" | "var" | "const" | "set" | "extend" | "eval"
             if after_pipe || matches!(command.as_str(), "var" | "const") =>

@@ -743,6 +743,16 @@ struct Reader<'a> {
     call: Range<usize>,
 }
 
+pub(super) fn comparison_placement(
+    input: &str,
+    stage: usize,
+    range: Range<usize>,
+    call: &str,
+) -> String {
+    let reader = Reader::at(input, &(stage..range.end), range.end);
+    sentence(&reader.write_step(&range, call))
+}
+
 impl<'a> Reader<'a> {
     fn at(input: &'a str, stage: &Range<usize>, pos: usize) -> Self {
         Self {
@@ -3471,10 +3481,14 @@ fn foreign_repair(
             } else {
                 collect
             };
-            let explanation = if matches!(name, "dedup" | "distinct" | "unique") {
-                "Use collect() for distinct values. For their number, use count() with distinct=true."
-            } else {
-                "Use collect() to gather field values."
+            let explanation = match name {
+                "dedup" | "distinct" | "unique" => {
+                    "Use collect() for distinct values. For their number, use count() with distinct=true."
+                }
+                "list" => {
+                    "For distinct values, use collect(). It keeps each value once and does not guarantee order."
+                }
+                _ => "Use collect() to gather field values.",
             };
             (cql, explanation)
         }
@@ -3532,14 +3546,9 @@ fn foreign_repair(
                 let cql = format!("array:contains({input}, value={})", quote(text));
                 return passes(&cql).then(|| format!("To match a whole element, write {cql}."));
             }
-            if text.contains(['*', '?', '\\']) {
-                return None;
-            }
-            let prefix = if name == "startswith" { "" } else { "*" };
-            let suffix = if name == "endswith" { "" } else { "*" };
             (
-                format!("{input}={}", quote(&format!("{prefix}{text}{suffix}"))),
-                "Use a wildcard to match part of a field.",
+                literal_text_filter(input, name, text)?,
+                "Use a field filter to match literal text.",
             )
         }
         ("dedup", [input]) if !scalar && !nested && alias.is_none() => (
@@ -3772,10 +3781,15 @@ fn foreign_repair(
         ),
         ("levenshtein" | "editdistance", [input, reference]) => (
             format!(
-                "text:editDistance(target={input}, reference={reference}, maxDistance=3{})",
+                "text:editDistance(target={input}, reference={reference}, maxDistance=3{}{})",
+                if name == "levenshtein" {
+                    ", allowTranspositions=false"
+                } else {
+                    ""
+                },
                 output("d")
             ),
-            "Use text:editDistance() with a distance limit.",
+            "Choose a limit for text:editDistance(). It returns the limit for distances above the limit.",
         ),
         ("geodistance" | "geo:distance" | "haversine", [a, b, c, d]) => (
             format!(
@@ -4333,6 +4347,13 @@ fn computed_expression(query: &str, value: &Value) -> Option<String> {
     })
 }
 
+fn literal_text_filter(input: &str, op: &str, text: &str) -> Option<String> {
+    if text.contains(['?', '\\']) {
+        return filter_scope::text_operator(input, op, text, false);
+    }
+    Some(format!("{input}={}", parser::text_at(op, text, true)?))
+}
+
 /// The advice for a function that CQL does not have, as the end of a message.
 fn foreign_function(
     query: &str,
@@ -4351,20 +4372,8 @@ fn foreign_function(
         else {
             return None;
         };
-        if text.contains(['*', '?', '\\']) {
-            return None;
-        }
-        let pattern = match method.to_ascii_lowercase().as_str() {
-            "contains" => format!("*{text}*"),
-            "startswith" => format!("{text}*"),
-            "endswith" => format!("*{text}"),
-            _ => return None,
-        };
-        let cql = passing(
-            format!("{}={}", field(name), quote(&pattern)),
-            "user=\"*x*\"",
-        );
-        return Some(format!(" For text inside a field, write {cql}."));
+        let cql = literal_text_filter(&field(name), &method.to_ascii_lowercase(), text)?;
+        return passes(&cql).then(|| format!(" For literal text, write {cql}."));
     }
     let lead = match name {
         "datediff" => " Epoch timestamps are in milliseconds. To subtract two such fields,",
@@ -4395,15 +4404,11 @@ fn foreign_function(
     };
     let (own, general) = counterpart(name, scalar)?;
     let (_, arguments) = query.get(call.start..call.end)?.split_once('(')?;
-    let mut own = own.to_owned();
-    for (index, argument) in parts(arguments.strip_suffix(')')?).iter().enumerate() {
-        let slot = format!("{{{index}}}");
-        if !own.contains(&slot) {
-            own.clear();
-            break;
-        }
-        own = own.replace(&slot, argument);
-    }
+    let arguments = parts(arguments.strip_suffix(')')?);
+    let own = match (own.split_once("{0}"), arguments.as_slice()) {
+        (Some((before, after)), [argument]) => Some(format!("{before}{argument}{after}")),
+        _ => None,
+    };
     let check = |cql: &str| {
         if scalar && !cql.contains(" := ") {
             ready(&format!("result := {cql}"))
@@ -4413,7 +4418,7 @@ fn foreign_function(
             ready(cql)
         }
     };
-    if !own.contains('{') && check(&own) && !own.is_empty() {
+    if let Some(own) = own.filter(|own| check(own)) {
         Some(format!("{lead} write {own}."))
     } else if check(general) {
         Some(format!("{lead} write a form such as {general}."))

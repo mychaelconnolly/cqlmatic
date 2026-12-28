@@ -594,7 +594,7 @@ fn foreign_call_argument_layouts_get_working_examples() {
         ),
         (
             r#"levenshtein(route, "dock")"#,
-            r#"text:editDistance(target=route, reference="dock", maxDistance=3, as=d)"#,
+            r#"text:editDistance(target=route, reference="dock", maxDistance=3, allowTranspositions=false, as=d)"#,
         ),
         (
             "geoDistance(north_lat, east_lon, south_lat, west_lon)",
