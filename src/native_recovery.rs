@@ -9,6 +9,31 @@ const POST_CORRELATION_SKEW_SECS: i64 = 15;
 const CRASH_CORRELATION_WINDOW_SECS: i64 = 60;
 pub(super) const OPERATOR_CLEANUP_SOURCE: &str = "operator-reported";
 
+pub(super) const START_EXPIRED: &str = "start-expired";
+
+pub(super) fn start_can_expire(attempt: &session::Attempt) -> bool {
+    attempt.job_id.is_none()
+        && matches!(
+            attempt.dispatch_phase,
+            Some(DispatchPhase::Reserved | DispatchPhase::StartAmbiguous)
+        )
+}
+
+pub(super) fn resume_without_wait_at(
+    attempt: &session::Attempt,
+) -> Result<Option<time::OffsetDateTime>, Diagnostic> {
+    attempt
+        .dispatch_ended_at
+        .as_deref()
+        .map(|end| {
+            // Allow for a wall clock correction between invocations.
+            environment::parse_time(end)?
+                .checked_add(time::Duration::minutes(10))
+                .ok_or_else(tampered)
+        })
+        .transpose()
+}
+
 /// What an unknown start costs and the ways out of it. `can_search` says whether the run can search
 /// again once the attempt is settled.
 pub(super) fn unknown_start_advice(can_search: bool) -> String {
@@ -225,13 +250,13 @@ fn lookup_instructions(repository: &str, resume_unavailable: Option<&str>) -> Ve
         ),
         "In Falcon Audit Query Activity (audit_view), if available, match dispatched_query including its comment, or query if dispatched_query is absent. Verify the initiating account and the exact window. Keep the original query_sha256 for settlement.".into(),
         "You need permission to read Next-Gen SIEM audit logs. Open the account (CID) that ran the search. A parent account sees only its own searches. For a query sent with an attempt comment, use the audit filter in the protected lookup file.".into(),
-        "If the lookup contains audit_key, verify that key in the provider record. Use it as provider_correlation.correlation_id for every correlation kind. If the provider omitted it, leave cleanup pending.".into(),
-        "A dataspace.query event confirms receipt only. Match queryId to externalQueryId on a separate terminal record that confirms the outcome for this job. An empty audit search cannot prove non-start.".into(),
+        "If the lookup contains audit_key, verify that key in the provider record. Use it as provider_correlation.correlation_id for every correlation kind. If the provider omitted it, use --resume to recover by expiry.".into(),
+        "A dataspace.query event confirms receipt only. Match queryId to externalQueryId on a separate terminal record that confirms the outcome for this job. The audit log can omit API client searches. A missing entry proves nothing.".into(),
         format!(
             "If the job is still running, stop it outside CQLmatic using its confirmed provider job ID via DELETE /humio/api/v1/repositories/{repository}/queryjobs/{{job_id}}. Keep the HTTP 200 or 204 confirmation. CQLmatic never deletes an operator-guessed job ID."
         ),
         "Attach a bound NativeSettlementEvidence JSON file carrying the settlement_binding fields plus a unique provider_correlation and terminal_record via `cqlmatic env discover --execute --state STATE --settle-native FILE`.".into(),
-        "A bare assertion, bare HTTP 404, HTTP 202 Accepted, or elapsed local time cannot confirm non-start or cleanup. Without a trustworthy provider correlation, leave cleanup pending.".into(),
+        "A bare assertion, HTTP 404, HTTP 202 Accepted, or elapsed time cannot serve as manual settlement evidence. Without a matching record, use --resume to recover by expiry.".into(),
         final_step,
     ]
 }
@@ -727,6 +752,8 @@ fn native_cleanup_status_for(
 
     let mut automatic_cleanup_available = 0usize;
     let mut manual_settlement_required = 0usize;
+    let mut start_expiry_available = 0usize;
+    let mut expired_starts = 0usize;
     let mut api_confirmed_cleanups = 0usize;
     let mut definite_non_starts = 0usize;
     let mut operator_settled_non_starts = 0usize;
@@ -734,14 +761,24 @@ fn native_cleanup_status_for(
     let mut pending_attempts = Vec::new();
     let mut settled_attempts = Vec::new();
 
+    let resumable_by_this_build = require_current_producer(state).is_ok();
     for (index, attempt) in session.attempts.iter().enumerate() {
         let probe_id = discovery::probe_id(repo, &attempt.probe);
         let query_sha256 = sha256_hex(attempt.probe.query.as_bytes());
         let uncertain = session::attempt_uncertain(session::Transport::Native, attempt);
         if uncertain {
+            let can_expire = resumable_by_this_build && start_can_expire(attempt);
+            let skip_wait_at = if can_expire {
+                resume_without_wait_at(attempt)?
+            } else {
+                None
+            };
             let cleanup_state = if attempt.job_id.is_some() {
                 automatic_cleanup_available += 1;
                 "automatic-stop-available"
+            } else if can_expire {
+                start_expiry_available += 1;
+                "start-expiry-available"
             } else {
                 manual_settlement_required += 1;
                 "unknown-dispatch-lookup-required"
@@ -753,6 +790,7 @@ fn native_cleanup_status_for(
                 "dispatched_at": attempt.dispatched_at,
                 "dispatch_phase": attempt.dispatch_phase,
                 "dispatch_ended_at": attempt.dispatch_ended_at,
+                "resume_without_wait_at": skip_wait_at.map(discovery::stamp),
                 "outcome": attempt.outcome,
                 "known_job": attempt.job_id.is_some(),
                 "cleanup_state": cleanup_state,
@@ -762,6 +800,16 @@ fn native_cleanup_status_for(
                 "start": attempt.probe.start,
                 "end": attempt.probe.end,
                 "diagnostic_code": attempt.receipt.as_ref().and_then(|r| r.diagnostic.as_ref()).map(|d| d.code.as_str()),
+            }));
+        } else if attempt.outcome == START_EXPIRED {
+            expired_starts += 1;
+            settled_attempts.push(json!({
+                "attempt_index": index,
+                "probe_id": probe_id,
+                "dispatched_at": attempt.dispatched_at,
+                "dispatch_phase": attempt.dispatch_phase,
+                "outcome": attempt.outcome,
+                "cleanup_source": "start-expiry",
             }));
         } else if session::native_cleanup_confirmed(attempt) {
             api_confirmed_cleanups += 1;
@@ -786,8 +834,8 @@ fn native_cleanup_status_for(
         }
     }
 
-    let pending_total = automatic_cleanup_available + manual_settlement_required;
-    let resumable_by_this_build = require_current_producer(state).is_ok();
+    let pending_total =
+        automatic_cleanup_available + start_expiry_available + manual_settlement_required;
     let expired = session::time_limit_passed(state, clock_at);
     let completion_branch = CompletionBranch::from_state(state)?;
     let completion_outcome = completion_branch.map(CompletionBranch::outcome_label);
@@ -841,6 +889,16 @@ fn native_cleanup_status_for(
                 "{readonly_prefix} Preserve the checkpoint and use its producing release for lifecycle actions."
             ),
         }
+    } else if start_expiry_available > 0 {
+        let mut action = "A search start has no saved job ID. Run `--resume` to record expiry. Resume waits two minutes unless the saved end of the start was at least ten minutes ago. The attempt stays charged.".to_owned();
+        if let Some(reason) = resume_unavailable {
+            action.push_str(&format!(
+                " No new searches can start afterward because {reason}."
+            ));
+        } else {
+            action.push_str(" Discovery then continues with the saved answers.");
+        }
+        action
     } else if manual_settlement_required > 0 {
         let advice = unknown_start_advice(resume_unavailable.is_none());
         if automatic_cleanup_available > 0 {
@@ -952,6 +1010,8 @@ fn native_cleanup_status_for(
             "pending_total": pending_total,
             "automatic_cleanup_available": automatic_cleanup_available,
             "manual_settlement_required": manual_settlement_required,
+            "start_expiry_available": start_expiry_available,
+            "expired_starts": expired_starts,
             "api_confirmed_cleanups": api_confirmed_cleanups,
             "definite_non_starts": definite_non_starts,
             "operator_settled_non_starts": operator_settled_non_starts,

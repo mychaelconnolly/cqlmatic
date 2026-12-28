@@ -2,7 +2,7 @@
 //! 1. One search at a time. None starts before every earlier one is known to have stopped.
 //! 2. A search whose job ID is saved never strands a run. Once the provider confirms that it
 //!    stopped, resuming finishes the run.
-//! 3. A start with an unknown outcome is neither repeated nor forgotten until evidence settles it.
+//! 3. A start with an unknown outcome is neither repeated nor forgotten until it expires.
 //! 4. An answer that arrived is never lost, and its search is never sent again.
 //! 5. The finished map is the map of a run without trouble.
 //! 6. A search that was never sent costs nothing and needs no evidence.
@@ -13,6 +13,7 @@
 use cqlmatic::{contracts::Diagnostic, discovery, environment, mcp, network, sha256_hex};
 use proptest::{collection::vec, prelude::*, strategy::ValueTree, test_runner::*};
 use serde_json::{Value, from_slice, from_value, json, to_vec};
+use std::time::{Duration as Elapsed, Instant};
 use std::{array, collections::BTreeSet, fs, iter::zip, panic, path::PathBuf, sync::*, thread};
 use time::{Duration, format_description::well_known::Rfc3339};
 
@@ -104,6 +105,7 @@ struct Provider {
     jobs: Vec<Job>,
     command: usize,
     broken: Option<&'static str>,
+    cleanup_clock: Option<Instant>,
 }
 
 impl Provider {
@@ -211,6 +213,27 @@ impl network::SearchBackend for Provider {
         Ok(())
     }
 
+    fn cleanup_now(&self) -> Instant {
+        self.cleanup_clock.unwrap_or_else(Instant::now)
+    }
+
+    fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+        let now = self.cleanup_now();
+        let command = self.command;
+        let (_, job) = self.lost().expect("only a lost start needs to expire");
+        if deadline.duration_since(now) != Elapsed::from_secs(120) {
+            self.broken
+                .get_or_insert("3: expiry did not wait two minutes");
+        } else if matches!(job.trouble.start, Start::Lost { runs: true }) && job.started == command
+        {
+            return Err(Diagnostic::error("CANCELLED", "The wait was interrupted."));
+        } else {
+            (job.running, job.over) = (false, true);
+        }
+        self.cleanup_clock = Some(deadline);
+        Ok(())
+    }
+
     fn wait_for_cleanup_retry(
         &mut self,
         _: std::time::Duration,
@@ -252,6 +275,7 @@ impl Run {
         mcp::init_resumable(request(), &state, &pack, &receipt, mcp::Transport::Native).unwrap();
         let provider = Provider {
             ahead: troubles.into_iter(),
+            cleanup_clock: Some(Instant::now()),
             ..Provider::default()
         };
         Self {
@@ -288,67 +312,11 @@ impl Run {
         result.ok()?.ok()
     }
 
-    /// How many searches wait for evidence about their start.
-    fn waiting(&self) -> Value {
-        let status = mcp::native_cleanup_status(&self.folder.join("state")).unwrap();
-        status["cleanup_summary"]["manual_settlement_required"].clone()
-    }
-
-    /// Settles the start with an unknown outcome as the documentation says: with a record of its
-    /// refusal, or with the confirmation that its job was stopped by hand.
-    fn settle(&mut self) -> Result<(), Diagnostic> {
-        let (number, job) = self.provider.lost().unwrap();
-        let [state, lookup, evidence] = [
-            "state",
-            &format!("lookup-{number}"),
-            &format!("evidence-{number}"),
-        ]
-        .map(|x| self.folder.join(x));
-        mcp::write_native_lookup(&state, &lookup)?;
-        let lookup: Value = from_slice(&fs::read(lookup).unwrap()).unwrap();
-        let mut settlement = lookup["settlement_binding"].clone();
-        let mut seen = json!({"correlation_id": format!("trace-{number}")});
-        for key in ["repository", "query_sha256", "start", "end"] {
-            seen[key] = settlement[key].clone();
-        }
-        seen["observed_at"] = settlement["dispatched_at"].clone();
-        let mut end = json!({
-            "recorded_at": discovery::timestamp(), "summary": "Synthetic provider record.",
-            "provider_record_sha256": sha256_hex(number.to_string().as_bytes()),
-        });
-        let (kind, seen_in, source, status, state_of_job) = if job.running {
-            let id = json!(number.to_string());
-            (seen["job_id"], end["job_id"]) = (id.clone(), id);
-            (
-                "external-cleanup",
-                "provider-job-record",
-                "external-delete-confirmation",
-                204,
-                "deleted",
-            )
-        } else {
-            (
-                "not-started",
-                "request-trace-id",
-                "provider-rejection-record",
-                429,
-                "rejected",
-            )
-        };
-        (seen["kind"], end["source"]) = (json!(seen_in), json!(source));
-        (end["http_status"], end["terminal_state"]) = (json!(status), json!(state_of_job));
-        settlement["settlement_kind"] = json!(kind);
-        settlement["provider_correlation"] = seen;
-        settlement["terminal_record"] = end;
-        fs::write(&evidence, to_vec(&settlement).unwrap()).unwrap();
-        (job.running, job.over) = (false, true);
-        let settled = mcp::settle_native(&state, &evidence)?;
-        self.story += &format!("settled as {kind}: {}\n", settled.status);
-        Ok(())
-    }
-
     /// Lets this time pass before the next command, by moving all that was saved into the past.
     fn wait(&mut self, hours: i64) {
+        if let Some((_, job)) = self.provider.lost() {
+            (job.running, job.over) = (false, true);
+        }
         fn earlier(value: &mut Value, hours: i64) {
             match value {
                 Value::Array(values) => values.iter_mut().for_each(|x| earlier(x, hours)),
@@ -460,6 +428,16 @@ fn finish(run: &mut Run, troubles: &[Trouble], hours: i64) -> Result<(), &'stati
                 return Err("4: an answer is lost");
             }
             let state = run.folder.join("state");
+            let cleanup = mcp::native_cleanup_status(&state).unwrap();
+            let expired = run
+                .provider
+                .jobs
+                .iter()
+                .filter(|job| matches!(job.trouble.start, Start::Lost { .. }) && job.over)
+                .count();
+            if cleanup["cleanup_summary"]["expired_starts"] != expired {
+                return Err("3: a lost start was recorded before expiry or was not recorded");
+            }
             if mcp::resumable_info(&state).unwrap()["attempts"] != run.provider.sent() {
                 return Err("6: a search that was never sent counts");
             }
@@ -475,13 +453,6 @@ fn finish(run: &mut Run, troubles: &[Trouble], hours: i64) -> Result<(), &'stati
             run.wait(hours);
         }
         run.command(true);
-        if lost {
-            if run.waiting() != 1 {
-                return Err("3: an unknown start is forgotten");
-            }
-            let settled = run.settle();
-            settled.map_err(|_| "3: evidence does not settle an unknown start")?;
-        }
     }
     Err("2: resuming does not finish the run")
 }
@@ -576,9 +547,9 @@ fn a_run_finishes_after_failed_polls() {
     holds(8, [3, 3, 0, 3, 3], 0, stops(Just(Poll::Fails), 2));
 }
 
-/// Nothing starts after an unknown start until evidence settles it, and then the run goes on.
+/// Nothing starts after an unknown start until it expires, and then the run goes on.
 #[test]
-fn a_run_waits_for_evidence_about_an_unknown_start() {
+fn a_run_waits_for_an_unknown_start_to_expire() {
     let lost = any::<bool>().prop_map(|runs| Start::Lost { runs });
     let start = prop_oneof![2 => Just(Start::Works), 4 => lost, 1 => Just(Start::Refused)];
     let trouble = (start, 0..=1_usize, any::<bool>());

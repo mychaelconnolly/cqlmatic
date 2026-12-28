@@ -110,6 +110,10 @@ impl Fake {
     }
 }
 impl SearchBackend for Fake {
+    fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+        Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
+    }
+
     fn start(
         &mut self,
         view: &str,
@@ -468,7 +472,12 @@ fn uncertain_start_and_unconfirmed_cleanup_block_automatic_retry() {
         "cleanup-pending"
     );
     assert!(mcp::resume(&run.state).is_err());
-    assert!(mcp::recover_native_cleanup(&run.state, &mut backend).is_err());
+    assert_eq!(
+        mcp::recover_native_cleanup(&run.state, &mut backend)
+            .unwrap()
+            .status,
+        "cleanup-pending"
+    );
     assert_eq!(backend.starts.len(), 1);
     assert_eq!(backend.stops, 0);
     let run = Run::new(Transport::Native, 4);

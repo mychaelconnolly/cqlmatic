@@ -494,6 +494,7 @@ struct MockBackend {
     cleanup_waits: Vec<Duration>,
     expiry_waits: Option<Vec<Duration>>,
     expiry_wall_time: Option<time::OffsetDateTime>,
+    expiry_start_delay: Option<Duration>,
     expiry_checkpoint: Option<PathBuf>,
     cleanup_checkpoint: Option<PathBuf>,
     cancel_cleanup_wait: bool,
@@ -554,6 +555,9 @@ impl SearchBackend for MockBackend {
             std::thread::sleep(delay);
         }
         if self.fail_on_start_call == Some(call) {
+            if let Some(delay) = self.expiry_start_delay {
+                self.cleanup_clock = Some(self.cleanup_now() + delay);
+            }
             self.fail_on_start_call = None;
             let code = self.start_error_code.unwrap_or("HTTP_START_AMBIGUOUS");
             return Err(Diagnostic::error(code, "synthetic start failure"));
@@ -2198,7 +2202,7 @@ fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credential
     assert!(!lookup.exists());
 
     let status = discover(&["--execute", "--cleanup-status"], 0);
-    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 1);
+    assert_eq!(status["cleanup_summary"]["start_expiry_available"], 1);
     let summary = discover(&["--execute", "--write-lookup", "lookup.json"], 0);
     assert_eq!(summary["redacted"], true);
     assert!(Path::new(summary["lookup_file"].as_str().unwrap()) == lookup.canonicalize().unwrap());
@@ -2253,9 +2257,9 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
     );
     assert_eq!(
         mcp::recover_native_cleanup(&run.state, &mut backend)
-            .unwrap_err()
-            .code,
-        "DISCOVERY_CLEANUP_PENDING"
+            .unwrap()
+            .status,
+        "cleanup-pending"
     );
     assert_eq!(backend.starts.len(), 2);
     assert_eq!(backend.stops, vec!["native-job-1"]);
@@ -2266,7 +2270,7 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
     assert_eq!(status["redacted"], true);
     assert_eq!(status["cleanup_summary"]["pending_total"], 1);
     assert_eq!(status["cleanup_summary"]["automatic_cleanup_available"], 0);
-    assert_eq!(status["cleanup_summary"]["manual_settlement_required"], 1);
+    assert_eq!(status["cleanup_summary"]["start_expiry_available"], 1);
     assert_eq!(status["cleanup_summary"]["api_confirmed_cleanups"], 1);
     assert_eq!(
         status["pending_attempts"][0]["dispatch_phase"],
@@ -2274,7 +2278,7 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
     );
     assert_eq!(
         status["pending_attempts"][0]["cleanup_state"],
-        "unknown-dispatch-lookup-required"
+        "start-expiry-available"
     );
     assert!(!status_text.contains("00000000000000000000000000000000"));
     assert!(!status_text.contains("native-job-1"));
@@ -3459,13 +3463,9 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
             !pending_action.contains("run `--resume` separately"),
             "{pending_action}"
         );
-        assert!(pending_action.contains("unavailable"), "{pending_action}");
+        assert!(pending_action.contains("--resume"), "{pending_action}");
         assert!(
-            !pending_action.contains("Resuming after settlement"),
-            "{pending_action}"
-        );
-        assert!(
-            pending_action.contains("new state and receipt paths"),
+            pending_action.contains("attempt budget is exhausted"),
             "{pending_action}"
         );
 
@@ -3675,8 +3675,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     };
 
     // 1. Lost start (HTTP_START_AMBIGUOUS on attempt 2 after attempt 1 completed with audit key):
-    // --resume reports DISCOVERY_CLEANUP_PENDING before AUTH_MISSING / AUTH_FILE, exposes no
-    // sensitive identifiers, preserves checkpoint bytes, and never dispatches a second search.
+    // A plain invocation reports the pending attempt without credentials or sensitive identifiers.
     let run = Run::new(Transport::Native, 4);
     let mut backend = MockBackend {
         fail_on_start_call: Some(2),
@@ -3692,12 +3691,8 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     let keys = backend.audit_keys.clone().unwrap();
     let before_bytes = fs::read(&run.state).unwrap();
 
-    // With and without `--resume`, and without usable credentials, the command says the same.
-    for args in [
-        &[][..],
-        &["--resume"],
-        &["--resume", "--credentials-file", "missing-creds.json"],
-    ] {
+    {
+        let args = &[];
         let step = cli_discover(&run.directory, &run.state, args, 3);
         assert_eq!(step["status"], "cleanup-pending", "{args:?}");
         assert_eq!(step["answered"], 1);
@@ -3709,12 +3704,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         let said = &step["diagnostics"][0];
         assert_eq!(said["code"], "DISCOVERY_CLEANUP_PENDING", "{args:?}");
         let said = said["message"].as_str().unwrap();
-        for part in [
-            "--write-lookup",
-            "--settle-native",
-            "correlate",
-            "Resuming after settlement runs the unanswered search again.",
-        ] {
+        for part in ["--resume", "expiry", "stays charged"] {
             assert!(said.contains(part), "{part}: {said}");
         }
         assert!(!said.contains("00000000000000000000000000000000"), "{said}");
@@ -3722,7 +3712,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
 
     // 2. Crash after reserve (status="needs-probes", dispatch_phase="reserved", job_id=None):
-    // --resume reports DISCOVERY_CLEANUP_PENDING before credential errors without modifying state.
+    // A plain invocation reports the pending start without changing the reserved attempt.
     let crashed = Run::new(Transport::Native, 4);
     let mut crash_backend = MockBackend {
         crash_on_start_call: Some(1),
@@ -3735,8 +3725,8 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         .is_err()
     );
     let attempts = crashed.saved()["session"]["attempts"].clone();
-    for args in [&["--resume"][..], &[]] {
-        let step = cli_discover(&crashed.directory, &crashed.state, args, 3);
+    {
+        let step = cli_discover(&crashed.directory, &crashed.state, &[], 3);
         assert_eq!(step["status"], "cleanup-pending");
         assert_eq!(step["diagnostics"][0]["code"], "DISCOVERY_CLEANUP_PENDING");
         assert_eq!(crashed.saved()["session"]["attempts"], attempts);
@@ -3779,13 +3769,10 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     // After restart (fresh inspect + CLI cleanup-status), accepted capture and pending attempt
     // remain intact.
     let after_failed = cli_discover(&run.directory, &run.state, &["--cleanup-status"], 0);
-    assert_eq!(
-        after_failed["cleanup_summary"]["manual_settlement_required"],
-        1
-    );
+    assert_eq!(after_failed["cleanup_summary"]["start_expiry_available"], 1);
     assert_eq!(after_failed["cleanup_summary"]["api_confirmed_cleanups"], 1);
     assert_eq!(
-        cli_discover(&run.directory, &run.state, &["--resume"], 3)["diagnostics"][0]["code"],
+        cli_discover(&run.directory, &run.state, &[], 3)["diagnostics"][0]["code"],
         "DISCOVERY_CLEANUP_PENDING"
     );
 
@@ -3928,8 +3915,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     );
 
     // 6. Terminal failed run with an unresolved unknown-job attempt still reports
-    // DISCOVERY_CLEANUP_PENDING before credential errors on --resume, never recommends --resume,
-    // and settles with NotStarted evidence while preserving status="failed".
+    // expiry guidance and settles with exact evidence while preserving status="failed".
     let failed_pending = Run::new(Transport::Native, 3);
     let mut fp_backend = MockBackend {
         fail_on_start_call: Some(1),
@@ -3959,30 +3945,10 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     assert_eq!(fp_status["completion_outcome"], Value::Null);
     assert_eq!(fp_status["active_pack_updated"], false);
     let fp_next = fp_status["next_action"].as_str().unwrap();
-    assert!(fp_next.contains("--settle-native"), "{fp_next}");
+    assert!(fp_next.contains("--resume"), "{fp_next}");
     assert!(fp_next.contains("terminal failure"), "{fp_next}");
     assert!(!fp_next.contains("run `--resume` separately"), "{fp_next}");
     assert!(!fp_next.contains("Resuming after settlement"), "{fp_next}");
-
-    let fp_resume_err = cli_discover(
-        &failed_pending.directory,
-        &failed_pending.state,
-        &["--resume"],
-        2,
-    );
-    assert_eq!(
-        fp_resume_err["diagnostics"][0]["code"],
-        "DISCOVERY_CLEANUP_PENDING"
-    );
-    let fp_resume_text = fp_resume_err["diagnostics"][0]["message"].as_str().unwrap();
-    assert!(
-        !fp_resume_text.contains("Resuming after settlement"),
-        "{fp_resume_text}"
-    );
-    assert!(
-        fp_resume_text.contains("new state and receipt paths"),
-        "{fp_resume_text}"
-    );
 
     let fp_lookup_path = failed_pending.directory.join("fp-lookup.json");
     cli_discover(
@@ -4067,7 +4033,8 @@ fn lost_start_waits_with_the_search_clock_closed_and_pauses_with_its_cause() {
     let mut backend = MockBackend {
         fail_on_start_call: Some(2),
         start_error_code: Some("HTTP_TRANSPORT"),
-        start_delay: Some(Duration::from_millis(25)),
+        expiry_start_delay: Some(Duration::from_secs(12)),
+        use_wall_time: true,
         expiry_wall_time: Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
         expiry_checkpoint: Some(run.state.clone()),
         ..expiry_backend()
@@ -4088,7 +4055,11 @@ fn lost_start_waits_with_the_search_clock_closed_and_pauses_with_its_cause() {
     let saved = run.saved();
     assert_eq!(saved["session"]["attempts"][1]["outcome"], "start-expired");
     assert_eq!(
-        saved["session"]["periods"][1]["end"],
+        saved["session"]["periods"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["end"],
         saved["session"]["attempts"][1]["dispatch_ended_at"]
     );
     assert_eq!(mcp::resumable_info(&run.state).unwrap()["attempts"], 2);
@@ -4099,10 +4070,19 @@ fn lost_start_waits_with_the_search_clock_closed_and_pauses_with_its_cause() {
     assert_eq!(backend.starts.len(), 3);
     assert_eq!(backend.starts[1], backend.starts[2]);
     mcp::inspect_completed_report(&run.state).unwrap();
+
+    let mut invalid = run.saved();
+    invalid["session"]["attempts"][1]["job_id"] = json!("unconfirmed-job");
+    invalid["session"]["attempts"][1]["dispatch_phase"] = json!("job-started");
+    run.save(&invalid);
+    assert_eq!(
+        mcp::inspect_state(&run.state).unwrap_err().code,
+        "MCP_STATE_TAMPERED"
+    );
 }
 
 #[test]
-fn interrupted_expiry_status_is_read_only_and_resume_waits_from_the_end_of_dispatch() {
+fn interrupted_expiry_status_is_read_only_and_resume_handles_clock_changes() {
     let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
@@ -4121,12 +4101,12 @@ fn interrupted_expiry_status_is_read_only_and_resume_waits_from_the_end_of_dispa
     let before = fs::read(&run.state).unwrap();
     let ended = attempt_time(&run, 0, "dispatch_ended_at");
     let status = cleanup_status_cli(&run);
-    let expiry = status["pending_attempts"][0]["expires_at"]
+    let skip_wait_at = status["pending_attempts"][0]["resume_without_wait_at"]
         .as_str()
         .unwrap();
     assert_eq!(
-        cqlmatic::environment::parse_time(expiry).unwrap(),
-        ended + time::Duration::seconds(120)
+        cqlmatic::environment::parse_time(skip_wait_at).unwrap(),
+        ended + time::Duration::minutes(10)
     );
     let next = status["next_action"].as_str().unwrap();
     assert!(
@@ -4135,52 +4115,51 @@ fn interrupted_expiry_status_is_read_only_and_resume_waits_from_the_end_of_dispa
     );
     assert_eq!(fs::read(&run.state).unwrap(), before);
 
-    backend.expiry_wall_time = Some(ended + time::Duration::seconds(119));
-    backend.cancel_cleanup_wait = false;
-    assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
-    assert_eq!(
-        backend.expiry_waits.unwrap(),
-        [Duration::from_secs(120), Duration::from_secs(1)]
+    // A clock correction in either direction must not shorten the wait. A saved
+    // end at least ten minutes ago allows immediate settlement.
+    for (seconds, waits) in [(-180, 1), (180, 1), (599, 1), (600, 0), (86400, 0)] {
+        fs::write(&run.state, &before).unwrap();
+        backend.expiry_wall_time = Some(ended + time::Duration::seconds(seconds));
+        backend.cancel_cleanup_wait = false;
+        backend.expiry_waits = Some(vec![]);
+        assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
+        assert_eq!(
+            backend.expiry_waits.as_ref().unwrap(),
+            &vec![Duration::from_secs(120); waits]
+        );
+        assert_eq!(backend.starts.len(), 1);
+        let settled = cleanup_status_cli(&run);
+        assert_eq!(settled["cleanup_summary"]["expired_starts"], 1);
+        assert_eq!(settled["cleanup_summary"]["api_confirmed_cleanups"], 0);
+        assert_eq!(settled["settled_attempts"][0]["outcome"], "start-expired");
+    }
+}
+
+#[test]
+fn reserved_start_requires_a_full_wait_even_the_next_day() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: None,
+        crash_on_start_call: Some(1),
+        ..expiry_backend()
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_native(&run.state, &mut backend)
+        }))
+        .is_err()
     );
-    assert_eq!(backend.starts.len(), 1);
+    let dispatched = attempt_time(&run, 0, "dispatched_at");
+    backend.expiry_wall_time = Some(dispatched + time::Duration::days(1));
+    assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
+    assert_eq!(backend.expiry_waits.unwrap(), [Duration::from_secs(120)]);
     assert_eq!(
         run.saved()["session"]["attempts"][0]["outcome"],
         "start-expired"
     );
-}
-
-#[test]
-fn reserved_start_gets_its_request_window_before_expiry() {
-    let _lock = cli_support::lock_signal(&SIGNAL);
-    network::CANCELLED.store(false, Ordering::Relaxed);
-    for elapsed in [179, 180, 181, -30] {
-        let run = Run::new(Transport::Native, 4);
-        let mut backend = MockBackend {
-            fail_on_start_call: None,
-            crash_on_start_call: Some(1),
-            ..expiry_backend()
-        };
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mcp::run_native(&run.state, &mut backend)
-            }))
-            .is_err()
-        );
-        let dispatched = attempt_time(&run, 0, "dispatched_at");
-        backend.expiry_wall_time = Some(dispatched + time::Duration::seconds(elapsed));
-        assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
-        let expected = match elapsed {
-            179 => vec![Duration::from_secs(1)],
-            -30 => vec![Duration::from_secs(120)],
-            _ => vec![],
-        };
-        assert_eq!(backend.expiry_waits.unwrap(), expected, "{elapsed}");
-        assert_eq!(
-            run.saved()["session"]["attempts"][0]["outcome"],
-            "start-expired"
-        );
-        assert_eq!(mcp::resumable_info(&run.state).unwrap()["attempts"], 1);
-    }
+    assert_eq!(mcp::resumable_info(&run.state).unwrap()["attempts"], 1);
 }
 
 #[test]
@@ -4235,7 +4214,8 @@ fn start_expiry_never_replaces_saved_job_cleanup_or_resumes_old_plans() {
     backend.expiry_waits = None;
     mcp::run_native(&run.state, &mut backend).unwrap();
     let mut saved = run.saved();
-    saved["discovery_algorithm"] = json!("bounded-discovery-v7");
+    saved["producer_version"] = json!("0.1.19");
+    saved["discovery_algorithm"] = json!("bounded-discovery-v6");
     saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
     run.save(&saved);
     let before = fs::read(&run.state).unwrap();
@@ -4248,4 +4228,175 @@ fn start_expiry_never_replaces_saved_job_cleanup_or_resumes_old_plans() {
         "MCP_STATE_PRODUCER"
     );
     assert_eq!(fs::read(&run.state).unwrap(), before);
+}
+
+#[test]
+fn cli_resume_records_expiry_before_it_needs_credentials() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run, Some(3));
+    let output = cli_support::command_in(&run.directory)
+        .args(["env", "discover", "--execute", "--state"])
+        .arg(&run.state)
+        .args(["--resume", "--credentials-file", "missing.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let step: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(step["status"], "paused");
+    assert_eq!(step["diagnostics"][0]["code"], "AUTH_FILE");
+    assert_eq!(step["cost"]["searches"]["used"], 1);
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["outcome"],
+        "start-expired"
+    );
+}
+
+#[test]
+fn cli_resume_of_last_lost_start_reports_exhaustion_without_credentials() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let mut request = mcp::resumable_request(&Run::new(Transport::Native, 4).state).unwrap();
+    request.sources.clear();
+    request.census = true;
+    request.scout_only = true;
+    request.scout_repository = Some("search-all".into());
+    request.max_queries = 1;
+    let run = Run::with_request(Transport::Native, request);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        mcp::run_native(&run.state, &mut backend).unwrap().status,
+        "cleanup-pending"
+    );
+    age_native_checkpoint(&run, Some(3));
+    let output = cli_support::command_in(&run.directory)
+        .args(["env", "discover", "--execute", "--state"])
+        .arg(&run.state)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    let step = native_failure_report(&output);
+    assert_eq!(step["cost"]["searches"]["used"], 1);
+    let diagnostic = step["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        diagnostic.contains("attempt budget exhausted"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["outcome"],
+        "start-expired"
+    );
+}
+
+#[test]
+fn inventory_imports_pack_census_and_quiet_proofs_after_expiry() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for (census, quiet) in [(true, false), (false, true)] {
+        let request: DiscoverRequest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "census": census,
+            "sources": if census { json!([]) } else { json!([{"repo":"one"}]) },
+            "depth": "sources-only",
+            "max_queries": 4,
+            "max_seconds": 120
+        }))
+        .unwrap();
+        let run = Run::with_request(Transport::Native, request.clone());
+        let row = if quiet {
+            json!({"events": 0})
+        } else {
+            json!({"#repo":"one","#type":"sample","events":10})
+        };
+        let mut backend = MockBackend {
+            use_wall_time: true,
+            replies: Some((
+                "native-job-2",
+                vec![Ok(json!({
+                    "done": true, "cancelled": false, "metaData": {}, "events": [row]
+                }))]
+                .into_iter(),
+            )),
+            ..expiry_backend()
+        };
+        assert_eq!(
+            mcp::run_native(&run.state, &mut backend).unwrap().status,
+            "paused"
+        );
+        mcp::resume(&run.state).unwrap();
+        let done = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(
+            done.status,
+            if quiet { "failed" } else { "complete" },
+            "{done:?}"
+        );
+        assert_eq!(
+            run.saved()["session"]["attempts"][0]["outcome"],
+            "start-expired"
+        );
+        let inv_state = run.directory.join("inventory").join("state.json");
+        let inv = |action: Value| {
+            let input = run.directory.join("action.json");
+            fs::write(
+                &input,
+                serde_json::to_vec(&json!({"schema_version": 1, "action": action})).unwrap(),
+            )
+            .unwrap();
+            let output = cli_support::command_in(&run.directory)
+                .args(["env", "inventory", "--json", "--state"])
+                .arg(&inv_state)
+                .arg("--request")
+                .arg(input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        if census {
+            inv(json!({"kind":"init"}));
+            inv(json!({"kind":"set-discovery-mode","mode":"full"}));
+            let scout = inv(json!({"kind":"import-native-scout","proof_file":run.state}));
+            assert_eq!(scout["status"]["scouting"], "done", "{scout}");
+        }
+        inv(json!({
+            "kind":"confirm-target", "environment":request.environment,
+            "scope":"selected-sources", "expected_sources":[{"repo":"one"}],
+            "context":"Synthetic proof import"
+        }));
+        if quiet {
+            let result = inv(json!({"kind":"import-quiet-run","proof_file":run.state}));
+            assert_eq!(
+                result["action"]["quiet_source_ids"],
+                json!([discovery::source_id(&request.sources[0])]),
+                "{result}"
+            );
+        } else {
+            let result = inv(json!({
+                "kind":"import-pack","mode":"update","pack_file":run.pack,"native_proof_file":run.state,
+            }));
+            assert!(
+                result["status"]["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| source["native_measurement"].is_object()),
+                "{result}"
+            );
+        }
+    }
 }

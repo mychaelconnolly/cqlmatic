@@ -2700,7 +2700,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 } else {
                     if !mcp_mode {
                         return Err(input_error(
-                            "--settle-cancelled is for hosted --mcp checkpoints; native runs use --execute --resume for saved job IDs or --settle-native FILE for unknown dispatches.",
+                            "--settle-cancelled is for hosted --mcp checkpoints. Use --execute --state STATE --resume to recover a native attempt.",
                         ));
                     }
                     let pair = settle_cancelled.expect("control checked");
@@ -2814,8 +2814,15 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         "This discovery belongs to the MCP host; use --mcp.",
                     ));
                 }
+                let mut in_flight = info["in_flight"] == true;
                 if !initializing {
-                    match run_offline_native_state(&state, resume) {
+                    let offline = run_offline_native_state(&state, resume).and_then(|step| {
+                        if step.is_none() && in_flight {
+                            in_flight = mcp::resumable_info(&state)?["in_flight"] == true;
+                        }
+                        Ok(step)
+                    });
+                    match offline {
                         Ok(Some(step)) => return emit_native_discovery(&state, step),
                         Ok(None) => {}
                         Err(diagnostic) => {
@@ -2826,7 +2833,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         }
                     }
                 }
-                if !initializing && info["in_flight"] != true {
+                if !initializing && !in_flight {
                     admit(&request)?;
                 }
                 install_cancel()?;
@@ -2835,7 +2842,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     &request.environment,
                 ) {
                     Ok(credentials) => credentials,
-                    Err(diagnostic) if resume || info["in_flight"] == true => {
+                    Err(diagnostic) if resume || in_flight => {
                         let step = mcp::native_resume_sign_in_error(&state, diagnostic)
                             .or_else(|d| mcp::native_checkpoint_error(&state, d))?;
                         return emit_native_discovery(&state, step);
@@ -2848,10 +2855,8 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     audit_correlation,
                     no_audit_correlation,
                 )?;
-                let result = if resume || info["in_flight"] == true {
-                    resume_native_discovery(&state, info["in_flight"] == true, &mut client, || {
-                        admit(&request)
-                    })?
+                let result = if resume || in_flight {
+                    resume_native_discovery(&state, in_flight, &mut client, || admit(&request))?
                 } else {
                     mcp::run_native(&state, &mut client)?
                 };
@@ -3025,6 +3030,22 @@ fn run_offline_native_state(
     let manual = cleanup["cleanup_summary"]["manual_settlement_required"]
         .as_u64()
         .unwrap_or(0);
+
+    let expires = cleanup["cleanup_summary"]["start_expiry_available"]
+        .as_u64()
+        .unwrap_or(0);
+    if resume && automatic == 0 && expires > 0 {
+        install_cancel()?;
+        let mut guard = OfflineNativeGuard;
+        let step = mcp::recover_native_cleanup(state, &mut guard)?;
+        if step.status != "paused" || network::CANCELLED.load(Ordering::Relaxed) {
+            return Ok(Some(step));
+        }
+        if step.cost.searches.used >= step.cost.searches.limit as usize {
+            return resume_native_discovery(state, false, &mut guard, || Ok(())).map(Some);
+        }
+        return Ok(None);
+    }
 
     if resume && status == "failed" && manual > 0 && automatic == 0 {
         let guidance = cleanup["next_action"]
