@@ -781,7 +781,7 @@ fn unqualified_array_metadata_cannot_grant_strict_grounding() {
     assert_eq!(kept["description"], "A description");
     assert_eq!(kept["schema_variant"], "Example schema");
     assert_eq!(result.pack.data.fields[1]["data_type"], "string");
-    let query = "#repo=example_repo #type=example_type | array:length(items)";
+    let query = "#repo=example_repo #type=example_type | array:length(\"items[]\")";
     for pack in [&old, &input, &result.pack] {
         strict(&workflow, pack, query, 1, "needs-context");
     }
@@ -2089,7 +2089,7 @@ fn array_measured(
 #[test]
 fn rejected_scalar_observation_preserves_unknown_array_path_metadata() {
     let workflow = Workflow::new();
-    let query = "#repo=example_repo #type=example_type | array:length(items)";
+    let query = "#repo=example_repo #type=example_type | array:length(\"items[]\")";
     let mut old = array_measured(10, 9, "items[]", "unknown", None, "prov:newer");
     old.data.fields[0]["is_array"] = Value::Null;
     reseal(&mut old);
@@ -2183,7 +2183,7 @@ fn compatible_scalar_declarations_enrich_metadata_without_replacing_observations
 #[test]
 fn dated_array_shape_preserves_qualified_true_and_false_without_promoting_declarations() {
     let workflow = Workflow::new();
-    let query = "#repo=example_repo #type=example_type | array:length(items)";
+    let query = "#repo=example_repo #type=example_type | array:length(\"items[]\")";
 
     // 1. Qualified observed array variants survive newer unknown replacements across both
     //    direct import_update and cumulative workflow round-trip + idempotent replay.
@@ -2496,14 +2496,14 @@ fn dated_array_shape_preserves_qualified_true_and_false_without_promoting_declar
     strict(
         &workflow,
         &multi.pack,
-        "#repo=alpha_repo #type=alpha_type | array:length(items)",
+        "#repo=alpha_repo #type=alpha_type | array:length(\"items[]\")",
         0,
         "ready",
     );
     strict(
         &workflow,
         &multi.pack,
-        "#repo=beta_repo #type=beta_type | array:length(items)",
+        "#repo=beta_repo #type=beta_type | array:length(\"items[]\")",
         1,
         "needs-context",
     );
@@ -2512,7 +2512,7 @@ fn dated_array_shape_preserves_qualified_true_and_false_without_promoting_declar
 #[test]
 fn contradictory_array_shape_resolves_conservatively_and_surfaces_in_update() {
     let workflow = Workflow::new();
-    let query = "#repo=example_repo #type=example_type | array:length(items)";
+    let query = "#repo=example_repo #type=example_type | array:length(\"items[]\")";
 
     // 1. Self-contradictory incoming (`data_type: "array"` + `is_array: false`) on matched and
     //    unmatched items[] records, plus self-contradictory retained records updated by unknown.

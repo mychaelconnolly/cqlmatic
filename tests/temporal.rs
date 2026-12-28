@@ -119,7 +119,7 @@ fn named_queries_attributes_and_links_round_trip_through_public_generation() {
 #[test]
 fn correlation_contexts_and_temporal_references_are_checked() {
     for q in [
-        "correlate(A:{true})",
+        "correlate(A:{true},B:{@timestamp <=> A.@timestamp})",
         "correlate(A:{user=* | lower(user,as=normal)} include:[normal], B:{user <=> A.normal},within=5m)",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A -5s\"],within=1m)",
         "correlate(A:{true},aggregation=[N:{groupBy(user) | head(1) | _count>0}])",
@@ -159,7 +159,7 @@ fn correlation_contexts_and_temporal_references_are_checked() {
         "correlate(A:{true},aggregation=[N:{head(5)}])",
         "correlate(A:{true},aggregation=[N:{count() | split(_events)}])",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1month\"])",
-        "correlate(A:{true} after:\"A\")",
+        "correlate(A:{true} after:\"A\",B:{@timestamp <=> A.@timestamp})",
         "correlate(A:{case {* | user <=> B.user}},B:{true})",
     ] {
         let r = check(q, false);
@@ -203,7 +203,10 @@ fn correlation_exports_preserve_each_source_and_unknown_shapes() {
             .iter()
             .any(|m| m.contains("user: not exported"))
     );
-    let r = check("correlate(A:{user=*} include:*) | select(A.unknown)", true);
+    let r = check(
+        "correlate(A:{user=*} include:*,B:{@timestamp <=> A.@timestamp}) | select(A.unknown)",
+        true,
+    );
     assert_eq!(r.outcome, Outcome::NeedsContext);
     assert!(r.grounding.missing.iter().any(|m| m.contains("A.unknown")));
     let r = check(
@@ -223,17 +226,21 @@ fn correlation_exports_preserve_each_source_and_unknown_shapes() {
 #[test]
 fn correlation_inherits_prefix_without_leaking_between_queries() {
     for q in [
-        "#repo=other | correlate(A:{user=*})",
-        "#repo=example | drop([user]) | correlate(A:{user=*})",
-        "#repo=example | correlate(A:{local:=1},B:{local=*})",
+        "#repo=other | correlate(A:{user=*},B:{@timestamp <=> A.@timestamp})",
+        "#repo=example | drop([user]) | correlate(A:{user=*},B:{@timestamp <=> A.@timestamp})",
+        "#repo=example | correlate(A:{local:=1},B:{local=* | @timestamp <=> A.@timestamp})",
     ] {
         assert_eq!(check(q, true).outcome, Outcome::NeedsContext, "{q}");
     }
     assert_eq!(
-        check("alias:=1 | correlate(A:{alias=*})", true).outcome,
+        check(
+            "alias:=1 | correlate(A:{alias=*},B:{alias <=> A.alias})",
+            true
+        )
+        .outcome,
         Outcome::Ready
     );
-    let mut req: GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{"repo":"other"},"steps":[{"op":"call","function":"correlate","args":[{"value":{"kind":"named-query","name":"A","plan":{"source":{},"filters":[{"op":"exists","field":"user"}]}}}]}]}}})).unwrap();
+    let mut req: GenerateRequest=serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{"source":{"repo":"other"},"steps":[{"op":"call","function":"correlate","args":[{"value":{"kind":"named-query","name":"A","plan":{"source":{},"filters":[{"op":"exists","field":"user"}]}}},{"value":{"kind":"named-query","name":"B","plan":{"source":{},"steps":[{"op":"link","field":"@timestamp","to":"A","key":"@timestamp"}]}}}]}]}}})).unwrap();
     req.context.require_observed = true;
     let pack: Pack =
         serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
@@ -242,7 +249,7 @@ fn correlation_inherits_prefix_without_leaking_between_queries() {
         Outcome::NeedsContext
     );
     let r = check(
-        "select(user) | correlate(A:{true} include:*) | select(A.user)",
+        "select(user) | correlate(A:{true} include:*,B:{user <=> A.user}) | select(A.user)",
         false,
     );
     assert!(
@@ -254,7 +261,7 @@ fn correlation_inherits_prefix_without_leaking_between_queries() {
 
 #[test]
 fn unknown_correlation_columns_do_not_prove_absence_or_entire_array_ownership() {
-    let prefix = "correlate(A:{#repo=example | user=*} include:*)";
+    let prefix = "correlate(A:{#repo=example | user=*} include:*,B:{@timestamp <=> A.@timestamp})";
     for tail in [
         r#"s:="x" | splitString(s,by=",",as="A.parts") | "A.parts[3]"=*"#,
         r#"case { A.@timestamp=123456789 | "A.secret":=1; * } | "A.secret"=*"#,
@@ -280,7 +287,7 @@ fn unknown_correlation_columns_do_not_prove_absence_or_entire_array_ownership() 
             "{tail}"
         );
     }
-    let q = r#"correlate(A:{#repo=example | user=*} include:[user]) | "A.items[0]":=1 | array:eval("A.items[]",asArray="out[]",var=x,function={out:=x}) | out[0]=*"#;
+    let q = r#"correlate(A:{#repo=example | user=*} include:[user],B:{@timestamp <=> A.@timestamp}) | "A.items[0]":=1 | array:eval("A.items[]",asArray="out[]",var=x,function={out:=x}) | out[0]=*"#;
     assert_eq!(check(q, true).outcome, Outcome::Ready);
 }
 
@@ -301,7 +308,7 @@ fn correlation_placement_links_and_single_row_proof_follow_effects() {
     }
     assert_eq!(
         check(
-            "defineTable({correlate(A:{true})},name=\"t\",include=*) | readFile(table=\"t\")",
+            "defineTable({correlate(A:{true},B:{@timestamp <=> A.@timestamp})},name=\"t\",include=*) | readFile(table=\"t\")",
             false
         )
         .outcome,
@@ -379,7 +386,7 @@ fn correlation_collection_requires_a_single_row_bound() {
 fn ambiguous_time_contracts_retain_coverage_and_runtime_uncertainty() {
     for q in [
         "series(user,maxpause=1month)",
-        "correlate(A:{true},sequence=true,jitterTolerance=0s)",
+        "correlate(A:{true},B:{@timestamp <=> A.@timestamp},sequence=true,jitterTolerance=0s)",
     ] {
         let r = check(q, false);
         assert_eq!(r.outcome, Outcome::Unsupported);
@@ -401,7 +408,7 @@ fn ambiguous_time_contracts_retain_coverage_and_runtime_uncertainty() {
         "within=1m",
     ] {
         let q = format!(
-            "correlate(A:{{true}},B:{{true}},sequence=true,{options},aggregation=[N:{{count()}} after:\"B\" before:\"A\"])"
+            "correlate(A:{{true}},B:{{@timestamp <=> A.@timestamp}},sequence=true,{options},aggregation=[N:{{count()}} after:\"B\" before:\"A\"])"
         );
         let r = check(&q, false);
         assert_eq!(r.outcome, accepted_outcome(&r), "{q}: {:?}", r.diagnostics);
