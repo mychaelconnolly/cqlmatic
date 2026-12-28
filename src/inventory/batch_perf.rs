@@ -84,7 +84,11 @@ pub(super) fn parse_parser_fields(
     }
     let name = string("name").unwrap_or_else(|| id.into());
     let script = string("script").ok_or_else(|| {
-        fail("Native parser resource needs a script string; unsupported shapes remain pending.")
+        if parser.contains_key("yaml_template") {
+            fail("Import needs the JSON parser definition with a script string. Save the response from `cqlmatic env parsers --environment FILE --id ID` without --template.")
+        } else {
+            fail("Native parser resource needs a script string; unsupported shapes remain pending.")
+        }
     })?;
     let tags: Vec<String> = parser
         .get("fields_to_tag")

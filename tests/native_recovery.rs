@@ -2099,6 +2099,7 @@ fn protected_lookup_distinguishes_a_query_comment_from_an_earlier_metadata_tag()
     let lookup = binding_from_lookup(&output);
     assert_eq!(lookup.audit_key.as_deref(), Some(key.as_str()));
     assert!(lookup.dispatched_query.is_none());
+    assert!(!lookup.instructions.join(" ").contains("query.queryString="));
     assert_eq!(lookup.query, lookup.probe.query);
     assert!(!serde_json::to_string(&summary).unwrap().contains(&key));
     assert_eq!(backend.starts.len(), 1);
@@ -2308,8 +2309,13 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
     assert_eq!(lookup.settlement_binding.query_sha256, lookup.query_sha256);
     assert!(!status_text.contains(&keys[1]));
     assert!(!summary_text.contains(&keys[1]));
-    assert_eq!(lookup.instructions, summary.instructions);
     let guidance = lookup.instructions.join(" ");
+    assert!(guidance.contains(&format!(
+        r"query.queryString=/^\/\/ cqlmatic-attempt {}\n/",
+        keys[1]
+    )));
+    assert!(guidance.contains("permission to read Next-Gen SIEM audit logs"));
+    assert!(guidance.contains("parent account sees only its own searches"));
     assert!(guidance.contains("audit_key"));
     assert!(guidance.contains("dataspace.query"));
     assert!(guidance.contains("audit_view"));

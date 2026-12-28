@@ -17,6 +17,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use time::{
+    OffsetDateTime, PrimitiveDateTime,
+    format_description::{StaticFormatDescription, well_known::Rfc3339},
+};
 
 mod parser_key;
 pub use parser_key::ParserKeyStore;
@@ -24,6 +28,9 @@ pub use parser_key::ParserKeyStore;
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 const MAX_CREDENTIAL_BYTES: u64 = 16_384;
 const MAX_RESPONSE: u64 = 8_388_608;
+const HTTP_DATE_FORMAT: StaticFormatDescription = time::macros::format_description!(
+    "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,26 +368,64 @@ fn epoch_millis(s: &str) -> Result<i64, Diagnostic> {
         )
     })
 }
-fn retry_after(
-    value: Option<&str>,
-    now: time::OffsetDateTime,
-) -> Result<Option<Duration>, Diagnostic> {
-    let Some(value) = value else { return Ok(None) };
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Ok(Some(Duration::from_secs(seconds)));
+struct RetryAfter {
+    delay: Duration,
+    reset: Option<OffsetDateTime>,
+}
+
+impl RetryAfter {
+    fn reset_advice(&self) -> String {
+        self.reset
+            .and_then(|reset| reset.format(&Rfc3339).ok())
+            .map_or_else(String::new, |reset| format!(" Retry at or after {reset}."))
     }
-    let format = time::macros::format_description!(
-        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-    );
-    let date = time::PrimitiveDateTime::parse(value, format)
-        .map_err(|_| {
-            Diagnostic::error(
-                "HTTP_RETRY_AFTER",
-                "Unrecognized Retry-After value; no early retry was attempted.",
-            )
-        })?
-        .assume_utc();
-    Ok(Some((date - now).try_into().unwrap_or(Duration::ZERO)))
+}
+
+fn response_retry_after(response: &Response) -> Result<Option<RetryAfter>, Diagnostic> {
+    let standard = response.headers().get("Retry-After");
+    if let Some(value) = standard.and_then(|value| value.to_str().ok()) {
+        return Ok(Some(RetryAfter {
+            delay: standard_retry_after(value, OffsetDateTime::now_utc())?,
+            reset: None,
+        }));
+    }
+    if standard.is_some() || response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(None);
+    }
+    let now = response
+        .headers()
+        .get("Date")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_http_date(value).ok())
+        .unwrap_or_else(OffsetDateTime::now_utc);
+    let reset = response
+        .headers()
+        .get("X-RateLimit-RetryAfter")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .filter(|reset| *reset > now);
+    Ok(reset.map(|reset| RetryAfter {
+        delay: (reset - now).unsigned_abs(),
+        reset: Some(reset),
+    }))
+}
+
+fn parse_http_date(value: &str) -> Result<OffsetDateTime, time::error::Parse> {
+    PrimitiveDateTime::parse(value, HTTP_DATE_FORMAT).map(PrimitiveDateTime::assume_utc)
+}
+
+fn standard_retry_after(value: &str, now: OffsetDateTime) -> Result<Duration, Diagnostic> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Ok(Duration::from_secs(seconds));
+    }
+    let date = parse_http_date(value).map_err(|_| {
+        Diagnostic::error(
+            "HTTP_RETRY_AFTER",
+            "Unrecognized Retry-After value; no early retry was attempted.",
+        )
+    })?;
+    Ok((date - now).try_into().unwrap_or(Duration::ZERO))
 }
 fn response_json(response: Response) -> Result<Value, Diagnostic> {
     let content_length = response.content_length();
@@ -551,15 +596,8 @@ impl FalconClient {
             .map_err(auth_transport)?;
         if !response.status().is_success() {
             self.last_http_status = Some(response.status().as_u16());
-            self.last_oauth_retry_after = retry_after(
-                response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok()),
-                time::OffsetDateTime::now_utc(),
-            )
-            .ok()
-            .flatten();
+            let retry = response_retry_after(&response).ok().flatten();
+            self.last_oauth_retry_after = retry.as_ref().map(|retry| retry.delay);
             let status = response.status().as_u16();
             let advice = match status {
                 429 | 500..=599 => {
@@ -569,7 +607,12 @@ impl FalconClient {
             };
             return Err(Diagnostic::error(
                 "AUTH_REJECTED",
-                format!("OAuth returned HTTP {status}. {advice}"),
+                format!(
+                    "OAuth returned HTTP {status}. {advice}{}",
+                    retry
+                        .as_ref()
+                        .map_or_else(String::new, RetryAfter::reset_advice)
+                ),
             ));
         }
         let value = response_json(response).map_err(|d| {
@@ -693,23 +736,25 @@ impl FalconClient {
                         && (status.as_u16() == 429 || status.is_server_error())
                     {
                         retry += 1;
-                        let delay = retry_after(
-                            response
-                                .headers()
-                                .get("Retry-After")
-                                .and_then(|v| v.to_str().ok()),
-                            time::OffsetDateTime::now_utc(),
-                        )?
-                        .unwrap_or(Duration::from_millis(250 * retry));
-                        wait(delay, deadline)?;
+                        let after = response_retry_after(&response)?;
+                        let delay = after
+                            .as_ref()
+                            .map_or(Duration::from_millis(250 * retry), |after| after.delay);
+                        if let Err(mut diagnostic) = wait(delay, deadline) {
+                            if diagnostic.code == "HTTP_DEADLINE"
+                                && let Some(after) = after
+                            {
+                                diagnostic.message.push_str(&after.reset_advice());
+                            }
+                            return Err(diagnostic);
+                        }
                         continue;
                     }
                     if method == Method::DELETE {
-                        let retry_after = response
-                            .headers()
-                            .get("Retry-After")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned);
+                        let retry_after = response_retry_after(&response)
+                            .ok()
+                            .flatten()
+                            .map(|after| after.delay);
                         return serde_json::from_value(json!({
                             "status": status.as_u16(), "retry_after": retry_after,
                             "page": status.as_u16() == 200 && is_web_page(response),
@@ -722,6 +767,14 @@ impl FalconClient {
                         });
                     }
                     if !status.is_success() {
+                        let retry_advice = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            response_retry_after(&response)
+                                .ok()
+                                .flatten()
+                                .map_or_else(String::new, |after| after.reset_advice())
+                        } else {
+                            String::new()
+                        };
                         let detail = response_json(response)
                             .ok()
                             .map(|v| {
@@ -764,7 +817,8 @@ impl FalconClient {
                                     .collect::<String>()
                             })
                             .unwrap_or_default();
-                        let diagnostic = http_status_error(&method, status, &detail);
+                        let mut diagnostic = http_status_error(&method, status, &detail);
+                        diagnostic.message.push_str(&retry_advice);
                         if method == Method::POST {
                             self.last_start_phase =
                                 Some(if diagnostic.code == "HTTP_START_REJECTED" {
@@ -1630,7 +1684,7 @@ pub(crate) fn run_job_with_bounds(
 #[derive(Deserialize)]
 struct DeleteResponse {
     status: u16,
-    retry_after: Option<String>,
+    retry_after: Option<Duration>,
     page: bool,
 }
 
@@ -1640,12 +1694,7 @@ fn deletion_result(response: DeleteResponse) -> Result<(), CleanupFailure> {
     }
     let mut failure = CleanupFailure::from_http_status(response.status);
     if failure.retryable() {
-        failure.retry_after = retry_after(
-            response.retry_after.as_deref(),
-            time::OffsetDateTime::now_utc(),
-        )
-        .ok()
-        .flatten();
+        failure.retry_after = response.retry_after;
     }
     Err(failure)
 }
@@ -2282,6 +2331,149 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_poll_reports_the_reset_when_it_exceeds_the_deadline() {
+        let reset = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
+            429,
+            reset.unix_timestamp().to_string(),
+            String::new(),
+        )]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(failure.code, "HTTP_DEADLINE");
+        assert!(
+            failure.message.contains(
+                &reset
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()[..19]
+            )
+        );
+    }
+
+    #[test]
+    fn rate_limited_poll_waits_for_the_provider_reset() {
+        let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let (base, requests, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, reset.to_string(), "Date: invalid\r\n".into()),
+            MockReply::Json(200, json!({"done":true})),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let snapshot = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(snapshot["done"], true);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(time::OffsetDateTime::now_utc().unix_timestamp() >= reset);
+    }
+
+    #[test]
+    fn rate_limit_reset_is_a_fallback_for_429_only() {
+        let future = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
+        let (base, requests, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, future.clone(), "Retry-After: 0\r\n".into()),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(429, "yesterday".into(), String::new()),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(429, "1".into(), String::new()),
+            MockReply::Json(200, json!({})),
+            MockReply::Retry(503, future, String::new()),
+            MockReply::Json(200, json!({})),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        for _ in 0..4 {
+            client
+                .poll(
+                    "search-all",
+                    "example-job",
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap();
+        }
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn an_over_budget_retry_after_is_still_seconds() {
+        let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
+            429,
+            "1".into(),
+            "Retry-After: 1500\r\n".into(),
+        )]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .poll(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(failure.code, "HTTP_DEADLINE");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rate_limit_reset_reaches_sign_in_and_cleanup_backoff() {
+        let reset = (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string();
+        let (base, _, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, reset.clone(), String::new()),
+            MockReply::Retry(429, reset, String::new()),
+        ]);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        let failure = client.sign_in().unwrap_err();
+        assert!(failure.retry_after.unwrap() > CLEANUP_WINDOW);
+        assert!(failure.diagnostic.message.contains("Retry at or after"));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
+        let failure = client
+            .try_stop(
+                "search-all",
+                "example-job",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap_err();
+        assert!(failure.retry_after.unwrap() > CLEANUP_WINDOW);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn cleanup_retries_oauth_and_honors_only_valid_retry_delays() {
         struct CleanupClient {
             client: FalconClient,
@@ -2754,18 +2946,18 @@ mod tests {
         assert!(epoch_millis("2026-10-29T00:00:00.000001Z").is_err());
         let now = time::macros::datetime!(2026-10-29 00:00 UTC);
         assert_eq!(
-            retry_after(Some("3"), now).unwrap(),
-            Some(Duration::from_secs(3))
+            standard_retry_after("3", now).unwrap(),
+            Duration::from_secs(3)
         );
         assert_eq!(
-            retry_after(Some("Thu, 29 Oct 2026 00:00:07 GMT"), now).unwrap(),
-            Some(Duration::from_secs(7))
+            standard_retry_after("Thu, 29 Oct 2026 00:00:07 GMT", now).unwrap(),
+            Duration::from_secs(7)
         );
         assert_eq!(
-            retry_after(Some("Wed, 28 Oct 2026 23:59:59 GMT"), now).unwrap(),
-            Some(Duration::ZERO)
+            standard_retry_after("Wed, 28 Oct 2026 23:59:59 GMT", now).unwrap(),
+            Duration::ZERO
         );
-        assert!(retry_after(Some("eventually"), now).is_err());
+        assert!(standard_retry_after("eventually", now).is_err());
     }
     #[test]
     fn credentials_and_clouds_have_explicit_boundaries() {
@@ -2794,6 +2986,7 @@ mod tests {
         DropConnection,
         Raw(&'static [u8]),
         Json(u16, Value),
+        Retry(u16, String, String),
     }
 
     fn run_loopback_mock(
@@ -2836,6 +3029,12 @@ mod tests {
                     MockReply::Raw(bytes) => {
                         let _ = stream.write_all(bytes);
                         let _ = stream.flush();
+                    }
+                    MockReply::Retry(status, reset, extra_headers) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} Mock\r\nX-RateLimit-RetryAfter: {reset}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
                     }
                 }
             }
@@ -2937,6 +3136,33 @@ mod tests {
         let native = crate::mcp::Transport::Native;
         crate::mcp::init_resumable(request, &state, &pack, &receipt, native).unwrap();
         (folder, state)
+    }
+
+    #[test]
+    fn rate_limit_reset_with_server_clock_ahead_finishes_saved_run() {
+        let server_now = OffsetDateTime::now_utc() + time::Duration::seconds(180);
+        let server_date = server_now.format(HTTP_DATE_FORMAT).unwrap();
+        let (folder, state) = run_over_two_sources("server-clock-ahead", 2);
+        let mut replies = one_search();
+        replies.extend(one_search().into_iter().skip(1));
+        replies.insert(
+            5,
+            MockReply::Retry(
+                429,
+                (server_now.unix_timestamp() + 1).to_string(),
+                format!("Date: {server_date}\r\n"),
+            ),
+        );
+        let (base, requests, server) = run_loopback_mock(replies);
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5));
+        let started = Instant::now();
+        let step = crate::mcp::run_native(&state, &mut client).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", 2), "{step:?}");
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 8);
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]
