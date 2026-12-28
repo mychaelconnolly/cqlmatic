@@ -1823,6 +1823,7 @@ fn legacy_pending_inventory_vs_complete_listing_with_unrelated_work_or_open_pars
         mode: DiscoveryMode::Full,
         quick_depth: QuickDepth::SourcesAndFields,
         measured_fields: Default::default(),
+        measured_at: Default::default(),
         quiet_source_ids: vec![],
         events_source_ids: vec![],
         pruned_at: None,

@@ -570,6 +570,10 @@ fn delegated_cancel_proof_is_attempt_bound_and_retries_consume_budget() {
     fs::write(&proof, serde_json::to_vec(&evidence).unwrap()).unwrap();
     assert!(mcp::settle_cancelled(&run.state, &id, &proof).is_err());
     evidence["repository"] = json!("synthetic_view");
+    // Some tools print a digest in capital letters.
+    for key in ["request_sha256", "query_sha256"] {
+        evidence[key] = json!(evidence[key].as_str().unwrap().to_ascii_uppercase());
+    }
     fs::write(&proof, serde_json::to_vec(&evidence).unwrap()).unwrap();
     assert_eq!(
         mcp::settle_cancelled(&run.state, &id, &proof)
@@ -726,6 +730,94 @@ fn request_mutations_fail_closed() {
     foreign["request"]["environment"]["view"] = json!("foreign");
     run.save(&foreign);
     assert!(mcp::resume(&run.state).is_err());
+}
+
+fn request_with_contracts(parsers: &[(&str, &str)]) -> DiscoverRequest {
+    let contracts: Vec<_> = parsers
+        .iter()
+        .map(|(source, parser)| {
+            json!({"source":{"repo":source},"contract":{"source":"Synthetic export","parser":parser,
+                "retrieved_at":"2025-12-31T00:00:00Z","declared_fields":[parser],"fields_to_tag":[]}})
+        })
+        .collect();
+    serde_json::from_value(json!({"schema_version":1,
+        "environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic_view"},
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z",
+        "sources":[{"repo":"one"},{"repo":"two"}],"contracts":contracts,
+        "max_queries":50,"max_seconds":300}))
+    .unwrap()
+}
+
+#[test]
+fn two_parser_contracts_for_one_source_are_refused_before_any_search() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::with_request(
+        Transport::Mcp,
+        request_with_contracts(&[("one", "example-alpha"), ("two", "example-beta")]),
+    );
+    let profile = run.directory.join("profile");
+    fs::create_dir(&profile).unwrap();
+    for (first, second) in [
+        ("example-alpha", "example-beta"),
+        ("example-beta", "example-alpha"),
+    ] {
+        let request =
+            request_with_contracts(&[("one", first), ("two", "example-gamma"), ("one", second)]);
+        let named = |message: &str| {
+            for name in [first, second, "#repo=", "one"] {
+                assert!(message.contains(name), "{name}: {message}");
+            }
+            assert!(!message.contains("example-gamma"), "{message}");
+        };
+        for transport in [Transport::Mcp, Transport::Native] {
+            let state = run.directory.join("refused.json");
+            let refused = mcp::init_resumable(
+                request.clone(),
+                &state,
+                &run.directory.join("refused-pack.json"),
+                &run.directory.join("refused-receipt.json"),
+                transport,
+            )
+            .err()
+            .unwrap();
+            named(&refused.message);
+            assert!(!state.exists());
+        }
+        // The plan of a run without a state file says the same.
+        let file = run.directory.join("request.json");
+        fs::write(&file, serde_json::to_vec(&request).unwrap()).unwrap();
+        let output = cli_support::command_in(&profile)
+            .args(["env", "discover", "--request"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        named(&String::from_utf8_lossy(&output.stderr).replace('\\', ""));
+    }
+}
+
+#[test]
+fn a_saved_run_with_two_contracts_for_one_source_still_continues() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::with_request(
+        Transport::Mcp,
+        request_with_contracts(&[("one", "example-alpha")]),
+    );
+    let request = request_with_contracts(&[("one", "example-alpha"), ("one", "example-beta")]);
+    let mut saved = run.saved();
+    saved["request"] = serde_json::to_value(&request).unwrap();
+    saved["request_sha256"] = json!(sha256_hex(&serde_json::to_vec(&request).unwrap()));
+    saved["session"]["binding_sha256"] = json!(binding(&saved));
+    run.save(&saved);
+    mcp::inspect_state(&run.state).unwrap();
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    let answer = run.directory.join("answer.json");
+    fs::write(&answer, br#"{"result":[{"total":"10"}]}"#).unwrap();
+    let step = mcp::step_resumable(&run.state, &[(id, answer)]).unwrap();
+    assert_eq!(step.status, "needs-probes", "{:?}", step.diagnostics);
 }
 
 #[test]
@@ -2013,15 +2105,9 @@ fn only_a_relayed_run_gets_more_time() {
     }
 }
 
-#[test]
-fn a_run_that_an_earlier_release_ended_at_its_time_limit_stays_failed() {
-    let _lock = cli_support::lock_signal(&SIGNAL);
-    network::CANCELLED.store(false, Ordering::Relaxed);
-    let run = Run::new(Transport::Mcp, 3);
-    let id = run.probe();
-    mcp::dispatch(&run.state, &id).unwrap();
-    age_checkpoint(&run, Some(400));
-    let raw = br#"{"result":[{"events":"10"}]}"#;
+/// Saves the run as earlier releases did when the answer `raw` came after the time limit.
+fn end_too_late(run: &Run, raw: &[u8]) -> Value {
+    age_checkpoint(run, Some(400));
     let raw_hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut ended = run.saved();
     ended["status"] = json!("failed");
@@ -2032,6 +2118,17 @@ fn a_run_that_an_earlier_release_ended_at_its_time_limit_stays_failed() {
     attempt["terminal"] = json!({"file":run.directory.join("late.json"),"raw_hex":raw_hex,
         "raw_sha256":sha256_hex(raw),"exact_result_framing":true});
     run.save(&ended);
+    ended
+}
+
+#[test]
+fn a_run_that_an_earlier_release_ended_at_its_time_limit_stays_failed() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Mcp, 3);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    let mut ended = end_too_late(&run, br#"{"result":[{"events":"10"}]}"#);
     for reply in [
         mcp::resume(&run.state).unwrap(),
         mcp::resume_with(&run.state, Some(60)).unwrap(),
@@ -2601,6 +2698,85 @@ fn final_answers_pause_charged_attempts_and_resume_the_same_probe() {
             assert_eq!(run.answer(other).status, "complete");
             assert_eq!(run.saved()["session"]["attempts"][0], *attempt);
         }
+    }
+}
+
+/// One row that carries a count, but not the row of `count(as=events)`.
+fn answers_of_other_searches() -> [Value; 3] {
+    [
+        json!([{"#repo":"synthetic_repo","#type":"example-parser","events":"1"}]),
+        json!([{"events":"10","_count":"10"}]),
+        json!([{"_count":"10"}]),
+    ]
+}
+
+#[test]
+fn the_answer_of_another_search_is_no_volume() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for rows in answers_of_other_searches() {
+        let run = Run::new(Transport::Mcp, 4);
+        let id = run.probe();
+        mcp::dispatch(&run.state, &id).unwrap();
+        let file = run.directory.join("other.json");
+        fs::write(&file, json!({"result":rows}).to_string()).unwrap();
+        let output = mcp::step_resumable(&run.state, &[(id.clone(), file)]).unwrap();
+        assert_eq!((output.status, output.answered), ("paused", 0), "{rows}");
+        let message = &output.diagnostics[0].message;
+        assert!(message.contains("another search"), "{message}");
+        assert_eq!(
+            run.saved()["session"]["attempts"][0]["outcome"],
+            "completed-unusable"
+        );
+        // The right answer to the same search is still accepted.
+        assert_eq!(mcp::resume(&run.state).unwrap().probes[0]["probe_id"], id);
+        mcp::dispatch(&run.state, &id).unwrap();
+        assert_eq!(run.answer(&id).answered, 1);
+
+        let run = Run::new(Transport::Native, 4);
+        let mut backend = Fake::for_run(&run);
+        backend.answers.insert(id, rows.as_array().unwrap().clone());
+        let output = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((output.status, output.answered), ("failed", 0), "{rows}");
+        assert!(!run.pack.exists());
+    }
+}
+
+#[test]
+fn a_saved_run_that_accepted_such_an_answer_still_loads_and_finishes() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for rows in answers_of_other_searches() {
+        let run = Run::new(Transport::Mcp, 4);
+        let id = run.probe();
+        mcp::dispatch(&run.state, &id).unwrap();
+        let other = run.answer(&id).probes[0]["probe_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let raw = json!({"result":rows}).to_string();
+        let mut saved = run.saved();
+        saved["answers"][&id]["raw_hex"] =
+            json!(raw.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+        saved["answers"][&id]["raw_sha256"] = json!(sha256_hex(raw.as_bytes()));
+        run.save(&saved);
+        mcp::dispatch(&run.state, &other).unwrap();
+        assert_eq!(run.answer(&other).status, "complete", "{rows}");
+        mcp::inspect_state(&run.state).unwrap();
+        assert!(run.pack.exists());
+    }
+}
+
+#[test]
+fn a_saved_run_that_took_such_an_answer_too_late_still_loads() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for rows in answers_of_other_searches() {
+        let run = Run::new(Transport::Mcp, 4);
+        let id = run.probe();
+        mcp::dispatch(&run.state, &id).unwrap();
+        end_too_late(&run, json!({"result":rows}).to_string().as_bytes());
+        assert_eq!(mcp::inspect_state(&run.state).unwrap().status, "failed");
     }
 }
 

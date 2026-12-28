@@ -2744,6 +2744,16 @@ fn native_settlement_rejects_bare_assertions_404_202_timers_unrelated_queries_st
 
     // Now settle attempt 1 validly, then trigger a second ambiguous start on the SAME probe
     // (attempt 2) and confirm reusing attempt 1's correlation_id / job_id / provider_record_sha256 fails.
+    // Digests in capital letters are the same digests, also where a later attempt reuses one.
+    let mut valid = valid;
+    for digest in [
+        &mut valid.request_sha256,
+        &mut valid.query_sha256,
+        &mut valid.provider_correlation.query_sha256,
+        &mut valid.terminal_record.provider_record_sha256,
+    ] {
+        digest.make_ascii_uppercase();
+    }
     let valid_path = run.write_evidence("valid-1.json", &valid);
     assert_eq!(
         mcp::settle_native(&run.state, &valid_path).unwrap().status,

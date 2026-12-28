@@ -1979,7 +1979,7 @@ fn literal_selector_confirmation_is_exact_local_and_revocable() {
     action["confirm_selector_digest"] = json!("0".repeat(64));
     refusal(workflow.run(action.clone(), &[]), "PACK_SELECTOR_MISMATCH");
     assert_eq!(fs::read(workflow.state()).unwrap(), before);
-    action["confirm_selector_digest"] = json!(pack.content_digest);
+    action["confirm_selector_digest"] = json!(pack.content_digest.to_ascii_uppercase());
     let result = workflow.call(action.clone());
     let path = Path::new(result["status"]["active_pack"]["path"].as_str().unwrap());
     let reviewed = path.with_extension("selectors.json");

@@ -84,6 +84,13 @@ impl NativeRun {
                 .as_ref()
                 .and_then(|source| source.selectors.as_ref())
                 .and_then(|selectors| source_candidate(active, selectors));
+            // A later import can replace the count of the source and leave its fields.
+            let newer_count = fresh_source.as_ref().zip(candidate.as_ref()).is_some_and(
+                |(measured, retained)| {
+                    environment::source_measurement(active, retained)
+                        > environment::source_measurement(fresh, measured)
+                },
+            );
             let source_reason = if report_skipped_all(report)
                 || fresh_source.as_ref().is_some_and(|source| {
                     source_skipped_in_report(
@@ -106,10 +113,12 @@ impl NativeRun {
                 "stale-source"
             } else if candidate.is_none() {
                 "source-mismatch"
-            } else if self.sources.contains_key(&source_id) {
-                "credited"
-            } else {
+            } else if newer_count {
+                "older-source"
+            } else if !self.sources.contains_key(&source_id) {
                 "source-proof-mismatch"
+            } else {
+                "credited"
             };
             audit
                 .sources
@@ -160,7 +169,7 @@ impl NativeRun {
                         && proof.rate == actual.rate
                 });
                 let credited = exact
-                    && source_reason == "credited"
+                    && matches!(source_reason, "credited" | "older-source")
                     && self
                         .sources
                         .get(&source_id)

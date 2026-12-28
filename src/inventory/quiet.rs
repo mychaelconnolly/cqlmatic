@@ -197,7 +197,7 @@ fn capture_rows(snapshot: &RawSnapshot) -> EventRows {
     rows.collect()
 }
 
-/// The pack records that say a wanted source had events, each with its time.
+/// The wanted sources that a pack shows events for, each with the time of its latest record.
 fn pack_events(
     pack: &Pack,
     wanted: impl Fn(&Scope) -> bool,
@@ -218,8 +218,26 @@ fn pack_events(
         return vec![];
     }
     let index = environment::PackIndex::new(pack);
-    let timed = records.into_iter().filter_map(|(scope, raw)| {
-        let (start, end) = events_time(&index, raw)?;
+    let mut latest = BTreeMap::new();
+    for (scope, raw) in records {
+        if let Some(id) = raw["id"].as_str() {
+            latest.insert(id, (scope, source_time(&index, raw)));
+        }
+    }
+    // An observation of a field can be newer than the record of its source.
+    for raw in &pack.data.fields {
+        let source = raw["source_id"].as_str().and_then(|id| latest.get_mut(id));
+        if let Some((_, seen)) = source
+            && let Some(time) = field_time(&index, raw)
+            && seen
+                .as_ref()
+                .is_none_or(|(_, end)| moment(&time.1) > moment(end))
+        {
+            *seen = Some(time);
+        }
+    }
+    let timed = latest.into_values().filter_map(|(scope, seen)| {
+        let (start, end) = seen?;
         Some((scope, start, end))
     });
     timed.collect()
@@ -235,11 +253,9 @@ fn moment(value: &str) -> Option<time::OffsetDateTime> {
     })
 }
 
-/// The window of a record that shows events. Without a valid one, its latest retrieval.
-fn events_time(
-    index: &environment::PackIndex<'_>,
-    raw: &Value,
-) -> Option<(Option<String>, String)> {
+type EventsTime = (Option<String>, String);
+
+fn source_time(index: &environment::PackIndex<'_>, raw: &Value) -> Option<EventsTime> {
     let record = environment::source(raw).ok()?;
     let evidence = record.evidence.as_ref();
     let observed = evidence.and_then(|e| e.observed);
@@ -251,15 +267,40 @@ fn events_time(
     {
         return None;
     }
+    let window = evidence.and_then(|e| e.observation_window.as_deref());
+    events_time(
+        index,
+        observed == Some(true),
+        window,
+        &record.provenance_ids,
+    )
+}
+
+/// Only a positive observation of a field needs an event. A name can be listed or declared.
+fn field_time(index: &environment::PackIndex<'_>, raw: &Value) -> Option<EventsTime> {
+    if raw["evidence_kind"] != "observed" || raw["coverage"]["observed"] != true {
+        return None;
+    }
+    let record = environment::field(raw).ok()?;
+    let window = record.observation_window.as_deref();
+    events_time(index, true, window, &record.provenance_ids)
+}
+
+/// The window of a record that shows events. Without a valid one, its latest retrieval.
+fn events_time(
+    index: &environment::PackIndex<'_>,
+    observed: bool,
+    window: Option<&str>,
+    provenance_ids: &[String],
+) -> Option<EventsTime> {
     let time = |value: &str| environment::parse_time(value).ok();
-    let proofs = || index.linked(&record.provenance_ids);
+    let proofs = || index.linked(provenance_ids);
     // As in a check: a partial proof counts for a record that itself says it was observed.
     let shows_events = |proof: &Value| {
         environment::qualified_deployment(proof)
-            || observed == Some(true) && environment::deployment_with(proof, "partial")
+            || observed && environment::deployment_with(proof, "partial")
     };
-    let window = evidence.and_then(|e| e.observation_window.as_deref()?.split_once('/'));
-    if let Some((start, end)) = window
+    if let Some((start, end)) = window.and_then(|window| window.split_once('/'))
         && time(start).zip(time(end)).is_some_and(|(a, b)| a < b)
     {
         // The window says when, so the proof can be stale by now.

@@ -351,7 +351,10 @@ impl IndexedPack {
 pub struct IndexedPacks {
     packs: Vec<IndexedPack>,
     order: Vec<usize>,
-    pub(super) relay_fields: BTreeMap<String, BTreeSet<String>>,
+    /// What each older relay measured, by its state path and source. Newer runs save it.
+    pub(super) relay_fields: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// The saved answer times of each relay, by its state path. All its sources share them.
+    pub(super) relay_answers: BTreeMap<String, BTreeSet<time::OffsetDateTime>>,
 }
 
 impl IndexedPacks {
@@ -418,83 +421,72 @@ impl IndexedPacks {
         }
         // Only a relay's own verified snapshot establishes the names it measured.
         // A later cumulative import can contain other fields from the same window.
-        let mut relay_fields = BTreeMap::<String, BTreeSet<String>>::new();
-        // An import can be older than the active snapshot when a presence check came after it.
-        if state.packs.iter().any(|p| p.discovery_run.is_none()) || !state.native_runs.is_empty() {
-            for reference in &state.packs {
-                let Some(path) = &reference.discovery_run else {
+        let mut relay_fields = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
+        for reference in &state.packs {
+            let Some(path) = &reference.discovery_run else {
+                continue;
+            };
+            let Some(run) = state
+                .discovery_runs
+                .iter()
+                .find(|run| run.state_path == *path && run.lacks_field_names())
+            else {
+                continue;
+            };
+            // Older inventories retained the selected population names on the source
+            // and the tag and facet measurements on individual field records.
+            let Some(pack) = verified.get(&reference.content_digest) else {
+                continue;
+            };
+            let measured = relay_fields.entry(path.clone()).or_default();
+            let mut ids = HashMap::new();
+            for raw in &pack.data.sources {
+                let Ok(source) = environment::source(raw) else {
                     continue;
                 };
-                let Some(run) = state.discovery_runs.iter().find(|run| {
-                    run.state_path == *path
-                        && run.status == "complete"
-                        && run.mode == super::DiscoveryMode::Full
-                }) else {
+                let Some(selector) = source.selectors else {
                     continue;
                 };
-                if !run.measured_fields.is_empty() {
-                    for (id, names) in &run.measured_fields {
-                        relay_fields
-                            .entry(id.clone())
-                            .or_default()
-                            .extend(names.iter().cloned());
-                    }
-                    continue;
-                }
-                // Older inventories retained the selected population names on the source
-                // and the tag and facet measurements on individual field records.
-                let Some(pack) = verified.get(&reference.content_digest) else {
-                    continue;
-                };
-                let mut ids = HashMap::new();
-                for raw in &pack.data.sources {
-                    let Ok(source) = environment::source(raw) else {
-                        continue;
-                    };
-                    let Some(selector) = source.selectors else {
-                        continue;
-                    };
-                    let id = crate::discovery::source_id(&Scope {
-                        repo: selector.repo,
-                        type_: selector.type_,
-                        event: None,
-                    });
-                    if run.source_ids.contains(&id)
-                        && !run.quiet_source_ids.contains(&id)
-                        && let Some(names) = source.evidence.and_then(|e| e.measured_fields)
-                    {
-                        ids.insert(source.id, id.clone());
-                        relay_fields.entry(id).or_default().extend(names);
-                    }
-                }
-                for field in pack
-                    .data
-                    .fields
-                    .iter()
-                    .filter_map(|raw| environment::field(raw).ok())
+                let id = crate::discovery::source_id(&Scope {
+                    repo: selector.repo,
+                    type_: selector.type_,
+                    event: None,
+                });
+                if run.source_ids.contains(&id)
+                    && !run.quiet_source_ids.contains(&id)
+                    && let Some(names) = source.evidence.and_then(|e| e.measured_fields)
                 {
-                    if let Some(id) = ids.get(&field.source_id)
-                        && field.evidence_kind == "observed"
-                        && field.provenance_ids.iter().any(|p| {
-                            p.starts_with("prov:mcp:")
-                                && matches!(
-                                    p.rsplit(':').nth(1),
-                                    Some(
-                                        "tag-batch"
-                                            | "tag-detect"
-                                            | "volume"
-                                            | "volume-dataset"
-                                            | "dataset-facet"
-                                            | "record-kind-facet"
-                                    )
+                    ids.insert(source.id, id.clone());
+                    measured.entry(id).or_default().extend(names);
+                }
+            }
+            for field in pack
+                .data
+                .fields
+                .iter()
+                .filter_map(|raw| environment::field(raw).ok())
+            {
+                if let Some(id) = ids.get(&field.source_id)
+                    && field.evidence_kind == "observed"
+                    && field.provenance_ids.iter().any(|p| {
+                        p.starts_with("prov:mcp:")
+                            && matches!(
+                                p.rsplit(':').nth(1),
+                                Some(
+                                    "tag-batch"
+                                        | "tag-detect"
+                                        | "volume"
+                                        | "volume-dataset"
+                                        | "dataset-facet"
+                                        | "record-kind-facet"
                                 )
-                        })
-                    {
-                        relay_fields
-                            .entry(id.clone())
-                            .or_default()
-                            .insert(super::canonical_field_name(&field.path, field.is_tag));
-                    }
+                            )
+                    })
+                {
+                    measured
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(super::canonical_field_name(&field.path, field.is_tag));
                 }
             }
         }
@@ -502,6 +494,16 @@ impl IndexedPacks {
             packs,
             order,
             relay_fields,
+            relay_answers: state
+                .discovery_runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.state_path.clone(),
+                        super::field_coverage::answer_times(&run.measured_at),
+                    )
+                })
+                .collect(),
         }
     }
 
