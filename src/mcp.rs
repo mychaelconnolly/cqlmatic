@@ -3889,6 +3889,10 @@ mod recovery_tests {
             Ok(())
         }
 
+        fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+            Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
+        }
+
         fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
             // The last question about a failed start comes when its end has a time.
             self.step(if self.asked.replace(true) {
