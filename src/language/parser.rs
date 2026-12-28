@@ -151,7 +151,7 @@ fn simple_identifier(text: &str) -> bool {
     })
 }
 
-fn field_like_identifier(text: &str) -> bool {
+pub(super) fn field_like_identifier(text: &str) -> bool {
     if let Some(tag) = text.strip_prefix('#') {
         return simple_identifier(tag);
     }
@@ -2009,7 +2009,12 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        let start = starts[index];
+        let negated = matches!(terms[index], Filter::Not(_));
+        let Some(after_name) = after_bare_text(&self.input[starts[index]..op], name, negated)
+        else {
+            return false;
+        };
+        let start = op - after_name.len() - name.len();
         let Some(scope) = surrounding_filter(self.input, self.stage, start..end) else {
             return false;
         };
@@ -2058,16 +2063,18 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
-            let (code, reason, hint) = match pair[1] {
+            let (code, reason, hint, end) = match pair[1] {
                 Filter::Not(inner)
                     if field_name
-                        && matches!(inner.as_ref(), Filter::Text(Pattern::Text(w))
-                        if w.eq_ignore_ascii_case("exists") && after_bare_text(spelling, w, true).is_some()) =>
+                        && let Filter::Text(Pattern::Text(w)) = inner.as_ref()
+                        && w.eq_ignore_ascii_case("exists")
+                        && let Some(tail) = after_bare_text(spelling, w, true) =>
                 {
                     (
                         "CQL_NULL_TEXT",
                         "This searches event text. To require an absent field, write",
                         format!("not {tested}=*"),
+                        op_end - tail.len(),
                     )
                 }
                 Filter::Text(Pattern::Text(word)) if word.eq_ignore_ascii_case("is") => {
@@ -2120,10 +2127,16 @@ impl<'a> Parser<'a> {
                     } else {
                         continue;
                     };
-                    ("CQL_NULL_TEXT", "This searches event text. Write", hint)
+                    let end = self.input.len() - after_target.len();
+                    (
+                        "CQL_NULL_TEXT",
+                        "This searches event text. Write",
+                        hint,
+                        end,
+                    )
                 }
                 _ => {
-                    let Some(hint) = self.foreign_operator_hint(
+                    let Some((hint, end)) = self.foreign_operator_hint(
                         &terms[index + 1..],
                         &starts[index + 1..],
                         tested,
@@ -2134,6 +2147,7 @@ impl<'a> Parser<'a> {
                         "CQL_OPERATOR_TEXT",
                         "This operator is searched as event text. Write",
                         hint,
+                        end,
                     )
                 }
             };
@@ -2148,7 +2162,7 @@ impl<'a> Parser<'a> {
                     "{reason} {hint}. To search for the phrase, put it in double quotes."
                 ),
                 informational: false,
-                range: Some(start..op_start + spelling.trim_end().len()),
+                range: Some(start..end),
             });
         }
         if let [
@@ -2181,7 +2195,7 @@ impl<'a> Parser<'a> {
         terms: &[&Filter],
         starts: &[usize],
         tested: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, usize)> {
         let [operator, Filter::Text(value), ..] = terms else {
             return None;
         };
@@ -2198,7 +2212,7 @@ impl<'a> Parser<'a> {
         if !spelling.strip_prefix(op).is_some_and(only_whitespace) {
             return None;
         }
-        match op.to_ascii_lowercase().as_str() {
+        let hint = match op.to_ascii_lowercase().as_str() {
             "~" | "!~" | "matches"
                 if source.starts_with('/') && matches!(value, Pattern::Regex { .. }) =>
             {
@@ -2231,7 +2245,8 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => None,
-        }
+        }?;
+        Some((hint, read_value(self.input, value_start)?.1))
     }
     fn or(&mut self, suffix: &mut LinkSuffix) -> Result<Option<Filter>> {
         let bare_terms_before = self.bare_text_terms.len();
@@ -2390,7 +2405,7 @@ impl<'a> Parser<'a> {
                             _ => op,
                         };
                         let value_start = p.pos;
-                        let value = p.comparison_pattern(&name, op)?;
+                        let value = p.comparison_pattern(start, &name, op)?;
                         let parameterized = p.has_open_parameter(value_start);
                         let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
@@ -2430,7 +2445,7 @@ impl<'a> Parser<'a> {
                 {
                     p.pos += 4;
                     p.space();
-                    let value = p.comparison_pattern(&name, "like")?;
+                    let value = p.comparison_pattern(start, &name, "like")?;
                     let tested = field(&name);
                     let form = match &value {
                         Pattern::Text(text) if text.starts_with('%') && text.ends_with('%')
@@ -2451,7 +2466,7 @@ impl<'a> Parser<'a> {
                     p.check_field_name(start, &name)?;
                     p.space();
                     let value_start = p.pos;
-                    let value = p.comparison_pattern(&name, "like")?;
+                    let value = p.comparison_pattern(start, &name, "like")?;
                     p.advise_split_comparison(&name, &value, value_start);
                     if let Pattern::Text(text) = &value
                         && (text.starts_with('%')
@@ -2599,9 +2614,8 @@ impl<'a> Parser<'a> {
         }
         self.fail(general, false)
     }
-    fn comparison_pattern(&mut self, field: &str, op: &str) -> Result<Pattern> {
+    fn comparison_pattern(&mut self, start: usize, field: &str, op: &str) -> Result<Pattern> {
         self.space();
-        let start = self.pos;
         let quoted = self.rest().starts_with('"');
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');

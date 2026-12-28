@@ -106,7 +106,7 @@ pub(in crate::language) fn message(
             .zip(advice.intro)
             .find_map(|(form, intro)| {
                 let form = form.filter(|form| replacement_ready(query, range.clone(), form))?;
-                Some(format!("{intro} Write {form}."))
+                Some(format!("{intro} Write {form}.{}", folded_text_note(&form)))
             })
             .unwrap_or_else(|| advice.why.into()),
     )
@@ -121,7 +121,7 @@ fn where_message(query: &str, range: Range<usize>, form: String) -> Option<Strin
     if let Some((node, bare)) = parser::bare_comparisons(&pipeline, &form).first() {
         let op = if bare.op == "=" { "==" } else { "!=" };
         let word = &bare.word;
-        let test = format!("test({} {op} {word})", field(&bare.field));
+        let test = format!("test({} {op} {word})", super::field_operand(&bare.field));
         match pipeline.steps.as_slice() {
             [Step::Filter(Filter::Compare { .. })] => {
                 if super::checked_filter_edit(query, range, &test) {
@@ -819,11 +819,12 @@ impl RepairedStep {
             return format!("Leave out {}: {reason}.", self.source);
         }
         let form = &self.form;
+        let note = folded_text_note(form);
         if !named {
-            return format!("{} Write {form}.", self.intro.unwrap_or_default());
+            return format!("{} Write {form}.{note}", self.intro.unwrap_or_default());
         }
         let command = self.source.split_whitespace().next().unwrap_or_default();
-        format!("For {command}, write {form}.")
+        format!("For {command}, write {form}.{note}")
     }
 }
 

@@ -1598,3 +1598,118 @@ fn predicate_alternatives_and_comment_trivia_are_preserved() {
         );
     }
 }
+
+/// The query after its first suggested filter replaces the text at the range of its finding.
+fn repaired(query: &str) -> Option<String> {
+    let result = check(query);
+    result.diagnostics.iter().find_map(|d| {
+        let span = d.span.as_ref()?;
+        let (_, form) = d
+            .message
+            .split_once(" Write ")
+            .or_else(|| d.message.split_once(" write "))?;
+        let form = form.split(". ").next()?.trim_end_matches('.');
+        let (before, after) = (&query[..span.start], &query[span.end..]);
+        Some(
+            match form.strip_suffix(" as a step of its own, between pipes") {
+                Some(step) => format!("{} | {step}", format!("{before}{after}").trim_end()),
+                None => format!("{before}{form}{after}"),
+            },
+        )
+    })
+}
+
+#[test]
+fn a_suggested_filter_replaces_exactly_the_text_at_its_range() {
+    for (written, meant) in [
+        ("NOT user == null", "user=*"),
+        ("NOT (user == null)", "user=*"),
+        ("NOT (user == null or a=1)", "NOT (user!=* or a=1)"),
+        ("NOT user = null", "NOT user!=*"),
+        ("user = null host=web1", "user!=* host=web1"),
+        ("NOT user is null", "user=*"),
+        ("NOT user.name is not null", "user.name!=*"),
+        ("NOT isnull(user)", "user=*"),
+        ("host=web1 NOT isnull(user)", "host=web1 user=*"),
+        ("NOT isnotnull(user)", "user!=*"),
+        ("| !isnull(user)", "| user=*"),
+        ("| NOT isempty(user)", r#"| (user=* user!="")"#),
+        (r#"| NOT startswith(user, "bo")"#, r#"| user!="bo*""#),
+        (
+            r#"| NOT rlike(user, "bo.*")"#,
+            r#"| NOT regex("bo.*", field=user)"#,
+        ),
+        (
+            r#"NOT rlike(user, "bo.*")"#,
+            r#"| !regex("bo.*", field=user)"#,
+        ),
+        (
+            r#"user.name equals "bob" host=web1"#,
+            r#"user.name="bob" host=web1"#,
+        ),
+        (r#"NOT user.name equals "bob""#, r#"not user.name="bob""#),
+        (
+            r#"user.name !~ "bo" and host=web1"#,
+            r"user.name!=/\Abo\z/i and host=web1",
+        ),
+        (
+            "user.name not exists and host=web1",
+            "not user.name=* and host=web1",
+        ),
+        (
+            "USER.NAME IS NOT EMPTY AND host=web1",
+            r#"(USER.NAME=* USER.NAME!="") AND host=web1"#,
+        ),
+        ("NOT user = lower(other)", "| !test(user == lower(other))"),
+        (
+            r#"NOT ip = cidr("10.0.0.0/8") host=web1"#,
+            r#" host=web1 | !cidr(ip, subnet="10.0.0.0/8")"#,
+        ),
+        (
+            r#""User Name" = lower(other)"#,
+            r#"| test(getField("User Name") == lower(other))"#,
+        ),
+        (
+            r#"| where "User Name" > lower(other)"#,
+            r#"| test(getField("User Name") > lower(other))"#,
+        ),
+    ] {
+        let query = format!("#kind=synthetic {written}");
+        let meant = format!("#kind=synthetic {meant}");
+        assert_eq!(
+            repaired(&query).as_deref(),
+            Some(meant.as_str()),
+            "{written}"
+        );
+        ready(&meant);
+    }
+}
+
+#[test]
+fn a_text_in_a_case_function_is_told_from_a_field() {
+    for (written, value) in [
+        (r#"user = lower("BOB")"#, Some("bob")),
+        (r#"| user == upper("bob")"#, Some("BOB")),
+        (r#"| lower(user) == lower("BOB")"#, Some("bob")),
+        (r#"| where user == lower("BOB")"#, Some("bob")),
+        (
+            r#"| where user = lower("BOB") and host = "web1""#,
+            Some("bob"),
+        ),
+        (r#"user = lower("UserName")"#, None),
+        (r#"user = lower("other")"#, None),
+        ("user = lower(BOB)", None),
+    ] {
+        let result = check(&format!("#kind=synthetic {written}"));
+        let note = " reads a field of that name. For the text, write ";
+        let shown = result
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("test("));
+        let shown = &shown.unwrap_or_else(|| panic!("{written}")).message;
+        assert_eq!(shown.contains(note), value.is_some(), "{shown}");
+        if let Some(value) = value {
+            assert!(shown.contains(&format!("{note}\"{value}\".")), "{shown}");
+        }
+    }
+}
