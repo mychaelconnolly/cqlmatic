@@ -7148,6 +7148,25 @@ fn ground(
         let uncertain_source =
             r.uncertain_source || r.in_selector.get() == Some(SourceMembership::Parameterized);
         if matches!(r.origin, Origin::External | Origin::Mixed) || uncertain_source {
+            if !lenient
+                && r.origin == Origin::Deployment
+                && !r.unverified_output
+                && own_query.is_some()
+                && evidence.is_some()
+                && let Ok(Some(basis)) = query_observation_basis(
+                    &r,
+                    &evidence_packs,
+                    evidence,
+                    context,
+                    own_query.as_deref(),
+                    &mut None,
+                )
+            {
+                query_observed |= !is_builtin_field(&r.field);
+                clause_fields.remove(&r.field);
+                record_basis(&mut g, key, basis);
+                continue;
+            }
             let basis = if uncertain_source {
                 "source or field selection unresolved; unverified"
             } else if r.origin == Origin::Mixed {
@@ -11801,7 +11820,9 @@ fn query_observation_basis<'a>(
         .filter(|observation| {
             observation.source_id == source_id
                 && (!strict
-                    || !r.filtered_sources() && r.admits_source(r.scope.repo.as_deref(), r.scope.type_.as_deref(), true)
+                    || !r.uncertain_source
+                        && !r.filtered_sources()
+                        && r.admits_source(r.scope.repo.as_deref(), r.scope.type_.as_deref(), true)
                         && r.event_family_allows(observation.event_family.as_deref(), true)
                     // The rows of this very query passed its event filters.
                     || own_query == Some(observation.query_sha256.as_str()))
@@ -11811,6 +11832,9 @@ fn query_observation_basis<'a>(
                 && !r.array
         })
     {
+        if r.uncertain_source && is_builtin_field(&r.field) {
+            return Ok(Some("language-built-in".into()));
+        }
         let Some(field) = observation
             .fields
             .iter()
