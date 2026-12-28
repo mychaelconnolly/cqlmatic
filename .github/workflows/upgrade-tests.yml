@@ -13,6 +13,8 @@ on:
       - 'src/**'
       - 'data/**'
       - 'docs/ANALYST-WORKFLOW.md'
+      - 'examples/**'
+      - 'tests/fixtures/**'
       - 'tests/inventory_upgrade.rs'
       - 'tests/native_history.rs'
       - 'tests/support/**'
