@@ -2263,7 +2263,12 @@ mod tests {
             } else {
                 assert!(crate::mcp::resume(&state).is_err());
             }
-            assert!(crate::mcp::recover_native_cleanup(&state, &mut backend).is_err());
+            let recovery = crate::mcp::recover_native_cleanup(&state, &mut backend);
+            if rejected {
+                assert_eq!(recovery.unwrap_err().code, "DISCOVERY_PHASE");
+            } else {
+                assert_eq!(recovery.unwrap().status, "cleanup-pending");
+            }
             assert_eq!(backend.starts, 2);
             assert!(!directory.join("pack.json").exists());
             std::fs::remove_dir_all(directory).unwrap();

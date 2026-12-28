@@ -2361,7 +2361,8 @@ fn lost_post_response_exports_protected_lookup_redacts_routine_output_and_recove
     assert!(guidance.contains("audit_view"));
     assert!(guidance.contains("externalQueryId"));
     assert!(guidance.contains("separate terminal record"));
-    assert!(guidance.contains("empty audit search cannot prove non-start"));
+    assert!(guidance.contains("audit log can omit API client searches"));
+    assert!(guidance.contains("A missing entry proves nothing"));
     let mut evidence = external_cleanup_evidence(
         &lookup,
         &keys[0],
@@ -3548,9 +3549,9 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
         );
         let resumable = mcp::native_cleanup_status(&run_pred.state).unwrap();
         let resumable_action = resumable["next_action"].as_str().unwrap();
+        assert!(resumable_action.contains("--resume"), "{resumable_action}");
         assert!(
-            resumable_action
-                .contains("Resuming after settlement runs the unanswered search again."),
+            resumable_action.contains("continues with the saved answers"),
             "{resumable_action}"
         );
         let lookup_pred = run_pred.directory.join("pred-lookup.json");
