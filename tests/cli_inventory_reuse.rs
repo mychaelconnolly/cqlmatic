@@ -1692,7 +1692,7 @@ fn catalog_exact_function_name_ranks_first_in_contracts() {
         ("match", "match"),
         ("eval", "eval"),
         ("pow", "math:pow"),
-        ("rdns", "reverseDns"),
+        ("rdns", "rdns"),
     ] {
         let (code, rows) = temp.document(&["catalog", "--functions", term]);
         assert_eq!(code, 0);

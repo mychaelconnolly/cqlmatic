@@ -804,6 +804,8 @@ fn check_blocks_a_default_row_limit_that_later_stages_consume() {
         "table([@timestamp, score]) | tail(250)",
         "top(color) | head(50)",
         "top(color, rest=true) | head(50)",
+        "rdns(ip) | sort(ip) | count()",
+        "rdns(ip, limit=201) | sort(ip) | count()",
     ]
     .map(String::from)
     .into_iter()
@@ -921,6 +923,9 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         r#"head(10) | match(file="hosts.csv", field=host, nrows=2) | sort(host) | count()"#,
         r#"head(10) | regex("(?<d>\\d)", field=x) | sort(d) | count()"#,
         "head(10) | accumulate(sum(x)) | sort(x) | count()",
+        "rdns(ip, limit=5) | sort(ip) | count()",
+        "rdns(ip, limit=5) | sort(ip) | head(500)",
+        "head(10) | rdns(ip) | sort(ip) | count()",
         r#"head(10) | kind match { a => label := "a"; * => label := "b" } | sort(label) | count()"#,
         "head(10) | case { kind=a | x := 1; * } | sort(x) | count()",
     ]

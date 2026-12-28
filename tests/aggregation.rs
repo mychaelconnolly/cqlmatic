@@ -494,6 +494,25 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
             result.diagnostics
         );
     }
+    for query in [
+        r#"readFile("hosts.csv") | neighbor(k)"#,
+        r#"readFile("hosts.csv") | k=a | accumulate(count())"#,
+        r#"readFile("hosts.csv") | slidingWindow(count(), events=2)"#,
+        r#"readFile("hosts.csv") | partition(condition={k=b}, function=count())"#,
+        r#"readFile("hosts.csv") | reverseDns(ip)"#,
+        r#"defineTable(query={x=1 | groupBy(ip)}, name="t", include=[ip]) | readFile("t") | reverseDns(ip)"#,
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
     let nested_join =
         check_without_pack(r#"createEvents(["k=a"]) | join({neighbor(k)}, field=k, max=1)"#);
     assert_eq!(nested_join.outcome, Outcome::Invalid, "{nested_join:?}");

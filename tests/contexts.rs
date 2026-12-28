@@ -277,15 +277,22 @@ fn branch_outputs_and_foreign_columns_keep_their_contexts() {
 
 #[test]
 fn independent_queries_and_replacement_clear_ordering_and_external_evidence() {
-    for query in [
-        "head(1) | join({ neighbor(user) }, field=user)",
-        "head(1) | readFile(\"lookup.csv\") | neighbor(user)",
+    for (query, code) in [
+        (
+            "head(1) | join({ neighbor(user) }, field=user)",
+            "CQL_NEIGHBOR_ORDER",
+        ),
+        (
+            "head(1) | createEvents([\"user=a\"]) | neighbor(user)",
+            "CQL_NEIGHBOR_UNORDERED",
+        ),
     ] {
         assert!(
             check(query, false)
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CQL_NEIGHBOR_ORDER")
+                .any(|d| d.code == code),
+            "{query}"
         );
     }
     let external = check("#repo=example | readFile(\"lookup.csv\") | user=*", true);

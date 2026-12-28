@@ -2023,8 +2023,7 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
     } else if args.recipes {
         output(&app::recipe_catalog(), true)?;
     } else if args.functions {
-        let current = catalog::legacy_function(&args.term).map(|(_, current)| current);
-        let exact = catalog::function(current.unwrap_or(&args.term));
+        let exact = catalog::function(&args.term);
         let needle = args.term.to_lowercase();
         let partial = catalog::FUNCTIONS.iter().filter(|f| {
             exact.is_none_or(|exact| exact.name != f.name)

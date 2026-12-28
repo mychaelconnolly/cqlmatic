@@ -374,7 +374,7 @@ pub struct Record {
     pub source_path: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ParameterRule {
     pub name: String,
     pub choices: Vec<String>,
@@ -392,11 +392,6 @@ struct ParameterFunction {
 }
 
 pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
-    let name = if name == RDNS.name {
-        "reverseDns"
-    } else {
-        name
-    };
     #[derive(Deserialize)]
     struct Rules {
         functions: Vec<ParameterFunction>,
@@ -418,6 +413,19 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
                     }
                 }
             }
+            let current = rules.functions.iter().find(|f| f.name == "reverseDns");
+            let mut parameters = current.map_or_else(Vec::new, |f| f.parameters.clone());
+            for parameter in &mut parameters {
+                match parameter.name.as_str() {
+                    "as" => parameter.default = Some("hostname".into()),
+                    "limit" => parameter.default = Some("5000".into()),
+                    _ => {}
+                }
+            }
+            rules.functions.push(ParameterFunction {
+                name: RDNS.name.into(),
+                parameters,
+            });
             rules
         })
         .functions
@@ -436,6 +444,7 @@ pub fn function_scope() -> &'static serde_json::Value {
 }
 
 pub fn scope_entry(name: &str) -> Option<&'static serde_json::Value> {
+    let name = legacy_function(name).map_or(name, |(_, current)| current);
     function_scope()["functions"]
         .as_array()?
         .iter()
