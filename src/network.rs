@@ -2174,6 +2174,9 @@ mod tests {
             fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
                 panic!("An unknown job cannot be stopped")
             }
+            fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+                Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
+            }
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut diagnostics = vec![
