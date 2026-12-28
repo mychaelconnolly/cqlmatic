@@ -335,13 +335,11 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
     let request = &proof.request;
     discovery::validate_request(request).map_err(|_| tampered())?;
     if proof.schema_version != 1
-        || (proof.producer_version != env!("CARGO_PKG_VERSION")
-            && !(retained
-                && matches!(
-                    proof.producer_version.as_str(),
-                    "0.1.17" | "0.1.18" | "0.1.19"
-                )))
-        || proof.discovery_algorithm != DISCOVERY_ALGORITHM
+        || !(proof.discovery_algorithm == DISCOVERY_ALGORITHM
+            && proof.producer_version == env!("CARGO_PKG_VERSION")
+            || retained
+                && proof.discovery_algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
+                && SHORT_LISTING_PRODUCERS.contains(&proof.producer_version.as_str()))
         || proof.request_sha256 != digest(request)
         || report.schema_version != 1
         || report.environment != request.environment
@@ -442,7 +440,8 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
         previous_time = received;
         previous_elapsed = attempt.elapsed_nanoseconds;
     }
-    let (measured, replay) = session::replay_captures(request, &captures, true);
+    let (measured, replay) =
+        session::replay_captures(request, &captures, true, &proof.discovery_algorithm);
     if replay.status != "complete"
         || frozen_json(&replay.captures)? != frozen_json(&report.captures)?
         || (measured.is_none() && !request.scout_only)
@@ -469,7 +468,7 @@ fn checkpoint(bytes: &[u8]) -> Result<Verified, Diagnostic> {
     if state.status != "activated"
         || !matches!(
             state.discovery_algorithm.as_str(),
-            DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
+            DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
         )
         || state
             .session
@@ -729,9 +728,10 @@ mod tests {
     fn frozen_previous_producer_checkpoint_keeps_its_own_plan_binding() {
         for (producer, algorithm) in [
             (PREVIOUS_PRODUCER, PREVIOUS_DISCOVERY_ALGORITHM),
-            ("0.1.17", DISCOVERY_ALGORITHM),
-            ("0.1.18", DISCOVERY_ALGORITHM),
-            ("0.1.19", DISCOVERY_ALGORITHM),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM),
         ] {
             let (directory, bytes, mut pack) = completed_checkpoint();
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
@@ -762,13 +762,106 @@ mod tests {
                     verify_native_proof(&serde_json::to_vec(&relabelled).unwrap(), &pack).is_err()
                 );
             }
-            state["discovery_algorithm"] = json!(if algorithm == DISCOVERY_ALGORITHM {
-                PREVIOUS_DISCOVERY_ALGORITHM
-            } else {
-                DISCOVERY_ALGORITHM
-            });
+            state["discovery_algorithm"] =
+                json!(if algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM {
+                    PREVIOUS_DISCOVERY_ALGORITHM
+                } else {
+                    SHORT_LISTING_DISCOVERY_ALGORITHM
+                });
             assert!(verify_native_proof(&serde_json::to_vec(&state).unwrap(), &pack).is_err());
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// One source with `names` plain fields.
+    struct Listed {
+        names: usize,
+        query: String,
+    }
+    impl SearchBackend for Listed {
+        fn start(
+            &mut self,
+            _: &str,
+            query: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            self.query = query.into();
+            Ok("synthetic-job".into())
+        }
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            let events = if self.query.contains("| fieldset()") {
+                (0..self.names)
+                    .map(|n| json!({"field": format!("f{n:05}")}))
+                    .collect()
+            } else if self.query.contains("count(as=total)") {
+                let mut row = json!({"total":"10"});
+                for alias in 0..self.query.matches("count(field=").count() {
+                    row[format!("c{alias}")] = json!("1");
+                }
+                vec![row]
+            } else {
+                vec![]
+            };
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":events}))
+        }
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_saved_run_replays_with_the_field_listing_of_its_own_plan() {
+        use discovery::Graph::{Current, ShortListing};
+        let plain = |pack: Pack| {
+            let fields = pack.data.fields.iter();
+            fields.filter(|field| field["is_tag"] == false).count()
+        };
+        let plans = [DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM];
+        for (plan, graph, partial_listing, names, listing, kept) in [
+            (plans[0], Current, false, 4001, "head(20000)", 4001),
+            (plans[1], ShortListing, false, 4000, "fieldset()", 4000),
+            (plans[1], ShortListing, true, 4001, "head(4001)", 4000),
+        ] {
+            let mut request = serde_json::to_value(request()).unwrap();
+            for (key, value) in [
+                ("census", json!(false)),
+                ("depth", json!("full")),
+                ("sources", json!([{"repo":"synthetic"}])),
+                ("max_population_fields_per_source", json!(20)),
+                ("partial_listing", json!(partial_listing)),
+                ("max_queries", json!(40)),
+            ] {
+                request[key] = value;
+            }
+            let request: DiscoverRequest = serde_json::from_value(request).unwrap();
+            let mut backend = Listed {
+                names,
+                query: String::new(),
+            };
+            let limit = Duration::from_secs(request.max_seconds);
+            let origin = discovery::Origin::Api;
+            let (pack, report) =
+                discovery::execute_graph(&request, &mut backend, origin, limit, true, graph);
+            let pack = pack.unwrap_or_else(|| panic!("{plan}: {:?}", report.diagnostics));
+            let is_listing = |c: &&discovery::Capture| c.probe.kind == "fieldset";
+            let sent = &report.captures.iter().find(is_listing).unwrap().probe.query;
+            assert!(sent.ends_with(&format!(" | {listing}")), "{plan}: {sent}");
+            assert_eq!(plain(pack), kept, "{plan}");
+
+            let id = |c: &discovery::Capture| discovery::probe_id(request.repository(), &c.probe);
+            let captures: BTreeMap<_, _> =
+                report.captures.iter().map(|c| (id(c), c.clone())).collect();
+            for replayed in plans {
+                let (again, replay) = session::replay_captures(&request, &captures, true, replayed);
+                assert_eq!(
+                    replay.status == "complete",
+                    replayed == plan,
+                    "{plan} {replayed}"
+                );
+                assert_eq!(again.map(plain), (replayed == plan).then_some(kept));
+            }
         }
     }
 
@@ -789,21 +882,35 @@ mod tests {
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
         let (mut report, pack) = one_shot_receipt();
-        for producer in ["0.1.16", "0.1.17", "0.1.18", "0.1.19", "999.0.0"] {
-            if producer == env!("CARGO_PKG_VERSION") {
-                continue;
+        let current = env!("CARGO_PKG_VERSION");
+        for producer in [
+            "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", current, "999.0.0",
+        ] {
+            for plan in [
+                DISCOVERY_ALGORITHM,
+                SHORT_LISTING_DISCOVERY_ALGORITHM,
+                PREVIOUS_DISCOVERY_ALGORITHM,
+            ] {
+                let mut proof = report.native_proof.take().unwrap();
+                proof.producer_version = producer.into();
+                proof.discovery_algorithm = plan.into();
+                proof.run_id = receipt_run_id(&report, &proof).unwrap();
+                report.native_proof = Some(proof);
+                let bytes = serde_json::to_vec(&report).unwrap();
+                let is_current = producer == current && plan == DISCOVERY_ALGORITHM;
+                assert_eq!(
+                    verify_native_proof(&bytes, &pack).is_ok(),
+                    is_current,
+                    "{producer} {plan}"
+                );
+                assert_eq!(
+                    verify_native_snapshot(&bytes).is_ok(),
+                    is_current
+                        || plan == SHORT_LISTING_DISCOVERY_ALGORITHM
+                            && SHORT_LISTING_PRODUCERS.contains(&producer),
+                    "{producer} {plan}"
+                );
             }
-            let mut proof = report.native_proof.take().unwrap();
-            proof.producer_version = producer.into();
-            proof.run_id = receipt_run_id(&report, &proof).unwrap();
-            report.native_proof = Some(proof);
-            let bytes = serde_json::to_vec(&report).unwrap();
-            assert!(verify_native_proof(&bytes, &pack).is_err(), "{producer}");
-            assert_eq!(
-                verify_native_snapshot(&bytes).is_ok(),
-                matches!(producer, "0.1.17" | "0.1.18" | "0.1.19"),
-                "{producer}"
-            );
         }
     }
 

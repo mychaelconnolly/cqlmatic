@@ -415,8 +415,9 @@ fn native_partial_full_request(
     request
 }
 
-fn partial_sentinel_fields(tail: &str) -> Vec<&str> {
-    let mut fields = vec!["user"; 4000];
+/// A listing of exactly 10,000 rows, which counts as cut off.
+fn cut_off_listing(tail: &str) -> Vec<&str> {
+    let mut fields = vec!["user"; 9_999];
     fields.push(tail);
     fields
 }
@@ -1409,7 +1410,7 @@ fn partial_native_then_newer_complete_relay_or_native_then_census_stays_complete
         let ws = Workspace::new(label);
         ws.confirm_full_selected();
 
-        let partial_fields = partial_sentinel_fields("user");
+        let partial_fields = cut_off_listing("user");
         let partial_run = ws.run_native(
             native_partial_full_request(1, 2, None),
             &partial_fields,
@@ -1462,7 +1463,7 @@ fn stale_carried_documented_partial_field_cannot_downgrade_later_complete_listin
 
         // Cap at 1 measured field so "user" is measured and "z_stale_partial" stays documented
         // under the partial fieldset provenance.
-        let partial_fields = partial_sentinel_fields("z_stale_partial");
+        let partial_fields = cut_off_listing("z_stale_partial");
         let partial_run = ws.run_native(
             native_partial_full_request(1, 2, Some(1)),
             &partial_fields,
@@ -1541,4 +1542,104 @@ fn completed_relay_then_plain_pack_adding_unproven_field_stays_pending_needs_mea
         source["measurements"], "pending",
         "plain pack adding unproven measured field after relay Full must stay pending: {source}"
     );
+}
+
+#[test]
+fn a_cut_off_listing_stays_pending_and_does_not_reject_other_names() {
+    for relayed in [false, true] {
+        let ws = Workspace::new("cut-off");
+        ws.confirm_full_selected();
+        let fields = cut_off_listing("Vendor.last");
+        let mut status = if relayed {
+            ws.finish_relay_full(1, 2, &fields)
+        } else {
+            let run = ws.run_native(native_full_request(1, 2, None), &fields, None);
+            ws.import_native(&run)
+        };
+        for later_census in [false, true] {
+            if later_census {
+                let census = ws.run_native(native_sources_only_census_request(2, 3), &[], None);
+                status = ws.import_native(&census);
+                let native = &status["status"]["sources"][0]["native_measurement"];
+                assert_eq!(native["listing_complete"], false, "{native}");
+            }
+            let source = &status["status"]["sources"][0];
+            assert_eq!(source["field_coverage"]["listing"], "partial", "{source}");
+            assert_eq!(
+                source["field_coverage"]["counts"]["unmeasured"], 0,
+                "{source}"
+            );
+            assert_eq!(source["measurements"], "pending", "{source}");
+            let (code, result) =
+                ws.check_json("#repo=synthetic #type=events | typo_field=* | count()");
+            assert_eq!(code, 0, "{result}");
+            let codes: Vec<_> = result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"CQL_INCOMPLETE_MAP"), "{result}");
+            assert!(!codes.contains(&"CQL_UNMAPPED_FIELD"), "{result}");
+        }
+    }
+}
+
+#[test]
+fn a_follow_up_is_optional_once_four_thousand_fields_are_measured() {
+    // A partial listing stays pending, but its listed names need no more measurements either.
+    for partial in [false, true] {
+        let ws = Workspace::new("optional-follow-up");
+        ws.confirm_full_selected();
+        ws.call(json!({"kind": "set-discovery-mode", "mode": "quick"}));
+        let mut request = native_full_request(1, 2, None);
+        request.max_population_fields_per_source = Some(20);
+        ws.import_native(&ws.run_native(request, &["user"], None));
+        let follow_up = || {
+            let prepared = ws.call(json!({
+                "kind": "prepare-native-residual", "source_id": discovery::source_id(&target_scope()),
+                "start": day(3), "end": day(4), "max_fields": 20, "max_queries": 40, "max_seconds": 600
+            }));
+            assert!(prepared["action"]["request"].is_object(), "{prepared}");
+            let residual = &prepared["action"]["residual"];
+            let advice = residual["next_action"].as_str().unwrap();
+            let finished = advice.starts_with("This source needs no more measurements.");
+            (residual["pending"] == true, finished)
+        };
+        for measured in [3_900, 4_000] {
+            let base = unproven_pack_with_measured_field(3, 4, "f_0000");
+            let mut data = base.data.clone();
+            if partial {
+                let mut listing = data.provenance[0].clone();
+                listing["id"] = json!("prov:unproven:listing");
+                listing["coverage_status"] = json!("partial");
+                listing["sampling"] =
+                    json!({"method": "bounded-fieldset-head", "budget": "20000-retained"});
+                data.provenance.push(listing);
+                let proofs = data.sources[0]["provenance_ids"].as_array_mut().unwrap();
+                proofs.push(json!("prov:unproven:listing"));
+            }
+            let field = data.fields.remove(0);
+            for i in 0..4_050 {
+                let mut record = field.clone();
+                record["id"] = json!(format!("env:field:wide:{i}"));
+                record["path"] = json!(format!("f_{i:04}"));
+                if i >= measured {
+                    record["evidence_kind"] = json!("documented");
+                    record["coverage"] = json!({"observed": null, "rate": null});
+                }
+                data.fields.push(record);
+            }
+            let pack = Pack::new(target_env(), base.created_at, data).unwrap();
+            let status = ws.import_plain_pack(&format!("wide-{measured}.json"), &pack);
+            let coverage = &status["status"]["sources"][0]["field_coverage"];
+            assert_eq!(coverage["listing"] == "partial", partial, "{coverage}");
+            assert_eq!(coverage["counts"]["listed_only"], 4_050 - measured);
+            let enough = measured == 4_000;
+            assert_eq!(follow_up(), (partial || !enough, enough), "{partial}");
+        }
+        // Full mode counts a measurement only with the proof of its run, which this pack lacks.
+        ws.call(json!({"kind": "set-discovery-mode", "mode": "full"}));
+        assert_eq!(follow_up(), (true, false), "{partial}");
+    }
 }

@@ -24,6 +24,8 @@ Inspect the complete source, comments, reference data, workflows, metadata and h
 6. Review the pull request that carries the final source, and check the website and outbound manifests against it. Resolve blocking findings and rerun affected checks. A failing required check leaves the gate pending.
 7. Create the annotated `v0.1.20` tag after these gates pass. Verify its annotation and peeled target against the reviewed commit. Record full commit/tag IDs and manifest hashes for approval. Never move the existing `v0.1.0` tag.
 
+A saved discovery run is checked against the plan of the release that wrote it. Add the outgoing release only to the plan it wrote: `bounded-discovery-v6` stays bound to `0.1.17` through `0.1.20`.
+
 ## Native packages
 
 Build with Rust **1.99.1** and the lockfile. Remap source, dependency-cache and build paths to neutral prefixes, then inspect raw binaries and metadata before upload. Removing debug symbols alone does not prove private paths are absent.

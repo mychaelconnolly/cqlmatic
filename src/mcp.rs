@@ -865,7 +865,10 @@ use crate::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
+const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v7";
+/// The plan of 0.1.17 through 0.1.20: field listings that failed above 4,000 names, or kept the
+/// first 4,000 with `partial_listing`. Its checkpoints stay readable.
+const SHORT_LISTING_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
 /// The plan of 0.1.16: combined volume-dataset base searches without bounded partial listings.
 /// Its checkpoints stay readable.
 const PREVIOUS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v5";
@@ -877,6 +880,8 @@ const SEPARATE_VOLUME_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v4";
 const SAMPLELESS_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v3";
 /// The plan of earlier builds: measured each source in turn. Its checkpoints stay readable.
 const EARLIER_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v2";
+/// The releases that wrote the short-listing plan.
+const SHORT_LISTING_PRODUCERS: [&str; 4] = ["0.1.17", "0.1.18", "0.1.19", "0.1.20"];
 /// The only release that wrote the previous plan.
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 /// The only release that wrote the separate-volume plan.
@@ -905,11 +910,11 @@ pub use native_recovery::{
 pub use session::has_search_allowance;
 pub use session::{
     DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
-    dispatch_inventory, earlier_release_ended, has_in_flight, init_inventory_resumable,
-    init_resumable, inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe,
-    is_resumable, outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup,
-    resumable_info, resumable_request, resume, resume_inventory, run_native, settle_cancelled,
-    step_resumable, time_limit_passed,
+    dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
+    init_inventory_resumable, init_resumable, inspect_inventory_owner,
+    inspect_inventory_owner_path, inventory_probe, is_resumable, outstanding_probe_id,
+    outstanding_refusal, pause, recover_native_cleanup, resumable_info, resumable_request, resume,
+    resume_inventory, run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1182,8 +1187,10 @@ pub fn ended_at_row_limit(state: &State) -> bool {
             .is_some_and(|d| d.code == "MCP_DEADLINE")
         && state.answers.values().any(|answer| {
             answer.outcome == "failed"
-                && normalized_answer(answer)
-                    .is_ok_and(|result| result.is_ok_and(|result| result.rows.len() >= 10_000))
+                && normalized_answer(answer).is_ok_and(|result| {
+                    result
+                        .is_ok_and(|result| result.rows.len() > discovery::row_limit(&answer.query))
+                })
         })
 }
 
@@ -1316,18 +1323,21 @@ fn state_bytes(state: &State) -> Result<Vec<u8>, Diagnostic> {
     Ok(bytes)
 }
 const RUN_SIZE: &str = "DISCOVERY_RUN_SIZE";
+/// The map would hold too many records or bytes.
+const PACK_SIZE: &str = "PACK_SIZE";
 
-/// The run will not fit in its checkpoint, which holds every answer, the whole map and a receipt.
+/// The map will hold too many records, or the run will not fit in its checkpoint, which holds every
+/// answer, the whole map and a receipt.
 fn too_large(sources: Option<usize>) -> Diagnostic {
     if sources == Some(1) {
         return Diagnostic::error(
             "DISCOVERY_MAP_FULL",
-            "The map has no room for this source: the run would take more than 64 MiB to save with the map it adds to. Map the source in a separate inventory or pack.",
+            "The map has no room for this source. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map the source in a separate inventory or pack.",
         );
     }
     Diagnostic::error(
         RUN_SIZE,
-        "This run would take more than 64 MiB to save. Map each of its sources in a separate run.",
+        "This run is too large to save. A map holds at most 200,000 records, and a run takes at most 256 MiB with the map it adds to. Map each of its sources in a separate run.",
     )
 }
 fn state_byte_limit() -> u64 {
@@ -1685,6 +1695,7 @@ fn inspect_checkpoint_bytes(
                 .is_some_and(|plan| {
                     [
                         DISCOVERY_ALGORITHM,
+                        SHORT_LISTING_DISCOVERY_ALGORITHM,
                         PREVIOUS_DISCOVERY_ALGORITHM,
                         SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
                         SAMPLELESS_DISCOVERY_ALGORITHM,
@@ -1726,6 +1737,7 @@ fn inspect_checkpoint_bytes(
                         | "0.1.17"
                         | "0.1.18"
                         | "0.1.19"
+                        | "0.1.20"
                 )
         }
         3 => matches!(
@@ -1744,36 +1756,29 @@ fn inspect_checkpoint_bytes(
                 | "0.1.17"
                 | "0.1.18"
                 | "0.1.19"
+                | "0.1.20"
         ),
         _ => false,
     };
     // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
-    // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, and
-    // 0.1.17 through 0.1.19 and this build the current one.
+    // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through
+    // 0.1.20 the short-listing one, and this build the current one.
     let plan_producer = match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => {
-            state.producer_version == producer
-                || matches!(
-                    state.producer_version.as_str(),
-                    "0.1.17" | "0.1.18" | "0.1.19"
-                )
+        DISCOVERY_ALGORITHM => state.producer_version == producer,
+        SHORT_LISTING_DISCOVERY_ALGORITHM => {
+            SHORT_LISTING_PRODUCERS.contains(&state.producer_version.as_str())
         }
         PREVIOUS_DISCOVERY_ALGORITHM => state.producer_version == PREVIOUS_PRODUCER,
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => state.producer_version == SEPARATE_VOLUME_PRODUCER,
         SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
-        // 0.1.14 through 0.1.19 never wrote the earlier plan; this build's own history may
+        // 0.1.14 through 0.1.20 never wrote the earlier plan; this build's own history may
         // carry it.
         _ => {
             state.producer_version == producer
                 || !matches!(
                     state.producer_version.as_str(),
-                    SAMPLELESS_PRODUCER
-                        | SEPARATE_VOLUME_PRODUCER
-                        | PREVIOUS_PRODUCER
-                        | "0.1.17"
-                        | "0.1.18"
-                        | "0.1.19"
-                )
+                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
+                ) && !SHORT_LISTING_PRODUCERS.contains(&state.producer_version.as_str())
         }
     };
     if state.format != "cqlmatic-mcp-state"
@@ -1781,7 +1786,8 @@ fn inspect_checkpoint_bytes(
         || (state.schema_version == 3) != state.session.is_some()
         || (state.producer_version != producer && !compatible_history)
         || !plan_producer
-        || (state.discovery_algorithm != DISCOVERY_ALGORITHM
+        || (![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
+            .contains(&state.discovery_algorithm.as_str())
             && (state.request.scout_only
                 || state.request.scout_repository.is_some()
                 || state.request.partial_listing
@@ -1859,9 +1865,10 @@ fn inspect_checkpoint_bytes(
         }
         // Replay ingestion's deadline precedence while still checking the raw capture hash.
         let normalized = normalized_answer(answer)?;
+        let row_limit = discovery::row_limit(&answer.query);
         match elapsed(&state, &answer.ingested_at).and(normalized) {
             Ok(value)
-                if value.rows.len() >= 10_000
+                if value.rows.len() > row_limit
                     && answer.outcome == "failed"
                     && answer
                         .diagnostic
@@ -1869,7 +1876,7 @@ fn inspect_checkpoint_bytes(
                         .is_some_and(|d| d.code == "SEARCH_ROW_LIMIT")
                     && answer.trace_id.is_none() => {}
             Ok(value)
-                if value.rows.len() < 10_000
+                if value.rows.len() <= row_limit
                     && answer.outcome == "complete"
                     && answer.diagnostic.is_none()
                     && answer.trace_id == value.trace_id => {}
@@ -1955,6 +1962,9 @@ pub fn cost(state: &State, ready: usize) -> Cost {
     // An earlier-plan checkpoint keeps the figures of its own plan.
     let (expected_low, minimum_all_live, expected_high) = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => figures(discovery::expected_searches(&state.request)),
+        SHORT_LISTING_DISCOVERY_ALGORITHM => {
+            figures(discovery::short_listing_plan_searches(&state.request))
+        }
         PREVIOUS_DISCOVERY_ALGORITHM => figures(discovery::previous_plan_searches(&state.request)),
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => {
             figures(discovery::separate_volume_plan_searches(&state.request))
@@ -2046,7 +2056,9 @@ fn progress(
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
     let quiet_sources = match state.discovery_algorithm.as_str() {
         EARLIER_DISCOVERY_ALGORITHM => return Ok(None),
-        DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => discovery::quiet_sources,
+        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => {
+            discovery::quiet_sources
+        }
         _ => discovery::counted_quiet_sources,
     };
     Ok(Some(
@@ -2214,6 +2226,9 @@ fn activate(
         state.request.skip_conflicts,
     ) {
         Ok(plan) => plan,
+        Err(d) if d.code == PACK_SIZE => {
+            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+        }
         Err(d) => return fail_state(writer, state, d),
     };
     let receipt_writer = match storage::Writer::acquire(&state.receipt) {
@@ -2316,12 +2331,14 @@ fn check_finished_size(state: &State) -> Result<(), Diagnostic> {
     if !matches!(kind, "fieldset" | "kind-fieldset") {
         return Ok(());
     }
-    let Ok((candidate, report)) = session::rehearse(state) else {
-        return Ok(());
+    let (candidate, report) = match session::rehearse(state) {
+        Ok(finished) => finished,
+        Err(d) if d.code == PACK_SIZE => return Err(too_large(None)),
+        Err(_) => return Ok(()),
     };
     match finished_size(state, &candidate, &report) {
         Ok(size) if size as u64 > state_byte_limit() => {}
-        Err(d) if d.code == RUN_SIZE => {}
+        Err(d) if d.code == RUN_SIZE || d.code == PACK_SIZE => {}
         _ => return Ok(()),
     }
     Err(too_large(Some(candidate.data.sources.len())))
@@ -3025,7 +3042,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
         })?;
         let normalized = remaining.and_then(|_| {
             normalize_fresh(&raw).and_then(|value| {
-                if value.rows.len() >= 10_000 {
+                if value.rows.len() > discovery::row_limit(&probe.query) {
                     Err(Diagnostic::error(
                         "SEARCH_ROW_LIMIT",
                         "Result shape or row count exceeds the evidence budget.",
@@ -3162,11 +3179,12 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// The plan a release wrote: the current plan for 0.1.17 through 0.1.19, the previous plan for 0.1.16,
-    /// the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the earlier plan before it.
+    /// The plan a release wrote: the short-listing plan for 0.1.17 through 0.1.20, the previous
+    /// plan for 0.1.16, the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the
+    /// earlier plan before it.
     fn released_plan(producer: &str) -> &'static str {
         match producer {
-            "0.1.17" | "0.1.18" | "0.1.19" => DISCOVERY_ALGORITHM,
+            _ if SHORT_LISTING_PRODUCERS.contains(&producer) => SHORT_LISTING_DISCOVERY_ALGORITHM,
             PREVIOUS_PRODUCER => PREVIOUS_DISCOVERY_ALGORITHM,
             SEPARATE_VOLUME_PRODUCER => SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
             SAMPLELESS_PRODUCER => SAMPLELESS_DISCOVERY_ALGORITHM,
@@ -3608,6 +3626,7 @@ mod recovery_tests {
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
+            ("0.1.20", "0.1.21"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -3647,10 +3666,7 @@ mod recovery_tests {
                 assert_eq!(history.status, "paused");
                 assert_eq!(quiet_source_ids(&history).unwrap(), Some(vec![]));
                 assert!(cost(&history, 0).searches.minimum_all_live.is_some());
-                assert_eq!(
-                    require_current_producer(&history).is_err(),
-                    producer != env!("CARGO_PKG_VERSION")
-                );
+                assert!(require_current_producer(&history).is_err());
                 assert_eq!(fs::read(&run.state).unwrap(), before);
             }
             store_attempt("completed-unusable", &accepted_raw);
@@ -3683,34 +3699,28 @@ mod recovery_tests {
                 json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
             fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
         };
-        // 0.1.17 through 0.1.19 and the reading build share the current plan. Earlier releases retain
-        // their own plan bindings.
+        // Only the reading build writes the current plan. Earlier releases retain their own plan
+        // bindings.
         for (producer, plan, reader, admitted) in [
-            ("0.1.16", DISCOVERY_ALGORITHM, "0.1.16", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.17", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.18", true),
-            ("0.1.18", DISCOVERY_ALGORITHM, "0.1.18", true),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.18", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.19", true),
-            ("0.1.19", DISCOVERY_ALGORITHM, "0.1.20", true),
-            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.19", EARLIER_DISCOVERY_ALGORITHM, "0.1.20", false),
-            ("0.1.19", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.20", false),
-            ("0.1.19", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.17", true),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.20", true),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.21", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.16", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", EARLIER_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.21", false),
             (
-                "0.1.19",
-                SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
                 "0.1.20",
-                false,
-            ),
-            ("0.1.18", EARLIER_DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.18", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.19", false),
-            ("0.1.18", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.19", false),
-            (
-                "0.1.18",
                 SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
-                "0.1.19",
+                "0.1.21",
                 false,
             ),
             ("0.1.17", EARLIER_DISCOVERY_ALGORITHM, "0.1.18", false),
@@ -3723,8 +3733,6 @@ mod recovery_tests {
                 false,
             ),
             ("0.1.16", DISCOVERY_ALGORITHM, "0.1.17", false),
-            ("0.1.15", DISCOVERY_ALGORITHM, "0.1.17", false),
-            ("0.1.14", DISCOVERY_ALGORITHM, "0.1.17", false),
             ("0.1.13", DISCOVERY_ALGORITHM, "0.1.17", false),
             ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.16", true),
             ("0.1.16", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.17", true),
@@ -4638,6 +4646,54 @@ mod recovery_tests {
                     transport,
                 };
                 scope.spawn(move || run.stops_when_too_large());
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_that_would_overfill_the_map_stops_at_a_field_listing() {
+        std::thread::scope(|scope| {
+            for (sources, held, transport, code) in [
+                (1, 900, Transport::Mcp, "DISCOVERY_MAP_FULL"),
+                (1, 900, Transport::Native, "DISCOVERY_MAP_FULL"),
+                (2, 0, Transport::Mcp, "DISCOVERY_RUN_SIZE"),
+            ] {
+                let wide = Wide {
+                    sources,
+                    cap: None,
+                    rare: 0,
+                    held,
+                    transport,
+                };
+                scope.spawn(move || {
+                    let set_limit = |records| environment::RECORD_LIMIT.with(|l| l.set(records));
+                    let run = wide.prepare();
+                    assert_eq!(wide.finish(&run).status, "complete", "{wide:?}");
+                    let map = storage::read_pack(&run.pack).unwrap().data;
+                    let records = map.sources.len()
+                        + map.fields.len()
+                        + map.values.len()
+                        + map.provenance.len()
+                        + map.annotations.len();
+
+                    // The estimate counts every tag that the run looks for.
+                    set_limit(records + sources * 30);
+                    let run = wide.prepare();
+                    assert_eq!(wide.finish(&run).status, "complete", "{wide:?}");
+
+                    set_limit(records - 1);
+                    let run = wide.prepare();
+                    let before = optional_bytes(&run.pack).unwrap();
+                    let stopped = wide.finish(&run);
+                    let session = read_state(&run.state).unwrap().session.unwrap();
+                    let kinds = session.attempts.iter().map(|a| a.probe.kind.as_str());
+                    let kinds = kinds.collect::<Vec<_>>();
+                    assert_eq!(stopped.status, "failed", "{wide:?}: {kinds:?}");
+                    assert_eq!(stopped.diagnostics[0].code, code, "{wide:?}");
+                    assert_eq!(kinds.last(), Some(&"fieldset"), "{wide:?}: {kinds:?}");
+                    assert_eq!(optional_bytes(&run.pack).unwrap(), before, "{wide:?}");
+                    assert!(!run.receipt.exists(), "{wide:?}");
+                });
             }
         });
     }

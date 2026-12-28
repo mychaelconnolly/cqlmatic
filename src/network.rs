@@ -966,7 +966,7 @@ pub(crate) fn validate_complete_native_receipt(receipt: &JobReceipt) -> Result<(
         || receipt.polls > 360
         || receipt.diagnostic.is_some()
         || !receipt.issues.is_empty()
-        || receipt.events.len() >= 10_000
+        || receipt.events.len() > crate::discovery::row_limit(&receipt.query)
         || receipt.events.iter().any(|event| !event.is_object())
         || metadata.is_none_or(|metadata| {
             flagged(metadata)
@@ -1149,7 +1149,9 @@ pub(crate) fn run_job_with_bounds(
                             "Completed response has no events array.",
                         )
                     })?;
-                if events.len() >= 10_000 || events.iter().any(|e| !e.is_object()) {
+                if events.len() > crate::discovery::row_limit(query)
+                    || events.iter().any(|e| !e.is_object())
+                {
                     return Err(Diagnostic::error(
                         "SEARCH_ROW_LIMIT",
                         "Result shape or row count exceeds the evidence budget.",
@@ -1712,10 +1714,13 @@ mod tests {
         }
     }
     fn run(f: &mut Fake) -> JobReceipt {
+        run_query(f, "count()")
+    }
+    fn run_query(f: &mut Fake, query: &str) -> JobReceipt {
         run_job(
             f,
             "search-all",
-            "count()",
+            query,
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:01:00Z",
             &JobPolicy {
@@ -1754,6 +1759,50 @@ mod tests {
         };
         let client = FalconClient::new(&identity, credentials).unwrap();
         assert!(!client.delegated_lifecycle());
+    }
+    #[test]
+    fn only_a_field_listing_may_return_10000_rows_or_more() {
+        let listing = "#type = \"wide\" | fieldset() | head(20000)";
+        for (query, rows, accepted) in [
+            (listing, 10_000, true),
+            (listing, 20_000, true),
+            (listing, 20_001, false),
+            ("#type = \"wide\" | fieldset()", 9_999, true),
+            ("#type = \"wide\" | fieldset()", 10_000, false),
+            ("count()", 9_999, true),
+            ("count()", 10_000, false),
+        ] {
+            let events = vec![json!({"field":"user"}); rows];
+            let mut f = Fake {
+                snapshots: vec![
+                    json!({"done":true,"cancelled":false,"metaData":{},"events":events}),
+                ]
+                .into(),
+                starts: 0,
+                stops: 0,
+                start_error: false,
+            };
+            let mut receipt = run_query(&mut f, query);
+            let code = receipt.diagnostic.as_ref().map(|d| d.code.as_str());
+            assert_eq!(
+                (receipt.completion.as_str(), code),
+                if accepted {
+                    ("complete", None)
+                } else {
+                    ("error", Some("SEARCH_ROW_LIMIT"))
+                },
+                "{query}: {rows}"
+            );
+            // A saved result is read with the same limit.
+            receipt.completion = "complete".into();
+            receipt.diagnostic = None;
+            receipt.events = events;
+            assert_eq!(
+                validate_complete_native_receipt(&receipt).is_ok(),
+                accepted,
+                "{query}: {rows}"
+            );
+        }
     }
     #[test]
     fn cancellation_warning_and_truncation_are_not_zero_counts() {

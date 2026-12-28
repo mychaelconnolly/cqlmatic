@@ -24,6 +24,9 @@ const START: &str = "2026-01-01T00:00:00Z";
 const END: &str = "2026-01-01T01:00:00Z";
 const SHORT_END_2M: &str = "2026-01-01T00:02:00Z";
 const SHORT_END_15M: &str = "2026-01-01T00:15:00Z";
+/// A listing of exactly this many rows counts as cut off, because a search tool that returns at
+/// most 10,000 rows may not say that it did. The tests use it as the smallest partial listing.
+const CUT_OFF: usize = 10_000;
 
 struct Temp(PathBuf);
 impl Temp {
@@ -68,7 +71,6 @@ fn request(extra: Value) -> DiscoverRequest {
         "environment": env_json(),
         "start": START,
         "end": END,
-        "partial_listing": true,
         "sources": [{"repo": "wide"}],
         "max_queries": 300,
         "max_seconds": 900
@@ -90,8 +92,6 @@ struct WideSource {
     counts: BTreeMap<String, u64>,
     facets: BTreeMap<String, Vec<Value>>,
     values: BTreeMap<String, Vec<Value>>,
-    server_head_limit: Option<usize>,
-    truncate_kind_fieldset: Option<usize>,
 }
 
 impl Default for WideSource {
@@ -106,22 +106,21 @@ impl Default for WideSource {
             counts: BTreeMap::new(),
             facets: BTreeMap::new(),
             values: BTreeMap::new(),
-            server_head_limit: Some(4001),
-            truncate_kind_fieldset: Some(4001),
         }
     }
 }
 
 impl WideSource {
-    fn listing_rows(&self, names: &[String], query: &str, cap: Option<usize>) -> Vec<Value> {
-        let take = if query.contains("| head(4001)") {
-            cap.unwrap_or(names.len())
-        } else {
-            names.len()
-        };
+    /// The rows that a listing returns: at most as many as its query asks for.
+    fn listing_rows(&self, names: &[String], query: &str) -> Vec<Value> {
+        let limit = query
+            .rsplit_once(" | head(")
+            .map_or(usize::MAX, |(_, rows)| {
+                rows.trim_end_matches(')').parse().unwrap()
+            });
         names
             .iter()
-            .take(take)
+            .take(limit)
             .map(|name| json!({"field": name}))
             .collect()
     }
@@ -147,11 +146,9 @@ impl WideSource {
                 } else {
                     &self.sample_fields
                 };
-                self.listing_rows(names, &p.query, self.server_head_limit)
+                self.listing_rows(names, &p.query)
             }
-            "kind-fieldset" => {
-                self.listing_rows(&self.rare_fields, &p.query, self.truncate_kind_fieldset)
-            }
+            "kind-fieldset" => self.listing_rows(&self.rare_fields, &p.query),
             "tag-batch" => {
                 let mut row = json!({"total": self.volume});
                 for (index, field) in p.fields.iter().enumerate() {
@@ -380,202 +377,187 @@ fn drive_mcp_relay(dir: &Temp, r: &DiscoverRequest, world: &World) -> (Pack, Val
     (pack, receipt)
 }
 
+fn names_with(pack: &Pack, prefix: &str) -> usize {
+    pack.data
+        .fields
+        .iter()
+        .filter(|f| f["path"].as_str().unwrap().starts_with(prefix))
+        .count()
+}
+
 fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
 #[test]
-fn strict_default_unchanged_and_omits_partial_listing_field() {
-    let strict: DiscoverRequest = serde_json::from_value(json!({
-        "schema_version": 1,
-        "environment": env_json(),
-        "start": START,
-        "end": END,
-        "sources": [{"repo": "wide"}],
-        "max_queries": 300,
-        "max_seconds": 900
-    }))
-    .unwrap();
-    assert!(!strict.partial_listing);
-    let serialized = serde_json::to_value(&strict).unwrap();
+fn a_default_request_lists_every_name_of_a_wide_source() {
+    let r = request(json!({"max_population_fields_per_source": 10}));
+    assert!(!r.partial_listing);
+    let serialized = serde_json::to_value(&r).unwrap();
     assert!(
         serialized.get("partial_listing").is_none(),
-        "strict default must omit partial_listing: {serialized}"
+        "the default must omit partial_listing: {serialized}"
     );
-    let plan = discovery::initial_plan(&strict).unwrap();
+    let plan = discovery::initial_plan(&r).unwrap();
     assert!(plan.get("partial_listing").is_none());
 
-    // Strict mode emits unbounded `fieldset()` and rejects 4,001 distinct names.
-    let mut answers = BTreeMap::new();
-    let first = discovery::frontier(&strict, &answers).unwrap();
-    assert_eq!(first.len(), 1);
-    answers.insert(
-        discovery::probe_id(strict.repository(), &first[0]),
-        vec![json!({"total": 100})],
+    let (probes, pack, report) = run_api(
+        &r,
+        &World::single(WideSource {
+            sample_fields: wide_names("f", 4001),
+            ..WideSource::default()
+        }),
     );
-    let listing_probe = discovery::frontier(&strict, &answers)
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert_eq!(listing_probe.kind, "fieldset");
-    assert_eq!(listing_probe.query, "#repo = \"wide\" | fieldset()");
-    let ok_strict = World::single(WideSource {
-        sample_fields: wide_names("f", 4000),
-        server_head_limit: None,
-        ..WideSource::default()
-    });
-    let (_, ok_pack, _) = run_api(&strict, &ok_strict);
+    let listings: Vec<&Probe> = probes.iter().filter(|p| p.kind == "fieldset").collect();
+    assert_eq!(listings.len(), 1);
     assert_eq!(
-        discovery::source_listing_coverage(&ok_pack, &find_source(&ok_pack, "wide").provenance_ids),
+        listings[0].query,
+        "#repo = \"wide\" | fieldset() | head(20000)"
+    );
+    assert_eq!(
+        discovery::source_listing_coverage(&pack, &find_source(&pack, "wide").provenance_ids),
         ListingCoverage::Complete
     );
-    let too_wide_rows: Vec<Value> = wide_names("f", 4001)
-        .into_iter()
-        .map(|name| json!({"field": name}))
-        .collect();
-    let mut bad_answers = answers;
-    bad_answers.insert(
-        discovery::probe_id(strict.repository(), &listing_probe),
-        too_wide_rows,
-    );
-    let err = discovery::frontier(&strict, &bad_answers).unwrap_err();
-    assert!(err.message.contains("Field budget exceeded"), "{err:?}");
-
-    // `partial_listing` is rejected with `sources-only` depth.
-    let bad_depth = request(json!({"depth": "sources-only"}));
-    assert!(discovery::validate_request(&bad_depth).is_err());
-    assert!(discovery::initial_plan(&bad_depth).is_err());
-}
-
-#[test]
-fn bounded_fieldset_exact_4000_complete_vs_4001_sentinel_partial_duplicates_and_wide_windows() {
-    // 1. Exact 4,000 rows: no sentinel -> complete listing coverage.
-    let r_4000 = request(json!({"max_population_fields_per_source": 10}));
-    let source_4000 = WideSource {
-        sample_fields: wide_names("f", 4000),
-        ..WideSource::default()
-    };
-    let (probes, pack_4000, report_4000) = run_api(&r_4000, &World::single(source_4000));
-    let listing_probe = probes.iter().find(|p| p.kind == "fieldset").unwrap();
-    assert_eq!(
-        listing_probe.query,
-        "#repo = \"wide\" | fieldset() | head(4001)"
-    );
-    let src_4000 = find_source(&pack_4000, "wide");
-    assert_eq!(
-        discovery::source_listing_coverage(&pack_4000, &src_4000.provenance_ids),
-        ListingCoverage::Complete
-    );
+    assert_eq!(names_with(&pack, "f_"), 4001);
     assert!(
-        report_4000
+        report
             .diagnostics
             .iter()
             .all(|d| d.code != "DISCOVERY_PARTIAL_LISTING")
     );
 
-    // 2. Exact 4,001 rows (unsorted): sentinel hit -> partial provenance, 4,000 retained sorted.
-    let mut unsorted = wide_names("f", 4000);
-    unsorted.reverse();
-    unsorted.insert(0, "zz_dropped_sentinel".into());
-    let source_4001 = WideSource {
-        sample_fields: unsorted,
-        ..WideSource::default()
-    };
-    let (_, pack_4001, report_4001) = run_api(&r_4000, &World::single(source_4001));
-    let src_4001 = find_source(&pack_4001, "wide");
-    assert_eq!(
-        discovery::source_listing_coverage(&pack_4001, &src_4001.provenance_ids),
-        ListingCoverage::Partial
-    );
-    assert!(find_field(&pack_4001, "f_00000", false).is_some());
-    assert!(find_field(&pack_4001, "f_03999", false).is_some());
-    assert!(
-        find_field(&pack_4001, "zz_dropped_sentinel", false).is_none(),
-        "4,001st sorted sentinel name must not be retained"
-    );
-    let partial_proof = pack_4001
-        .data
-        .provenance
-        .iter()
-        .find(|p| {
-            src_4001
+    // `partial_listing` is rejected with `sources-only` depth.
+    let bad_depth = request(json!({"depth": "sources-only", "partial_listing": true}));
+    assert!(discovery::validate_request(&bad_depth).is_err());
+    assert!(discovery::initial_plan(&bad_depth).is_err());
+}
+
+#[test]
+fn a_listing_is_complete_below_its_limit_and_partial_at_it() {
+    // (names in the source, window end, names in the map, coverage)
+    for (names, end, listed, coverage) in [
+        (4_000, END, 4_000, ListingCoverage::Complete),
+        (7_000, SHORT_END_2M, 7_000, ListingCoverage::Complete),
+        (9_999, END, 9_999, ListingCoverage::Complete),
+        (CUT_OFF, END, CUT_OFF, ListingCoverage::Partial),
+        (14_000, SHORT_END_15M, 14_000, ListingCoverage::Complete),
+        (19_999, END, 19_999, ListingCoverage::Complete),
+        (20_000, END, 20_000, ListingCoverage::Partial),
+        (20_001, END, 20_000, ListingCoverage::Partial),
+    ] {
+        let r = request(json!({"end": end, "max_population_fields_per_source": 10}));
+        let mut unsorted = wide_names("w", names);
+        unsorted.reverse();
+        let (_, pack, report) = run_api(
+            &r,
+            &World::single(WideSource {
+                sample_fields: unsorted,
+                ..WideSource::default()
+            }),
+        );
+        let source = find_source(&pack, "wide");
+        assert_eq!(
+            discovery::source_listing_coverage(&pack, &source.provenance_ids),
+            coverage,
+            "{names} names"
+        );
+        assert_eq!(names_with(&pack, "w_"), listed, "{names} names");
+        let partial = coverage == ListingCoverage::Partial;
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DISCOVERY_PARTIAL_LISTING"),
+            partial,
+            "{names} names"
+        );
+        let proof = pack.data.provenance.iter().find(|p| {
+            source
                 .provenance_ids
                 .iter()
                 .any(|id| p["id"].as_str() == Some(id.as_str()))
                 && p["coverage_status"] == "partial"
-        })
-        .expect("partial fieldset provenance linked on source");
-    assert_eq!(partial_proof["sampling"]["method"], PARTIAL_LISTING_METHOD);
-    assert_eq!(partial_proof["sampling"]["budget"], PARTIAL_LISTING_BUDGET);
-    assert!(
-        report_4001
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "DISCOVERY_PARTIAL_LISTING")
-    );
-
-    // 3. 4,001 rows containing duplicates (3,995 distinct + 6 duplicates): STILL partial!
-    let mut duped = wide_names("d", 3995);
-    for idx in 0..6 {
-        duped.push(format!("d_{idx:05}"));
+        });
+        assert_eq!(proof.is_some(), partial, "{names} names");
+        if let Some(proof) = proof {
+            assert_eq!(proof["sampling"]["method"], PARTIAL_LISTING_METHOD);
+            assert_eq!(proof["sampling"]["budget"], PARTIAL_LISTING_BUDGET);
+        }
     }
-    assert_eq!(duped.len(), 4001);
-    let source_duped = WideSource {
-        sample_fields: duped,
-        ..WideSource::default()
-    };
-    let (_, pack_duped, report_duped) = run_api(&r_4000, &World::single(source_duped));
-    let src_duped = find_source(&pack_duped, "wide");
-    assert_eq!(
-        discovery::source_listing_coverage(&pack_duped, &src_duped.provenance_ids),
-        ListingCoverage::Partial,
-        "4,001-row sentinel must report partial even when duplicates shrink distinct count <= 4000"
-    );
-    assert!(
-        report_duped
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "DISCOVERY_PARTIAL_LISTING")
-    );
-    let listed_count = pack_duped
-        .data
-        .fields
-        .iter()
-        .filter(|f| f["path"].as_str().unwrap().starts_with("d_"))
-        .count();
-    assert_eq!(listed_count, 3995);
 
-    // 4. Wide cardinalities over a 2-minute window (7,000 fields) and 15-minute window (14,000).
-    for (end, cardinality) in [(SHORT_END_2M, 7_000usize), (SHORT_END_15M, 14_000usize)] {
-        let r_wide = request(json!({
-            "end": end,
-            "max_population_fields_per_source": 20
-        }));
-        let wide_src = WideSource {
-            sample_fields: wide_names("w", cardinality),
+    // Rows count, not names: repeated names cannot hide that the listing stopped at its limit.
+    let mut repeated = wide_names("d", 19_990);
+    repeated.extend(wide_names("d", 10));
+    let (_, pack, _) = run_api(
+        &request(json!({"max_population_fields_per_source": 10})),
+        &World::single(WideSource {
+            sample_fields: repeated,
             ..WideSource::default()
-        };
-        let (_, pack, _) = run_api(&r_wide, &World::single(wide_src));
-        let src = find_source(&pack, "wide");
-        assert_eq!(
-            discovery::source_listing_coverage(&pack, &src.provenance_ids),
-            ListingCoverage::Partial,
-            "cardinality={cardinality} end={end}"
-        );
-        let retained_w = pack
-            .data
-            .fields
-            .iter()
-            .filter(|f| f["path"].as_str().unwrap().starts_with("w_"))
-            .count();
-        assert_eq!(retained_w, 4000);
+        }),
+    );
+    assert_eq!(
+        discovery::source_listing_coverage(&pack, &find_source(&pack, "wide").provenance_ids),
+        ListingCoverage::Partial
+    );
+    assert_eq!(names_with(&pack, "d_"), 19_990);
+}
+
+#[test]
+fn a_full_run_measures_the_names_of_a_wide_source_that_queries_use_most() {
+    let mut names = wide_names("Vendor.request", 7_000);
+    let useful = [
+        "@id",
+        "#custom.tag",
+        "event.category[0]",
+        "source.ip",
+        "user.name",
+    ];
+    let declared = ["#z.tagged", "Vendor.z.deep.declared"];
+    names.push("event.category[1]".into());
+    names.extend(useful.iter().chain(&declared).map(ToString::to_string));
+    names.sort();
+    let r = request(
+        json!({"contracts": [{"source": {"repo": "wide"}, "contract": {
+            "source": "synthetic", "parser": "wide", "retrieved_at": "2025-12-30T00:00:00Z",
+            "declared_fields": ["z.tagged", "Vendor.z.deep.declared", "never.seen"],
+            "fields_to_tag": ["z.tagged"]
+        }}]}),
+    );
+    let (probes, pack, _) = run_api(
+        &r,
+        &World::single(WideSource {
+            sample_fields: names.clone(),
+            ..WideSource::default()
+        }),
+    );
+    let populations = probes.iter().filter(|p| p.kind == "population");
+    let measured: Vec<&str> = populations
+        .flat_map(|p| p.fields.iter().map(String::as_str))
+        .collect();
+    assert_eq!(measured[..declared.len()], declared);
+    assert_eq!(measured[declared.len()..][..useful.len()], useful);
+    assert!(!measured.contains(&"event.category[1]"));
+    assert!(!measured.contains(&"never.seen"));
+
+    let source = find_source(&pack, "wide");
+    let in_map = source.evidence.unwrap().measured_fields.unwrap();
+    assert_eq!(in_map.len(), 4_000);
+    // Every other name of the listing is in the map without a measurement.
+    let kind = |name: &str| {
+        let field = find_field(&pack, name.trim_start_matches('#'), name.starts_with('#'));
+        field.unwrap()["evidence_kind"].as_str().unwrap()
+    };
+    for name in &names {
+        let expected = ["documented", "observed"][usize::from(in_map.contains(name))];
+        assert_eq!(kind(name), expected, "{name}");
     }
+    assert_eq!(kind("never.seen"), "declared");
 }
 
 #[test]
 fn single_huge_dataset_bounds_rare_kind_fieldsets_and_propagates_partial() {
     // Base sample listing is small (50 fields, non-partial), while a rare-kind full-window
-    // listing hits the 4,001 sentinel on a single huge dataset.
+    // listing is cut off on a single huge dataset.
     let r = request(json!({
         "max_population_fields_per_source": 10,
         "kind_fields": ["z_extra_kind"],
@@ -589,7 +571,7 @@ fn single_huge_dataset_bounds_rare_kind_fieldsets_and_propagates_partial() {
             f.push("event.kind".into());
             f
         },
-        rare_fields: wide_names("rare", 12_000),
+        rare_fields: wide_names("rare", CUT_OFF),
         ..WideSource::default()
     };
     source.facets.insert(
@@ -615,7 +597,7 @@ fn single_huge_dataset_bounds_rare_kind_fieldsets_and_propagates_partial() {
     assert!(
         kind_fieldsets
             .iter()
-            .all(|p| p.query.ends_with(" | fieldset() | head(4001)")),
+            .all(|p| p.query.ends_with(" | fieldset() | head(20000)")),
         "every rare-kind fieldset must be bounded: {kind_fieldsets:?}"
     );
     let src = find_source(&pack, "wide");
@@ -653,7 +635,7 @@ fn sparse_empty_recent_listing_falls_back_to_bounded_full_window_listing() {
     let mut source = WideSource {
         volume: 500,
         sample_fields: vec![],
-        full_fields: Some(wide_names("sp", 11_000)),
+        full_fields: Some(wide_names("sp", CUT_OFF)),
         ..WideSource::default()
     };
     source.counts.insert("z_sparse_out".into(), 42);
@@ -664,8 +646,8 @@ fn sparse_empty_recent_listing_falls_back_to_bounded_full_window_listing() {
     assert_eq!(fieldsets.len(), 2, "sample listing + full-window fallback");
     assert_ne!(fieldsets[0].start, START);
     assert_eq!(fieldsets[1].start, START);
-    assert!(fieldsets[0].query.ends_with(" | fieldset() | head(4001)"));
-    assert!(fieldsets[1].query.ends_with(" | fieldset() | head(4001)"));
+    assert!(fieldsets[0].query.ends_with(" | fieldset() | head(20000)"));
+    assert!(fieldsets[1].query.ends_with(" | fieldset() | head(20000)"));
     assert!(
         probes
             .iter()
@@ -715,7 +697,7 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
         "value_fields": ["z_out_val", "z_unobserved"]
     }));
     let mut source = WideSource {
-        sample_fields: wide_names("f", 6_000),
+        sample_fields: wide_names("f", CUT_OFF),
         ..WideSource::default()
     };
     source.counts.insert("z_out_val".into(), 200);
@@ -739,7 +721,7 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
     assert!(pop_fields.contains("z_out_val"));
     assert!(pop_fields.contains("z_out_kind"));
     assert!(pop_fields.contains("z_unobserved"));
-    // Previously unknown fields from the retained 4,000 sample are also discovered & measured.
+    // Previously unknown fields from the listing are also discovered & measured.
     assert!(pop_fields.iter().any(|name| name.starts_with("f_")));
 
     let out_val = find_field(&pack, "z_out_val", false).unwrap();
@@ -797,7 +779,7 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
         "value_fields": ["z_out_val"],
         "max_queries": 300
     }));
-    let (_, uncapped_pack, _) = run_api(&r_uncapped, &World::single(source));
+    let (_, uncapped_pack, _) = run_api(&r_uncapped, &World::single(source.clone()));
     let uncapped_src = find_source(&uncapped_pack, "wide");
     assert_eq!(
         uncapped_src
@@ -818,12 +800,33 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
     let displaced = find_field(&uncapped_pack, "f_03999", false).unwrap();
     assert_eq!(displaced["evidence_kind"], "documented");
 
-    // 4. Impossible cap (2 slots, 3 requested kind/value fields) rejected before execution.
-    let impossible = request(json!({
+    // 4. Two slots cannot hold three requested kind/value fields. Without `partial_listing`, that
+    // shows when the listing is cut off, and the run ends there.
+    let late = request(json!({
         "max_population_fields_per_source": 2,
         "kind_fields": ["z_out_kind"],
         "value_fields": ["z_out_val", "z_unobserved"]
     }));
+    discovery::validate_request(&late).unwrap();
+    let mut answers = BTreeMap::new();
+    let error = loop {
+        match discovery::frontier(&late, &answers) {
+            Err(error) => break error,
+            Ok(probes) => {
+                assert!(!probes.is_empty());
+                for probe in probes {
+                    assert_ne!(probe.kind, "population");
+                    let rows = World::single(source.clone()).rows(&late, &probe);
+                    answers.insert(discovery::probe_id(late.repository(), &probe), rows);
+                }
+            }
+        }
+    };
+    assert!(error.message.contains("Population cap"), "{error:?}");
+
+    // With `partial_listing`, the request is rejected before its first search.
+    let mut impossible = late;
+    impossible.partial_listing = true;
     assert!(discovery::validate_request(&impossible).is_err());
     assert!(discovery::initial_plan(&impossible).is_err());
     assert!(discovery::admit(&impossible, None, END).is_err());
@@ -837,6 +840,7 @@ fn out_of_sample_kind_and_value_fields_unobserved_and_impossible_cap() {
 #[test]
 fn targeted_population_fields_skips_listing_and_reports_unknown_coverage() {
     let r = request(json!({
+        "partial_listing": true,
         "sources": [{"repo": "wide", "type": "custom_type"}],
         "population_fields": [{
             "source": {"repo": "wide", "type": "custom_type"},
@@ -923,6 +927,7 @@ fn targeted_population_fields_skips_listing_and_reports_unknown_coverage() {
 
     // Mixed multi-source: source_a targeted (Unknown) + source_b bounded wide (Partial).
     let mixed = request(json!({
+        "partial_listing": true,
         "sources": [{"repo": "targeted"}, {"repo": "wide"}],
         "population_fields": [{"source": {"repo": "targeted"}, "fields": ["only_on_a"]}],
         "value_fields": ["only_on_a"],
@@ -932,7 +937,7 @@ fn targeted_population_fields_skips_listing_and_reports_unknown_coverage() {
     let mut src_a = WideSource::default();
     src_a.counts.insert("only_on_a".into(), 50);
     let mut src_b = WideSource {
-        sample_fields: wide_names("b", 5_000),
+        sample_fields: wide_names("b", CUT_OFF),
         ..WideSource::default()
     };
     src_b.counts.insert("only_on_a".into(), 0);
@@ -976,71 +981,45 @@ fn oversized_rows_bytes_invalid_shapes_and_incomplete_transports_are_rejected() 
     let listing = discovery::frontier(&r, &answers).unwrap().pop().unwrap();
     assert_eq!(listing.kind, "fieldset");
 
-    // 1. 4,002 rows rejected by frontier and execution.
-    let rows_4002: Vec<Value> = wide_names("f", 4002)
+    // 1. More rows than the listing asked for are rejected by frontier and execution.
+    let too_many: Vec<Value> = wide_names("f", 20_001)
         .into_iter()
         .map(|name| json!({"field": name}))
         .collect();
-    let mut answers_4002 = answers.clone();
-    answers_4002.insert(
+    let mut bad_answers = answers.clone();
+    bad_answers.insert(
         discovery::probe_id(r.repository(), &listing),
-        rows_4002.clone(),
+        too_many.clone(),
     );
-    let err_4002 = discovery::frontier(&r, &answers_4002).unwrap_err();
-    assert!(err_4002.message.contains("4001-row limit"), "{err_4002:?}");
-    let mut backend_4002 = Backend::new(answers_4002, "2026-02-01T00:00:00Z");
-    let (pack_4002, report_4002) = discovery::execute(&r, &mut backend_4002);
-    assert!(pack_4002.is_none());
-    assert!(
-        report_4002
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("4001-row limit")),
-        "{:?}",
-        report_4002.diagnostics
-    );
+    let err = discovery::frontier(&r, &bad_answers).unwrap_err();
+    assert!(err.message.contains("20000-row limit"), "{err:?}");
+    let mut backend = Backend::new(bad_answers, "2026-02-01T00:00:00Z");
+    let (none_pack, report) = discovery::execute(&r, &mut backend);
+    assert!(none_pack.is_none());
+    assert_eq!(report.status, "error", "{:?}", report.diagnostics);
 
-    // 2. 10,000 rows rejected by frontier, execution and MCP relay.
-    let rows_10000: Vec<Value> = wide_names("f", 10_000)
-        .into_iter()
-        .map(|name| json!({"field": name}))
-        .collect();
-    let mut answers_10000 = answers.clone();
-    answers_10000.insert(
-        discovery::probe_id(r.repository(), &listing),
-        rows_10000.clone(),
-    );
-    assert!(discovery::frontier(&r, &answers_10000).is_err());
-
-    // 3. Invalid 4,001st sentinel row (empty name, control char, or missing field key) rejected.
-    let base_4000: Vec<Value> = wide_names("f", 4000)
-        .into_iter()
-        .map(|name| json!({"field": name}))
-        .collect();
+    // 2. An invalid row (empty name, control char, or missing field key) is rejected.
     for bad_row in [
         json!({"field": ""}),
         json!({"field": "bad\u{0000}name"}),
         json!({"wrong_key": "x"}),
     ] {
-        let mut bad_sentinel = base_4000.clone();
-        bad_sentinel.push(bad_row);
         let mut bad_answers = answers.clone();
-        bad_answers.insert(discovery::probe_id(r.repository(), &listing), bad_sentinel);
+        bad_answers.insert(
+            discovery::probe_id(r.repository(), &listing),
+            vec![json!({"field": "f_00000"}), bad_row],
+        );
         assert!(discovery::frontier(&r, &bad_answers).is_err());
         let mut bad_backend = Backend::new(bad_answers, "2026-02-01T00:00:00Z");
         let (none_pack, _) = discovery::execute(&r, &mut bad_backend);
         assert!(none_pack.is_none());
     }
 
-    // 4. MCP relay rejects 4,002 rows, 10,000 rows, and oversized (> MAX_RESULT_BYTES) payloads.
+    // 3. The relay rejects too many rows and an oversized (> MAX_RESULT_BYTES) payload.
     for (case_name, payload_bytes) in [
         (
-            "4002-rows",
-            serde_json::to_vec(&json!({"result": rows_4002})).unwrap(),
-        ),
-        (
-            "10000-rows",
-            serde_json::to_vec(&json!({"result": rows_10000})).unwrap(),
+            "too-many-rows",
+            serde_json::to_vec(&json!({"result": too_many})).unwrap(),
         ),
         ("oversize-bytes", vec![b' '; MAX_RESULT_BYTES + 16]),
     ] {
@@ -1070,9 +1049,9 @@ fn oversized_rows_bytes_invalid_shapes_and_incomplete_transports_are_rejected() 
         assert!(!pack.exists(), "case {case_name} must not activate pack");
     }
 
-    // 5. Incomplete native transport (metaData.partial=true or failed cleanup) rejected.
+    // 4. Incomplete native transport (metaData.partial=true or failed cleanup) rejected.
     let world = World::single(WideSource {
-        sample_fields: wide_names("f", 4001),
+        sample_fields: wide_names("f", 40),
         ..WideSource::default()
     });
     let (_, valid_answers) = world.graph(&r);
@@ -1097,7 +1076,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
         "value_fields": ["z_out_val"],
         "max_queries": 100
     }));
-    let mut unsorted = wide_names("f", 4001);
+    let mut unsorted = wide_names("f", CUT_OFF);
     unsorted.reverse();
     let mut source = WideSource {
         sample_fields: unsorted,
@@ -1107,7 +1086,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
     let world = World::single(source);
     let (_, api_pack, _) = run_api(&r, &world);
 
-    // Resumable MCP relay (replays saved 4,001-row capture at activation).
+    // Resumable MCP relay (replays the saved listing at activation).
     let dir = Temp::new();
     let (relay_pack, relay_receipt) = drive_mcp_relay(&dir, &r, &world);
     assert_eq!(
@@ -1124,7 +1103,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
             .iter()
             .any(|d| d["code"] == "DISCOVERY_PARTIAL_LISTING")
     );
-    // Retained field sets match identically between API and MCP relay replay.
+    // Listed field sets match identically between API and MCP relay replay.
     let api_paths: BTreeSet<&str> = api_pack
         .data
         .fields
@@ -1139,7 +1118,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
         .collect();
     assert_eq!(api_paths, relay_paths);
     assert!(api_paths.contains("z_out_val"));
-    assert!(!api_paths.contains("f_04000"));
+    assert!(api_paths.contains("f_09999"));
 
     // Resumable native checkpoint replay.
     let native_state = dir.path("native-state.json");
@@ -1209,7 +1188,6 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
     // 3. Merge and import_update preserve omitted fields (never mark not-reobserved) and keep
     // partial provenance until a newer complete listing replaces it.
     let r_old = request(json!({
-        "partial_listing": false,
         "start": "2025-12-31T00:00:00Z",
         "end": "2025-12-31T01:00:00Z",
         "max_population_fields_per_source": 5
@@ -1283,6 +1261,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
 
     // 4. Admission cost bounds match witnesses for targeted-only and partial-listing split paths.
     let targeted_req = request(json!({
+        "partial_listing": true,
         "population_fields": [{"source": {"repo": "wide"}, "fields": ["a", "b"]}],
         "max_queries": 100
     }));
@@ -1312,9 +1291,8 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
     let expected_capped = discovery::expected_searches(&capped_split).unwrap();
     let mut split_src = WideSource {
         sample_fields: {
-            let mut v = wide_names("f", 4000);
+            let mut v = wide_names("f", CUT_OFF);
             v[0] = "k_in".into();
-            v.push("zz_sentinel".into());
             v
         },
         rare_fields: wide_names("r", 10),
@@ -1347,7 +1325,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
     }));
     let expected_uncapped = discovery::expected_searches(&uncapped_split).unwrap();
     let mut uncapped_src = WideSource {
-        sample_fields: wide_names("f", 4001),
+        sample_fields: wide_names("f", CUT_OFF),
         ..WideSource::default()
     };
     uncapped_src.counts.insert("z_out_val".into(), 10);

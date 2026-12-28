@@ -265,15 +265,25 @@ pub(super) fn prepare(
     let uncertainty = history_status != "valid"
         || stale_records > 0
         || saved.as_ref().is_some_and(|saved| saved.truncated);
+    let partial = source.field_coverage.listing == FieldListingStatus::Partial;
+    let enough = source.field_coverage.counts.open().unmeasured == 0
+        && !source
+            .fields
+            .iter()
+            .any(|field| field.needs_measurement_proof);
+    let pending = !names.is_empty() && !enough || source.measurements != Progress::Done || partial;
     let detail = json!({
-        "pending":!names.is_empty() || source.measurements != Progress::Done
-            || source.field_coverage.listing == FieldListingStatus::Partial,"blocked_total":blockers.len(),
+        "pending":pending,"blocked_total":blockers.len(),
         "blocked_fields":blockers.iter().take(100).map(|(field, reason)| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
         "blocked_omitted":blockers.len().saturating_sub(100),"reason_counts":reasons,
         "retry_history":history_status,"retry_history_uncertain":uncertainty,"stale_retry_records":stale_records,
         "retry_history_file":destination,
         "retry_override":retry,
-        "next_action":if request.is_some() {
+        "next_action":if request.is_some() && !pending {
+            "This source needs no more measurements. Authorize the prepared request only when a query needs the population rate of these names."
+        } else if request.is_some() && partial && enough {
+            "This source needs no more measurements. It stays pending because its field listing is partial. Authorize the prepared request only when a query needs the population rate of these names."
+        } else if request.is_some() {
             "Review the dispositions and authorize the prepared request. Missing or stale local retry history cannot establish completion and may omit an earlier unsuccessful attempt."
         } else {
             "No automatic request was prepared. Remaining gaps stay pending; inspect proof and listing coverage, choose a qualifying interval, or deliberately set retry:true for blocked fields after reviewing the reasons. Preparing never runs searches."

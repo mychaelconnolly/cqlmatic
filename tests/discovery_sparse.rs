@@ -227,6 +227,9 @@ impl Saved {
             v["session"]["predecessor_sha256"]
         ]))
         .unwrap();
+        if v["discovery_algorithm"] == "bounded-discovery-v7" {
+            binding.extend_from_slice(b"\0bounded-discovery-v7");
+        }
         if v["discovery_algorithm"] == "bounded-discovery-v6" {
             binding.extend_from_slice(b"\0bounded-discovery-v6");
         }
@@ -748,9 +751,9 @@ fn a_shorter_sample_listing_still_takes_rare_kind_listings() {
     for (listing, kind) in listings.iter().zip(["alpha", "beta"]) {
         assert_eq!(listing.field.as_deref(), Some("event.kind"));
         assert!(
-            listing
-                .query
-                .ends_with(&format!("event.kind = \"{kind}\" | fieldset()")),
+            listing.query.ends_with(&format!(
+                "event.kind = \"{kind}\" | fieldset() | head(20000)"
+            )),
             "{}",
             listing.query
         );

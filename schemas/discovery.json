@@ -52,7 +52,7 @@
       "minimum": 0
     },
     "partial_listing": {
-      "description": "Allow wide sources to use bounded 4,001-row sentinel listings and let targeted\n`population_fields` run without an unbounded listing.",
+      "description": "Let targeted `population_fields` run without a field listing.",
       "type": "boolean"
     },
     "population_fields": {

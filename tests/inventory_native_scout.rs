@@ -1,6 +1,9 @@
 #[path = "support/cli.rs"]
 mod cli_support;
 
+#[path = "support/earlier_release.rs"]
+mod earlier_release;
+
 use cqlmatic::{
     contracts::Diagnostic,
     discovery::{self, DiscoverRequest},
@@ -815,7 +818,7 @@ fn native_scout_cleanup_status_and_reopen_report_no_change_and_import_native_sco
     // Earlier-producer (0.1.19) scout-only checkpoint stays read-only, never claims pack
     // activation or recommends --resume, and preserves scout-only-no-change outcome.
     let mut old_scout: Value = serde_json::from_slice(&saved_bytes).unwrap();
-    old_scout["producer_version"] = json!("0.1.19");
+    earlier_release::relabel(&mut old_scout, "0.1.19", "bounded-discovery-v6");
     let old_path = checkpoint.parent().unwrap().join("old-scout-state.json");
     fs::write(&old_path, serde_json::to_vec(&old_scout).unwrap()).unwrap();
     let old_status = mcp::native_cleanup_status(&old_path).unwrap();

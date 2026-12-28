@@ -549,7 +549,7 @@ fn read_json_bytes(path: &Path) -> Result<Vec<u8>, Diagnostic> {
         .read_to_end(&mut bytes)
         .map_err(|_| fail("Cannot read inventory request from stdin."))?;
     if bytes.len() as u64 > MAX_STATE_BYTES {
-        return Err(fail("Inventory input exceeds 64 MiB."));
+        return Err(fail("Inventory input exceeds 256 MiB."));
     }
     Ok(bytes)
 }
@@ -1659,7 +1659,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
     };
     let is_reconcile = matches!(request.action, InventoryAction::Reconcile { .. });
     let (report, extra, state) =
-        apply_request_options(&path, request.action, MAX_STATE_BYTES, !args.brief)?;
+        apply_request_options(&path, request.action, WORK_EVIDENCE_BYTES, !args.brief)?;
     if args.json {
         if args.brief {
             let action = action_brief(&extra);
@@ -1814,6 +1814,8 @@ const ROW_LIMIT_REASON: &str = "The answer reached the 10,000-row ceiling. With 
 const ROW_LIMIT_ACTION: &str = "Prepare a new discovery run over a narrower window.";
 const ROW_LIMIT_DEADLINE_ACTION: &str =
     "Prepare a new discovery run over a narrower window with enough time for the selected sources.";
+/// An earlier release listed a source's fields without a limit, so the same window can work now.
+const EARLIER_LISTING_ACTION: &str = "Prepare a new discovery run with enough time for the selected sources. The same window can work now, because a field listing holds up to 20,000 names.";
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
@@ -1835,6 +1837,9 @@ fn row_limit_action(legacy: bool, expired: bool) -> &'static str {
 }
 
 fn retained_row_limit_action(relay: &mcp::State) -> &'static str {
+    if mcp::ended_on_unlimited_listing(relay) {
+        return EARLIER_LISTING_ACTION;
+    }
     row_limit_action(
         !mcp::is_resumable(relay),
         relay
@@ -1854,7 +1859,8 @@ fn next_probe(
     let writer = inventory_writer(path)?;
     let mut run = inspect_next_probe_run(path, run_index, &writer)?;
     let index = run.index;
-    let apply = |action| apply_locked_options(path, action, MAX_STATE_BYTES, &writer, false, false);
+    let apply =
+        |action| apply_locked_options(path, action, WORK_EVIDENCE_BYTES, &writer, false, false);
     let step = |answers| {
         apply(InventoryAction::DiscoveryStep {
             run_index: Some(index),
@@ -2196,7 +2202,7 @@ pub(crate) fn answer_outstanding_probe(
             run_index: Some(index),
             answers: vec![answer],
         },
-        MAX_STATE_BYTES,
+        WORK_EVIDENCE_BYTES,
         &writer,
         false,
         false,
@@ -2479,6 +2485,9 @@ fn answer_reason(code: &str) -> Option<&'static str> {
         "DISCOVERY_VALUES_NOT_APPLIED" => {
             "Discovery completed. Values for a requested field were left out. Read the full step output or receipt for the details."
         }
+        "DISCOVERY_PARTIAL_LISTING" => {
+            "Discovery completed. A source can have more field names than its field listing returned. The map holds the returned names, and other names are not proven absent."
+        }
         "SEARCH_ROW_LIMIT" => ROW_LIMIT_REASON,
         "MCP_TOO_LARGE" => "The search response exceeds the size limit.",
         "DISCOVERY_CANCEL_REQUESTED" => "Cancellation was requested for the outstanding search.",
@@ -2582,11 +2591,14 @@ fn state_fingerprint(state: &InventoryState) -> Result<String, Diagnostic> {
     cqlmatic::environment::json_sha256(state).map_err(|_| fail("Cannot serialize inventory state."))
 }
 
+/// How much of the answers of completed runs one command keeps to look for finished work.
+const WORK_EVIDENCE_BYTES: u64 = 67_108_864;
+
 pub(crate) fn apply_and_store(
     path: &Path,
     action: InventoryAction,
 ) -> Result<(InventoryStatus, Value), Diagnostic> {
-    apply_and_store_with_work_budget(path, action, MAX_STATE_BYTES)
+    apply_and_store_with_work_budget(path, action, WORK_EVIDENCE_BYTES)
 }
 
 /// Applies a capture hook action without building a discarded status report or rewriting an
@@ -2596,8 +2608,15 @@ pub(crate) fn apply_and_store_capture(
     action: InventoryAction,
 ) -> Result<Value, Diagnostic> {
     let writer = inventory_writer(path)?;
-    let (_, extra, _) =
-        apply_locked_with_capture(path, action, MAX_STATE_BYTES, &writer, false, false, true)?;
+    let (_, extra, _) = apply_locked_with_capture(
+        path,
+        action,
+        WORK_EVIDENCE_BYTES,
+        &writer,
+        false,
+        false,
+        true,
+    )?;
     Ok(extra)
 }
 
@@ -5398,7 +5417,10 @@ fn action_brief(action: &Value) -> Value {
     if let Some(next) = action["next_action"].as_str()
         && (matches!(
             next,
-            ROW_LIMIT_ACTION | ROW_LIMIT_DEADLINE_ACTION | LEGACY_SEARCH_ACTION
+            ROW_LIMIT_ACTION
+                | ROW_LIMIT_DEADLINE_ACTION
+                | EARLIER_LISTING_ACTION
+                | LEGACY_SEARCH_ACTION
         ) || next
             .strip_prefix("Inspect discovery run_index=")
             .and_then(|rest| rest.split_once(' '))
@@ -6287,7 +6309,9 @@ fn preflight_foreign_run(
         diagnostic.message.push_str(&version.message);
         diagnostic
     })?;
+    // A run that an earlier listing limit stopped cannot get further, so it keeps no allowance.
     if relay.status == "paused"
+        && !mcp::ended_on_unlimited_listing(relay)
         && let InventoryAction::PrepareDiscovery {
             start,
             end,
@@ -6681,10 +6705,12 @@ fn check_retained_searches_with_prior(
         }
         check_retained_run(&relay, mcp::earlier_release_ended(&relay, now))
             .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
-        // A paused run that has used its whole time limit has no budget left to keep.
+        // A paused run that has used its whole time limit, or that an earlier listing limit
+        // stopped, has no budget left to keep.
         if relay.status == "paused"
             && mcp::is_resumable(&relay)
             && !mcp::time_limit_passed(&relay, now)
+            && !mcp::ended_on_unlimited_listing(&relay)
             && mcp::has_discovery_work_after_resume(&relay)
             && selected_run.is_none()
             && let Some(request) = request

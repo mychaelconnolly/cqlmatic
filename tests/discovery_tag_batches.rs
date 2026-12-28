@@ -1175,7 +1175,9 @@ fn rate_and_work_boundary() {
 
             // Earlier-plan evidence: reopened work still resolves from the same capture, and the
             // cost keeps the earlier plan's separate tag searches without running its graph.
-            let v6 = mcp::cost(&inspected, 0).searches;
+            let current = mcp::cost(&inspected, 0).searches;
+            as_plan(&checkpoint, "bounded-discovery-v6");
+            let v6 = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             as_plan(&checkpoint, "bounded-discovery-v5");
             let v5 = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             as_plan(&checkpoint, "bounded-discovery-v4");
@@ -1191,13 +1193,15 @@ fn rate_and_work_boundary() {
             as_plan(&checkpoint, "bounded-discovery-v2");
             let checkpoint_bytes = fs::read(&checkpoint).unwrap();
             let earlier = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
-            // The literal type selector's volume answers its #type facet. Both 0.1.16 and the
+            // The literal type selector's volume answers its #type facet. 0.1.16, 0.1.20 and the
             // current plan list datasets with the volume; 0.1.15 and the sampleless plan keep
             // their own figures, the latter without the value sample.
-            assert_eq!(
-                (v6.expected_low, v6.minimum_all_live, v6.expected_high),
-                (Some(3), Some(3), Some(20))
-            );
+            for cost in [current, v6] {
+                assert_eq!(
+                    (cost.expected_low, cost.minimum_all_live, cost.expected_high),
+                    (Some(3), Some(3), Some(20))
+                );
+            }
             assert_eq!(
                 (v5.expected_low, v5.minimum_all_live, v5.expected_high),
                 (Some(3), Some(3), Some(20))
@@ -1302,9 +1306,10 @@ impl<'a> Inventory<'a> {
 fn as_plan(path: &Path, plan: &str) {
     let mut saved = read(path);
     saved["discovery_algorithm"] = json!(plan);
-    // Only 0.1.16 wrote v5, 0.1.15 wrote v4, and 0.1.14 wrote the sampleless plan; the earlier
-    // plan here is this build's own history.
+    // 0.1.17 to 0.1.20 wrote v6. Only 0.1.16 wrote v5, 0.1.15 wrote v4, and 0.1.14 wrote the
+    // sampleless plan; the earlier plan here is this build's own history.
     saved["producer_version"] = json!(match plan {
+        "bounded-discovery-v6" => "0.1.20",
         "bounded-discovery-v5" => "0.1.16",
         "bounded-discovery-v4" => "0.1.15",
         "bounded-discovery-v3" => "0.1.14",
@@ -1328,6 +1333,9 @@ fn as_plan(path: &Path, plan: &str) {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     // The earlier plan appends nothing.
+    if plan == "bounded-discovery-v6" {
+        bytes.extend_from_slice(b"\0bounded-discovery-v6");
+    }
     if plan == "bounded-discovery-v5" {
         bytes.extend_from_slice(b"\0bounded-discovery-v5");
     }

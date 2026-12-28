@@ -1,6 +1,9 @@
 //! Adding results to a large map takes time in proportion to the size of the map and the results.
 //! It took close to a minute when every field searched the whole map again.
-use cqlmatic::environment::{self, Pack, PackData};
+use cqlmatic::{
+    environment::{self, Pack, PackData},
+    storage,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, ops::Range, time::Instant};
 
@@ -92,4 +95,19 @@ fn a_pack_imports_into_a_large_map_quickly() {
     let merged = quickly(|| import().unwrap().pack);
     assert_eq!(measured_on(&merged, 2), SOURCES / 2 * FIELDS);
     assert_eq!(measured_on(&merged, 5), (SOURCES / 2 + 1) * FIELDS);
+}
+
+#[test]
+fn a_map_above_64_mib_is_saved_and_read_back() {
+    let mut data = map(0..1, 2).data;
+    data.provenance[0]["notes"] = json!("n".repeat(65 << 20));
+    let environment = json!({"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"});
+    let environment = serde_json::from_value(environment).unwrap();
+    let pack = Pack::new(environment, "2026-01-03T02:00:00Z".into(), data).unwrap();
+    let path = std::env::temp_dir().join(format!("cqlmatic-large-map-{}", std::process::id()));
+    let written = storage::Writer::acquire(&path).and_then(|writer| writer.commit(&pack));
+    let read = storage::read_pack(&path);
+    let _ = std::fs::remove_file(&path);
+    written.unwrap();
+    assert_eq!(read.unwrap().content_digest, pack.content_digest);
 }

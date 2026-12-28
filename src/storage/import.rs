@@ -242,7 +242,7 @@ impl Input {
                             "IMPORT_FILE"
                         },
                         if error.code == "LOCAL_SIZE" {
-                            "combined input no larger than 64 MiB"
+                            "combined input no larger than 256 MiB"
                         } else {
                             "a readable regular UTF-8 JSONL file"
                         },
@@ -572,7 +572,7 @@ impl Input {
                 &self.data,
                 MAX_PACK_BYTES,
                 "PACK_SIZE",
-                "Normalized records exceed the 64 MiB serialized budget.",
+                "Normalized records exceed the 256 MiB serialized budget.",
             )
         {
             self.pack_error(&error);
@@ -771,10 +771,10 @@ impl Input {
                 let mut output = LimitedBytes::new(MAX_PACK_BYTES);
                 for row in self.rows.iter().filter(|row| row.component == component) {
                     serde_json::to_writer(&mut output, &row.value).map_err(|_| {
-                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 64 MiB.")
+                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 256 MiB.")
                     })?;
                     output.write_all(b"\n").map_err(|_| {
-                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 64 MiB.")
+                        Diagnostic::error("PACK_SIZE", "Normalized JSONL exceeds 256 MiB.")
                     })?;
                 }
                 files.push((name, output.bytes));
@@ -808,7 +808,7 @@ impl Input {
             &manifest,
             receipt_limit,
             "IMPORT_RECEIPT_SIZE",
-            "Import manifest exceeds its 64 MiB byte budget.",
+            "Import manifest exceeds its 256 MiB byte budget.",
         )?;
         files.push((
             if preserve {
@@ -882,7 +882,7 @@ pub fn pack_bytes(pack: &Pack) -> Result<Vec<u8>, Diagnostic> {
         pack,
         MAX_PACK_BYTES,
         "PACK_SIZE",
-        "Pack exceeds the 64 MiB storage budget.",
+        "Pack exceeds the 256 MiB storage budget.",
     )
 }
 

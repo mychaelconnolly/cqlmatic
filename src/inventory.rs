@@ -43,7 +43,8 @@ pub const COMPLETION_MESSAGE: &str = "Complete full discovery + parser inventory
 pub const DISCOVERY_WARNING: &str = "Initial environment discovery is extensive. It examines your selected sources through multiple searches and may take substantial time. Agent-assisted discovery can also consume significant model tokens. Review the scope and limits before starting. Completed discovery is saved and reused for future query writing.";
 pub const SCOUT_QUERY: &str =
     "groupBy([#repo, #type, @sourcetype], function=count(as=events), limit=max)";
-pub const MAX_STATE_BYTES: u64 = 67_108_864;
+/// An inventory keeps copies of whole maps, so its limit is theirs.
+pub const MAX_STATE_BYTES: u64 = environment::MAX_PACK_BYTES;
 pub const STATE_VERSION: u32 = 4;
 pub const REFRESH_OFF_WARNING: &str = "Turning off automatic inventory refresh can leave new repositories, sources, and types undiscovered. Manual refresh remains available.";
 pub const REFRESH_SECONDS: u64 = 300;
@@ -7855,7 +7856,8 @@ impl DiscoveryRun {
 
 /// The last actual listing, independent of subsequent volume-only and population-only work.
 pub(crate) struct ListingEvidence {
-    pub complete: bool,
+    /// A relayed run saves none. Its source in the map says whether the listing stopped early.
+    pub complete: Option<bool>,
     pub end: time::OffsetDateTime,
     pub retrieved: time::OffsetDateTime,
 }
@@ -7883,7 +7885,7 @@ impl InventoryState {
             let (end, _, retrieved) = c.measurement_key();
             let end = end?;
             return Some(ListingEvidence {
-                complete: c.listing?,
+                complete: c.listing,
                 end,
                 retrieved: retrieved.unwrap_or(end),
             });
@@ -7895,7 +7897,7 @@ impl InventoryState {
             .iter()
             .find(|p| p.discovery_run.as_ref() == Some(&run.state_path))?;
         Some(ListingEvidence {
-            complete: true,
+            complete: None,
             end,
             retrieved: environment::parse_time(&snapshot.imported_at).ok()?,
         })
@@ -7950,6 +7952,7 @@ fn assess_source(
     // override its explicit zero or not-reobserved evidence.
     let prior_listing = state.latest_field_listing(&source.id);
     let mut pack_listing = FieldListingStatus::Unknown;
+    let mut short_listing = false;
     for indexed_pack in packs.ordered() {
         let Some(indexed_source) = indexed_pack.source(&source.selectors) else {
             continue;
@@ -7992,6 +7995,7 @@ fn assess_source(
             prior_listing.as_ref(),
             &mut fields,
         );
+        short_listing = discovery::has_short_listing(pack, &pack_source.provenance_ids);
     }
     let indexed: Vec<_> = state
         .discovery_runs
@@ -8027,7 +8031,10 @@ fn assess_source(
         run_id: run.run_id.clone(),
         depth: coverage.depth,
         bounded_complete: true,
-        listing_complete: prior_listing.as_ref().map(|e| e.complete),
+        listing_complete: prior_listing.as_ref().map(|e| {
+            e.complete
+                .unwrap_or(pack_listing != FieldListingStatus::Partial)
+        }),
         end: coverage.end.clone(),
     });
     // The latest run decides: a zero there leaves the source pending whatever came before.
@@ -8127,12 +8134,15 @@ fn assess_source(
             field.needs_measurement_proof = field.measured && !credited.contains(&field.field);
         }
     }
+    // One run measures at most 4,000 fields of a source. That many finish it, and its other listed
+    // names need no measurement.
+    let enough = fields.values().filter(|f| f.measured).count() >= discovery::MAX_FIELDS_PER_SOURCE;
     let measured = (relay_measured
         || observed_source && (native_fields || quick && current_native.is_some()))
         && (quick
             || listing == FieldListingStatus::Complete
                 && fields.values().all(|f| {
-                    f.measured
+                    (f.measured || enough && f.listed_only)
                         && !f.needs_measurement_proof
                         && (!f.values_requested || f.values == Progress::Done)
                 }));
@@ -8178,6 +8188,7 @@ fn assess_source(
     let field_coverage = field_coverage::summarize_source_coverage(
         &fields_vec,
         listing,
+        short_listing,
         state.discovery_mode,
         !runs.is_empty() || !receipts.is_empty(),
     );

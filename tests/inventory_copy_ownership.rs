@@ -195,6 +195,7 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
         bytes.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
     match checkpoint["discovery_algorithm"].as_str() {
+        Some("bounded-discovery-v7") => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
         Some("bounded-discovery-v6") => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         Some("bounded-discovery-v5") => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         Some("bounded-discovery-v4") => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
@@ -1462,6 +1463,7 @@ fn earlier_producer_checkpoint_reports_owner_mismatch_on_copy_and_producer_misma
     );
     let mut checkpoint: Value = serde_json::from_slice(&fs::read(&relay_path).unwrap()).unwrap();
     checkpoint["producer_version"] = json!("0.1.19");
+    checkpoint["discovery_algorithm"] = json!("bounded-discovery-v6");
     save_checkpoint(&relay_path, &mut checkpoint);
 
     let copy_state = copy_dir.0.join("state.json");

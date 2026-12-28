@@ -249,11 +249,11 @@ fn rare_kind_cutoff_is_inclusive_and_zero_and_larger_groups_are_skipped() {
     assert_eq!(rare.len(), 2);
     assert_eq!(
         rare[0].query,
-        "#repo = \"synthetic\" | #type = \"below\" | fieldset()"
+        "#repo = \"synthetic\" | #type = \"below\" | fieldset() | head(20000)"
     );
     assert_eq!(
         rare[1].query,
-        "#repo = \"synthetic\" | #type = \"at\" | fieldset()"
+        "#repo = \"synthetic\" | #type = \"at\" | fieldset() | head(20000)"
     );
     assert!(rare.iter().all(|p| p.start == request().start));
 }
@@ -278,7 +278,7 @@ fn rare_values_sort_by_count_then_value_and_stop_at_ten() {
         assert_eq!(
             p.query,
             format!(
-                "#repo = \"synthetic\" | #type = \"k{:02}\" | fieldset()",
+                "#repo = \"synthetic\" | #type = \"k{:02}\" | fieldset() | head(20000)",
                 index + 2
             )
         );
@@ -647,11 +647,11 @@ fn rare_fieldset_filters_escape_literals_without_expanding_globs_or_injecting_st
     assert_eq!(rare.len(), 2);
     assert_eq!(
         rare[0].query,
-        "#repo = \"synthetic\" | #type = /\\Aliteral\\*kind\\z/ | fieldset()"
+        "#repo = \"synthetic\" | #type = /\\Aliteral\\*kind\\z/ | fieldset() | head(20000)"
     );
     assert_eq!(
         rare[1].query,
-        "#repo = \"synthetic\" | #type = \"a\\\" | count() | x=\\\"b\\\\\\n\" | fieldset()"
+        "#repo = \"synthetic\" | #type = \"a\\\" | count() | x=\\\"b\\\\\\n\" | fieldset() | head(20000)"
     );
 }
 
@@ -1008,13 +1008,13 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
     assert_eq!(rare.len(), 4);
     assert_eq!(
         rare[0].query,
-        "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()"
+        "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset() | head(20000)"
     );
     assert_eq!(rare[0].field.as_deref(), Some("#event.dataset"));
     assert_eq!(rare[0].start, r.start);
     assert_eq!(
         rare[1].query,
-        "#repo = \"synthetic\" | #event.dataset = \"ds.c\" | fieldset()"
+        "#repo = \"synthetic\" | #event.dataset = \"ds.c\" | fieldset() | head(20000)"
     );
     let missing_field = field(&pack, "missing.only.field");
     assert_eq!(missing_field["coverage"]["rate"], 10.0 / 10_000.0);
@@ -1120,15 +1120,15 @@ fn missing_discriminator_stratum_adds_absence_fieldset_within_ten_probe_limit() 
     assert_eq!(rare.len(), 10);
     assert_eq!(
         rare[0].query,
-        "#repo = \"synthetic\" | #type != \"*\" | fieldset()"
+        "#repo = \"synthetic\" | #type != \"*\" | fieldset() | head(20000)"
     );
     assert_eq!(
         rare[1].query,
-        "#repo = \"synthetic\" | #type = \"k00\" | fieldset()"
+        "#repo = \"synthetic\" | #type = \"k00\" | fieldset() | head(20000)"
     );
     assert_eq!(
         rare[9].query,
-        "#repo = \"synthetic\" | #type = \"k08\" | fieldset()"
+        "#repo = \"synthetic\" | #type = \"k08\" | fieldset() | head(20000)"
     );
 
     // Same-window runs (<= 15m) still emit zero kind-fieldset probes even with missing events.
@@ -1158,8 +1158,8 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     assert_eq!(
         rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
         [
-            "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()",
-            "#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset()",
+            "#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset() | head(20000)",
+            "#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset() | head(20000)",
         ]
     );
     assert_eq!(
@@ -1183,7 +1183,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
         .collect();
     assert_eq!(
         rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
-        ["#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset()"]
+        ["#repo = \"synthetic\" | #event.dataset = \"only.ds\" | fieldset() | head(20000)"]
     );
 
     // Single common value (> 50,000) + rare missing stratum lists only the absence probe.
@@ -1202,7 +1202,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
         .collect();
     assert_eq!(
         rare.iter().map(|p| p.query.as_str()).collect::<Vec<_>>(),
-        ["#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset()"]
+        ["#repo = \"synthetic\" | #event.dataset != \"*\" | fieldset() | head(20000)"]
     );
 
     // Single value covering every event (missing == 0) emits zero kind-fieldset probes.
@@ -1261,15 +1261,16 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
         .collect();
     assert_eq!(
         rare[0].query,
-        "#repo = \"synthetic\" | \"custom kind\" != \"*\" | fieldset()"
+        "#repo = \"synthetic\" | \"custom kind\" != \"*\" | fieldset() | head(20000)"
     );
     assert_eq!(
         rare[1].query,
-        "#repo = \"synthetic\" | \"custom kind\" = \"only\" | fieldset()"
+        "#repo = \"synthetic\" | \"custom kind\" = \"only\" | fieldset() | head(20000)"
     );
 
     // Zero-count rows do not count as positive strata in either pass, so an unobserved
-    // explicit-selection discriminator cannot emit an extra absence fieldset past expected_high.
+    // explicit-selection discriminator cannot emit an extra absence fieldset past expected_high,
+    // which allows for a facet of each requested kind beside a listing that stopped at its limit.
     let mut explicit = request();
     explicit.max_population_fields_per_source = Some(2);
     explicit.kind_fields = vec![
@@ -1297,8 +1298,8 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     };
     let (_, probes) = execute(&explicit, &zero_datasets);
     assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
-    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 6);
-    assert!(probes.len() <= 6, "{}", probes.len());
+    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 11);
+    assert_eq!(probes.len(), 6);
 
     // One positive value plus a zero-count row does not beat a later multi-valued candidate.
     let one_positive_plus_zero = Scenario {

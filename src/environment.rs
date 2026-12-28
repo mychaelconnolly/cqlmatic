@@ -7,7 +7,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_PACK_BYTES: u64 = 67_108_864;
+pub const MAX_PACK_BYTES: u64 = 268_435_456;
+/// The sources, fields, values, proofs and annotations of one map, counted together.
+pub const MAX_PACK_RECORDS: usize = 200_000;
+
+fn record_limit() -> usize {
+    #[cfg(test)]
+    {
+        RECORD_LIMIT.with(|limit| limit.get())
+    }
+    #[cfg(not(test))]
+    {
+        MAX_PACK_RECORDS
+    }
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORD_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_PACK_RECORDS) };
+}
 const MAX_MEASURED_FIELDS: usize = 4000;
 pub const KNOWLEDGE_REVISION: &str =
     "7b539e4d1a9e535c1dfa4cd1a6d9996696761647a97607f978d0011c1586ee14";
@@ -1353,9 +1370,12 @@ impl<F> PackData<F> {
             + self.values.len()
             + self.provenance.len()
             + self.annotations.len()
-            > 200_000
+            > record_limit()
         {
-            return Err(invalid("Pack record budget exceeded."));
+            return Err(Diagnostic::error(
+                "PACK_SIZE",
+                "A map holds at most 200,000 records.",
+            ));
         }
         let mut all = std::collections::HashSet::with_capacity(count);
         for records in [self.sources.as_slice(), raw, &self.values, &self.provenance] {
