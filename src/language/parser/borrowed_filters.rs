@@ -1,10 +1,11 @@
+use super::super::advice::filter_scope::trivia;
 use super::*;
 
 const OPERATOR: &str = "CQL_OPERATOR_TEXT";
 const ARITHMETIC: &str = "CQL_FILTER_GLUED_TEXT";
 
 /// Operators of other languages, the longer spelling first.
-const OPERATORS: [&str; 29] = [
+const OPERATORS: [&str; 30] = [
     "has",
     "has_cs",
     "hasprefix",
@@ -27,6 +28,7 @@ const OPERATORS: [&str; 29] = [
     "ilike",
     "equals",
     "eq",
+    "neq",
     "ne",
     "gt",
     "ge",
@@ -42,7 +44,7 @@ fn bare_token(source: &str) -> &str {
     source.split(bare_pattern_delimiter).next().unwrap_or("")
 }
 
-fn regex_text(text: &str) -> Option<String> {
+pub(in crate::language) fn regex_text(text: &str) -> Option<String> {
     let mut escaped = false;
     let mut pattern = String::new();
     for c in text.chars() {
@@ -207,7 +209,7 @@ fn negated_term<'a>(mut source: &'a str, mut term: &'a Filter) -> (&'a str, &'a 
         };
         term = inner;
         negated = !negated;
-        source = tail.trim_start();
+        source = trivia(tail);
     }
     (source, term, negated)
 }
@@ -236,11 +238,13 @@ fn borrowed_word_hint(
 ) -> Option<String> {
     let compares = matches!(
         op,
-        "eq" | "ne" | "equals" | "equal" | "gt" | "ge" | "lt" | "le"
+        "eq" | "neq" | "ne" | "equals" | "equal" | "gt" | "ge" | "lt" | "le"
     );
     // Messages say that something "has stopped" or "has 5 errors".
-    let meant =
-        quoted || op != "has" && field_like_identifier(tested) || compares && is_number(text);
+    let meant = quoted
+        || matches!(op, "eq" | "neq")
+        || op != "has" && field_like_identifier(tested)
+        || compares && is_number(text);
     if text.is_empty() || !meant {
         return None;
     }
@@ -275,9 +279,10 @@ fn borrowed_word_hint(
     if op == "equals" && !negated {
         return None;
     }
-    let unequal = matches!(op, "ne" | "is not") != negated;
+    let unequal = matches!(op, "ne" | "neq" | "is not") != negated;
     let equality = match op {
-        "eq" | "ne" | "equals" | "equal" => quoted || is_number(text),
+        "eq" | "neq" | "ne" => true,
+        "equals" | "equal" => quoted || is_number(text),
         "is" | "is not" => {
             quoted
                 && !["null", "empty"]
@@ -289,11 +294,20 @@ fn borrowed_word_hint(
     let escaped = || super::super::plan::regex_literal(text);
     if equality {
         let sign = if unequal { "!=" } else { "=" };
-        return Some(if text.contains('*') {
-            format!("{tested}{sign}/{}/", escaped())
-        } else {
-            format!("{tested}{sign}{}", quote(text))
-        });
+        return Some(
+            if !quoted
+                && !is_number(text)
+                && matches!(op, "eq" | "neq" | "ne")
+                && !text.eq_ignore_ascii_case("null")
+                && !text.contains('*')
+            {
+                format!("{tested}{sign}{text}")
+            } else if text.contains('*') {
+                format!("{tested}{sign}/{}/", escaped())
+            } else {
+                format!("{tested}{sign}{}", quote(text))
+            },
+        );
     }
     // A word starts or ends only beside a letter or digit, so `-enc` has no boundary before it.
     let boundary = |c: Option<char>| match c {
@@ -563,6 +577,33 @@ impl Parser<'_> {
                 return true;
             }
         }
+        if self.bound_rewrites
+            && ["regex", "wildcard", "cidr"]
+                .iter()
+                .any(|name| text.eq_ignore_ascii_case(name))
+            && let Some((range, message)) =
+                super::super::advice::predicate_edit(self.input, self.stage, start, &self.terms)
+        {
+            self.advise(ARITHMETIC, message, false, Some(range));
+            return true;
+        }
+        if self.rest().starts_with('(') {
+            if !matches!(op, "=" | "!=")
+                && ["ago", "now"]
+                    .iter()
+                    .any(|word| text.eq_ignore_ascii_case(word))
+            {
+                return true;
+            }
+            if self.bound_rewrites
+                && crate::catalog::function(text).is_some()
+                && let Some((range, message)) =
+                    super::super::advice::comparison_call(self.input, self.stage, start)
+            {
+                self.advise(ARITHMETIC, message, false, Some(range));
+                return true;
+            }
+        }
         if self.rest().starts_with('(')
             && let Some(function) = crate::catalog::function(text)
             && let Some((arg, closing)) = simple_call_argument(&self.rest()[1..])
@@ -802,20 +843,22 @@ impl Parser<'_> {
             return false;
         };
         let at = self.pos - remainder.len();
-        if self.input[next..at].contains(['\n', '\r']) {
-            return false;
-        }
         let Some((text, end, quoted)) = self.borrowed_text(at) else {
             return false;
         };
-        if !quoted && (text.starts_with('/') || !is_number(&text) && !simple_identifier(&text)) {
+        let equality_value = matches!(op, "eq" | "neq" | "ne")
+            && (plain_colon_value(&text) || text.parse::<std::net::IpAddr>().is_ok());
+        if !quoted && !equality_value && !is_number(&text) && !simple_identifier(&text) {
             return false;
         }
         if end > self.pos || continues_operand(&self.input[end..]) {
             return false;
         }
-        let name_end = offset + self.input[offset..next].trim_end().len();
-        let name_start = name_end.saturating_sub(name.len());
+        let Some(after_name) = after_bare_text(&self.input[offset..next], name, negated_name)
+        else {
+            return false;
+        };
+        let name_start = next - after_name.len() - name.len();
         let Some(scope) = crate::language::advice::filter_scope::surrounding_filter(
             self.input,
             self.stage,
@@ -824,6 +867,16 @@ impl Parser<'_> {
             self.advise(OPERATOR, "This operator is searched as event text. Use a field comparison. The negation applies to the whole group.", false, Some(offset..end));
             return true;
         };
+        if !quoted && text.eq_ignore_ascii_case("null") && matches!(op, "eq" | "neq" | "ne") {
+            let absence = (op == "eq") != (scope.negated != negate);
+            let sign = if absence { "!=" } else { "=" };
+            let opposite = if absence { "=" } else { "!=" };
+            let tested = field(name);
+            self.advise(OPERATOR, format!(
+                "This searches event text. For a presence check, write {tested}{sign}*. For the text null, write {tested}{opposite}\"null\"."
+            ), false, Some(scope.range));
+            return true;
+        }
         let case_insensitive = matches!(op, "contains" | "startswith" | "endswith");
         let Some(mut hint) = borrowed_word_hint(
             name,
@@ -843,7 +896,7 @@ impl Parser<'_> {
         }
         self.advise(OPERATOR, format!(
             "This operator is searched as event text. Write {hint}. To search for the phrase, put it in double quotes."
-        ), false, Some(offset..end));
+        ), false, Some(if scope.negated { scope.range } else { offset..end }));
         true
     }
 
@@ -1136,13 +1189,13 @@ impl Parser<'_> {
     fn colon_values(&mut self, mut at: usize) -> Option<(Vec<String>, usize)> {
         let mut values = Vec::new();
         loop {
-            at = self.input.len() - self.input[at..].trim_start().len();
+            at = self.input.len() - trivia(&self.input[at..]).len();
             let (value, end, quoted) = self.borrowed_text(at)?;
             if !quoted && !plain_colon_value(&value) && !network(&value) {
                 return None;
             }
             values.push(value);
-            let tail = self.input[end..].trim_start();
+            let tail = trivia(&self.input[end..]);
             if tail.starts_with(')') {
                 return (values.len() > 1).then_some((values, self.input.len() - tail.len() + 1));
             }
@@ -1191,7 +1244,7 @@ fn borrowed_operator<'a>(source: &'a str, whole: &str) -> Option<(&'static str, 
 fn first_word(source: &str) -> (&str, &str) {
     let skip_bang = usize::from(source.starts_with('!'));
     let len = bare_token(&source[skip_bang..]).len() + skip_bang;
-    (&source[..len], source[len..].trim_start())
+    (&source[..len], trivia(&source[len..]))
 }
 
 /// Whether a word follows that is no part of a filter.
@@ -1324,7 +1377,168 @@ pub(super) fn extended_command(word: &str) -> bool {
     .any(|command| word.eq_ignore_ascii_case(command))
 }
 
+fn explicit_word_condition(raw: &str) -> Option<String> {
+    // A complete condition is required before an exact edit can replace it.
+    let (name, end) = super::read_name(raw, 0)?;
+    let (op, tail) = first_word(trivia(&raw[end..]));
+    let (value, tail) = first_word(tail);
+    if !tail.is_empty() || !simple_identifier(value) {
+        return None;
+    }
+    if op.eq_ignore_ascii_case("ne") {
+        Some(format!("{}!={value}", field(&name)))
+    } else if op.eq_ignore_ascii_case("not") && value.eq_ignore_ascii_case("null") {
+        Some(format!("{}=*", field(&name)))
+    } else {
+        None
+    }
+}
+
+fn field_condition(condition: &Filter) -> bool {
+    match condition {
+        Filter::Compare { .. } => true,
+        Filter::Call(call) => crate::catalog::resolve(call).is_some_and(|resolved| {
+            resolved.function.resolved_effect(&resolved.arguments) == crate::catalog::Effect::Filter
+        }),
+        Filter::And(parts) | Filter::Or(parts) => parts.iter().any(field_condition),
+        Filter::Not(inner) => field_condition(inner),
+        _ => false,
+    }
+}
+
 impl Parser<'_> {
+    pub(super) fn advise_filter_commands(
+        &mut self,
+        terms: &[&Filter],
+        starts: &[usize],
+        kind: PipelineKind,
+    ) -> Result<()> {
+        use super::super::advice::{FilterEdit, checked_filter_edit, filter_edit, filter_tail};
+
+        let end = self.end();
+        for (index, term) in terms.iter().enumerate() {
+            let Filter::Text(Pattern::Text(word)) = term else {
+                continue;
+            };
+            if word.len() > "having".len() {
+                continue;
+            }
+            let command = word.to_ascii_lowercase();
+            if !matches!(
+                command.as_str(),
+                "where" | "having" | "order" | "sort" | "group" | "limit"
+            ) {
+                continue;
+            }
+            let start = starts[index];
+            if !self.input[start..].strip_prefix(word).is_some_and(|tail| {
+                tail.starts_with(query_space) || tail.starts_with("/*") || tail.starts_with("//")
+            }) {
+                continue;
+            }
+            let inline = index > 0;
+            if inline {
+                let previous = &self.input[starts[index - 1]..self.end_before(start)];
+                if !(matches!(terms[index - 1], Filter::Compare { .. })
+                    || previous.starts_with('('))
+                    || previous.split_whitespace().last().is_some_and(|last| {
+                        last.eq_ignore_ascii_case("or") || last.eq_ignore_ascii_case("and")
+                    })
+                {
+                    continue;
+                }
+            } else if start != self.stage || !self.input[..self.end_before(start)].ends_with('|') {
+                continue;
+            }
+
+            if matches!(command.as_str(), "where" | "having") {
+                let Some(&body) = starts.get(index + 1) else {
+                    continue;
+                };
+                let raw = &self.input[body..end];
+                let parsed = super::read_query(raw);
+                let explicit = explicit_word_condition(raw);
+                if !terms[index + 1..].iter().any(|condition| field_condition(condition))
+                    && !parsed.as_ref().is_some_and(|p| matches!(p.steps.as_slice(),
+                        [Step::Call(call)] if crate::catalog::resolve(call).is_some_and(|resolved|
+                            resolved.function.resolved_effect(&resolved.arguments) == crate::catalog::Effect::Filter)))
+                    && explicit.is_none()
+                {
+                    continue;
+                }
+                // An ordinary leading WHERE keeps the dialect-aware stage advice.
+                if !inline && explicit.is_none() {
+                    continue;
+                }
+                let form = explicit.or_else(|| {
+                    let p = parsed?;
+                    match p.steps.as_slice() {
+                        [Step::Filter(filter)] if filter.has_call() => {
+                            super::super::advice::composition_pipeline(filter)
+                                .map(|(form, _)| format!("| {form}"))
+                        }
+                        [Step::Call(call)] => Some(format!("| {}", call.render())),
+                        [Step::Filter(_)] => Some(raw.to_owned()),
+                        _ => None,
+                    }
+                });
+                let range = start..end;
+                let mut message = format!("{word} is searched as event text. Leave out {word}.");
+                if let Some(form) =
+                    form.filter(|form| checked_filter_edit(self.input, range.clone(), form))
+                {
+                    message.push_str(&format!(" Write {form}."));
+                }
+                self.advise("CQL_BARE_COMMAND_WORD", message, false, Some(range));
+                continue;
+            }
+
+            let comma = self.rest().starts_with(',');
+            let end = if comma {
+                self.pos + super::super::advice::clause_length(self.rest(), false)
+            } else {
+                end
+            };
+            let Some(tail) = filter_tail(&self.input[start..end], inline) else {
+                continue;
+            };
+            if !inline && !comma {
+                continue;
+            }
+            let range = start..end;
+            let mut message = format!("{word} is searched as event text.");
+            if !tail.assumption.is_empty() {
+                message.push(' ');
+                message.push_str(tail.assumption);
+            }
+            if kind == PipelineKind::Arm {
+                message.push_str(" A branch cannot group, order or limit rows. A stage after the conditional applies to all branches.");
+            } else {
+                let form = tail.form.as_ref().map(|form| {
+                    if inline {
+                        format!("| {form}")
+                    } else {
+                        form.clone()
+                    }
+                });
+                let advice =
+                    match form.map(|form| (filter_edit(self.input, range.clone(), &form), form)) {
+                        Some((FilterEdit::Exact, form)) => format!("Write {form}."),
+                        Some((FilterEdit::ForbiddenRows, _)) => tail.forbidden_rows(),
+                        _ => tail.opening().to_owned(),
+                    };
+                message.push(' ');
+                message.push_str(&advice);
+            }
+            if comma {
+                return Err(syntax_failure(self.input, range, message));
+            }
+            self.advise("CQL_BARE_COMMAND_WORD", message, false, Some(range));
+            break;
+        }
+        Ok(())
+    }
+
     pub(super) fn advise_borrowed_command(
         &mut self,
         start: usize,
@@ -1410,7 +1624,7 @@ impl Parser<'_> {
                 ],
             ) if by.eq_ignore_ascii_case("by")
                 && expression_name(name)
-                && self.bare_prefix_end(start, &[command, by, name]).is_some() =>
+                && self.bare_prefix_end(start, &[command, by, name], trivia).is_some() =>
             {
                 "Use groupBy() to aggregate rows by field.".into()
             }
@@ -1455,9 +1669,7 @@ impl Parser<'_> {
                     },
                 ],
             ) if self.input[start + command.len()..self.pos].starts_with(query_space)
-                && self.input[start + command.len()..self.pos]
-                    .trim_start()
-                    .starts_with(name.as_str()) =>
+                && trivia(&self.input[start + command.len()..self.pos]).starts_with(name.as_str()) =>
             {
                 if command.eq_ignore_ascii_case("let") || command.eq_ignore_ascii_case("set") {
                     if op != "=" || !matches!(value, Pattern::Text(_)) {
@@ -1484,7 +1696,7 @@ impl Parser<'_> {
                 && op == "="
                 && duration(value)
                 && self
-                    .bare_prefix_end(start, &[command, name, option])
+                    .bare_prefix_end(start, &[command, name, option], trivia)
                     .is_some() =>
             {
                 if command.eq_ignore_ascii_case("bin") && option.eq_ignore_ascii_case("span") {

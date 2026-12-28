@@ -17,6 +17,233 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
+fn stage_repairs_treat_comments_as_spacing() {
+    for (prefix, stage, form) in [
+        (
+            "#type=sample | ",
+            "bin _time span=10m | stats count as n by _time | where n > 100",
+            "bucket(span=10m, function=count(as=n))",
+        ),
+        (
+            "groupBy(site, function=[sum(a, as=part), sum(b, as=total)]) | ",
+            "share = part/total",
+            "share := part/total",
+        ),
+    ] {
+        let layout = |spacing: &str| {
+            let query = format!(
+                "{prefix}{}",
+                stage
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(spacing)
+            );
+            let result = check(&query);
+            assert!(
+                result.diagnostics.iter().any(|d| d.message.contains(form)),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            (
+                result.outcome,
+                result
+                    .diagnostics
+                    .into_iter()
+                    .map(|d| d.code)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let baseline = layout(" ");
+        assert_eq!(layout(" /* note */ "), baseline);
+        assert_eq!(layout(" // note\n"), baseline);
+    }
+}
+
+#[test]
+fn borrowed_rows_keep_their_opening_and_accept_independent_repairs() {
+    for (query, text) in [
+        (
+            "#type=sample | sort by user, bytes",
+            "Use sort() to order rows.",
+        ),
+        (
+            "#type=sample | group by user, host",
+            "Use groupBy() to aggregate rows by field.",
+        ),
+        (
+            "#type=sample GROUP BY user, host",
+            "GROUP is searched as event text. Write | groupBy(",
+        ),
+        (
+            "#type=sample | group by user | order by _count desc",
+            "Write groupBy([user], limit=max).",
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| d.message.contains(text)),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("permits row operations")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let result = check("selfJoinFilter(field=user, where=[{kind=login limit 10}, {kind=logout}])");
+    assert!(
+        result.diagnostics.iter().any(|d| d
+            .message
+            .contains("Use head() in a pipeline that permits row operations.")),
+        "{:?}",
+        result.diagnostics
+    );
+    let query = "#type=sample | groupBy([user], function=count(as=n), limit=max) | sort(n, order=desc) | limit 2";
+    let result = check(query);
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("Write sort(n, order=desc, limit=2)."))
+        .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics));
+    let span = diagnostic.span.as_ref().unwrap();
+    let mut repaired = query.to_owned();
+    repaired.replace_range(span.start..span.end, "sort(n, order=desc, limit=2)");
+    assert_eq!(check(&repaired).outcome, Outcome::Ready, "{repaired}");
+}
+
+#[test]
+fn borrowed_where_prefers_the_complete_filter() {
+    for (condition, expected) in [
+        ("user=bob and host=web1", "user=bob and host=web1"),
+        ("user=bob or host=web1", "(user=bob or host=web1)"),
+        ("user=bob host=web1", "user=bob host=web1"),
+        ("user!=bob", "user!=bob"),
+        ("user==bob", "user=bob"),
+        (
+            r#"status=403 and user="bob""#,
+            r#"status=403 and user="bob""#,
+        ),
+        (
+            r#"status == 403 and user=="a==b""#,
+            r#"status=403 and user="a==b""#,
+        ),
+        ("bytes > cap", "test(bytes > cap)"),
+    ] {
+        let query = format!("#type=sample | where {condition}");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("Write {expected}."))),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in ["#type=sample | where user!=bob", "where user!=bob"] {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| d
+                .message
+                .contains("For the field bob, write test(user != bob).")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn borrowed_where_reads_every_line_of_the_filter() {
+    for (condition, expected) in [
+        ("status=403\n    and user=bob", "status=403 and user=bob"),
+        (
+            "status=403 // refused\n    and user=\"bob\" // the account\n",
+            "status=403 and user=\"bob\"",
+        ),
+        (
+            "user=\"bob\"\r\n\tor user=\"eve\"",
+            "(user=\"bob\" or user=\"eve\")",
+        ),
+    ] {
+        let query = format!("#type=sample\n| where {condition}\n| count()");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("Write {expected}."))),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn borrowed_where_names_the_field_reading_only_where_a_step_can_take_it() {
+    let step = "For a field of that name, write test(user == bob) as a step of its own.";
+    for (condition, separate) in [
+        ("status=403 and user=bob", true),
+        ("user=bob and host=web1", true),
+        ("user=bob or host=web1", false),
+        ("status=403 and (user=bob or host=web1)", false),
+    ] {
+        let query = format!("#type=sample | where {condition}");
+        let message = check(&query)
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .find(|m| m.contains("This compares with the text bob."))
+            .unwrap_or_else(|| panic!("{query}"));
+        assert_eq!(message.contains(step), separate, "{query}: {message}");
+    }
+}
+
+#[test]
+fn borrowed_cidr_remains_one_alternative() {
+    for condition in [
+        r#"src=cidr("192.0.2.0/24") OR action=deny"#,
+        r#"action=deny OR src=cidr("192.0.2.0/24")"#,
+        r#"| where src=cidr("192.0.2.0/24") or action=deny"#,
+        r#"WHERE src=cidr("192.0.2.0/24") OR action=deny"#,
+        r#"| where src=CIDR ("192.0.2.0/24") OR action=deny"#,
+    ] {
+        let query = format!("#type=sample {condition}");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "CQL_OR_FREE_TEXT"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d.message.contains("case {")
+                    && d.message.contains("cidr(src")
+                    && d.message.contains("action")
+            })
+            .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics));
+        let span = diagnostic.span.as_ref().unwrap();
+        let form = diagnostic
+            .message
+            .split_once(" Write ")
+            .unwrap()
+            .1
+            .trim_end_matches('.');
+        let mut repaired = query.clone();
+        repaired.replace_range(span.start..span.end, form);
+        assert_eq!(check(&repaired).outcome, Outcome::Ready, "{repaired}");
+    }
+}
+
+#[test]
 fn command_steps_show_a_checked_replacement() {
     for (written, outcome, expected) in [
         (
@@ -423,6 +650,9 @@ fn command_replacement(query: &str) -> Option<String> {
             .message
             .rsplit_once(" Write ")
             .and_then(|(_, form)| {
+                let form = form
+                    .split_once(" For the field ")
+                    .map_or(form, |(first, _)| first);
                 form.strip_suffix(" To search for the words, put them in double quotes.")
                     .unwrap_or(form)
                     .strip_suffix('.')
@@ -1196,7 +1426,7 @@ fn the_repair_respects_stage_boundaries_and_output_names() {
         "#type=alpha | ",
         &["where reading = 7".into(), "stats count by panel".into()],
     );
-    assert_eq!(forms[0], "test(reading == 7)");
+    assert_eq!(forms[0], "reading=7");
 
     let (forms, _) = repair_pipeline(
         "#type=alpha | note=/left|right/ /* | fields a */ | ",
@@ -1505,10 +1735,10 @@ fn borrowed_forms_fit_their_surrounding_query() {
             r#"groupBy([rack], function=sum(heat, as="Total Heat"), limit=max)"#,
         ),
         (r#"where dock == "port""#, r#"dock="port""#),
-        (r#"where dock="a*b""#, r#"test(dock == "a*b")"#),
-        ("where observed=expected", "test(observed == expected)"),
-        (r#"where NOT dock="near""#, r#"test(dock != "near")"#),
-        ("where not(heat == 200)", "test(heat != 200)"),
+        (r#"where dock="a*b""#, r#"dock="a*b""#),
+        ("where observed=expected", "observed=expected"),
+        (r#"where NOT dock="near""#, r#"NOT dock="near""#),
+        ("where not(heat == 200)", "not(heat=200)"),
         ("where len(route) > 100", "test(length(route) > 100)"),
         (
             "where mvcount(sensors) > 1",

@@ -1,0 +1,2 @@
+- Flag SQL-style clauses and borrowed equality words inside field filters, also across line breaks and comments. The suggested form is checked in the whole query and keeps the direction of each sort key.
+- Show how to use a function that appears on the value side of a filter. Keep the time-comparison guidance focused on the time expression.

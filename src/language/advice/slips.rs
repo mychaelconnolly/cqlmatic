@@ -20,11 +20,46 @@ pub(in crate::language) fn comment_text(
             .rev()
             .find(|ch| *ch == '\n' || !ch.is_whitespace())
             .is_none_or(|ch| ch == '\n');
+    let word = |source: &str| source.find(char::is_whitespace).unwrap_or(source.len());
+    let first_end = word(prefix);
+    let first = &prefix[..first_end];
+    let gap = &prefix[first_end..];
+    let next = filter_scope::trivia(gap);
+    let separator = &gap[..gap.len() - next.len()];
+    if !first.is_empty() && (separator.contains(['\n', '\r']) || separator.contains("/*")) {
+        let second_end = word(next);
+        let second = &next[..second_end];
+        let third = filter_scope::trivia(&next[second_end..]);
+        let third = &third[..word(third)];
+        let plain = |word: &str| {
+            !word.is_empty() && word.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        };
+        let directive = source.starts_with('#')
+            && ["group", "order", "sort"]
+                .iter()
+                .any(|head| first.eq_ignore_ascii_case(head))
+            && second.eq_ignore_ascii_case("by");
+        if plain(first)
+            && plain(second)
+            && plain(third)
+            && (directive || starts && source.starts_with("--"))
+        {
+            let end = source.len() - gap.len();
+            return Some((
+                at..at + end,
+                "CQL line comments begin with //. Mark each intended comment line.".into(),
+            ));
+        }
+    }
     let space = |ch: char| ch != '\n' && ch != '\r' && ch.is_whitespace();
     if !starts && !(head.ends_with(char::is_whitespace) && prefix.starts_with(space)) {
         return None;
     }
     let line = source.lines().next()?;
+    let line = line
+        .split_once(" //")
+        .or_else(|| line.split_once(" /*"))
+        .map_or(line, |(line, _)| line.trim_end());
     let dashes = source.starts_with("--");
     let alone =
         |rest: &str| rest.starts_with(space) || rest.lines().next().is_none_or(str::is_empty);

@@ -85,6 +85,54 @@ pub(super) fn comparison(command: &str, body: &str) -> Option<String> {
     })
 }
 
+pub(super) fn where_filter(body: &str) -> Option<String> {
+    if body.len() > LONGEST || has_time_operand(body) {
+        return None;
+    }
+    fn native(filter: &Filter) -> bool {
+        match filter {
+            Filter::Compare { op, value, .. } if matches!(op.as_str(), "<" | ">" | "<=" | ">=") => {
+                matches!(value, Pattern::Text(text) if number(text))
+            }
+            Filter::And(filters) | Filter::Or(filters) => filters.iter().all(native),
+            Filter::Not(inner) => native(inner),
+            _ => filter_shape(filter),
+        }
+    }
+    let (source, query) = parser::read_where_filter(body)?;
+    let [Step::Filter(filter)] = query.steps.as_slice() else {
+        return None;
+    };
+    let tokens = words(&source);
+    let has = |keyword| {
+        tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case(keyword))
+    };
+    if !native(filter) || has("and") && has("or") {
+        return None;
+    }
+    if let Filter::And(terms) = filter
+        && !has("and")
+        && !has("or")
+        && terms.iter().any(|term| matches!(term, Filter::Compare { op, .. } if matches!(op.as_str(), "<" | ">" | "<=" | ">=")))
+    {
+        return None;
+    }
+    if let Filter::Compare { .. } = filter
+        && let Some((name, op @ ("=" | "!="), value)) = comparison_parts(&source)
+    {
+        return Some(format!("{}{op}{value}", field(&name)));
+    }
+    Some(
+        if matches!(filter, Filter::Or(_)) && !source.starts_with('(') {
+            format!("({source})")
+        } else {
+            source
+        },
+    )
+}
+
 struct Condition {
     form: String,
     staged: bool,

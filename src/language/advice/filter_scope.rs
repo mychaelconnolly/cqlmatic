@@ -13,7 +13,7 @@ enum Wrapper {
 }
 
 /// Skip comments and whitespace while looking for a closing parenthesis.
-fn trivia(mut tail: &str) -> &str {
+pub(in crate::language) fn trivia(mut tail: &str) -> &str {
     tail = tail.trim_start();
     while let Some(length) = super::comment(tail) {
         tail = tail[length..].trim_start();

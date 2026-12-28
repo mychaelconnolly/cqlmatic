@@ -10,6 +10,7 @@ use std::{
 };
 
 mod borrowed_filters;
+pub(super) use borrowed_filters::regex_text;
 mod precedence;
 
 #[derive(Debug)]
@@ -177,12 +178,12 @@ fn only_whitespace(text: &str) -> bool {
 fn after_bare_text<'a>(source: &'a str, target: &str, negated: bool) -> Option<&'a str> {
     let source = if negated {
         if let Some(tail) = source.strip_prefix('!') {
-            tail.trim_start()
+            super::advice::filter_scope::trivia(tail)
         } else {
             let (_, tail) = source.split_at_checked(3).filter(|(head, tail)| {
                 head.eq_ignore_ascii_case("not") && tail.starts_with(char::is_whitespace)
             })?;
-            tail.trim_start()
+            super::advice::filter_scope::trivia(tail)
         }
     } else {
         source
@@ -528,16 +529,21 @@ fn parse_all<'a>(
     if let Some(failure) = bracket {
         return Err(failure);
     }
+    if let Some(failure) = super::advice::row_clause_failure(input, &stop) {
+        return Err(failure);
+    }
     let stage = stop.stage;
-    let failure = super::advice::explain(input, &stop).unwrap_or_else(|| {
-        let mut failure = stop.failure;
-        if failure.diagnostic.message == TRAILING {
-            failure.diagnostic.code = "CQL_SYNTAX".into();
-            failure.diagnostic.class = crate::contracts::DiagnosticClass::Rule;
-            failure.unsupported = false;
-        }
-        failure
-    });
+    let failure = super::advice::explain(input, &stop)
+        .or_else(|| super::advice::comparison_call_failure(input, &stop))
+        .unwrap_or_else(|| {
+            let mut failure = stop.failure;
+            if failure.diagnostic.message == TRAILING {
+                failure.diagnostic.code = "CQL_SYNTAX".into();
+                failure.diagnostic.class = crate::contracts::DiagnosticClass::Rule;
+                failure.unsupported = false;
+            }
+            failure
+        });
     Err(super::advice::amend_step_failure(input, stage, failure))
 }
 
@@ -547,6 +553,26 @@ pub(super) fn read_query(input: &str) -> Option<Pipeline> {
         .or_else(|_| parse_pipeline(input, true, false, None))
         .ok()
         .map(|parsed| parsed.pipeline)
+}
+
+/// Read the filter of a borrowed WHERE, correcting only equality operators.
+pub(super) fn read_where_filter(input: &str) -> Option<(String, Pipeline)> {
+    let mut source = input.to_owned();
+    while let Err(stop) = parse_pipeline(&source, false, false, None) {
+        let pos = stop.pos;
+        let before = source[..pos].strip_suffix('=')?;
+        if before.ends_with(['!', '<', '>', '='])
+            || !source[pos..].starts_with('=')
+            || source[pos..].starts_with("==")
+        {
+            return None;
+        }
+        let start = before.trim_end().len();
+        let end = source.len() - source[pos + 1..].trim_start().len();
+        source.replace_range(start..end, "=");
+    }
+    let pipeline = read_query(&source)?;
+    Some((source, pipeline))
 }
 
 /// The field name at `start` and where it ends.
@@ -1770,7 +1796,9 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        let Some(end) = self.bare_prefix_end(start, &[select, projection, from, source]) else {
+        let Some(end) =
+            self.bare_prefix_end(start, &[select, projection, from, source], str::trim_start)
+        else {
             return false;
         };
         if rest.is_empty() {
@@ -1798,14 +1826,17 @@ impl<'a> Parser<'a> {
         let explicit_and = self.probe(self.pos - after_where.len(), |p| p.keyword("AND"));
         !explicit_and
     }
-    fn bare_prefix_end(&self, start: usize, terms: &[&str]) -> Option<usize> {
+    fn bare_prefix_end(
+        &self,
+        start: usize,
+        terms: &[&str],
+        skip: fn(&str) -> &str,
+    ) -> Option<usize> {
         let (first, others) = terms.split_first()?;
         let mut rest = self.input[start..self.pos].strip_prefix(first)?;
         for term in others {
-            rest = rest
-                .strip_prefix(char::is_whitespace)?
-                .trim_start()
-                .strip_prefix(term)?;
+            let spaced = rest.strip_prefix(char::is_whitespace)?;
+            rest = skip(spaced).strip_prefix(term)?;
         }
         Some(self.pos - rest.len())
     }
@@ -1904,6 +1935,9 @@ impl<'a> Parser<'a> {
                 word_starts.push(*start);
                 word_starts.extend(others);
             }
+            if self.bound_rewrites {
+                self.advise_filter_commands(&words, &word_starts, suffix.kind)?;
+            }
             self.advise_foreign_filters(&words, &word_starts);
             self.advise_borrowed_terms(&words, &word_starts);
             self.advise_single_ampersand(&words, &word_starts);
@@ -1939,7 +1973,7 @@ impl<'a> Parser<'a> {
         index: usize,
         name: &str,
     ) -> bool {
-        use super::advice::filter_scope::{source_filter, surrounding_filter};
+        use super::advice::filter_scope::{source_filter, surrounding_filter, trivia};
 
         let tail = &terms[index..];
         if !name.chars().any(|c| c.is_alphabetic() || c == '_')
@@ -1970,18 +2004,18 @@ impl<'a> Parser<'a> {
             || !target.0.eq_ignore_ascii_case("null")
             || !self.input[op..value]
                 .strip_prefix(is)
-                .is_some_and(only_whitespace)
+                .is_some_and(|tail| !tail.is_empty() && trivia(tail).is_empty())
             || after_bare_text(target_source, target.0, target.1) != Some("")
         {
             return false;
         }
-        let start = starts[index] + self.input[starts[index]..op].trim_end().len() - name.len();
+        let start = starts[index];
         let Some(scope) = surrounding_filter(self.input, self.stage, start..end) else {
             return false;
         };
         let before = &self.input[self.stage..scope.range.start];
         let after_pipe =
-            before.trim().is_empty() && self.input[..self.stage].trim_end().ends_with('|');
+            before.trim().is_empty() && self.input[..self.end_before(self.stage)].ends_with('|');
         if !after_pipe && !source_filter(before) {
             return false;
         }
@@ -2008,8 +2042,9 @@ impl<'a> Parser<'a> {
             let start = starts[index];
             let op_start = starts[index + 1];
             if !simple_identifier(name.strip_prefix(['#', '@']).unwrap_or(name))
-                || !after_bare_text(&self.input[start..op_start], name, negated_name)
-                    .is_some_and(only_whitespace)
+                || !after_bare_text(&self.input[start..op_start], name, negated_name).is_some_and(
+                    |tail| !tail.is_empty() && super::advice::filter_scope::trivia(tail).is_empty(),
+                )
             {
                 continue;
             }
@@ -2388,6 +2423,29 @@ impl<'a> Parser<'a> {
                             parameterized,
                         }));
                     }
+                }
+                if let Some(word) = p.rest().get(..4)
+                    && word != "like" && word.eq_ignore_ascii_case("like")
+                    && p.rest()[4..].starts_with(query_space)
+                {
+                    p.pos += 4;
+                    p.space();
+                    let value = p.comparison_pattern(&name, "like")?;
+                    let tested = field(&name);
+                    let form = match &value {
+                        Pattern::Text(text) if text.starts_with('%') && text.ends_with('%')
+                            && !text.trim_matches('%').contains('%') && !text.trim_matches('%').is_empty() =>
+                        {
+                            format!("{tested} like {}", quote(text.trim_matches('%')))
+                        }
+                        _ => format!("{tested} like {}", value.render()),
+                    };
+                    let range = start..p.pos;
+                    let mut message = "The like operator must be lowercase.".to_owned();
+                    if p.bound_rewrites && super::advice::checked_filter_edit(p.input, range.clone(), &form) {
+                        message.push_str(&format!(" Write {form}."));
+                    }
+                    return Err(syntax_failure(p.input, range, message));
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
