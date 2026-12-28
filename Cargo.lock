@@ -517,7 +517,7 @@ dependencies = [
  "sha2",
  "time",
  "windows-native-keyring-store",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zbus-secret-service-keyring-store",
 ]
 
