@@ -1,5 +1,8 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+#[cfg(unix)]
+#[path = "support/terminal.rs"]
+mod terminal_input;
 
 use serde_json::{Value, json};
 use std::{
@@ -22,7 +25,7 @@ impl Temp {
         Self(path)
     }
     fn state(&self) -> PathBuf {
-        self.0.join("private/state.json")
+        self.0.join("client's state").join("state.json")
     }
     fn run(&self, request: Option<Value>) -> Output {
         self.run_mode(request, true)
@@ -53,6 +56,29 @@ impl Temp {
         command.output().unwrap()
     }
 }
+
+#[test]
+fn connections_status_reports_a_missing_explicit_setup_file() {
+    let temp = Temp::new();
+    let status = |named| {
+        let mut cmd = cli_support::command_in(&temp.0);
+        cmd.args(["status", "--connections"]);
+        if named {
+            cmd.arg("--setup-state").arg(temp.state());
+        }
+        cmd.output().unwrap()
+    };
+    let default = status(false);
+    assert!(default.status.success());
+    assert!(String::from_utf8_lossy(&default.stdout).contains("Start discovery"));
+    let missing = status(true);
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(
+        error.contains("Setup state file") && error.contains("does not exist"),
+        "{error}"
+    );
+}
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -67,13 +93,12 @@ fn saved_connections_are_independent_read_only_and_scoped() {
     let temp = Temp::new();
     let inventory = temp.0.join("inventory.json");
     let read = || {
-        let output = cli_support::command_in(&temp.0)
-            .args(["status", "--connections", "--setup-state"])
-            .arg(temp.state())
-            .arg("--state")
-            .arg(&inventory)
-            .output()
-            .unwrap();
+        let mut command = cli_support::command_in(&temp.0);
+        command.args(["status", "--connections"]);
+        if temp.state().exists() {
+            command.arg("--setup-state").arg(temp.state());
+        }
+        let output = command.arg("--state").arg(&inventory).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
@@ -372,6 +397,15 @@ fn copilot_cli_native_setup_resumes_and_requires_matching_discovery() {
         String::from_utf8_lossy(&preview.stderr)
     );
     let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let changes = preview["state"]["plan"]["changes"].to_string();
+    assert!(
+        changes.contains("with these three tools enabled"),
+        "{changes}"
+    );
+    assert!(
+        changes.contains("execute_tool can run any tool that your Falcon role permits"),
+        "{changes}"
+    );
     let hash = preview["state"]["plan"]["confirmation_sha256"]
         .as_str()
         .unwrap();
@@ -426,6 +460,24 @@ fn copilot_cli_native_setup_resumes_and_requires_matching_discovery() {
     assert_eq!(verified.status.code(), Some(0));
     let verified: Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(verified["state"]["phase"], "tool-discovery-verified");
+
+    report["tools"].as_array_mut().unwrap().extend([
+        json!({"name":"search_tools","available":true}),
+        json!({"name":"mcp__cs-mcp__execute_tool","available":true}),
+    ]);
+    fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = import();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let notice = result["state"]["last_notice"].as_str().unwrap();
+    assert!(!notice.contains("additional available tools"), "{notice}");
+
+    let path = temp.0.join("synthetic-copilot/mcp-config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["mcpServers"]["cs-mcp"]["enabled"] = json!(false);
+    fs::write(path, config.to_string()).unwrap();
+    let refused = import();
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("SETUP_BASELINE_CHANGED"));
 }
 #[test]
 fn host_managed_import_requires_bound_report_and_exact_available_tool() {
@@ -458,6 +510,38 @@ fn host_managed_import_requires_bound_report_and_exact_available_tool() {
     let verified: Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(verified["state"]["phase"], "tool-discovery-verified");
     let handoff = verified["handoff"].as_str().unwrap();
+    let status_args = handoff
+        .split_once("Use cqlmatic ")
+        .and_then(|(_, tail)| tail.split_once(" for this setup and inventory"))
+        .map(|(args, _)| args)
+        .unwrap_or_else(|| panic!("Missing setup state argument: {handoff}"));
+    #[cfg(unix)]
+    let connections = cli_support::binary_in("/bin/sh", &temp.0)
+        .args([
+            "-c",
+            &format!("\"$0\" {status_args}"),
+            env!("CARGO_BIN_EXE_cqlmatic"),
+        ])
+        .output()
+        .unwrap();
+    #[cfg(windows)]
+    let connections = {
+        let expected = format!(
+            "status --connections --setup-state \"{}\"",
+            temp.state().display()
+        );
+        assert_eq!(status_args, expected);
+        cli_support::command_in(&temp.0)
+            .args(["status", "--connections", "--setup-state"])
+            .arg(temp.state())
+            .output()
+            .unwrap()
+    };
+    assert!(connections.status.success(), "{connections:?}");
+    assert!(
+        String::from_utf8_lossy(&connections.stdout).contains("Search tool verified"),
+        "{connections:?}"
+    );
     assert!(handoff.contains("search-all"));
     assert!(handoff.contains("set search_started_at to the answer's arrival time"));
     assert!(handoff.contains("recorded_at is at least the retained provider lifetime later"));
@@ -721,6 +805,41 @@ fn interactive_first_use_is_compact_clarifies_parser_key_and_supports_on_demand_
 
 #[cfg(unix)]
 #[test]
+fn wizard_keeps_the_selected_client_while_correcting_answers() {
+    let temp = Temp::new();
+    let mut command = cli_support::command_in(&temp.0);
+    command.args(["setup", "--state"]).arg(temp.state());
+    let report_path = temp.0.join("saved host report.json");
+    let report = json!({
+        "schema_version":1,"client":"external","host_id":"synthetic-host","server_name":"cs-mcp",
+        "endpoint":"https://mcp.crowdstrike.com/v1","authenticated":true,
+        "tools":[{"name":"falcon_search_ngsiem","available":true}]
+    });
+    fs::write(&report_path, report.to_string()).unwrap();
+    let quoted_report = format!("'{}'\n", report_path.display());
+    let (code, text) = terminal_input::play(
+        &command,
+        &[
+            ("> ", "2\n"),
+            ("Agent [", "external\n"),
+            ("Host ID (", "bad id\n"),
+            ("Host ID (", "synthetic-host\n"),
+            ("Falcon cloud [", "4\n"),
+            ("Falcon cloud [", "US-1\n"),
+            ("Server name", "bad name\n"),
+            ("Server name", "cs-mcp\n"),
+            ("> ", "7\n"),
+            ("Saved HostToolDiscovery JSON file", "missing.json\n"),
+            ("Saved HostToolDiscovery JSON file", &quoted_report),
+            ("> ", "q\n"),
+        ],
+    );
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Search tool verified"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn interactive_verified_state_hides_handoff_until_requested_and_exits_zero() {
     let temp = Temp::new();
     let selected = temp.run(Some(json!({"schema_version":1,"action":{"type":"select","selection":{"client":"external","host_id":"synthetic-host","cloud":"us1","server_name":"cs-mcp","registration":{"mode":"host-managed"}}}})));
@@ -809,4 +928,70 @@ fn interactive_preserves_exact_plan_preview_numeric_shortcuts_and_resume() {
             && screen.contains("5"),
         "Resumed session should keep exact plan preview visible:\n{screen}"
     );
+}
+#[test]
+fn a_server_added_in_copilot_is_accepted_and_the_refusal_shows_the_entry_to_add() {
+    let temp = Temp::new();
+    let config = temp.0.join("synthetic-copilot/mcp-config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, b"{\"mcpServers\":{}}").unwrap();
+    temp.run(Some(json!({"schema_version":1,"action":{"type":"select","selection":{"client":"copilot-cli","cloud":"us1","server_name":"cs-mcp","registration":{"mode":"manual","client_id":"synthetic-copilot-id","callback_url":"http://127.0.0.1:1234/callback"}}}})));
+    let preview = || {
+        temp.run(Some(
+            json!({"schema_version":1,"action":{"type":"preview","operation":"configure"}}),
+        ))
+    };
+    let refused = preview();
+    assert_eq!(refused.status.code(), Some(2));
+    let refused: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(refused["code"], "SETUP_EXISTING_CONFIG");
+    // The entry in the message can be pasted as it is.
+    let message = refused["message"].as_str().unwrap();
+    let printed = &message[message.find("\"cs-mcp\": ").expect("shows the entry") + 10..];
+    let printed = serde_json::Deserializer::from_str(printed)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(printed["oauthClientId"], "synthetic-copilot-id");
+    let entry = json!({"type":"http","url":"https://mcp.crowdstrike.com/v1","oauthClientId":"synthetic-copilot-id"});
+    let with = |key: &str, value: Value| {
+        let mut entry = entry.clone();
+        entry[key] = value;
+        entry
+    };
+    for accepted in [
+        printed,
+        entry.clone(),
+        with("tools", json!(["*"])),
+        with("tools", json!(["falcon_search_ngsiem"])),
+        with("headers", json!({})),
+        with("timeout", json!(60000)),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"mcpServers":{"cs-mcp":accepted}})).unwrap();
+        fs::write(&config, &bytes).unwrap();
+        let output = preview();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{accepted}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"]["plan"]["baseline"]["server"], "same");
+        assert_eq!(fs::read(&config).unwrap(), bytes);
+    }
+    for refused in [
+        with("oauthClientId", json!("other-id")),
+        with("url", json!("https://mcp.us-2.crowdstrike.com/v1")),
+        with("headers", json!({"X-Synthetic": "value"})),
+        with("tools", json!(["some_other_tool"])),
+        with("disabled", json!(true)),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"mcpServers":{"cs-mcp":refused}})).unwrap();
+        fs::write(&config, bytes).unwrap();
+        let output = preview();
+        assert_eq!(output.status.code(), Some(2), "{refused}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SETUP_COLLISION"));
+    }
 }

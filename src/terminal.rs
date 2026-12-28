@@ -1,7 +1,55 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::{sync::mpsc, thread, time::Duration};
 
 /// The longest line accepted at an interactive prompt, with room for a pasted list of field names.
 const MAX_PROMPT_BYTES: u64 = 1_048_576;
+
+pub(crate) fn file_answer(answer: &str) -> io::Result<PathBuf> {
+    let answer = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| answer.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(answer);
+    let path = answer
+        .strip_prefix("~/")
+        .and_then(|suffix| {
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+            let home = PathBuf::from(home);
+            home.is_absolute().then(|| home.join(suffix))
+        })
+        .unwrap_or_else(|| PathBuf::from(answer));
+    let check = |path: &Path| {
+        let metadata = std::fs::metadata(path)?;
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a regular file.",
+            ))
+        }
+    };
+    match check(&path) {
+        Ok(()) => return Ok(path),
+        #[cfg(unix)]
+        Err(error) if error.kind() == io::ErrorKind::NotFound && answer.contains("\\ ") => {
+            if let Some(text) = path.to_str() {
+                let unescaped = PathBuf::from(text.replace("\\ ", " "));
+                if check(&unescaped).is_ok() {
+                    return Ok(unescaped);
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot use file \"{}\". {error}", path.display()),
+        )
+    })
+}
 
 /// Reads one line typed at a prompt, refusing a line longer than the limit.
 pub(crate) fn read_line(input: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
@@ -14,6 +62,53 @@ pub(crate) fn read_line(input: &mut impl BufRead, line: &mut String) -> io::Resu
         ));
     }
     Ok(read)
+}
+
+pub(crate) struct TerminalInput {
+    requests: mpsc::Sender<()>,
+    lines: mpsc::Receiver<io::Result<Option<String>>>,
+}
+
+impl TerminalInput {
+    pub(crate) fn new() -> Self {
+        let (requests, pending) = mpsc::channel();
+        let (answers, lines) = mpsc::channel();
+        thread::spawn(move || {
+            // Read on demand so native client prompts and hidden input keep stdin.
+            while pending.recv().is_ok() {
+                let mut line = String::new();
+                let answer = read_line(&mut io::stdin().lock(), &mut line)
+                    .map(|count| (count != 0).then(|| line.trim().to_owned()));
+                if answers.send(answer).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { requests, lines }
+    }
+
+    pub(crate) fn read(&self) -> io::Result<Option<String>> {
+        let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "Cancelled.");
+        if private_cancelled() {
+            return Err(cancelled());
+        }
+        self.requests
+            .send(())
+            .map_err(|_| io::Error::other("Terminal input ended unexpectedly."))?;
+        loop {
+            let result = self.lines.recv_timeout(Duration::from_millis(100));
+            if private_cancelled() {
+                return Err(cancelled());
+            }
+            match result {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("Terminal input ended unexpectedly."));
+                }
+            }
+        }
+    }
 }
 
 /// Reads a hidden terminal line. The caller must not hold the stdin lock.
@@ -360,6 +455,22 @@ pub(crate) fn warning_stderr(message: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_path_displays_its_literal_backslashes() {
+        let path = std::env::temp_dir()
+            .join(format!("missing-folder-{}", std::process::id()))
+            .join(if cfg!(windows) {
+                "example.json"
+            } else {
+                "a\\b.json"
+            });
+        let message = file_answer(path.to_str().unwrap()).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("\"{}\"", path.display())),
+            "{message}"
+        );
+    }
 
     #[test]
     fn private_line_cancels_edits_and_stops_at_newline() {
