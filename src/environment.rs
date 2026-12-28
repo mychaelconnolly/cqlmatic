@@ -27,7 +27,7 @@ thread_local! {
 }
 const MAX_MEASURED_FIELDS: usize = 4000;
 pub const KNOWLEDGE_REVISION: &str =
-    "04a3717111cdfbcf95b7fac734b3bd55b4566b5dece4f0ffb33afed3e387fa2c";
+    "bdb0776f5ed843060e2a88d14a02e6ac82343f135a4c3c0fb8fd84c247a6a24c";
 const LEGACY_KNOWLEDGE_REVISION: &str = "2158f99fc529e234d5fd6fd4d4af899d7d83a848";
 const COMPATIBLE_PACKS: &[(u32, &str, &str)] = &[
     (1, "cqlmatic-ngsiem-core-v1", LEGACY_KNOWLEDGE_REVISION),

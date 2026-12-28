@@ -405,12 +405,10 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
             for function in &mut rules.functions {
                 for parameter in &mut function.parameters {
                     match (function.name.as_str(), parameter.name.as_str()) {
-                        ("top", "limit") => parameter.maximum = Some(24_576.0),
                         ("reverseDns", "limit") => parameter.maximum = Some(20_000.0),
                         ("slidingTimeWindow", "timestampfield") => {
                             parameter.name = "timestampField".into();
                         }
-                        ("text:trim", "field") => parameter.name = "string".into(),
                         _ => {}
                     }
                 }
@@ -427,60 +425,8 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
 pub fn function_scope() -> &'static serde_json::Value {
     static SCOPE: OnceLock<serde_json::Value> = OnceLock::new();
     SCOPE.get_or_init(|| {
-        let mut scope: serde_json::Value =
-            serde_json::from_str(include_str!("../data/function-scope.json"))
-                .expect("bundled function scope is verified");
-        if let Some(top) = scope["functions"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["canonical_name"] == "top")
-        {
-            for form in top["forms"].as_array_mut().into_iter().flatten() {
-                if let Some(qualification) = form["qualification"].as_str()
-                    && let Some(rest) = qualification
-                        .strip_prefix("The limit is an integer from 1 through 2,147,483,647. ")
-                {
-                    form["qualification"] =
-                        format!("The limit is an integer from 1 through 24,576. {rest}").into();
-                }
-            }
-        }
-        if let Some(forms) = scope["functions"]
-            .as_array_mut()
-            .and_then(|functions| {
-                functions
-                    .iter_mut()
-                    .find(|entry| entry["canonical_name"] == "text:trim")
-            })
-            .and_then(|entry| entry["forms"].as_array_mut())
-        {
-            for form in forms {
-                match form["id"].as_str() {
-                    Some("documented_signature") => {
-                        form["signature"] = serde_json::json!("text:trim([as], string, [mode])");
-                    }
-                    Some("omitted_argument_name") => {
-                        if let Some(constraint) =
-                            form["constraints"].as_array_mut().and_then(|constraints| {
-                                constraints.iter_mut().find(|constraint| {
-                                    constraint.as_str()
-                                        == Some(
-                                            "The documented argument name may be omitted: field.",
-                                        )
-                                })
-                            })
-                        {
-                            *constraint = serde_json::json!(
-                                "The documented argument name may be omitted: string."
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        scope
+        serde_json::from_str(include_str!("../data/function-scope.json"))
+            .expect("bundled function scope is verified")
     })
 }
 

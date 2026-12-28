@@ -11999,7 +11999,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "text:trim([as], field, [mode])",
+          "signature": "text:trim([as], string, [mode])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -12017,7 +12017,7 @@
           "id": "omitted_argument_name",
           "conditions": [],
           "constraints": [
-            "The documented argument name may be omitted: field.",
+            "The documented argument name may be omitted: string.",
             "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
           ],
           "assessment_status": "offline_tested",
@@ -13032,7 +13032,7 @@
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "The limit is an integer from 1 through 2,147,483,647. The sketch guarantees exact ranking up to 24,576 distinct items at the default historical map size. The error is a percentage from 0 to 100. The page lists a value outside this range as a compile-time error from version 1.269.0. Only the argument values, nesting and placement of the linked synthetic cases are exercised. Other optional-argument combinations and overloads are not implied.",
+          "qualification": "The limit is an integer from 1 through 24,576 by default. The upper limit is 75% of the configured map size, up to 200,000. The sketch guarantees exact ranking up to 24,576 distinct items at the default historical map size. The error is a percentage from 0 to 100. The page lists a value outside this range as a compile-time error from version 1.269.0. Only the argument values, nesting and placement of the linked synthetic cases are exercised. Other optional-argument combinations and overloads are not implied.",
           "assessment_evidence": [
             {
               "kind": "fixture",

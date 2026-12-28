@@ -5158,7 +5158,6 @@ impl Checker<'_> {
         }
         for (key, maximum) in match spec.name {
             "join" => &[("limit", 200000)][..],
-            "match" => &[("nrows", 500)][..],
             "bucket" | "timeChart" => &[("limit", 500), ("buckets", 1500)][..],
             "neighbor" => &[("distance", 10000)][..],
             _ => &[],
@@ -5178,9 +5177,7 @@ impl Checker<'_> {
                         "limit counts series and must be between 1 and 500.{correction} Set span to change the time bucket width."
                     )
                 } else {
-                    format!(
-                        "'{key}' must be in 1..={maximum}, or its explicitly supported sentinel."
-                    )
+                    format!("{key} must be between 1 and {maximum} for {}().", spec.name)
                 };
                 self.emit("CQL_ARGUMENT_RANGE", message, Some(c), false);
             }
@@ -6053,11 +6050,8 @@ impl Checker<'_> {
                         Some(100.0),
                         Some("Percentiles must be between 0 and 100 inclusive."),
                     ),
-                    ("top", "limit") => (
-                        rule.minimum,
-                        rule.maximum,
-                        Some("Set top(limit=...) between 1 and 24,576."),
-                    ),
+                    ("top", "limit") => (rule.minimum, Some(24_576.0), None),
+                    ("match", "nrows") => (Some(1.0), rule.maximum, None),
                     ("reverseDns", "limit") => (
                         rule.minimum,
                         rule.maximum,
@@ -6108,10 +6102,23 @@ impl Checker<'_> {
                         } else {
                             self.emit(
                                 "CQL_ARGUMENT_RANGE",
-                                range_message.map_or_else(
-                                    || format!("'{}' is outside its documented bounds.", rule.name),
-                                    str::to_owned,
-                                ),
+                                if (spec.name, rule.name.as_str()) == ("top", "limit") {
+                                    top_limit_message(value, rule.maximum.unwrap_or(200_000.0))
+                                        .into()
+                                } else {
+                                    range_message.map_or_else(
+                                        || {
+                                            argument_range_message(
+                                                spec.name,
+                                                &rule.name,
+                                                minimum,
+                                                maximum,
+                                                kind == "l",
+                                            )
+                                        },
+                                        str::to_owned,
+                                    )
+                                },
                                 Some(c),
                                 false,
                             );
@@ -9947,6 +9954,36 @@ pub(crate) fn numeric_literal(value: &Value) -> Option<f64> {
         _ => return None,
     };
     number.is_finite().then_some(number)
+}
+
+fn top_limit_message(value: &Value, ceiling: f64) -> &'static str {
+    if compare_numeric_literal(value, ceiling) == Some(Ordering::Greater)
+        || numeric_literal(value).is_some_and(|number| number > ceiling)
+    {
+        "top(limit=...) cannot exceed 200,000. Use 24,576 or less with default settings."
+    } else {
+        "Set top(limit=...) between 1 and 24,576 by default. The upper limit is 75% of the configured map size, up to 200,000."
+    }
+}
+
+fn argument_range_message(
+    function: &str,
+    argument: &str,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    allows_max: bool,
+) -> String {
+    let bounds = match (minimum, maximum) {
+        (Some(low), Some(high)) => format!("between {low} and {high}"),
+        (Some(low), None) => format!("at least {low}"),
+        (None, Some(high)) => format!("at most {high}"),
+        (None, None) => unreachable!("a range diagnostic requires a bound"),
+    };
+    let mut message = format!("{argument} must be {bounds} for {function}().");
+    if allows_max {
+        message.push_str(&format!(" For the maximum, write {argument}=max."));
+    }
+    message
 }
 
 fn compare_numeric_literal(value: &Value, bound: f64) -> Option<Ordering> {

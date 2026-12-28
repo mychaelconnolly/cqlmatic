@@ -434,7 +434,7 @@ fn parameter_facts_cover_candidates_without_promoting_open_choices_or_dynamic_li
         );
     }
     assert_eq!(parameter("matchAsArray", "asArray")["default"], "_row[]");
-    assert_eq!(parameter("top", "limit")["maximum"], 24_576);
+    assert_eq!(parameter("top", "limit")["maximum"], 200_000);
     assert!(parameter("text:editDistanceAsArray", "references")["maximum"].is_null());
     assert!(parameter("bucket", "buckets")["minimum"].is_null());
     assert_eq!(
