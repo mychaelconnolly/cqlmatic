@@ -1614,6 +1614,7 @@ fn silent_unused_output_and_units() {
         "from=s",
     );
     silent_ready(&[
+        r#"lower(label) | label="alpha""#,
         r#"upper(label) | _upper="ALPHA""#,
         "text:trim(label) | groupBy(_trim, limit=max)",
         "upper(label,as=shown) | table([label,shown])",

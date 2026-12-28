@@ -917,8 +917,8 @@ impl<'a> UnusedOutput<'a> {
             (read_input || !removed.contains(input) && projection_has(columns, input))
                 && (removed.contains(&output) || !projection_has(columns, &output))
         });
-        // A later comparison still reads the original value even in an open result.
-        let compared_original = read_input && projected.is_none();
+        // The existing lower() warning requires a projection that drops its output.
+        let compared_original = function != "lower" && read_input && projected.is_none();
         if discarded || compared_original {
             let input = field(input);
             let code = if function == "lower" {
