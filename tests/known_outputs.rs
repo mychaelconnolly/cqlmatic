@@ -471,7 +471,8 @@ fn inline_array_functions_need_a_value_for_their_output() {
         // A test of another field keeps all the elements, or the array stays as it is.
         r#"array:eval("tags[]", function={team=* | tags := lower(tags)})"#,
         r#"array:eval("tags[]", var=x, function={team="red" | tags := lower(x)})"#,
-        r#"array:eval("tags[]", function={t := lower(team) | tags := format("%s-%s", field=[t, tags])})"#,
+        r#"array:eval("tags[]", function={t := lower(team) | t="red" | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={kvParse(@rawstring) | kind="a" | tags := lower(tags)})"#,
         // Without a match, the element keeps its value.
         r#"array:eval("tags[]", function={regex("(?<tags>[a-z]+)", field=tags, strict=false)})"#,
     ] {
@@ -510,6 +511,9 @@ fn inline_array_functions_need_a_value_for_their_output() {
         r#"array:eval("tags[]", function=in(tags, values=["a", "b"]))"#,
         r#"array:eval("tags[]", function={test(tags>5) | tags := tags*2})"#,
         r#"array:eval("tags[]", function={size := length(tags) | size>5 | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={eval(low=lower(tags)) | size := length(low) | size>5 | tags := low})"#,
+        r#"array:eval("tags[]", function={kvParse(tags) | kind="a" | tags := name})"#,
+        r#"array:eval("tags[]", function={case {tags="a" | n := 1; * | n := 2} | n=1 | tags := "b"})"#,
         r#"array:eval("tags[]", var=x, function={x!="old" | tags := lower(x)})"#,
         r#"array:eval("tags[]", asArray="tags[]", var=x, function={case {x="old" | tags := "new"; *}})"#,
     ] {

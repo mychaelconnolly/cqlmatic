@@ -6597,7 +6597,11 @@ impl Checker<'_> {
                 let element = args.get("var").map_or(base("array"), |var| var.text());
                 // Such an element is written as it is when the function leaves it alone.
                 let own = in_place && element == Some(output);
-                let (tested, extracted) = element_filters(&steps, element, own);
+                let (tested, extracted) = if in_place {
+                    element_filters(&steps, element, own)
+                } else {
+                    (false, false)
+                };
                 if !steps_may_hold(&steps, output, false) && !(own && tested) {
                     self.emit("CQL_ARRAY_NO_OUTPUT", format!("{0}() writes what its function assigns to {1}, and this function assigns nothing to it, so no element is written. Write {1} := ... in the function.", spec.name, field(output)), Some(c), true);
                 } else if in_place
@@ -9447,32 +9451,47 @@ fn filters_element(step: &Step, element: Option<&str>) -> bool {
     }
 }
 
+/// The fields that this step reads, also inside its branches.
+fn step_reads(step: &Step, reads: &mut BTreeSet<String>) {
+    match step.semantic().as_ref() {
+        Step::Filter(filter) => assess::filter_fields(filter, reads),
+        Step::Call(call) => assess::call_filter_fields(call, reads),
+        Step::Assign { value, .. } => assess::expression_fields(value, reads),
+        Step::Case(branches) => (branches.iter().flat_map(|branch| &branch.steps))
+            .for_each(|step| step_reads(step, reads)),
+        Step::Match { field, arms } => {
+            reads.insert(field.clone());
+            (arms.iter().flat_map(|(_, arm)| &arm.steps)).for_each(|step| step_reads(step, reads));
+        }
+        Step::Link { .. } => {}
+    }
+}
+
 /// Whether the function of `array:eval` removes elements by a test, and whether it extracts from
-/// them something that not every element has. A test of another field of the event treats all the
+/// them something that not every element has. A test of other fields of the event treats all the
 /// elements alike, so the array stays whole.
 fn element_filters(steps: &[Step], element: Option<&str>, own: bool) -> (bool, bool) {
     let mut found = (false, false);
+    // The steps that read the element, or what an earlier one of them made of it.
+    let mut readers: Vec<&[Step]> = vec![];
     for (at, step) in steps.iter().enumerate() {
-        let mut read = BTreeSet::new();
+        let mut reads = BTreeSet::new();
+        step_reads(step, &mut reads);
+        if !reads.iter().any(|name| {
+            element == Some(name.as_str())
+                || (readers.iter()).any(|earlier| steps_may_hold(earlier, name, false))
+        }) {
+            continue;
+        }
+        readers.push(&steps[at..=at]);
         let sets = match step {
-            Step::Filter(filter) => {
-                assess::filter_fields(filter, &mut read);
-                filter_sets_fields(filter)
-            }
-            Step::Call(call) => {
-                assess::call_filter_fields(call, &mut read);
-                call_sets_fields(call)
-            }
+            Step::Filter(filter) => filter_sets_fields(filter),
+            Step::Call(call) => call_sets_fields(call),
             _ => continue,
         };
-        if read
-            .iter()
-            .any(|name| element == Some(name.as_str()) || steps_may_hold(&steps[..at], name, false))
-        {
-            let drops = filters_element(step, element);
-            found.0 |= drops && !sets;
-            found.1 |= sets && (drops || !own && is_call(step, &["regex"]));
-        }
+        let drops = filters_element(step, element);
+        found.0 |= drops && !sets;
+        found.1 |= sets && (drops || !own && is_call(step, &["regex"]));
     }
     found
 }
