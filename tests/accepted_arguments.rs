@@ -257,6 +257,10 @@ fn replacing_aggregates_supply_their_own_columns() {
         "groupBy([src, dst], function=sum(bytes, as=b), limit=max) | sankey(source=src, target=dst, weight=sum(b)) | weight>1000 | source=* | target=*",
         "select([a,b]) | fieldstats() | distinct>100 | field=* | _count>0 | #type=*",
         "groupBy(user, limit=max) | transpose(header=user) | column=\"_count\"",
+        // column and the unnamed argument name the column that holds the old field names.
+        "groupBy(user, limit=max) | transpose(header=user, column=measure) | measure=\"_count\"",
+        "table([a, c], limit=max) | transpose(labels)",
+        "table([a, c], limit=max) | transpose(column=\"Field name\")",
         "select([a]) | drop(\"row[1]\") | transpose() | \"row[1]\"=*",
         "groupBy(ip, limit=max) | drop(magnitude) | worldMap(ip=ip) | magnitude>1",
     ] {

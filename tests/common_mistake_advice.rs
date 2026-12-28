@@ -381,7 +381,7 @@ fn named_argument_advice_replaces_only_the_wrong_argument() {
         !array
             .diagnostics
             .iter()
-            .any(|d| d.code == "CQL_UNSUPPORTED_INLINE_OUTPUT")
+            .any(|d| d.code == "CQL_ARRAY_NO_OUTPUT")
     );
 }
 

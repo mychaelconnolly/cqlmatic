@@ -324,8 +324,9 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         );
     }
 
-    // `array:eval` requires every surviving branch to write the output array element field.
-    for (query, should_fail_inline_output) in [
+    // `array:eval` leaves out the elements for which its function sets no output, so one possible
+    // capture is enough, whatever its limit is.
+    for (query, writes_nothing) in [
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a)", field=v, repeat=true, strict=true)})"#,
             false,
@@ -340,26 +341,30 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})|b", field=v)})"#,
-            true,
+            false,
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})?", field=v)})"#,
-            true,
+            false,
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100000})", field=v, strict=false)})"#,
-            true,
+            false,
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={regex("(?<out>a.{0,100001})", field=v)})"#,
-            true,
+            false,
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,100000})|b/})"#,
-            true,
+            false,
         ),
         (
             r#"array:eval("v[]", asArray="out[]", function={v=/(?<out>a.{0,100001})/})"#,
+            false,
+        ),
+        (
+            r#"array:eval("v[]", asArray="out[]", function={v=/(?<other>a)/})"#,
             true,
         ),
     ] {
@@ -374,8 +379,8 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
             None,
         );
         assert_eq!(
-            codes(&result).contains(&"CQL_UNSUPPORTED_INLINE_OUTPUT"),
-            should_fail_inline_output,
+            codes(&result).contains(&"CQL_ARRAY_NO_OUTPUT"),
+            writes_nothing,
             "{query}: {:?}",
             result.diagnostics
         );

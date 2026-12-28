@@ -374,6 +374,8 @@ fn a_row_preserving_default_makes_later_branches_unreachable() {
         r#"case { parseXml(field=payload); * | result := "other" }"#,
         r#"action match { * => result := "other"; "deny" => result := "blocked" }"#,
         r#"action match { * => result := "other"; true => result := "x"; "deny" => result := "blocked" }"#,
+        // The first arm takes every event, also those that its own filter drops.
+        r#"action match { * => action=other; "deny" => result := "blocked" }"#,
     ] {
         let result = check(query);
         assert_eq!(
@@ -396,6 +398,7 @@ fn a_row_preserving_default_makes_later_branches_unreachable() {
     for query in [
         r#"is_admin match { true => role := "admin"; false => role := "user" }"#,
         r#"is_admin match { false => role := "user"; true => role := "admin"; * => role := "none" }"#,
+        r#"action match { true => action=other; "deny" => result := "blocked" }"#,
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
@@ -417,8 +420,8 @@ fn a_row_preserving_default_makes_later_branches_unreachable() {
         r#"case { * | dropEvent(); action=deny | result := "blocked" }"#,
         // This argument removes the events without valid XML.
         r#"case { parseXml(field=payload, strict=true); * | result := "other" }"#,
-        r#"action match { * => action=other; "deny" => result := "blocked" }"#,
-        r#"action match { true => action=other; "deny" => result := "blocked" }"#,
+        // An event that a filter drops inside match goes on to the next branch of the case.
+        r#"case { action match { "deny" => port=22 | result := "blocked"; * => result := "other" }; * | result := "rest" }"#,
         r#"is_admin match { "true" => role := "admin"; false => role := "user" }"#,
         r#"action match { "true" => result := "other"; "deny" => result := "blocked" }"#,
         r#"action match { "*" => result := "other"; "deny" => result := "blocked" }"#,

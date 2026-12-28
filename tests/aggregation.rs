@@ -213,15 +213,12 @@ fn approximate_and_bounded_results_keep_their_diagnostics() {
     }
     let fractional = check_without_pack("top(user,error=0.01)");
     assert_eq!(fractional.outcome, Outcome::Ready);
-    assert!(
-        fractional
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_TOP_ERROR_CONTRACT" && d.severity == Severity::Warning),
+    assert_eq!(
+        fractional.exit_code(true),
+        0,
         "{:?}",
         fractional.diagnostics
     );
-    assert_eq!(fractional.exit_code(true), 1);
     assert!(
         check("groupBy(user,limit=max)", false)
             .diagnostics

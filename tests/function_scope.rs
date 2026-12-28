@@ -434,6 +434,15 @@ fn parameter_facts_cover_candidates_without_promoting_open_choices_or_dynamic_li
         );
     }
     assert_eq!(parameter("matchAsArray", "asArray")["default"], "_row[]");
+    // `table` is another name of `file` in every function that reads a lookup file.
+    for name in ["cidr", "match", "matchAsArray", "readFile"] {
+        let function = cqlmatic::catalog::function(name).unwrap();
+        let file = function.argument_kind("file");
+        assert!(
+            file.is_some() && file == function.argument_kind("table"),
+            "{name}"
+        );
+    }
     assert_eq!(parameter("top", "limit")["maximum"], 200_000);
     assert!(parameter("text:editDistanceAsArray", "references")["maximum"].is_null());
     assert!(parameter("bucket", "buckets")["minimum"].is_null());

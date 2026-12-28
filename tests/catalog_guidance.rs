@@ -141,7 +141,7 @@ fn catalog_reports_timestamp_case_and_top_bounds() {
         .find(|rule| rule.name == "limit")
         .unwrap();
     assert_eq!(top.minimum, Some(1.0));
-    assert_eq!(top.maximum, Some(200_000.0));
+    assert_eq!(top.maximum, Some(24_576.0));
     let scope = catalog::scope_entry("top").unwrap();
     assert!(!scope.to_string().contains("2,147,483,647"), "{scope}");
     let body = &record("cql:function:top").body;

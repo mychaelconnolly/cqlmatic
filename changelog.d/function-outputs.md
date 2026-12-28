@@ -1,0 +1,8 @@
+- `check` accepts `transpose(column=x)`, `transpose(pivot=x)` and `transpose(x)` after a table or an aggregate. The argument names the column that holds the labels. Previously, `check` asked for a field of that name in the earlier step.
+- `check` accepts `array:eval()` when its function leaves out elements and writes a new array, which filters and converts in one step. Previously, such a query was reported as unsupported.
+- `check` stops an `array:eval()` that filters its elements while it writes in place (`CQL_ARRAY_OLD_ELEMENTS`), because old elements stay at the end of the array. A regex or lookup that may not match, and a `case` or `match` without a branch for every element, get a warning.
+- In `match`, `check` reports the arms after `*` as unreachable also when the `*` arm has a filter. An arm takes an event for good, also when its own steps drop it. A `case` with such a `match` in its first branch passes.
+- `check` stops `drop("*", mode=glob)`, which removes every field and with them every event. In these patterns `?` is a literal character.
+- `kvParse(onDuplicate=KeepFirst)`, `kvParse(separatorPadding=Yes)` and `text:trim(mode=Both)` pass the check in any letter case.
+- `catalog --functions` shows the limits that `check` enforces, such as 1 to 12 for the precision of `geohash()` and at most 24,576 for the limit of `top()`, and `table` as another name of `file` for `cidr()` and `matchAsArray()`.
+- `check` no longer warns about a fractional or negative `error` in `top()`, which runs with the right result.

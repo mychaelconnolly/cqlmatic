@@ -5,10 +5,12 @@ use super::{
     function_list,
 };
 use crate::{
+    assess,
     catalog::{self, Effect},
     contracts::*,
 };
 use std::{
+    borrow::Cow,
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -329,7 +331,7 @@ fn check(
         for table in std::mem::take(&mut checker.unused_tables) {
             checker.emit(
                 "CQL_TABLE_UNUSED",
-                format!("Table '{table}' is unused. Read it with match(file=...), or remove its defineTable()."),
+                format!("Table '{table}' is unused. Read it with match(file=...), or remove the step that defines it."),
                 None,
                 false,
             );
@@ -2381,7 +2383,7 @@ impl Checker<'_> {
                         },
                     );
                     if !merged.unknown_rows
-                        && !arms.iter().any(catch_all_arm)
+                        && !(arms.iter()).any(|arm| catch_all_arm(arm) && retains_every_row(&arm.1))
                         && arms.iter().any(|(_, p)| sets_fields(p))
                     {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
@@ -3410,7 +3412,12 @@ impl Checker<'_> {
             && index + 1 < branches
         {
             let mut message = format!(
-                "The first branch that keeps every event is branch {}. Later branches never run.",
+                "The first branch that {} every event is branch {}. Later branches never run.",
+                if case_branches.is_some() {
+                    "keeps"
+                } else {
+                    "takes"
+                },
                 index + 1
             );
             let array = case_branches.and_then(|branches| {
@@ -4670,6 +4677,9 @@ impl Checker<'_> {
         function: &catalog::Function,
         args: &BTreeMap<String, &Value>,
     ) {
+        if function.name == "drop" && catalog::Drops::new(args).takes_all() {
+            self.emit("CQL_STAR_FIELD", "This pattern removes every field, and events without a field leave the search, so nothing is left. Name the fields to remove, or keep the ones you need with select([...]).", Some(call), true);
+        }
         let literal_call = self.query.get(call.start..call.end).and_then(|text| {
             text.contains("?{")
                 .then(|| super::parser::call_without_defaults(text).ok())
@@ -4704,6 +4714,9 @@ impl Checker<'_> {
                     "Name the field whose distinct values you want to count."
                 }
                 ("count", _) => "Use count() to count every event.",
+                ("drop", _) if star.bytes().all(|byte| byte == b'*') => {
+                    "Name the fields to remove."
+                }
                 ("drop", _) => "Name the fields to remove, or use mode=glob to match a pattern.",
                 ("match" | "matchAsArray" | "readFile", "include") => {
                     "Omit include to read the default columns, or list the columns you want."
@@ -5737,31 +5750,25 @@ impl Checker<'_> {
                 }
             }
         }
-        for (key, maximum) in match spec.name {
-            "join" => &[("limit", 200000)][..],
-            "bucket" | "timeChart" => &[("limit", 500), ("buckets", 1500)][..],
-            "neighbor" => &[("distance", 10000)][..],
-            _ => &[],
-        } {
-            if let Some(n) = known_args
-                .get(*key)
+        if matches!(spec.name, "bucket" | "timeChart")
+            && let Some(n) = known_args
+                .get("limit")
                 .and_then(|value| value.unsigned_integer())
-                && (n == 0 || n > *maximum)
-            {
-                let message = if *key == "limit" && matches!(spec.name, "bucket" | "timeChart") {
-                    let correction = if n == 0 {
-                        ""
-                    } else {
-                        " Write limit=500 for the maximum."
-                    };
-                    format!(
-                        "limit counts series and must be between 1 and 500.{correction} Set span to change the time bucket width."
-                    )
-                } else {
-                    format!("{key} must be between 1 and {maximum} for {}().", spec.name)
-                };
-                self.emit("CQL_ARGUMENT_RANGE", message, Some(c), false);
-            }
+            && !(1..=500).contains(&n)
+        {
+            let correction = if n == 0 {
+                ""
+            } else {
+                " Write limit=500 for the maximum."
+            };
+            self.emit(
+                "CQL_ARGUMENT_RANGE",
+                format!(
+                    "limit counts series and must be between 1 and 500.{correction} Set span to change the time bucket width."
+                ),
+                Some(c),
+                false,
+            );
         }
         if matches!(spec.name, "bucket" | "timeChart") {
             for key in ["span", "minSpan"] {
@@ -5998,9 +6005,6 @@ impl Checker<'_> {
             "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
             "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
             _ => {}
-        }
-        if spec.name == "top" && args.get("error").is_some_and(|v| !argument_type(v, "i")) {
-            self.emit("CQL_TOP_ERROR_CONTRACT", "Fractional top.error is accepted within this profile; verify target support and precision semantics.", Some(c), true);
         }
         if spec.name == "top"
             && let Some(rest) = args.get("rest")
@@ -6575,21 +6579,45 @@ impl Checker<'_> {
                     false,
                 );
             }
+            let base = |name: &str| {
+                let text = args.get(name).and_then(|v| v.text());
+                text.and_then(|array| array.strip_suffix("[]"))
+            };
             if matches!(spec.name, "array:eval" | "objectArray:eval")
                 && !repaired.contains("asArray")
-                && let (Some(output), Some(function)) = (
-                    args.get("asArray")
-                        .or_else(|| args.get("array"))
-                        .and_then(|v| v.text())
-                        .and_then(|s| s.strip_suffix("[]")),
-                    args.get("function"),
-                )
-                && !inline_writes(function, output, false)
+                && let Some(output) = base(if args.contains_key("asArray") {
+                    "asArray"
+                } else {
+                    "array"
+                })
+                && let Some(function) = args.get("function")
+                && let Some(steps) = inline_steps(function)
             {
-                match (spec.name == "objectArray:eval").then(|| inline_filter_writes(function, output)).flatten() {
-                    Some(false) => self.emit("CQL_ARRAY_NO_OUTPUT", format!("This objectArray:eval() callback only filters or captures fields and writes no new array elements. Assign the result to {} inside the callback to populate the output array.", field(output)), Some(c), true),
-                    Some(true) => {}
-                    None => self.unsupported("CQL_UNSUPPORTED_INLINE_OUTPUT", format!("The inline function must explicitly write '{output}' on every surviving branch in this profile."), Some(c), false),
+                let in_place = base("array") == Some(output);
+                let element = args.get("var").map_or(base("array"), |var| var.text());
+                // Such an element is written as it is when the function leaves it alone.
+                let own = in_place && element == Some(output);
+                let (tested, extracted) = if in_place {
+                    element_filters(&steps, element, own)
+                } else {
+                    (false, false)
+                };
+                if !steps_may_hold(&steps, output, false) && !(own && tested) {
+                    self.emit("CQL_ARRAY_NO_OUTPUT", format!("{0}() writes what its function assigns to {1}, and this function assigns nothing to it, so no element is written. Write {1} := ... in the function.", spec.name, field(output)), Some(c), true);
+                } else if in_place
+                    && (tested || !extracted && !inline_writes(function, output, own))
+                {
+                    self.emit("CQL_ARRAY_OLD_ELEMENTS", format!("This function leaves elements out, and array:eval() writes the others to the start of {output}[] while the old ones stay behind them. Use array:filter() to remove elements, or write to a new array with asArray."), Some(c), true);
+                } else if in_place && (extracted || misses_elements(&steps, element)) {
+                    let (left_out, repair) = if extracted {
+                        ("without a match", "If one may not match, write")
+                    } else {
+                        (
+                            "that no branch keeps",
+                            "Add a * branch to keep every element, or write",
+                        )
+                    };
+                    self.emit("CQL_ARRAY_OUTPUT_REUSE", format!("array:eval() leaves out the elements {left_out}. It writes the others to the start of {output}[], and the old ones stay behind them. {repair} to a new array with asArray."), Some(c), true);
                 }
             }
         }
@@ -6657,6 +6685,8 @@ impl Checker<'_> {
                                     || matches!(
                                         (spec.name, rule.name.as_str()),
                                         ("ioc:lookup", "type" | "confidenceThreshold")
+                                            | ("kvParse", "onDuplicate" | "separatorPadding")
+                                            | ("text:trim", "mode")
                                     )
                                 {
                                     allowed.eq_ignore_ascii_case(&choice)
@@ -6680,28 +6710,7 @@ impl Checker<'_> {
                 }
             }
             if matches!(kind, "i" | "j" | "l" | "n" | "N") {
-                let (minimum, maximum, range_message) = match (spec.name, rule.name.as_str()) {
-                    ("sample", "percentage") => (
-                        Some(0.01),
-                        rule.maximum,
-                        Some("Sample percentage must be between 0.01 and 100 inclusive."),
-                    ),
-                    ("percentile", "percentiles") => (
-                        Some(0.0),
-                        Some(100.0),
-                        Some("Percentiles must be between 0 and 100 inclusive."),
-                    ),
-                    ("top", "limit") => {
-                        (rule.minimum, Some(f64::from(DEFAULT_TOP_LIMIT_MAX)), None)
-                    }
-                    ("match", "nrows") => (Some(1.0), rule.maximum, None),
-                    ("reverseDns", "limit") => (
-                        rule.minimum,
-                        rule.maximum,
-                        Some("Set reverseDns(limit=...) between 1 and 20,000."),
-                    ),
-                    _ => (rule.minimum, rule.maximum, None),
-                };
+                let (minimum, maximum) = (rule.minimum, rule.maximum);
                 for value in values {
                     let converted;
                     let value = if matches!(kind, "i" | "j" | "l")
@@ -6746,20 +6755,14 @@ impl Checker<'_> {
                             self.emit(
                                 "CQL_ARGUMENT_RANGE",
                                 if (spec.name, rule.name.as_str()) == ("top", "limit") {
-                                    top_limit_message(value, rule.maximum.unwrap_or(200_000.0))
-                                        .into()
+                                    top_limit_message(value).into()
                                 } else {
-                                    range_message.map_or_else(
-                                        || {
-                                            argument_range_message(
-                                                spec.name,
-                                                &rule.name,
-                                                minimum,
-                                                maximum,
-                                                kind == "l",
-                                            )
-                                        },
-                                        str::to_owned,
+                                    argument_range_message(
+                                        spec.name,
+                                        &rule.name,
+                                        minimum,
+                                        maximum,
+                                        kind == "l",
                                     )
                                 },
                                 Some(c),
@@ -7910,48 +7913,6 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
-        }
-        let bounds = match function {
-            "geohash" | "worldMap" => Some(("precision", 1, 12)),
-            "regex" => Some(("limit", 0, 500)),
-            "subnet" => Some(("bits", 0, 32)),
-            "window" => Some(("buckets", 1, 1500)),
-            "selfJoin" => Some(("limit", 1, 1_000_000)),
-            "formatDuration" => Some(("precision", 0, 7)),
-            _ => None,
-        };
-        if let Some((name, low, high)) = bounds
-            && args
-                .get(name)
-                .and_then(|value| value.unsigned_integer())
-                .is_some_and(|value| !(low..=high).contains(&value))
-        {
-            self.emit(
-                "CQL_ARGUMENT_RANGE",
-                format!("{name} must be from {low} through {high}."),
-                Some(call),
-                false,
-            );
-        }
-        let print_bounds = match function {
-            "xml:prettyPrint" => &[("step", 0, 20), ("width", 1, u64::MAX)][..],
-            "json:prettyPrint" => &[("step", 2, u64::MAX)][..],
-            _ => &[],
-        };
-        for &(name, low, high) in print_bounds {
-            if let Some(value) = args.get(name)
-                && (value.signed_integer().is_some_and(|number| number < 0)
-                    || value
-                        .unsigned_integer()
-                        .is_some_and(|number| !(low..=high).contains(&number)))
-            {
-                let message = if high == u64::MAX {
-                    format!("{name} must be at least {low}.")
-                } else {
-                    format!("{name} must be from {low} through {high}.")
-                };
-                self.emit("CQL_ARGUMENT_RANGE", message, Some(call), false);
-            }
         }
         if function == "concatArray"
             && let Some(from) = args.get("from").and_then(|value| value.unsigned_integer())
@@ -9462,69 +9423,144 @@ fn inline_writes(value: &Value, output: &str, initial: bool) -> bool {
         _ => false,
     }
 }
-fn inline_filter_writes(value: &Value, output: &str) -> Option<bool> {
-    fn call_writes(call: &Call, output: &str) -> Option<bool> {
-        let resolved = catalog::resolve(call)?;
-        if resolved.function.name == "regex" {
-            return Some(catalog::output_writes(call)?.fields.contains(output));
-        }
-        (resolved.function.resolved_effect(&resolved.arguments) == Effect::Filter
-            && !call_sets_fields(call))
-        .then_some(false)
-    }
-    fn filter_writes(filter: &Filter, output: &str) -> Option<bool> {
-        match filter {
-            Filter::Call(call) => call_writes(call, output),
-            Filter::And(filters) | Filter::Or(filters) => {
-                filters.iter().try_fold(false, |writes, filter| {
-                    Some(writes | filter_writes(filter, output)?)
-                })
-            }
-            Filter::Not(filter) => filter_writes(filter, output).map(|_| false),
-            _ => Some(
-                positive_regexes(filter)
-                    .iter()
-                    .any(|pattern| regex_captures(pattern).iter().any(|name| name == output)),
-            ),
-        }
-    }
-    fn pipeline_writes(pipeline: &Pipeline, output: &str) -> Option<bool> {
-        pipeline.steps.iter().try_fold(false, |writes, step| {
-            let next = match step {
-                Step::Filter(filter) => filter_writes(filter, output)?,
-                Step::Call(call) => call_writes(call, output)?,
-                Step::Case(branches) => branches.iter().try_fold(false, |writes, branch| {
-                    Some(writes | pipeline_writes(branch, output)?)
-                })?,
-                Step::Match { arms, .. } => {
-                    arms.iter().try_fold(false, |writes, (pattern, branch)| {
-                        let pattern_writes = match pattern {
-                            Pattern::Predicate { call, negated } => {
-                                call_writes(call, output)? && !negated
-                            }
-                            _ => false,
-                        };
-                        Some(writes | pattern_writes | pipeline_writes(branch, output)?)
-                    })?
-                }
-                _ => return None,
-            };
-            Some(writes | next)
-        })
-    }
-    match value {
-        Value::Query { pipeline, .. } => pipeline_writes(pipeline, output),
-        Value::Call(call) => call_writes(call, output),
+/// The steps of an inline function. A single call is one step.
+fn inline_steps(function: &Value) -> Option<Cow<'_, [Step]>> {
+    match function {
+        Value::Query { pipeline, .. } => Some(Cow::Borrowed(&pipeline.steps)),
+        Value::Call(call) => Some(Cow::Owned(vec![Step::Call(call.clone())])),
         _ => None,
     }
+}
+
+/// Whether this step can drop an element that reaches it.
+fn filters_element(step: &Step, element: Option<&str>) -> bool {
+    match step {
+        Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => false,
+        Step::Filter(Filter::Compare {
+            field, op, value, ..
+        }) if op == "="
+            && (matches!(value, Pattern::Any)
+                || matches!(value, Pattern::Text(text) if text == "*")) =>
+        {
+            element != Some(field.as_str())
+        }
+        Step::Filter(_) => true,
+        Step::Call(call) => catalog::resolve(call)
+            .is_some_and(|call| call.function.resolved_effect(&call.arguments) == Effect::Filter),
+        _ => false,
+    }
+}
+
+/// The fields that this step reads, also inside its branches.
+fn step_reads(step: &Step, reads: &mut BTreeSet<String>) {
+    match step.semantic().as_ref() {
+        Step::Filter(filter) => assess::filter_fields(filter, reads),
+        Step::Call(call) => assess::call_filter_fields(call, reads),
+        Step::Assign { value, .. } => assess::expression_fields(value, reads),
+        Step::Case(branches) => (branches.iter().flat_map(|branch| &branch.steps))
+            .for_each(|step| step_reads(step, reads)),
+        Step::Match { field, arms } => {
+            reads.insert(field.clone());
+            (arms.iter().flat_map(|(_, arm)| &arm.steps)).for_each(|step| step_reads(step, reads));
+        }
+        Step::Link { .. } => {}
+    }
+}
+
+/// Whether the function of `array:eval` removes elements by a test, and whether it extracts from
+/// them something that not every element has. A test of other fields of the event treats all the
+/// elements alike, so the array stays whole.
+fn element_filters(steps: &[Step], element: Option<&str>, own: bool) -> (bool, bool) {
+    let mut found = (false, false);
+    // The steps that read the element, or what an earlier one of them made of it.
+    let mut readers: Vec<&[Step]> = vec![];
+    for (at, step) in steps.iter().enumerate() {
+        let mut reads = BTreeSet::new();
+        step_reads(step, &mut reads);
+        if !reads.iter().any(|name| {
+            element == Some(name.as_str())
+                || (readers.iter()).any(|earlier| steps_may_hold(earlier, name, false))
+        }) {
+            continue;
+        }
+        readers.push(&steps[at..=at]);
+        let sets = match step {
+            Step::Filter(filter) => filter_sets_fields(filter),
+            Step::Call(call) => call_sets_fields(call),
+            _ => continue,
+        };
+        let drops = filters_element(step, element);
+        found.0 |= drops && !sets;
+        found.1 |= sets && (drops || !own && is_call(step, &["regex"]));
+    }
+    found
+}
+
+/// Whether a `case` or `match` in this function has no branch for some elements.
+fn misses_elements(steps: &[Step], element: Option<&str>) -> bool {
+    let keeps = |branch: &Pipeline| {
+        !(branch.steps.iter()).any(|step| filters_element(step, element))
+            && !misses_elements(&branch.steps, element)
+    };
+    steps.iter().any(|step| match step {
+        Step::Case(branches) => !branches.iter().any(keeps),
+        Step::Match { arms, .. } => {
+            !arms.iter().any(catch_all_arm) || !arms.iter().all(|(_, arm)| keeps(arm))
+        }
+        _ => false,
+    })
+}
+
+/// Whether `output` can have a value after these steps, given that it `held` one before.
+fn steps_may_hold(steps: &[Step], output: &str, held: bool) -> bool {
+    fn call(call: &Call, output: &str, held: bool) -> bool {
+        call_writes(call, output, held)
+            || catalog::output_writes(call).is_none_or(|writes| {
+                writes.fields.contains(output)
+                    || (writes.dynamic_prefix).is_some_and(|prefix| output.starts_with(&prefix))
+            })
+    }
+    fn filter(value: &Filter, output: &str) -> bool {
+        match value {
+            Filter::Call(value) => call(value, output, false),
+            Filter::And(filters) => filters.iter().any(|value| filter(value, output)),
+            _ => (positive_regexes(value).iter())
+                .any(|pattern| regex_captures(pattern).contains(output)),
+        }
+    }
+    steps
+        .iter()
+        .fold(held, |held, step| match step.semantic().as_ref() {
+            Step::Assign { field, value } => match catalog::aliased_call(field, value) {
+                Some(value) => call(&value, output, held),
+                None => held || field == output,
+            },
+            Step::Call(value) => call(value, output, held),
+            Step::Filter(value) => held || filter(value, output),
+            Step::Case(branches) => {
+                (branches.iter()).any(|branch| steps_may_hold(&branch.steps, output, held))
+            }
+            Step::Match { arms, .. } => arms.iter().any(|(pattern, arm)| {
+                let captured = match pattern {
+                    Pattern::Predicate { call: value, .. } => call(value, output, false),
+                    Pattern::Regex { pattern, .. } => regex_captures(pattern).contains(output),
+                    _ => false,
+                };
+                steps_may_hold(&arm.steps, output, held || captured)
+            }),
+            Step::Link { .. } => held,
+        })
 }
 
 pub(crate) fn object_eval_without_mapping(args: &BTreeMap<String, &Value>) -> bool {
     args.get("asArray")
         .and_then(|v| v.text())
         .and_then(|s| s.strip_suffix("[]"))
-        .zip(args.get("function"))
-        .is_some_and(|(output, function)| inline_filter_writes(function, output) == Some(false))
+        .zip(
+            args.get("function")
+                .and_then(|function| inline_steps(function)),
+        )
+        .is_some_and(|(output, steps)| !steps_may_hold(&steps, output, false))
 }
 
 fn pipeline_writes(pipeline: &Pipeline, output: &str, written: bool) -> bool {
@@ -10549,7 +10585,6 @@ pub(super) fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
 
 const DEFAULT_ROW_LIMIT: u64 = 200;
 pub(super) const DEFAULT_TOP_LIMIT: u32 = 10;
-pub(super) const DEFAULT_TOP_LIMIT_MAX: u32 = 24_576;
 
 fn is_call(step: &Step, names: &[&str]) -> bool {
     let call = match step {
@@ -11224,10 +11259,8 @@ pub(crate) fn numeric_literal(value: &Value) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-fn top_limit_message(value: &Value, ceiling: f64) -> &'static str {
-    if compare_numeric_literal(value, ceiling) == Some(Ordering::Greater)
-        || numeric_literal(value).is_some_and(|number| number > ceiling)
-    {
+fn top_limit_message(value: &Value) -> &'static str {
+    if numeric_literal(value).is_some_and(|number| number > 200_000.0) {
         "top(limit=...) cannot exceed 200,000. Use 24,576 or less with default settings."
     } else {
         "Set top(limit=...) between 1 and 24,576 by default. The upper limit is 75% of the configured map size, up to 200,000."
@@ -11692,12 +11725,15 @@ pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
         }
         Step::Link { .. } => true,
         Step::Case(branches) => branches.iter().any(retains_every_row),
-        Step::Match { arms, .. } => arms.iter().any(catch_all_arm),
+        Step::Match { arms, .. } => {
+            arms.iter().any(catch_all_arm) && arms.iter().all(|(_, arm)| retains_every_row(arm))
+        }
     })
 }
 
-pub(super) fn catch_all_arm((pattern, p): &(Pattern, Pipeline)) -> bool {
-    matches!(pattern, Pattern::Any) && retains_every_row(p)
+/// Unlike a branch of `case`, an arm of `match` takes an event for good, also when its steps drop it.
+pub(super) fn catch_all_arm((pattern, _): &(Pattern, Pipeline)) -> bool {
+    matches!(pattern, Pattern::Any)
 }
 
 fn source_dispatch(pipeline: &Pipeline) -> bool {

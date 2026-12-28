@@ -479,3 +479,29 @@ fn explicit_conversion_unit_must_match_the_target() {
         &[],
     );
 }
+
+#[test]
+fn parser_values_are_accepted_in_any_letter_case() {
+    for query in [
+        "kvParse(onDuplicate=KeepFirst)",
+        "kvParse(onDuplicate=KEEPFIRST)",
+        "kvParse(onDuplicate=\"KeepLast\", separatorPadding=Yes)",
+        "b := text:trim(a, mode=Both)",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "kvParse(onDuplicate=first)",
+        "parseJson(handleNull=Discard)",
+        "sort(a, type=Number)",
+        "join({b=1}, field=a, mode=Inner)",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
+}
