@@ -6356,6 +6356,15 @@ fn ground(
             && !r.sought.is_empty()
             && r.sought.iter().all(|text| !text.contains(['?', '\\']))
     };
+    let fields_with_values = std::cell::LazyCell::new(|| {
+        pack_sources
+            .iter()
+            .filter_map(|source| source.relationship.as_ref())
+            .flat_map(|relationship| &relationship.record_kinds)
+            .filter(|kind| !kind.values.is_empty())
+            .map(|kind| kind.field.as_str())
+            .collect::<HashSet<_>>()
+    });
     let check_case = primary.is_some() && reads.iter().any(case_comparison);
     let case_paths: HashSet<String> = if check_case {
         reads
@@ -7153,31 +7162,32 @@ fn ground(
             }
         }
         let mut unlisted = false;
-        if seeks_text(&r) {
+        if seeks_text(&r) && fields_with_values.contains(r.field.as_str()) {
             let (mut listed, mut closed) = (Vec::new(), true);
             for source in candidates.iter().filter(of_event) {
                 let (values, complete) = tag_values(source, &r.field);
                 listed.extend(values.map(String::as_str));
                 closed &= complete || !has_field(source);
             }
-            let elsewhere = labels(mapped.iter().copied().filter(|source| {
-                !candidates.iter().any(|candidate| candidate.id == source.id)
-                    && tag_values(source, &r.field).0.any(|value| sent(value))
-            }));
-            // A number is a known code more often than a guess, unless another source sends it.
-            unlisted = closed
-                && !listed.is_empty()
-                && !listed.iter().any(|value| sent(value))
-                && (!elsewhere.is_empty()
+            if closed && !listed.is_empty() && !listed.iter().any(|value| sent(value)) {
+                let candidate_ids: HashSet<_> =
+                    candidates.iter().map(|source| source.id.as_str()).collect();
+                let elsewhere = labels(mapped.iter().copied().filter(|source| {
+                    !candidate_ids.contains(source.id.as_str())
+                        && tag_values(source, &r.field).0.any(|value| sent(value))
+                }));
+                // A number is a known code more often than a guess, unless another source sends it.
+                unlisted = !elsewhere.is_empty()
                     || r.sought
                         .iter()
-                        .all(|text| text.contains(char::is_alphabetic)));
-            if unlisted {
-                record_stage(
-                    &mut unlisted_values,
-                    unlisted_value(&r.field, &r.sought, listed, &elsewhere),
-                    r.stage_range,
-                );
+                        .all(|text| text.contains(char::is_alphabetic));
+                if unlisted {
+                    record_stage(
+                        &mut unlisted_values,
+                        unlisted_value(&r.field, &r.sought, listed, &elsewhere),
+                        r.stage_range,
+                    );
+                }
             }
         }
         if check_case && !unlisted && case_comparison(&r) {
