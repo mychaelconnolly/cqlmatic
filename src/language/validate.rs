@@ -3402,6 +3402,18 @@ impl Checker<'_> {
             Value::Call(call) if call.name.eq_ignore_ascii_case("coalesce") => {
                 catalog::resolve(call).and_then(|r| self.coalesce_time(&r.arguments))
             }
+            Value::Binary {
+                left, op, right, ..
+            } if op == "*" => match (left.as_ref(), right.as_ref()) {
+                (Value::Word(input), factor) | (factor, Value::Word(input))
+                    if numeric_literal(factor) == Some(1000.0) =>
+                {
+                    self.sensor_time(input)
+                        .filter(|(_, shape)| shape.seconds())
+                        .map(|(source, _)| (source, TimeShape::Milliseconds))
+                }
+                _ => None,
+            },
             _ => None,
         };
         let seconds_duration = match value {
@@ -5514,16 +5526,34 @@ impl Checker<'_> {
         let sensor_format = if spec.name == "formatTime"
             && self.track_times
             && let Some(Value::Word(name) | Value::String(name)) = args.get("field")
-            && let Some((_, shape)) = self.sensor_time(name)
+            && let Some((source, shape)) = self.sensor_time(name)
         {
-            match known_args.get("unit").map(|v| v.text()) {
+            let unit = known_args.get("unit").map(|v| v.text());
+            match unit {
                 None | Some(Some("auto" | "seconds" | "milliseconds"))
                     if shape == TimeShape::FractionalSeconds =>
                 {
-                    self.sensor_milliseconds(
-                        name,
-                        "with formatTime(), which requires an integer timestamp",
+                    let context = if unit == Some(Some("seconds")) {
+                        "with formatTime(), which requires an integer timestamp. Leave out unit=seconds (milliseconds are the default)"
+                    } else {
+                        "with formatTime(), which requires an integer timestamp"
+                    };
+                    self.sensor_milliseconds(name, context, Some(c));
+                    true
+                }
+                Some(Some("seconds")) if shape == TimeShape::Milliseconds => {
+                    let shown = field(name);
+                    let description = match source {
+                        Some(source) if source != name => {
+                            format!("{shown} holds {source} in milliseconds")
+                        }
+                        _ => format!("{shown} uses milliseconds"),
+                    };
+                    self.emit(
+                        "CQL_SENSOR_TIME_UNITS",
+                        format!("{description}. Leave out unit=seconds."),
                         Some(c),
+                        true,
                     );
                     true
                 }
