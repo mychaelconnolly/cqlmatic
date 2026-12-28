@@ -223,7 +223,7 @@ fn hosted_setup_explains_both_discovery_routes_for_another_cloud() {
             "{text}"
         );
         assert!(
-            text.contains("cqlmatic env discover --native") && text.contains("#mcp-discovery"),
+            text.contains("cqlmatic env discover --execute") && text.contains("#mcp-discovery"),
             "{text}"
         );
     }

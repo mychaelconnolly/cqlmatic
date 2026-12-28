@@ -2,7 +2,7 @@
 use crate::terminal::TerminalInput;
 use clap::Args;
 use cqlmatic::{
-    contracts::Diagnostic,
+    contracts::{Cloud as FalconCloud, Diagnostic},
     mcp, network,
     setup::{self, *},
     sha256_hex, storage,
@@ -2821,13 +2821,6 @@ fn emit(result: SetupResult, json: bool) -> Result<i32, Diagnostic> {
     }
     Ok(code)
 }
-fn cloud_label(cloud: Cloud) -> &'static str {
-    match cloud {
-        Cloud::Us1 => "US-1",
-        Cloud::Us2 => "US-2",
-        Cloud::Eu1 => "EU-1",
-    }
-}
 fn short_skill_command(client: ClientKind) -> &'static str {
     match client {
         ClientKind::Codex => "cqlmatic skill install --client codex",
@@ -2876,7 +2869,7 @@ fn selection_summary(selection: &Selection) -> String {
     };
     format!(
         "{host} / {} / {}, {mode}",
-        cloud_label(selection.cloud),
+        selection.cloud.label(),
         selection.server_name
     )
 }
@@ -2919,7 +2912,7 @@ fn interactive_phase_hint(state: &SetupState) -> String {
         }
         SetupPhase::Selected | SetupPhase::ReviewRequired | SetupPhase::Cancelled => {
             if selected.is_none() {
-                "Next: choose your agent and Falcon cloud (us1, us2, or eu1).".into()
+                format!("Next, choose your agent and hosted Falcon cloud ({}).", Cloud::ALL.map(Cloud::label).join(", "))
             } else if let Some(s) = selected.filter(|s| s.host_managed()) {
                 if s.client.is_native() {
                     format!(
@@ -3418,16 +3411,26 @@ fn interactive(state_path: &Path, connections: &str) -> Result<i32, Diagnostic> 
                 } else {
                     None
                 };
+                let labels = Cloud::ALL.map(Cloud::label);
+                let cloud_prompt = format!("Falcon cloud [{}]: ", labels.join("/"));
                 let cloud = loop {
-                    let Some(cloud) = prompt(&rx, "Falcon cloud [US-1/US-2/EU-1]: ")? else {
+                    let Some(answer) = prompt(&rx, &cloud_prompt)? else {
                         return Ok(1);
                     };
-                    match cloud.to_ascii_lowercase().as_str() {
-                        "us1" | "us-1" => break Cloud::Us1,
-                        "us2" | "us-2" => break Cloud::Us2,
-                        "eu1" | "eu-1" => break Cloud::Eu1,
-                        _ => println!("Choose US-1, US-2 or EU-1."),
+                    let Some(region) = FalconCloud::parse_name(&answer) else {
+                        println!("Choose a hosted cloud from {}.", labels.join(", "));
+                        continue;
+                    };
+                    if let Some(hosted) = Cloud::ALL
+                        .into_iter()
+                        .find(|cloud| cloud.falcon_cloud() == region)
+                    {
+                        break hosted;
                     }
+                    println!(
+                        "CrowdStrike's hosted MCP server is unavailable in {}. Use cqlmatic env discover --execute with an API client, or connect your own MCP server and follow https://docs.cqlmatic.dev/environment/#mcp-discovery.",
+                        region.label()
+                    );
                 };
                 // Advice uses file inspection here. The client executable is needed only for
                 // a native registration, after the mode has been chosen.

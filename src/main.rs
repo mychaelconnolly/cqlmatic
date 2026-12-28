@@ -483,12 +483,7 @@ fn input_error(message: &str) -> Diagnostic {
     Diagnostic::error("CLI_INPUT", message)
 }
 fn parse_cloud(s: &str) -> Result<Cloud, String> {
-    match s {
-        "us1" => Ok(Cloud::Us1),
-        "us2" => Ok(Cloud::Us2),
-        "eu1" => Ok(Cloud::Eu1),
-        _ => Err("Choose us1, us2 or eu1.".into()),
-    }
+    Cloud::parse_name(s).ok_or_else(|| format!("Choose one of {}.", Cloud::names()))
 }
 fn bytes(path: &Path, limit: usize) -> Result<Vec<u8>, Diagnostic> {
     if path == Path::new("-") {

@@ -10039,22 +10039,22 @@ fn read_parser_key(
     let expected = identity.map(|id| id.cloud);
     let label = match expected {
         Some(cloud) => format!("Base URL [{}]: ", network::api_base_url(cloud)),
-        None => "Base URL (or us1, us2, eu1): ".to_string(),
+        None => format!("Base URL (or {}): ", Cloud::names()),
     };
     let cloud = loop {
         let url = read(&label)?;
         let cloud = match url.trim() {
             "" if expected.is_none() => return Ok(None),
             "" => expected,
-            "us1" => Some(Cloud::Us1),
-            "us2" => Some(Cloud::Us2),
-            "eu1" => Some(Cloud::Eu1),
-            value => network::cloud_for_url(value),
+            value => Cloud::parse_name(value).or_else(|| network::cloud_for_url(value)),
         };
         match cloud {
             Some(cloud) if expected.is_none_or(|e| e == cloud) => break cloud,
             Some(_) => notice("That URL is for a different cloud. Press Enter to use yours.")?,
-            None => notice("Use a CrowdStrike API base URL or type us1, us2 or eu1.")?,
+            None => notice(&format!(
+                "Use a CrowdStrike API base URL or type one of {}.",
+                Cloud::names()
+            ))?,
         }
     };
     Ok(Some((
@@ -11282,16 +11282,21 @@ fn interactive(
         "pending" | "lookback" => settings_action(&state, choice)?,
         "scout" => {
             use cqlmatic::contracts::{Cloud, EnvironmentId};
-            let cloud =
-                prompt_checked(
-                    "Falcon cloud [1 US-1 / 2 US-2 / 3 EU-1]",
-                    |answer| match answer.to_ascii_lowercase().as_str() {
-                        "1" | "us1" | "us-1" => Ok(Cloud::Us1),
-                        "2" | "us2" | "us-2" => Ok(Cloud::Us2),
-                        "3" | "eu1" | "eu-1" => Ok(Cloud::Eu1),
-                        _ => Err(fail("Choose 1, 2 or 3 for your Falcon cloud.")),
-                    },
-                )?;
+            let labels = Cloud::ALL
+                .iter()
+                .map(|cloud| cloud.label())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let cloud = prompt_checked(&format!("Falcon cloud [{labels}]"), |answer| {
+                // Keep numeric inputs from the earlier menu tied to their original clouds.
+                match answer.as_str() {
+                    "1" => Ok(Cloud::Us1),
+                    "2" => Ok(Cloud::Us2),
+                    "3" => Ok(Cloud::Eu1),
+                    _ => Cloud::parse_name(&answer)
+                        .ok_or_else(|| fail(&format!("Choose one of {}.", Cloud::names()))),
+                }
+            })?;
             let tenant = prompt_checked("Falcon CID (32 hex digits, optional -XX)", |answer| {
                 environment::validate_tenant(&answer)?;
                 Ok(answer)
