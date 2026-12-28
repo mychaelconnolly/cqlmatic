@@ -2686,6 +2686,7 @@ mod tests {
             end: Some("2026-01-01T01:00:00Z".into()),
             body,
             arguments: None,
+            answered_at: discovery::timestamp(),
         }
     }
 
