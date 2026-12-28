@@ -225,14 +225,15 @@ pub(super) fn prepare(
             .count();
         if let Some(reason) = field.blocker {
             blockers.insert(field.field, reason);
-        } else if let Some(prior) = prior
-            .into_iter()
-            .find(|record| record.retained_sha256 == field.retained_sha256)
+        } else if !retry
+            && let Some(prior) = prior
+                .into_iter()
+                .find(|record| record.retained_sha256 == field.retained_sha256)
         {
             blockers.insert(field.field, prior.reason.clone());
         }
     }
-    if history_status == "invalid" {
+    if history_status == "invalid" && !retry {
         for name in &names {
             blockers
                 .entry(name.clone())
@@ -240,13 +241,11 @@ pub(super) fn prepare(
         }
     }
     let mut eligible = status.clone();
-    if !retry {
-        for source in &mut eligible.sources {
-            if source.source_id == source_id {
-                source
-                    .fields
-                    .retain(|field| !blockers.contains_key(&field.field));
-            }
+    for source in &mut eligible.sources {
+        if source.source_id == source_id {
+            source
+                .fields
+                .retain(|field| !blockers.contains_key(&field.field));
         }
     }
     let request = state.next_residual_discovery_request(
@@ -291,7 +290,7 @@ pub(super) fn prepare(
         } else if let Some(step) = &values_step {
             step.as_str()
         } else {
-            "No automatic request was prepared. Remaining gaps stay pending; inspect proof and listing coverage, choose a qualifying interval, or deliberately set retry:true for blocked fields after reviewing the reasons. Preparing never runs searches."
+            "No automatic request was prepared. Remaining gaps stay pending. Choose a window that can advance the retained evidence. Use retry:true to bypass local retry history after reviewing the reasons. Preparing never runs searches."
         },
     });
     Ok((request, detail))

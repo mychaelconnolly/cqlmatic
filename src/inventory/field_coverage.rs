@@ -255,6 +255,7 @@ pub struct ResidualFieldEvidence {
 
 pub struct ResidualEvidence<'a> {
     pack: &'a Pack,
+    index: environment::PackIndex<'a>,
     aliases: BTreeMap<(String, String), Vec<environment::LegacyField>>,
 }
 
@@ -275,7 +276,11 @@ impl<'a> ResidualEvidence<'a> {
                 .or_default()
                 .push(field);
         }
-        Self { pack, aliases }
+        Self {
+            pack,
+            index: environment::PackIndex::new(pack),
+            aliases,
+        }
     }
 
     pub fn fields(
@@ -286,6 +291,7 @@ impl<'a> ResidualEvidence<'a> {
         end: &str,
     ) -> Result<Vec<ResidualFieldEvidence>, Diagnostic> {
         let pack = self.pack;
+        let clock = environment::parse_time(&pack.created_at)?;
         let start = environment::parse_time(start)?;
         let end = environment::parse_time(end)?;
         if start >= end {
@@ -347,19 +353,16 @@ impl<'a> ResidualEvidence<'a> {
             let mut field_blockers = BTreeSet::new();
             let mut evidence = Vec::new();
             for field in aliases.into_iter().flatten() {
-                let measurement = environment::field_measurement(pack, field);
+                let measurement = self.index.field_measurement(field, clock);
                 let stale = field.refresh_status.is_some()
-                    || environment::linked_stale(pack, &field.provenance_ids);
-                let negative =
-                    stale || field.coverage.as_ref().and_then(|c| c.observed) == Some(false);
+                    || self.index.linked_stale(&field.provenance_ids);
                 let field_boundary =
-                    (measurement.is_none() && negative).then_some(pack.created_at.as_str());
+                    self.index
+                        .field_statement_date(field, clock, measurement.is_some());
                 if measurement.is_some_and(|m| (end, start) < (m.end, m.start)) {
                     field_blockers.insert("older-field-window");
                 }
-                if field_boundary.is_some_and(|boundary| {
-                    environment::parse_time(boundary).is_ok_and(|boundary| start <= boundary)
-                }) {
+                if field_boundary.is_some_and(|(at, _)| start <= at) {
                     field_blockers.insert("field-boundary");
                 }
                 let key = measurement.map(|m| {
@@ -370,7 +373,7 @@ impl<'a> ResidualEvidence<'a> {
                     )
                 });
                 let value = json!({"kind":field.evidence_kind,"coverage":field.coverage,"window":field.observation_window,
-                    "refresh":field.refresh_status,"stale":stale,"key":key,"boundary":field_boundary});
+                    "refresh":field.refresh_status,"stale":stale,"key":key,"boundary":field_boundary.map(|(_, date)| date)});
                 evidence
                     .push(serde_json::to_vec(&value).expect("JSON field evidence is serializable"));
             }
