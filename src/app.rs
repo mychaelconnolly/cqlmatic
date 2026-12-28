@@ -351,11 +351,10 @@ fn target_requirements(
                     .iter()
                     .filter(|(name, _, _)| *name == spec.name)
                     .filter_map(|(_, version, change)| match change {
-                        VersionChange::Introduced => Some((*version, None)),
                         VersionChange::ArgumentIntroduced(argument)
                             if resolved.arguments.contains_key(*argument) =>
                         {
-                            Some((*version, Some(*argument)))
+                            Some((*version, *argument))
                         }
                         _ => None,
                     })
@@ -427,10 +426,9 @@ fn target_requirements(
                         let diagnostic = if version_key(value) > OLDEST_RECENT_VERSION {
                             let form = versioned_form
                                 .filter(|(version, _)| version_key(version) == version_key(value))
-                                .and_then(|(_, argument)| argument)
                                 .map_or_else(
                                     || spec.name.to_owned(),
-                                    |argument| format!("{}({argument}=...)", spec.name),
+                                    |(_, argument)| format!("{}({argument}=...)", spec.name),
                                 );
                             Diagnostic::warning(
                                 "CQL_TARGET_REQUIREMENT",
@@ -731,6 +729,7 @@ fn is_builtin_field(field: &str) -> bool {
 pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_DROPPED_FIELD",
     "CQL_ARRAY_NO_OUTPUT",
+    "CQL_ARRAY_OLD_ELEMENTS",
     "CQL_ARRAY_OUTPUT",
     "CQL_WHERE_CLAUSE_FIELD",
     "CQL_TEXT_ARITHMETIC",
@@ -5491,21 +5490,21 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             .or_else(|| resolved.arguments.get("array"))
                             .and_then(|v| v.text())
                     {
-                        if resolved.arguments.get("array").and_then(|v| v.text()) == Some(array)
-                            || state.arrays.contains(array)
-                            || state.conditional_arrays.contains(array)
-                            || state
-                                .available
-                                .iter()
-                                .flatten()
-                                .chain(&state.definite)
-                                .chain(&state.derived)
-                                .chain(&state.conditional)
-                                .any(|field| array_element(field, array))
-                            || state.event_reads.borrow().keys().any(|field| {
-                                (field == array || array_element(field, array))
-                                    && !state.absent(field)
-                            })
+                        if resolved.arguments.get("array").and_then(|v| v.text()) != Some(array)
+                            && (state.arrays.contains(array)
+                                || state.conditional_arrays.contains(array)
+                                || state
+                                    .available
+                                    .iter()
+                                    .flatten()
+                                    .chain(&state.definite)
+                                    .chain(&state.derived)
+                                    .chain(&state.conditional)
+                                    .any(|field| array_element(field, array))
+                                || state.event_reads.borrow().keys().any(|field| {
+                                    (field == array || array_element(field, array))
+                                        && !state.absent(field)
+                                }))
                         {
                             let mut warning = Diagnostic::warning(
                                 "CQL_ARRAY_OUTPUT_REUSE",

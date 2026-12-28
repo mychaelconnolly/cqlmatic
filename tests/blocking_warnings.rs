@@ -413,6 +413,11 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"objectArray:eval("samples[]", asArray="picked[]", var=x, function={x.label=main | picked:=x.label})"#,
     ),
     (
+        "CQL_ARRAY_OLD_ELEMENTS",
+        r#"array:eval("samples[]", function={samples!=main})"#,
+        r#"array:filter("samples[]", function={samples!=main})"#,
+    ),
+    (
         "CQL_ARRAY_OUTPUT",
         r#"splitString(label, by=",", as="parts[]")"#,
         r#"splitString(label, by=",", as=parts)"#,
@@ -1406,7 +1411,7 @@ fn an_accept_cannot_answer_missing_context_or_a_rejected_query() {
 fn caveat_warnings_keep_a_query_ready() {
     for (query, code) in [
         (
-            r#"array:eval("v[]",function={v:=v*v})"#,
+            r#"out[0]=1 | array:eval("v[]",asArray="out[]",function={out:=v*v})"#,
             "CQL_ARRAY_OUTPUT_REUSE",
         ),
         (

@@ -436,7 +436,6 @@ fn object_array_filter_or_capture_without_mapping_has_no_output() {
             result.diagnostics
         );
         assert!(has(&result, "CQL_ARRAY_NO_OUTPUT"));
-        assert!(!has(&result, "CQL_UNSUPPORTED_INLINE_OUTPUT"));
         assert!(has(
             &check(&format!("{query} | selected=*")),
             "CQL_DROPPED_FIELD"
@@ -452,7 +451,147 @@ fn object_array_filter_or_capture_without_mapping_has_no_output() {
 }
 
 #[test]
-fn array_reuse_warns_for_a_previous_output_or_the_input_array() {
+fn inline_array_functions_need_a_value_for_their_output() {
+    // The value of the output field after the function is the new element. Elements without one
+    // are left out, and the rest close up.
+    for query in [
+        r#"array:eval("tags[]", function={tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={case {tags="old" | tags := "new"; *}})"#,
+        r#"array:eval("tags[]", function={tags match {"old" => tags := "new"; * => *}})"#,
+        r#"array:eval("tags[]", function={tags=* | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={x := lower(tags) | drop(tags) | tags := x})"#,
+        r#"array:eval("tags[]", var=x, function={tags := lower(x)})"#,
+        r#"array:eval("tags[]", asArray="tags[]", function={tags := lower(tags)})"#,
+        r#"array:eval("tags[]", asArray="low[]", function={low := lower(tags)})"#,
+        r#"array:eval("tags[]", asArray="low[]", function={tags!="old" | low := lower(tags)})"#,
+        r#"array:eval("tags[]", asArray="low[]", var=x, function={case {x="old" | low := "new"; *}})"#,
+        r#"array:eval("tags[]", asArray="low[]", var=x, function=lower(x, as=low))"#,
+        r#"objectArray:eval("items[]", asArray="low[]", var=x, function={case {x.a=2 | low := x.a; *}})"#,
+        r#"array:filter("tags[]", function={tags!="old"})"#,
+        // A test of another field keeps all the elements, or the array stays as it is.
+        r#"array:eval("tags[]", function={team=* | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", var=x, function={team="red" | tags := lower(x)})"#,
+        r#"array:eval("tags[]", function={t := lower(team) | tags := format("%s-%s", field=[t, tags])})"#,
+        // Without a match, the element keeps its value.
+        r#"array:eval("tags[]", function={regex("(?<tags>[a-z]+)", field=tags, strict=false)})"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(!has(&result, "CQL_ARRAY_OUTPUT_REUSE"), "{query}");
+    }
+    for query in [
+        r#"array:eval("tags[]", function={x := lower(tags)})"#,
+        r#"array:eval("tags[]", function={drop(tags)})"#,
+        r#"array:eval("tags[]", function={rename(tags, as=x)})"#,
+        r#"array:eval("tags[]", var=x, function={x := lower(x)})"#,
+        r#"array:eval("tags[]", asArray="low[]", function={tags := lower(tags)})"#,
+        r#"array:eval("tags[]", asArray="low[]", var=x, function={x := lower(x)})"#,
+        r#"objectArray:eval("items[]", asArray="low[]", var=x, function={low.b := x.a})"#,
+        r#"objectArray:eval("items[]", asArray="low[]", var=x, function={other := x.a})"#,
+    ] {
+        let message = message(query, "CQL_ARRAY_NO_OUTPUT");
+        assert!(
+            message.contains("assigns nothing to it"),
+            "{query}: {message}"
+        );
+        assert_eq!(check(query).outcome, Outcome::NeedsFix, "{query}");
+    }
+    // The elements that stay go to the start of the same array, before the old ones.
+    for query in [
+        r#"array:eval("tags[]", function={tags!="old"})"#,
+        r#"array:eval("tags[]", function={tags!="old" | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={in(tags, values=["a", "b"]) | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", function={regex("^[a-z]+$", field=tags) | tags := upper(tags)})"#,
+        r#"array:eval("tags[]", function=in(tags, values=["a", "b"]))"#,
+        r#"array:eval("tags[]", function={test(tags>5) | tags := tags*2})"#,
+        r#"array:eval("tags[]", function={size := length(tags) | size>5 | tags := lower(tags)})"#,
+        r#"array:eval("tags[]", var=x, function={x!="old" | tags := lower(x)})"#,
+        r#"array:eval("tags[]", asArray="tags[]", var=x, function={case {x="old" | tags := "new"; *}})"#,
+    ] {
+        let message = message(query, "CQL_ARRAY_OLD_ELEMENTS");
+        assert!(message.contains("array:filter()"), "{query}: {message}");
+        assert_eq!(check(query).outcome, Outcome::NeedsFix, "{query}");
+    }
+    // An extraction is right when every element matches, so these get a warning.
+    for query in [
+        r#"function={regex("@(?<tags>.+)$", field=tags)}"#,
+        r#"function=regex("@(?<tags>.+)$", field=tags)"#,
+        "function={tags=/@(?<tags>.+)$/}",
+        r#"function={regex("@(?<domain>.+)$", field=tags) | tags := domain}"#,
+        "var=x, function={x=/@(?<tags>.+)$/}",
+        r#"var=x, function={regex("@(?<tags>.+)$", field=x, strict=false)}"#,
+        r#"var=x, function={match("names.csv", field=x, column=id, include=name) | tags := name}"#,
+    ] {
+        let query = format!(r#"array:eval("tags[]", {query})"#);
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}");
+        assert!(
+            result.diagnostics.iter().any(
+                |d| d.code == "CQL_ARRAY_OUTPUT_REUSE" && d.message.contains("without a match")
+            ),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    // The data decides whether an element matches no branch, so these get a warning.
+    for (query, warned) in [
+        (
+            r#"case { tags="a" | tags := "x"; tags="b" | tags := "y" }"#,
+            true,
+        ),
+        (r#"case { tags="a" | tags := "x" }"#, true),
+        (r#"case { tags="a" | tags := "x"; * | tags="b" }"#, true),
+        (
+            r#"case { tags="a" | tags := "x"; * | tags!="b" | tags := "y" }"#,
+            true,
+        ),
+        (
+            r#"tags match { "a" => tags := "x"; "b" => tags := "y" }"#,
+            true,
+        ),
+        // An arm that drops the element does not pass it on.
+        (
+            r#"tags match { "a" => team=red | tags := "x"; * => * }"#,
+            true,
+        ),
+        (
+            r#"case { tags="a" | case { tags="a" | tags := "x" } }"#,
+            true,
+        ),
+        // A branch that drops the element does.
+        (r#"case { tags="a" | team=red | tags := "x"; * }"#, false),
+        (
+            r#"case { tags="a" | case { tags="b" | tags := "x" }; * }"#,
+            false,
+        ),
+        (
+            r#"case { tags="a" | tags := "x"; * | tags := lower(tags) }"#,
+            false,
+        ),
+        (
+            r#"tags match { "a" => tags := "x"; * => tags := lower(tags) }"#,
+            false,
+        ),
+    ] {
+        let in_place = check(&format!(r#"array:eval("tags[]", function={{{query}}})"#));
+        assert_eq!(in_place.outcome, Outcome::Ready, "{query}");
+        assert_eq!(has(&in_place, "CQL_ARRAY_OUTPUT_REUSE"), warned, "{query}");
+        // A new array has no old elements.
+        let new = check(&format!(
+            r#"array:eval("tags[]", asArray="low[]", function={{{query} | low := tags}})"#
+        ));
+        assert_eq!(new.outcome, Outcome::Ready, "{query}");
+        assert!(!has(&new, "CQL_ARRAY_OUTPUT_REUSE"), "{query}");
+    }
+}
+
+#[test]
+fn array_reuse_warns_for_a_previous_output() {
     let transform = r#"array:filter("samples[]", asArray="picked[]", var=x, function=test(x>0))"#;
     for (query, expected) in [
         (transform.to_owned(), false),
@@ -467,7 +606,8 @@ fn array_reuse_warns_for_a_previous_output_or_the_input_array() {
             format!(r#"select(["samples[0]", "picked[1]"]) | {transform}"#),
             true,
         ),
-        (transform.replace("picked[]", "samples[]"), true),
+        // array:filter() clears the elements of its input.
+        (transform.replace("picked[]", "samples[]"), false),
         (
             format!(r#"case {{ kind=a | {transform}; kind=b | {transform} }}"#),
             false,

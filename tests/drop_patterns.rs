@@ -72,6 +72,14 @@ fn a_pattern_removes_the_fields_that_match_it() {
         (r#"drop(["*"], mode=glob) | status=5"#, "status"),
         (r#"drop([status], mode=glob) | status=5"#, "status"),
         (
+            r#"drop(["error?code"], mode=glob) | "error?code"=5"#,
+            "error?code",
+        ),
+        (
+            r#"drop(["error_**"], mode=glob) | error_code=5"#,
+            "error_code",
+        ),
+        (
             r#"select([error_code, status]) | drop(["error_*"], mode=glob) | error_code=5"#,
             "error_code",
         ),
@@ -205,6 +213,8 @@ fn fields_that_a_pattern_does_not_match_stay() {
         r#"drop(["err_*_code"], mode=glob) | err_db_conn_code=5"#,
         r#"drop(["errors[*].code"], mode=glob) | errors[0].internal[0].code=5"#,
         r#"drop(["errors[*]"], mode=glob) | errors[0].code=5"#,
+        // `?` is no wildcard.
+        r#"drop(["error_?ode"], mode=glob) | error_code=5"#,
         // Names are compared in their own letter case.
         r#"drop(["Error_*"], mode=glob) | error_code=5"#,
         // A field written after the drop is there again.
@@ -218,9 +228,6 @@ fn fields_that_a_pattern_does_not_match_stay() {
 #[test]
 fn an_unsettled_pattern_removes_no_field_by_name() {
     for query in [
-        // The page describes only `*`.
-        r#"drop(["error_?ode"], mode=glob) | error_code=5"#,
-        r#"drop(["error_**"], mode=glob) | error_code=5"#,
         r#"drop([?prefix], mode=glob) | error_code=5"#,
         r#"drop(["error_*"], mode=?mode) | error_code=5"#,
     ] {
@@ -273,8 +280,47 @@ fn assessment_expects_no_column_that_a_pattern_removed() {
     let missing = columns_missing(query, json!({"user": "a"}));
     assert_eq!(missing.len(), 1, "{missing:?}");
     assert!(missing[0].contains("peak"), "{missing:?}");
-    // A column that the pattern may or may not match is neither expected nor ruled out.
-    let unsettled = r#"groupBy([user], function=[count(as=tmp_n), max(bytes, as=peak)]) | drop(["tmp?n"], mode=glob)"#;
+    // A column that the call may or may not remove is neither expected nor ruled out.
+    let unsettled = r#"groupBy([user], function=[count(as=tmp_n), max(bytes, as=peak)]) | drop(["tmp_*"], mode=?mode)"#;
     assert!(columns_missing(unsettled, json!({"user": "a", "peak": "3"})).is_empty());
     assert!(columns_missing(unsettled, json!({"user": "a", "peak": "3", "tmp_n": "1"})).is_empty());
+}
+
+#[test]
+fn a_pattern_for_every_name_leaves_no_event() {
+    let star = |query: &str| {
+        check(query)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_STAR_FIELD")
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+    };
+    for query in [
+        r#"drop("*", mode=glob) | count()"#,
+        r#"drop([user, "*"], mode=glob) | x := 1"#,
+        r#"drop(["**"], mode=glob)"#,
+    ] {
+        let messages = star(query);
+        assert_eq!(messages.len(), 1, "{query}: {messages:?}");
+        assert!(
+            messages[0].contains("nothing is left"),
+            "{query}: {messages:?}"
+        );
+        assert_eq!(check(query).outcome, Outcome::NeedsFix, "{query}");
+    }
+    for query in [
+        r#"drop(["a*"], mode=glob) | count()"#,
+        r#"drop([?names], mode=glob) | count()"#,
+        // The mode decides what the star means.
+        r#"drop("*", mode=?mode) | count()"#,
+    ] {
+        assert!(star(query).is_empty(), "{query}: {:?}", star(query));
+    }
+    // Without the mode the star is a plain name, and the advice does not lead to the other form.
+    let exact = star(r#"drop("*") | count()"#);
+    assert!(
+        exact.len() == 1 && !exact[0].contains("mode=glob"),
+        "{exact:?}"
+    );
 }

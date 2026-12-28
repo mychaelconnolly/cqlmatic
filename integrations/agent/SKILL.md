@@ -105,7 +105,7 @@ Some habits from other query languages fail in CQL, or answer another question. 
 | `array:length(parts)` | `array:length("parts[]")` | It takes the quoted name with `[]`. |
 | `x=1 split(y)`, `x=1 \| reverseDns(ip)` | `x=1 \| split(y)`, `x=1 \| groupBy(ip) \| reverseDns(ip)` | One pipe between a filter and a function. `reverseDns()` needs an aggregate before it. |
 
-`match()` and `join()` drop events without a partner (`strict=false`, `mode=left` keep them) and take one partner per key unless `nrows=` or `max=` allows more. Name results with `as=`; without it they are called `_count`, `_sum` and so on. In `test()` and `if()` a comparison with a missing field is never true, not even behind `!`, but the filter `a!="x"` keeps events without `a`.
+`match()` and `join()` drop events without a partner (`strict=false`, `mode=left` keep them) and take one partner per key unless `nrows=` or `max=` allows more. Name results with `as=`; without it they are called `_count`, `_sum` and so on. In `test()` and `if()` a comparison with a missing field is never true, not even behind `!`, but the filter `a!="x"` keeps events without `a`. `select()` and `table()` drop every event that has none of the listed fields. Put `count()` before them, or list `@timestamp` too.
 
 ## Write a query
 

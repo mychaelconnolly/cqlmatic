@@ -1578,7 +1578,7 @@ impl<'a> Parser<'a> {
                     && index + 1 < arms.len()
                     && arms.iter().position(super::validate::catch_all_arm) == Some(index)
                 {
-                    self.advise("CQL_UNREACHABLE_BRANCH", "In match, an unquoted true keeps every event, like *, so the branches after it never run. To match the text, write \"true\".", false, Some(spelling));
+                    self.advise("CQL_UNREACHABLE_BRANCH", "In match, an unquoted true takes every event, like *, so the branches after it never run. To match the text, write \"true\".", false, Some(spelling));
                 }
                 return Ok(Some(Step::Match { field: name, arms }));
             }

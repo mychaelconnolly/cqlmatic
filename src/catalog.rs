@@ -13,21 +13,12 @@ pub const REFERENCE_COVERAGE: &str = "version 1.271 on 2026-12-25";
 const REFERENCE_GAP: &str = "is not in this release's reference";
 
 pub(crate) enum VersionChange {
-    Introduced,
     ArgumentIntroduced(&'static str),
     EnforcedRange { argument: &'static str },
 }
 
+/// Arguments whose version matters. The bundled function scope holds the version of each function.
 pub(crate) const VERSIONED_FORMS: &[(&str, &str, VersionChange)] = &[
-    ("math:rangeOutliers", "1.268", VersionChange::Introduced),
-    ("math:iqrOutliers", "1.268", VersionChange::Introduced),
-    ("math:stdDevOutliers", "1.268", VersionChange::Introduced),
-    ("statistics:holtWinters", "1.269", VersionChange::Introduced),
-    (
-        "persistedAggregationTable",
-        "1.270",
-        VersionChange::Introduced,
-    ),
     (
         "persistedAggregationTable",
         "1.271",
@@ -391,6 +382,29 @@ struct ParameterFunction {
     parameters: Vec<ParameterRule>,
 }
 
+/// Bounds that the bundled parameter facts leave out or give for another setting.
+const PARAMETER_BOUNDS: &[(&str, &str, Option<f64>, Option<f64>)] = &[
+    ("bucket", "buckets", Some(1.0), Some(1500.0)),
+    ("bucket", "limit", Some(1.0), None),
+    ("formatDuration", "precision", Some(0.0), Some(7.0)),
+    ("geohash", "precision", Some(1.0), Some(12.0)),
+    ("json:prettyPrint", "step", Some(2.0), None),
+    ("match", "nrows", Some(1.0), None),
+    ("neighbor", "distance", Some(1.0), None),
+    ("percentile", "percentiles", Some(0.0), Some(100.0)),
+    ("regex", "limit", Some(0.0), Some(500.0)),
+    ("reverseDns", "limit", Some(1.0), Some(20_000.0)),
+    ("sample", "percentage", Some(0.01), None),
+    ("selfJoin", "limit", None, Some(1_000_000.0)),
+    ("subnet", "bits", Some(0.0), Some(32.0)),
+    ("timeChart", "limit", Some(1.0), None),
+    ("top", "limit", None, Some(24_576.0)),
+    ("window", "buckets", Some(1.0), Some(1500.0)),
+    ("worldMap", "precision", Some(1.0), Some(12.0)),
+    ("xml:prettyPrint", "step", Some(0.0), Some(20.0)),
+    ("xml:prettyPrint", "width", Some(1.0), None),
+];
+
 pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
     #[derive(Deserialize)]
     struct Rules {
@@ -404,12 +418,14 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
                     .expect("bundled parameter facts are verified");
             for function in &mut rules.functions {
                 for parameter in &mut function.parameters {
-                    match (function.name.as_str(), parameter.name.as_str()) {
-                        ("reverseDns", "limit") => parameter.maximum = Some(20_000.0),
-                        ("slidingTimeWindow", "timestampfield") => {
-                            parameter.name = "timestampField".into();
-                        }
-                        _ => {}
+                    if parameter.name == "timestampfield" {
+                        parameter.name = "timestampField".into();
+                    }
+                    for (_, _, minimum, maximum) in PARAMETER_BOUNDS.iter().filter(|row| {
+                        (row.0, row.1) == (function.name.as_str(), parameter.name.as_str())
+                    }) {
+                        parameter.minimum = minimum.or(parameter.minimum);
+                        parameter.maximum = maximum.or(parameter.maximum);
                     }
                 }
             }
@@ -568,6 +584,7 @@ impl Function {
     pub fn argument_role(&self, name: &str) -> ArgumentRole {
         if matches!(self.name, "parseCsv" | "parseFixedWidth") && name == "columns"
             || self.name == "bitfield:extractFlags" && name == "output"
+            || self.name == "transpose" && matches!(name, "column" | "pivot")
         {
             return ArgumentRole::Output;
         }
@@ -827,9 +844,7 @@ impl Function {
             return false;
         }
         match self.argument_role(name) {
-            ArgumentRole::Removal => {
-                args.get("mode").and_then(|value| value.text()) != Some("glob")
-            }
+            ArgumentRole::Removal => Drops::new(args).glob == Some(false),
             ArgumentRole::InputField if self.name == "writeJson" && name == "field" => {
                 field.split("[*]").any(|part| part.contains('*'))
             }
@@ -1841,21 +1856,21 @@ impl Drops {
         }
     }
 
+    /// Whether a pattern matches every name, which leaves no event.
+    pub fn takes_all(&self) -> bool {
+        self.glob == Some(true)
+            && (self.listed.iter())
+                .any(|pattern| !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'*'))
+    }
+
     /// Whether the call removes `field`; `None` where its text leaves that open.
     pub fn takes(&self, field: &str) -> Option<bool> {
         let exact = self.listed.contains(field);
         if self.glob == Some(false) {
             return Some(exact);
         }
-        let mut open = self.open_entry;
-        let mut glob = false;
-        for pattern in &self.listed {
-            match drop_pattern_matches(pattern, field) {
-                Some(matched) => glob |= matched,
-                None => open = true,
-            }
-        }
-        if !glob && open || self.glob.is_none() && glob != exact {
+        let glob = (self.listed.iter()).any(|pattern| drop_pattern_matches(pattern, field));
+        if !glob && self.open_entry || self.glob.is_none() && glob != exact {
             None
         } else {
             Some(glob)
@@ -1872,7 +1887,7 @@ impl Drops {
         }
         self.listed
             .iter()
-            .filter(|name| !name.contains(['*', '?']))
+            .filter(|name| !name.contains('*'))
             .chain(known())
             .filter(|name| self.takes(name) == Some(true))
             .cloned()
@@ -1881,25 +1896,21 @@ impl Drops {
 }
 
 /// `*` ends at the first character that equals the one after it and does not backtrack.
-/// The reference describes no other wildcard, so those give `None`.
-fn drop_pattern_matches(pattern: &str, field: &str) -> Option<bool> {
+/// No other character is a wildcard.
+fn drop_pattern_matches(pattern: &str, field: &str) -> bool {
     let mut rest = field;
     let mut pattern = pattern.chars().peekable();
     while let Some(ch) = pattern.next() {
-        rest = match (ch, pattern.peek()) {
-            ('?', _) | ('*', Some('*' | '?')) => return None,
-            ('*', None) => return Some(true),
-            ('*', Some(&end)) => match rest.find(end) {
-                Some(at) => &rest[at..],
-                None => return Some(false),
-            },
-            _ => match rest.strip_prefix(ch) {
-                Some(rest) => rest,
-                None => return Some(false),
-            },
+        let after = match (ch, pattern.peek()) {
+            ('*', None) => return true,
+            ('*', Some('*')) => Some(rest),
+            ('*', Some(&end)) => rest.find(end).map(|at| &rest[at..]),
+            _ => rest.strip_prefix(ch),
         };
+        let Some(after) = after else { return false };
+        rest = after;
     }
-    Some(rest.is_empty())
+    rest.is_empty()
 }
 
 pub fn fields(value: &Value) -> BTreeSet<String> {
@@ -2449,7 +2460,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("json:prettyPrint", Transform, ["field"], [], ["as":"s","field":"f","step":"i","strict":"b"]),
     function!("linReg", Aggregate, [], ["x","y"], ["prefix":"s","x":"f","y":"f"]),
     function!("lowercase", Transform, ["field"], ["field"], ["field":"F","include":"s","locale":"s"]),
-    function!("matchAsArray", Transform, ["file"], ["field","file","nrows"], ["asArray":"s","column":"F","field":"F","file":"s","ignoreCase":"b","include":"F","nrows":"i","strict":"b"]),
+    function!("matchAsArray", Transform, ["file"], ["field","file","nrows"], ["asArray":"s","column":"F","field":"F","file":"s","ignoreCase":"b","include":"F","nrows":"i","strict":"b","table":"s"]),
     function!("now", Transform, ["as"], [], ["as":"s"]),
     function!("parseCEF", Transform, ["field"], [], ["field":"f","headerprefix":"s","keeplabels":"b","labelprefix":"s","prefix":"s"]),
     function!("parseCsv", Transform, ["field"], ["columns"], ["columns":"F","delimiter":"s","excludeEmpty":"b","field":"f","trim":"b"]),
@@ -2537,7 +2548,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("time:second", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),
     function!("time:weekOfYear", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),
     function!("time:year", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),
-    function!("cidr", Filter, ["field"], ["field"], ["field":"f","subnet":"S","file":"s","column":"f","negate":"b"]),
+    function!("cidr", Filter, ["field"], ["field"], ["field":"f","subnet":"S","file":"s","table":"s","column":"f","negate":"b"]),
     function!("base64Decode", Transform, ["field"], ["field"], ["field":"f","as":"s","charset":"s"]),
     function!("urlDecode", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
     function!("shannonEntropy", Transform, ["field"], ["field"], ["field":"f","as":"s"]),

@@ -650,12 +650,12 @@ fn assigned_renames_cannot_preserve_removed_inline_outputs() {
             r#"{function}("items[]",asArray="out[]",var=x,function={{out:=1|renamed:=rename(out)}})"#
         );
         let result = check(&query);
-        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CQL_UNSUPPORTED_INLINE_OUTPUT")
+                .any(|d| d.code == "CQL_ARRAY_NO_OUTPUT")
         );
         ready(&format!(
             r#"{function}("items[]",asArray="out[]",var=x,function={{out:=1|renamed:=rename(out)|out:=renamed}})"#
@@ -693,148 +693,352 @@ fn numeric_bounds_compare_the_unrounded_decimal_literal() {
     );
 }
 
+/// Function, argument, lowest and highest value, and a query with the value as `BOUND`.
+type Bound = (
+    &'static str,
+    &'static str,
+    Option<f64>,
+    Option<f64>,
+    &'static str,
+);
+
 #[test]
 fn catalog_numeric_bounds_have_literal_boundary_controls() {
-    let templates = BTreeMap::from([
-        (("groupBy", "limit"), "groupBy(a,limit=BOUND)"),
-        (("sort", "limit"), "sort(a,limit=BOUND)"),
-        (("table", "limit"), "table([a],limit=BOUND)"),
-        (("bucket", "limit"), "bucket(span=1m,limit=BOUND)"),
-        (("collect", "limit"), "collect(user,limit=BOUND)"),
+    let bounds: &[Bound] = &[
         (
-            ("communityId", "seed"),
+            "bucket",
+            "buckets",
+            Some(1.0),
+            Some(1_500.0),
+            "bucket(buckets=BOUND)",
+        ),
+        (
+            "bucket",
+            "limit",
+            Some(1.0),
+            Some(500.0),
+            "bucket(span=1m,limit=BOUND)",
+        ),
+        (
+            "collect",
+            "limit",
+            Some(1.0),
+            None,
+            "collect(user,limit=BOUND)",
+        ),
+        (
+            "communityId",
+            "seed",
+            Some(0.0),
+            Some(65_535.0),
             "communityId(sourceip=src,destinationip=dst,proto=proto,seed=BOUND)",
         ),
-        (("fieldstats", "limit"), "fieldstats(limit=BOUND)"),
-        (("hash", "limit"), "hash(user,limit=BOUND)"),
         (
-            ("hashMatch", "bits"),
-            "hashMatch(\"x\",salt=\"s\",bits=BOUND)",
+            "fieldstats",
+            "limit",
+            Some(1.0),
+            Some(10_000.0),
+            "fieldstats(limit=BOUND)",
         ),
         (
-            ("hashRewrite", "bits"),
-            "hashRewrite(user,salt=\"s\",bits=BOUND)",
+            "formatDuration",
+            "precision",
+            Some(0.0),
+            Some(7.0),
+            "formatDuration(elapsed,precision=BOUND)",
         ),
-        (("head", "limit"), "head(BOUND)"),
         (
-            ("join", "limit"),
+            "geohash",
+            "precision",
+            Some(1.0),
+            Some(12.0),
+            "geohash(lat=a,lon=b,precision=BOUND)",
+        ),
+        (
+            "groupBy",
+            "limit",
+            Some(1.0),
+            Some(1_000_000.0),
+            "groupBy(a,limit=BOUND)",
+        ),
+        ("hash", "limit", Some(1.0), None, "hash(user,limit=BOUND)"),
+        (
+            "hashMatch",
+            "bits",
+            Some(8.0),
+            Some(256.0),
+            r#"hashMatch("x",salt="s",bits=BOUND)"#,
+        ),
+        (
+            "hashRewrite",
+            "bits",
+            Some(8.0),
+            Some(256.0),
+            r#"hashRewrite(user,salt="s",bits=BOUND)"#,
+        ),
+        ("head", "limit", Some(1.0), Some(200_000.0), "head(BOUND)"),
+        (
+            "join",
+            "limit",
+            Some(1.0),
+            Some(200_000.0),
             "join(query={user=*},field=user,limit=BOUND)",
         ),
         (
-            ("match", "nrows"),
-            "match(\"lookup.csv\",field=user,nrows=BOUND)",
+            "json:prettyPrint",
+            "step",
+            Some(2.0),
+            None,
+            "json:prettyPrint(body,step=BOUND)",
         ),
         (
-            ("matchAsArray", "nrows"),
-            "matchAsArray(\"lookup.csv\",field=user,nrows=BOUND)",
+            "match",
+            "nrows",
+            Some(1.0),
+            Some(500.0),
+            r#"match("lookup.csv",field=user,nrows=BOUND)"#,
         ),
         (
-            ("neighbor", "distance"),
+            "matchAsArray",
+            "nrows",
+            Some(1.0),
+            Some(10.0),
+            r#"matchAsArray("lookup.csv",field=user,nrows=BOUND)"#,
+        ),
+        (
+            "neighbor",
+            "distance",
+            Some(1.0),
+            Some(10_000.0),
             "sort(@timestamp,limit=max)|neighbor(user,distance=BOUND)",
         ),
         (
-            ("readFile", "limit"),
-            "readFile(\"lookup.csv\",limit=BOUND)",
+            "percentile",
+            "percentiles",
+            Some(0.0),
+            Some(100.0),
+            "percentile(elapsed,percentiles=[BOUND])",
         ),
-        (("sample", "percentage"), "sample(percentage=BOUND)"),
         (
-            ("selfJoin", "limit"),
+            "readFile",
+            "limit",
+            Some(1.0),
+            None,
+            r#"readFile("lookup.csv",limit=BOUND)"#,
+        ),
+        (
+            "regex",
+            "limit",
+            Some(0.0),
+            Some(500.0),
+            r#"regex("(?<part>x)",field=body,repeat=true,limit=BOUND)"#,
+        ),
+        (
+            "reverseDns",
+            "limit",
+            Some(1.0),
+            Some(20_000.0),
+            "count(as=address) | reverseDns(address, limit=BOUND)",
+        ),
+        (
+            "sample",
+            "percentage",
+            Some(0.01),
+            Some(100.0),
+            "sample(percentage=BOUND)",
+        ),
+        (
+            "selfJoin",
+            "limit",
+            Some(1.0),
+            Some(1_000_000.0),
             "selfJoin(user,where=[{user=*}],limit=BOUND)",
         ),
         (
-            ("slidingWindow", "events"),
+            "slidingWindow",
+            "events",
+            Some(1.0),
+            Some(10_000.0),
             "sort(@timestamp,limit=max)|slidingWindow(count(),events=BOUND)",
         ),
         (
-            ("statistics:holtWinters", "baselineConstant"),
+            "sort",
+            "limit",
+            Some(1.0),
+            Some(200_000.0),
+            "sort(a,limit=BOUND)",
+        ),
+        (
+            "statistics:holtWinters",
+            "baselineConstant",
+            Some(0.0),
+            Some(1.0),
             "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,baselineConstant=BOUND)",
         ),
         (
-            ("statistics:holtWinters", "cycleLength"),
+            "statistics:holtWinters",
+            "cycleLength",
+            Some(2.0),
+            None,
             "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=BOUND)",
         ),
         (
-            ("statistics:holtWinters", "forecastLength"),
+            "statistics:holtWinters",
+            "forecastLength",
+            Some(1.0),
+            None,
             "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,forecastLength=BOUND)",
         ),
         (
-            ("statistics:holtWinters", "seasonalityConstant"),
+            "statistics:holtWinters",
+            "seasonalityConstant",
+            Some(0.0),
+            Some(1.0),
             "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,seasonalityConstant=BOUND)",
         ),
         (
-            ("statistics:holtWinters", "slopeConstant"),
+            "statistics:holtWinters",
+            "slopeConstant",
+            Some(0.0),
+            Some(1.0),
             "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,slopeConstant=BOUND)",
         ),
-        (("tail", "limit"), "tail(BOUND)"),
         (
-            ("text:editDistance", "maxDistance"),
-            "text:editDistance(reference=\"x\",target=subject,maxDistance=BOUND)",
+            "subnet",
+            "bits",
+            Some(0.0),
+            Some(32.0),
+            "subnet(address,bits=BOUND)",
         ),
         (
-            ("text:editDistanceAsArray", "maxDistance"),
-            "text:editDistanceAsArray(references=[\"x\"],target=subject,maxDistance=BOUND)",
+            "table",
+            "limit",
+            Some(1.0),
+            Some(200_000.0),
+            "table([a],limit=BOUND)",
         ),
-        (("timeChart", "buckets"), "timeChart(buckets=BOUND)"),
-        (("timeChart", "limit"), "timeChart(limit=BOUND)"),
+        ("tail", "limit", Some(1.0), Some(200_000.0), "tail(BOUND)"),
         (
-            ("reverseDns", "limit"),
-            "count(as=address) | reverseDns(address, limit=BOUND)",
+            "text:editDistance",
+            "maxDistance",
+            Some(1.0),
+            Some(100.0),
+            r#"text:editDistance(reference="x",target=subject,maxDistance=BOUND)"#,
         ),
-        (("top", "limit"), "top(user,limit=BOUND)"),
-        (("transpose", "limit"), "transpose(limit=BOUND)"),
-    ]);
-    let mut covered = BTreeSet::new();
-    let mut runtime_fields = BTreeSet::new();
-    for function in catalog::FUNCTIONS {
-        for rule in catalog::parameter_rules(function.name) {
-            if rule.minimum.is_none() && rule.maximum.is_none() {
-                continue;
-            }
-            if function.name == "top" && rule.name == "error" {
-                // The bounds are version-dependent and are covered in recent_functions.
-                continue;
-            }
-            let key = (function.name, rule.name.as_str());
-            if function.argument_kind(&rule.name) == Some("f") {
-                runtime_fields.insert(key);
-                continue;
-            }
-            let template = templates
-                .get(&key)
-                .unwrap_or_else(|| panic!("missing boundary controls: {key:?}"));
-            covered.insert(key);
-            // The checker uses the default map budget for top.
-            let maximum = if key == ("top", "limit") {
-                Some(24_576.0)
-            } else {
-                rule.maximum
-            };
-            for (bound, direction) in [(rule.minimum, -1.0), (maximum, 1.0)] {
-                let Some(bound) = bound else { continue };
-                assert_eq!(bound.fract(), 0.0, "{key:?}");
-                ready(&template.replace("BOUND", &bound.to_string()));
-                let outside = template.replace("BOUND", &(bound + direction).to_string());
-                assert_ne!(check(&outside).outcome, Outcome::Ready, "{outside}");
-                if direction > 0.0 {
-                    let rounded = template.replace("BOUND", &format!("{bound}.0000000000000001"));
-                    assert_ne!(check(&rounded).outcome, Outcome::Ready, "{rounded}");
-                }
-            }
-            let overflow = template.replace("BOUND", "1e400");
-            assert_ne!(check(&overflow).outcome, Outcome::Ready, "{overflow}");
-        }
+        (
+            "text:editDistanceAsArray",
+            "maxDistance",
+            Some(1.0),
+            Some(100.0),
+            r#"text:editDistanceAsArray(references=["x"],target=subject,maxDistance=BOUND)"#,
+        ),
+        (
+            "timeChart",
+            "buckets",
+            Some(1.0),
+            Some(1_500.0),
+            "timeChart(buckets=BOUND)",
+        ),
+        (
+            "timeChart",
+            "limit",
+            Some(1.0),
+            Some(500.0),
+            "timeChart(limit=BOUND)",
+        ),
+        (
+            "top",
+            "limit",
+            Some(1.0),
+            Some(24_576.0),
+            "top(user,limit=BOUND)",
+        ),
+        (
+            "transpose",
+            "limit",
+            Some(1.0),
+            Some(1_000.0),
+            "transpose(limit=BOUND)",
+        ),
+        (
+            "window",
+            "buckets",
+            Some(1.0),
+            Some(1_500.0),
+            "timeChart(function=window(function=count(),buckets=BOUND))",
+        ),
+        (
+            "worldMap",
+            "precision",
+            Some(1.0),
+            Some(12.0),
+            "worldMap(ip=address,precision=BOUND)",
+        ),
+        (
+            "xml:prettyPrint",
+            "step",
+            Some(0.0),
+            Some(20.0),
+            "xml:prettyPrint(body,step=BOUND)",
+        ),
+        (
+            "xml:prettyPrint",
+            "width",
+            Some(1.0),
+            None,
+            "xml:prettyPrint(body,width=BOUND)",
+        ),
+    ];
+    let listed = catalog::FUNCTIONS
+        .iter()
+        .flat_map(|function| {
+            catalog::parameter_rules(function.name)
+                .iter()
+                .filter(|rule| rule.minimum.is_some() || rule.maximum.is_some())
+                // An event field holds these values.
+                .filter(|rule| function.argument_kind(&rule.name) != Some("f"))
+                // These bounds depend on the version and are covered in recent_functions.
+                .filter(|rule| (function.name, rule.name.as_str()) != ("top", "error"))
+                .map(|rule| {
+                    (
+                        function.name,
+                        rule.name.as_str(),
+                        rule.minimum,
+                        rule.maximum,
+                    )
+                })
+        })
+        .collect::<Vec<_>>();
+    for row in &listed {
+        assert!(
+            bounds.iter().any(|b| (b.0, b.1, b.2, b.3) == *row),
+            "the catalog lists {row:?}"
+        );
     }
-    assert_eq!(covered, templates.keys().copied().collect());
-    assert_eq!(covered.len(), 32);
-    assert_eq!(
-        runtime_fields,
-        BTreeSet::from([
-            ("communityId", "destinationport"),
-            ("communityId", "icmpcode"),
-            ("communityId", "icmptype"),
-            ("communityId", "sourceport"),
-        ])
-    );
+    assert_eq!(listed.len(), bounds.len());
+    for &(function, parameter, minimum, maximum, template) in bounds {
+        let query = |value: &str| template.replace("BOUND", value);
+        if let Some(low) = minimum {
+            ready(&query(&low.to_string()));
+            let outside = query(&(low - if low.fract() == 0.0 { 1.0 } else { 0.001 }).to_string());
+            invalid(&outside, "CQL_ARGUMENT_RANGE");
+        }
+        if let Some(high) = maximum {
+            ready(&query(&high.to_string()));
+            for outside in [
+                query(&(high + 1.0).to_string()),
+                query(&format!("{high}.0000000000000001")),
+            ] {
+                assert_ne!(check(&outside).outcome, Outcome::Ready, "{outside}");
+            }
+        }
+        let overflow = query("1e400");
+        assert_ne!(
+            check(&overflow).outcome,
+            Outcome::Ready,
+            "{function} {parameter}: {overflow}"
+        );
+    }
 }
 
 #[test]
