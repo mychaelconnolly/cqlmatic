@@ -1,0 +1,1 @@
+- A discovery run that would be too large to save now stops at the field listing that shows it, with `DISCOVERY_RUN_SIZE` or `DISCOVERY_MAP_FULL` and what to do instead. It spent all of its searches first, and the inventory then reported that the last answer was too large.

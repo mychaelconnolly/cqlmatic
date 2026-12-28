@@ -2907,6 +2907,8 @@ struct Run<'a, B> {
     saved_captures: Option<&'a BTreeMap<String, Capture>>,
     origin: Origin,
     sparse_fieldset_fallback: bool,
+    /// Give a search the backend has no answer to a plain one. See `rehearse`.
+    rehearsal: bool,
     report: DiscoverReport,
 }
 impl<B: SearchBackend> Run<'_, B> {
@@ -2971,7 +2973,7 @@ impl<B: SearchBackend> Run<'_, B> {
         let timeout = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(180));
-        let receipt = run_job_with_bounds(
+        let mut receipt = run_job_with_bounds(
             self.backend,
             self.request.repository(),
             &probe.query,
@@ -2983,6 +2985,12 @@ impl<B: SearchBackend> Run<'_, B> {
             },
             false,
         );
+        if self.rehearsal && receipt.completion != "complete" {
+            receipt.job_id = Some(REHEARSAL.into());
+            receipt.completion = "complete".into();
+            receipt.cleanup = "delegated".into();
+            receipt.events = rehearsed_rows(&probe);
+        }
         let capture = self.report.captures.push_mut(Capture {
             probe,
             retrieved_at: receipt
@@ -3690,15 +3698,8 @@ fn execute_graph_with_captures<'a>(
         saved_captures,
         origin,
         sparse_fieldset_fallback,
-        report: DiscoverReport {
-            schema_version: 1,
-            environment: request.environment.clone(),
-            status: "error".into(),
-            active_pack_updated: false,
-            captures: vec![],
-            diagnostics: vec![],
-            native_proof: None,
-        },
+        rehearsal: false,
+        report: empty_report(request),
     };
     if graph == Graph::Previous
         && (request.scout_only || request.scout_repository.is_some() || request.partial_listing)
@@ -3728,6 +3729,57 @@ fn execute_graph_with_captures<'a>(
             run.report.diagnostics.push(d);
             (None, run.report)
         }
+    }
+}
+
+fn empty_report(request: &DiscoverRequest) -> DiscoverReport {
+    DiscoverReport {
+        schema_version: 1,
+        environment: request.environment.clone(),
+        status: "error".into(),
+        active_pack_updated: false,
+        captures: vec![],
+        diagnostics: vec![],
+        native_proof: None,
+    }
+}
+
+/// The job ID of an answer that `rehearse` made up.
+pub(crate) const REHEARSAL: &str = "rehearsal";
+
+/// The map and the receipt that a run will leave, near enough to tell their size. A search that has
+/// no answer yet lists one field, finds every field it counts, and finds no values.
+pub(crate) fn rehearse(
+    request: &DiscoverRequest,
+    backend: &mut impl SearchBackend,
+    origin: Origin,
+    sparse_fieldset_fallback: bool,
+) -> Result<(Pack, DiscoverReport), Diagnostic> {
+    let mut run = Run {
+        backend,
+        request,
+        deadline: Some(Instant::now() + Duration::from_secs(request.max_seconds)),
+        saved_captures: None,
+        origin,
+        sparse_fieldset_fallback,
+        rehearsal: true,
+        report: empty_report(request),
+    };
+    let pack = run.measure()?;
+    Ok((pack, run.report))
+}
+
+fn rehearsed_rows(probe: &Probe) -> Vec<Value> {
+    match probe.kind.as_str() {
+        "fieldset" => vec![json!({"field": REHEARSAL})],
+        "tag-batch" | "population" => {
+            let mut row = json!({"total": "1000000"});
+            for column in 0..probe.fields.len() {
+                row[format!("c{column}")] = json!("1000000");
+            }
+            vec![row]
+        }
+        _ => vec![],
     }
 }
 
