@@ -3095,6 +3095,9 @@ fn all_digits(text: &str) -> bool {
 }
 
 fn literal_read_advice(name: &str) -> Option<ReadAdvice> {
+    if name.strip_suffix('f').is_some_and(all_digits) {
+        return None;
+    }
     let unsigned = name.strip_prefix('-').unwrap_or(name);
     let sign = if name.starts_with('-') { "-" } else { "" };
     let text = language::ast::quote(name);
@@ -6999,12 +7002,28 @@ fn ground(
             continue;
         }
         let (code, message) = match advice {
-            ReadAdvice::Duration => (
-                "CQL_EXPRESSION_UNIT",
-                format!(
-                    "The expression reads {quoted} as a field name. For a duration, write duration({quoted}) or use the number of milliseconds."
-                ),
-            ),
+            ReadAdvice::Duration => {
+                let meaning = if let Some(number) = r
+                    .field
+                    .strip_suffix('d')
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                {
+                    let days = match number {
+                        1 => "one day".into(),
+                        5 => "five days".into(),
+                        _ => format!("{number} days"),
+                    };
+                    format!("the number {number}, not as {days}")
+                } else {
+                    "a field name".into()
+                };
+                (
+                    "CQL_EXPRESSION_UNIT",
+                    format!(
+                        "The expression reads {quoted} as {meaning}. For a duration, write duration({quoted}) or use the number of milliseconds."
+                    ),
+                )
+            }
             ReadAdvice::DataSize => (
                 "CQL_EXPRESSION_UNIT",
                 format!(

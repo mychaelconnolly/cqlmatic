@@ -157,7 +157,7 @@ fn empty_group_keys_suggest_the_requested_aggregates() {
 }
 
 #[test]
-fn bare_units_read_fields_in_expressions() {
+fn bare_units_need_explicit_conversion_in_expressions() {
     for query in [
         "test(@timestamp >= now() - 2h)",
         "test(payloadSize >= 12MB)",
@@ -174,6 +174,32 @@ fn bare_units_read_fields_in_expressions() {
         r#"setTimeInterval(start="6d") | count()"#,
     ] {
         assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+}
+
+#[test]
+fn duration_advice_explains_the_suffix_used_in_the_expression() {
+    for query in ["x := 5d", "test(a > 5d)"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_EXPRESSION_UNIT"
+                && diagnostic.message == "The expression reads \"5d\" as the number 5, not as five days. For a duration, write duration(\"5d\") or use the number of milliseconds."
+        }));
+    }
+    for value in ["5m", "1h", "5ms", "30s"] {
+        let result = check(&format!("x := {value}"));
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{value}: {result:?}");
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_EXPRESSION_UNIT"
+                && diagnostic.message.starts_with(&format!(
+                    "The expression reads \"{value}\" as a field name."
+                ))
+        }));
+    }
+    for query in ["x := 5f", "test(a > 5f)", r#"x := duration("5d")"#] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
     }
 }
 
