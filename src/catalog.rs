@@ -405,12 +405,10 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
             for function in &mut rules.functions {
                 for parameter in &mut function.parameters {
                     match (function.name.as_str(), parameter.name.as_str()) {
-                        ("top", "limit") => parameter.maximum = Some(24_576.0),
                         ("reverseDns", "limit") => parameter.maximum = Some(20_000.0),
                         ("slidingTimeWindow", "timestampfield") => {
                             parameter.name = "timestampField".into();
                         }
-                        ("text:trim", "field") => parameter.name = "string".into(),
                         _ => {}
                     }
                 }
@@ -427,60 +425,8 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
 pub fn function_scope() -> &'static serde_json::Value {
     static SCOPE: OnceLock<serde_json::Value> = OnceLock::new();
     SCOPE.get_or_init(|| {
-        let mut scope: serde_json::Value =
-            serde_json::from_str(include_str!("../data/function-scope.json"))
-                .expect("bundled function scope is verified");
-        if let Some(top) = scope["functions"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["canonical_name"] == "top")
-        {
-            for form in top["forms"].as_array_mut().into_iter().flatten() {
-                if let Some(qualification) = form["qualification"].as_str()
-                    && let Some(rest) = qualification
-                        .strip_prefix("The limit is an integer from 1 through 2,147,483,647. ")
-                {
-                    form["qualification"] =
-                        format!("The limit is an integer from 1 through 24,576. {rest}").into();
-                }
-            }
-        }
-        if let Some(forms) = scope["functions"]
-            .as_array_mut()
-            .and_then(|functions| {
-                functions
-                    .iter_mut()
-                    .find(|entry| entry["canonical_name"] == "text:trim")
-            })
-            .and_then(|entry| entry["forms"].as_array_mut())
-        {
-            for form in forms {
-                match form["id"].as_str() {
-                    Some("documented_signature") => {
-                        form["signature"] = serde_json::json!("text:trim([as], string, [mode])");
-                    }
-                    Some("omitted_argument_name") => {
-                        if let Some(constraint) =
-                            form["constraints"].as_array_mut().and_then(|constraints| {
-                                constraints.iter_mut().find(|constraint| {
-                                    constraint.as_str()
-                                        == Some(
-                                            "The documented argument name may be omitted: field.",
-                                        )
-                                })
-                            })
-                        {
-                            *constraint = serde_json::json!(
-                                "The documented argument name may be omitted: string."
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        scope
+        serde_json::from_str(include_str!("../data/function-scope.json"))
+            .expect("bundled function scope is verified")
     })
 }
 
@@ -2417,9 +2363,9 @@ pub static FUNCTIONS: &[Function] = &[
     function!("base64Encode", Transform, ["field"], ["field"], ["as":"s","field":"f"]),
     function!("beta:param", Transform, ["parameter"], ["as","parameter"], ["as":"s","parameter":"s"]),
     function!("beta:repeating", Transform, ["interval"], [], ["as":"s","interval":"d"]),
-    function!("bitfield:extractFlags", Transform, [], ["field","output"], ["field":"f","onlyTrue":"b","output":"B"]),
-    function!("bitfield:extractFlagsAsArray", Transform, [], ["field","flagNames"], ["asArray":"s","field":"f","flagNames":"B"]),
-    function!("bitfield:extractFlagsAsString", Transform, [], ["field","flagNames"], ["as":"s","field":"f","flagNames":"B","separator":"s"]),
+    function!("bitfield:extractFlags", Transform, ["field"], ["field","output"], ["field":"f","onlyTrue":"b","output":"B"]),
+    function!("bitfield:extractFlagsAsArray", Transform, ["field"], ["field","flagNames"], ["asArray":"s","field":"f","flagNames":"B"]),
+    function!("bitfield:extractFlagsAsString", Transform, ["field"], ["field","flagNames"], ["as":"s","field":"f","flagNames":"B","separator":"s"]),
     function!("callFunction", Aggregate, ["function"], ["field","function"], ["as":"s","field":"f","function":"s"]),
     function!("communityId", Transform, [], ["destinationip","proto","sourceip"], ["as":"s","destinationip":"f","destinationport":"f","icmpcode":"f","icmptype":"f","proto":"f","seed":"i","sourceip":"f","sourceport":"f"]),
     function!("concatArray", Transform, ["field"], ["field"], ["as":"s","field":"z","from":"i","prefix":"s","separator":"s","suffix":"s","to":"i"]),
@@ -2467,7 +2413,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("sample", Filter, ["percentage"], [], ["field":"f","percentage":"n"]),
     function!("sankey", Aggregate, [], ["source","target"], ["source":"f","target":"f","weight":"g"]),
     function!("selfJoin", Aggregate, ["field"], ["field","where"], ["collect":"F","field":"F","limit":"i","postfilter":"b","prefilter":"b","select":"F","where":"q[]"]),
-    function!("setField", Transform, [], ["target","value"], ["target":"e","value":"e"]),
+    function!("setField", Transform, ["target"], ["target","value"], ["target":"e","value":"e"]),
     function!("setTimeInterval", Definition, [], ["start"], ["end":"t","start":"t","timezone":"s"]),
     function!("slidingTimeWindow", Aggregate, ["function"], ["function","span"], ["current":"s","function":"g","span":"t","timestampField":"f"]),
     function!("slidingWindow", Aggregate, ["function"], ["events","function"], ["current":"s","events":"i","function":"g"]),
@@ -2514,8 +2460,8 @@ pub static FUNCTIONS: &[Function] = &[
     function!("text:contains", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
     function!("text:endsWith", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
     function!("text:startsWith", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
-    function!("text:editDistance", Transform, [], ["maxDistance","reference","target"], ["allowTranspositions":"b","as":"s","ignoreCase":"b","maxDistance":"i","reference":"e","target":"e"]),
-    function!("text:editDistanceAsArray", Transform, [], ["maxDistance","references","target"], ["allowTranspositions":"b","asArray":"y","ignoreCase":"b","maxDistance":"i","references":"e[]","target":"e"]),
+    function!("text:editDistance", Transform, ["target"], ["maxDistance","reference","target"], ["allowTranspositions":"b","as":"s","ignoreCase":"b","maxDistance":"i","reference":"e","target":"e"]),
+    function!("text:editDistanceAsArray", Transform, ["target"], ["maxDistance","references","target"], ["allowTranspositions":"b","asArray":"y","ignoreCase":"b","maxDistance":"i","references":"e[]","target":"e"]),
     function!("text:length", Transform, ["string"], ["string"], ["string":"e","as":"s"]),
     function!("text:positionOf", Transform, ["string"], ["string","character"], ["string":"e","character":"e","begin":"e","occurrence":"e","as":"s"]),
     function!("text:substring", Transform, ["string"], ["string"], ["string":"e","begin":"e","end":"e","as":"s"]),
@@ -2567,7 +2513,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("regex", Filter, ["regex"], ["regex"], ["regex":"r","field":"f","flags":"s","strict":"b","repeat":"b","limit":"i"]),
     function!("parseJson", Transform, ["field"], [], ["field":"F","prefix":"s","exclude":"F","include":"F","handleNull":"s","removePrefixes":"s[]","excludeEmpty":"b"]),
     function!("kvParse", Transform, ["field"], [], ["field":"F","as":"s","prefix":"s","excludeEmpty":"b","onDuplicate":"s","separator":"s","separatorPadding":"s","override":"b"]),
-    function!("lower", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s","type":"s"]),
+    function!("lower", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s"]),
     function!("upper", Transform, ["field"], ["field"], ["field":"f","as":"s","locale":"s"]),
     function!("length", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
     function!("concat", Transform, ["field"], ["field"], ["field":"F","as":"s"]),

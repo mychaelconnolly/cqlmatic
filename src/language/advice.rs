@@ -211,7 +211,9 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
             .or_else(|| reader.array_element())
             .or_else(|| reader.value_list()),
         PAREN_FILTER_CALL => reader.parenthesized_call(),
-        OPEN_REGEX | REGEX_LINES => reader.quoted_regex().or_else(|| reader.slash()),
+        OPEN_REGEX | REGEX_LINES => reader
+            .quoted_regex()
+            .or_else(|| reader.slash(diagnostic.message == REGEX_LINES)),
         NO_NAME => reader.regex_argument(),
         message if matches!(message, UNREAD | NO_VALUE) || message.starts_with("Expected '") => {
             reader
@@ -2138,7 +2140,7 @@ impl<'a> Reader<'a> {
         })
     }
     /// `bytes / 1024 > 10`, `path=/usr/bin/bash`
-    fn slash(&self) -> Option<Advice> {
+    fn slash(&self, line_break: bool) -> Option<Advice> {
         self.starts.iter().rev().find_map(|start| {
             let name = self.name(*start);
             let found = name.as_ref().map_or(*start, |name| self.skip(name.end));
@@ -2158,8 +2160,11 @@ impl<'a> Reader<'a> {
                 .into_iter()
                 .find(|sign| self.rest(found).starts_with(sign))?;
             let value = self.skip(found + sign.len());
-            let (range, message) = path(self.input, name?, literal_path_sign(sign), value)?;
             let regex = parser::read_value(self.input, value);
+            if line_break && regex.is_none() {
+                return None;
+            }
+            let (range, message) = path(self.input, name?, literal_path_sign(sign), value)?;
             let complete = regex.is_some_and(|(_, end)| end == range.end);
             (!complete).then_some((range, message))
         })
@@ -2742,6 +2747,16 @@ pub(super) fn argument_repair(
             ("join", "on") => "field",
             ("join", "type") => "mode",
             ("array:eval", "as") => "asArray",
+            ("array:dedup" | "array:sort", "as") => {
+                let spelling = arg.value.text()?;
+                arg.value = Value::String(super::validate::suffixed_array_path(spelling)?);
+                "asArray"
+            }
+            ("parseUri", "as") => {
+                let prefix = arg.value.text()?;
+                arg.value = Value::String(prefix.strip_suffix('.').unwrap_or(prefix).to_owned());
+                "prefix"
+            }
             ("correlate", "field") => "globalConstraints",
             ("match" | "matchAsArray", "rows") => "nrows",
             ("in" | "match" | "matchAsArray", "case") => {
@@ -2771,7 +2786,13 @@ pub(super) fn argument_repair(
         arg.name = Some(next.into());
     }
     let cql = corrected.render();
-    let probe = |form: &str| if borrowed { ready(form) } else { passes(form) };
+    let probe = |form: &str| {
+        if borrowed || matches!(spec.name, "array:dedup" | "array:sort" | "parseUri") {
+            ready(form)
+        } else {
+            passes(form)
+        }
+    };
     let assignment = stage
         .filter(|(_, end)| *end == call.end)
         .and_then(|(start, _)| query.get(start..call.start))
@@ -3043,16 +3064,23 @@ pub(super) fn sequence_list_repair(items: &[Value]) -> String {
     format!("Functions in a list run side by side on the same events. {form}")
 }
 
-pub(super) fn array_name_repair(query: &str, call: &Call, name: &str) -> Option<String> {
+pub(super) fn array_name_repair(
+    query: &str,
+    call: &Call,
+    argument: &str,
+    path: String,
+) -> Option<String> {
     let mut corrected = call.clone();
     remove_implicit_alias(query, &mut corrected);
+    let spec = catalog::function(&corrected.name)?;
+    let mut positional = spec.positional.iter();
     let array = corrected
         .args
         .iter_mut()
-        .find(|arg| matches!(arg.name.as_deref(), None | Some("array")))?;
-    array.value = Value::String(format!("{name}[]"));
+        .find(|arg| arg.name.as_deref().or_else(|| positional.next().copied()) == Some(argument))?;
+    array.value = Value::String(path);
     let cql = corrected.render();
-    passes(&cql).then_some(cql)
+    ready(&cql).then_some(cql)
 }
 
 pub(super) fn field_argument(spec: &Function, call: &Call, value: &Value) -> Option<String> {

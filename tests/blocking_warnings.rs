@@ -576,6 +576,11 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"stamp := formatTime("%Y/%m/%d", field=@timestamp)"#,
     ),
     (
+        "CQL_TIMESTAMP_ZONE_OVERRIDE",
+        r#"parseTimestamp("yyyy-MM-dd HH:mm:ssXXX", field=stamp, timezone="Europe/Paris")"#,
+        r#"parseTimestamp("yyyy-MM-dd HH:mm:ssXXX", field=stamp)"#,
+    ),
+    (
         "CQL_SUBSTRING_POSITION",
         "last := text:substring(name, begin=-3)",
         "last := text:substring(name, begin=text:length(name) - 3)",

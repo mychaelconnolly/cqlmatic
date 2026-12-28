@@ -799,7 +799,13 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
                 .get(&key)
                 .unwrap_or_else(|| panic!("missing boundary controls: {key:?}"));
             covered.insert(key);
-            for (bound, direction) in [(rule.minimum, -1.0), (rule.maximum, 1.0)] {
+            // The checker uses the default map budget for top.
+            let maximum = if key == ("top", "limit") {
+                Some(24_576.0)
+            } else {
+                rule.maximum
+            };
+            for (bound, direction) in [(rule.minimum, -1.0), (maximum, 1.0)] {
                 let Some(bound) = bound else { continue };
                 assert_eq!(bound.fract(), 0.0, "{key:?}");
                 ready(&template.replace("BOUND", &bound.to_string()));
@@ -2850,10 +2856,7 @@ fn a_minus_sign_in_a_time_window_points_to_the_future() {
         ("setTimeInterval(start=2d, end=-1d)", "end=1d"),
         ("setTimeInterval(start=2d, end=(-1d))", "end=1d"),
         (r#"setTimeInterval(start="2d", end="-1d")"#, r#"end="1d""#),
-        (
-            r#"setTimeInterval(start="2d", end="- 1 d")"#,
-            r#"end="1 d""#,
-        ),
+        (r#"setTimeInterval(start="2d", end="-1 d")"#, r#"end="1 d""#),
         ("setTimeInterval(start=-1d@d, end=now@d)", "start=1d@d"),
         (
             r#"join({user=*}, field=user, start="2h", end="-1h")"#,

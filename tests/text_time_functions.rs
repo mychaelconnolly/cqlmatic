@@ -159,6 +159,9 @@ fn text_computations_share_typed_raw_and_nested_contexts() {
     ready(check(
         r#"text:editDistance(target=text:trim(user),reference=other,maxDistance=100,allowTranspositions=false,ignoreCase=true,as=distance)"#,
     ));
+    ready(check(
+        r#"text:editDistance(user,reference="x",maxDistance=5)"#,
+    ));
     for query in [
         "text:trim(user,mode=middle)",
         "text:length()",
@@ -166,7 +169,6 @@ fn text_computations_share_typed_raw_and_nested_contexts() {
         r#"text:editDistance(target=user,reference="x",maxDistance=0)"#,
         r#"text:editDistance(target=user,reference="x",maxDistance=101)"#,
         r#"text:editDistance(target=user,reference="x",maxDistance=1.5)"#,
-        r#"text:editDistance(user,reference="x",maxDistance=5)"#,
     ] {
         assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
     }

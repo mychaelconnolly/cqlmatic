@@ -434,7 +434,7 @@ fn parameter_facts_cover_candidates_without_promoting_open_choices_or_dynamic_li
         );
     }
     assert_eq!(parameter("matchAsArray", "asArray")["default"], "_row[]");
-    assert_eq!(parameter("top", "limit")["maximum"], 24_576);
+    assert_eq!(parameter("top", "limit")["maximum"], 200_000);
     assert!(parameter("text:editDistanceAsArray", "references")["maximum"].is_null());
     assert!(parameter("bucket", "buckets")["minimum"].is_null());
     assert_eq!(
@@ -634,8 +634,8 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             }
         }
     }
-    assert_eq!(counts.values().sum::<usize>(), 538);
-    assert_eq!(scope["assessment_summary"]["forms"], 538);
+    assert_eq!(counts.values().sum::<usize>(), 544);
+    assert_eq!(scope["assessment_summary"]["forms"], 544);
     for (status, count) in counts {
         assert_eq!(scope["assessment_summary"][status], count, "{status}");
     }
@@ -645,4 +645,130 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             .unwrap()
             .contains("bounded offline")
     );
+}
+
+#[test]
+fn bundled_parameter_names_match_the_compiled_signature() {
+    use cqlmatic::catalog;
+
+    let parameters: Value =
+        serde_json::from_str(include_str!("../data/function-parameters.json")).unwrap();
+    let records: Vec<catalog::Record> =
+        serde_json::from_str(include_str!("../data/knowledge.json")).unwrap();
+    let mut mismatches = Vec::new();
+    for entry in parameters["functions"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let spec = catalog::function(name).unwrap();
+        let valid = |argument: &str| {
+            spec.argument_kind(argument).is_some() || (name, argument) == ("replace", "replacement")
+        };
+        let parameters = entry["parameters"].as_array().unwrap();
+        let name_of = |parameter: &Value| parameter["name"].as_str().unwrap().to_owned();
+        let supplied: BTreeSet<_> = parameters.iter().map(name_of).collect();
+        let omittable: BTreeSet<_> = parameters
+            .iter()
+            .filter(|parameter| parameter["omittable_name"] == true)
+            .map(name_of)
+            .collect();
+        let positional: BTreeSet<_> = spec
+            .positional
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        // These entries retain the distinction between the documented annotation and the profile.
+        let annotated_difference: (&[&str], &[&str]) = match name {
+            "getField" => (&["source"], &[]),
+            "math:cosh" => (&["field"], &[]),
+            "setTimeInterval" => (&[], &["start"]),
+            _ => (&[], &[]),
+        };
+        if !positional
+            .difference(&omittable)
+            .map(String::as_str)
+            .eq(annotated_difference.0.iter().copied())
+            || !omittable
+                .difference(&positional)
+                .map(String::as_str)
+                .eq(annotated_difference.1.iter().copied())
+        {
+            mismatches.push(format!(
+                "{name}: positional {positional:?}, omittable {omittable:?}"
+            ));
+        }
+        for argument in &supplied {
+            if !valid(argument) {
+                mismatches.push(format!("{name}: unknown parameter {argument}"));
+            }
+        }
+        for &(argument, _) in spec.arguments {
+            // The compiled alias can be described with the argument it aliases.
+            if !supplied.contains(argument) && !(argument == "table" && supplied.contains("file")) {
+                mismatches.push(format!("{name}: missing parameter {argument}"));
+            }
+        }
+        let id = format!("cql:function:{name}");
+        let Some(record) = records.iter().find(|record| record.id == id) else {
+            continue;
+        };
+        for line in record.body.lines() {
+            if let Some(arguments) = line
+                .strip_prefix(name)
+                .and_then(|line| line.strip_prefix('('))
+                .and_then(|line| line.strip_suffix(')'))
+                .filter(|args| !args.contains(['(', ')', '=', '"']))
+            {
+                for argument in arguments.split(',') {
+                    let argument = argument.trim().trim_matches(['[', ']']);
+                    if argument.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && argument
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !valid(argument)
+                    {
+                        mismatches.push(format!("{id}: unknown signature argument {argument}"));
+                    }
+                }
+            }
+            if let Some((argument, description)) = line
+                .strip_prefix("- `")
+                .and_then(|line| line.split_once('`'))
+                && (description.starts_with(" (") || description.starts_with([':', ';', '.']))
+                && argument
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !valid(argument)
+            {
+                mismatches.push(format!("{id}: unknown parameter {argument}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn first_argument_annotations_match_the_compiled_positions() {
+    use cqlmatic::catalog;
+
+    for (name, argument) in [
+        ("bitfield:extractFlags", "field"),
+        ("bitfield:extractFlagsAsArray", "field"),
+        ("bitfield:extractFlagsAsString", "field"),
+        ("setField", "target"),
+        ("text:editDistance", "target"),
+        ("text:editDistanceAsArray", "target"),
+    ] {
+        let function = catalog::function(name).unwrap();
+        let expected = serde_json::json!([argument]);
+        assert_eq!(
+            serde_json::to_value(function).unwrap()["positional"],
+            expected,
+            "{name}"
+        );
+        let omittable = catalog::parameter_rules(name)
+            .iter()
+            .filter(|rule| rule.omittable_name)
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(omittable, function.positional, "{name}");
+    }
 }

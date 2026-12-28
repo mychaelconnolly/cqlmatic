@@ -763,7 +763,7 @@ fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
     let message = first_error("lower(a, 1, 2, 3)").message;
     assert_eq!(
         message,
-        "In lower(), only field can stand without a name. Its other arguments are as, locale, type."
+        "In lower(), only field can stand without a name. Its other arguments are as, locale."
     );
 }
 
@@ -1029,7 +1029,7 @@ fn text_that_could_mean_something_else_gets_no_advice() {
         (
             "user=/a|\nb/",
             Outcome::Invalid,
-            "A regex literal cannot span lines.",
+            "A regex literal ends at the line break. Write \\n in the pattern to match a line break.",
         ),
         (
             "groupBy(user) | count() / sum(bytes) > 5",

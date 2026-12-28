@@ -47,7 +47,8 @@ pub(super) const PAREN_FILTER_CALL: &str =
 pub(super) const COLON_CALL: &str =
     "A colon before the opening parenthesis becomes part of the function name.";
 pub(super) const OPEN_REGEX: &str = "Unterminated regular expression. A value that begins with / is a regex and needs a second / at its end, as in path=/bash$/.";
-pub(super) const REGEX_LINES: &str = "A regex literal cannot span lines.";
+pub(super) const REGEX_LINES: &str =
+    "A regex literal ends at the line break. Write \\n in the pattern to match a line break.";
 pub(super) const BRACKETS: &str = "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.";
 
 pub(super) fn bare_command_word_hint(word: &str) -> Option<&'static str> {

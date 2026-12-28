@@ -474,11 +474,12 @@
       "function": "bitfield:extractFlags",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "bitfield:extractFlags(field=\"flags\", output=[[0, \"enabled\"], [1, \"visible\"]])",
-      "canonical": "bitfield:extractFlags(field=\"flags\", output=[[0, \"enabled\"], [1, \"visible\"]])",
+      "query": "bitfield:extractFlags(\"flags\", output=[[0, \"enabled\"], [1, \"visible\"]])",
+      "canonical": "bitfield:extractFlags(\"flags\", output=[[0, \"enabled\"], [1, \"visible\"]])",
       "inputs": [
         "flags"
       ],
@@ -492,11 +493,12 @@
       "function": "bitfield:extractFlagsAsArray",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "bitfield:extractFlagsAsArray(field=\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], asArray=\"labels[]\")",
-      "canonical": "bitfield:extractFlagsAsArray(field=\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], asArray=\"labels[]\")",
+      "query": "bitfield:extractFlagsAsArray(\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], asArray=\"labels[]\")",
+      "canonical": "bitfield:extractFlagsAsArray(\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], asArray=\"labels[]\")",
       "inputs": [
         "flags"
       ],
@@ -509,11 +511,12 @@
       "function": "bitfield:extractFlagsAsString",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "bitfield:extractFlagsAsString(field=\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], as=\"labels\")",
-      "canonical": "bitfield:extractFlagsAsString(field=\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], as=\"labels\")",
+      "query": "bitfield:extractFlagsAsString(\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], as=\"labels\")",
+      "canonical": "bitfield:extractFlagsAsString(\"flags\", flagNames=[[0, \"enabled\"], [1, \"visible\"]], as=\"labels\")",
       "inputs": [
         "flags"
       ],
@@ -3578,11 +3581,12 @@
       "function": "setField",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "setField(target=\"result\", value=value)",
-      "canonical": "setField(target=\"result\", value=value)",
+      "query": "setField(\"result\", value=value)",
+      "canonical": "setField(\"result\", value=value)",
       "inputs": [
         "value"
       ],
@@ -4014,11 +4018,12 @@
       "function": "text:editDistance",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "text:editDistance(target=message, reference=\"example\", maxDistance=5, as=\"distance\")",
-      "canonical": "text:editDistance(target=message, reference=\"example\", maxDistance=5, as=\"distance\")",
+      "query": "text:editDistance(message, reference=\"example\", maxDistance=5, as=\"distance\")",
+      "canonical": "text:editDistance(message, reference=\"example\", maxDistance=5, as=\"distance\")",
       "inputs": [
         "message"
       ],
@@ -4031,11 +4036,12 @@
       "function": "text:editDistanceAsArray",
       "primary": true,
       "forms": [
-        "documented_signature"
+        "documented_signature",
+        "omitted_argument_name"
       ],
       "placement": "pipeline",
-      "query": "text:editDistanceAsArray(target=message, references=[\"a\", \"b\"], maxDistance=5, asArray=\"distances[]\")",
-      "canonical": "text:editDistanceAsArray(target=message, references=[\"a\", \"b\"], maxDistance=5, asArray=\"distances[]\")",
+      "query": "text:editDistanceAsArray(message, references=[\"a\", \"b\"], maxDistance=5, asArray=\"distances[]\")",
+      "canonical": "text:editDistanceAsArray(message, references=[\"a\", \"b\"], maxDistance=5, asArray=\"distances[]\")",
       "inputs": [
         "message"
       ],

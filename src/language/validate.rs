@@ -4338,6 +4338,8 @@ impl Checker<'_> {
                                 matches!(spec.name, "if" | "test") && !arguments.is_empty();
                             repaired_names = arguments.len() > 1;
                             repaired.extend(arguments);
+                        } else if (spec.name, name) == ("lower", "type") {
+                            diagnostic.message = "lower() has no 'type' argument. Use locale=\"en_US\" for a language or omit the argument.".into();
                         } else if matches!(
                             (spec.name, name),
                             ("partition", "by") | ("accumulate", "groupBy")
@@ -4583,11 +4585,23 @@ impl Checker<'_> {
                 let Some(value) = known_args.get(name) else {
                     continue;
                 };
-                *parsed = interval_value(value, runtime_forms);
                 if let Some(message) = date_text(self.query, value).and_then(endpoint_date_advice) {
                     self.unsupported("CQL_UNSUPPORTED_DURATION", message, Some(c), false);
                     continue;
                 }
+                if value
+                    .text()
+                    .is_some_and(|text| text.trim_start().starts_with('+'))
+                {
+                    self.unsupported(
+                        "CQL_UNSUPPORTED_DURATION",
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write {name}=5m, use now, or write epoch milliseconds without a plus sign.", spec.name),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
+                *parsed = interval_value(value, runtime_forms);
                 if let Some(literal) = value.text()
                     && let Some(milliseconds) = epoch_seconds(literal)
                 {
@@ -4612,29 +4626,17 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if value
-                    .text()
-                    .is_some_and(|text| text.trim_start().starts_with('+'))
-                {
-                    self.unsupported(
-                        "CQL_UNSUPPORTED_DURATION",
-                        format!("'{name}' starts with a plus sign, which {} does not support. Write now, a lookback such as 5m, or epoch milliseconds.", spec.name),
-                        Some(c),
-                        false,
-                    );
-                    continue;
-                }
                 if parsed.is_none()
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                 {
                     let runtime = if runtime_forms {
-                        ", an anchored time such as now@d, a calendar time,"
+                        " Anchored and calendar times also work."
                     } else {
-                        ","
+                        ""
                     };
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("For '{name}', write now, a lookback such as 2d{runtime} or epoch milliseconds."),
+                        format!("{}() cannot read '{name}' as a time. Write {name}=5m or {name}=\"5m\", or use now or epoch milliseconds.{runtime}", spec.name),
                         Some(c),
                         false,
                     );
@@ -5158,7 +5160,6 @@ impl Checker<'_> {
         }
         for (key, maximum) in match spec.name {
             "join" => &[("limit", 200000)][..],
-            "match" => &[("nrows", 500)][..],
             "bucket" | "timeChart" => &[("limit", 500), ("buckets", 1500)][..],
             "neighbor" => &[("distance", 10000)][..],
             _ => &[],
@@ -5178,9 +5179,7 @@ impl Checker<'_> {
                         "limit counts series and must be between 1 and 500.{correction} Set span to change the time bucket width."
                     )
                 } else {
-                    format!(
-                        "'{key}' must be in 1..={maximum}, or its explicitly supported sentinel."
-                    )
+                    format!("{key} must be between 1 and {maximum} for {}().", spec.name)
                 };
                 self.emit("CQL_ARGUMENT_RANGE", message, Some(c), false);
             }
@@ -5971,21 +5970,37 @@ impl Checker<'_> {
                 }
             }
         }
+        let parameter_rules = catalog::parameter_rules(spec.name);
         for key in ["limit", "max", "maxPerRoot"] {
             if matches!(spec.argument_kind(key), Some("i" | "l"))
-                && !(key == "limit" && matches!(spec.name, "head" | "tail" | "regex"))
-                && let Some(v) = known_args.get(key)
-                && v.unsigned_integer() == Some(0)
+                && !(key == "limit" && matches!(spec.name, "bucket" | "timeChart" | "regex"))
+                && known_args
+                    .get(key)
+                    .and_then(|value| value.unsigned_integer())
+                    == Some(0)
             {
+                let rule = parameter_rules.iter().find(|rule| rule.name == key);
+                if rule
+                    .and_then(|rule| rule.minimum)
+                    .is_some_and(|minimum| minimum > 0.0)
+                {
+                    continue;
+                }
                 self.emit(
                     "CQL_ARGUMENT_RANGE",
-                    format!("'{key}' must be positive."),
+                    argument_range_message(
+                        spec.name,
+                        key,
+                        Some(1.0),
+                        rule.and_then(|rule| rule.maximum),
+                        spec.argument_kind(key) == Some("l"),
+                    ),
                     Some(c),
                     false,
                 );
             }
         }
-        for rule in catalog::parameter_rules(spec.name) {
+        for rule in parameter_rules {
             if neighbor_shown && rule.name == "direction" {
                 continue;
             }
@@ -6053,11 +6068,10 @@ impl Checker<'_> {
                         Some(100.0),
                         Some("Percentiles must be between 0 and 100 inclusive."),
                     ),
-                    ("top", "limit") => (
-                        rule.minimum,
-                        rule.maximum,
-                        Some("Set top(limit=...) between 1 and 24,576."),
-                    ),
+                    ("top", "limit") => {
+                        (rule.minimum, Some(f64::from(DEFAULT_TOP_LIMIT_MAX)), None)
+                    }
+                    ("match", "nrows") => (Some(1.0), rule.maximum, None),
                     ("reverseDns", "limit") => (
                         rule.minimum,
                         rule.maximum,
@@ -6108,10 +6122,23 @@ impl Checker<'_> {
                         } else {
                             self.emit(
                                 "CQL_ARGUMENT_RANGE",
-                                range_message.map_or_else(
-                                    || format!("'{}' is outside its documented bounds.", rule.name),
-                                    str::to_owned,
-                                ),
+                                if (spec.name, rule.name.as_str()) == ("top", "limit") {
+                                    top_limit_message(value, rule.maximum.unwrap_or(200_000.0))
+                                        .into()
+                                } else {
+                                    range_message.map_or_else(
+                                        || {
+                                            argument_range_message(
+                                                spec.name,
+                                                &rule.name,
+                                                minimum,
+                                                maximum,
+                                                kind == "l",
+                                            )
+                                        },
+                                        str::to_owned,
+                                    )
+                                },
                                 Some(c),
                                 false,
                             );
@@ -6181,9 +6208,6 @@ impl Checker<'_> {
                 );
             }
         }
-        if spec.name == "lower" && args.contains_key("type") {
-            self.emit("CQL_LOWER_TYPE", "The reference documents type but leaves its distinction from locale unresolved; verify the target behavior.", Some(c), true);
-        }
         if spec.name == "getField" && !matches!(args.get("source"), Some(Value::String(_))) {
             self.emit(
                 "CQL_DYNAMIC_FIELD",
@@ -6203,20 +6227,17 @@ impl Checker<'_> {
             other => catalog::static_field_name(other),
         }) && !spelling.ends_with("[]")
         {
-            let own = array_path_spelling(spelling);
-            if own.is_none() && !spelling.contains("[]") {
+            let path = suffixed_array_path(spelling);
+            if path.is_none() && !spelling.contains("[]") {
                 // The check of the argument types names what is wrong with this path.
                 return;
             }
-            let form = own.map_or_else(String::new, |own| {
-                let form = if self.advises && function == "array:length" {
-                    advice::array_name_repair(self.query, call, &own)
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| quote(&format!("{own}[]")));
-                format!(" Write {form}.")
-            });
+            let form = if self.advises {
+                path.and_then(|path| advice::array_name_repair(self.query, call, name, path))
+                    .map_or_else(String::new, |form| format!(" Write {form}."))
+            } else {
+                String::new()
+            };
             self.emit(
                 "CQL_ARGUMENT_TYPE",
                 format!("Argument '{name}' requires a quoted array name ending in [].{form}"),
@@ -6568,7 +6589,7 @@ impl Checker<'_> {
         let format = args.get("format").and_then(|value| value.text());
         let message = match (function, format) {
             ("format", Some(format)) => match format_field_count(format) {
-                Some((_, true)) => {
+                Ok((_, true)) => {
                     self.emit(
                         "CQL_ARGUMENT_RANGE",
                         "Format precision must be at most 19 for conversions other than %s. Reduce the number after the decimal point.",
@@ -6577,7 +6598,7 @@ impl Checker<'_> {
                     );
                     return;
                 }
-                Some((count, false)) => {
+                Ok((count, false)) => {
                     let fields = args
                         .get("field")
                         .and_then(|v| catalog::static_field_list(v));
@@ -6596,12 +6617,13 @@ impl Checker<'_> {
                     }
                     return;
                 }
-                None => {
-                    "Invalid format specifier. Use supported specifiers such as %s or %d, and %% for a percent sign."
+                Err(problem) => {
+                    self.emit("CQL_ARGUMENT_VALUE", problem, Some(call), false);
+                    return;
                 }
             },
             ("formatTime", Some(format)) => match time_format_conversion(format) {
-                None => {
+                Err(code) => {
                     if let Some(mut message) = advice::time_conversion(format) {
                         if self.advises
                             && format == "%w"
@@ -6617,9 +6639,19 @@ impl Checker<'_> {
                         self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
                         return;
                     }
-                    "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!(
+                            "Invalid time format specifier. formatTime() does not support {}. Use {} or %% for a percent sign.",
+                            quote(&format!("%{code}")),
+                            percent_codes(TIME_FORMAT_MODIFIERS),
+                        ),
+                        Some(call),
+                        false,
+                    );
+                    return;
                 }
-                Some(_) => {
+                Ok(()) => {
                     if !format.contains(['%', '\''])
                         && let Some(replacement) = date_letter_pattern(format, true)
                     {
@@ -6647,6 +6679,17 @@ impl Checker<'_> {
                     return;
                 }
                 if valid_timestamp_pattern(format) {
+                    if let Some(zone) = args.get("timezone").and_then(|value| value.text())
+                        && timezone_name(zone)
+                        && timestamp_zone_directive(format)
+                    {
+                        let message = "parseTimestamp() ignores the time zone or offset in the text when timezone is set. Leave out timezone to use the value in the text.";
+                        if zone == "UTC" {
+                            self.info("CQL_TIMESTAMP_ZONE_OVERRIDE", message, Some(call));
+                        } else {
+                            self.emit("CQL_TIMESTAMP_ZONE_OVERRIDE", message, Some(call), true);
+                        }
+                    }
                     return;
                 }
                 "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
@@ -9318,6 +9361,7 @@ pub(super) fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
 
 const DEFAULT_ROW_LIMIT: u64 = 200;
 pub(super) const DEFAULT_TOP_LIMIT: u32 = 10;
+pub(super) const DEFAULT_TOP_LIMIT_MAX: u32 = 24_576;
 
 fn is_call(step: &Step, names: &[&str]) -> bool {
     let call = match step {
@@ -9949,6 +9993,36 @@ pub(crate) fn numeric_literal(value: &Value) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
+fn top_limit_message(value: &Value, ceiling: f64) -> &'static str {
+    if compare_numeric_literal(value, ceiling) == Some(Ordering::Greater)
+        || numeric_literal(value).is_some_and(|number| number > ceiling)
+    {
+        "top(limit=...) cannot exceed 200,000. Use 24,576 or less with default settings."
+    } else {
+        "Set top(limit=...) between 1 and 24,576 by default. The upper limit is 75% of the configured map size, up to 200,000."
+    }
+}
+
+fn argument_range_message(
+    function: &str,
+    argument: &str,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    allows_max: bool,
+) -> String {
+    let bounds = match (minimum, maximum) {
+        (Some(low), Some(high)) => format!("between {low} and {high}"),
+        (Some(low), None) => format!("at least {low}"),
+        (None, Some(high)) => format!("at most {high}"),
+        (None, None) => unreachable!("a range diagnostic requires a bound"),
+    };
+    let mut message = format!("{argument} must be {bounds} for {function}().");
+    if allows_max {
+        message.push_str(&format!(" For the maximum, write {argument}=max."));
+    }
+    message
+}
+
 fn compare_numeric_literal(value: &Value, bound: f64) -> Option<Ordering> {
     numeric_literal(value)?;
     if !bound.is_finite() {
@@ -10228,7 +10302,7 @@ pub(super) fn anchored_time_point(text: &str) -> bool {
 fn after_minus_sign(value: &Value, runtime_forms: bool) -> Option<Value> {
     let time = match value {
         Value::Unary { op, value } if op == "-" => value.as_ref().clone(),
-        Value::String(text) => Value::String(text.strip_prefix('-')?.trim_start().into()),
+        Value::String(text) => Value::String(text.strip_prefix('-')?.into()),
         _ => return None,
     };
     time.text()
@@ -10795,22 +10869,29 @@ fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<
 }
 
 pub(super) fn valid_time_format(format: &str) -> bool {
-    time_format_conversion(format).is_some()
+    time_format_conversion(format).is_ok()
 }
 
-fn time_format_conversion(mut format: &str) -> Option<bool> {
-    let mut conversion = false;
+fn time_format_conversion(mut format: &str) -> Result<(), &str> {
     while let Some((_, suffix)) = format.split_once('%') {
-        let modifier = *suffix.as_bytes().first()?;
-        if modifier != b'%' {
-            if !TIME_FORMAT_MODIFIERS.contains(&modifier) {
-                return None;
-            }
-            conversion = true;
+        let mut chars = suffix.chars();
+        let modifier = chars.next().ok_or("")?;
+        if modifier != '%'
+            && !u8::try_from(modifier).is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code))
+        {
+            return Err(&suffix[..modifier.len_utf8()]);
         }
-        format = &suffix[1..];
+        format = chars.as_str();
     }
-    Some(conversion)
+    Ok(())
+}
+
+fn percent_codes(codes: &[u8]) -> String {
+    codes
+        .iter()
+        .map(|&code| format!("%{}", char::from(code)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const DATE_PATTERN_TOKENS: &[(&str, &str)] = &[
@@ -10908,18 +10989,30 @@ fn timestamp_pattern_replacement(mut format: &str) -> Option<String> {
     })
 }
 
-fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
+const FORMAT_CONVERSIONS: &[u8] = b"bBcCdieEfFgGosxX";
+
+fn format_field_count(mut format: &str) -> Result<(usize, bool), String> {
     let mut implicit = 0;
     let mut previous = None;
     let mut highest = 0;
     let mut precision_exceeded = false;
     while let Some((_, suffix)) = format.split_once('%') {
+        let directive = suffix;
+        let invalid = |rest: &str| {
+            let code = &directive[..directive.len() - rest.len()];
+            format!(
+                "Invalid format specifier {}. Use {}, %n, %% or %t/%T followed by a time conversion.",
+                quote(&format!("%{code}")),
+                percent_codes(FORMAT_CONVERSIONS)
+            )
+        };
         let after_digits = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
         let (index, suffix) = if let Some(rest) = after_digits.strip_prefix('$') {
             let index = suffix[..suffix.len() - after_digits.len()]
                 .parse::<usize>()
                 .ok()
-                .filter(|index| *index != 0)?;
+                .filter(|index| *index != 0)
+                .ok_or_else(|| invalid(rest))?;
             (Some(index), rest)
         } else {
             (None, suffix)
@@ -10928,7 +11021,7 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
             .strip_prefix('<')
             .map_or((false, suffix), |s| (true, s));
         if reuse && index.is_some() {
-            return None;
+            return Err(invalid(suffix));
         }
         let suffix = suffix.trim_start_matches(['-', '+', ' ', '#', '0', ',']);
         let after_width = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -10937,7 +11030,16 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
             width
                 .parse::<u32>()
                 .ok()
-                .filter(|width| *width <= 1_048_576)?;
+                .filter(|width| *width <= 1_048_576)
+                .ok_or_else(|| {
+                    format!(
+                        "Format width must be at most 1048576. Reduce the width in {}.",
+                        quote(&format!(
+                            "%{}",
+                            &directive[..directive.len() - after_width.len()]
+                        ))
+                    )
+                })?;
         }
         let (precision, suffix) = after_width
             .strip_prefix('.')
@@ -10946,28 +11048,34 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
                 (&s[..s.len() - rest.len()], rest)
             });
         let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
-        let (kind, rest) = suffix.split_at_checked(1)?;
-        if kind != "s" {
+        let mut chars = suffix.chars();
+        let kind = chars.next().ok_or_else(|| invalid(suffix))?;
+        let rest = chars.as_str();
+        if kind != 's' {
             let digits = precision.trim_start_matches('0');
             precision_exceeded |=
                 !digits.is_empty() && !digits.parse::<u8>().is_ok_and(|n| n <= 19);
         }
         format = rest;
         match kind {
-            "t" | "T" => {
-                let (modifier, rest) = format.split_at_checked(1)?;
-                if !TIME_FORMAT_MODIFIERS.contains(modifier.as_bytes().first()?) {
-                    return None;
+            't' | 'T' => {
+                let mut chars = format.chars();
+                let modifier = chars.next().ok_or_else(|| invalid(format))?;
+                format = chars.as_str();
+                if !u8::try_from(modifier).is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code)) {
+                    return Err(format!(
+                        "{} For %t or %T, use one of {} after the letter.",
+                        invalid(format),
+                        std::str::from_utf8(TIME_FORMAT_MODIFIERS).expect("ASCII time conversions"),
+                    ));
                 }
-                format = rest;
             }
-            "%" | "n" => {
+            '%' | 'n' => {
                 previous = index;
                 continue;
             }
-            "b" | "c" | "d" | "e" | "f" | "g" | "i" | "o" | "s" | "x" | "B" | "C" | "E" | "F"
-            | "G" | "X" => {}
-            _ => return None,
+            code if u8::try_from(code).is_ok_and(|code| FORMAT_CONVERSIONS.contains(&code)) => {}
+            _ => return Err(invalid(rest)),
         }
         let index = index.or(previous.filter(|_| reuse)).unwrap_or_else(|| {
             implicit += 1;
@@ -10976,7 +11084,7 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
         previous = Some(index);
         highest = highest.max(index);
     }
-    Some((highest, precision_exceeded))
+    Ok((highest, precision_exceeded))
 }
 
 fn epoch_format(format: &str) -> bool {
@@ -10997,11 +11105,14 @@ fn epoch_format(format: &str) -> bool {
 
 /// Whether a `parseTimestamp()` format takes the time zone from the text or needs none.
 pub(crate) fn reads_time_zone(format: &str) -> bool {
-    epoch_format(format)
-        || format
-            .split('\'')
-            .step_by(2)
-            .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
+    epoch_format(format) || timestamp_zone_directive(format)
+}
+
+fn timestamp_zone_directive(format: &str) -> bool {
+    format
+        .split('\'')
+        .step_by(2)
+        .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
 }
 
 pub(super) fn valid_timestamp_pattern(format: &str) -> bool {
@@ -11238,6 +11349,18 @@ fn array_path_spelling(path: &str) -> Option<String> {
     } else {
         super::ast::quote_array_members(path)
     }
+}
+
+pub(super) fn suffixed_array_path(spelling: &str) -> Option<String> {
+    let path = if let Some(name) = spelling.strip_suffix("[]`") {
+        format!("{name}`[]")
+    } else if spelling.ends_with("[]") {
+        array_path_spelling(spelling)?
+    } else {
+        format!("{}[]", array_path_spelling(spelling)?)
+    };
+    super::ast::decoded_array_path(&path)?;
+    Some(path)
 }
 
 pub(crate) fn valid_duration_literal(duration: &str) -> bool {
@@ -11537,13 +11660,16 @@ fn bare_format_field_count(mut format: &str) -> Option<usize> {
             '%' | 'n' => {}
             't' | 'T'
                 if specifier.next().is_some_and(|modifier| {
-                    "HIklMSLNpzZsQYyjmdeaAbBCRTrDFc".contains(modifier)
+                    modifier != 'h'
+                        && u8::try_from(modifier)
+                            .is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code))
                 }) =>
             {
                 fields += 1
             }
-            'b' | 'B' | 'c' | 'C' | 'd' | 'i' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'o' | 's'
-            | 'x' | 'X' => fields += 1,
+            code if u8::try_from(code).is_ok_and(|code| FORMAT_CONVERSIONS.contains(&code)) => {
+                fields += 1;
+            }
             _ => return None,
         }
         format = specifier.as_str();
