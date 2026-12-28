@@ -697,7 +697,7 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
             r.partial_listing = partial;
             let (probes, _) = scenario.graph(&r);
             let expected = [
-                ("volume-dataset", "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])".into()),
+                ("volume-dataset", "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=[count(as=events), collect([#repo.cid], limit=1000)], limit=max)])".into()),
                 ("fieldset", listing.into()),
                 (
                     "tag-batch",
@@ -706,13 +706,13 @@ fn discovery_probe_text_keeps_the_original_spellings_of_names_and_values() {
                         r##"count(field="#event.dataset", as=c1), count(field="#event.module", as=c2), "##,
                         r##"count(field="#event.outcome", as=c3), count(field="#ecs.version", as=c4), "##,
                         r##"count(field="#Cps.version", as=c5), count(field="#Vendor", as=c6), "##,
-                        r##"count(field="#type", as=c7), count(field="#event.kind", as=c8)])"##,
+                        r##"count(field="#type", as=c7), count(field="#event.kind", as=c8), collect([#repo.cid], limit=1000)])"##,
                     ).into(),
                 ),
                 ("record-kind-facet", facet.clone()),
                 ("kind-fieldset", format!("{quoted_field} = {quoted} | {listing}")),
-                ("population", format!("stats([count(as=total), count(field={quoted_field}, as=c0)])")),
-                ("population", r#"stats([count(as=total), count(field="rare.new", as=c0), count(field="recent", as=c1)])"#.into()),
+                ("population", format!("stats([count(as=total), count(field={quoted_field}, as=c0), collect([#repo.cid], limit=1000)])")),
+                ("population", r#"stats([count(as=total), count(field="rare.new", as=c0), count(field="recent", as=c1), collect([#repo.cid], limit=1000)])"#.into()),
                 ("value-sample", format!("head(10) | select([{quoted_field}])")),
                 ("value-sample", r#"(rare.new = "*" OR recent = "*") | head(10) | select(["rare.new", "recent"])"#.into()),
             ];

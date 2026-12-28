@@ -1636,6 +1636,9 @@ pub(crate) fn run_job_with_bounds(
                     ));
                 }
                 receipt.events = events.clone();
+                if !normalize && query.contains("#repo.cid") {
+                    crate::discovery::mask_owners(&mut receipt.events);
+                }
                 receipt.completion = "complete".into();
                 return Ok(());
             }

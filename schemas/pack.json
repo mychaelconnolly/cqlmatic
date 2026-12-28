@@ -265,6 +265,13 @@
         "coverage_status": {
           "type": "string"
         },
+        "event_owners": {
+          "description": "Fingerprints and last four digits of the event owners seen by a discovery run.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "id": {
           "type": "string"
         },

@@ -82,16 +82,24 @@ pub(super) fn adopt(
     let directory = snapshot_directory(path, state, "native-scout", state.scouting.len() + 1)?;
     let retained_path = directory.join("proof.json");
     let proof = verified.proof_reference(absolute_path(&retained_path)?);
-    for scout in &mut candidate.scouting {
-        if scout
-            .native_proof
-            .as_ref()
-            .is_some_and(|saved| saved.run_id == verified.run_id())
-        {
-            scout.native_proof = Some(proof.clone());
-        }
-    }
+    let scout = candidate
+        .scouting
+        .iter_mut()
+        .find(|s| {
+            s.native_proof
+                .as_ref()
+                .is_some_and(|p| p.run_id == verified.run_id())
+        })
+        .expect("adopted native scout");
+    scout.native_proof = Some(proof);
+    let reply = census_reply(
+        state,
+        &scout.plan.environment,
+        &scout.plan.arguments,
+        &scout.snapshot,
+        json!({"mode":"native-scout","already_imported":false,"executes_searches":false}),
+    )?;
     storage::Writer::acquire(&retained_path)?.create_new_frozen_bytes(&raw, MAX_STATE_BYTES)?;
     *state = candidate;
-    Ok(json!({"mode":"native-scout","already_imported":false,"executes_searches":false}))
+    Ok(reply)
 }

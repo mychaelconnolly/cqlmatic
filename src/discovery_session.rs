@@ -1913,6 +1913,22 @@ pub(super) fn pause_locked(
 }
 
 impl State {
+    /// Did the last relay answer raise an account question?
+    pub fn has_account_question(&self) -> Result<bool, Diagnostic> {
+        let Some(last) = self
+            .session
+            .as_ref()
+            .filter(|s| s.transport == Transport::Mcp)
+            .and_then(|s| s.attempts.last())
+        else {
+            return Ok(false);
+        };
+        let Some(owners) = accepted_owners(self, last)? else {
+            return Ok(false);
+        };
+        Ok(new_owner_notice(self, &owners)?.is_some())
+    }
+
     /// Pause an inventory-owned checkpoint while holding the inventory lock followed by the
     /// checkpoint lock.
     pub fn pause_inventory(
@@ -2275,6 +2291,42 @@ fn step_legacy_locked(
     advance(writer, state)
 }
 
+fn accepted_owners(
+    state: &State,
+    attempt: &Attempt,
+) -> Result<Option<discovery::EventOwners>, Diagnostic> {
+    if attempt.outcome != "complete" || !attempt.probe.query.contains("collect([#repo.cid]") {
+        return Ok(None);
+    }
+    let id = discovery::probe_id(state.request.repository(), &attempt.probe);
+    let answer =
+        normalized_answer(state.answers.get(&id).ok_or_else(tampered)?)?.map_err(|_| tampered())?;
+    Ok(discovery::EventOwners::collected(
+        &attempt.probe,
+        answer.rows.iter().filter_map(|row| row.get("#repo.cid")),
+    ))
+}
+
+// Replay visits sources in plan order. Check the answer just accepted, even if it came first.
+fn new_owner_notice(
+    state: &State,
+    owners: &discovery::EventOwners,
+) -> Result<Option<Diagnostic>, Diagnostic> {
+    let previous = optional_bytes(&state.pack)?
+        .map(|bytes| storage::decode_pack(&bytes))
+        .transpose()?;
+    let Some(notice) = owners.warning(&state.request.environment, previous.as_ref()) else {
+        return Ok(None);
+    };
+    let session = state.session.as_ref().expect("resumable session");
+    for attempt in session.attempts.iter().rev().skip(1) {
+        if accepted_owners(state, attempt)?.as_ref() == Some(owners) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(notice))
+}
+
 fn step_resumable_locked(
     writer: &storage::Writer,
     state: &mut State,
@@ -2298,6 +2350,7 @@ fn step_resumable_locked(
             "A resumable run settles one explicitly dispatched attempt at a time.",
         ));
     }
+    let mut notice = None;
     if let Some((id, file)) = answers.first() {
         if !matches!(
             state.status.as_str(),
@@ -2427,6 +2480,10 @@ fn step_resumable_locked(
             .expect("attempt checked")
             .probe
             .clone();
+        let owners = discovery::EventOwners::collected(
+            &probe,
+            result.rows.iter().filter_map(|row| row.get("#repo.cid")),
+        );
         state.answers.insert(
             id.clone(),
             Answer {
@@ -2469,6 +2526,9 @@ fn step_resumable_locked(
             }
         }
         store(writer, state)?;
+        if let Some(owners) = owners {
+            notice = new_owner_notice(state, &owners)?;
+        }
     }
     if matches!(
         state.status.as_str(),
@@ -2478,7 +2538,12 @@ fn step_resumable_locked(
         return current_output(state);
     }
     ensure_predecessor(state)?;
-    advance(writer, state)
+    let mut output = advance(writer, state)?;
+    if let Some(notice) = notice {
+        output.next_action = Some(notice.message.clone());
+        output.diagnostics.push(notice);
+    }
+    Ok(output)
 }
 
 #[derive(Deserialize)]

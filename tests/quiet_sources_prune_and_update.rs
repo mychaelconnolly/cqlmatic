@@ -178,20 +178,20 @@ impl World {
         };
         if query.contains("| fieldset()") {
             json!([{"field":"user"},{"field":format!("{source}_field")}])
-        } else if query.contains("#event.dataset], function=count(as=events)") {
+        } else if query.contains("#event.dataset], function=[count(as=events)") {
             // A field run's volume search also lists datasets; these sources have none.
             json!([{"total":self.0[source]}])
         } else if query.contains("count(field=\"#event_simpleName\"") {
             counts(0)
         } else if query.contains("stats([count(as=total)") {
             counts(10)
+        } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
+            json!([{"events":self.0[source]}])
         } else if query.contains("groupBy([") {
             json!([])
         } else if query.contains("| head(10) | select([") {
             // The value sample of a live source.
             json!([{"user": format!("{source}-sampled-user")}])
-        } else if query.ends_with("count(as=events)") {
-            json!([{"events":self.0[source]}])
         } else {
             panic!("unexpected probe {query}")
         }

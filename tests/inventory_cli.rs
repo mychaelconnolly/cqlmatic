@@ -890,7 +890,7 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     let result = protected_fixture(
         &dir.0,
         "brief-census.json",
-        json!({"result":[{"#repo":"new-synthetic","events":1}]}),
+        json!({"result":[{"#repo":"new-synthetic","events":1,"#repo.cid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbb1234"}]}),
     );
     let settlement = protected_fixture(
         &dir.0,
@@ -911,6 +911,21 @@ fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
         json!({"kind":"import-refresh","attempt_id":id,"result_file":result,"retrieved_at":cqlmatic::discovery::timestamp()}),
     );
     assert_eq!(imported["action"]["phase"], "imported");
+    assert_eq!(
+        imported["action"]["diagnostics"][0]["code"],
+        "DISCOVERY_ACCOUNT"
+    );
+    assert!(
+        imported["action"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("1234")
+    );
+    assert!(
+        !imported
+            .to_string()
+            .contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbb1234")
+    );
     assert_eq!(imported["action"]["inventory_completed"], false);
     assert_eq!(imported["status"]["counts"]["inventory_notifications"], 1);
     let text = cli_support::isolated_command()
@@ -1740,7 +1755,7 @@ fn next_probe_does_not_hand_out_a_reserved_probe_after_the_time_limit() {
         original["query_string"]
             .as_str()
             .unwrap()
-            .ends_with("count(as=events)")
+            .contains("stats([count(as=events), collect([#repo.cid]")
     );
     assert_eq!(original["start"], request["start"]);
     assert_eq!(original["end"], request["end"]);
@@ -1814,7 +1829,7 @@ fn next_probe_reports_deadline_after_confirmed_cancellation() {
 
 /// The rows of a source with 10 events that has none of the tags.
 fn rows_for(query: &str, listed: &[&str]) -> Value {
-    if query.contains("#event.dataset], function=count(as=events)") {
+    if query.contains("#event.dataset], function=[count(as=events)") {
         json!([{"total":10}])
     } else if query.contains("| fieldset()") {
         listed.iter().map(|name| json!({"field":name})).collect()
@@ -7395,7 +7410,7 @@ fn identified_result_cannot_be_credited_to_another_probe() {
                 && if ended {
                     query.contains("count(field=\"#event_simpleName\"")
                 } else {
-                    query.ends_with("count(as=events)")
+                    query.contains("stats([count(as=events), collect([#repo.cid]")
                 },
             "{query}"
         );

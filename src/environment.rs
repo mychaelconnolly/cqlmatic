@@ -759,6 +759,9 @@ pub struct LegacyProvenance {
     pub source_version: Option<String>,
     #[serde(default)]
     pub source_hash: Option<String>,
+    /// Fingerprints and last four digits of the event owners seen by a discovery run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_owners: Vec<String>,
     #[serde(default)]
     pub observation_window: Option<String>,
     #[serde(default)]
@@ -1485,6 +1488,10 @@ impl<F> PackData<F> {
         for v in &self.provenance {
             let p: LegacyProvenance = typed(v, "provenance")?;
             if !valid_entity_id(&p.id, "prov:")
+                || !p
+                    .event_owners
+                    .iter()
+                    .all(|owner| crate::discovery::valid_owner(owner))
                 || !date_prefix(&p.retrieved_at)
                 || !required_text(&p.canonical_source)
                 || !matches!(

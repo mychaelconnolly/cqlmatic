@@ -1,5 +1,7 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/volume_queries.rs"]
+mod volume_queries;
 
 use cqlmatic::{
     discovery::DiscoverRequest,
@@ -225,12 +227,14 @@ fn binding(checkpoint: &Value) -> String {
     sha256_hex(&bytes)
 }
 
-/// Rewrite a checkpoint as the build that wrote `plan` did: its label and its binding. Each
-/// phase used here holds only volume searches, which every plan builds alike.
+/// Restore the volume searches, label and binding of an earlier plan.
 fn as_plan(path: &Path, owned: bool, plan: &str) {
     let mut saved = read(path);
     assert_eq!(saved["discovery_algorithm"], PLAN);
     assert_eq!(saved["session"]["binding_sha256"], json!(binding(&saved)));
+    if plan != PLAN {
+        volume_queries::restore(&mut saved);
+    }
     if !owned {
         saved["session"]
             .as_object_mut()

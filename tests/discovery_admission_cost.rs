@@ -1753,7 +1753,7 @@ fn world_with_tags() -> World {
 /// Answer each next-probe search: `quiet` sources have no events; a live source lists only a
 /// counted tag, its cheapest path.
 fn rows_for(query: &str, quiet: &[&str]) -> Value {
-    if query.contains("#event.dataset], function=count(as=events)") {
+    if query.contains("#event.dataset], function=[count(as=events)") {
         let total = if quiet.iter().any(|name| query.contains(name)) {
             0
         } else {
@@ -2356,7 +2356,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
         let query = reply["probe"]["arguments"]["query_string"]
             .as_str()
             .unwrap();
-        let rows = if query.contains("#event.dataset], function=count(as=events)") {
+        let rows = if query.contains("#event.dataset], function=[count(as=events)") {
             json!({"result":[{"total":1000}]})
         } else if query.contains("groupBy(") {
             json!({"result":[]})

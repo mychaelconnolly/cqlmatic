@@ -1,4 +1,4 @@
-- A volume search of a sources-only run accepts only its own answer: one row with the single column `events`. Before, a row with more or other columns was accepted, so a source could get the event count of another search.
+- A sources-only volume search accepts one row with `events` and an optional `#repo.cid` list. Before, a row with more or other columns was accepted, so a source could get the event count of another search.
 - A newer measurement that an import brings without its run shows `needs_measurement_proof: true` again. Before, it took over the proof of an older run that had measured the same field in another window, and `status` called the source finished.
 - A run of one source no longer clears the missing proof of another source. Before, `status` could report the whole map as complete after an unrelated source was measured. The proof comparison of an import now says `older-source` when a later import replaced the count of the source.
 - A known quiet source ends its quiet state when an imported map shows a field of that source in later events. Before, only the record of the source itself counted, and the source stayed listed as quiet.

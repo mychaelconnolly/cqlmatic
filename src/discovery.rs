@@ -1,4 +1,5 @@
 //! Bounded application use case; pure query planning plus an injected search boundary.
+mod owners;
 use crate::{
     contracts::*,
     environment::{self, Pack, PackData, ParserContract, Selectors},
@@ -6,6 +7,8 @@ use crate::{
     network::{CANCELLED, JobPolicy, JobReceipt, SearchBackend, run_job_with_bounds},
     sha256_hex,
 };
+pub use owners::{ACCOUNT_NOTICE, EventOwners, account_advice};
+pub(crate) use owners::{mask_owners, valid_owner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -1455,6 +1458,7 @@ enum PopulationWindow {
 fn population_probes_in(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     kind: &str,
     fields: &[String],
     window: PopulationWindow,
@@ -1462,12 +1466,15 @@ fn population_probes_in(
     fields
         .chunks(POPULATION_CHUNK)
         .map(|chunk| {
-            let args = chunk
+            let mut args = chunk
                 .iter()
                 .enumerate()
                 .map(|(i, f)| format!("count(field={}, as=c{i})", quote_probe_text(f)))
                 .collect::<Vec<_>>()
                 .join(", ");
+            if graph == Graph::Current {
+                args.push_str(", collect([#repo.cid], limit=1000)");
+            }
             probe(
                 r,
                 s,
@@ -1504,7 +1511,12 @@ fn record_kind_candidates(r: &DiscoverRequest, graph: Graph) -> Vec<&str> {
 }
 /// The tag batch: every tag candidate, then each further tagged kind candidate, counted over the
 /// sample window, or over the full window when the field listing covers it.
-fn tag_probes(r: &DiscoverRequest, s: &Scope, full_window: bool) -> Result<Vec<Probe>, Diagnostic> {
+fn tag_probes(
+    r: &DiscoverRequest,
+    s: &Scope,
+    graph: Graph,
+    full_window: bool,
+) -> Result<Vec<Probe>, Diagnostic> {
     let mut fields = TAG_CANDIDATES.map(String::from).to_vec();
     // The tag candidates hold every tagged kind candidate that a request does not name.
     for field in &r.kind_fields {
@@ -1512,7 +1524,14 @@ fn tag_probes(r: &DiscoverRequest, s: &Scope, full_window: bool) -> Result<Vec<P
             fields.push(field.clone());
         }
     }
-    population_probes_in(r, s, "tag-batch", &fields, sample_window(full_window))
+    population_probes_in(
+        r,
+        s,
+        graph,
+        "tag-batch",
+        &fields,
+        sample_window(full_window),
+    )
 }
 fn sample_window(full_window: bool) -> PopulationWindow {
     if full_window {
@@ -1915,12 +1934,16 @@ pub(crate) fn check_measurement(probe: &Probe, rows: &[Value]) -> Result<(), Dia
 pub(crate) fn check_answer(probe: &Probe, rows: &[Value]) -> Result<(), Diagnostic> {
     check_measurement(probe, rows)?;
     if probe.kind == "volume"
-        && rows[0]
-            .as_object()
-            .is_none_or(|row| !row.keys().eq(["events"]))
+        && (rows[0].get("events").is_none()
+            || rows[0].as_object().is_none_or(|row| {
+                row.keys().any(|name| {
+                    name != "events"
+                        && !(name == "#repo.cid" && probe.query.contains("collect([#repo.cid]"))
+                })
+            }))
     {
         return Err(fail(
-            "The answer to a volume search is one row with the single column `events`. This result belongs to another search.",
+            "A volume search returns only `events` and an optional `#repo.cid` list. This result belongs to another search.",
         ));
     }
     Ok(())
@@ -2073,7 +2096,11 @@ fn field_captures_for(
                     })
                     .collect::<Vec<_>>()
             }
-            "volume" if type_from_volume => vec![("#type".into(), count_row(rows)? > 0, None)],
+            "volume" if type_from_volume => vec![(
+                "#type".into(),
+                base_measurement("volume", rows)?.0 > 0,
+                None,
+            )],
             "volume-dataset" => {
                 let (volume, datasets) = base_measurement(&probe.kind, rows)?;
                 let mut values = vec![(
@@ -2246,6 +2273,7 @@ fn reused_count(
 fn selected_population_probes(
     r: &DiscoverRequest,
     s: &Scope,
+    graph: Graph,
     measured: &SourceMeasurements,
 ) -> Result<Vec<Probe>, Diagnostic> {
     let mut buckets: Vec<(Window, PopulationWindow, Vec<String>)> = Vec::new();
@@ -2263,7 +2291,14 @@ fn selected_population_probes(
     }
     let mut probes = Vec::new();
     for (_, nominal, fields) in buckets {
-        probes.extend(population_probes_in(r, s, "population", &fields, nominal)?);
+        probes.extend(population_probes_in(
+            r,
+            s,
+            graph,
+            "population",
+            &fields,
+            nominal,
+        )?);
     }
     Ok(probes)
 }
@@ -2388,7 +2423,7 @@ fn stratified_source(
     if graph == Graph::Current {
         by_count(&mut datasets);
     }
-    let tags = tag_probes(r, s, full_window)?;
+    let tags = tag_probes(r, s, graph, full_window)?;
     let Some(tag_counts) = tag_counts(r, &tags, answered)? else {
         return Ok(SourceProgress::Pending(unanswered(r, &tags, answered)));
     };
@@ -2640,7 +2675,7 @@ fn stratified_source(
         .filter(|field| !sampled.contains(*field))
         .cloned()
         .collect();
-    let population = selected_population_probes(r, s, &measured)?;
+    let population = selected_population_probes(r, s, graph, &measured)?;
     let pending = unanswered(r, &population, answered);
     if !pending.is_empty() {
         return Ok(SourceProgress::Pending(pending));
@@ -2799,7 +2834,7 @@ fn live_source_searches(
     // measured although the listing does not name them.
     let may_be_partial = partial_listing || wide_listing;
     let value_sample = graph != Graph::Sampleless;
-    let tags = tag_probes(r, s, false)?;
+    let tags = tag_probes(r, s, graph, false)?;
     // The volume, the dataset listing unless the volume search carries it, and the field listing.
     let base = if combined_volume { 2 } else { 3 };
     let fixed = base + tags.len() + r.value_fields.len();
@@ -3189,7 +3224,7 @@ pub(crate) fn earlier_plan_searches(r: &DiscoverRequest) -> Option<(u32, Option<
             high = high.map(|high| high + 1);
             continue;
         }
-        let tag_searches = tag_probes(r, s, false)
+        let tag_searches = tag_probes(r, s, Graph::SeparateVolume, false)
             .ok()?
             .iter()
             .map(|p| p.fields.len())
@@ -3498,13 +3533,23 @@ fn sparse_fieldset_probe(
         None => probe(r, s, "fieldset", "fieldset()", false, vec![], None),
     }
 }
-/// The first search of a source, over the request window: its event count alone at sources-only
-/// depth, otherwise the count and the source tags in one answer.
+/// One search for the count, owners and, for field runs, source tags.
 fn volume_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     volume_probe_for(r, s, Graph::Current)
 }
 fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Probe, Diagnostic> {
     if r.depth == DiscoveryDepth::SourcesOnly {
+        if graph == Graph::Current {
+            return probe(
+                r,
+                s,
+                "volume",
+                "stats([count(as=events), collect([#repo.cid], limit=1000)])",
+                false,
+                vec![],
+                None,
+            );
+        }
         return count_probe(r, s);
     }
     probe(
@@ -3512,7 +3557,7 @@ fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Prob
         s,
         "volume-dataset",
         if graph == Graph::Current {
-            "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=count(as=events), limit=max)])"
+            "stats([count(as=total), groupBy([#repo, #type, #Vendor, #event.module, #event.dataset], function=[count(as=events), collect([#repo.cid], limit=1000)], limit=max)])"
         } else {
             "stats([count(as=total), groupBy([#event.dataset], function=count(as=events), limit=max)])"
         },
@@ -3521,8 +3566,7 @@ fn volume_probe_for(r: &DiscoverRequest, s: &Scope, graph: Graph) -> Result<Prob
         None,
     )
 }
-/// The volume search of a sources-only run, and of every source under the plans before
-/// `bounded-discovery-v5`.
+/// Earlier plans counted events without collecting owners.
 fn count_probe(r: &DiscoverRequest, s: &Scope) -> Result<Probe, Diagnostic> {
     probe(r, s, "volume", "count(as=events)", false, vec![], None)
 }
@@ -3779,12 +3823,12 @@ impl<B: SearchBackend> Run<'_, B> {
         let listing_incomplete = listing_partial || listing_skipped;
         let mut measured =
             sampled_measurements(self.request, source, fields, full_window, listing_partial)?;
-        for p in tag_probes(self.request, source, full_window)? {
+        for p in tag_probes(self.request, source, self.graph, full_window)? {
             let rows = self.execute(p.clone())?;
             population_counts(&p, &rows, &mut measured.tags)?;
         }
         measured.tag_window = Some(window(self.request, !full_window)?);
-        for p in selected_population_probes(self.request, source, &measured)? {
+        for p in selected_population_probes(self.request, source, self.graph, &measured)? {
             let rows = self.execute(p.clone())?;
             population_counts(&p, &rows, &mut measured.population)?;
         }
@@ -4323,6 +4367,9 @@ impl<B: SearchBackend> Run<'_, B> {
         } else {
             timestamp()
         };
+        let (owners, warning) = EventOwners::measured(&self.report, None);
+        owners.record(&mut data, None);
+        self.report.diagnostics.extend(warning);
         let pack = Pack::new(self.request.environment.clone(), created_at, data)?;
         if pack
             .data
@@ -4474,7 +4521,11 @@ fn execute_graph_with_captures<'a>(
             .and_then(|_| run.execute(census_probe(request, graph)?))
             .and_then(|rows| validate_scout_rows(&rows));
         match result {
-            Ok(()) => run.report.status = "complete".into(),
+            Ok(()) => {
+                run.report.status = "complete".into();
+                let (_, warning) = EventOwners::measured(&run.report, None);
+                run.report.diagnostics.extend(warning);
+            }
             Err(diagnostic) => run.report.diagnostics.push(diagnostic),
         }
         return (None, run.report);
@@ -4658,7 +4709,7 @@ pub(crate) fn base_measurement(
             }
         }
         if group.is_empty()
-            || map.len() != group.len() + 2
+            || map.len() != group.len() + 2 + usize::from(map.contains_key("#repo.cid"))
             || !groups.insert(group)
             || number(row.get("total"))? != total
         {

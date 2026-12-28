@@ -81,7 +81,7 @@ fn answer(query: &str) -> Value {
     if query.contains("| fieldset()") {
         return json!([{"field":"user"}]);
     }
-    if query.contains("#event.dataset], function=count(as=events)") {
+    if query.contains("#event.dataset], function=[count(as=events)") {
         return json!([{"total":10}]);
     }
     if query.contains("stats([count(as=total)") {
@@ -102,7 +102,10 @@ fn answer(query: &str) -> Value {
     if query == cqlmatic::inventory::SCOUT_QUERY {
         return census(&[(REPO, "none", 4200), (REPO, "alert", 10)]);
     }
-    assert!(query.ends_with("count(as=events)"), "{query}");
+    assert!(
+        query.contains("stats([count(as=events), collect([#repo.cid]"),
+        "{query}"
+    );
     json!([{"events":10}])
 }
 

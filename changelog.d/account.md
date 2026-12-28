@@ -1,0 +1,2 @@
+- Scouting, refresh and discovery now ask you to check the account when unfamiliar owners appear without the confirmed CID. The check remembers members in the saved map and runs during field counts as well as source counts. Previously, signing in to a different account could change the map without a warning.
+- If the account is wrong, pause discovery at the question and prepare the same window again. The new run starts without any answers from the paused run.

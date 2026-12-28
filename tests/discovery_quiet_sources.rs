@@ -1,5 +1,7 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/volume_queries.rs"]
+mod volume_queries;
 
 use cqlmatic::{
     app,
@@ -227,7 +229,7 @@ impl World {
                 json!([{"field":"user"},{"field":format!("{source}_field")}])
             };
             ("fieldset", rows)
-        } else if query.contains("#event.dataset], function=count(as=events)") {
+        } else if query.contains("#event.dataset], function=[count(as=events)") {
             // A field run's volume search also lists datasets; these sources have none.
             ("volume", json!([{"total":self.volume[&source]}]))
         } else if query.contains("count(field=\"#event_simpleName\"") {
@@ -251,6 +253,8 @@ impl World {
                 .and_then(|quoted| serde_json::from_str::<String>(quoted).ok())
                 .unwrap();
             ("value-facet", json!([{field: "synthetic", "events": 3}]))
+        } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
+            ("volume", json!([{"events":self.volume[&source]}]))
         } else if query.contains("groupBy([") {
             ("record-kind-facet", json!([]))
         } else if query.contains("| head(10) | select([") {
@@ -259,8 +263,6 @@ impl World {
                 "value-sample",
                 json!([{"user": format!("{source}-sampled-user")}]),
             )
-        } else if query.ends_with("count(as=events)") {
-            ("volume", json!([{"events":self.volume[&source]}]))
         } else {
             panic!("unexpected probe {query}")
         };
@@ -778,6 +780,7 @@ fn quiet_reopen() {
     let mut saved = read(&checkpoint);
     saved["discovery_algorithm"] = json!("bounded-discovery-v3");
     saved["producer_version"] = json!("0.1.14");
+    volume_queries::restore(&mut saved);
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let inspected = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();
@@ -814,8 +817,7 @@ fn quiet_reopen() {
 #[test]
 fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     // The plan of 0.1.15 counted every source's volume in a search of its own, at field depth
-    // too. A field run in which every source is quiet holds only those searches, so this
-    // build's sources-only run has the same searches and answers.
+    // too. Restore those queries and their IDs around the same no-event answers.
     let dir = Temp::new();
     confirm(&dir, Depth::SourcesOnly, &["alpha", "bravo"]);
     prepare(&dir, 10, &[], &[]);
@@ -838,6 +840,7 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
         saved["request"] = serde_json::to_value(&typed).unwrap();
         saved["discovery_algorithm"] = json!(plan);
         saved["producer_version"] = json!(producer);
+        volume_queries::restore(&mut saved);
         saved["session"]["binding_sha256"] = json!(binding(&saved));
         write(&checkpoint, &saved);
         cqlmatic::mcp::inspect_state(&checkpoint).unwrap()
@@ -904,20 +907,7 @@ fn a_retained_field_run_of_the_previous_plan_keeps_its_quiet_sources() {
     saved["discovery_algorithm"] = json!("bounded-discovery-v5");
     saved["producer_version"] = json!("0.1.16");
     // A v5 field run grouped by dataset alone. Its probe IDs bind that query text.
-    let mut answers = saved["answers"].take();
-    let mut earlier = BTreeMap::new();
-    for attempt in saved["session"]["attempts"].as_array_mut().unwrap() {
-        let mut probe: discovery::Probe = serde_json::from_value(attempt["probe"].take()).unwrap();
-        let mut answer = answers[discovery::probe_id(VIEW, &probe)].take();
-        probe.query = probe.query.replace(
-            "[#repo, #type, #Vendor, #event.module, #event.dataset]",
-            "[#event.dataset]",
-        );
-        answer["query"] = json!(probe.query);
-        earlier.insert(discovery::probe_id(VIEW, &probe), answer);
-        attempt["probe"] = json!(probe);
-    }
-    saved["answers"] = json!(earlier);
+    volume_queries::restore(&mut saved);
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     write(&checkpoint, &saved);
     let v5 = cqlmatic::mcp::inspect_state(&checkpoint).unwrap();

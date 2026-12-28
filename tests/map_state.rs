@@ -261,7 +261,7 @@ fn rows(query: &str, world: World) -> Value {
                 .map(|field| json!({"field":field}))
                 .collect::<Vec<_>>()
         )
-    } else if query.contains("#event.dataset], function=count(as=events)") {
+    } else if query.contains("#event.dataset], function=[count(as=events)") {
         json!([{"total":events}])
     } else if query.contains("stats([count(as=total)") {
         let mut row = json!({"total":events});
@@ -274,7 +274,7 @@ fn rows(query: &str, world: World) -> Value {
         json!([row])
     } else if query.contains("| select([") {
         json!([])
-    } else if query.ends_with("count(as=events)") {
+    } else if query.contains("stats([count(as=events), collect([#repo.cid]") {
         json!([{"events":events}])
     } else {
         panic!("unexpected search {query}")

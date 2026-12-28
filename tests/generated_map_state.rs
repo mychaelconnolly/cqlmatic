@@ -184,9 +184,9 @@ impl SearchBackend for Searches {
         } else {
             10
         };
-        let rows = if query.ends_with("count(as=events)") {
+        let rows = if query.contains("stats([count(as=events), collect([#repo.cid]") {
             json!([{"events":events}])
-        } else if query.contains("#event.dataset], function=count(as=events)") {
+        } else if query.contains("#event.dataset], function=[count(as=events)") {
             json!([{"total":events}])
         } else if query.contains("| fieldset()") {
             json!([{"field":"user"}])

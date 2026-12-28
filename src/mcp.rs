@@ -1185,7 +1185,19 @@ impl StepOutput {
     pub fn for_relay(mut self) -> Self {
         let more = self.probes.len().saturating_sub(PRINTED_PROBES);
         self.probes.truncate(PRINTED_PROBES);
-        self.next_action = self.relay_step(more);
+        self.next_action = if let Some(message) = discovery::account_advice(&self.diagnostics) {
+            Some(if self.active_pack_updated {
+                format!(
+                    "{message} If the account is wrong, the map has already changed. Sign in to the right account and measure the sources again."
+                )
+            } else {
+                format!(
+                    "{message} If confirmed, use --dispatch PROBE_ID for the next search. Otherwise sign in to the right account, pause with --cancel and prepare a new run."
+                )
+            })
+        } else {
+            self.relay_step(more)
+        };
         self
     }
 
@@ -2275,7 +2287,9 @@ fn progress(
             .flatten(),
         expired,
         can_resume: status == "paused" && has_discovery_work_after_resume(state),
-        next_action: ended_all_quiet(state).then(|| native_proof::ALL_QUIET_IMPORT.to_owned()),
+        next_action: discovery::account_advice(&diagnostics)
+            .map(str::to_owned)
+            .or_else(|| ended_all_quiet(state).then(|| native_proof::ALL_QUIET_IMPORT.to_owned())),
         last_ended: last_ended_search(state),
         owner,
         status,
@@ -2484,11 +2498,32 @@ fn fail_activation_read(
     fail_state(writer, state, diagnostic)
 }
 
+fn merge_discovery(
+    old: Option<&Pack>,
+    candidate: &Pack,
+    skip_conflicts: bool,
+    report: &mut DiscoverReport,
+) -> Result<census_conflicts::MergePlan, Diagnostic> {
+    // Only the writer has the previous map and knows which members were already saved.
+    let (owners, warning) = discovery::EventOwners::measured(report, old);
+    report
+        .diagnostics
+        .retain(|d| d.code != discovery::ACCOUNT_NOTICE);
+    if let Some(notice) = warning {
+        let mut candidate = candidate.clone();
+        owners.record(&mut candidate.data, Some(&notice));
+        candidate.content_digest = candidate.digest()?;
+        report.diagnostics.push(notice);
+        return census_conflicts::plan_merge(old, &candidate, skip_conflicts);
+    }
+    census_conflicts::plan_merge(old, candidate, skip_conflicts)
+}
+
 fn activate(
     writer: &storage::Writer,
     state: &mut State,
     candidate: Pack,
-    report: DiscoverReport,
+    mut report: DiscoverReport,
 ) -> Result<StepOutput, Diagnostic> {
     let now = session::clock(state);
     if let Some(session) = state.session.as_mut() {
@@ -2532,10 +2567,11 @@ fn activate(
             ),
         );
     }
-    let plan = match census_conflicts::plan_merge(
+    let plan = match merge_discovery(
         old.as_ref(),
         &candidate,
         state.request.skip_conflicts,
+        &mut report,
     ) {
         Ok(plan) => plan,
         Err(d) if d.code == PACK_SIZE => {
@@ -2827,7 +2863,7 @@ pub fn apply_one_shot_merge(
         ));
         return None;
     }
-    match census_conflicts::plan_merge(old, candidate, skip_conflicts) {
+    match merge_discovery(old, candidate, skip_conflicts, report) {
         Ok(census_conflicts::MergePlan::Updated { pack, notices, .. }) => {
             let pack = *pack;
             report.diagnostics.extend(notices);
@@ -3086,6 +3122,11 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
                     | "DISCOVERY_PARTIAL_LISTING"
                     | "DISCOVERY_LISTING_UNKNOWN"
             ) || census_conflicts::is_conflict_notice(diagnostic)
+                || diagnostic.code == discovery::ACCOUNT_NOTICE
+                    && state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.transport == Transport::Native)
         })
         .collect()
 }
@@ -3269,7 +3310,7 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
             Err(d) => return fail_state(writer, state, d),
         }
     };
-    let (candidate, report) = replay_mcp(state, remaining);
+    let (candidate, mut report) = replay_mcp(state, remaining);
     if let Some(candidate) = candidate {
         return activate(writer, state, candidate, report);
     }
@@ -3279,8 +3320,7 @@ fn advance(writer: &storage::Writer, state: &mut State) -> Result<StepOutput, Di
     // What stopped this step comes last, after warnings about sources that are finished.
     let diagnostic = report
         .diagnostics
-        .into_iter()
-        .next_back()
+        .pop()
         .expect("discovery failure has a diagnostic");
     if diagnostic.code == "MCP_PROBE_REQUIRED" {
         match pending(state) {
