@@ -217,7 +217,12 @@ fn format_messages_name_the_bad_code_and_supported_codes() {
 
 #[test]
 fn top_distinguishes_the_default_and_absolute_ceiling() {
-    for (limit, bound) in [(24_577, "24,576 by default"), (200_001, "200,000")] {
+    for (limit, bound) in [
+        (0, "24,576 by default"),
+        (24_577, "24,576 by default"),
+        (200_000, "24,576 by default"),
+        (200_001, "cannot exceed 200,000"),
+    ] {
         let result = check(&format!("top(label, limit={limit})"));
         assert_eq!(result.outcome, Outcome::Invalid);
         let text = message(&result, "CQL_ARGUMENT_RANGE");
