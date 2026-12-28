@@ -263,3 +263,21 @@ fn output_argument_repairs_offer_one_checked_form() {
     let result = check("parseUri(link, as=parsed, prefix=existing)");
     assert!(!message(&result, "CQL_ARGUMENT_UNKNOWN").contains("Write prefix="));
 }
+
+#[test]
+fn lower_reports_an_unknown_type_and_names_the_locale_argument() {
+    for query in [
+        "lower(signal, type=string)",
+        "lower(field=signal, type=ambient)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let text = message(&result, "CQL_ARGUMENT_UNKNOWN");
+        assert!(
+            text.contains("'type'") && text.contains("locale=") && text.contains("omit"),
+            "{text}"
+        );
+    }
+    assert_eq!(check("lower(signal, locale=en_US)").outcome, Outcome::Ready);
+    assert_eq!(check("lower(signal)").outcome, Outcome::Ready);
+}
